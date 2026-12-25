@@ -26,6 +26,7 @@
   {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
   theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
   star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  locale="{{ request.locale.iso_code | escape }}"
   {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
 ></archway-reviews-carousel>
 {%- if request.design_mode -%}

@@ -53,6 +53,33 @@ export function widgetDirection(locale: string): WidgetDirection {
   return locale === "ar" || locale === "he" ? "rtl" : "ltr";
 }
 
+/**
+ * Keys of the storefront chrome strings the theme writes as `data-archway-i18n`
+ * (`archway_reviews.widget.*` in the theme locale files). `t()` in elements/i18n.ts reads only these.
+ */
+export const I18N_KEYS = [
+  "reviews",
+  "questions",
+  "write_review",
+  "ask_question",
+  "verified_buyer",
+  "helpful",
+  "report",
+  "show_original",
+  "translate",
+  "ai_topics",
+  "ai_summary",
+  "show_more",
+  "search_placeholder",
+  "with_media",
+  "verified_only",
+  "free_product",
+  "store_response",
+  "no_reviews",
+] as const;
+
+export type I18nKey = (typeof I18N_KEYS)[number];
+
 /** Text for each CLDR plural category. `other` is required and is the fallback. */
 export interface PluralForms {
   readonly zero?: string;

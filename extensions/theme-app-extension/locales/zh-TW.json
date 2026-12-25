@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "滿分 {{ scale }} 星，{{ rating }} 星",
     "no_reviews": "尚無評價"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "評價",
+      "questions": "問答",
+      "write_review": "撰寫評價",
+      "ask_question": "提出問題",
+      "verified_buyer": "已驗證買家",
+      "helpful": "有幫助嗎？",
+      "report": "檢舉",
+      "show_original": "查看原文",
+      "translate": "查看譯文",
+      "ai_topics": "AI 建議的主題：",
+      "ai_summary": "AI 評價摘要",
+      "show_more": "查看更多評價",
+      "search_placeholder": "搜尋評價",
+      "with_media": "含照片和影片",
+      "verified_only": "僅看已驗證買家",
+      "free_product": "獲得獎勵的評價",
+      "store_response": "商店回覆",
+      "no_reviews": "尚無評價"
+    }
   }
 }

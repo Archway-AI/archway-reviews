@@ -12,6 +12,7 @@ import {
 import type { DeliveryHandler } from "../../src/service/integration-handlers.ts";
 import { klaviyoEventHandler } from "../../src/service/klaviyo-sync.ts";
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { upsertRequestOrder } from "../../src/store/requests.ts";
@@ -886,6 +887,73 @@ describe("W2-C integration delivery engine", () => {
         lastError: "erased",
         payload: {},
       });
+    });
+
+    it("the last check before the send refuses a question erasure that lands after the claim", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      await klaviyo(tenantId, false);
+      const qa = createQaAndAiService({ pool: w.pool, keyring, clock: w.clock });
+      const asker = "asker@example.com";
+      const { id: questionId } = await qa.submitQuestion(tenantId, {
+        productId: "prod-1",
+        body: "Is it dishwasher safe?",
+        authorDisplayName: "Ari",
+        email: asker,
+      });
+      await svc.enqueueForEvent(tenantId, asked(questionId));
+      expect((await rows(tenantId))[0]!.sealedEmail).not.toBeNull();
+      const racing = serviceWith(async (ctx) => {
+        const prepared = await klaviyoEventHandler(ctx);
+        expect(await qa.eraseQaForEmail(tenantId, asker)).toBe(1);
+        return prepared;
+      });
+      reset();
+      expect(await racing.dispatchDue(tenantId)).toMatchObject({ claimed: 1, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect(await rows(tenantId)).toEqual([
+        expect.objectContaining({
+          status: "skipped",
+          lastError: "erased",
+          payload: {},
+          sealedEmail: null,
+        }),
+      ]);
+    });
+
+    it("the last check before the send refuses a connector deleted after the claim", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      const racing = serviceWith(async (ctx) => {
+        const prepared = await klaviyoEventHandler(ctx);
+        await svc.deleteConnector(tenantId, "klaviyo", lead);
+        return prepared;
+      });
+      reset();
+      expect(await racing.dispatchDue(tenantId)).toMatchObject({ claimed: 1, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect(await connectorCount(tenantId)).toBe(0);
+      expect(await rows(tenantId)).toEqual([]);
+    });
+
+    it("the last check before the send refuses a connector disabled after the claim", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      const racing = serviceWith(async (ctx) => {
+        const prepared = await klaviyoEventHandler(ctx);
+        await svc.saveConnector(
+          tenantId,
+          "klaviyo",
+          { enabled: false, settings: { syncProfileAttributes: false } },
+          lead,
+        );
+        return prepared;
+      });
+      reset();
+      expect(await racing.dispatchDue(tenantId)).toMatchObject({ claimed: 1, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect((await rows(tenantId))[0]).toMatchObject({ status: "pending", attempts: 0 });
     });
 
     it("finalizeErasure waits while a send about the review is in flight", async () => {

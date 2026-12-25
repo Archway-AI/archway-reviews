@@ -5,6 +5,7 @@
 
 import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
 import { activeIn, h, icon, ICONS, stars, wrapTab } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
 import {
   scaleTexts,
@@ -239,7 +240,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     paintFiles();
   });
 
-  const heading = h("h2", { id: "ar-wr-h" }, "Write a review");
+  const heading = h("h2", { id: "ar-wr-h" }, t("write_review", "Write a review"));
   // A native modal <dialog> sits in the top layer, so an ancestor with `transform` (a theme's
   // slide-in animation) cannot clip it and Esc arrives as `cancel`. Without `showModal`, the
   // same markup is a fixed overlay that we trap focus in ourselves.

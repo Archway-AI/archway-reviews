@@ -271,6 +271,29 @@
   }
 </script>
 {%- endif -%}
+{%- comment -%}Widget chrome strings in the storefront locale. The elements read them with t().{%- endcomment -%}
+<script type="application/json" data-archway-i18n>
+{
+  "reviews": {{ 'archway_reviews.widget.reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "questions": {{ 'archway_reviews.widget.questions' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "write_review": {{ 'archway_reviews.widget.write_review' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "ask_question": {{ 'archway_reviews.widget.ask_question' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "verified_buyer": {{ 'archway_reviews.widget.verified_buyer' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "helpful": {{ 'archway_reviews.widget.helpful' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "report": {{ 'archway_reviews.widget.report' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "show_original": {{ 'archway_reviews.widget.show_original' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "translate": {{ 'archway_reviews.widget.translate' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "ai_topics": {{ 'archway_reviews.widget.ai_topics' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "ai_summary": {{ 'archway_reviews.widget.ai_summary' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "show_more": {{ 'archway_reviews.widget.show_more' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "search_placeholder": {{ 'archway_reviews.widget.search_placeholder' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "with_media": {{ 'archway_reviews.widget.with_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "verified_only": {{ 'archway_reviews.widget.verified_only' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "free_product": {{ 'archway_reviews.widget.free_product' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "store_response": {{ 'archway_reviews.widget.store_response' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "no_reviews": {{ 'archway_reviews.widget.no_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }}
+}
+</script>
 <script src="{{ 'archway-reviews.js' | asset_url }}" defer></script>
 
 {% schema %}

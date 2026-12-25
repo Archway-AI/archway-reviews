@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} av {{ scale }} stjärnor",
     "no_reviews": "Inga recensioner än"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Recensioner",
+      "questions": "Frågor och svar",
+      "write_review": "Skriv en recension",
+      "ask_question": "Ställ en fråga",
+      "verified_buyer": "Verifierad köpare",
+      "helpful": "Hjälpsam?",
+      "report": "Anmäl",
+      "show_original": "Visa original",
+      "translate": "Visa översättning",
+      "ai_topics": "AI-föreslagna ämnen:",
+      "ai_summary": "AI-sammanfattning av recensioner",
+      "show_more": "Visa fler recensioner",
+      "search_placeholder": "Sök bland recensioner",
+      "with_media": "Med foton och video",
+      "verified_only": "Verifierade köpare",
+      "free_product": "Recension mot belöning",
+      "store_response": "Svar från butiken",
+      "no_reviews": "Inga recensioner än"
+    }
   }
 }

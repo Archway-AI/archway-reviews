@@ -444,6 +444,51 @@ describe("Wave 2-B AI topics and background refresh", () => {
     expect(rows[0]).toEqual({ topics: 0, states: 0, summaries: 0 });
   });
 
+  it("saves nothing and queues nothing when the shop uninstalls during the model call", async () => {
+    budget = { allowed: true };
+    const { id } = await w.tenant();
+    await seed(id);
+    const counts = async () =>
+      (
+        await w.pool.query<{ topics: number; states: number; summaries: number; jobs: number }>(
+          `select (select count(*)::int from product_ai_topic where tenant_id = $1) as topics,
+                  (select count(*)::int from product_ai_refresh_state where tenant_id = $1) as states,
+                  (select count(*)::int from product_ai_summary where tenant_id = $1) as summaries,
+                  (select count(*)::int from outbox where tenant_id = $1) as jobs`,
+          [id],
+        )
+      ).rows[0]!;
+    const before = await counts();
+
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calling: () => void = () => {};
+    const called = new Promise<void>((resolve) => {
+      calling = resolve;
+    });
+    const refreshing = qa.refreshDueInsights(id, {
+      provider: async () => {
+        calling();
+        await gate;
+        return summary;
+      },
+    });
+    await called;
+    await uninstall(id);
+    release();
+
+    expect(await refreshing).toEqual({
+      refreshed: [],
+      modelCalls: 1,
+      failed: 0,
+      rateLimited: false,
+    });
+    expect(await counts()).toEqual(before);
+    expect(before).toMatchObject({ topics: 0, states: 0, summaries: 0 });
+  });
+
   it("hides stored topics once the tenant is uninstalled", async () => {
     const { id } = await w.tenant();
     await seed(id);
@@ -497,6 +542,10 @@ describe("Wave 2-B AI topics and background refresh", () => {
          values ($1, $2::date, 1, $2)`,
         [tenant.id, now],
       );
+      await w.pool.query(
+        "insert into attribution_rollup_state (tenant_id, watermark_at) values ($1, $2)",
+        [tenant.id, now],
+      );
     }
     const tables = [
       "product_ai_topic",
@@ -504,6 +553,7 @@ describe("Wave 2-B AI topics and background refresh", () => {
       "review_engagement_event",
       "review_attributed_order",
       "review_attribution_daily_rollup",
+      "attribution_rollup_state",
     ];
     const counts = async (tenantId: string) => {
       const out: Record<string, number> = {};
@@ -539,7 +589,7 @@ describe("Wave 2-B AI topics and background refresh", () => {
     } finally {
       await app.end();
     }
-    expect(Object.values(await counts(gone.id))).toEqual([0, 0, 0, 0, 0]);
+    expect(Object.values(await counts(gone.id))).toEqual(tables.map(() => 0));
     expect(Object.values(await counts(kept.id)).every((n) => n > 0)).toBe(true);
   });
 

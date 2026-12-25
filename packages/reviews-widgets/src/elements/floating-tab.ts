@@ -5,6 +5,7 @@
 import { ArchwayElement, starShape } from "./base.ts";
 import { CARD_CSS, moreButton, reviewCard } from "./card.ts";
 import { h, icon, ICONS, plural, wrapTab } from "./dom.ts";
+import { t } from "./i18n.ts";
 import {
   SUMMARY_CSS,
   appendNew,
@@ -195,7 +196,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
   #drawer(api: ReviewsApi, side: string, label: string) {
     const page = this.#page;
     this.#more = moreButton(
-      "Show more reviews",
+      t("show_more", "Show more reviews"),
       this.#cursor === null,
       () => void this.#loadMore(),
     );
@@ -205,7 +206,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       page
         ? this.#reviews.length
           ? this.#reviews.map((r) => this.#card(api, page, r))
-          : h("p", { class: "ar-empty" }, "No reviews yet.")
+          : h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))
         : h("div", { class: "ar-skeleton" }),
     );
     return h(

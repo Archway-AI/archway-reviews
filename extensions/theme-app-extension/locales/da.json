@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} ud af {{ scale }} stjerner",
     "no_reviews": "Ingen anmeldelser endnu"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Anmeldelser",
+      "questions": "Spørgsmål og svar",
+      "write_review": "Skriv en anmeldelse",
+      "ask_question": "Stil et spørgsmål",
+      "verified_buyer": "Verificeret køber",
+      "helpful": "Nyttig?",
+      "report": "Anmeld",
+      "show_original": "Se original",
+      "translate": "Se oversættelse",
+      "ai_topics": "AI-foreslåede emner:",
+      "ai_summary": "AI-resumé af anmeldelser",
+      "show_more": "Vis flere anmeldelser",
+      "search_placeholder": "Søg i anmeldelser",
+      "with_media": "Med billeder og video",
+      "verified_only": "Verificerede købere",
+      "free_product": "Anmeldelse mod belønning",
+      "store_response": "Svar fra butikken",
+      "no_reviews": "Ingen anmeldelser endnu"
+    }
   }
 }

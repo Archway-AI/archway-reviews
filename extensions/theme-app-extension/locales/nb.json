@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} av {{ scale }} stjerner",
     "no_reviews": "Ingen anmeldelser ennå"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Anmeldelser",
+      "questions": "Spørsmål og svar",
+      "write_review": "Skriv en anmeldelse",
+      "ask_question": "Still et spørsmål",
+      "verified_buyer": "Verifisert kjøper",
+      "helpful": "Nyttig?",
+      "report": "Rapporter",
+      "show_original": "Se original",
+      "translate": "Se oversettelse",
+      "ai_topics": "AI-foreslåtte emner:",
+      "ai_summary": "AI-oppsummering av anmeldelser",
+      "show_more": "Vis flere anmeldelser",
+      "search_placeholder": "Søk i anmeldelser",
+      "with_media": "Med bilder og video",
+      "verified_only": "Verifiserte kjøpere",
+      "free_product": "Anmeldelse mot belønning",
+      "store_response": "Svar fra butikken",
+      "no_reviews": "Ingen anmeldelser ennå"
+    }
   }
 }

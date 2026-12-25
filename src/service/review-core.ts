@@ -2036,6 +2036,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_attribution_daily_rollup where tenant_id = $1", [
           tenantId,
         ]);
+        await db.query("delete from attribution_rollup_state where tenant_id = $1", [tenantId]);
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
         await deleteShopperSignals(db, tenantId, null);
         await db.query("delete from review_translation where tenant_id = $1", [tenantId]);

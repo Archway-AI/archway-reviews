@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} / {{ scale }} tähteä",
     "no_reviews": "Ei vielä arvosteluja"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Arvostelut",
+      "questions": "Kysymykset ja vastaukset",
+      "write_review": "Kirjoita arvostelu",
+      "ask_question": "Esitä kysymys",
+      "verified_buyer": "Vahvistettu ostaja",
+      "helpful": "Oliko hyödyllinen?",
+      "report": "Ilmoita",
+      "show_original": "Näytä alkuperäinen",
+      "translate": "Näytä käännös",
+      "ai_topics": "Tekoälyn ehdottamat aiheet:",
+      "ai_summary": "Tekoälyn tekemä yhteenveto arvosteluista",
+      "show_more": "Näytä lisää arvosteluja",
+      "search_placeholder": "Hae arvosteluista",
+      "with_media": "Kuvien ja videoiden kanssa",
+      "verified_only": "Vahvistetut ostajat",
+      "free_product": "Palkkiota vastaan annettu arvostelu",
+      "store_response": "Kaupan vastaus",
+      "no_reviews": "Ei vielä arvosteluja"
+    }
   }
 }

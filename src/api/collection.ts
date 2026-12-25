@@ -3,14 +3,12 @@ import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { hasControlChars } from "../domain/content.ts";
 import {
-  FORM_ANSWERS_EN,
   FORM_STRINGS,
   formatMessage,
   formatPlural,
   localeDirection,
   negotiateLocale,
   normalizeLanguageTag,
-  type FormAnswerStrings,
   type FormStrings,
   type Locale,
 } from "../domain/locales.ts";
@@ -640,11 +638,6 @@ function megabytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
-/** Custom-question messages. A locale without its own falls back to English. */
-function answerStrings(s: FormStrings): FormAnswerStrings {
-  return s.answers ?? FORM_ANSWERS_EN;
-}
-
 /** Inputs for one question. Attribute keys match `[a-z0-9_-]`, so they are safe in ids. */
 function questionInputs(q: CollectionFormQuestion, id: string): string {
   const name = escapeHtml(id);
@@ -682,7 +675,7 @@ function renderQuestion(
   const notes = [
     q.helpText ? `<p class="hint" id="${id}-help">${escapeHtml(q.helpText)}</p>` : "",
     max
-      ? `<p class="hint" id="${id}-max">${escapeHtml(formatMessage(answerStrings(s).chooseUpTo, { count: max }))}</p>`
+      ? `<p class="hint" id="${id}-max">${escapeHtml(formatMessage(s.answers.chooseUpTo, { count: max }))}</p>`
       : "",
   ].join("");
   const describedBy = [q.helpText ? `${id}-help` : "", max ? `${id}-max` : "", `${id}-error`]
@@ -749,7 +742,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
     : formatMessage(s.mediaHintPhotos, { photos: photoHint });
 
   // Counts are fixed per page, so the plural is chosen here and the script gets final text.
-  const answers = answerStrings(s);
+  const answers = s.answers;
   const clientMessages = {
     ...s.client,
     answerSummary: answers.summary,

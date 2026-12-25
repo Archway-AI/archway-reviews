@@ -6,6 +6,7 @@ import { once } from "./all-reviews.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { requestRating } from "./batch.ts";
 import { h, plural, safeUrl, stars } from "./dom.ts";
+import { t } from "./i18n.ts";
 import type { RatingBadge } from "./types.ts";
 
 export const STAR_BADGE_TAG = "archway-star-badge";
@@ -56,9 +57,10 @@ export class ArchwayStarBadge extends ArchwayElement {
   #paint({ count, average }: RatingBadge): void {
     this.hidden = count === 0 && boolAttr(this, "hide-empty", false);
     const value = average === null ? null : average.toFixed(1);
+    const noReviews = t("no_reviews", "No reviews yet");
     const label =
       count === 0
-        ? "No reviews yet"
+        ? noReviews
         : `${value === null ? "" : `${value} out of 5 stars, `}${plural(count, "review", "reviews")}`;
     const content = [
       stars(average, { shape: starShape(this) }),
@@ -69,7 +71,7 @@ export class ArchwayStarBadge extends ArchwayElement {
         ? h(
             "span",
             { class: "ar-muted ar-num" },
-            count === 0 ? "No reviews yet" : `(${plural(count, "review", "reviews")})`,
+            count === 0 ? noReviews : `(${plural(count, "review", "reviews")})`,
           )
         : null,
     ];

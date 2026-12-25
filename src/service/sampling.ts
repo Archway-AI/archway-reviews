@@ -385,14 +385,16 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
 
     async listCampaigns(tenantId, page) {
       const { limit, offset } = checkedPage(page, 50);
-      return withTenantTransaction(pool, tenantId, async (db) =>
-        viewsFor(db, tenantId, await store.listCampaigns(db, tenantId, limit, offset)),
-      );
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
+        return viewsFor(db, tenantId, await store.listCampaigns(db, tenantId, limit, offset));
+      });
     },
 
     async getCampaign(tenantId, campaignId) {
       requireUuid(campaignId, "campaignId");
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         const row = await store.getCampaign(db, tenantId, campaignId);
         if (!row) throw new ReviewError("not_found");
         return (await viewsFor(db, tenantId, [row]))[0]!;
@@ -464,6 +466,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       requireUuid(campaignId, "campaignId");
       const { limit, offset } = checkedPage(options, 100);
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         if (!(await store.getCampaign(db, tenantId, campaignId))) {
           throw new ReviewError("not_found");
         }

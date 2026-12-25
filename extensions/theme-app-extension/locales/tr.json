@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ scale }} üzerinden {{ rating }} yıldız",
     "no_reviews": "Henüz yorum yok"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Yorumlar",
+      "questions": "Sorular ve cevaplar",
+      "write_review": "Yorum yaz",
+      "ask_question": "Soru sor",
+      "verified_buyer": "Doğrulanmış alıcı",
+      "helpful": "Faydalı mı?",
+      "report": "Bildir",
+      "show_original": "Orijinali göster",
+      "translate": "Çeviriyi göster",
+      "ai_topics": "Yapay zekânın önerdiği konular:",
+      "ai_summary": "Yapay zekâ yorum özeti",
+      "show_more": "Daha fazla yorum göster",
+      "search_placeholder": "Yorumlarda ara",
+      "with_media": "Fotoğraflı ve videolu",
+      "verified_only": "Doğrulanmış alıcılar",
+      "free_product": "Teşvikli yorum",
+      "store_response": "Mağazanın yanıtı",
+      "no_reviews": "Henüz yorum yok"
+    }
   }
 }

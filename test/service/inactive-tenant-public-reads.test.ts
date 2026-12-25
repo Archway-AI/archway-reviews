@@ -1,12 +1,14 @@
 // Public reads keep resolving a shop's key from the in-memory cache for up to a minute after an
 // uninstall or a shop/redact. Every read on that path must still show nothing for the shop: no
-// rating summary, no store rating, no AI summary, no attribute counts and no reviews.
+// rating summary, no store rating, no AI summary, no attribute counts, no reviews, no single
+// review, no media file and no questions.
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createStoreReviews } from "../../src/service/store-reviews.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const productId = "prod-1";
@@ -39,10 +41,26 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     return reviewId;
   }
 
-  /** A shop with product reviews, a store review, an attribute, topic chips and an AI summary. */
+  /**
+   * A shop with product reviews, a store review, an attribute, topic chips, an AI summary, a
+   * published photo and a published question.
+   */
   async function shop() {
     const tenant = await w.tenant();
     const small = await published(tenant.id, 2, "Runs small, I had to size up.");
+    const mediaId = randomUUID();
+    await w.pool.query(
+      `insert into review_media (id, tenant_id, review_id, kind, status, storage_key, width, height)
+       values ($1, $2, $3, 'image', 'published', $4, 640, 480)`,
+      [mediaId, tenant.id, small, `k/${small}`],
+    );
+    const question = await qa.submitQuestion(tenant.id, {
+      productId,
+      body: "Does it run small?",
+      authorDisplayName: "Sam",
+      email: "sam@example.com",
+    });
+    await qa.moderateQuestion(tenant.id, question.id, "published", moderator);
     await published(tenant.id, 4, "Great quality, but it runs small.");
     await published(tenant.id, 5, "Lovely color and great quality.");
     await published(tenant.id, 5, "Comfortable and the quality is superb.");
@@ -50,10 +68,10 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     await qa.setReviewAttributes(tenant.id, small, [fit]);
     await qa.refreshDueInsights(tenant.id, { provider: null });
     await qa.generateProductSummary(tenant.id, productId, async () => summary, lead);
-    return tenant;
+    return { ...tenant, reviewId: small, mediaId };
   }
 
-  async function reads(tenantId: string) {
+  async function reads(tenantId: string, reviewId: string, mediaId: string) {
     const pub = createPublicReads(w.pool);
     const store = createStoreReviews(w.pool, w.core);
     const fiveStars = { rating: 5, verifiedOnly: false, withMedia: false } as const;
@@ -67,6 +85,9 @@ describe("public reads for an inactive shop whose key is still cached", () => {
         aiSummary: await qa.getProductAiSummary(tenantId, productId),
         attributes: await qa.getProductAttributeSummary(tenantId, productId),
         bundle: await pub.productWidgetBundle(tenantId, productId, {}),
+        review: await pub.review(tenantId, reviewId, (id) => `/m/${id}`),
+        media: await pub.publishedMediaBlobRef(tenantId, mediaId),
+        questions: await qa.listPublishedQa(tenantId, productId),
       }),
     };
   }
@@ -84,8 +105,8 @@ describe("public reads for an inactive shop whose key is still cached", () => {
       },
     ],
   ])("shows nothing after %s", async (_, deactivate) => {
-    const { id, publicKey } = await shop();
-    const { pub, read } = await reads(id);
+    const { id, publicKey, reviewId, mediaId } = await shop();
+    const { pub, read } = await reads(id, reviewId, mediaId);
     expect(await pub.tenantForKey(publicKey)).toBe(id);
 
     const live = await read();
@@ -99,6 +120,10 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     expect(live.attributes).toHaveLength(1);
     expect(live.bundle.aiSummary).not.toBeNull();
     expect(live.bundle.attributes).toHaveLength(1);
+    expect(live.review?.id).toBe(reviewId);
+    expect(live.media?.id).toBe(mediaId);
+    expect(live.questions).toHaveLength(1);
+    expect(live.bundle.qa).toHaveLength(1);
 
     await deactivate(id);
     // The key still resolves from the cache.
@@ -121,6 +146,10 @@ describe("public reads for an inactive shop whose key is still cached", () => {
       aiSummary: null,
       attributes: [],
       topics: [],
+      qa: [],
     });
+    expect(gone.review).toBeNull();
+    expect(gone.media).toBeNull();
+    expect(gone.questions).toEqual([]);
   });
 });

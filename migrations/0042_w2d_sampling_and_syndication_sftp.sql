@@ -4,7 +4,8 @@
 -- FORCE ROW LEVEL SECURITY: both sampling tables are visible only to the transaction whose
 -- `app.tenant_id` names the row's tenant. reviews_app is NOBYPASSRLS (scripts/grant-app-role.sql
 -- refuses to grant otherwise), so with the setting unset every statement sees zero rows.
--- `shop/redact` deletes both tables with the tenant.
+-- `shop/redact` deletes both tables with the tenant, and both cascade from the tenant row like the
+-- tables of 0037 to 0041.
 
 -- 1. Free plan tier ------------------------------------------------------------------------------
 alter table public.tenant_billing_subscription
@@ -20,7 +21,7 @@ alter type public.review_source add value if not exists 'sampling';
 -- 3. Sampling campaigns --------------------------------------------------------------------------
 create table public.sampling_campaign (
   id uuid primary key,
-  tenant_id uuid not null references public.tenant (id),
+  tenant_id uuid not null references public.tenant (id) on delete cascade,
   name text not null check (length(name) between 1 and 120),
   product_ids text[] not null check (cardinality(product_ids) between 1 and 50),
   -- Shown in the invitation email and on the review form, linted for neutrality. Every review
@@ -44,7 +45,7 @@ create index sampling_campaign_tenant_created
 -- the row is deleted 365 days after enrollment.
 create table public.sampling_recipient (
   id uuid primary key,
-  tenant_id uuid not null references public.tenant (id),
+  tenant_id uuid not null references public.tenant (id) on delete cascade,
   campaign_id uuid not null,
   product_id text not null check (length(product_id) between 1 and 255),
   email_enc text,
@@ -338,7 +339,80 @@ $$;
 
 revoke all on function public.fetch_shared_product_reviews(uuid, text, int, int) from public;
 
--- 7. Grants ---------------------------------------------------------------------------------------
+-- 7. Published questions of an active tenant only --------------------------------------------------
+-- The public key cache keeps a shop's tenant id for up to 60 seconds after an uninstall or a
+-- shop/redact. The 0029 body read the questions anyway. It now returns no row unless the tenant is
+-- installed and not being redacted, checked in the same statement like every other public read.
+-- SECURITY INVOKER as before: it runs as reviews_app under FORCE row level security, so only the
+-- added predicate changes. Signature, return type, settings and grants are the same as in 0029,
+-- and `create or replace` keeps the grants.
+create or replace function public.fetch_published_questions(
+  p_tenant_id uuid,
+  p_product_id text,
+  p_limit int,
+  p_offset int
+)
+returns table (
+  id uuid,
+  "productId" text,
+  body text,
+  "authorDisplayName" text,
+  state text,
+  "submittedAt" timestamptz,
+  "publishedAt" timestamptz,
+  answers jsonb
+)
+language plpgsql
+volatile
+security invoker
+set search_path = pg_catalog, public, pg_temp
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+begin
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
+  return query
+  select q.id, q.product_id, q.body, q.author_display_name, q.state::text, q.submitted_at,
+    q.published_at,
+    (select coalesce(
+       jsonb_agg(
+         jsonb_build_object(
+           'id', a.id, 'authorKind', a.author_kind, 'authorDisplayName', a.author_display_name,
+           'body', a.body, 'createdAt', a.created_at
+         )
+         order by a.created_at, a.id
+       ),
+       '[]'::jsonb
+     )
+     from (
+       select a2.id, a2.author_kind, a2.author_display_name, a2.body, a2.created_at
+       from public.product_answer a2
+       where a2.tenant_id = q.tenant_id and a2.question_id = q.id and a2.state = 'published'
+       order by a2.created_at, a2.id
+       limit 50
+     ) a)
+  from public.product_question q
+  where q.tenant_id = p_tenant_id and q.product_id = p_product_id and q.state = 'published'
+    and exists (
+      select 1 from public.tenant t
+      where t.id = p_tenant_id
+        and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+    )
+  order by q.submitted_at desc, q.id
+  limit p_limit offset p_offset;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
+end;
+$$;
+
+-- 8. Grants ---------------------------------------------------------------------------------------
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'reviews_app') then

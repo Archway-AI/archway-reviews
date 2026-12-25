@@ -183,19 +183,42 @@ export async function lockAttributionRollups(db: Query, tenantId: string): Promi
   );
 }
 
+/** The tenant's rollup watermark, or null before its first complete refresh. */
+export async function readRollupWatermark(db: Query, tenantId: string): Promise<Date | null> {
+  const { rows } = await db.query<{ watermark: Date }>(
+    "select watermark_at as watermark from attribution_rollup_state where tenant_id = $1",
+    [tenantId],
+  );
+  return rows[0]?.watermark ?? null;
+}
+
+export async function saveRollupWatermark(
+  db: Query,
+  tenantId: string,
+  watermarkAt: Date,
+): Promise<void> {
+  await db.query(
+    `insert into attribution_rollup_state (tenant_id, watermark_at) values ($1, $2)
+     on conflict (tenant_id) do update set watermark_at = excluded.watermark_at, updated_at = now()`,
+    [tenantId, watermarkAt],
+  );
+}
+
 /**
- * The UTC days whose raw rows changed after that day's own rollup, newest first, at most `limit`.
- * A day is touched when an event row of that day was received, or an order placed that day was
- * attributed, after the day's `refreshed_at` less `overlapMs`, or when the day has no rollup row.
- * Each day keeps its own watermark: a targeted recount of one day (`removeAttributedOrders`), or
- * a call that stops at `limit`, never marks another day as rolled up. Only rows received or
- * attributed after `since` are read.
+ * The UTC days to recount, newest first, at most `limit`. Only rows received or attributed after
+ * `since` are read. A day is touched when it has no rollup row, when a row was stamped after the
+ * day's `refreshed_at`, or once more for late commits: a row stamped in the `overlapMs` before
+ * `refreshed_at` may have committed after that recount, so the day is recounted on the first
+ * pass at least `overlapMs` later. Each day keeps its own `refreshed_at`: a targeted recount of
+ * one day (`removeAttributedOrders`), or a call that stops at `limit`, never marks another day as
+ * rolled up.
  */
 export async function readTouchedRollupDays(
   db: Query,
   input: {
     readonly tenantId: string;
     readonly since: Date;
+    readonly now: Date;
     readonly overlapMs: number;
     readonly limit: number;
   },
@@ -217,10 +240,12 @@ export async function readTouchedRollupDays(
      left join review_attribution_daily_rollup r on r.tenant_id = $1 and r.day = c.day
      group by c.day, r.refreshed_at
      having r.refreshed_at is null
-       or max(c.changed_at) > r.refreshed_at - make_interval(secs => $3::float8 / 1000)
+       or max(c.changed_at) > r.refreshed_at
+       or (max(c.changed_at) > r.refreshed_at - make_interval(secs => $3::float8 / 1000)
+         and $5::timestamptz >= r.refreshed_at + make_interval(secs => $3::float8 / 1000))
      order by c.day desc
      limit $4`,
-    [input.tenantId, input.since, input.overlapMs, input.limit],
+    [input.tenantId, input.since, input.overlapMs, input.limit, input.now],
   );
   return rows.map((row) => row.day);
 }

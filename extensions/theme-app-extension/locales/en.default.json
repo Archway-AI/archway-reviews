@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} out of {{ scale }} stars",
     "no_reviews": "No reviews yet"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Reviews",
+      "questions": "Questions & Answers",
+      "write_review": "Write a review",
+      "ask_question": "Ask a question",
+      "verified_buyer": "Verified Buyer",
+      "helpful": "Helpful?",
+      "report": "Report",
+      "show_original": "Show original",
+      "translate": "Show translation",
+      "ai_topics": "AI-suggested topics:",
+      "ai_summary": "AI review summary",
+      "show_more": "Show more reviews",
+      "search_placeholder": "Search reviews",
+      "with_media": "With photos & video",
+      "verified_only": "Verified buyers",
+      "free_product": "Incentivized Review",
+      "store_response": "Response from the store",
+      "no_reviews": "No reviews yet"
+    }
   }
 }

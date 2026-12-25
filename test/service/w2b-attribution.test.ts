@@ -649,6 +649,7 @@ describe("rollups and summary", () => {
     });
 
     // An order placed on day 1 that arrives today refreshes day 1 again.
+    w.clock.advance(MINUTE);
     await attribution.recordOrder(
       tenant.id,
       order(4, [{ product: "2", price: "4.00" }], { session: SESSION_C, createdAt: dayOne }),
@@ -706,6 +707,154 @@ describe("rollups and summary", () => {
       interactingSessions: 2,
       influencedOrders: 1,
       influencedRevenueCents: 700,
+    });
+  });
+
+  describe("per-tenant rollup watermark", () => {
+    async function watermark(tenantId: string): Promise<Date | null> {
+      const { rows } = await w.pool.query<{ watermark: Date }>(
+        "select watermark_at as watermark from attribution_rollup_state where tenant_id = $1",
+        [tenantId],
+      );
+      return rows[0]?.watermark ?? null;
+    }
+
+    async function rollupDays(tenantId: string) {
+      const { rows } = await w.pool.query<{
+        day: string;
+        refreshedAt: Date;
+        influencedOrders: number;
+        interactingSessions: number;
+      }>(
+        `select day::text as day, refreshed_at as "refreshedAt",
+           influenced_orders as "influencedOrders", interacting_sessions as "interactingSessions"
+         from review_attribution_daily_rollup where tenant_id = $1 order by day`,
+        [tenantId],
+      );
+      return rows;
+    }
+
+    it("stores the watermark on the first pass, and the next pass refreshes no day", async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+      expect(await watermark(tenant.id)).toBeNull();
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      const stored = await watermark(tenant.id);
+      expect(stored).not.toBeNull();
+      expect(stored!.getTime()).toBeLessThanOrEqual(w.clock.now().getTime());
+
+      // A row stamped before the watermark is never read again. The old pass rescanned 40 days
+      // on every tick and would have rolled this day up.
+      await w.pool.query(
+        `insert into review_engagement_event
+           (tenant_id, day, session_token_hash, product_id, kind, event_count, first_at, last_at,
+            received_at)
+         values ($1, '2026-11-20', repeat('a', 64), '1', 'widget_viewed', 1, $2, $2, $2)`,
+        [tenant.id, new Date("2026-11-20T12:00:00.000Z")],
+      );
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
+      w.clock.advance(MINUTE);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
+      expect((await rollupDays(tenant.id)).map((row) => row.day)).toEqual(["2026-12-10"]);
+    });
+
+    it("refreshes only the day of a new event or a new attributed order", async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+      const placedOnDayOne = w.clock.now();
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      // Once its 5 minutes pass, a day is read once more for late commits, then never again.
+      w.clock.advance(10 * MINUTE);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
+
+      w.clock.advance(2 * DAY);
+      await engage(attribution, tenant.id, SESSION_B, [["qa_viewed", "1"]]);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      const [dayOne] = await rollupDays(tenant.id);
+
+      // An order placed on day one arrives now: only day one is recounted.
+      w.clock.advance(MINUTE);
+      await attribution.recordOrder(
+        tenant.id,
+        order(950, [{ product: "1", price: "9.00" }], {
+          session: SESSION_A,
+          createdAt: placedOnDayOne,
+        }),
+      );
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      const days = await rollupDays(tenant.id);
+      expect(days.map((row) => [row.day, row.influencedOrders])).toEqual([
+        ["2026-12-10", 1],
+        ["2026-12-12", 0],
+      ]);
+      expect(days[0]!.refreshedAt.getTime()).toBeGreaterThan(dayOne!.refreshedAt.getTime());
+    });
+
+    it("recounts a cancelled order's older day at once and leaves the watermark alone", async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+      await attribution.recordOrder(
+        tenant.id,
+        order(960, [{ product: "1", price: "10.00" }], { session: SESSION_A }),
+      );
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      w.clock.advance(10 * MINUTE);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+
+      w.clock.advance(3 * DAY);
+      await engage(attribution, tenant.id, SESSION_B, [["filter_used", "1"]]);
+      await attribution.recordOrder(
+        tenant.id,
+        order(961, [{ product: "1", price: "7.00" }], { session: SESSION_B }),
+      );
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      const before = await watermark(tenant.id);
+
+      w.clock.advance(60 * MINUTE);
+      await engage(attribution, tenant.id, SESSION_C, [["media_opened", "1"]]);
+      expect(await attribution.removeOrders(tenant.id, ["960"])).toEqual({ removed: 1 });
+      expect(await watermark(tenant.id)).toEqual(before);
+      expect((await rollupDays(tenant.id)).map((row) => [row.day, row.influencedOrders])).toEqual([
+        ["2026-12-10", 0],
+        ["2026-12-13", 1],
+      ]);
+
+      // Today's new engagement is still rolled up; the recounted older day is not read again.
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+      expect(
+        (await rollupDays(tenant.id)).map((row) => [row.day, row.interactingSessions]),
+      ).toEqual([
+        ["2026-12-10", 1],
+        ["2026-12-13", 2],
+      ]);
+    });
+
+    it("keeps the watermark while a capped pass leaves a backlog, then advances it", async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      // A worker outage: orders placed on 60 different days, each attributed within 30 days.
+      await w.pool.query(
+        `insert into review_attributed_order
+           (tenant_id, order_id, ordered_at, matched_by, influenced, influenced_revenue_cents,
+            currency_code, product_ids, attributed_at)
+         select $1, 'backlog-' || k, placed, 'session_attribute', true, 100, 'USD', '{1}',
+           least($2::timestamptz - interval '1 hour', placed + interval '25 days')
+         from generate_series(0, 59) as k,
+           lateral (select $2::timestamptz - make_interval(days => k) as placed) p`,
+        [tenant.id, w.clock.now()],
+      );
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 45 });
+      expect(await watermark(tenant.id)).toBeNull();
+      w.clock.advance(MINUTE);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 15 });
+      expect(await watermark(tenant.id)).not.toBeNull();
+      expect(await rollupDays(tenant.id)).toHaveLength(60);
+      w.clock.advance(MINUTE);
+      expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
     });
   });
 

@@ -112,7 +112,7 @@ export async function publishedReviewWithExtras(
      from review r
      ${JOIN_REVISION}
      ${LATERAL_EXTRAS}
-     where r.tenant_id = $1 and r.state = 'published' and r.id = $2`,
+     where r.tenant_id = $1 and r.state = 'published' and r.id = $2 and ${activeTenant("$1")}`,
     [tenantId, reviewId],
   );
   return rows[0];
@@ -477,7 +477,8 @@ export interface PublishedMediaBlobRef {
 
 /**
  * Resolves a single published media item belonging to a published review of `tenantId`.
- * Returns `undefined` for pending, rejected, erased, missing, or cross-tenant media.
+ * Returns `undefined` for pending, rejected, erased, missing, or cross-tenant media, and for a
+ * tenant that is uninstalled or being redacted.
  */
 export async function publishedMediaItem(
   db: Pick<Db, "query">,
@@ -489,7 +490,8 @@ export async function publishedMediaItem(
      from review_media m
      join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
      left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
-     where m.tenant_id = $1 and m.id = $2 and m.status = 'published' and r.state = 'published'`,
+     where m.tenant_id = $1 and m.id = $2 and m.status = 'published' and r.state = 'published'
+       and ${activeTenant("$1")}`,
     [tenantId, mediaId],
   );
   return rows[0];

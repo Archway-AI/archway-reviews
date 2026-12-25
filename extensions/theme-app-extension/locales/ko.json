@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ scale }}점 만점에 {{ rating }}점",
     "no_reviews": "아직 리뷰가 없습니다"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "리뷰",
+      "questions": "질문과 답변",
+      "write_review": "리뷰 작성",
+      "ask_question": "질문하기",
+      "verified_buyer": "구매 인증",
+      "helpful": "도움이 되었나요?",
+      "report": "신고",
+      "show_original": "원문 보기",
+      "translate": "번역 보기",
+      "ai_topics": "AI 추천 주제:",
+      "ai_summary": "AI 리뷰 요약",
+      "show_more": "리뷰 더 보기",
+      "search_placeholder": "리뷰 검색",
+      "with_media": "사진 및 동영상 포함",
+      "verified_only": "구매 인증 고객만",
+      "free_product": "혜택을 받고 작성한 리뷰",
+      "store_response": "스토어 답변",
+      "no_reviews": "아직 리뷰가 없습니다"
+    }
   }
 }

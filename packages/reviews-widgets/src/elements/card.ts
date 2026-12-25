@@ -4,6 +4,7 @@
 
 import { REPORT_REASONS } from "./api.ts";
 import { formatDate, h, icon, ICONS, langDir, languageName, safeUrl, stars } from "./dom.ts";
+import { t } from "./i18n.ts";
 import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./types.ts";
 
 export interface CardActions {
@@ -63,7 +64,7 @@ export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpa
           "span",
           { class: "ar-badge ar-badge-verified", part: "badge badge-verified" },
           icon(ICONS.check, 12),
-          "Verified Buyer",
+          t("verified_buyer", "Verified Buyer"),
         )
       : null,
     review.insiderLabel
@@ -77,7 +78,7 @@ export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpa
       ? h(
           "span",
           { class: "ar-badge ar-badge-incentive", part: "badge badge-incentive" },
-          review.incentiveText ?? "Incentivized Review",
+          review.incentiveText ?? t("free_product", "Incentivized Review"),
         )
       : null,
   );
@@ -177,7 +178,7 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
   return h(
     "span",
     { role: "group", "aria-label": "Was this review helpful?" },
-    "Helpful?",
+    t("helpful", "Helpful?"),
     " ",
     up,
     " ",
@@ -218,7 +219,11 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
     select.focus();
   };
   wrap.append(
-    h("button", { type: "button", class: "ar-link", part: "report", onClick: open }, "Report"),
+    h(
+      "button",
+      { type: "button", class: "ar-link", part: "report", onClick: open },
+      t("report", "Report"),
+    ),
   );
   return wrap;
 }
@@ -231,8 +236,8 @@ function reviewText(review: Review): Node[] {
   const title = h("h3", { class: "ar-card-title", part: "review-title" }, review.title);
   const body = h("p", { class: "ar-card-body", part: "review-body" }, review.body);
   title.hidden = !review.title;
-  const t = review.translation;
-  if (!t) return review.title ? [title, body] : [body];
+  const tr = review.translation;
+  if (!tr) return review.title ? [title, body] : [body];
   let original = false;
   const toggle = h("button", {
     type: "button",
@@ -241,17 +246,19 @@ function reviewText(review: Review): Node[] {
     "aria-pressed": "false",
   });
   const paint = () => {
-    const text = original ? t : review;
+    const text = original ? tr : review;
     title.textContent = text.title;
     title.hidden = !text.title;
     body.textContent = text.body;
     for (const el of [title, body]) {
-      for (const [name, value] of Object.entries(langDir(t.from))) {
+      for (const [name, value] of Object.entries(langDir(tr.from))) {
         if (original) el.setAttribute(name, value);
         else el.removeAttribute(name);
       }
     }
-    toggle.textContent = original ? "Show translation" : "Show original";
+    toggle.textContent = original
+      ? t("translate", "Show translation")
+      : t("show_original", "Show original");
     toggle.setAttribute("aria-pressed", String(original));
   };
   toggle.addEventListener("click", () => {
@@ -263,7 +270,7 @@ function reviewText(review: Review): Node[] {
     h(
       "p",
       { class: "ar-card-tl", part: "translation-note" },
-      `Translated from ${languageName(t.from)} by AI`,
+      `Translated from ${languageName(tr.from)} by AI`,
       toggle,
     ),
     title,
@@ -320,7 +327,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       h(
         "blockquote",
         { class: "ar-reply", part: "merchant-reply" },
-        h("strong", null, "Response from the store"),
+        h("strong", null, t("store_response", "Response from the store")),
         reply.body,
       ),
     ),

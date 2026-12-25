@@ -286,8 +286,19 @@ export interface FormAnswerStrings {
   readonly chooseUpTo: string;
   /** Shown in the form status when any answer needs attention. */
   readonly summary: string;
+  /**
+   * Keyed by `AnswerErrorCode` (src/domain/custom-questions.ts). `other` covers the codes a form
+   * the page built cannot produce, such as a malformed value.
+   */
   readonly errors: Readonly<
-    Record<"required_answer_missing" | "too_many_selections" | "other", string>
+    Record<
+      | "required_answer_missing"
+      | "invalid_option"
+      | "scale_out_of_range"
+      | "too_many_selections"
+      | "other",
+      string
+    >
   >;
 }
 
@@ -296,6 +307,8 @@ export const FORM_ANSWERS_EN: FormAnswerStrings = {
   summary: "Please check your answers to the questions.",
   errors: {
     required_answer_missing: "Please answer this question.",
+    invalid_option: "Choose one of the options shown.",
+    scale_out_of_range: "Choose a value from 1 to 5.",
     too_many_selections: "Choose fewer options.",
     other: "Please check this answer.",
   },
@@ -359,8 +372,8 @@ export interface FormStrings {
   readonly allDone: string;
   readonly client: FormClientStrings;
   readonly unsubscribe: FormUnsubscribeStrings;
-  /** Custom-question messages; English is used when a locale has none. */
-  readonly answers?: FormAnswerStrings;
+  /** Custom-question messages. */
+  readonly answers: FormAnswerStrings;
 }
 
 export interface EmailStrings {
@@ -385,7 +398,212 @@ export interface EmailStrings {
   readonly starTitle: string;
 }
 
+const FORM_ANSWERS_ES: FormAnswerStrings = {
+  chooseUpTo: "Elige hasta {count}.",
+  summary: "Revisa tus respuestas a las preguntas.",
+  errors: {
+    required_answer_missing: "Responde a esta pregunta.",
+    invalid_option: "Elige una de las opciones que se muestran.",
+    scale_out_of_range: "Elige un valor del 1 al 5.",
+    too_many_selections: "Elige menos opciones.",
+    other: "Revisa esta respuesta.",
+  },
+};
+
+const FORM_ANSWERS_FR: FormAnswerStrings = {
+  chooseUpTo: "Choisissez-en {count} au maximum.",
+  summary: "Veuillez vérifier vos réponses aux questions.",
+  errors: {
+    required_answer_missing: "Veuillez répondre à cette question.",
+    invalid_option: "Choisissez l'une des options proposées.",
+    scale_out_of_range: "Choisissez une valeur entre 1 et 5.",
+    too_many_selections: "Choisissez moins d'options.",
+    other: "Veuillez vérifier cette réponse.",
+  },
+};
+
+const FORM_ANSWERS_DE: FormAnswerStrings = {
+  chooseUpTo: "Wählen Sie bis zu {count} aus.",
+  summary: "Bitte prüfen Sie Ihre Antworten auf die Fragen.",
+  errors: {
+    required_answer_missing: "Bitte beantworten Sie diese Frage.",
+    invalid_option: "Wählen Sie eine der angezeigten Optionen.",
+    scale_out_of_range: "Wählen Sie einen Wert von 1 bis 5.",
+    too_many_selections: "Wählen Sie weniger Optionen aus.",
+    other: "Bitte prüfen Sie diese Antwort.",
+  },
+};
+
+const FORM_ANSWERS_IT: FormAnswerStrings = {
+  chooseUpTo: "Scegli fino a {count} opzioni.",
+  summary: "Controlla le risposte alle domande.",
+  errors: {
+    required_answer_missing: "Rispondi a questa domanda.",
+    invalid_option: "Scegli una delle opzioni mostrate.",
+    scale_out_of_range: "Scegli un valore da 1 a 5.",
+    too_many_selections: "Scegli meno opzioni.",
+    other: "Controlla questa risposta.",
+  },
+};
+
+const FORM_ANSWERS_PT: FormAnswerStrings = {
+  chooseUpTo: "Escolha até {count}.",
+  summary: "Confira suas respostas às perguntas.",
+  errors: {
+    required_answer_missing: "Responda a esta pergunta.",
+    invalid_option: "Escolha uma das opções mostradas.",
+    scale_out_of_range: "Escolha um valor de 1 a 5.",
+    too_many_selections: "Escolha menos opções.",
+    other: "Confira esta resposta.",
+  },
+};
+
+const FORM_ANSWERS_NL: FormAnswerStrings = {
+  chooseUpTo: "Kies er maximaal {count}.",
+  summary: "Controleer je antwoorden op de vragen.",
+  errors: {
+    required_answer_missing: "Beantwoord deze vraag.",
+    invalid_option: "Kies een van de getoonde opties.",
+    scale_out_of_range: "Kies een waarde van 1 tot en met 5.",
+    too_many_selections: "Kies minder opties.",
+    other: "Controleer dit antwoord.",
+  },
+};
+
+const FORM_ANSWERS_SV: FormAnswerStrings = {
+  chooseUpTo: "Välj upp till {count}.",
+  summary: "Kontrollera dina svar på frågorna.",
+  errors: {
+    required_answer_missing: "Svara på den här frågan.",
+    invalid_option: "Välj ett av de visade alternativen.",
+    scale_out_of_range: "Välj ett värde från 1 till 5.",
+    too_many_selections: "Välj färre alternativ.",
+    other: "Kontrollera det här svaret.",
+  },
+};
+
+const FORM_ANSWERS_DA: FormAnswerStrings = {
+  chooseUpTo: "Vælg op til {count}.",
+  summary: "Tjek dine svar på spørgsmålene.",
+  errors: {
+    required_answer_missing: "Besvar dette spørgsmål.",
+    invalid_option: "Vælg en af de viste muligheder.",
+    scale_out_of_range: "Vælg en værdi fra 1 til 5.",
+    too_many_selections: "Vælg færre muligheder.",
+    other: "Tjek dette svar.",
+  },
+};
+
+const FORM_ANSWERS_NO: FormAnswerStrings = {
+  chooseUpTo: "Velg opptil {count}.",
+  summary: "Sjekk svarene dine på spørsmålene.",
+  errors: {
+    required_answer_missing: "Svar på dette spørsmålet.",
+    invalid_option: "Velg et av alternativene som vises.",
+    scale_out_of_range: "Velg en verdi fra 1 til 5.",
+    too_many_selections: "Velg færre alternativer.",
+    other: "Sjekk dette svaret.",
+  },
+};
+
+const FORM_ANSWERS_FI: FormAnswerStrings = {
+  chooseUpTo: "Valitse enintään {count}.",
+  summary: "Tarkista vastauksesi kysymyksiin.",
+  errors: {
+    required_answer_missing: "Vastaa tähän kysymykseen.",
+    invalid_option: "Valitse jokin näytetyistä vaihtoehdoista.",
+    scale_out_of_range: "Valitse arvo väliltä 1–5.",
+    too_many_selections: "Valitse vähemmän vaihtoehtoja.",
+    other: "Tarkista tämä vastaus.",
+  },
+};
+
+const FORM_ANSWERS_PL: FormAnswerStrings = {
+  chooseUpTo: "Wybierz maksymalnie {count}.",
+  summary: "Sprawdź odpowiedzi na pytania.",
+  errors: {
+    required_answer_missing: "Odpowiedz na to pytanie.",
+    invalid_option: "Wybierz jedną z pokazanych opcji.",
+    scale_out_of_range: "Wybierz wartość od 1 do 5.",
+    too_many_selections: "Wybierz mniej opcji.",
+    other: "Sprawdź tę odpowiedź.",
+  },
+};
+
+const FORM_ANSWERS_JA: FormAnswerStrings = {
+  chooseUpTo: "{count}個まで選択してください。",
+  summary: "質問への回答をご確認ください。",
+  errors: {
+    required_answer_missing: "この質問に回答してください。",
+    invalid_option: "表示されている選択肢から選んでください。",
+    scale_out_of_range: "1〜5の値を選んでください。",
+    too_many_selections: "選択肢を減らしてください。",
+    other: "この回答をご確認ください。",
+  },
+};
+
+const FORM_ANSWERS_KO: FormAnswerStrings = {
+  chooseUpTo: "최대 {count}개까지 선택해 주세요.",
+  summary: "질문에 대한 답변을 확인해 주세요.",
+  errors: {
+    required_answer_missing: "이 질문에 답해 주세요.",
+    invalid_option: "표시된 선택지 중에서 골라 주세요.",
+    scale_out_of_range: "1에서 5 사이의 값을 선택해 주세요.",
+    too_many_selections: "선택지를 줄여 주세요.",
+    other: "이 답변을 확인해 주세요.",
+  },
+};
+
+const FORM_ANSWERS_ZH: FormAnswerStrings = {
+  chooseUpTo: "最多选择 {count} 项。",
+  summary: "请检查您对问题的回答。",
+  errors: {
+    required_answer_missing: "请回答此问题。",
+    invalid_option: "请从显示的选项中选择。",
+    scale_out_of_range: "请选择 1 到 5 之间的值。",
+    too_many_selections: "请减少所选选项。",
+    other: "请检查此回答。",
+  },
+};
+
+const FORM_ANSWERS_AR: FormAnswerStrings = {
+  chooseUpTo: "اختر حتى {count}.",
+  summary: "يرجى التحقق من إجاباتك عن الأسئلة.",
+  errors: {
+    required_answer_missing: "يرجى الإجابة عن هذا السؤال.",
+    invalid_option: "اختر أحد الخيارات المعروضة.",
+    scale_out_of_range: "اختر قيمة من 1 إلى 5.",
+    too_many_selections: "اختر خيارات أقل.",
+    other: "يرجى التحقق من هذه الإجابة.",
+  },
+};
+
+const FORM_ANSWERS_HE: FormAnswerStrings = {
+  chooseUpTo: "בחרו עד {count}.",
+  summary: "בדקו את התשובות שלכם לשאלות.",
+  errors: {
+    required_answer_missing: "ענו על השאלה הזו.",
+    invalid_option: "בחרו אחת מהאפשרויות המוצגות.",
+    scale_out_of_range: "בחרו ערך בין 1 ל־5.",
+    too_many_selections: "בחרו פחות אפשרויות.",
+    other: "בדקו את התשובה הזו.",
+  },
+};
+
+const FORM_ANSWERS_TR: FormAnswerStrings = {
+  chooseUpTo: "En fazla {count} seçenek seçin.",
+  summary: "Lütfen sorulara verdiğiniz yanıtları kontrol edin.",
+  errors: {
+    required_answer_missing: "Lütfen bu soruyu yanıtlayın.",
+    invalid_option: "Gösterilen seçeneklerden birini seçin.",
+    scale_out_of_range: "1 ile 5 arasında bir değer seçin.",
+    too_many_selections: "Daha az seçenek seçin.",
+    other: "Lütfen bu yanıtı kontrol edin.",
+  },
+};
+
 const FORM_EN: FormStrings = {
+  answers: FORM_ANSWERS_EN,
   pageTitleWithStore: "Review your order from {store}",
   pageTitle: "Review your order",
   logoAlt: "Store logo",
@@ -504,6 +722,7 @@ const EMAIL_EN: EmailStrings = {
 };
 
 const FORM_ES: FormStrings = {
+  answers: FORM_ANSWERS_ES,
   pageTitleWithStore: "Valora tu pedido de {store}",
   pageTitle: "Valora tu pedido",
   logoAlt: "Logotipo de la tienda",
@@ -624,6 +843,7 @@ const EMAIL_ES: EmailStrings = {
 };
 
 const FORM_FR: FormStrings = {
+  answers: FORM_ANSWERS_FR,
   pageTitleWithStore: "Donnez votre avis sur votre commande chez {store}",
   pageTitle: "Donnez votre avis sur votre commande",
   logoAlt: "Logo de la boutique",
@@ -746,6 +966,7 @@ const EMAIL_FR: EmailStrings = {
 };
 
 const FORM_IT: FormStrings = {
+  answers: FORM_ANSWERS_IT,
   pageTitleWithStore: "Recensisci il tuo ordine da {store}",
   pageTitle: "Recensisci il tuo ordine",
   logoAlt: "Logo del negozio",
@@ -868,6 +1089,7 @@ const EMAIL_IT: EmailStrings = {
 };
 
 const FORM_SV: FormStrings = {
+  answers: FORM_ANSWERS_SV,
   pageTitleWithStore: "Recensera din beställning från {store}",
   pageTitle: "Recensera din beställning",
   logoAlt: "Butikens logotyp",
@@ -991,6 +1213,7 @@ const EMAIL_SV: EmailStrings = {
 };
 
 const FORM_DA: FormStrings = {
+  answers: FORM_ANSWERS_DA,
   pageTitleWithStore: "Anmeld din ordre fra {store}",
   pageTitle: "Anmeld din ordre",
   logoAlt: "Butikkens logo",
@@ -1112,6 +1335,7 @@ const EMAIL_DA: EmailStrings = {
 };
 
 const FORM_NO: FormStrings = {
+  answers: FORM_ANSWERS_NO,
   pageTitleWithStore: "Vurder bestillingen din fra {store}",
   pageTitle: "Vurder bestillingen din",
   logoAlt: "Butikkens logo",
@@ -1233,6 +1457,7 @@ const EMAIL_NO: EmailStrings = {
 };
 
 const FORM_JA: FormStrings = {
+  answers: FORM_ANSWERS_JA,
   pageTitleWithStore: "{store}でのご注文をレビュー",
   pageTitle: "ご注文のレビュー",
   logoAlt: "ストアのロゴ",
@@ -1339,6 +1564,7 @@ const EMAIL_JA: EmailStrings = {
 };
 
 const FORM_KO: FormStrings = {
+  answers: FORM_ANSWERS_KO,
   pageTitleWithStore: "{store} 주문 상품 리뷰",
   pageTitle: "주문 상품 리뷰",
   logoAlt: "스토어 로고",
@@ -1445,6 +1671,7 @@ const EMAIL_KO: EmailStrings = {
 };
 
 const FORM_ZH: FormStrings = {
+  answers: FORM_ANSWERS_ZH,
   pageTitleWithStore: "评价您在{store}的订单",
   pageTitle: "评价您的订单",
   logoAlt: "店铺标志",
@@ -1550,6 +1777,7 @@ const EMAIL_ZH: EmailStrings = {
 };
 
 const FORM_DE: FormStrings = {
+  answers: FORM_ANSWERS_DE,
   pageTitleWithStore: "Bewerten Sie Ihre Bestellung bei {store}",
   pageTitle: "Bewerten Sie Ihre Bestellung",
   logoAlt: "Shop-Logo",
@@ -1675,6 +1903,7 @@ const EMAIL_DE: EmailStrings = {
 };
 
 const FORM_NL: FormStrings = {
+  answers: FORM_ANSWERS_NL,
   pageTitleWithStore: "Beoordeel je bestelling bij {store}",
   pageTitle: "Beoordeel je bestelling",
   logoAlt: "Logo van de winkel",
@@ -1797,6 +2026,7 @@ const EMAIL_NL: EmailStrings = {
 };
 
 const FORM_PT: FormStrings = {
+  answers: FORM_ANSWERS_PT,
   pageTitleWithStore: "Avalie seu pedido em {store}",
   pageTitle: "Avalie seu pedido",
   logoAlt: "Logo da loja",
@@ -1917,6 +2147,7 @@ const EMAIL_PT: EmailStrings = {
 };
 
 const FORM_AR: FormStrings = {
+  answers: FORM_ANSWERS_AR,
   pageTitleWithStore: "قيّم طلبك من {store}",
   pageTitle: "قيّم طلبك",
   logoAlt: "شعار المتجر",
@@ -2057,6 +2288,7 @@ const EMAIL_AR: EmailStrings = {
 };
 
 const FORM_HE: FormStrings = {
+  answers: FORM_ANSWERS_HE,
   pageTitleWithStore: "חוות דעת על ההזמנה שלכם מ-{store}",
   pageTitle: "חוות דעת על ההזמנה שלכם",
   logoAlt: "לוגו החנות",
@@ -2183,6 +2415,7 @@ const EMAIL_HE: EmailStrings = {
 };
 
 const FORM_FI: FormStrings = {
+  answers: FORM_ANSWERS_FI,
   pageTitleWithStore: "Arvioi tilauksesi kaupasta {store}",
   pageTitle: "Arvioi tilauksesi",
   logoAlt: "Kaupan logo",
@@ -2304,6 +2537,7 @@ const EMAIL_FI: EmailStrings = {
 };
 
 const FORM_PL: FormStrings = {
+  answers: FORM_ANSWERS_PL,
   pageTitleWithStore: "Oceń zamówienie ze sklepu {store}",
   pageTitle: "Oceń zamówienie",
   logoAlt: "Logo sklepu",
@@ -2437,6 +2671,7 @@ const EMAIL_PL: EmailStrings = {
 };
 
 const FORM_TR: FormStrings = {
+  answers: FORM_ANSWERS_TR,
   pageTitleWithStore: "{store} siparişinizi değerlendirin",
   pageTitle: "Siparişinizi değerlendirin",
   logoAlt: "Mağaza logosu",

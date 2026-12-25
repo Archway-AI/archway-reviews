@@ -47,6 +47,15 @@ describe("widgets bundle", () => {
     expect(text("examples/widgets-showcase.html")).toContain("Your rating (required)");
   });
 
+  it("reads theme strings in the storefront script and the forms chunk, without the key list", () => {
+    const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
+    const forms = text("packages/reviews-widgets/dist/archway-reviews-forms.js");
+    expect(iife).toContain("script[data-archway-i18n]");
+    expect(forms).toContain("script[data-archway-i18n]");
+    // I18N_KEYS is for tests and the theme check; `t()` never needs it at runtime.
+    expect(iife).not.toContain('"search_placeholder","with_media"');
+  });
+
   it("uses open shadow roots and never writes markup through innerHTML", () => {
     const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
     expect(iife).toMatch(/attachShadow\(\{mode:"open"\}\)/);

@@ -3,6 +3,7 @@
 
 import type { ReviewsApi } from "./api.ts";
 import { h } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
 
 /** The API refuses a shorter question (src/domain/qa-and-ai.ts). */
@@ -35,7 +36,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
   const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, "Submit question");
   const form = h(
     "form",
-    { class: "ar-ask", novalidate: true, "aria-label": "Ask a question" },
+    { class: "ar-ask", novalidate: true, "aria-label": t("ask_question", "Ask a question") },
     h("style", null, FORM_CSS),
     questionField.el,
     field("Name (optional)", name).el,

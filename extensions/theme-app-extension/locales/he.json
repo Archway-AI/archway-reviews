@@ -61,5 +61,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} מתוך {{ scale }} כוכבים",
     "no_reviews": "אין ביקורות עדיין"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "ביקורות",
+      "questions": "שאלות ותשובות",
+      "write_review": "כתיבת ביקורת",
+      "ask_question": "שאילת שאלה",
+      "verified_buyer": "קונה מאומת",
+      "helpful": "מועיל?",
+      "report": "דיווח",
+      "show_original": "הצגת המקור",
+      "translate": "הצגת התרגום",
+      "ai_topics": "נושאים שהוצעו על ידי בינה מלאכותית:",
+      "ai_summary": "סיכום ביקורות באמצעות בינה מלאכותית",
+      "show_more": "הצגת ביקורות נוספות",
+      "search_placeholder": "חיפוש בביקורות",
+      "with_media": "עם תמונות וסרטונים",
+      "verified_only": "קונים מאומתים",
+      "free_product": "ביקורת בתמורה להטבה",
+      "store_response": "תגובת החנות",
+      "no_reviews": "אין ביקורות עדיין"
+    }
   }
 }

@@ -24,6 +24,7 @@
   label="{{ tab_label | escape }}"
   theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
   star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  locale="{{ request.locale.iso_code | escape }}"
   {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
 ></archway-floating-tab>
 {%- if request.design_mode -%}

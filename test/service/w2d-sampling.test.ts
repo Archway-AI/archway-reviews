@@ -539,9 +539,41 @@ describe("sampling on a tenant that is not active", () => {
       expect(reviews.rows).toHaveLength(0);
     },
   );
+
+  it.each(["uninstalled", "redacting"] as const)(
+    "refuses the campaign list, a campaign and its roster when the tenant is %s",
+    async (state) => {
+      const { tenantId, sampling } = await setup();
+      const campaign = await activeCampaign(sampling, tenantId, 1);
+      await enrollAndShip(sampling, tenantId, campaign.id, ["listed@example.com"]);
+      expect(await sampling.listCampaigns(tenantId)).toHaveLength(1);
+      expect((await sampling.getCampaign(tenantId, campaign.id)).id).toBe(campaign.id);
+      expect(await sampling.listRecipients(tenantId, campaign.id)).toHaveLength(1);
+
+      await makeInactive[state](tenantId);
+      const inactive = { code: "illegal_transition", detail: { reason: "tenant_inactive" } };
+      await expect(sampling.listCampaigns(tenantId)).rejects.toMatchObject(inactive);
+      await expect(sampling.getCampaign(tenantId, campaign.id)).rejects.toMatchObject(inactive);
+      await expect(sampling.listRecipients(tenantId, campaign.id)).rejects.toMatchObject(inactive);
+    },
+  );
 });
 
 describe("sampling retention, isolation and erasure", () => {
+  it("cascades both tables from the tenant row, like the other Wave 1 and 2 tables", async () => {
+    const { rows } = await w.pool.query<{ table: string; onDelete: string }>(
+      `select c.conrelid::regclass::text as table, c.confdeltype::text as "onDelete"
+       from pg_constraint c
+       where c.contype = 'f' and c.confrelid = 'public.tenant'::regclass
+         and c.conrelid in ('public.sampling_campaign'::regclass, 'public.sampling_recipient'::regclass)
+       order by 1`,
+    );
+    expect(rows).toEqual([
+      { table: "sampling_campaign", onDelete: "c" },
+      { table: "sampling_recipient", onDelete: "c" },
+    ]);
+  });
+
   it("scrubs the address at 90 days and deletes the row at 365 days", async () => {
     const { tenantId, sampling } = await setup();
     const campaign = await activeCampaign(sampling, tenantId, 1);

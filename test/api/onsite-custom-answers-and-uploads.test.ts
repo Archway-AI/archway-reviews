@@ -338,6 +338,34 @@ describe("on-site and hosted-form custom answers and on-site uploads", () => {
     expect(/<fieldset class="cq" id="cq-lid"[^>]*>/.exec(mug)![0]).not.toContain("hidden");
   });
 
+  it("writes the custom-question hint and error messages in the page language", async () => {
+    const t = await setup("cq-form-locale");
+    const token = await t.mintLink("ord-locale");
+    const html = await (
+      await t.handler(
+        new Request(`${APP}/v1/collect/${token}?productId=prod-shoe&lang=es`, {
+          headers: { accept: "text/html" },
+        }),
+      )
+    ).text();
+    expect(html).toContain('<html lang="es"');
+    expect(html).toContain('<p class="hint" id="cq-uses-max">Elige hasta 2.</p>');
+    expect(html).not.toContain("Choose up to 2.");
+    const i18n = /<script type="application\/json" id="form-i18n">([\s\S]*?)<\/script>/.exec(html);
+    const messages = JSON.parse(i18n![1]!) as {
+      answerSummary: string;
+      answerErrors: Record<string, string>;
+    };
+    expect(messages.answerSummary).toBe("Revisa tus respuestas a las preguntas.");
+    expect(messages.answerErrors).toEqual({
+      required_answer_missing: "Responde a esta pregunta.",
+      invalid_option: "Elige una de las opciones que se muestran.",
+      scale_out_of_range: "Elige un valor del 1 al 5.",
+      too_many_selections: "Elige menos opciones.",
+      other: "Revisa esta respuesta.",
+    });
+  });
+
   it("persists hosted-form answers and refuses a missing required answer without a review", async () => {
     const t = await setup("cq-form-submit");
     const token = await t.mintLink("ord-submit");

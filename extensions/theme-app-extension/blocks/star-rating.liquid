@@ -26,7 +26,7 @@
 {%- assign attr_show_count = 'true' -%}{%- unless block.settings.show_count != false -%}{%- assign attr_show_count = 'false' -%}{%- endunless -%}
 {%- assign attr_show_value = 'true' -%}{%- unless block.settings.show_rating_value != false -%}{%- assign attr_show_value = 'false' -%}{%- endunless -%}
 {%- capture badge_common -%}
-  product-id="{{ product.id | escape }}" hide-empty="{{ hide_empty | escape }}" show-count="{{ attr_show_count | escape }}" show-value="{{ attr_show_value | escape }}" theme="{{ block.settings.theme_mode | default: 'light' | escape }}" star-style="{{ block.settings.star_style | default: 'star' | escape }}" style="display: flex; justify-content: {{ badge_justify | escape }}; text-align: {{ badge_align | escape }};" {{ block.shopify_attributes }}
+  product-id="{{ product.id | escape }}" hide-empty="{{ hide_empty | escape }}" show-count="{{ attr_show_count | escape }}" show-value="{{ attr_show_value | escape }}" theme="{{ block.settings.theme_mode | default: 'light' | escape }}" star-style="{{ block.settings.star_style | default: 'star' | escape }}" locale="{{ request.locale.iso_code | escape }}" style="display: flex; justify-content: {{ badge_justify | escape }}; text-align: {{ badge_align | escape }};" {{ block.shopify_attributes }}
 {%- endcapture -%}
 {% if rating_count > 0 and rating_obj %}
   {%- assign label_scale = rating_obj.scale_max | default: 5 | plus: 0 -%}

@@ -7,6 +7,7 @@ import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { CARD_CSS, moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
 import { h, plural, stars } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
   DEFAULT_DISPLAY,
@@ -301,7 +302,9 @@ export class ArchwayAllReviews extends ArchwayElement {
     shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
     if (replace) {
       shell.list.replaceChildren(
-        ...(cards.length ? cards : [h("p", { class: "ar-empty" }, "No reviews yet.")]),
+        ...(cards.length
+          ? cards
+          : [h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))]),
       );
     } else {
       shell.list.append(...cards);
@@ -329,7 +332,7 @@ export class ArchwayAllReviews extends ArchwayElement {
           this.#requery({ ...this.#query, withMedia: on });
         },
       },
-      "With photos & video",
+      t("with_media", "With photos & video"),
     );
     const select = h(
       "select",
@@ -342,7 +345,11 @@ export class ArchwayAllReviews extends ArchwayElement {
       SORTS.map((s) => h("option", { value: s.value }, s.label)),
     );
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = moreButton("Show more reviews", true, () => void this.#load("more"));
+    const more = moreButton(
+      t("show_more", "Show more reviews"),
+      true,
+      () => void this.#load("more"),
+    );
     const status = h("p", { class: "ar-sr", role: "status" });
     this.#shell = { list, more, status };
     this.mount(

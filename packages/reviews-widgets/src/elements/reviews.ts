@@ -23,6 +23,7 @@ import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { SUMMARY_CSS, appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
 import { CARD_CSS, mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa, QA_CSS } from "./qa.ts";
 import {
@@ -166,7 +167,7 @@ const pills = (items: readonly string[]) =>
     ? h(
         "ul",
         { class: "ar-pills" },
-        items.map((t) => h("li", { class: "ar-badge" }, t)),
+        items.map((item) => h("li", { class: "ar-badge" }, item)),
       )
     : h("p", { class: "ar-muted" }, "None mentioned");
 
@@ -396,9 +397,9 @@ export class ArchwayReviews extends ArchwayElement {
     const search = h("input", {
       type: "search",
       class: "ar-in",
-      "aria-label": "Search reviews",
+      "aria-label": t("search_placeholder", "Search reviews"),
       "aria-describedby": "ar-search-hint",
-      placeholder: "Search reviews",
+      placeholder: t("search_placeholder", "Search reviews"),
       autocomplete: "off",
       maxlength: "100",
       onInput: () => {
@@ -417,7 +418,7 @@ export class ArchwayReviews extends ArchwayElement {
       ? h(
           "button",
           { type: "button", class: "ar-btn ar-btn-primary", part: "write-review" },
-          "Write a review",
+          t("write_review", "Write a review"),
         )
       : null;
     const status = h("p", { class: "ar-muted", "aria-live": "polite" });
@@ -454,7 +455,11 @@ export class ArchwayReviews extends ArchwayElement {
         if (card) this.#track("review_clicked", { reviewId: card.id.slice(7) });
       },
     });
-    const more = moreButton("Show more reviews", false, () => void this.#fetchList(true));
+    const more = moreButton(
+      t("show_more", "Show more reviews"),
+      false,
+      () => void this.#fetchList(true),
+    );
     const reviewsPanel = h(
       "div",
       {
@@ -542,8 +547,12 @@ export class ArchwayReviews extends ArchwayElement {
         : `${a.minRatingSeen}–${a.maxRatingSeen}★`;
     return h(
       "section",
-      { class: "ar-card-ai", part: "ai-summary", "aria-label": "AI review summary" },
-      h("h2", null, "AI review summary"),
+      {
+        class: "ar-card-ai",
+        part: "ai-summary",
+        "aria-label": t("ai_summary", "AI review summary"),
+      },
+      h("h2", null, t("ai_summary", "AI review summary")),
       h("p", null, a.summaryText),
       a.positiveThemes.length ? h("h3", { class: "ar-h" }, "Customers like") : null,
       a.positiveThemes.length ? pills(a.positiveThemes) : null,
@@ -644,7 +653,11 @@ export class ArchwayReviews extends ArchwayElement {
                 "Clear filters",
               ),
             )
-          : h("p", { class: "ar-empty" }, "No reviews yet. Be the first to write one."),
+          : h(
+              "p",
+              { class: "ar-empty" },
+              t("no_reviews", "No reviews yet. Be the first to write one."),
+            ),
       );
     }
     if (list === "error") {
@@ -758,10 +771,10 @@ export class ArchwayReviews extends ArchwayElement {
       : "";
     return [
       chip("All", !isFiltered(q), "all", () => this.#clearFilters()),
-      chip("With photos & video", q.withMedia, "media", () =>
+      chip(t("with_media", "With photos & video"), q.withMedia, "media", () =>
         this.#setQuery({ withMedia: !this.#s.query.withMedia }, "media"),
       ),
-      chip("Verified buyers", q.verifiedOnly, "verified", () =>
+      chip(t("verified_only", "Verified buyers"), q.verifiedOnly, "verified", () =>
         this.#setQuery({ verifiedOnly: !this.#s.query.verifiedOnly }, "verified"),
       ),
       q.rating === null
@@ -782,10 +795,13 @@ export class ArchwayReviews extends ArchwayElement {
     if (this.#s.topics.length === 0) return [];
     // The labels are machine-written, so they say so, like the AI summary.
     return [
-      h("span", { class: "ar-muted" }, "AI-suggested topics:"),
-      ...this.#s.topics.map((t) =>
-        chip(t.label, active === t.slug, `tp:${t.slug}`, () =>
-          this.#setQuery({ topic: this.#s.query.topic === t.slug ? null : t.slug }, `tp:${t.slug}`),
+      h("span", { class: "ar-muted" }, t("ai_topics", "AI-suggested topics:")),
+      ...this.#s.topics.map((topic) =>
+        chip(topic.label, active === topic.slug, `tp:${topic.slug}`, () =>
+          this.#setQuery(
+            { topic: this.#s.query.topic === topic.slug ? null : topic.slug },
+            `tp:${topic.slug}`,
+          ),
         ),
       ),
     ];
@@ -797,8 +813,11 @@ export class ArchwayReviews extends ArchwayElement {
   }
 
   #tabNodes(): Node[] {
-    const defs: [HubState["tab"], string][] = [["reviews", `Reviews (${this.#s.summary.count})`]];
-    if (this.#on("show-qa")) defs.push(["qa", `Questions & Answers (${this.#s.questions.length})`]);
+    const defs: [HubState["tab"], string][] = [
+      ["reviews", `${t("reviews", "Reviews")} (${this.#s.summary.count})`],
+    ];
+    if (this.#on("show-qa"))
+      defs.push(["qa", `${t("questions", "Questions & Answers")} (${this.#s.questions.length})`]);
     return defs.map(([id, label]) =>
       h(
         "button",

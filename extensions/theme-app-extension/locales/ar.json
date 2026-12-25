@@ -67,5 +67,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} من {{ scale }} نجوم",
     "no_reviews": "لا توجد تقييمات بعد"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "التقييمات",
+      "questions": "الأسئلة والأجوبة",
+      "write_review": "اكتب تقييمًا",
+      "ask_question": "اطرح سؤالًا",
+      "verified_buyer": "مشترٍ موثّق",
+      "helpful": "هل كان مفيدًا؟",
+      "report": "إبلاغ",
+      "show_original": "عرض النص الأصلي",
+      "translate": "عرض الترجمة",
+      "ai_topics": "موضوعات مقترحة بالذكاء الاصطناعي:",
+      "ai_summary": "ملخص التقييمات بالذكاء الاصطناعي",
+      "show_more": "عرض المزيد من التقييمات",
+      "search_placeholder": "البحث في التقييمات",
+      "with_media": "مع صور وفيديو",
+      "verified_only": "مشترون موثّقون",
+      "free_product": "تقييم مقابل حافز",
+      "store_response": "رد المتجر",
+      "no_reviews": "لا توجد تقييمات بعد"
+    }
   }
 }

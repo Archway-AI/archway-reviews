@@ -27,9 +27,11 @@ import {
   insertAttributedOrder,
   lockAttributionRollups,
   readRollups,
+  readRollupWatermark,
   readTouchedRollupDays,
   removeAttributedOrders,
   recomputeRollupDays,
+  saveRollupWatermark,
   upsertEngagement,
 } from "../store/attribution.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
@@ -203,21 +205,31 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
 
     async refreshDailyRollups(tenantId) {
       const now = clock.now();
+      const retention = now.getTime() - ENGAGEMENT_RETENTION_DAYS * DAY_MS;
       const refreshedDays = await whileActive(tenantId, 0, async (db) => {
         await lockAttributionRollups(db, tenantId);
+        const watermark = await readRollupWatermark(db, tenantId);
         const days = await readTouchedRollupDays(db, {
           tenantId,
-          since: new Date(now.getTime() - ENGAGEMENT_RETENTION_DAYS * DAY_MS),
+          since: new Date(Math.max(retention, watermark?.getTime() ?? retention)),
+          now,
           overlapMs: ROLLUP_OVERLAP_MS,
           limit: MAX_ROLLUP_DAYS_PER_CALL,
         });
-        return recomputeRollupDays(db, {
+        const refreshed = await recomputeRollupDays(db, {
           tenantId,
           days,
           refreshedAt: now,
           maxOrderAgeMs: MAX_ORDER_AGE_MS,
           skewMs: CLOCK_SKEW_MS,
         });
+        // A capped pass left days behind, so the next pass must read from the same point. After
+        // a full pass, every row that is uncounted or waits for its late-commit reread was
+        // stamped after `now` less two overlaps.
+        if (days.length < MAX_ROLLUP_DAYS_PER_CALL) {
+          await saveRollupWatermark(db, tenantId, new Date(now.getTime() - 2 * ROLLUP_OVERLAP_MS));
+        }
+        return refreshed;
       });
       return { refreshedDays };
     },

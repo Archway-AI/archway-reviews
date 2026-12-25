@@ -82,6 +82,7 @@
     product-url="{{ product.url | escape }}"
     theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
     star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+    locale="{{ request.locale.iso_code | escape }}"
     show-histogram="{{ attr_histogram | escape }}"
     show-ai-summary="{{ attr_ai_summary | escape }}"
     show-attributes="{{ attr_attributes | escape }}"

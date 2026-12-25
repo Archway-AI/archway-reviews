@@ -3,6 +3,7 @@
 
 import type { ReviewsApi } from "./api.ts";
 import { formatDate, h } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { withForms } from "./lazy-forms.ts";
 import type { Question } from "./types.ts";
 
@@ -30,7 +31,7 @@ export function buildQa(ctx: QaContext): HTMLElement {
   const toggle = h(
     "button",
     { type: "button", class: "ar-btn", "aria-expanded": "false" },
-    "Ask a question",
+    t("ask_question", "Ask a question"),
   );
   const note = h("p", { class: "ar-muted", role: "status" });
   const root = h("div", { class: "ar-qa", part: "qa" }, h("div", null, toggle, note), slot);
@@ -67,7 +68,9 @@ export function buildQa(ctx: QaContext): HTMLElement {
                       ? h(
                           "span",
                           { class: "ar-badge ar-badge-verified" },
-                          a.authorKind === "merchant" ? "Store" : "Verified Buyer",
+                          a.authorKind === "merchant"
+                            ? "Store"
+                            : t("verified_buyer", "Verified Buyer"),
                         )
                       : null,
                   ),

@@ -61,5 +61,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} na {{ scale }} gwiazdek",
     "no_reviews": "Brak opinii"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Opinie",
+      "questions": "Pytania i odpowiedzi",
+      "write_review": "Napisz opinię",
+      "ask_question": "Zadaj pytanie",
+      "verified_buyer": "Zweryfikowany kupujący",
+      "helpful": "Pomocne?",
+      "report": "Zgłoś",
+      "show_original": "Pokaż oryginał",
+      "translate": "Pokaż tłumaczenie",
+      "ai_topics": "Tematy zaproponowane przez AI:",
+      "ai_summary": "Podsumowanie opinii wygenerowane przez AI",
+      "show_more": "Pokaż więcej opinii",
+      "search_placeholder": "Szukaj w opiniach",
+      "with_media": "Ze zdjęciami i wideo",
+      "verified_only": "Zweryfikowani kupujący",
+      "free_product": "Opinia w zamian za korzyść",
+      "store_response": "Odpowiedź sklepu",
+      "no_reviews": "Brak opinii"
+    }
   }
 }

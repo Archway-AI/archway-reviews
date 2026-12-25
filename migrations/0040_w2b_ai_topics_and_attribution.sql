@@ -117,6 +117,16 @@ create table public.review_attribution_daily_rollup (
   primary key (tenant_id, day)
 );
 
+-- How far the rollup refresh has read a tenant's raw rows. Every engagement row received, and
+-- every order attributed, at or before `watermark_at` is counted in its day's rollup, so a pass
+-- reads only rows stamped after it. The scans use review_engagement_received and
+-- review_attributed_order_at. A pass that stops at its day cap leaves the watermark where it was.
+create table if not exists public.attribution_rollup_state (
+  tenant_id uuid primary key references public.tenant (id) on delete cascade,
+  watermark_at timestamptz not null,
+  updated_at timestamptz not null default now()
+);
+
 do $$
 declare
   t text;
@@ -126,7 +136,8 @@ begin
     'product_ai_refresh_state',
     'review_engagement_event',
     'review_attributed_order',
-    'review_attribution_daily_rollup'
+    'review_attribution_daily_rollup',
+    'attribution_rollup_state'
   ]
   loop
     execute format('alter table public.%I enable row level security', t);
@@ -151,7 +162,8 @@ begin
   if exists (select 1 from pg_roles where rolname = 'reviews_app') then
     grant select, insert, update, delete on
       public.product_ai_topic, public.product_ai_refresh_state,
-      public.review_engagement_event, public.review_attribution_daily_rollup
+      public.review_engagement_event, public.review_attribution_daily_rollup,
+      public.attribution_rollup_state
       to reviews_app;
     grant select, insert, delete on public.review_attributed_order to reviews_app;
     revoke update on public.review_attributed_order from reviews_app;

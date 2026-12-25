@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "满分 {{ scale }} 星，{{ rating }} 星",
     "no_reviews": "暂无评价"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "评价",
+      "questions": "问答",
+      "write_review": "写评价",
+      "ask_question": "提问",
+      "verified_buyer": "已验证买家",
+      "helpful": "有帮助吗？",
+      "report": "举报",
+      "show_original": "查看原文",
+      "translate": "查看译文",
+      "ai_topics": "AI 推荐话题：",
+      "ai_summary": "AI 评价摘要",
+      "show_more": "查看更多评价",
+      "search_placeholder": "搜索评价",
+      "with_media": "含照片和视频",
+      "verified_only": "仅看已验证买家",
+      "free_product": "获得激励的评价",
+      "store_response": "商家回复",
+      "no_reviews": "暂无评价"
+    }
   }
 }

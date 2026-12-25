@@ -55,5 +55,27 @@
   "star_rating": {
     "stars_label": "{{ rating }} van de {{ scale }} sterren",
     "no_reviews": "Nog geen beoordelingen"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Beoordelingen",
+      "questions": "Vragen en antwoorden",
+      "write_review": "Schrijf een beoordeling",
+      "ask_question": "Stel een vraag",
+      "verified_buyer": "Geverifieerde koper",
+      "helpful": "Nuttig?",
+      "report": "Melden",
+      "show_original": "Origineel bekijken",
+      "translate": "Vertaling bekijken",
+      "ai_topics": "Door AI voorgestelde onderwerpen:",
+      "ai_summary": "AI-samenvatting van beoordelingen",
+      "show_more": "Meer beoordelingen tonen",
+      "search_placeholder": "Beoordelingen doorzoeken",
+      "with_media": "Met foto’s en video",
+      "verified_only": "Geverifieerde kopers",
+      "free_product": "Beoordeling met tegenprestatie",
+      "store_response": "Reactie van de winkel",
+      "no_reviews": "Nog geen beoordelingen"
+    }
   }
 }
