@@ -143,6 +143,25 @@ textarea.studio-field {
   }
 }
 
+.import-bar {
+  background: linear-gradient(var(--ds-accent), var(--ds-accent)) no-repeat 0 0 / 35% 100%
+    var(--ds-hover);
+  animation: import-bar 1.3s ease-in-out infinite alternate;
+}
+
+@keyframes import-bar {
+  to {
+    background-position: 100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .import-bar {
+    background-size: 100% 100%;
+    animation: none;
+  }
+}
+
 /* Shopify Admin draws this menu. The page never does. */
 ui-nav-menu {
   display: none;

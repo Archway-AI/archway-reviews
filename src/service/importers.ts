@@ -169,6 +169,7 @@ export interface CsvStreamImportInput {
   readonly legacyFileHashes?: readonly string[];
   /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
   readonly batchSize?: number;
+  readonly part?: ImportPart | undefined;
 }
 
 export interface ImportReport {
@@ -184,11 +185,37 @@ export interface ImportReport {
     readonly tombstoneSkipped: number;
     readonly unmapped: number;
     readonly conflicts: number;
+    /** Usable picture links in the file. No picture is copied yet. Absent in older batches. */
+    readonly mediaNotImported?: number;
   };
   readonly unmapped: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly conflicts: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly rejectedMediaUrls: readonly string[];
 }
+
+/** Where one request belongs in a longer file. Counted in records below the header. */
+export interface ImportPart {
+  readonly offset: number;
+  readonly rows: number;
+  /** Records in the whole file. */
+  readonly of: number;
+}
+
+/** One import a person ran, as kept in `import_batch`. Counts exist only once it completed. */
+export interface ImportHistoryEntry {
+  readonly batchId: string;
+  readonly source: Exclude<ImportSource, "shop_app">;
+  readonly status: "running" | "failed" | "completed";
+  readonly counts: ImportReport["counts"] | null;
+  /** Absent for a file that came in one piece. */
+  readonly part?: ImportPart | null;
+  readonly startedAt: Date;
+  readonly finishedAt: Date | null;
+}
+
+const IMPORT_HISTORY_LIMIT = 50;
+/** A run this old lost its server, so the same file may be tried again. */
+const IMPORT_ABANDONED_MS = 15 * 60_000;
 
 export interface ImportServiceDeps {
   readonly pool: pg.Pool;
@@ -212,6 +239,8 @@ export interface ImportServiceDeps {
 }
 
 export interface ImportService {
+  /** The newest imports of this store. Leaves out the Shop app sync, which nobody starts by hand. */
+  listImports(tenantId: string): Promise<readonly ImportHistoryEntry[]>;
   importJudgemeCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importOkendoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importTrustpilotCsv(tenantId: string, csvText: string): Promise<ImportReport>;
@@ -306,9 +335,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       readonly legacyFileHashes?: readonly string[];
       readonly chunks: ImportRowChunkStream;
       readonly existingRefMode?: ExistingRefMode;
+      readonly part?: ImportPart | undefined;
     },
   ): Promise<ImportReport> {
     const now = clock.now();
+    const part = input.part ? { part: input.part } : {};
+    const firstRow = input.part?.offset ?? 0;
     const existingRefMode = input.existingRefMode ?? "remoderate";
 
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -317,12 +349,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         tenantId,
       ]);
       const fileHashes = [input.fileHash, ...(input.legacyFileHashes ?? [])];
-      // An import that read no reviews is not done, so the same file can be tried again.
+      // An import that read no reviews is not done, and neither is one whose server went away.
       await db.query(
         `update import_batch set status = 'failed'
          where tenant_id = $1 and file_hash = any($2::text[])
-           and status = 'completed' and counts->>'total' = '0'`,
-        [tenantId, fileHashes],
+           and ((status = 'completed' and counts->>'total' = '0')
+             or (status = 'running' and created_at < $3))`,
+        [tenantId, fileHashes, new Date(now.getTime() - IMPORT_ABANDONED_MS)],
       );
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
@@ -338,10 +371,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
 
       const batchInsert = await db.query<{ id: string }>(
-        `insert into import_batch (tenant_id, source, file_hash, status, created_at)
-         values ($1, $2, $3, 'running', $4)
+        `insert into import_batch (tenant_id, source, file_hash, status, counts, created_at)
+         values ($1, $2, $3, 'running', $4::jsonb, $5)
          returning id`,
-        [tenantId, input.source, input.fileHash, now],
+        [tenantId, input.source, input.fileHash, JSON.stringify(part), now],
       );
       return requiredRow(batchInsert.rows).id;
     });
@@ -353,6 +386,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let remoderationOpened = 0;
     let tombstoneSkipped = 0;
     let unmappedCount = 0;
+    let mediaNotImported = 0;
     const unmapped: { rowIndex: number; reason: string }[] = [];
     const conflicts: { rowIndex: number; reason: string }[] = [];
     const rejectedMediaUrls: string[] = [];
@@ -373,7 +407,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       const refMap = new Map<string, { source: string; sourceId: string }>();
 
       for (const sliceRow of slice) {
-        const i = total++;
+        const i = firstRow + total++;
         if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
         const parsedContent = parseReviewContent({
           title: sliceRow.title,
@@ -394,7 +428,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);
-          if (!check.ok && rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
+          if (check.ok) mediaNotImported++;
+          else if (rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
             rejectedMediaUrls.push(mediaUrl);
           }
         }
@@ -988,6 +1023,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         tombstoneSkipped,
         unmapped: unmappedCount,
         conflicts: conflicts.length,
+        mediaNotImported,
       };
 
       await withTenantTransaction(pool, tenantId, async (db) => {
@@ -995,7 +1031,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           `update import_batch
            set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4
            where tenant_id = $1 and id = $5`,
-          [tenantId, JSON.stringify(counts), JSON.stringify(unmapped), clock.now(), batchId],
+          [
+            tenantId,
+            JSON.stringify({ ...counts, ...part }),
+            JSON.stringify(unmapped),
+            clock.now(),
+            batchId,
+          ],
         );
       });
 
@@ -1034,6 +1076,21 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
   }
 
   return {
+    listImports: (tenantId) =>
+      withTenantTransaction(pool, tenantId, async (db) => {
+        const { rows } = await db.query<ImportHistoryEntry>(
+          `select id as "batchId", source, status::text as status,
+                  case when status = 'completed' then counts - 'part' end as counts,
+                  counts->'part' as part,
+                  created_at as "startedAt", finished_at as "finishedAt"
+           from import_batch
+           where tenant_id = $1 and source <> 'shop_app'
+           order by created_at desc, id
+           limit $2`,
+          [tenantId, IMPORT_HISTORY_LIMIT],
+        );
+        return rows;
+      }),
     importJudgemeCsv: (tenantId, csvText) =>
       importWholeCsv(tenantId, "judgeme_csv", csvText, [parseJudgemeCsv(csvText)]),
     importOkendoCsv: (tenantId, csvText) =>
@@ -1089,6 +1146,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           IMPORT_STREAM_CHUNK_BYTES,
           (row) => row.body.length + (row.title?.length ?? 0) + (row.replyBody?.length ?? 0) + 256,
         ),
+        part: input.part,
       });
     },
     importNormalizedRows: (tenantId, input) =>

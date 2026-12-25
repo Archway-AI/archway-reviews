@@ -1070,6 +1070,7 @@ const EVERY_JSON_CALL = {
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
+  listImports: (c) => c.listImports(),
   listProductGroups: (c) => c.listProductGroups(),
   upsertProductGroup: (c) =>
     c.upsertProductGroup({ groupKey: "g", title: "G", scope: "sku_family" }),

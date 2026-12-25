@@ -144,6 +144,7 @@ describe("buildActivityEntries", () => {
     ]);
     expect(ACTIVITY_FILTERS.map((option) => option.label)).toEqual([
       "All",
+      "Imports",
       "Moderation alerts",
       "Webhook deliveries",
       "Syndication deliveries",
@@ -342,7 +343,7 @@ describe("catalog view", () => {
     expect(html).toContain("Paste CSV or XML instead");
     expect(html).not.toContain("<textarea");
     expect(html).toContain(
-      "Original star ratings are kept as exported. Pending reviews enter the blind moderation queue.",
+      "Star ratings and dates stay as they are in the file. Reviews that were not live in the other app wait for your decision.",
     );
   });
 

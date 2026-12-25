@@ -103,7 +103,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
-import type { ImportReport } from "../../../../src/service/importers.ts";
+import type { ImportHistoryEntry, ImportReport } from "../../../../src/service/importers.ts";
 import {
   ADMIN_IMPORT_FORMATS,
   type AdminAffiliation,
@@ -329,6 +329,7 @@ interface State {
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
   webhookDeliveries: AdminOutboundWebhookDelivery[];
+  imports: ImportHistoryEntry[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -667,6 +668,7 @@ function emptyState(now: Date): State {
     issuances: [],
     webhooks: [],
     webhookDeliveries: [],
+    imports: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -2201,7 +2203,7 @@ function experimentLift(experimentId: string): ExperimentLiftReport {
   };
 }
 
-function importSource(format: AdminImportFormat): ImportReport["source"] {
+function importSource(format: AdminImportFormat): ImportHistoryEntry["source"] {
   switch (format) {
     case "powerreviews_csv":
     case "powerreviews_xml":
@@ -2236,7 +2238,7 @@ function runImport(input: {
     fail(422, "invalid_content", { field: "payload" });
   }
   const lines = input.payload.split("\n").filter((line) => line.trim() !== "").length;
-  const total = Math.min(500, Math.max(8, lines - 1));
+  const total = Math.max(8, lines - 1);
   const unmapped = 2;
   const conflicts = 1;
   const tombstoneSkipped = 1;
@@ -5889,7 +5891,21 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return { upsertedRows };
     },
     async runImport(input) {
-      return runImport(input);
+      const report = runImport(input);
+      const at = ctx.now();
+      state.imports.unshift({
+        batchId: report.batchId,
+        source: importSource(input.format),
+        status: "completed",
+        counts: report.counts,
+        part: input.part ?? null,
+        startedAt: at,
+        finishedAt: at,
+      });
+      return report;
+    },
+    async listImports() {
+      return out(state.imports);
     },
     async listProductGroups() {
       return out([...state.groups.values()].map((record) => record.group));
