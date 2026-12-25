@@ -40,7 +40,7 @@ const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
 
 const HELD_BACK_LABELS: Readonly<Record<HeldBackAs, string>> = {
   rejected: "Rejected in the old app",
-  hidden: "Hidden or spam in the old app",
+  hidden: "Hidden, deleted or spam in the old app",
   archived: "Archived in the old app",
 };
 
@@ -107,8 +107,8 @@ export function BlindQueueList(props: {
             {review.heldBackAs ? (
               <p className="text-sm text-ds-muted">
                 {published
-                  ? "This edit stays off your store until you publish it."
-                  : "This review stays off your store until you publish it."}
+                  ? "This edit stays off your store until someone publishes it."
+                  : "This review stays off your store until someone publishes it."}
               </p>
             ) : null}
 
@@ -556,8 +556,11 @@ function QueueAlertsCard(props: {
   );
 }
 
+/** The API sends at most this many, those that fall due first. */
+const QUEUE_LIMIT = 200;
+
 export function QueueTab() {
-  const { client, notify, setTab, revision } = useStudio();
+  const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
   const [activeOnly, setActiveOnly] = useState(true);
   const alerts = useResource(moderationAlertsKey(activeOnly), () =>
@@ -776,6 +779,11 @@ export function QueueTab() {
     });
   };
 
+  const shown = queue.status === "ready" ? queue.data.length : 0;
+  const waiting =
+    shown >= QUEUE_LIMIT && setup.status === "ready"
+      ? Math.max(shown, setup.data.counts.pendingModeration)
+      : shown;
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
@@ -787,12 +795,12 @@ export function QueueTab() {
     <>
       <SectionCard
         title="Review queue"
-        description="Star ratings stay hidden until you publish or reject a review."
-        badge={
-          queue.status === "ready" && queue.data.length > 0 ? (
-            <Badge tone="accent">{formatCount(queue.data.length)} waiting</Badge>
-          ) : null
+        description={
+          waiting > shown
+            ? `Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(shown)}. The rest follow as you decide.`
+            : "Star ratings stay hidden until you publish or reject a review."
         }
+        badge={waiting > 0 ? <Badge tone="accent">{formatCount(waiting)} waiting</Badge> : null}
       >
         {pinError || (conflictError && !conflictInDialog) ? (
           <div

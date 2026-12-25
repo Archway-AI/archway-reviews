@@ -28,6 +28,7 @@ import {
 } from "../store/db.ts";
 import { saveProductNames } from "../store/product-names.ts";
 import { AWAITING } from "../store/reads.ts";
+import { holdBack } from "../store/reviews.ts";
 import {
   activePolicy,
   assertTenantActive,
@@ -77,7 +78,7 @@ interface ExistingReviewState {
   /** It is in the queue: pending, or published with an edit nobody has rejected. */
   awaiting: boolean;
   /** The last decision was a person's, and the review is still in the state it left. */
-  readonly decidedHere: boolean;
+  decidedHere: boolean;
 }
 
 interface ExistingReviewRow {
@@ -196,11 +197,26 @@ function accumulateSummaryDelta(
   }
 }
 
+/** The reviews a batch names, by import key or by the old app's ID. */
+const MATCHED = `with matched as (
+  select r.id
+  from review r
+  where r.tenant_id = $1
+    and r.import_key = any($2::text[])
+  union
+  select ref.review_id as id
+  from review_external_ref ref
+  where ref.tenant_id = $1
+    and ref.source = 'import_okendo'
+    and ref.source_id = any($3::text[])
+)`;
+
 async function loadExistingReviews(
   db: Db,
   tenantId: string,
   importKeys: readonly string[],
   externalIds: readonly string[],
+  lock: boolean,
 ): Promise<{
   readonly byImportKey: Map<string, ExistingReviewState>;
   readonly byExternalId: Map<string, ExistingReviewState>;
@@ -211,19 +227,18 @@ async function loadExistingReviews(
     return { byImportKey, byExternalId };
   }
 
+  // On its own, ahead of the read: a query sees no decision that was saved while it waited for a lock.
+  if (lock) {
+    await db.query(
+      `${MATCHED}
+       select r.id from matched m join review r on r.tenant_id = $1 and r.id = m.id
+       order by r.id for update of r`,
+      [tenantId, importKeys, externalIds],
+    );
+  }
+
   const { rows } = await db.query<ExistingReviewRow>(
-    `with matched as (
-       select r.id
-       from review r
-       where r.tenant_id = $1
-         and r.import_key = any($2::text[])
-       union
-       select ref.review_id as id
-       from review_external_ref ref
-       where ref.tenant_id = $1
-         and ref.source = 'import_okendo'
-         and ref.source_id = any($3::text[])
-     )
+    `${MATCHED}
      select
        r.id,
        r.import_key as "importKey",
@@ -391,6 +406,7 @@ export function createCanonicalImportService(
         tenantId,
         importKeys,
         externalIds,
+        !dryRun,
       );
 
       let policyCache: Awaited<ReturnType<typeof activePolicy>> | null = null;
@@ -643,14 +659,24 @@ export function createCanonicalImportService(
           continue;
         }
 
-        // A person's decision here outweighs what the source says. Only a deletion there applies.
-        const decidedHere = existing.decidedHere && !item.isDeleted;
-        if (decidedHere && existing.state !== "published") {
+        // A person's decision here outweighs what the source says. What a person took offline stays
+        // so, even if the source deletes it and brings it back. The mark is for an undo here.
+        if (existing.decidedHere && existing.state !== "published") {
+          const mark = item.isDeleted ? "hidden" : item.heldBackAs;
+          if (mark !== null && existing.heldBackAs === null) {
+            if (!dryRun) await holdBack(db, tenantId, existing.id, mark);
+            existing.heldBackAs = mark;
+          }
           skippedDecided += 1;
           continue;
         }
-        const goesLive = item.targetState === "published" && !decidedHere;
-        const nextState = decidedHere ? existing.state : item.targetState;
+        // To what a person published, only a deletion there applies. And a record without a status
+        // does not say that the source released a review it had held back.
+        const keepsState =
+          !item.isDeleted &&
+          (existing.decidedHere || (!item.hasStatus && existing.heldBackAs !== null));
+        const goesLive = item.targetState === "published" && !keepsState;
+        const nextState = keepsState ? existing.state : item.targetState;
 
         const prevPublished = existing.state === "published";
         const prevRating = existing.publishedRating;
@@ -674,7 +700,7 @@ export function createCanonicalImportService(
         // Revisions never change, so a review that goes back to waiting gets a new one.
         const newRevision =
           contentChanged ||
-          (waits && !decidedHere && existing.state !== "pending" && item.content !== null);
+          (waits && !keepsState && existing.state !== "pending" && item.content !== null);
         // A changed text is new to the person who decided, so it waits beside the published one.
         const textWaits = !goesLive && !item.isDeleted;
         const nextRevision = existing.currentRevision + (newRevision ? 1 : 0);
@@ -870,6 +896,7 @@ export function createCanonicalImportService(
         existing.state = nextState;
         existing.heldBackAs = nextHeldBackAs;
         existing.awaiting = nextAwaiting;
+        existing.decidedHere = existing.decidedHere && !item.isDeleted;
         existing.subjectKind = nextSubjectKind;
         existing.productId = nextProductId;
         existing.currentRevision = nextRevision;

@@ -57,6 +57,7 @@ import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../stor
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { saveProductNames } from "../store/product-names.ts";
+import { holdBack } from "../store/reviews.ts";
 import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
   batchTombstoneHits,
@@ -904,6 +905,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [tenantId, matched.id, row.source, row.sourceId],
             );
           }
+          const mark = heldBackAs(row.sourceStatus);
+          if (mark !== null) await holdBack(db, tenantId, matched.id, mark);
           if (existingRefMode === "noop") {
             if (row.orderId) {
               await db.query(
