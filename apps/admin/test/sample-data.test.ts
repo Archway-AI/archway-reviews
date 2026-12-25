@@ -1226,6 +1226,8 @@ describe("sample data: every client method", () => {
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
+    copyImportPictures: (c) =>
+      c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),
     listImports: (c) => c.listImports(),
     listProductGroups: (c) => c.listProductGroups(),
     upsertProductGroup: (c) =>

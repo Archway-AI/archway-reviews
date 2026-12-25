@@ -527,6 +527,9 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 1. Apply the pilot profile with `export`, `diff`, then `apply`. Keep
    `requestPolicy.senderAdapter = "capture"` until mail is verified.
 2. Export reviews from the previous vendor and import them at `/v1/admin/imports`.
+   The Studio copies the pictures of a CSV file afterwards, through `/v1/admin/imports/pictures`. Keep
+   its browser tab open until the page shows the result. Do this while the previous vendor still
+   serves the pictures. Importing the same file again gets the ones that are missing.
 3. Run a rating sync drain.
 
 **Verify.**

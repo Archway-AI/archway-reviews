@@ -7258,6 +7258,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       });
       return report;
     },
+    async copyImportPictures() {
+      return { next: null, added: 0, refused: 0, failed: 0 };
+    },
     async listImports() {
       return out(state.imports);
     },

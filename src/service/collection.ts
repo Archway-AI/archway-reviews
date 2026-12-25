@@ -49,11 +49,8 @@ import {
   type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
-import {
-  findActiveTenantByPublicKey,
-  lockTenantLifecycle,
-  lockTenantState,
-} from "../store/tenants.ts";
+import { findActiveTenantByPublicKey, lockTenantLifecycle } from "../store/tenants.ts";
+import { discardMediaBlob } from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -270,16 +267,7 @@ async function assertMediaUploadAllowed(
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const {
-    pool,
-    clock,
-    keyring,
-    core,
-    putMediaBlob,
-    deleteMediaBlob,
-    getEntitlements,
-    videoProcessing,
-  } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -355,24 +343,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     return { tenantId: scope.tenantId };
   }
 
-  async function discardOrphanBlob(tenantId: string, storageKey: string): Promise<void> {
-    if (!deleteMediaBlob) return;
-    try {
-      await deleteMediaBlob(storageKey);
-    } catch {
-      // Shop redaction drains this outbox before it sets `redacted_at`. A row written after that
-      // would never drain, so a redacted shop gets none.
-      await withTenantTransaction(pool, tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
-        await db.query(
-          `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
-           select id, $2, $3, $3 from tenant where id = $1 and redacted_at is null`,
-          [tenantId, storageKey, clock.now()],
-        );
-      }).catch(() => {});
-    }
-  }
-
   async function uploadMedia(
     claims: MediaScope,
     reviewId: string,
@@ -441,7 +411,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         });
       });
     } catch (error) {
-      if (putMediaBlob) await discardOrphanBlob(claims.tenantId, storageKey);
+      if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);
       throw error;
     }
 
@@ -471,7 +441,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       ...(processing ? { videoProcessing: processing } : {}),
     };
   }
-
   return {
     async preflightMediaUpload(token, reviewId, kind) {
       return preflight(verifyToken(token), reviewId, kind);

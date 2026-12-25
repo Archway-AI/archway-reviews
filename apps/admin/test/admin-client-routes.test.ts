@@ -1386,6 +1386,7 @@ const EVERY_JSON_CALL = {
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
   getAttributionSummary: (c) => c.getAttributionSummary(),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
+  copyImportPictures: (c) => c.copyImportPictures({ format: "judgeme", payload: "", from: 0 }),
   listImports: (c) => c.listImports(),
   listProductGroups: (c) => c.listProductGroups(),
   upsertProductGroup: (c) =>

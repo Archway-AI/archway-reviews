@@ -7,6 +7,7 @@ import { hasNul, isSafeKey } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
 import { displayEvidence } from "../domain/reasons.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
+import type { ImportPictures } from "../service/import-pictures.ts";
 import {
   csvImportHashes,
   type CsvImportFormat,
@@ -289,6 +290,7 @@ export interface AdminModerationHandlerDeps {
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply" | "editReply">;
   readonly importer?: ImportService;
+  readonly importPictures?: ImportPictures;
   readonly getMediaBlob?: GetMediaBlob;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
 }
@@ -314,6 +316,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/setup
  *   GET  /v1/admin/imports
  *   POST /v1/admin/imports                                            { format, payload, part? }
+ *   POST /v1/admin/imports/pictures                                   { format, payload, from? }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
  * rating only for decided reviews and are person-only. Every mutation is
@@ -636,6 +639,35 @@ export function createAdminModerationHandler(
           return jsonResponse(
             200,
             await runImport(deps.importer, auth.tenantId, body.format, body.payload, body.part),
+          );
+        }
+
+        case "POST imports/pictures": {
+          if (!deps.importPictures) break;
+          requireLead(auth.actor);
+          const body = await readJsonBody(request);
+          const from = body?.from ?? 0;
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            body.format === "powerreviews_xml" ||
+            typeof body.payload !== "string" ||
+            !Number.isSafeInteger(from) ||
+            (from as number) < 0
+          ) {
+            throw new ReviewError("invalid_command", {
+              expected: "{ format, payload, from? }",
+              formats: Object.keys(CSV_STREAM_FORMATS),
+            });
+          }
+          await assertCsvParses(body.payload);
+          return jsonResponse(
+            200,
+            await deps.importPictures.copyPictures(auth.tenantId, {
+              source: CSV_STREAM_FORMATS[body.format],
+              payload: body.payload,
+              from: from as number,
+            }),
           );
         }
       }

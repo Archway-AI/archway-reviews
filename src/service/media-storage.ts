@@ -5,6 +5,8 @@ import {
   signS3PutRequest,
   type S3StorageConfig,
 } from "../domain/s3-sigv4.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { lockTenantState } from "../store/tenants.ts";
 import type { CollectionServiceDeps } from "./collection.ts";
 
 type PutMediaBlob = NonNullable<CollectionServiceDeps["putMediaBlob"]>;
@@ -18,6 +20,29 @@ export type GetMediaBlobStream = (storageKey: string) => Promise<{
   readonly contentLength?: number;
 } | null>;
 export type DeleteMediaBlob = (storageKey: string) => Promise<void>;
+
+/** Removes a stored blob whose row never came to be, now or through the deletion outbox. */
+export async function discardMediaBlob(
+  deps: Pick<CollectionServiceDeps, "pool" | "clock" | "deleteMediaBlob">,
+  tenantId: string,
+  storageKey: string,
+): Promise<void> {
+  if (!deps.deleteMediaBlob) return;
+  try {
+    await deps.deleteMediaBlob(storageKey);
+  } catch {
+    // Shop redaction drains this outbox before it sets `redacted_at`. A row written after that
+    // would never drain, so a redacted shop gets none.
+    await withTenantTransaction(deps.pool, tenantId, async (db) => {
+      await lockTenantState(db, tenantId);
+      await db.query(
+        `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
+         select id, $2, $3, $3 from tenant where id = $1 and redacted_at is null`,
+        [tenantId, storageKey, deps.clock.now()],
+      );
+    }).catch(() => {});
+  }
+}
 
 const DEFAULT_IN_MEMORY_MAX_BYTES = 100 * 1024 * 1024;
 

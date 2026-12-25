@@ -945,6 +945,7 @@ export async function insertSanitizedMedia(
     readonly tenantId: string;
     readonly reviewId: string;
     readonly kind?: "image" | "video";
+    readonly status?: "pending" | "published";
     readonly storageKey: string;
     readonly mimeType: string;
     readonly byteLength: number;
@@ -957,9 +958,17 @@ export async function insertSanitizedMedia(
   const kind = input.kind ?? "image";
   const media = await db.query<{ id: string }>(
     `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
-     values ($1, $2, $3, $4, 'pending', $5, $6)
+     values ($1, $2, $3, $4, $7, $5, $6)
      returning id`,
-    [input.tenantId, input.reviewId, kind, input.storageKey, input.width, input.height],
+    [
+      input.tenantId,
+      input.reviewId,
+      kind,
+      input.storageKey,
+      input.width,
+      input.height,
+      input.status ?? "pending",
+    ],
   );
   const mediaId = media.rows[0]!.id;
   await db.query(

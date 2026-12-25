@@ -84,6 +84,8 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
+import { createRemoteMediaImporter } from "../service/catalog-and-media-import.ts";
+import { createImportPictures, PICTURE_FETCH_TIMEOUT_MS } from "../service/import-pictures.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
   createIncentiveAutomation,
@@ -222,6 +224,7 @@ function isLargeBodyRoute(pathname: string): boolean {
   return (
     normalizedPath === "/v1/mcp" ||
     normalizedPath === "/v1/admin/imports" ||
+    normalizedPath === "/v1/admin/imports/pictures" ||
     normalizedPath === "/v1/import/canonical-ndjson"
   );
 }
@@ -1668,11 +1671,20 @@ export function composeReviewsApp(
         }),
       })
     : undefined;
-  const importer = createImportService({
-    ...services,
+  const importMatching: Pick<ImportServiceDeps, "retainedKeyIds" | "resolveProductId"> = {
     retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
+  };
+  const importer = createImportService({ ...services, ...importMatching });
+  const importPictures = createImportPictures({
+    ...services,
+    ...importMatching,
+    media: createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      timeoutMs: PICTURE_FETCH_TIMEOUT_MS,
+    }),
+    deleteMediaBlob: storage.deleteMediaBlob,
   });
   const canonicalImporter = createCanonicalImportService({ ...common });
   const shopAppSync =
@@ -2032,6 +2044,7 @@ export function composeReviewsApp(
     feed,
     replies,
     importer,
+    importPictures,
     canonicalImporter,
     productGroups,
     syndicationFeed,

@@ -1,28 +1,77 @@
 import { Button, Card, CardContent } from "@archwayai/ui";
 import { Check, Info } from "lucide-react";
 import { useEffect, useRef } from "react";
-import type { ImportReport } from "../../../../../../src/service/importers.ts";
 import type { AdminImportFormat } from "../../../client.ts";
+import type { ImportOutcome } from "./job.ts";
 import { SourceMark, sourceVendor } from "./SourceAppSelect.tsx";
 
 const number = new Intl.NumberFormat("en-US");
 const count = (n: number, one: string, many: string): string =>
   `${number.format(n)} ${n === 1 ? one : many}`;
 
+/** `total` counts the usable picture links in the file. */
+function describePictures(
+  pictures: ImportOutcome["pictures"],
+  total: number,
+  vendor: string,
+): readonly string[] {
+  if (!pictures)
+    return total > 0
+      ? [
+          `${count(total, "picture was", "pictures were")} not copied. Only a CSV file brings pictures over.`,
+        ]
+      : [];
+  const { added, refused, failed, ended } = pictures;
+  if (ended === "unsupported")
+    return [
+      total > 0
+        ? "The pictures were not copied. The server needs its next release for that."
+        : "If this file holds pictures, they were not copied. The server needs its next release for that.",
+    ];
+  return [
+    added > 0 ? `${count(added, "picture was", "pictures were")} copied.` : null,
+    ended === "refused"
+      ? `${vendor} does not hand over its pictures, so copying stopped. Import the same file again to try once more.`
+      : refused > 0
+        ? `${vendor} refused ${count(refused, "picture", "pictures")}.`
+        : null,
+    failed > 0
+      ? `${count(failed, "picture", "pictures")} could not be copied. They may be gone, and a review holds up to 5.`
+      : null,
+    ended === "stopped"
+      ? "Copying pictures stopped early. Import the same file again to get the rest."
+      : null,
+  ].filter((note) => note !== null);
+}
+
+/** False when a second run of the same file has something to say about its pictures. */
+export const gotEverything = (pictures: NonNullable<ImportOutcome["pictures"]>): boolean =>
+  pictures.ended === "done" && pictures.refused === 0 && pictures.failed === 0;
+
 /** What happened to every row, in words, leaving out whatever did not happen. */
 export function describeImport(
-  { counts, rejectedMediaUrls }: Pick<ImportReport, "counts" | "rejectedMediaUrls">,
+  {
+    counts,
+    rejectedMediaUrls,
+    pictures,
+  }: Pick<ImportOutcome, "counts" | "rejectedMediaUrls" | "pictures">,
   vendor: string,
   rowsInFile: number | null,
 ): { readonly title: string; readonly summary: string; readonly notes: readonly string[] } {
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
-  const pictures = counts.mediaNotImported ?? 0;
+  const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
+  const allPictures =
+    pictures !== null && gotEverything(pictures) && rejectedMediaUrls.length === 0;
   const summary =
     created === 0
-      ? counts.merged > 0
-        ? "These reviews were already here. Nothing was added twice."
-        : "None of the rows could be used. The reasons are below."
+      ? onlyPictures
+        ? allPictures
+          ? "The reviews were already here. Now their pictures are too."
+          : "The reviews were already here. Now some of their pictures are too."
+        : counts.merged > 0
+          ? "These reviews were already here. Nothing was added twice."
+          : "None of the rows could be used. The reasons are below."
       : waiting === 0
         ? created === 1
           ? "It is published."
@@ -34,9 +83,11 @@ export function describeImport(
     created > 0 && counts.merged > 0
       ? `${count(counts.merged, "row repeats", "rows repeat")} a review that is already here, so ${counts.merged === 1 ? "it was" : "they were"} not added again.`
       : null,
-    pictures > 0
-      ? `${count(pictures, "picture was", "pictures were")} not copied. Reviews cannot bring pictures over yet.`
-      : null,
+    ...describePictures(
+      onlyPictures && pictures ? { ...pictures, added: 0 } : pictures,
+      counts.mediaNotImported ?? 0,
+      vendor,
+    ),
     rejectedMediaUrls.length > 0
       ? `${count(rejectedMediaUrls.length, "picture link was", "picture links were")} blocked as unsafe.`
       : null,
@@ -58,9 +109,11 @@ export function describeImport(
     title:
       created > 0
         ? `${count(created, "review", "reviews")} imported from ${vendor}`
-        : counts.merged > 0
-          ? "Nothing new to import"
-          : "No reviews were imported",
+        : onlyPictures
+          ? `${count(pictures?.added ?? 0, "picture", "pictures")} added from ${vendor}`
+          : counts.merged > 0
+            ? "Nothing new to import"
+            : "No reviews were imported",
     summary,
     notes,
   };
@@ -70,6 +123,7 @@ export function ImportProgress(props: {
   readonly format: AdminImportFormat;
   readonly rowsInFile: number | null;
   readonly rowsDone: number;
+  readonly picturesAdded?: number;
 }) {
   const share =
     props.rowsDone > 0 && props.rowsInFile ? (props.rowsDone / props.rowsInFile) * 100 : null;
@@ -79,7 +133,8 @@ export function ImportProgress(props: {
       <CardContent className="flex flex-col items-center gap-3 px-6 py-12 text-center">
         <SourceMark format={props.format} />
         <p className="text-lg font-semibold text-ds-foreground">
-          Importing {what} from {sourceVendor(props.format)}
+          {props.picturesAdded === undefined ? `Importing ${what}` : "Copying pictures"} from{" "}
+          {sourceVendor(props.format)}
         </p>
         {share === null || props.rowsInFile === null ? (
           <div aria-hidden="true" className="import-bar h-1.5 w-full max-w-xs rounded-full" />
@@ -95,9 +150,15 @@ export function ImportProgress(props: {
               />
             </div>
             <p className="text-sm text-ds-foreground tabular-nums">
-              {number.format(props.rowsDone)} of {number.format(props.rowsInFile)} done
+              {number.format(props.rowsDone)} of {number.format(props.rowsInFile)}{" "}
+              {props.picturesAdded === undefined
+                ? "done"
+                : `rows checked, ${count(props.picturesAdded, "picture", "pictures")} copied`}
             </p>
           </>
+        )}
+        {props.picturesAdded === undefined ? null : (
+          <p className="text-sm text-ds-foreground">The reviews are in.</p>
         )}
         <p className="text-sm text-ds-muted">
           You can use the other pages meanwhile. Keep this browser tab open.
@@ -108,7 +169,7 @@ export function ImportProgress(props: {
 }
 
 export function ImportResult(props: {
-  readonly report: ImportReport;
+  readonly report: ImportOutcome;
   readonly format: AdminImportFormat;
   readonly rowsInFile: number | null;
   readonly onSeePublished: () => void;
@@ -119,7 +180,7 @@ export function ImportResult(props: {
   useEffect(() => heading.current?.focus(), []);
   const { counts } = props.report;
   const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
-  const worked = counts.created > 0;
+  const worked = counts.created > 0 || (props.report.pictures?.added ?? 0) > 0;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
       <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
@@ -161,6 +222,11 @@ export function ImportResult(props: {
               onClick={props.onSeePublished}
             >
               See published reviews
+            </Button>
+          ) : null}
+          {counts.created === 0 && counts.merged > 0 ? (
+            <Button variant="secondary" onClick={props.onSeeQueue}>
+              See waiting reviews
             </Button>
           ) : null}
           <Button variant="secondary" onClick={props.onAgain}>

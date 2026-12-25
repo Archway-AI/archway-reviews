@@ -10,6 +10,7 @@ import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { HelpfulnessService } from "../service/helpfulness.ts";
+import type { ImportPictures } from "../service/import-pictures.ts";
 import type { IntegrationDeliveryService } from "../service/integration-delivery.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -108,6 +109,8 @@ export interface ReviewsAppRouterDeps {
   readonly replies?: ReplyService;
   /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `/v1/admin/imports/pictures`. */
+  readonly importPictures?: ImportPictures;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
   readonly canonicalImporter?: CanonicalImportService;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
@@ -417,6 +420,7 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
+    ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
   });
@@ -717,7 +721,8 @@ export function createReviewsAppHandler(
       path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
       path === "/v1/admin/requests/health" ||
-      path === "/v1/admin/imports"
+      path === "/v1/admin/imports" ||
+      path === "/v1/admin/imports/pictures"
     ) {
       return adminModeration(request);
     }
