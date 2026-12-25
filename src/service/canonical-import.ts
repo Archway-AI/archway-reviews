@@ -16,6 +16,7 @@ import {
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import type { PublicationState } from "../domain/publication.ts";
 import { runScreening, screeningTransition } from "../domain/screening.ts";
@@ -614,8 +615,13 @@ export function createCanonicalImportService(
 
         const nextSubjectKind =
           item.isDeleted && item.productId === null ? existing.subjectKind : item.subjectKind;
-        const nextProductId =
-          item.isDeleted && item.productId === null ? existing.productId : item.productId;
+        // A review in the old form `shopify-<digits>` keeps it. Moved alone, it would leave the AI
+        // summary, groups and questions of its product behind, and the summary would outlive its
+        // erasure. scripts/fix-okendo-product-ids.sql moves them together.
+        const keepsProduct =
+          (item.isDeleted && item.productId === null) ||
+          okendoProductId(existing.productId ?? "") === item.productId;
+        const nextProductId = keepsProduct ? existing.productId : item.productId;
         const nextRevision = contentChanged
           ? existing.currentRevision + 1
           : existing.currentRevision;

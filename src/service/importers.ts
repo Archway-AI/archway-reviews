@@ -26,6 +26,7 @@ import {
   parsePowerReviewsXml,
   parseTrustpilotCsv,
   parseYotpoCsv,
+  productMatchKeys,
   type CsvRecordNormalizer,
   withRecordLanguage,
   type ImportRowChunkStream,
@@ -407,9 +408,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           body: parsedContent.value.body,
         };
         const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
-        const keyCandidates = importKeyWindow(keyring, tenantId, keyInput, retainedKeys, {
-          bodySha256,
-        });
+        const keyCandidates = productMatchKeys(row.source, productMatchKey).flatMap((key) =>
+          importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey: key }, retainedKeys, {
+            bodySha256,
+          }),
+        );
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
           const rk = `${row.source}\0${row.sourceId}`;
