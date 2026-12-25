@@ -1,4 +1,4 @@
-// Migration 0034: the filtered public reads run on indexes under FORCE row level security. Each
+// Migration 0036: the filtered public reads run on indexes under FORCE row level security. Each
 // case captures the exact statement the store layer sends, then runs EXPLAIN ANALYZE on it as the
 // RLS-bound `reviews_app` role in a tenant-scoped transaction.
 import type pg from "pg";
@@ -57,7 +57,7 @@ async function capture(run: (db: Pick<Db, "query">) => Promise<unknown>): Promis
   return seen;
 }
 
-describe("W1-B filtered read indexes over PostgreSQL (migration 0034)", () => {
+describe("W1-B filtered read indexes over PostgreSQL (migration 0036)", () => {
   let w: World;
   let app: pg.Pool;
   let tenantId: string;

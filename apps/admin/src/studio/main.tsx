@@ -3,7 +3,13 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../client.ts";
 import { createShopifyEmbeddedAdminClient } from "../shopify-embedded.ts";
-import { AUTH_CALLBACK_PATH, browserAuthEnv, createStudioAuth, type StudioAuth } from "./auth.ts";
+import {
+  AUTH_CALLBACK_PATH,
+  browserAuthEnv,
+  createStudioAuth,
+  readAuthErrorParam,
+  type StudioAuth,
+} from "./auth.ts";
 import { parseStudioSession, type StudioSession } from "./session.ts";
 import { StudioApp } from "./StudioApp.tsx";
 import { STUDIO_VIEWS } from "./views.ts";
@@ -63,14 +69,29 @@ const auth =
     ? createStudioAuth(session.oidc, browserAuthEnv(), basePath)
     : null;
 let signInFailed = false;
+let signInErrorMessage: string | null = null;
 const normalizedPathname = window.location.pathname.replace(/\/+$/, "") || "/";
 if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
+  const callbackSearch = window.location.search;
+  const callbackError = readAuthErrorParam(callbackSearch);
+  const callbackOauthError = new URLSearchParams(callbackSearch).get("error")?.trim() ?? "";
   // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
   const result = auth
     ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: basePath || "/" }))
     : { ok: false, returnTo: basePath || "/" };
   signInFailed = !result.ok;
-  window.history.replaceState(null, "", result.returnTo);
+  let nextUrl = result.returnTo;
+  if (!result.ok) {
+    signInErrorMessage = callbackError;
+    const target = new URL(result.returnTo, window.location.origin);
+    if (callbackOauthError === "access_denied") {
+      target.searchParams.set("error", "access_denied");
+    } else {
+      target.searchParams.set("auth_error", "1");
+    }
+    nextUrl = target.pathname + target.search + target.hash;
+  }
+  window.history.replaceState(null, "", nextUrl);
 }
 const client = await createClient(session, auth);
 const root = document.getElementById("root");
@@ -83,6 +104,7 @@ if (root)
         views={STUDIO_VIEWS}
         {...(auth ? { auth } : {})}
         signInFailed={signInFailed}
+        signInErrorMessage={signInErrorMessage}
       />
     </StrictMode>,
   );

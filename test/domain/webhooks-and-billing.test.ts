@@ -403,9 +403,9 @@ describe("billing domain", () => {
 
   it("keeps the migration's check constraints equal to the TypeScript lists", () => {
     const sql = read("migrations/0014_outbound_webhooks_and_billing.sql");
-    // 0014 created the paid tiers; 0040 widened the check to add `free`.
+    // 0014 created the paid tiers; 0042 widened the check to add `free`.
     expect(sql).toContain(`plan_tier in (${list(PLAN_TIERS.filter((t) => t !== "free"))})`);
-    expect(read("migrations/0040_w2d_sampling_and_syndication_sftp.sql")).toContain(
+    expect(read("migrations/0042_w2d_sampling_and_syndication_sftp.sql")).toContain(
       `plan_tier in (${list(PLAN_TIERS)})`,
     );
     expect(sql).toContain(`billing_interval in (${list(BILLING_INTERVALS)})`);

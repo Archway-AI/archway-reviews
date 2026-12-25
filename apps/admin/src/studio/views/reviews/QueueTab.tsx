@@ -14,6 +14,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { formatCount } from "../../shell-chrome.ts";
 import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
 import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import {
@@ -511,7 +512,7 @@ function QueueAlertsCard(props: {
       badge={
         props.alerts.length > 0 ? (
           <Badge tone="warn">
-            {props.alerts.length} {props.alerts.length === 1 ? "alert" : "alerts"}
+            {formatCount(props.alerts.length)} {props.alerts.length === 1 ? "alert" : "alerts"}
           </Badge>
         ) : null
       }
@@ -913,7 +914,7 @@ export function QueueTab() {
         badge={
           queue.status === "ready" && queue.data.length > 0 ? (
             <Badge tone="accent" className="tabular-nums">
-              {queue.data.length} waiting
+              {formatCount(queue.data.length)} waiting
             </Badge>
           ) : null
         }

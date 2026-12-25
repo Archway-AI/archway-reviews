@@ -85,7 +85,8 @@ describe("Needs review tab", () => {
     await settle();
 
     const pill = view.container.querySelector('[data-tab="queue"] [data-tab-count]');
-    expect(pill?.getAttribute("data-tab-count")).toBe(String(pending));
+    expect(pill?.getAttribute("data-tab-count")).toBe("queue");
+    expect(pill?.textContent).toBe(pending.toLocaleString("en-US"));
     expect(pill?.className).toContain("tabular-nums");
 
     const panel = activePanel(view.container);
@@ -98,7 +99,7 @@ describe("Needs review tab", () => {
     expect(listDecidedReviews).not.toHaveBeenCalled();
   });
 
-  it("hides the pill while the count is unknown or zero", async () => {
+  it("hides the pill while the count is unknown and shows a zero count", async () => {
     const sample = createSampleReviewsAdminClient();
     const unknown = showReviews({ ...sample, getSetupStatus: never }, "queue");
     expect(unknown.container.querySelector("[data-tab-count]")).toBeNull();
@@ -113,8 +114,8 @@ describe("Needs review tab", () => {
       "queue",
     );
     await settle();
-    expect(zero.container.querySelector('[data-tab="queue"]')?.textContent).toBe("Needs review");
-    expect(zero.container.querySelector("[data-tab-count]")).toBeNull();
+    expect(zero.container.querySelector('[data-tab="queue"]')?.textContent).toBe("Needs review0");
+    expect(zero.container.querySelector('[data-tab-count="queue"]')?.textContent).toBe("0");
   });
 
   it("offers All reviews from an empty queue", async () => {
@@ -139,7 +140,9 @@ describe("All reviews tab", () => {
     await settle();
     await settle();
 
-    expect(view.container.querySelector('[data-tab="published"]')?.textContent).toBe("All reviews");
+    const tab = view.container.querySelector('[data-tab="published"]');
+    expect(tab?.firstElementChild?.textContent).toBe("All reviews");
+    expect(tab?.querySelector('[data-tab-count="published"]')?.textContent).toMatch(/^[\d,]+$/);
     const panel = activePanel(view.container);
     expect(panel.querySelector("[data-reviews-summary]")).not.toBeNull();
     expect(

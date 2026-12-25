@@ -123,12 +123,15 @@ const DECIDED_FROM_REVISIONS = `from review r
 /**
  * Every decided review, reading only `review` and an index probe of `decision`. Revisions are
  * append-only and every decision and published_revision names one that exists, so a decided
- * review has a decided revision exactly when it has an effective decision.
+ * review has a decided revision exactly when it has an effective decision. The probe is a lateral
+ * `limit 1`: an `exists` becomes a semi-join, which the planner may hash over a full scan of
+ * `decision`.
  */
 const DECIDED_FROM_REVIEWS = `from review r
-  where ${DECIDED_REVIEW}
-    and exists (select 1 from decision d
-      where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION})`;
+  join lateral (select 1 from decision d
+    where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
+    limit 1) decided on true
+  where ${DECIDED_REVIEW}`;
 
 /** A published review's rating is `r.published_rating`, so only other ratings and search read `v`. */
 function filterSql(

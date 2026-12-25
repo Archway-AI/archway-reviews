@@ -30,6 +30,13 @@ export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
 export function ReviewsView() {
   const counts = useSetupCounts();
+  const tabCounts = counts
+    ? {
+        queue: counts.pendingModeration,
+        published: Math.max(counts.decidedReviews, counts.publishedReviews),
+        qa: counts.pendingQuestions,
+      }
+    : undefined;
   return (
     <Page>
       <PageHeader
@@ -37,7 +44,7 @@ export function ReviewsView() {
         description="Manage published reviews, moderate new submissions without star ratings, and answer customer questions."
       />
       <RouteTabs
-        tabCounts={{ queue: counts?.pendingModeration ?? null }}
+        tabCounts={tabCounts}
         panels={{
           queue: <QueueTab />,
           published: <DecidedTab />,

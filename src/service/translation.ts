@@ -1,5 +1,5 @@
 // Cached AI review translation. A review revision is translated into a locale at most once: the
-// result is stored in `review_translation` (migration 0037) and every later read reuses it.
+// result is stored in `review_translation` (migration 0039) and every later read reuses it.
 //
 // FTC 16 CFR 465: a translation is shown only with its disclosure (`isTranslated`, `translatedFrom`)
 // and the unaltered original (`originalTitle`, `originalBody`). Only a published review's

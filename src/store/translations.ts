@@ -2,7 +2,7 @@ import type { Locale } from "../domain/locales.ts";
 import type { Db } from "./db.ts";
 import { lockTenantLifecycle } from "./tenants.ts";
 
-/** One cached machine translation of one review revision into one locale (migration 0037). */
+/** One cached machine translation of one review revision into one locale (migration 0039). */
 export interface TranslationRow {
   readonly reviewId: string;
   readonly revision: number;
@@ -114,7 +114,7 @@ export async function releaseTranslationLease(
  * longer the review's published one (unpublished, rejected, edited, erased or scrubbed since its
  * text was read). The tenant row is locked first, then the review row (`for no key update`, which
  * also covers the caller's language update), so an erasure either commits before this check or
- * waits for this transaction and then removes the row (migration 0037's trigger).
+ * waits for this transaction and then removes the row (migration 0039's trigger).
  */
 export async function saveTranslation(
   db: Db,

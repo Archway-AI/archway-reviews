@@ -4,12 +4,15 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 `DESIGN.md` in `archway-console` lists the agreed drawings. This app's are 4.4 Reviews with Commerce and 4.2 Reviews inside Shopify.
 
-## Today, 22 December 2026
+## Today, 24 December 2026
 
 - In its own window, every page is in the shared frame, with or without Console. Without Console the frame gets `console="none"`.
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
 - Inside Shopify admin or another host it draws no Archway frame.
-- A person can sign in with Console. The browser keeps the token and the app's server forwards it.
+- Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
+- Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
+- On `/reviews`, the page defaults to the `Decided` tab when the moderation queue is empty and published reviews exist, with locale-formatted counts on tabs, navigation badges, and KPIs.
+- On Overview, stores with published reviews or shadow mode collapse the `Finish setup` card into a single-line active summary strip with an expandable `View setup` toggle.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
 - Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
 - Requests has an Email template tab. It edits the request email, previews it in a sandboxed frame at desktop and mobile widths, and sends a test email.
@@ -20,6 +23,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 | Part                 | Path                                     |
 | -------------------- | ---------------------------------------- |
 | Frame                | `apps/admin/src/studio/ReviewsFrame.tsx` |
+| Shell chrome helpers | `apps/admin/src/studio/shell-chrome.ts`  |
 | What Console knows   | `apps/admin/src/studio/console-frame.ts` |
 | Sign-in from Console | `apps/admin/src/studio/auth.ts`          |
 | Pages and addresses  | `apps/admin/src/studio/routes.ts`        |
