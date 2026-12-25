@@ -27,7 +27,8 @@ export interface PeerApp {
 export interface StudioStore {
   readonly name: string;
   readonly domain: string;
-  readonly timezone: string;
+  /** Null when the store's zone is not known. Times then use the viewer's own zone. */
+  readonly timezone: string | null;
 }
 
 export type StudioMode = "sample" | "live";
@@ -60,7 +61,7 @@ export const DEFAULT_OPERATOR_NAME = "Member";
 export interface StudioSession {
   readonly storeName: string;
   readonly storeDomain: string;
-  readonly timezone: string;
+  readonly timezone: string | null;
   readonly stores: readonly StudioStore[];
   readonly peerApps: readonly PeerApp[];
   readonly consoleUrl: string | null;
@@ -246,7 +247,8 @@ export function parseStore(raw: unknown): StudioStore | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
   const name = plainText(record.name, 120);
-  if (!name || !isStoreDomain(record.domain) || !isTimeZone(record.timezone)) return null;
+  if (!name || !isStoreDomain(record.domain)) return null;
+  if (record.timezone !== null && !isTimeZone(record.timezone)) return null;
   return { name, domain: record.domain, timezone: record.timezone };
 }
 
@@ -271,11 +273,9 @@ export function parsePeerApps(raw: unknown): readonly PeerApp[] {
 /** Parses untrusted session JSON (boot payload or `/api/session`), falling back to sample data. */
 export function parseStudioSession(raw: unknown): StudioSession {
   const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-  const primary = parseStore({
-    name: record.storeName,
-    domain: record.storeDomain,
-    timezone: record.timezone,
-  });
+  // A zone this browser cannot use is unknown too. It must not cost the session its store.
+  const timezone = isTimeZone(record.timezone) ? record.timezone : null;
+  const primary = parseStore({ name: record.storeName, domain: record.storeDomain, timezone });
   const mode: StudioMode = record.mode === "live" ? "live" : "sample";
   const shopifyApiKey = plainText(record.shopifyApiKey, 128);
   const shopifyEmbedded = record.shopifyEmbedded === true && shopifyApiKey !== null;
@@ -285,7 +285,7 @@ export function parseStudioSession(raw: unknown): StudioSession {
       ? {
           name: plainText(record.storeName, 120) ?? CONNECTED_STORE_NAME,
           domain: "",
-          timezone: isTimeZone(record.timezone) ? record.timezone : "UTC",
+          timezone,
         }
       : null;
   const store = primary ?? unverified ?? SAMPLE_STORE;
