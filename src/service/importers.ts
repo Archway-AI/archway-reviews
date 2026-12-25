@@ -473,10 +473,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const bodySha256 = bodyHash(parsedContent.value.body);
         const keyInput = importKeyInput(row, resolvedProductId, parsedContent.value.body, i);
         const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
-        const keyCandidates = productMatchKeys(row.source, keyInput.productMatchKey).flatMap((key) =>
-          importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey: key }, retainedKeys, {
-            bodySha256,
-          }),
+        const keyCandidates = productMatchKeys(row.source, keyInput.productMatchKey).flatMap(
+          (key) =>
+            importKeyWindow(
+              keyring,
+              tenantId,
+              { ...keyInput, productMatchKey: key },
+              retainedKeys,
+              {
+                bodySha256,
+              },
+            ),
         );
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
