@@ -1722,7 +1722,12 @@ describe("request body caps before authentication", () => {
           })
         ).status;
       const twoMiB = 2 * 1024 * 1024;
-      for (const path of ["/v1/mcp", "/v1/admin/imports", "/v1/admin/import-anything"]) {
+      for (const path of [
+        "/v1/mcp",
+        "/v1/admin/imports",
+        "/v1/admin/imports/pictures",
+        "/v1/admin/import-anything",
+      ]) {
         expect(await post(path, twoMiB)).toBe(413);
         expect(await post(path, twoMiB, { authorization: "" })).toBe(413);
       }
@@ -1733,6 +1738,7 @@ describe("request body caps before authentication", () => {
         await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),
       ).toBe(413);
       expect(await post("/v1/admin/imports", twoMiB, wellFormedBearer)).toBe(401);
+      expect(await post("/v1/admin/imports/pictures", twoMiB, wellFormedBearer)).toBe(401);
       expect(await post("/v1/mcp", 12 * 1024 * 1024 + 1, wellFormedBearer)).toBe(413);
       expect(await post("/v1/admin/moderation/queue", twoMiB, wellFormedBearer)).toBe(413);
     } finally {

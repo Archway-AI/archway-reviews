@@ -748,6 +748,17 @@ describe("createRemoteMediaImporter", () => {
     },
   );
 
+  it("does not wait longer than its time limit for a name lookup", async () => {
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: createInMemoryMediaStorage().putMediaBlob,
+      resolveHostIps: () => new Promise(() => {}),
+      timeoutMs: 20,
+    });
+    await expect(
+      importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+    ).rejects.toMatchObject({ code: "ssrf_rejected", reason: "dns_error" });
+  });
+
   it("rejects malformed response headers and closes the stream", async () => {
     const { httpsRequestImpl, response } = recordingHttps(200, { "invalid header": "value" });
     const importer = createRemoteMediaImporter({

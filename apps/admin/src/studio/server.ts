@@ -81,6 +81,8 @@ const SAFE_MEDIA_TYPES = new Set([
 ]);
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_BODY_BYTES = 12 * 1024 * 1024;
+/** These carry a file, or a large part of one. */
+const IMPORT_PATHS = new Set(["/v1/admin/imports", "/v1/admin/imports/pictures"]);
 const FORWARDED_REQUEST_HEADERS = [
   "authorization",
   "content-type",
@@ -291,7 +293,7 @@ function frameModeFor(url: URL, env: StudioEnv): FrameMode {
 export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): StudioSession {
   const frame = frameModeFor(url, env);
   const live = upstreamBase(env) !== null;
-  const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : "UTC";
+  const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : null;
   // Query parameters never pick the store. Live identity comes from the Shopify frame or, for
   // standalone Studio, from the authenticated setup call after the page loads.
   const store = !live
@@ -619,8 +621,7 @@ async function proxy(
   }
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (request.method !== "GET") {
-    const limit =
-      upstreamPath === "/v1/admin/imports" ? MAX_IMPORT_BODY_BYTES : MAX_PROXY_BODY_BYTES;
+    const limit = IMPORT_PATHS.has(upstreamPath) ? MAX_IMPORT_BODY_BYTES : MAX_PROXY_BODY_BYTES;
     const declared = request.headers.get("content-length");
     if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > limit))
       return json(413, { error: "payload_too_large" }, { connection: "close" });
@@ -906,7 +907,7 @@ export function createReviewsStudioHandler(
 
 function maxRequestBodyForRoute(pathname: string, headers: Headers): number {
   if (pathname === "/api/auth/token") return MAX_TOKEN_REQUEST_BYTES;
-  if (pathname === "/api/v1/admin/imports") {
+  if (pathname.startsWith("/api") && IMPORT_PATHS.has(pathname.slice("/api".length))) {
     return /^Bearer\s+\S+$/i.test(headers.get("authorization") ?? "")
       ? MAX_IMPORT_BODY_BYTES
       : MAX_PROXY_BODY_BYTES;

@@ -73,6 +73,7 @@ import type { ImportSource } from "../../../src/domain/import-key.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
+  HELD_BACK_AS,
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
@@ -87,7 +88,12 @@ import {
   isCheckoutCroConfig,
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
-import type { ImportReport } from "../../../src/service/importers.ts";
+import type {
+  ImportHistoryEntry,
+  ImportPart,
+  ImportPicturesReport,
+  ImportReport,
+} from "../../../src/service/importers.ts";
 import type {
   ReviewsConfigApplyReceipt,
   ReviewsConfigExportResult,
@@ -609,7 +615,15 @@ export interface ReviewsAdminClient {
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
+    readonly part?: ImportPart;
   }): Promise<ImportReport>;
+  /** Copies the pictures of reviews that `runImport` brought in. Goes on at `next`. */
+  copyImportPictures(input: {
+    readonly format: AdminImportFormat;
+    readonly payload: string;
+    readonly from: number;
+  }): Promise<ImportPicturesReport>;
+  listImports(): Promise<readonly ImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
   upsertProductGroup(input: UpsertProductGroupInput): Promise<ProductGroup>;
   rotateFeedToken(channel: SyndicationChannel): Promise<FeedTokenRotation>;
@@ -837,6 +851,7 @@ const isModerationItem = shape<ModerationItem>({
       flags: arrayOf(isFlag),
     }),
     media: optional(arrayOf(isMedia)),
+    heldBackAs: optional(oneOf(...HELD_BACK_AS)),
   }),
   published: nullable(
     shape<NonNullable<ModerationItem["published"]>>({
@@ -1353,6 +1368,18 @@ const isLiftReport = shape<ExperimentLiftReport>({
   ),
 });
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
+const isImportCounts = shape<ImportReport["counts"]>({
+  total: isCount,
+  created: isCount,
+  publishedOnImport: isCount,
+  queuedForModeration: isCount,
+  merged: isCount,
+  remoderationOpened: isCount,
+  tombstoneSkipped: isCount,
+  unmapped: isCount,
+  conflicts: isCount,
+  mediaNotImported: optional(isCount),
+});
 const isImportReport = shape<ImportReport>({
   batchId: isId,
   source: memberOf<ImportSource>({
@@ -1367,20 +1394,35 @@ const isImportReport = shape<ImportReport>({
     import_reviewsio: true,
     shop_app: true,
   }),
-  counts: shape<ImportReport["counts"]>({
-    total: isCount,
-    created: isCount,
-    publishedOnImport: isCount,
-    queuedForModeration: isCount,
-    merged: isCount,
-    remoderationOpened: isCount,
-    tombstoneSkipped: isCount,
-    unmapped: isCount,
-    conflicts: isCount,
-  }),
+  counts: isImportCounts,
   unmapped: arrayOf(isRowIssue),
   conflicts: arrayOf(isRowIssue),
   rejectedMediaUrls: isStringArray,
+});
+const isImportPicturesReport = shape<ImportPicturesReport>({
+  next: nullable(isCount),
+  added: isCount,
+  refused: isCount,
+  failed: isCount,
+});
+const isImportHistoryEntry = shape<ImportHistoryEntry>({
+  batchId: isId,
+  source: memberOf<ImportHistoryEntry["source"]>({
+    import_judgeme: true,
+    import_okendo: true,
+    import_trustpilot: true,
+    import_powerreviews: true,
+    import_yotpo: true,
+    import_loox: true,
+    import_junip: true,
+    import_klaviyo: true,
+    import_reviewsio: true,
+  }),
+  status: memberOf<ImportHistoryEntry["status"]>({ running: true, failed: true, completed: true }),
+  counts: nullable(isImportCounts),
+  part: optional(nullable(shape<ImportPart>({ offset: isCount, rows: isCount, of: isCount }))),
+  startedAt: isDate,
+  finishedAt: nullable(isDate),
 });
 const isQuestion = shape<AdminQaQuestion>({
   id: isId,
@@ -2091,6 +2133,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
+    copyImportPictures: (input) =>
+      call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),
+    async listImports() {
+      const res = await call<{ readonly imports: readonly ImportHistoryEntry[] }>(
+        "GET",
+        "/v1/admin/imports",
+        listOf("imports", isImportHistoryEntry),
+      );
+      return res.imports;
+    },
     async listProductGroups() {
       const res = await call<{ readonly groups: readonly ProductGroup[] }>(
         "GET",

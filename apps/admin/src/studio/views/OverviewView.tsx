@@ -88,7 +88,7 @@ export function deadlineText({ decisionSlaHours, deadlineDays }: PublishPolicy):
     decisionSlaHours < deadlineDays * 24
       ? `Aim to decide within ${say(decisionSlaHours, "hour", "hours")}. `
       : "";
-  return `${target}A review nobody decides on goes live on its own after ${say(deadlineDays, "day", "days")}. Star ratings stay hidden until you decide.`;
+  return `${target}A review nobody decides on goes live on its own after ${say(deadlineDays, "day", "days")}, unless your old app had held it back. Star ratings stay hidden until you decide.`;
 }
 
 export function AttentionCard(props: { readonly status: AdminSetupStatus; readonly onOpen: Open }) {

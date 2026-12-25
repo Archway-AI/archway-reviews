@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { IMPORT_SOURCES, parseCsv } from "../../src/domain/import-key.ts";
+import {
+  IMPORT_SOURCES,
+  parseCsv,
+  parseJudgemeCsv,
+  parseOkendoCsv,
+  parseYotpoCsv,
+} from "../../src/domain/import-key.ts";
 import {
   parseJunipCsv,
   parseKlaviyoCsv,
@@ -313,5 +319,76 @@ describe("streaming chunk generators", () => {
     expect(gen.next().value).toHaveLength(2);
     const second = gen.next();
     expect(second.done ? [] : second.value.map((r) => r.sourceId)).toEqual(["l2", "l3"]);
+  });
+});
+
+describe("a status or reply setting that is not clear", () => {
+  it.each([
+    ["Judge.me", parseJudgemeCsv, "body,rating,curated"],
+    ["Okendo", parseOkendoCsv, "body,rating,status"],
+    ["Yotpo", parseYotpoCsv, "review_content,review_score,Review Status"],
+    ["Loox", parseLooxCsv, "review,rating,status"],
+    ["Junip", parseJunipCsv, "body,rating,state"],
+    ["Klaviyo", parseKlaviyoCsv, "content,rating,status"],
+    ["REVIEWS.io", parseReviewsIoCsv, "review,rating,status"],
+  ])("waits for moderation when the %s status is empty", (_app, parse, header) => {
+    const withoutStatus = header.split(",").slice(0, 2).join(",");
+    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe("pending");
+    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe("published");
+  });
+
+  it.each([
+    ["Judge.me", parseJudgemeCsv, "body,rating,status,curated"],
+    ["Junip", parseJunipCsv, "body,rating,state,status"],
+    ["Klaviyo", parseKlaviyoCsv, "content,rating,state,status"],
+  ])("holds a %s review back when one of two status columns does", (_app, parse, header) => {
+    expect(parse(`${header}\nBad,1,published,spam\n`)[0]?.sourceStatus).toBe("hidden");
+    expect(parse(`${header}\nBad,1,rejected,published\n`)[0]?.sourceStatus).toBe("rejected");
+    expect(parse(`${header}\nGood,5,,published\n`)[0]?.sourceStatus).toBe("published");
+  });
+
+  it("reads Okendo's reply setting with spaces in its name too", () => {
+    const csv = "body,rating,reply,Reply Is Public\nGood,5,For the team,false\n";
+    expect(parseOkendoCsv(csv)[0]?.replyIsPublic).toBe(false);
+  });
+
+  it.each([
+    ["true", "", "published"],
+    ["1", "", "published"],
+    ["true", "Approved", "published"],
+    ["true", "Rejected", "rejected"],
+    ["true", "Escalated", "pending"],
+    ["0", "", "hidden"],
+    ["no", "Approved", "hidden"],
+    ["", "", "pending"],
+    ["", "Approved", "published"],
+  ])("reads Yotpo's Published %j with Review Status %j as %s", (published, status, expected) => {
+    const csv = `Review Content,Review Score,Published,Review Status\nGood,5,${published},${status}\n`;
+    expect(parseYotpoCsv(csv)[0]?.sourceStatus).toBe(expected);
+  });
+
+  it.each([
+    ["true", true],
+    ["Public", true],
+    ["f", false],
+    ["internal", false],
+    ["", false],
+  ])("shows a Yotpo reply marked %j on the site: %s", (value, shown) => {
+    const csv = `Review Content,Review Score,Comment Content,Comment Public\nGood,5,Hi,${value}\n`;
+    expect(parseYotpoCsv(csv)[0]?.replyIsPublic).toBe(shown);
+    expect(
+      parseYotpoCsv("Review Content,Review Score,Comment Content\nGood,5,Hi\n")[0]?.replyIsPublic,
+    ).toBe(true);
+  });
+
+  it("reads column names with spaces in every format", () => {
+    const [row] = parseReviewsIoCsv(
+      "Product Review ID,SKU,Rating,Review,Date Created,Status\nr1,S1,5,Great,2026-11-01,pending\n",
+    );
+    expect(row).toMatchObject({
+      sourceId: "r1",
+      submittedAt: new Date("2026-11-01"),
+      sourceStatus: "pending",
+    });
   });
 });

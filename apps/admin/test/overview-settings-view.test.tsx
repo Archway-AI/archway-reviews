@@ -229,7 +229,9 @@ describe("Overview", () => {
     expect(html).toContain(SAMPLE_MODE_COPY);
     expect(html).toContain("Star ratings stay hidden until you decide");
     expect(html).toContain("Aim to decide within 48 hours.");
-    expect(html).toContain("goes live on its own after 14 days.");
+    expect(html).toContain(
+      "goes live on its own after 14 days, unless your old app had held it back.",
+    );
     for (const label of ["Open queue", "Open questions", "See all reviews", "See analytics"])
       expect(html).toContain(label);
   });
@@ -237,7 +239,7 @@ describe("Overview", () => {
   it("names no decision target that lies after the deadline", () => {
     const { publishPolicy } = status();
     expect(deadlineText({ ...publishPolicy, decisionSlaHours: 48, deadlineDays: 1 })).toBe(
-      "A review nobody decides on goes live on its own after 1 day. Star ratings stay hidden until you decide.",
+      "A review nobody decides on goes live on its own after 1 day, unless your old app had held it back. Star ratings stay hidden until you decide.",
     );
     expect(deadlineText({ ...publishPolicy, decisionSlaHours: 1, deadlineDays: 1 })).toContain(
       "Aim to decide within 1 hour. ",

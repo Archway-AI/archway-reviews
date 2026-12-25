@@ -8,9 +8,11 @@ import { hasNul, isSafeKey } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
 import { displayEvidence } from "../domain/reasons.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
+import type { ImportPictures } from "../service/import-pictures.ts";
 import {
   csvImportHashes,
   type CsvImportFormat,
+  type ImportPart,
   type ImportReport,
   type ImportService,
 } from "../service/importers.ts";
@@ -233,6 +235,7 @@ export async function runImport(
   tenantId: string,
   format: ImportFormat,
   payload: string,
+  part?: ImportPart,
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
@@ -241,7 +244,21 @@ export async function runImport(
     source,
     chunks: [payload],
     ...csvImportHashes(source, payload),
+    part,
   });
+}
+
+function isImportPart(value: unknown): value is ImportPart {
+  if (typeof value !== "object" || value === null) return false;
+  const { offset, rows, of } = value as Record<keyof ImportPart, unknown>;
+  return (
+    Number.isSafeInteger(offset) &&
+    Number.isSafeInteger(rows) &&
+    Number.isSafeInteger(of) &&
+    (offset as number) >= 0 &&
+    (rows as number) > 0 &&
+    (offset as number) + (rows as number) <= (of as number)
+  );
 }
 
 export interface AdminModerationHandlerDeps {
@@ -272,6 +289,7 @@ export interface AdminModerationHandlerDeps {
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
   readonly importer?: ImportService;
+  readonly importPictures?: ImportPictures;
   readonly getMediaBlob?: GetMediaBlob;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
 }
@@ -294,7 +312,9 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
  *   GET  /v1/admin/analytics?range=30d|90d|12m|all
- *   POST /v1/admin/imports                                            { format, payload }
+ *   GET  /v1/admin/imports
+ *   POST /v1/admin/imports                                            { format, payload, part? }
+ *   POST /v1/admin/imports/pictures                                   { format, payload, from? }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
  * rating only for decided reviews and are person-only. Every mutation is
@@ -569,19 +589,58 @@ export function createAdminModerationHandler(
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
 
+        case "GET imports": {
+          if (!deps.importer) break;
+          return jsonResponse(200, { imports: await deps.importer.listImports(auth.tenantId) });
+        }
+
         case "POST imports": {
           if (!deps.importer) break;
           requireLead(auth.actor);
           const body = await readJsonBody(request);
-          if (!body || !isImportFormat(body.format) || typeof body.payload !== "string") {
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            typeof body.payload !== "string" ||
+            (body.part !== undefined && !isImportPart(body.part))
+          ) {
             throw new ReviewError("invalid_command", {
-              expected: "{ format, payload }",
+              expected: "{ format, payload, part?: { offset, rows, of } }",
               formats: IMPORT_FORMATS,
             });
           }
           return jsonResponse(
             200,
-            await runImport(deps.importer, auth.tenantId, body.format, body.payload),
+            await runImport(deps.importer, auth.tenantId, body.format, body.payload, body.part),
+          );
+        }
+
+        case "POST imports/pictures": {
+          if (!deps.importPictures) break;
+          requireLead(auth.actor);
+          const body = await readJsonBody(request);
+          const from = body?.from ?? 0;
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            body.format === "powerreviews_xml" ||
+            typeof body.payload !== "string" ||
+            !Number.isSafeInteger(from) ||
+            (from as number) < 0
+          ) {
+            throw new ReviewError("invalid_command", {
+              expected: "{ format, payload, from? }",
+              formats: Object.keys(CSV_STREAM_FORMATS),
+            });
+          }
+          await assertCsvParses(body.payload);
+          return jsonResponse(
+            200,
+            await deps.importPictures.copyPictures(auth.tenantId, {
+              source: CSV_STREAM_FORMATS[body.format],
+              payload: body.payload,
+              from: from as number,
+            }),
           );
         }
       }
