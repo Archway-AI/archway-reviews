@@ -29,7 +29,7 @@ const ANALYTICS: ReviewAnalytics = {
   timeline: [{ startAt: new Date("2026-01-01T00:00:00.000Z"), count: 3 }],
   undated: 0,
   sources: [{ source: "import_judgeme", count: 2, average: 4.5 }],
-  topProducts: [{ productId: "p-1", count: 2, average: 4.5 }],
+  topProducts: [{ productId: "p-1", productName: "Mug", count: 2, average: 4.5 }],
 };
 
 const BASE = "https://reviews.example.test";
@@ -375,6 +375,22 @@ const rows: readonly Row[] = [
     method: "GET",
     path: "/v1/admin/reviews?state=rejected&productId=p+1&rating=2&subject=store&replied=false&search=a%26b&limit=10&offset=20",
     respond: { items: [], total: 0, limit: 10, offset: 20 },
+  },
+  {
+    name: "listProducts (no options)",
+    run: (c) => c.listProducts(),
+    method: "GET",
+    path: "/v1/admin/products",
+    respond: { items: [] },
+    result: [],
+  },
+  {
+    name: "listProducts (search and limit)",
+    run: (c) => c.listProducts({ search: "a&b", limit: 20 }),
+    method: "GET",
+    path: "/v1/admin/products?search=a%26b&limit=20",
+    respond: { items: [{ productId: "849", name: null, reviewCount: 3 }] },
+    result: [{ productId: "849", name: null, reviewCount: 3 }],
   },
   {
     name: "getDecidedReview",
@@ -805,6 +821,11 @@ const MALFORMED = [
   ],
   ["getDecidedReview {}", (c: ReviewsAdminClient) => c.getDecidedReview(ID), { id: "r" }],
   [
+    "listProducts item without a count",
+    (c: ReviewsAdminClient) => c.listProducts(),
+    { items: [{ productId: "849", name: null }] },
+  ],
+  [
     "listReviewReplies items [{}]",
     (c: ReviewsAdminClient) => c.listReviewReplies(ID),
     { items: [{}], total: 1, limit: 20, offset: 0 },
@@ -995,6 +1016,7 @@ const EVERY_JSON_CALL = {
   getModerationItem: (c) => c.getModerationItem("r"),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
+  listProducts: (c) => c.listProducts(),
   listReviewReplies: (c) => c.listReviewReplies("r"),
   getReviewTimeline: (c) => c.getReviewTimeline("r"),
   setReviewAffiliation: (c) =>

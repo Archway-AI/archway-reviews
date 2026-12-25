@@ -125,6 +125,7 @@ import {
   type AdminDecidedReview,
   type AdminDecidedReviewListOptions,
   type AdminDecidedReviewPage,
+  type AdminProduct,
   type AdminDecidedState,
   type AdminFeedChannelStatus,
   type AdminGsrEligibility,
@@ -261,8 +262,12 @@ function readOffset(value: number | undefined): number {
   return value;
 }
 
+function productName(productId: string | null): string | null {
+  return SAMPLE_PRODUCTS.find((product) => product.id === productId)?.title ?? null;
+}
+
 function productTitle(productId: string | null): string {
-  return SAMPLE_PRODUCTS.find((product) => product.id === productId)?.title ?? "this product";
+  return productName(productId) ?? "this product";
 }
 
 function firstName(display: string | null): string {
@@ -1395,6 +1400,7 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
     id: review.id,
     subjectKind: "product",
     productId: review.productId,
+    productName: productName(review.productId),
     authorDisplayName: review.authorDisplayName,
     state: DECIDED_STATES.find((value) => value === review.state) ?? "published",
     verifiedBuyer: review.verifiedBuyer,
@@ -5534,6 +5540,7 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     topProducts: products
       .map((productId) => ({
         productId,
+        productName: productName(productId),
         ...rate(current.filter((review) => review.productId === productId)),
       }))
       .toSorted((a, b) => b.count - a.count || a.productId.localeCompare(b.productId))
@@ -5561,6 +5568,34 @@ const INTEGRITY_REDACTED = {
   reasons: [],
   countsRedacted: true,
 } as const;
+
+function listProducts(
+  state: State,
+  options: { readonly search?: string; readonly limit?: number },
+): readonly AdminProduct[] {
+  const limit = readLimit(options.limit, 20, 50);
+  const search = options.search?.trim().toLowerCase() ?? "";
+  const counts = new Map<string, number>();
+  for (const review of decidedReviews(state))
+    if (review.state === "published")
+      counts.set(review.productId, (counts.get(review.productId) ?? 0) + 1);
+  return out(
+    [...counts]
+      .map(([productId, reviewCount]) => ({
+        productId,
+        name: productName(productId),
+        reviewCount,
+      }))
+      .filter(
+        (product) =>
+          search === "" ||
+          product.name?.toLowerCase().includes(search) ||
+          product.productId === search,
+      )
+      .toSorted((a, b) => b.reviewCount - a.reviewCount)
+      .slice(0, limit),
+  );
+}
 
 function listDecided(state: State, options: AdminDecidedReviewListOptions): AdminDecidedReviewPage {
   const limit = readLimit(options.limit, 25, 100);
@@ -5628,11 +5663,15 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return out({
         id: review.id,
         state: review.state,
+        productName: productName(review.productId),
         revision: { n, title, body, rating },
         decision,
         replyCount: review.replies.length,
         flags: review.decided.flags,
       });
+    },
+    async listProducts(options = {}) {
+      return listProducts(state, options);
     },
     async listReviewReplies(reviewId, page = {}) {
       const review = requireDecided(state, reviewId);

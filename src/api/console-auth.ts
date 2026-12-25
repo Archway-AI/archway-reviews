@@ -1312,7 +1312,9 @@ export function createConsoleS2sAuthenticator(
   const nonceStore =
     options.nonceStore ?? createMemoryNonceStore({ nowMs: () => clock.now().getTime() });
   return async (request) => {
-    if (!new URL(request.url).pathname.startsWith("/v1/config/")) return UNAUTHORIZED;
+    const pathname = new URL(request.url).pathname;
+    if (!pathname.startsWith("/v1/config/") && pathname !== "/v1/import/canonical-ndjson")
+      return UNAUTHORIZED;
     const verified = await verifyConsoleS2sRequest({
       secret: options.secret,
       request,

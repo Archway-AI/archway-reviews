@@ -26,7 +26,10 @@ const data: ReviewAnalytics = {
   ],
   undated: 0,
   sources: [{ source: "import_judgeme", count: 2_454, average: 4.78 }],
-  topProducts: [{ productId: "gid://shopify/Product/81234", count: 900, average: 4.9 }],
+  topProducts: [
+    { productId: "p-1", productName: "Linen apron", count: 950, average: 4.9 },
+    { productId: "gid://shopify/Product/81234", productName: null, count: 900, average: 4.9 },
+  ],
 };
 const render = (overrides: Partial<ReviewAnalytics> = {}) =>
   renderToStaticMarkup(<AnalyticsCards data={{ ...data, ...overrides }} />);
@@ -47,7 +50,8 @@ describe("Analytics", () => {
     expect(html).toContain("No requests sent in this period");
     expect(html).not.toMatch(/NaN|Infinity/);
     expect(html).toContain("Imported from Judge.me");
-    expect(html).toContain(">81234<");
+    expect(html).toContain(">Linen apron<");
+    expect(html).toContain(">Product 81234<");
     expect(html).toContain("December 1, 2026");
   });
 

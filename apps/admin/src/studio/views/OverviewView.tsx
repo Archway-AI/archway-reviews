@@ -1,8 +1,16 @@
 import { Button } from "@archwayai/ui";
+import { CheckCircle2, ChevronDown, ChevronUp } from "lucide-react";
+import { useState } from "react";
 import type { AdminSetupStatus } from "../../client.ts";
 import { type NavigateOptions, useResource, useStudio } from "../runtime.tsx";
 import type { StudioRouteId } from "../routes.ts";
-import { setupProgress } from "../setup.ts";
+import {
+  type ManualSetupStep,
+  type SetupProgress,
+  type SetupStep,
+  setupProgress,
+} from "../setup.ts";
+import { formatCount, shouldCollapseOverviewSetup } from "../shell-chrome.ts";
 import {
   Empty,
   Kpi,
@@ -11,6 +19,7 @@ import {
   ResourceView,
   SampleModeBanner,
   SectionCard,
+  useShellDisplay,
   useStoreTime,
 } from "../ui.tsx";
 import { changeText, stars } from "./analytics/words.ts";
@@ -200,8 +209,70 @@ function LatestReviews({ onOpen }: { readonly onOpen: Open }) {
   );
 }
 
+export function OverviewSetupStrip(props: {
+  readonly progress: SetupProgress;
+  readonly publishedReviews: number;
+  readonly shadowMode: boolean;
+  readonly onToggleManual: (step: ManualSetupStep, done: boolean) => void;
+  readonly onOpenRoute: (target: NonNullable<SetupStep["route"]>) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { progress, publishedReviews, shadowMode } = props;
+  const remaining = progress.total - progress.completed;
+  const summaryParts = [
+    publishedReviews > 0
+      ? `${formatCount(publishedReviews)} published ${publishedReviews === 1 ? "review" : "reviews"}`
+      : shadowMode
+        ? "Shadow mode active"
+        : null,
+    `${progress.completed} of ${progress.total} done`,
+    remaining > 0 ? `${remaining} ${remaining === 1 ? "step" : "steps"} left.` : null,
+  ].filter(Boolean);
+
+  return (
+    <div
+      data-overview-setup-strip=""
+      data-setup-collapsed={expanded ? "false" : "true"}
+      className="min-w-0 space-y-3"
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-card px-4 py-2.5 text-sm">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-ds-muted">
+          <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-ds-accent" />
+          <span className="font-medium text-ds-foreground">
+            {publishedReviews > 0 ? "Active store" : "Setup"}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">{summaryParts.join(" · ")}</span>
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-expanded={expanded}
+          data-setup-toggle=""
+          onClick={() => setExpanded((open) => !open)}
+        >
+          <span>{expanded ? "Hide setup" : "View setup"}</span>
+          {expanded ? (
+            <ChevronUp aria-hidden="true" className="size-3.5" />
+          ) : (
+            <ChevronDown aria-hidden="true" className="size-3.5" />
+          )}
+        </Button>
+      </div>
+      {expanded ? (
+        <SetupChecklistCard
+          progress={progress}
+          onToggleManual={props.onToggleManual}
+          onOpenRoute={props.onOpenRoute}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 export function OverviewView() {
   const { setup, session, navigate, confirmedSteps, setStepConfirmed } = useStudio();
+  const { shadowMode } = useShellDisplay();
   return (
     <Page>
       <PageHeader
@@ -217,16 +288,28 @@ export function OverviewView() {
       <ResourceView resource={setup} label="your overview">
         {(status) => {
           const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+          const { publishedReviews } = status.counts;
+          const setupActions = {
+            progress,
+            onToggleManual: setStepConfirmed,
+            onOpenRoute: (target: NonNullable<SetupStep["route"]>) =>
+              navigate(target.route, { tab: target.tab ?? null }),
+          };
           return (
             <>
               <OverviewNumbers status={status} />
               <AttentionCard status={status} onOpen={navigate} />
-              {progress.complete ? null : (
-                <SetupChecklistCard
-                  progress={progress}
-                  onToggleManual={setStepConfirmed}
-                  onOpenRoute={(target) => navigate(target.route, { tab: target.tab ?? null })}
+              {progress.complete ? null : shouldCollapseOverviewSetup({
+                  publishedReviews,
+                  shadowMode,
+                }) ? (
+                <OverviewSetupStrip
+                  {...setupActions}
+                  publishedReviews={publishedReviews}
+                  shadowMode={shadowMode}
                 />
+              ) : (
+                <SetupChecklistCard {...setupActions} />
               )}
               <LatestReviews onOpen={navigate} />
             </>
