@@ -13,7 +13,28 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  verify:
+  verify-static-and-admin:
+    name: Static checks and admin suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm boundaries:check
+      - run: pnpm build:admin
+      - run: pnpm test:admin
+
+  verify-test:
+    name: Core and Postgres 18 tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -42,9 +63,17 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm boundaries:check
-      - run: pnpm build:admin
       - run: pnpm test
-      - run: pnpm test:admin
+
+  verify:
+    name: verify
+    needs: [verify-static-and-admin, verify-test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require static, admin, and core test lanes to pass
+        env:
+          STATIC_RESULT: ${{ needs.verify-static-and-admin.result }}
+          TEST_RESULT: ${{ needs.verify-test.result }}
+        run: test "$STATIC_RESULT" = success && test "$TEST_RESULT" = success
