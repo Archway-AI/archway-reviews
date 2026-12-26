@@ -63,6 +63,34 @@ export async function upsertProgram(
   return rows[0]!;
 }
 
+export async function pendingReservations(
+  db: Db,
+  tenantId: string,
+  after: string | null,
+  limit: number,
+  now: Date,
+) {
+  const { rows } = await db.query<{
+    reviewId: string;
+    reservedAt: Date;
+    expiresAt: Date;
+    expired: boolean;
+  }>(
+    `select i.review_id as "reviewId", i.issued_at as "reservedAt", i.expires_at as "expiresAt",
+            i.expires_at <= $4 as expired
+       from incentive_issuance i
+       join review r on r.tenant_id=i.tenant_id and r.id=i.review_id
+      where i.tenant_id=$1 and i.state='pending' and i.erased_at is null and r.state <> 'erased'
+        and ($2::uuid is null or i.review_id > $2)
+      order by i.review_id limit $3`,
+    [tenantId, after, limit + 1, now],
+  );
+  return {
+    reservations: rows.slice(0, limit),
+    next: rows.length > limit ? rows[limit - 1]!.reviewId : null,
+  };
+}
+
 export async function listIssuances(
   db: Db,
   tenantId: string,

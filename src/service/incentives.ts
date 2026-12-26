@@ -500,6 +500,20 @@ export function createIncentiveService(deps: {
         return saved;
       });
     },
+    async pendingReservations(tenantId: string, actor: Actor, after: string | null, limit: number) {
+      requireLead(actor);
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > 200 ||
+        (after !== null && !isUuid(after))
+      )
+        throw new ReviewError("invalid_command", { reason: "invalid_pagination" });
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        return store.pendingReservations(db, tenantId, after, limit, clock.now());
+      });
+    },
     async listIssuances(
       tenantId: string,
       { limit = 50, offset = 0 }: { limit?: number; offset?: number },

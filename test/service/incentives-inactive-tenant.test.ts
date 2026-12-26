@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createAdminIncentivesHandler } from "../../src/api/incentives.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -14,7 +16,7 @@ import {
 } from "../../src/service/incentives.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createRequestService } from "../../src/service/requests.ts";
-import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "inactive-coupon-sender-32bytes!!";
@@ -120,6 +122,156 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     };
     return { id, reviewId, orderId: `ord-${n}`, email, requests, incentives, capture, issuance };
   }
+
+  it("lets only the store lead inspect an unresolved reservation without replaying a completed job", async () => {
+    const provider = createMemoryCouponProvider();
+    const t = await shop(provider);
+    const other = await w.tenant();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      let restored = false;
+      const incentives = createIncentiveService({
+        pool,
+        clock: w.clock,
+        couponProvider: provider,
+        getEntitlements: async () =>
+          resolveEntitlements({
+            planTier: "growth",
+            status: !restored && (await t.issuance())?.state === "pending" ? "cancelled" : "active",
+          }),
+      });
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives,
+        sender: t.requests.sender,
+      });
+      const run = async () => {
+        await automation.enqueue(t.id, t.reviewId, "submitted");
+        return automation.processDueJobs("reservations");
+      };
+      expect(await run()).toBe(1);
+      const reservation = await t.issuance();
+      expect(reservation?.state).toBe("pending");
+      restored = true;
+      expect(await run()).toBe(0);
+      const inspect = (tenantId = t.id, actor = lead, search = "") =>
+        createAdminIncentivesHandler({
+          incentives,
+          authenticate: async () => ({ tenantId, actor }),
+        })(new Request("https://example.org/v1/admin/incentives/reservations" + search));
+      expect((await inspect(t.id, moderator)).status).toBe(403);
+      for (const query of [
+        "?limit=0",
+        "?limit=201",
+        "?after=oops",
+        "?limit=2&limit=3",
+        "?offset=0",
+      ]) {
+        expect((await inspect(t.id, lead, query)).status).toBe(400);
+      }
+      const empty = { reservations: [], next: null };
+      expect(await (await inspect(other.id)).json()).toEqual(empty);
+      const response = await inspect();
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        reservations: [
+          {
+            reviewId: t.reviewId,
+            reservedAt: w.clock.now().toISOString(),
+            expiresAt: new Date(
+              w.clock.now().getTime() + PROGRAM.expiresInDays * DAY,
+            ).toISOString(),
+            expired: false,
+          },
+        ],
+        next: null,
+      });
+      expect(await (await inspect(t.id, lead, "?after=" + t.reviewId)).json()).toEqual(empty);
+      expect(await incentives.listIssuances(t.id, {}, lead)).toEqual([]);
+      expect(await t.issuance()).toEqual(reservation);
+      expect(provider.issued).toEqual([]);
+      expect(t.capture.payloads).toEqual([]);
+      expect(await incentives.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
+      expect(await (await inspect()).json()).toEqual(empty);
+      expect(provider.issued.map((c) => c.code)).toEqual([reservation!.couponCode]);
+      expect(t.capture.payloads).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "pages expired %s reservations once without disclosing erased reviews",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "pending.example.org" });
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const service = createIncentiveService({
+          pool,
+          clock: w.clock,
+          couponProvider: {
+            name: "fixture",
+            async createSingleUseCoupon() {
+              throw new Error("provider unavailable");
+            },
+            async revokeCoupon() {},
+          },
+        });
+        await service.upsertProgram(id, PROGRAM, lead);
+        const ids: string[] = [];
+        for (let i = 0; i < 4; i++) {
+          const { reviewId } = await w.core.submitReview(
+            id,
+            reviewInput({
+              subject: { kind: "product", productId: "prod-" + i },
+              order: { orderId: "order", lineItemId: "line-" + i },
+              content: { rating: i % 2 ? 5 : 1, body: "A simple everyday mug." },
+            }),
+          );
+          ids.push(reviewId);
+          await expect(service.issueForReview(id, reviewId)).rejects.toThrow();
+        }
+        await w.core.eraseReview(id, ids.pop()!);
+        w.clock.advance(PROGRAM.expiresInDays * DAY);
+        ids.sort();
+        const first = await service.pendingReservations(id, lead, null, 2);
+        expect(first.next).toBe(ids[1]);
+        const last = await service.pendingReservations(id, lead, first.next, 2);
+        expect(last.next).toBeNull();
+        const rows = [...first.reservations, ...last.reservations];
+        expect(rows.map((r) => r.reviewId)).toEqual(ids);
+        expect(rows.every((r) => r.expired)).toBe(true);
+        if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
+          const times = [];
+          for (let i = 0; i < 101; i++) {
+            const start = performance.now();
+            const page = await service.pendingReservations(id, lead, null, 2);
+            times.push(performance.now() - start);
+            expect(page).toEqual(first);
+          }
+          times.sort((x, y) => x - y);
+          console.info(
+            JSON.stringify({
+              phase: "reservation-page",
+              host,
+              records: 3,
+              limit: 2,
+              calls: times.length,
+              p50Ms: times[50],
+              p95Ms: times[95],
+              p99Ms: times[99],
+              maxMs: times[100],
+            }),
+          );
+        }
+      } finally {
+        await pool.end();
+      }
+    },
+  );
 
   it("rechecks entitlement after reservation and reuses the same coupon on recovery", async () => {
     const provider = createMemoryCouponProvider();
