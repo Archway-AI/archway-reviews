@@ -321,9 +321,12 @@ describe("SMS review requests", () => {
   });
 
   it("never brings back a phone the flow cleared when the order webhook is replayed", async () => {
-    const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
+    const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
     await order(tenantId, "o-replay");
     await requests.handleFulfillmentDelivered(tenantId, "o-replay");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(1);
     expect(await phoneCipher(tenantId, "o-replay")).toBeNull();
     await order(tenantId, "o-replay");
     expect(await phoneCipher(tenantId, "o-replay")).toBeNull();
@@ -377,14 +380,40 @@ describe("SMS review requests", () => {
     ]);
   });
 
-  it("keeps no phone for an order that does not normalize, or when SMS is off", async () => {
-    const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
+  it("keeps no phone for an order whose number does not normalize", async () => {
+    const tenantId = await tenantWith();
     await order(tenantId, "o-local", { phone: "555-0100" });
     expect(await phoneCipher(tenantId, "o-local")).toBeNull();
+  });
+
+  async function setSms(tenantId: string, enabled: boolean) {
+    const policy = smsPolicy({}, { enabled });
+    await w.core.applyProfile(tenantId, policy, await w.core.planProfile(tenantId, policy), lead);
+  }
+
+  it("stores no phone for an order that arrives while SMS is off, also after SMS is on", async () => {
+    const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
     await order(tenantId, "o-off");
-    expect(await phoneCipher(tenantId, "o-off")).toEqual(expect.any(String));
-    await requests.handleFulfillmentDelivered(tenantId, "o-off");
     expect(await phoneCipher(tenantId, "o-off")).toBeNull();
+
+    await setSms(tenantId, true);
+    await order(tenantId, "o-off");
+    expect(await phoneCipher(tenantId, "o-off")).toBeNull();
+    await requests.handleFulfillmentDelivered(tenantId, "o-off");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+
+    await order(tenantId, "o-on");
+    expect(await phoneCipher(tenantId, "o-on")).toEqual(expect.any(String));
+  });
+
+  it("drops a stored phone at delivery once SMS has been switched off", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-later");
+    await setSms(tenantId, false);
+    await requests.handleFulfillmentDelivered(tenantId, "o-later");
+    expect(await phoneCipher(tenantId, "o-later")).toBeNull();
     w.clock.advance(7 * DAY);
     await requests.processDueJobs("w");
     expect(sentTo(tenantId)).toHaveLength(0);

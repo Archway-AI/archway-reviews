@@ -956,10 +956,12 @@ async function applyDecision(
       });
   }
 
+  // The auto_publish rule screens text only. A photo nobody has looked at keeps waiting.
   if (
-    event === "publish" ||
-    event === "publish_revision" ||
-    (event === "revert" && step.to === "published")
+    !(actor.kind === "rule" && actor.name === "auto_publish") &&
+    (event === "publish" ||
+      event === "publish_revision" ||
+      (event === "revert" && step.to === "published"))
   ) {
     await db.query(
       `update review_media set status = 'published'

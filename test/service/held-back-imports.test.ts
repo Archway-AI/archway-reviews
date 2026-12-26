@@ -6,6 +6,8 @@ import type { CanonicalReviewRecord } from "../../src/domain/canonical-migration
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createCanonicalImportService } from "../../src/service/canonical-import.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { insertSanitizedMedia } from "../../src/store/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -313,6 +315,33 @@ describe("a review that the old app held back", () => {
       [tenantId],
     );
     expect(rows).toEqual([{ count: 1, verified: 1 }]);
+  });
+
+  it("imports the old app's spam mark beside a published review whose photo waits", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    const { id } = await review(tenantId);
+    await decide(tenantId, id, { action: "publish" });
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      insertSanitizedMedia(db, {
+        tenantId,
+        reviewId: id,
+        storageKey: `held/${id}.png`,
+        mimeType: "image/png",
+        byteLength: 1,
+        sha256: "a".repeat(64),
+        width: 1,
+        height: 1,
+        now: w.clock.now(),
+      }),
+    );
+
+    const summary = await source(tenantId, { status: "spam" });
+
+    expect(summary).toMatchObject({ accepted: 1, updated: 1 });
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+    const queue = await w.core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.media?.map((m) => m.status))).toEqual([["pending"]]);
   });
 
   it.each([

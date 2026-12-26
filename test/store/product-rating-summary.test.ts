@@ -1389,6 +1389,14 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     },
   );
 
+  it("passes the runbook's privilege check on a database with every migration", async () => {
+    const { rows } = await w.pool.query({
+      text: runbookSql("select rolsuper, rolbypassrls,"),
+      rowMode: "array",
+    });
+    expect(rows).toEqual([[false, false, false, false, true, true, true, true, true, true]]);
+  });
+
   it("catches histogram-only drift and a residual receipt with the runbook's overlap checks, and clears both with its repairs", async () => {
     const driftCheck = runbookSql("select count(*)\nfrom (");
     const receiptCheck = runbookSql("select count(*)\nfrom product_rating_sync_state");

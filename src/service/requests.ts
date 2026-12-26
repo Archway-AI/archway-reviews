@@ -96,6 +96,7 @@ import {
 import { registerSmsRequestWorkflow, smsIdempotencyKey } from "./sms-requests.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { normalizePhoneE164 } from "../domain/sms.ts";
+import { resolveSmsSettings } from "../domain/sms-settings.ts";
 import { clearOrderPhone, deleteSmsSendsForOrders } from "../store/sms.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
@@ -1536,7 +1537,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
       const hasSmsConsent = input.hasSmsConsent === true;
-      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
+      // A phone is stored only while the store has text messages switched on.
+      const phone =
+        hasSmsConsent &&
+        input.phone &&
+        resolveSmsSettings((await loadPolicy(tenantId)).config.sms).enabled
+          ? normalizePhoneE164(input.phone)
+          : null;
       const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
