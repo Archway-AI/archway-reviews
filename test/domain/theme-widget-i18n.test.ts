@@ -101,6 +101,8 @@ describe("theme widget strings", () => {
   it("gives English the widget fallbacks for every key", () => {
     expect(widget("en.default.json")).toEqual({
       reviews: "Reviews",
+      recent_reviews: "Recent reviews only",
+      recent_media: "Recent reviews with media only",
       questions: "Questions & Answers",
       write_review: "Write a review",
       ask_question: "Ask a question",

@@ -175,6 +175,8 @@ export function widgetTrustLabels(tag?: string) {
     affiliate: s.affiliate,
     sample: s.sample,
     note_verified: s.noteVerifiedBuyer,
+    recent_reviews: s.recentReviews,
+    recent_media: s.recentMedia,
     note_insider: s.noteInsider,
     note_incentive: s.noteIncentivized,
   };

@@ -64,6 +64,8 @@
       "ask_question": "Ask a question",
       "verified_buyer": "Verified Buyer",
       "note_verified": "A purchase is linked to this review.",
+      "recent_reviews": "Recent reviews only",
+      "recent_media": "Recent reviews with media only",
       "note_insider": "The reviewer is connected to the brand.",
       "note_incentive": "A reward was offered for this review.",
       "employee": "Employee of this brand",

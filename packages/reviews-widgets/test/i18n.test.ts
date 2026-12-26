@@ -12,6 +12,8 @@ import { ArchwayStarBadge, STAR_BADGE_TAG } from "../src/elements/star-badge.ts"
 
 const FR = {
   reviews: "Avis",
+  recent_reviews: "Avis récents uniquement",
+  recent_media: "Avis récents avec photo ou vidéo uniquement",
   questions: "Questions et réponses",
   write_review: "Rédiger un avis",
   ask_question: "Poser une question",
