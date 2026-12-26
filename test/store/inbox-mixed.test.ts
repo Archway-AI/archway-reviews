@@ -36,6 +36,19 @@ const workloads: { name: string; tenant: 0 | 1; filter: DecidedReviewFilter; tot
   },
 ];
 
+// Preserve the six-task comparison, including its queue depth, by default.
+// Exercise both uninterrupted and reverted publications in the larger store.
+if (process.env.REVIEWS_INBOX_RATING_SCALE === "1") {
+  for (const rating of [1, 5] as const) {
+    workloads.push({
+      name: `large-rating-${rating}`,
+      tenant: 1,
+      filter: { limit: 25, offset: 125, state: "published", rating },
+      total: rating === 1 ? 6000 : 4000,
+    });
+  }
+}
+
 function distribution(values: number[]) {
   const sorted = values.toSorted((a, b) => a - b);
   const at = (p: number) => Math.round(sorted[Math.ceil(sorted.length * p) - 1]! * 100) / 100;
