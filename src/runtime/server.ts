@@ -107,6 +107,7 @@ import { createRatingSyncService, enqueueWidgetRefresh } from "../service/rating
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createSmsProvider, type SmsProvider } from "../service/sms-providers.ts";
+import { createPgSendIdempotencyStore, keepAcceptedSends } from "../service/sender-stores.ts";
 import {
   createRetailSyndicationDeliveryService,
   type RetailSyndicationDeliveryDeps,
@@ -1437,8 +1438,10 @@ export function composeReviewsApp(
       hmacSecret: senderHmacSecret,
       ...(adapters.twilioFetch ? { twilioFetch: adapters.twilioFetch } : {}),
     });
+  const sends = keepAcceptedSends(createPgSendIdempotencyStore(pool, clock));
   const requests = createRequestService({
     ...services,
+    idempotencyStore: sends.store,
     senderHmacSecret,
     appBaseUrl,
     getEntitlements,
@@ -1467,7 +1470,7 @@ export function composeReviewsApp(
               };
             }
           }
-          return requests.sender.send(req);
+          return sends.send(() => requests.sender.send(req));
         },
       }
     : undefined;

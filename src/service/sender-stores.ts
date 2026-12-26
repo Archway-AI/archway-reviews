@@ -7,6 +7,7 @@ import {
   type SendIdempotencyRecord,
   type SendIdempotencyStore,
 } from "@archwayai/sender-port";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { tenantInactiveError } from "../domain/errors.ts";
@@ -258,6 +259,44 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
 
       inFlight.set(scopedKey, op);
       return op;
+    },
+  };
+}
+
+/**
+ * The shared sender also throws when our own record of an accepted email fails to save, and a
+ * caller would then send that email again. It gives `recordResult` the accepted result before
+ * anything can fail, so `send` keeps it and answers with it.
+ */
+export function keepAcceptedSends(inner: SendIdempotencyStore): {
+  readonly store: SendIdempotencyStore;
+  send(dispatch: () => Promise<SendEmailResult>): Promise<SendEmailResult>;
+} {
+  const current = new AsyncLocalStorage<{ accepted?: SendEmailResult }>();
+  return {
+    store: {
+      runOnce: (scopedKey, run) =>
+        inner.runOnce(scopedKey, (ctx) =>
+          run({
+            ...ctx,
+            recordResult(result, options) {
+              const call = current.getStore();
+              if (call && result.ok) call.accepted = result;
+              return ctx.recordResult(result, options);
+            },
+          }),
+        ),
+    },
+    async send(dispatch) {
+      const call: { accepted?: SendEmailResult } = {};
+      try {
+        return await current.run(call, dispatch);
+      } catch (error) {
+        if (!call.accepted) throw error;
+        const code = (error as { code?: unknown } | null)?.code;
+        console.error("An accepted email could not be recorded", code);
+        return call.accepted;
+      }
     },
   };
 }

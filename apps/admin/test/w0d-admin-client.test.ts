@@ -155,6 +155,18 @@ describe("W0d editReply", () => {
     ).toMatchObject({ code: "invalid_response" });
   });
 
+  it("asks for an emailed reply to be shown with a PATCH that carries no text", async () => {
+    const { client, calls } = harness(200, REPLY);
+    await client.showReply("r1", "p1");
+    expect(calls).toEqual([
+      {
+        method: "PATCH",
+        url: "https://api.example.test/v1/admin/reviews/r1/replies/p1",
+        body: { shownOnSite: true },
+      },
+    ]);
+  });
+
   it("keeps the 409 reason for an emailed reply", async () => {
     const error = await failure(
       harness(409, {

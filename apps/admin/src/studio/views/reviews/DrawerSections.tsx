@@ -111,7 +111,12 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
   );
 }
 
-export function ReplyHistory(props: { readonly reviewId: string; readonly replyCount: number }) {
+export function ReplyHistory(props: {
+  readonly reviewId: string;
+  readonly replyCount: number;
+  readonly reviewPublished: boolean;
+  readonly onShown?: () => void;
+}) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
   const [paging, setPaging] = useState<{
@@ -161,7 +166,19 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
                           {reply.emailed ? " · Emailed to buyer" : ""}
                         </p>
                         {reply.emailed ? (
-                          <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                            {reply.shownOnSite || !props.reviewPublished ? null : (
+                              <ShowOnSite
+                                reviewId={props.reviewId}
+                                replyId={reply.id}
+                                onShown={() => {
+                                  replies.reload();
+                                  props.onShown?.();
+                                }}
+                              />
+                            )}
+                          </div>
                         ) : (
                           <Button size="sm" variant="ghost" onClick={() => setEditingId(reply.id)}>
                             Edit
@@ -210,6 +227,63 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
       {replies.status === "error" ? (
         <OffsetRecovery offset={offset} onPrevious={previous} onFirstPage={firstPage} />
       ) : null}
+    </div>
+  );
+}
+
+/** A shown reply cannot be taken off again, so the first click only asks. */
+function ShowOnSite(props: {
+  readonly reviewId: string;
+  readonly replyId: string;
+  readonly onShown: () => void;
+}) {
+  const { client } = useStudio();
+  const [confirming, setConfirming] = useState(false);
+  const show = useAction(() => client.showReply(props.reviewId, props.replyId), {
+    success: "Reply is on your site. No email was sent.",
+    onSuccess: props.onShown,
+  });
+  if (!confirming) {
+    return (
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={show.disabled}
+        onClick={() => setConfirming(true)}
+      >
+        Show on site
+      </Button>
+    );
+  }
+  return (
+    <div role="alert" className="min-w-0 basis-full space-y-2">
+      <p>
+        Show this reply on your site? Everyone will be able to read it, and it cannot be taken off
+        again on its own.
+      </p>
+      {contentErrorCopy(show.error)?.map((line) => (
+        <p key={line} className="text-ds-danger">
+          {line}
+        </p>
+      ))}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={show.disabled}
+          onClick={() => void show.run()}
+        >
+          {show.pending ? "Showing…" : "Yes, show it"}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={show.pending}
+          onClick={() => setConfirming(false)}
+        >
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }
@@ -302,6 +376,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiDraft, setAiDraft] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -315,6 +390,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
 
   const send = useAction(
     () => {
+      setNotice(null);
       submittedRef.current = body;
       return client.postReply(props.item.id, {
         body: body.trim(),
@@ -325,8 +401,10 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       });
     },
     {
-      success: "Reply sent",
-      onSuccess: () => {
+      success: (reply) =>
+        reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
+      onSuccess: (reply) => {
+        setNotice(reply.notice ?? null);
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
         setOverride(false);
@@ -365,7 +443,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
       {props.item.replyCount > 0 ? (
-        <ReplyHistory reviewId={props.item.id} replyCount={props.item.replyCount} />
+        <ReplyHistory
+          reviewId={props.item.id}
+          replyCount={props.item.replyCount}
+          reviewPublished={props.item.state === "published"}
+          onShown={() => setNotice(null)}
+        />
       ) : null}
 
       <Field label="Your reply">
@@ -442,6 +525,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             />
           )}
         </Field>
+      ) : null}
+
+      {notice ? (
+        <p role="alert" data-reply-notice="" className="text-sm text-ds-warning">
+          {notice}
+        </p>
       ) : null}
 
       <div className="flex flex-wrap gap-2">
