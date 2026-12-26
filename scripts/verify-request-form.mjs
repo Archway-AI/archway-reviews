@@ -348,6 +348,12 @@ async function verify(width, scheme) {
           ["p0", "p1"],
         );
         assert.equal(uploads.length, filesBefore);
+        await browser("reload");
+        assert.equal(
+          await inspect("document.querySelector('#submit-btn').disabled"),
+          true,
+          "Reload must not enable a duplicate",
+        );
         console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 2, uploads: 0 }));
       } finally {
         resume.resolve();

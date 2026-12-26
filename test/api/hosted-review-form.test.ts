@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
@@ -16,6 +16,8 @@ import {
   createMemoryCouponProvider,
 } from "../../src/service/incentives.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
@@ -481,6 +483,89 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(fallback).not.toContain("%3Cscript");
     expect(checkedValue(fallback, "productId")).toBe("p&quot;1");
     expect(checkedValue(fallback, "rating")).toBeNull();
+  });
+
+  it("recovers only a committed attempt for this link and product without another revision", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    await applyPolicy(id);
+    await applyPolicy(other.id);
+    const { requests } = services();
+    const token = await seedOrder(requests, id, "same-order");
+    const otherToken = await seedOrder(requests, other.id, "same-order");
+    const app = await reviewsAppPool(w.pool);
+    try {
+      const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+      const collection = createCollectionService({ pool: app, clock: w.clock, keyring, core });
+      const handler = createCollectionHandler({ collection, requests });
+      const post = (commandId: string, link = token, productId = "prod-mug", body = "Holds tea.") =>
+        handler(
+          new Request(`${APP}/v1/collect/${link}/submit`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": commandId },
+            body: JSON.stringify({ productId, rating: 4, body }),
+          }),
+        );
+      const receipt = (commandId: string, link = token, productId = "prod-mug") =>
+        handler(
+          new Request(`${APP}/v1/collect/${link}/receipt?productId=${productId}`, {
+            headers: { "idempotency-key": commandId },
+          }),
+        );
+      const first = randomUUID();
+      const edit = randomUUID();
+      const created = await post(first);
+      expect(created.status).toBe(201);
+      const { reviewId } = (await created.json()) as { reviewId: string };
+      expect((await post(first, token, "prod-mug", "Another draft")).status).toBe(409);
+      expect((await post(first, token, "prod-kettle")).status).toBe(409);
+      expect((await post("not-a-uuid")).status).toBe(400);
+      expect((await receipt("bad")).status).toBe(400);
+      const positive = await receipt(first);
+      expect(positive.status).toBe(200);
+      expect(positive.headers.get("cache-control")).toBe("no-store");
+      expect(await positive.json()).toEqual({ confirmed: true });
+      expect(await (await receipt(edit)).json()).toEqual({ confirmed: false });
+      expect(await (await receipt(first, token, "prod-kettle")).json()).toEqual({
+        confirmed: false,
+      });
+      expect(await (await receipt(first, otherToken)).json()).toEqual({ confirmed: false });
+      expect((await receipt(first, token, "prod-excluded")).status).toBe(404);
+      expect((await receipt(first, token + "x")).status).toBe(401);
+      w.clock.advance(1000);
+      const renewed = requests.mintLinkForOrder(id, "same-order")!;
+      expect(renewed).not.toBe(token);
+      expect(await (await receipt(first, renewed)).json()).toEqual({ confirmed: false });
+      const edits = await Promise.all([post(edit), post(edit)]);
+      expect(edits.map((r) => r.status).toSorted()).toEqual([200, 409]);
+      expect(await (await receipt(edit)).json()).toEqual({ confirmed: true });
+      expect(
+        (await w.pool.query("select current_revision from review where id=$1", [reviewId])).rows,
+      ).toEqual([{ current_revision: 2 }]);
+      expect((await post(first, otherToken)).status).toBe(201);
+      expect((await app.query("select 1 from collection_command")).rowCount).toBe(0);
+      const attempts = (tenant: string) =>
+        withTenantTransaction(
+          app,
+          tenant,
+          async (db) => (await db.query("select 1 from collection_command")).rowCount,
+        );
+      expect(await attempts(id)).toBe(2);
+      expect(await attempts(other.id)).toBe(1);
+      await w.core.eraseReview(id, reviewId);
+      const open = await w.core.outbox(id, { open: true });
+      await w.core.markOutboxDone(
+        id,
+        open.map((job) => job.id),
+      );
+      await w.core.finalizeErasure(id, reviewId);
+      expect(await attempts(id)).toBe(0);
+      expect(await attempts(other.id)).toBe(1);
+      await requests.handleCustomerRedact(other.id, "cust-same-order", null);
+      expect((await receipt(first, otherToken)).status).toBe(404);
+    } finally {
+      await app.end();
+    }
   });
 
   it("serves the preview page without a token or database, with submissions off", async () => {
