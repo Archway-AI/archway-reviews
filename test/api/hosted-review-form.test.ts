@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { resolveEntitlements, type TenantEntitlements } from "../../src/domain/billing.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -607,6 +608,79 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       await app.end();
     }
   });
+
+  it.each(["shopify", "commerce"] as const)(
+    "uses the same query budget for present and missing signed-link receipts on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: `receipt-${host}.example.com` });
+      await applyPolicy(id);
+      const { requests } = services();
+      const token = await seedOrder(requests, id, "receipt-bench");
+      const app = await reviewsAppPool(w.pool, 1);
+      try {
+        const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+        const collection = createCollectionService({ pool: app, clock: w.clock, keyring, core });
+        const command = randomUUID();
+        const productId = "prod-mug";
+        await collection.submitByToken(
+          token,
+          { productId, rating: 3, body: "Holds tea." },
+          command,
+        );
+        let baseline: number | undefined;
+        for (const present of [true, false]) {
+          const lookup = () =>
+            collection.hasSubmissionReceipt(token, productId, present ? command : randomUUID());
+          const counter = vi.spyOn(pg.Client.prototype, "query");
+          let calls: number;
+          try {
+            expect(await lookup()).toBe(present);
+            calls = counter.mock.calls.length;
+            baseline ??= calls;
+            expect(calls).toBeGreaterThan(0);
+            // Includes BEGIN, tenant scoping, lifecycle, order, invitation, profile, policy,
+            // command and COMMIT for a single eligible product and UUID request identity.
+            expect(calls).toBeLessThanOrEqual(9);
+            expect(calls).toBe(baseline);
+          } finally {
+            counter.mockRestore();
+          }
+          if (process.env.REVIEWS_RECEIPT_BENCH !== "1") continue;
+          const elapsedMs: number[] = [];
+          let nodeCpuMs = 0;
+          for (let i = 0; i < 100; i++) {
+            const cpu = process.cpuUsage();
+            const start = performance.now();
+            const confirmed = await lookup();
+            elapsedMs.push(performance.now() - start);
+            const { user, system } = process.cpuUsage(cpu);
+            nodeCpuMs += (user + system) / 1000;
+            expect(confirmed).toBe(present);
+          }
+          const sorted = elapsedMs.toSorted((a, b) => a - b);
+          const total = sorted.reduce((sum, ms) => sum + ms, 0);
+          console.info(
+            JSON.stringify({
+              host,
+              present,
+              calls,
+              samples: elapsedMs.length,
+              p50Ms: sorted[49],
+              p95Ms: sorted[94],
+              p99Ms: sorted[98],
+              checksPerSecond: (elapsedMs.length * 1000) / total,
+              nodeCpuMs,
+              nodePeakRssKiB: process.resourceUsage().maxRSS,
+              elapsedMs,
+            }),
+          );
+        }
+      } finally {
+        await app.end();
+      }
+    },
+    60_000,
+  );
 
   it("serves the preview page without a token or database, with submissions off", async () => {
     const untouchable = new Proxy({} as CollectionService, {
