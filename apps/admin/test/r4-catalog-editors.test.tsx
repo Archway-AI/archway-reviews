@@ -312,6 +312,13 @@ describe("P2-10 creating a product group", () => {
     expect(copy.description).toContain("Choose a different key");
     expect(copy.title).not.toMatch(/changed since/i);
   });
+
+  it("says that nothing was saved while another change holds the reviews", () => {
+    const copy = describeError(new ReviewsAdminApiError(503, "busy", "busy"));
+    expect(copy.title).toBe("Another change is still being saved");
+    expect(copy.description).toContain("Nothing was changed.");
+    expect(`${copy.title} ${copy.description}`).not.toMatch(/problem|error|503/i);
+  });
 });
 
 describe("P2-1 disable carries expectedUpdatedAt", () => {

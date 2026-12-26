@@ -686,7 +686,8 @@ export function describeError(error: unknown): ErrorCopy {
     if (error.status === 503 && error.code === "busy")
       return {
         title: "Another change is still being saved",
-        description: "This decision was not saved. Wait a moment, then try again.",
+        description:
+          "Nothing was changed. This can happen while reviews are being imported. Try again in a moment.",
       };
     if (error.status === 429)
       return { title: "Too many requests", description: "Wait a moment and try again." };
