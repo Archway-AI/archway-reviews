@@ -6668,6 +6668,14 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     },
     overall: rate(published),
     requests: SAMPLE_REQUESTS[range],
+    requestCohort: {
+      measuredAt: at,
+      delivered: Math.floor(SAMPLE_REQUESTS[range].sent * 0.92),
+      opened: Math.floor(SAMPLE_REQUESTS[range].sent * 0.61),
+      clicked: Math.floor(SAMPLE_REQUESTS[range].sent * 0.4),
+      bounced: Math.floor(SAMPLE_REQUESTS[range].sent * 0.03),
+      published: Math.floor(SAMPLE_REQUESTS[range].reviewed * 0.85),
+    },
     timeline: slots.map((startAt, index) => ({
       startAt: since !== null && startAt < since ? since : startAt,
       count: written.filter(

@@ -2021,6 +2021,16 @@ const isAnalytics = shape<ReviewAnalytics>({
     reviewed: isCount,
     previousSent: nullableCount,
   }),
+  requestCohort: optional(
+    shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
+      measuredAt: isDate,
+      delivered: isCount,
+      opened: isCount,
+      clicked: isCount,
+      bounced: isCount,
+      published: isCount,
+    }),
+  ),
   timeline: arrayOf(
     shape<ReviewAnalytics["timeline"][number]>({ startAt: isDate, count: isCount }),
   ),
@@ -2041,6 +2051,24 @@ const isAnalytics = shape<ReviewAnalytics>({
     }),
   ),
 });
+function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
+  if (!isAnalytics(value)) return false;
+  const data = value as ReviewAnalytics;
+  const {
+    requestCohort: cohort,
+    requests: { sent, reviewed },
+  } = data;
+  if (data.range !== range || reviewed > sent) return false;
+  if (!cohort) return true;
+  return (
+    (data.sinceAt === null
+      ? range === "all"
+      : range !== "all" && data.sinceAt <= cohort.measuredAt) &&
+    cohort.published <= reviewed &&
+    [cohort.delivered, cohort.opened, cohort.clicked, cohort.bounced].every((n) => n <= sent)
+  );
+}
+
 const isLiftReport = shape<ExperimentLiftReport>({
   experimentId: isId,
   controlVariantKey: isNullableString,
@@ -2656,7 +2684,10 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         isIntegrityReport,
       ),
     getSetupStatus: () => call("GET", "/v1/admin/setup", isAdminSetupStatus),
-    getAnalytics: (range) => call("GET", `/v1/admin/analytics${query({ range })}`, isAnalytics),
+    getAnalytics: (range) =>
+      call("GET", `/v1/admin/analytics${query({ range })}`, (value) =>
+        validAnalytics(value, range),
+      ),
     issueIncentive: (reviewId) =>
       call("POST", `/v1/admin/incentives/issue/${seg(reviewId)}`, isIssueResult),
     async listWebhookDeliveries(options = {}) {

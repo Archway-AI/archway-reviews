@@ -95,6 +95,54 @@ try {
       await page.getByRole("dialog").waitFor({ state: "hidden" });
       await byKey(replies.nth(1));
       assert.equal(await body.inputValue(), "");
+      await page.goto(origin + "/analytics");
+      const outcomes = page.getByRole("link", { name: "Download request outcomes" });
+      for (const [range, sent, submitted] of [
+        ["30d", 78, 17],
+        ["90d", 214, 51],
+        ["all", 1340, 322],
+      ]) {
+        if (range !== "30d") {
+          const period = page.getByRole("combobox", { name: "Period" });
+          await byKey(period);
+          const choice = page.getByRole("option", {
+            name: range === "90d" ? "Last 90 days" : "All time",
+          });
+          await choice.waitFor();
+          await byKey(choice);
+        }
+        const path = `request-outcomes-${range}.csv`;
+        await page.locator(`a[download="${path}"]`).waitFor();
+        const saving = page.waitForEvent("download");
+        await byKey(outcomes);
+        const csv = await saving;
+        assert.equal(csv.suggestedFilename(), path);
+        const [header, row, end, ...extra] = (await readFile(await csv.path(), "utf8")).split(
+          "\r\n",
+        );
+        assert.equal(
+          header,
+          "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced",
+        );
+        assert.equal(end, "");
+        assert.equal(extra.length, 0);
+        const fields = row.split(",");
+        assert.equal(fields.length, 10);
+        assert.equal(fields[0], range);
+        assert.equal(fields[1] === "", range === "all");
+        assert(Number.isFinite(Date.parse(fields[2])));
+        assert.equal(Number(fields[3]), sent);
+        assert.equal(Number(fields[7]), submitted);
+        const grid = page
+          .getByRole("table")
+          .filter({ has: page.getByRole("columnheader", { name: "Orders", exact: true }) });
+        const values = await grid.locator("tbody tr td:nth-child(3)").allTextContents();
+        assert.deepEqual(
+          values.map((n) => Number(n.replaceAll(",", ""))),
+          fields.slice(3).map(Number),
+        );
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      }
       assert.deepEqual(errors, []);
       console.log(
         JSON.stringify({
@@ -104,6 +152,7 @@ try {
           keyboard: true,
           private: true,
           downloadRecovery: true,
+          requestExports: 3,
         }),
       );
       await page.close();

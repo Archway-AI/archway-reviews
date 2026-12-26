@@ -1,5 +1,5 @@
 import { SelectField } from "@archwayai/ui";
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import {
   type AnalyticsRange,
   isAnalyticsRange,
@@ -30,6 +30,69 @@ import {
 } from "./analytics/words.ts";
 import { productLabel } from "./reviews/product.ts";
 import { SOURCE_LABELS } from "./reviews/sources.ts";
+
+function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
+  const results = data.requestCohort;
+  const { sent, reviewed } = data.requests;
+  if (!results || sent === 0) return null;
+  const { delivered, opened, clicked, bounced, published, measuredAt } = results;
+  const rows = [
+    { name: "Sent", count: sent },
+    { name: "Delivered", count: delivered },
+    { name: "Opened", count: opened },
+    { name: "Clicked", count: clicked },
+    { name: "Submitted", count: reviewed },
+    { name: "Published", count: published },
+    { name: "Bounced", count: bounced },
+  ];
+  const csv =
+    [
+      [
+        "period",
+        "first_send_from_utc",
+        "through_utc",
+        ...rows.map(({ name }) => name.toLowerCase()),
+      ],
+      [
+        data.range,
+        data.sinceAt?.toISOString() ?? "",
+        measuredAt.toISOString(),
+        ...rows.map(({ count }) => count),
+      ],
+    ]
+      .map((row) => row.join(","))
+      .join("\r\n") + "\r\n";
+  return (
+    <SectionCard
+      title="Request outcomes"
+      description="Each order counts once per row. The period follows the first send and includes later reminders. Orders without a sent request are excluded."
+      actions={
+        <a
+          className="rounded-ds-sm text-sm font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
+          href={`data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`}
+          download={`request-outcomes-${data.range}.csv`}
+        >
+          Download request outcomes
+        </a>
+      }
+    >
+      <BarTable
+        names="Event"
+        countLabel="Orders"
+        values="Share"
+        rows={rows.map((row) => ({ ...row, value: percent(row.count, sent) }))}
+      />
+      <p className="mt-3 text-xs text-ds-muted">
+        Delivery, open and click reports can be missing. An order can have both a bounce and a
+        delivery. Published counts submitted orders with a public product review from a request
+        link.
+      </p>
+      <p className="mt-2 text-xs text-ds-muted">
+        Through {measuredAt.toISOString().slice(0, 19).replace("T", " ")} UTC
+      </p>
+    </SectionCard>
+  );
+}
 
 export function AnalyticsCards(props: {
   readonly data: ReviewAnalytics;
@@ -71,6 +134,7 @@ export function AnalyticsCards(props: {
           unavailableLabel={noneSent}
         />
       </div>
+      <RequestOutcomes data={data} />
       {received.count === 0 ? (
         <Empty
           title={`No reviews${inPeriod}`}
@@ -149,9 +213,6 @@ export function AnalyticsView() {
   const period = useId();
   const [range, setRange] = useState<AnalyticsRange>("30d");
   const resource = useResource(analyticsKey(range), () => client.getAnalytics(range));
-  const last = useRef<ReviewAnalytics | null>(null);
-  if (resource.status === "ready") last.current = resource.data;
-  const shown = resource.status === "error" ? null : last.current;
   const needsNewerServer =
     resource.status === "error" &&
     resource.error instanceof ReviewsAdminApiError &&
@@ -184,16 +245,13 @@ export function AnalyticsView() {
           title="Analytics is not available yet"
           description="The Reviews server needs its next release first."
         />
-      ) : shown ? (
-        <div
-          aria-busy={shown.range !== range}
-          className={`min-w-0 space-y-6 ${shown.range === range ? "" : "opacity-60"}`}
-        >
-          <AnalyticsCards data={shown} shadowMode={shadowMode} />
-        </div>
       ) : (
         <ResourceView resource={resource} label="your analytics">
-          {(data) => <AnalyticsCards data={data} shadowMode={shadowMode} />}
+          {(data) => (
+            <div className="min-w-0 space-y-6">
+              <AnalyticsCards data={data} shadowMode={shadowMode} />
+            </div>
+          )}
         </ResourceView>
       )}
     </Page>
