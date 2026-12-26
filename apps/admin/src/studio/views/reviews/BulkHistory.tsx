@@ -11,12 +11,14 @@ import { sameId } from "../../../../../../src/domain/uuid.ts";
 import type { AdminDecisionRecord, AdminReviewTimeline } from "../../../client.ts";
 import { useStudio } from "../../runtime.tsx";
 import { Mono, useStoreTime } from "../../ui.tsx";
-import type { BulkIntent, BulkReceipt } from "./BulkModeration.tsx";
+import type { BulkIntent, BulkReceipt, BulkTarget } from "./BulkModeration.tsx";
 import { REASON_LABELS } from "./evidence.ts";
+
+type HistoryTarget = BulkTarget & { readonly decisionId?: string };
 
 function matchingHistory(
   { reviewId, entries }: AdminReviewTimeline,
-  row: BulkReceipt,
+  row: HistoryTarget,
   commandId: string,
   intent: BulkIntent,
 ): AdminDecisionRecord[] | null {
@@ -35,13 +37,14 @@ function matchingHistory(
       return null;
     if (result.length === 0) {
       if (
-        d.id !== row.decisionId ||
+        !d.id ||
+        (row.decisionId !== undefined && d.id !== row.decisionId) ||
         d.commandId !== `${commandId}:${row.reviewId}` ||
         d.action !== intent.action ||
         d.reason !== (intent.action === "reject" ? intent.reason : null)
       )
         return null;
-    } else if (d.action !== "revert" || d.revertsDecisionId !== row.decisionId) return null;
+    } else if (d.action !== "revert" || d.revertsDecisionId !== result[0]?.id) return null;
     result.push(d);
   }
   return result;
@@ -54,19 +57,22 @@ export function BulkHistory({
   intent,
   onClose,
 }: {
-  row: BulkReceipt;
+  row: HistoryTarget;
   trigger: HTMLButtonElement;
   commandId: string;
   intent: BulkIntent;
-  onClose: () => void;
+  onClose: (receipt?: BulkReceipt) => void;
 }) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
+  const [notice] = useState(() => trigger.closest<HTMLElement>("[data-bulk-outcome]"));
   const [records, setRecords] = useState<AdminDecisionRecord[] | null>();
   useEffect(() => {
     const controller = new AbortController();
     const signal = controller.signal;
-    void client.getReviewTimeline(row.reviewId, { decisionId: row.decisionId, signal }).then(
+    const lookup =
+      row.decisionId === undefined ? { batchId: commandId } : { decisionId: row.decisionId };
+    void client.getReviewTimeline(row.reviewId, { ...lookup, signal }).then(
       (timeline) => {
         if (!signal.aborted) setRecords(matchingHistory(timeline, row, commandId, intent));
       },
@@ -77,18 +83,32 @@ export function BulkHistory({
     return () => controller.abort();
   }, [client, commandId, intent, row]);
 
+  const close = () => {
+    const decision = records?.[0];
+    if (row.decisionId !== undefined || !decision) return onClose();
+    onClose({
+      reviewId: row.reviewId,
+      expectedRevision: row.expectedRevision,
+      label: row.label,
+      decisionId: decision.id,
+      canUndo: false,
+      ...(records?.[1] ? { returned: "reversed" as const } : {}),
+    });
+  };
+
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) close();
       }}
     >
       <DialogContent
         className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto [overflow-wrap:anywhere]"
         onCloseAutoFocus={(event) => {
           event.preventDefault();
-          trigger.focus();
+          if (trigger.isConnected) trigger.focus();
+          else notice?.focus();
         }}
       >
         <DialogHeader>
@@ -136,7 +156,7 @@ export function BulkHistory({
           </>
         )}
         <div className="flex justify-end">
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" onClick={close}>
             Done
           </Button>
         </div>

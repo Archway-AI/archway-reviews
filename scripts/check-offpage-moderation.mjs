@@ -24,9 +24,9 @@ const html = `<!doctype html>
  const sample = createSampleReviewsAdminClient();
  const [item] = await sample.getModerationQueue();
  const rows = Array.from({length: Number(query.get("count"))}, (_, index) => ({
-   ...item, review: {...item.review, id: crypto.randomUUID(), authorDisplayName: "Buyer " + (index+1)}
+   ...item, review: {...item.review, id: index === 1 ? item.review.id : crypto.randomUUID(), authorDisplayName: "Buyer " + (index+1)}
  }));
- const calls = window.calls = {writes:[],reads:[]};
+ const calls = window.calls = {writes:[],reads:[],receipts:[]};
  const client = {...sample,
    async getModerationQueue(){return calls.writes.length ? rows.slice(1) : rows},
    async getModerationItem(id){
@@ -36,9 +36,16 @@ const html = `<!doctype html>
      if (!kind) return found;
      return {...found, review:{...found.review,media:[{id:"late", kind, status:"pending", width:null, height:null}]}};
    },
+   async getReviewTimeline(id, options){
+     calls.receipts.push({id,batchId:options?.batchId});
+     return sample.getReviewTimeline(id, options);
+   },
    async bulkDecide(input){
      calls.writes.push(input);
-     if (calls.writes.length === 1) throw new Error("Synthetic lost response");
+     if (calls.writes.length === 1) {
+       if (input.items[1]) await sample.bulkDecide({...input,items:[input.items[1]]});
+       throw new Error("Synthetic lost response");
+     }
      return {succeeded:[{reviewId:rows[0].review.id,decision:{action:"publish"}}],failed:[]};
    }
  };
@@ -182,6 +189,26 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell, a
   const target = writes[0].items[0];
   assert.deepEqual(reads, [target.reviewId, target.reviewId]);
   assert.deepEqual(writes[1], { ...writes[0], requireNoPendingMedia: true, items: [target] });
+  assert.deepEqual((await calls()).receipts, []);
+  let receiptMs;
+  if (count === 50) {
+    const locate = page.getByRole("button", { name: /^Find receipt for Buyer 2 ·/ });
+    const start = performance.now();
+    await byKey(locate);
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("Published", { exact: true }).waitFor();
+    receiptMs = Math.round(performance.now() - start);
+    assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await byKey(button("Done"));
+    await page.getByText("2 published, 48 unconfirmed", { exact: true }).waitFor();
+    await page.locator("[data-bulk-outcome]:focus").waitFor();
+    await button("Retry publishing (48)").waitFor();
+    assert.deepEqual(await calls(), {
+      writes,
+      reads,
+      receipts: [{ id: writes[0].items[1].reviewId, batchId: writes[0].commandId }],
+    });
+  }
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({
@@ -192,6 +219,7 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell, a
       reads: reads.length,
       replayed: writes[1].items.length,
       dialogMs: elapsed,
+      receiptMs,
     }),
   );
   await page.close();

@@ -1174,6 +1174,20 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
             onAttachments={openAttachments}
             disabled={bulkBlocked || bulk.pending}
             onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
+            onConfirm={(receipt) => {
+              setBulkOutcome({
+                ...bulkOutcome,
+                succeeded: [...bulkOutcome.succeeded, receipt],
+                failed: bulkOutcome.failed.filter((row) => !sameId(row.reviewId, receipt.reviewId)),
+              });
+              const id = canonicalId(receipt.reviewId);
+              if (selection.get(id) === receipt.expectedRevision) {
+                const remaining = new Map(selection);
+                remaining.delete(id);
+                setSelection(remaining);
+                setCapped(false);
+              }
+            }}
             onUndo={(decisionId) =>
               setBulkOutcome(
                 (current) =>

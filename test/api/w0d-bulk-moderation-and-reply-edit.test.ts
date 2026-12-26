@@ -116,6 +116,25 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
       expect(await decisionCount()).toBe(before + 2);
     });
 
+    it("matches the exact command key when a batch uses an uppercase review UUID", async () => {
+      const id = (await submit()).toUpperCase();
+      const batchId = crypto.randomUUID();
+      const before = await decisionCount();
+      const response = await bulk(moderator, {
+        action: "publish",
+        commandId: batchId,
+        items: items([id]),
+      });
+      expect(response.status).toBe(200);
+      const path = `/v1/admin/reviews/${id}/timeline?batchId=${batchId}`;
+      const history = await send(lead, "GET", path, undefined);
+      expect(history.status).toBe(200);
+      expect(await history.json()).toMatchObject({
+        entries: [{ decision: { action: "publish", commandId: `${batchId}:${id}` } }],
+      });
+      expect(await decisionCount()).toBe(before + 1);
+    });
+
     it("reads only the named decision and its linked reversal after a replay", async () => {
       const ids = await Promise.all(
         ([1, 5] as const).map(
