@@ -354,6 +354,13 @@ export async function decidedReviewPage(
      order by r.submitted_at desc, r.id desc`,
     [...params, filter.limit, filter.offset],
   );
+  // A repeatable-read page can be short if a chosen revision is missing.
+  // Reject it before byte budgeting. Refilling from later IDs would duplicate
+  // items when the caller advances its offset on the original result set.
+  const total = counted[0]?.total ?? 0;
+  if (rows.length !== Math.max(0, Math.min(filter.limit, total - filter.offset))) {
+    throw new Error("Decided review page does not match the selected window");
+  }
   // One lookup for the page: in the select list it would also run for every row `offset` skips.
   const names = await storedProductNames(
     db,
@@ -393,7 +400,7 @@ export async function decidedReviewPage(
   );
   return {
     items,
-    total: counted[0]?.total ?? 0,
+    total,
     limit: items.length < rows.length ? items.length : filter.limit,
     offset: filter.offset,
   };

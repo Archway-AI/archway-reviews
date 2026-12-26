@@ -104,9 +104,18 @@ it("exports and selects only the published revision in the current tenant despit
       expect(missing.rowCount).toBe(1);
       await checkEmpty(a.id, published);
       await checkEmpty(a.id, mine);
+      for (const options of [published, mine]) {
+        await expect(decidedReviewPage(db, a.id, options)).rejects.toThrow(
+          "Decided review page does not match the selected window",
+        );
+      }
       await db.query("rollback to savepoint drift");
     });
     await withTenantTransaction(app, b.id, async (db) => {
+      expect(await decidedReviewPage(db, b.id, { ...mine, offset: 2 })).toMatchObject({
+        items: [],
+        total: 1,
+      });
       expect(await decidedReviewExport(db, b.id, mine)).toMatchObject([
         { id: b.reviewId, rating: 4, revisionN: 2 },
       ]);
