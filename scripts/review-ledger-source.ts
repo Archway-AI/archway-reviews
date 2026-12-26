@@ -68,8 +68,8 @@ function parts(scope: LedgerScope, bytes: Buffer, rows: number): Batch[] {
   const hash = (payload: string | Uint8Array) => sha(scope.vendor + "_csv:" + sha(payload));
   if (scope.delivery === "whole")
     return [{ hash: hash(bytes), offset: 0, of: rows, rows, multipart: false }];
-  // Rebuild the exact Studio request payloads, including repeated headers.
-  const requests = splitCsv(bytes.toString("utf8"));
+  // Studio's File.text() strips a leading UTF-8 BOM before repeating headers.
+  const requests = splitCsv(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   check(requests.reduce((n, part) => n + part.rows, 0) === rows);
   return requests.map((p) => ({
     hash: hash(p.payload),

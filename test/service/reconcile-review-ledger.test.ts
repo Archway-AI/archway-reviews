@@ -50,12 +50,13 @@ async function fixture(
   host: LedgerScope["host"],
   first: string[],
   last: string[],
+  bom = false,
 ) {
   const store = "private-store-" + ++n;
   const { id } = await core.createTenant({ host, shopKey: store });
   const scope = { vendor, host, store, account: "private-vendor-account" };
   function file(rows: string[], later: boolean) {
-    const csv = Buffer.from([headers[vendor], ...rows].join("\n"));
+    const csv = Buffer.from((bom ? "\uFEFF" : "") + [headers[vendor], ...rows].join("\n"));
     const info = {
       ...scope,
       rows: rows.length,
@@ -212,6 +213,62 @@ it("requires independently pinned files, comparison, tenant, account, host, life
   await expect(check({})).rejects.toThrow("Unable to reconcile");
 });
 
+it.each(["shopify", "commerce"] as const)(
+  "rejects a host-only uninstall on %s even with the current generation",
+  async (host) => {
+    const rows = [text("one"), text("two")];
+    const { a, b, pin, receive } = await fixture("okendo", host, rows, rows.toReversed());
+    await world.pool.query(
+      `insert into host_install (tenant_id,host,shop_domain,installed_at,updated_at)
+       values ($1,$2,$3,now(),now())`,
+      [pin.tenantId, host, pin.store],
+    );
+    await receive(a);
+    await receive(b);
+    expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(false);
+    // Exercise each signal independently while leaving the tenant installed.
+    await world.pool.query(
+      host === "shopify"
+        ? "update host_install set install_state='uninstalled' where tenant_id=$1"
+        : "update host_install set uninstalled_at=now() where tenant_id=$1",
+      [pin.tenantId],
+    );
+    const current = await world.pool.query(
+      "select lifecycle_generation,uninstalled_at from tenant where id=$1",
+      [pin.tenantId],
+    );
+    expect(current.rows).toEqual([{ lifecycle_generation: "2", uninstalled_at: null }]);
+    await expect(
+      reconcileReviewLedger(pool, { ...pin, lifecycleGeneration: "2" }, a, b),
+    ).rejects.toThrow("Unable to reconcile");
+  },
+);
+
+it.each(vendors)("flags a retained %s hold after an explicit pending update", async (vendor) => {
+  const pending = text("still-pending", "No hold", "pending");
+  const { a, b, pin, receive } = await fixture(
+    vendor,
+    "commerce",
+    [text("old", "Held", "hidden"), pending, text("unknown", "Unclear", "hidden")],
+    [text("old", "Held", "pending"), pending, text("unknown", "Unclear", "uncertain")],
+  );
+  await receive(a);
+  await receive(b);
+  const report = await reconcileReviewLedger(pool, pin, a, b);
+  expect(report).toMatchObject({
+    needsReview: true,
+    source: { unresolvedRows: 1 },
+    snapshot: {
+      sourceHeld: 3,
+      observedHeld: 3,
+      holdDifferences: 1,
+      visibilityDifferences: 0,
+      matchedFields: 2,
+    },
+  });
+  expect(report.examples).toContainEqual({ before: 1, after: 1, reason: "holdDifferences" });
+});
+
 it("keeps sparse removal records visible in the gap count even if the importer omitted them", async () => {
   const { a, b, pin, receive } = await fixture(
     "judgeme",
@@ -311,6 +368,39 @@ it("flags distinct references sharing a review, repeated receipts and unrelated 
     batches: { final: { reusedParts: 1 } },
     snapshot: { sharedTargets: 2, outsideLedger: 1, matchedFields: 0 },
   });
+});
+
+it.each([2, 2001])("matches Studio's BOM-prefixed upload of %i rows", async (size) => {
+  const rows = Array.from({ length: size }, (_, i) => text("item-" + i));
+  const { a, b, id, pin } = await fixture("judgeme", "shopify", rows, rows.toReversed(), true);
+  const source = "judgeme_csv";
+  for (const input of [a, b]) {
+    const decoded = await new Blob([input.csv]).text();
+    expect(sha(decoded)).not.toBe(input.info.sha256);
+    const parts = splitCsv(decoded);
+    expect(parts).toHaveLength(size === 2 ? 1 : 2);
+    for (const { payload, part } of parts)
+      await importer.importCsvStream(id, {
+        source,
+        ...csvImportHashes(source, payload),
+        chunks: [payload],
+        part,
+      });
+  }
+  expect((await reconcileReviewLedger(pool, pin, a, b)).batches.final.missingRows).toBe(size);
+  const report = await reconcileReviewLedger(pool, { ...pin, delivery: "studio" }, a, b);
+  expect(report.needsReview).toBe(false);
+  expect(report.batches.final).toMatchObject({ matchedParts: size === 2 ? 1 : 2, missingRows: 0 });
+});
+
+it("keeps a leading BOM in direct whole-stream import hashes", async () => {
+  const rows = [text("first"), text("second")];
+  const { a, b, pin, receive } = await fixture("okendo", "commerce", rows, rows.toReversed(), true);
+  await receive(a);
+  await receive(b);
+  expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(false);
+  const studio = await reconcileReviewLedger(pool, { ...pin, delivery: "studio" }, a, b);
+  expect(studio.batches.final.missingRows).toBe(2);
 });
 
 it("checks actual Studio part digests and counts, including incomplete uploads", async () => {

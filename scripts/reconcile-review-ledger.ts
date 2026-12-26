@@ -214,7 +214,13 @@ async function compareSnapshot(
     if (actual.shared) flag("sharedTargets");
     if (actual.origin !== source) flag("otherOrigin");
     if (published !== row.published) flag("visibilityDifferences");
-    if (row.hold && actual.state === "pending" && actual.hold !== row.hold) flag("holdDifferences");
+    // Explicit pending has no hold. A sparse, unparseable row cannot establish that.
+    if (
+      actual.state === "pending" &&
+      (row.comparable || row.hold !== null) &&
+      actual.hold !== row.hold
+    )
+      flag("holdDifferences");
     if (!row.comparable || row.time <= 0) flag("uncomparable");
     if (row.time > 0 && actual.time.getTime() !== row.time) flag("timestampDifferences");
     if (actual.rating === null || actual.content === null) flag("unavailableRevisions");
@@ -249,8 +255,10 @@ export async function reconcileReviewLedger(
     const tenant = scope.tenantId;
     return await withRepeatableReadTenantTransaction(pool, tenant, async (db) => {
       const active = await db.query(
-        `select 1 from tenant where id=$1 and host=$2 and shop_key=$3 and lifecycle_generation=$4
-          and uninstalled_at is null and redacted_at is null and redact_requested_at is null
+        `select 1 from tenant t where t.id=$1 and t.host=$2 and t.shop_key=$3 and t.lifecycle_generation=$4
+          and t.uninstalled_at is null and t.redacted_at is null and t.redact_requested_at is null
+          and not exists (select 1 from host_install hi
+            where hi.tenant_id=t.id and (hi.install_state <> 'installed' or hi.uninstalled_at is not null))
           and current_user='reviews_app' and current_setting('transaction_read_only')='on'
           and row_security_active('review'::regclass)`,
         [tenant, scope.host, scope.store, scope.lifecycleGeneration],
