@@ -136,7 +136,7 @@ export function isReviewWorkspace(v: unknown): v is ReviewWorkspace {
     Array.isArray(v.views) &&
     v.views.length <= 12 &&
     v.views.every(isSavedView) &&
-    v.views.filter((v) => v.defaultView).length <= 1 &&
+    v.views.filter((view) => view.defaultView).length <= 1 &&
     Array.isArray(v.shared) &&
     v.shared.every((x) => isSavedView(x) && x.shared)
   );

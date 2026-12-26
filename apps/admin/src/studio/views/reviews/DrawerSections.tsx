@@ -6,6 +6,7 @@ import {
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
+import { TeamReplies } from "./ReplyTemplates.tsx";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import {
   type AdminAffiliation,
@@ -297,6 +298,7 @@ function ReplyEditor(props: {
 export function ReplyComposer(props: { readonly item: DecidedItem; readonly autoFocus?: boolean }) {
   const { client } = useStudio();
   const [body, setBody] = useState("");
+  const [privateDraft, setPrivateDraft] = useState(false);
   const [shownOnSite, setShownOnSite] = useState(true);
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
@@ -311,7 +313,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const lint = lintMerchantReply(body);
   const reviewed = lint.clean || override;
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
-  const canSend = body.trim() !== "" && (shownOnSite || emailed) && emailOk && reviewed;
+  const canSend =
+    (!privateDraft || (!shownOnSite && emailed)) &&
+    body.trim() !== "" &&
+    (shownOnSite || emailed) &&
+    emailOk &&
+    reviewed;
 
   const send = useAction(
     () => {
@@ -329,6 +336,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       onSuccess: () => {
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
+        setRecipientEmail("");
+        setPrivateDraft(false);
         setOverride(false);
         setAiDraft(false);
       },
@@ -368,6 +377,27 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <ReplyHistory reviewId={props.item.id} replyCount={props.item.replyCount} />
       ) : null}
 
+      <TeamReplies
+        disabled={send.disabled || draft.disabled}
+        hasBody={body !== ""}
+        insert={(t) => {
+          if (bodyRef.current !== "" || draft.disabled || send.disabled) return;
+          draftSeqRef.current++;
+          const personal = t.channel === "private";
+          setBody(t.body);
+          setAiDraft(false);
+          setOverride(false);
+          setPrivateDraft(personal);
+          setRecipientEmail("");
+          setShownOnSite(!personal);
+          setEmailed(personal);
+        }}
+      />
+      {privateDraft && (
+        <p role="status" className="text-sm">
+          Private email only. Clear the draft to change destinations.
+        </p>
+      )}
       <Field label="Your reply">
         {(id) => (
           <textarea
@@ -379,6 +409,10 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             readOnly={send.pending || draft.pending}
             onChange={(event) => {
               setBody(event.target.value);
+              if (event.target.value === "") {
+                setPrivateDraft(false);
+                setRecipientEmail("");
+              }
               setAiDraft(false);
               setOverride(false);
             }}
@@ -412,6 +446,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={shownOnSite}
+            disabled={privateDraft || send.pending}
             onCheckedChange={setShownOnSite}
             aria-label="Show publicly on site"
           />
@@ -420,6 +455,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={emailed}
+            disabled={privateDraft || send.pending}
             onCheckedChange={setEmailed}
             aria-label="Email privately to buyer"
           />
@@ -437,6 +473,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
               type="email"
               autoComplete="off"
               className={inputClass}
+              readOnly={send.pending}
               value={recipientEmail}
               onChange={(event) => setRecipientEmail(event.target.value)}
             />
@@ -444,11 +481,20 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         </Field>
       ) : null}
 
+      <p className="text-sm font-medium" role="status">
+        {shownOnSite
+          ? emailed
+            ? "Visible publicly and emailed to the buyer"
+            : "Visible publicly on the storefront"
+          : emailed
+            ? "Private email to the buyer only"
+            : "Choose where to send this reply"}
+      </p>
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           variant="secondary"
-          disabled={draft.disabled || send.pending}
+          disabled={privateDraft || draft.disabled || send.pending}
           onClick={() => void draft.run()}
         >
           {draft.pending ? "Drafting…" : "Draft with AI"}

@@ -1,3 +1,4 @@
+import { REVIEW_EXPORT_LIMIT, type ReviewExportRow } from "../domain/review-export.ts";
 import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
 import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
 import type { ExtraReviewFilters } from "../domain/review-views.ts";
@@ -91,10 +92,10 @@ export interface DecidedReviewReplyPage {
   readonly offset: number;
 }
 
-type ItemRow = Omit<
-  DecidedReviewListItem,
-  "decision" | "attributes" | "flags" | "latestReply" | "productName"
-> & {
+type ItemRow = Omit<DecidedReviewListItem, "decision" | "latestReply" | "productName"> & {
+  readonly replyBody: string | null;
+  readonly replyOnSite: boolean | null;
+  readonly replyAt: Date | null;
   readonly decisionId: string;
   readonly decisionKind: DecisionAction;
   readonly decisionReason: RejectionReason | null;
@@ -248,6 +249,29 @@ export async function decidedRatingSnapshot(
   return rows;
 }
 
+/** One database snapshot. Refuse overflow rather than return a plausible partial file.
+ * Use the page's ordering and effective revision, including when a newer edit is pending. */
+export async function decidedReviewExport(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<ReviewExportRow[] | null> {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  const { rows } = await db.query<ReviewExportRow>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
+      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
+     from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
+     where ${DECIDED_REVIEW}${filters.sql}
+     order by r.submitted_at desc,r.id desc limit ${REVIEW_EXPORT_LIMIT + 1}`,
+    params,
+  );
+  return rows.length > REVIEW_EXPORT_LIMIT ||
+    Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES
+    ? null
+    : rows;
+}
+
 /** Read just identities and team flags. No reviewer or private note content enters a bulk plan. */
 export async function followUpSelection(db: Db, tenantId: string, filter: DecidedReviewFilter) {
   const params: unknown[] = [tenantId];
@@ -289,6 +313,14 @@ export async function decidedReviewPage(
        v.n as "revisionN", v.rating, v.title, v.body,
        eff.id as "decisionId", eff.action as "decisionKind", eff.reason_code as "decisionReason",
        eff.at as "decisionAt", eff.actor_role as "decisionActorRole",
+       latest.body as "replyBody", latest.shown_on_site as "replyOnSite", latest.posted_at as "replyAt",
+       coalesce((select json_agg(json_build_object('id',sf.id,'check',sf.check_kind,'span',sf.span,'status',sf.status)
+                       order by sf.created_at,sf.id)
+          from screening_flag sf where sf.tenant_id=r.tenant_id and sf.review_id=r.id
+          and sf.revision_n=v.n), '[]'::json) as flags,
+       coalesce((select json_agg(json_build_object('attributeKey',a.attribute_key,'attributeLabel',a.attribute_label,
+                                   'valueText',a.value_text,'numericScale',a.numeric_scale) order by a.attribute_key)
+          from review_attribute a where a.tenant_id=r.tenant_id and a.review_id=r.id), '[]'::json) as attributes,
        (select count(*)::int from reply p
          where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
        (select count(*)::int from review_media m
@@ -302,47 +334,14 @@ export async function decidedReviewPage(
      left join review_follow_up f on f.tenant_id=r.tenant_id and f.review_id=r.id
      ${EFFECTIVE_DECISION}
      ${DECIDED_REVISION}
+     left join lateral (
+       select left(p.body, ${REPLY_PREVIEW_CHARS}) as body, p.shown_on_site, p.posted_at
+       from reply p where p.tenant_id=r.tenant_id and p.review_id=r.id
+       order by p.posted_at desc,p.id desc limit 1
+     ) latest on true
      order by r.submitted_at desc, r.id desc`,
     [...params, filter.limit, filter.offset],
   );
-  const ids = rows.map((row) => row.id);
-  const attributes = new Map<string, DecidedReviewAttribute[]>();
-  const flags = new Map<string, FlagView[]>();
-  const replies = new Map<string, NonNullable<DecidedReviewListItem["latestReply"]>>();
-  if (ids.length > 0) {
-    const { rows: replyRows } = await db.query<
-      NonNullable<DecidedReviewListItem["latestReply"]> & { reviewId: string }
-    >(
-      `select distinct on (review_id) review_id as "reviewId", left(body, $3) as body,
-         shown_on_site as "shownOnSite", posted_at as "createdAt"
-       from reply where tenant_id = $1 and review_id = any($2::uuid[])
-       order by review_id, posted_at desc, id desc`,
-      [tenantId, ids, REPLY_PREVIEW_CHARS],
-    );
-    for (const { reviewId, ...reply } of replyRows) replies.set(reviewId, reply);
-    const { rows: flagRows } = await db.query<FlagView & { reviewId: string }>(
-      `select f.review_id as "reviewId", f.id, f.check_kind as "check", f.span, f.status
-       from unnest($2::uuid[], $3::int[]) as page(review_id, revision_n)
-       join screening_flag f on f.tenant_id = $1 and f.review_id = page.review_id
-         and f.revision_n = page.revision_n
-       order by f.created_at, f.id`,
-      [tenantId, ids, rows.map((row) => row.revisionN)],
-    );
-    for (const { reviewId, ...flag } of flagRows) {
-      flags.set(reviewId, [...(flags.get(reviewId) ?? []), flag]);
-    }
-    const { rows: attributeRows } = await db.query<DecidedReviewAttribute & { reviewId: string }>(
-      `select review_id as "reviewId", attribute_key as "attributeKey",
-         attribute_label as "attributeLabel", value_text as "valueText",
-         numeric_scale as "numericScale"
-       from review_attribute where tenant_id = $1 and review_id = any($2::uuid[])
-       order by attribute_key`,
-      [tenantId, ids],
-    );
-    for (const { reviewId, ...attribute } of attributeRows) {
-      attributes.set(reviewId, [...(attributes.get(reviewId) ?? []), attribute]);
-    }
-  }
   // One lookup for the page: in the select list it would also run for every row `offset` skips.
   const names = await storedProductNames(
     db,
@@ -351,7 +350,17 @@ export async function decidedReviewPage(
   );
   const items = takeWithinByteBudget(
     rows.map(
-      ({ decisionId, decisionKind, decisionReason, decisionAt, decisionActorRole, ...row }) => ({
+      ({
+        decisionId,
+        decisionKind,
+        decisionReason,
+        decisionAt,
+        decisionActorRole,
+        replyBody,
+        replyOnSite,
+        replyAt,
+        ...row
+      }) => ({
         ...row,
         productName: names.get(row.productId ?? "") ?? null,
         decision: {
@@ -361,9 +370,10 @@ export async function decidedReviewPage(
           at: decisionAt,
           actorRole: decisionActorRole,
         },
-        latestReply: replies.get(row.id) ?? null,
-        attributes: attributes.get(row.id) ?? [],
-        flags: flags.get(row.id) ?? [],
+        latestReply:
+          replyAt && replyBody !== null && replyOnSite !== null
+            ? { body: replyBody, shownOnSite: replyOnSite, createdAt: replyAt }
+            : null,
       }),
     ),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,

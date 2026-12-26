@@ -1,4 +1,5 @@
 import { Badge, type BadgeTone, Button } from "@archwayai/ui";
+import { canonicalId } from "../../../../../../src/domain/uuid.ts";
 import { CornerDownRight } from "lucide-react";
 import { useState } from "react";
 import type { AdminDecidedState } from "../../../client.ts";
@@ -41,7 +42,7 @@ export function FollowUpBadges({ item }: { item: DecidedItem }) {
   const team = item.followUp;
   if (!team || (!team.escalated && !team.assigned && !team.tags.length)) return null;
   return (
-    <div className="flex flex-wrap gap-1 text-xs" aria-label="Team status">
+    <span className="flex flex-wrap gap-1 text-xs" aria-label="Team status">
       {team.escalated && <Badge tone="warn">Escalated</Badge>}
       {team.assigned && <Badge tone="neutral">Assigned</Badge>}
       {team.tags.map((tag) => (
@@ -49,7 +50,7 @@ export function FollowUpBadges({ item }: { item: DecidedItem }) {
           {tag}
         </Badge>
       ))}
-    </div>
+    </span>
   );
 }
 
@@ -211,5 +212,29 @@ export function ReviewCard(props: {
         </div>
       ) : null}
     </article>
+  );
+}
+
+/** Overview shares the read-only feed without loading the editor and moderation controls. */
+export function ReviewFeed(props: {
+  readonly items: readonly DecidedItem[];
+  readonly formatTime: (at: Date | string | null | undefined) => string;
+  readonly onOpen?: (item: DecidedItem) => void;
+  readonly onReply?: (item: DecidedItem) => void;
+}) {
+  return (
+    <ul className="min-w-0 space-y-3" data-review-feed="">
+      {props.items.map((item) => (
+        <li key={canonicalId(item.id)} className="min-w-0">
+          <ReviewCard
+            item={item}
+            formatTime={props.formatTime}
+            onOpen={props.onOpen}
+            onReply={props.onReply}
+            interactive={Boolean(props.onOpen || props.onReply)}
+          />
+        </li>
+      ))}
+    </ul>
   );
 }

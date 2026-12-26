@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { createReviewsStudioHandler } from "../apps/admin/src/studio/server.ts";
+
+// Run against the locally built Studio with the in-memory store. No upstream or sign-in.
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const studio = createReviewsStudioHandler({
+  env: {},
+  fetchImpl: async () => {
+    throw new Error("Unexpected upstream request");
+  },
+});
+const server = createServer(async (req, res) => {
+  if (req.method !== "GET") return res.writeHead(405).end();
+  const response = await studio(new Request(new URL(req.url, origin), { headers: req.headers }));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const origin = "http://127.0.0.1:" + server.address().port;
+let browser;
+try {
+  browser = await chromium.launch({ headless: true });
+  for (const width of [1440, 768, 390, 320])
+    for (const colorScheme of ["light", "dark"]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme });
+      page.setDefaultTimeout(5000);
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.route("**/*", (route) =>
+        new URL(route.request().url()).origin === origin && route.request().method() === "GET"
+          ? route.continue()
+          : route.abort(),
+      );
+      await page.goto(origin + "/reviews");
+      const button = (name) => page.getByRole("button", { name, exact: true });
+      const byKey = async (locator) => {
+        await locator.focus();
+        await page.keyboard.press("Enter");
+      };
+      const download = button("Export review index");
+      await download.waitFor();
+      await page.evaluate(() => {
+        const create = URL.createObjectURL;
+        URL.createObjectURL = () => {
+          URL.createObjectURL = create;
+          throw new Error("Synthetic file failure");
+        };
+      });
+      await byKey(download);
+      await page.getByText("Could not export review data. Try again.", { exact: true }).waitFor();
+      const saved = page.waitForEvent("download");
+      await byKey(download);
+      const file = await saved;
+      assert.equal(file.suggestedFilename(), "review-index-all-decisions.json");
+      const rows = JSON.parse(await readFile(await file.path(), "utf8"));
+      assert(rows.length > 0);
+      assert.equal(
+        await page.locator('[data-tab-count="published"]').textContent(),
+        String(rows.length),
+      );
+      assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+      for (const row of rows)
+        assert.deepEqual(Object.keys(row).toSorted(), [
+          "id",
+          "productId",
+          "rating",
+          "revisionN",
+          "state",
+          "subjectKind",
+          "submittedAt",
+        ]);
+      const replies = page.getByRole("button", { name: /^Reply to the review by/ });
+      await byKey(replies.first());
+      await byKey(button("Open reply templates"));
+      await byKey(button("New template"));
+      await page.getByLabel("Template name", { exact: true }).fill("Delivery");
+      await page.getByLabel("Template text", { exact: true }).fill("Thanks for letting us know.");
+      await page.getByRole("checkbox", { name: "Private email only" }).check();
+      await byKey(button("Save team template"));
+      await byKey(button("Use draft"));
+      const body = page.getByLabel("Your reply", { exact: true });
+      assert.equal(await body.inputValue(), "Thanks for letting us know.");
+      await body.fill("Please share more details.");
+      const visibility = page.getByLabel("Show publicly on site");
+      assert(await visibility.isDisabled());
+      assert.equal(await visibility.getAttribute("aria-checked"), "false");
+      assert(await button("Send reply").isDisabled());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      await byKey(replies.nth(1));
+      assert.equal(await body.inputValue(), "");
+      assert.deepEqual(errors, []);
+      console.log(
+        JSON.stringify({
+          width,
+          colorScheme,
+          rows: rows.length,
+          keyboard: true,
+          private: true,
+          downloadRecovery: true,
+        }),
+      );
+      await page.close();
+    }
+} finally {
+  await browser?.close();
+  server.close();
+}

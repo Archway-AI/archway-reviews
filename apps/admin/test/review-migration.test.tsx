@@ -3,6 +3,7 @@ import { ServerPreview } from "../src/studio/views/importing/ServerPreview.tsx";
 import { RatingsExport } from "../src/studio/views/reviews/RatingsExport.tsx";
 import { SavedViews } from "../src/studio/views/reviews/SavedViews.tsx";
 import { INITIAL_DECIDED_FILTERS } from "../src/studio/views/reviews/DecidedTab.tsx";
+import type { ReviewExportRow } from "../../../src/domain/review-export.ts";
 import type { SavedReviewView } from "../../../src/domain/review-views.ts";
 import { FitPanel } from "../src/studio/views/reviews/FitPanel.tsx";
 import { act } from "react";
@@ -11,7 +12,7 @@ import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { ReviewsView } from "../src/studio/views/ReviewsView.tsx";
 import { FileCheck } from "../src/studio/views/importing/FileCheck.tsx";
 import { checkFile } from "../src/studio/views/importing/file-check.ts";
-import { byText, click, mount, runtimeFor, setValue, settle } from "./dom-harness.tsx";
+import { byText, click, deferred, mount, runtimeFor, setValue, settle } from "./dom-harness.tsx";
 
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(() => {
@@ -232,12 +233,13 @@ describe("Store-backed migration tools", () => {
     expect(view.container.textContent).not.toContain("disclosure");
   });
   it("exports all matching pages, declining stale totals instead of downloading a partial file", async () => {
+    const exportReviewRows = vi.fn(async () => []);
     const exportReviewRatings = vi.fn(async () => [
       { scope: "product" as const, id: "42", stars: [1, 0, 0, 0, 0] },
     ]);
     const view = mount(
       <RatingsExport
-        client={{ ...createSampleReviewsAdminClient(), exportReviewRatings }}
+        client={{ ...createSampleReviewsAdminClient(), exportReviewRatings, exportReviewRows }}
         options={{ offset: 25, limit: 25, media: "image", state: "published", buyer: "verified" }}
         total={30}
       />,
@@ -251,7 +253,47 @@ describe("Store-backed migration tools", () => {
       buyer: "verified",
     });
     expect(view.container.textContent).toContain("number of matches changed");
+    click(byText(view.container, "button", "Export review index"));
+    await settle();
+    expect(exportReviewRows).toHaveBeenCalledWith({
+      media: "image",
+      state: "published",
+      buyer: "verified",
+    });
+    expect(view.container.textContent).toContain("number of matches changed");
   });
+  it.each(["client", "filter", "unmount"])(
+    "discards a response after a change to %s",
+    async (change) => {
+      const pending = deferred<ReviewExportRow[]>();
+      const sample = createSampleReviewsAdminClient();
+      const client = { ...sample, exportReviewRows: () => pending.promise };
+      const rows = await sample.exportReviewRows({});
+      expect(rows.length).toBeGreaterThan(0);
+      const options = { offset: 0, limit: 25 };
+      const view = mount(<RatingsExport client={client} options={options} total={rows.length} />);
+      mounted.push(view);
+      const download = vi.spyOn(URL, "createObjectURL");
+      try {
+        click(byText(view.container, "button", "Export review index"));
+        view.rerender(
+          change === "unmount" ? null : (
+            <RatingsExport
+              client={change === "client" ? sample : client}
+              options={change === "filter" ? { ...options, state: "published" } : options}
+              total={rows.length}
+            />
+          ),
+        );
+        pending.resolve(rows);
+        await settle();
+        expect(download).not.toHaveBeenCalled();
+        expect(view.container.textContent).not.toContain("Preparing file");
+      } finally {
+        download.mockRestore();
+      }
+    },
+  );
   it("excludes private searches and sends versioned, explicitly shared operator filters", async () => {
     const setReviewViews = vi.fn(async (input: { version: number; views: SavedReviewView[] }) => ({
       ...input,

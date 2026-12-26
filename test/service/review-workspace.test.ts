@@ -3,6 +3,7 @@ import { createPublicReads } from "../../src/service/public-reads.ts";
 import { parseReviewContent } from "../../src/domain/content.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { replyTemplates } from "../../src/service/reply-templates.ts";
 import { reviewWorkspace } from "../../src/service/review-workspace.ts";
 import { createWorld, lead, moderator, agent, type World } from "../support/world.ts";
 import {
@@ -18,6 +19,53 @@ describe("Review migrations and operator views", () => {
     w = await createWorld();
   });
   afterAll(() => w.close());
+  it("isolates team templates, checks roles and version and clears them on store redaction", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    const t = {
+      name: "Check shipping",
+      channel: "private",
+      body: "Please tell us more about delivery.",
+    };
+    const save = (templates: unknown[], version = 0) =>
+      replyTemplates(w.pool, id, lead, { version, templates });
+    for (const item of [
+      null,
+      { ...t, channel: "both" },
+      { ...t, recipient: "shopper" },
+      { ...t, body: "You are lying" },
+      { ...t, body: "Hi {{email}}" },
+      { ...t, name: "a@b.test" },
+    ]) {
+      await expect(save([item])).rejects.toMatchObject({ code: "invalid_command" });
+    }
+    await expect(save([t, { ...t, name: t.name.toUpperCase() }])).rejects.toMatchObject({
+      code: "invalid_command",
+    });
+    await expect(replyTemplates(w.pool, id, agent)).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    await expect(
+      replyTemplates(w.pool, id, moderator, { templates: [], version: 0 }),
+    ).rejects.toMatchObject({ code: "actor_not_allowed" });
+    const writes = await Promise.allSettled([save([t]), save([t])]);
+    expect(writes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    expect(await replyTemplates(w.pool, id, moderator)).toEqual({
+      version: 1,
+      templates: [t],
+      canManage: false,
+    });
+    expect((await replyTemplates(w.pool, other.id, lead)).templates).toEqual([]);
+    expect((await save([], 1)).version).toBe(2);
+    await expect(save([t], 1)).rejects.toMatchObject({ code: "command_conflict" });
+    await save([t], 2);
+    await w.pool.query("update tenant set uninstalled_at=$2 where id=$1", [id, w.clock.now()]);
+    await w.core.requestTenantRedaction(id);
+    await w.core.processTenantRedaction(id);
+    expect(
+      (await w.pool.query("select 1 from reply_templates where tenant_id=$1", [id])).rowCount,
+    ).toBe(0);
+  });
   const verifyOrderMatch = vi.fn(async () => false);
   const importer = () =>
     createImportService({
@@ -250,6 +298,50 @@ describe("Review migrations and operator views", () => {
       offset: 30,
       items: [{ productId: "555" }],
     });
+    const indexQuery = "export=rows&" + filters;
+    const responseRows = await get(lead, indexQuery);
+    expect(responseRows.status).toBe(200);
+    const exported = await responseRows.json();
+    if (!Array.isArray(exported)) throw new Error("Expected an array of decided reviews");
+    expect(exported).toHaveLength(31);
+    const ids = exported.map((row: unknown) => {
+      if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string")
+        throw new Error("Expected a review ID on each row");
+      expect(Object.keys(row).toSorted()).toEqual([
+        "id",
+        "productId",
+        "rating",
+        "revisionN",
+        "state",
+        "subjectKind",
+        "submittedAt",
+      ]);
+      return row.id;
+    });
+    expect(new Set(ids).size).toBe(31);
+    const list = await w.core.listDecidedReviews(id, {
+      ...parseDecidedReviewQuery(new URLSearchParams(filters)),
+      limit: 50,
+    });
+    expect(exported).toEqual(
+      list.items.map(({ id: reviewId, productId, rating, revisionN, state, subjectKind, submittedAt }) => ({
+        id: reviewId,
+        productId,
+        rating,
+        revisionN,
+        state,
+        subjectKind,
+        submittedAt: submittedAt.toISOString(),
+      })),
+    );
+    expect(JSON.stringify(exported)).not.toMatch(/Fit review|Staff response|Some buyer|Pending/);
+    expect(await (await get(lead, "export=rows&subject=store")).json()).toMatchObject([
+      { productId: null, subjectKind: "store", rating: 3 },
+    ]);
+    expect(await (await get(lead, indexQuery, (await w.tenant()).id)).json()).toEqual([]);
+    for (const extra of ["&offset=0", "&limit=2", "&export=ratings", "&operatorId=lead"])
+      expect((await get(lead, indexQuery + extra)).status).toBe(400);
+    for (const actor of [moderator, agent]) expect((await get(actor, indexQuery)).status).toBe(403);
     const report = "export=ratings&" + filters;
     const response = await get(lead, report);
     expect(response.status).toBe(200);

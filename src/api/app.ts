@@ -726,6 +726,7 @@ export function createReviewsAppHandler(
       path === "/v1/admin/setup" ||
       path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
+      path === "/v1/admin/reply-templates" ||
       path === "/v1/admin/review-views" ||
       path === "/v1/admin/imports/preview" ||
       path === "/v1/admin/imports" ||

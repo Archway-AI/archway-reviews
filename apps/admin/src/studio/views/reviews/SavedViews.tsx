@@ -5,6 +5,7 @@ import type {
 } from "../../../../../../src/domain/review-views.ts";
 import { useState, useEffect, useRef } from "react";
 import type { ReviewsAdminClient } from "../../../client.ts";
+import { canMutate, useTenant } from "../../runtime.tsx";
 import { Field, inputClass } from "../../ui.tsx";
 import type { DecidedFilters, DecidedView } from "./DecidedTab.tsx";
 
@@ -17,6 +18,7 @@ export function SavedViews(props: {
   initial: DecidedFilters;
   onDefault?: (view: SavedReviewView) => void;
 }) {
+  const tenant = useTenant();
   const { apply: start, layout, initial } = props;
   return (
     <div className="min-w-0 space-y-2">
@@ -39,7 +41,9 @@ export function SavedViews(props: {
         >
           Store reviews
         </Button>
-        {typeof props.client.getReviewViews === "function" && <StoreViews {...props} />}
+        {canMutate(tenant) && typeof props.client.getReviewViews === "function" && (
+          <StoreViews key={tenant.state === "verified" ? tenant.tenantId : "sample"} {...props} />
+        )}
       </div>
     </div>
   );

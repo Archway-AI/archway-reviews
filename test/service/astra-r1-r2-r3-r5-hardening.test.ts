@@ -12089,10 +12089,10 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
           }
         });
 
-        // Apply remaining migrations 0041..0048 using the real runner.
+        // Apply remaining migrations 0041..0049 using the real runner.
         const { applied } = await migrate(tempPool);
         expect(applied[0]).toBe("0041_w2a_review_translations.sql");
-        expect(applied.at(-1)).toBe("0048_review_follow_up.sql");
+        expect(applied.at(-1)).toBe("0049_reply_templates.sql");
 
         // Verify normalized values AND that updating every seeded row passes the CHECK constraint.
         await withTenantTransaction(tempPool, tenantId, async (db) => {

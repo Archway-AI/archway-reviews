@@ -205,6 +205,8 @@ describe("Operator follow-up", () => {
       { owner: "admin" },
       { note: "x".repeat(2001) },
       { note: "bad\u0000" },
+      { note: "bad\u0085" },
+      { note: "bad\ud800" },
       { tags: ["duplicate", "duplicate"] },
       { tags: ["a@b.com"] },
       { tags: ["1"] },

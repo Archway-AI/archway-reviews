@@ -259,6 +259,15 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
   });
 
   it("round-trips saved views, fit evidence, store preview and aggregate ratings", async () => {
+    const library = await same(client.getReplyTemplates());
+    expect(library.canManage).toBe(true);
+    const saved = await same(
+      client.setReplyTemplates({
+        version: library.version,
+        templates: [{ name: "Follow up", body: "We will check with support.", channel: "private" }],
+      }),
+    );
+    expect(await same(client.getReplyTemplates())).toEqual(saved);
     const initial = await same(client.getReviewViews());
     await same(client.setReviewViews({ version: initial.version, views: [] }));
     await same(client.getFitEvidence("mug"));
@@ -269,6 +278,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       { scope: "product", id: "mug", stars: [0, 0, 0, 3, 0] },
     ]);
     expect(await same(other.exportReviewRatings(options))).toEqual([]);
+    const index = await same(client.exportReviewRows(options));
+    expect(index).toHaveLength(3);
+    expect(index.map((row) => row.id)).toEqual(
+      (await same(client.listDecidedReviews(options))).items.map((row) => row.id),
+    );
+    expect(await same(other.exportReviewRows(options))).toEqual([]);
   });
 
   it("round-trips a team note without adding a public response", async () => {
@@ -302,6 +317,10 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       { scope: "product", id: "mug", stars: [0, 0, 0, 1, 0] },
     ]);
     expect(await same(other.exportReviewRatings({ escalation: "open" }))).toEqual([]);
+    expect(await same(client.exportReviewRows({ assignment: "mine", tag: "fit" }))).toMatchObject([
+      { id: ids.published },
+    ]);
+    expect(lastBody).not.toContain("Ask product team");
   });
 
   it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {

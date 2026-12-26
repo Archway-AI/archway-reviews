@@ -11,7 +11,7 @@ import {
   type AdminDecidedReviewPage,
   ReviewsAdminApiError,
 } from "../../../client.ts";
-import { useStudio } from "../../runtime.tsx";
+import { canMutate, useStudio, useTenant } from "../../runtime.tsx";
 import { Field, inputClass } from "../../ui.tsx";
 
 const actions = [
@@ -26,10 +26,18 @@ interface Props {
 }
 
 export function BulkFollowUp({ options, page }: Props) {
+  const tenant = useTenant();
+  if (!canMutate(tenant)) return null;
   const { limit, offset, ...filters } = options;
   void limit;
   void offset;
-  return <Selection key={JSON.stringify(filters)} options={filters} page={page} />;
+  return (
+    <Selection
+      key={JSON.stringify([tenant.state === "verified" ? tenant.tenantId : "sample", filters])}
+      options={filters}
+      page={page}
+    />
+  );
 }
 
 function Selection({ options, page }: Props) {

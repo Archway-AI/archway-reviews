@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { replyTemplates } from "../service/reply-templates.ts";
 import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { bulkFollowUp } from "../service/bulk-follow-up.ts";
@@ -315,6 +316,7 @@ export interface AdminModerationHandlerDeps {
         | "listModerationAlerts"
         | "listDecidedReviews"
         | "exportReviewRatings"
+        | "exportReviewRows"
         | "decidedReview"
         | "listProducts"
         | "listReviewReplies"
@@ -589,16 +591,18 @@ export function createAdminModerationHandler(
             options.assignment === "mine" ? { ...options, operatorId: auth.actor.id } : options;
           if (url.searchParams.has("export")) {
             requireLead(auth.actor);
-            if (!deps.core.exportReviewRatings) break;
-
+            const format = url.searchParams.get("export");
             if (
-              url.searchParams.get("export") !== "ratings" ||
+              (format !== "ratings" && format !== "rows") ||
               url.searchParams.has("limit") ||
               url.searchParams.has("offset") ||
               [...url.searchParams.keys()].some((key) => !DECIDED_REVIEW_PARAMS.includes(key))
             )
               throw new ReviewError("invalid_command");
-            const rows = await deps.core.exportReviewRatings(auth.tenantId, selection);
+            const exportSelection =
+              format === "rows" ? deps.core.exportReviewRows : deps.core.exportReviewRatings;
+            if (!exportSelection) break;
+            const rows = await exportSelection(auth.tenantId, selection);
             if (rows === null) return jsonResponse(413, { error: "export_too_large" });
             return jsonResponse(200, rows);
           }
@@ -722,6 +726,19 @@ export function createAdminModerationHandler(
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
 
+        case "GET reply-templates":
+        case "POST reply-templates": {
+          if (!deps.pool) break;
+          return jsonResponse(
+            200,
+            await replyTemplates(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              request.method === "POST" ? await readJsonBody(request) : undefined,
+            ),
+          );
+        }
         case "GET review-views":
         case "POST review-views": {
           if (!deps.pool) break;

@@ -6830,6 +6830,7 @@ function listQuestions(
   );
 }
 
+import { validTemplateSet, type ReplyTemplates } from "../../../../src/domain/reply-templates.ts";
 import { isSavedView, type ReviewWorkspace } from "../../../../src/domain/review-views.ts";
 import { streamCsvRecords } from "../../../../src/domain/streaming-import.ts";
 import {
@@ -6839,6 +6840,7 @@ import {
 } from "../../../../src/domain/csv-vendors.ts";
 import { planChanges } from "../../../../src/domain/bulk-follow-up.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
+  let replySet: ReplyTemplates = { version: 0, templates: [], canManage: true };
   let previewKey = "",
     previewId = 0;
   let workspace: ReviewWorkspace = { version: 0, views: [], shared: [] };
@@ -6910,6 +6912,23 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       );
       state.followUps.set(id, record);
       return structuredClone(visibleFollowUp(record, id, "demo", true));
+    },
+    async exportReviewRows(options = {}) {
+      const rows = [];
+      for (let offset = 0; ; offset += 100) {
+        const page = listDecided(state, { ...options, offset, limit: 100 });
+        for (const {
+          id,
+          subjectKind,
+          productId,
+          state: status,
+          revisionN,
+          rating,
+          submittedAt,
+        } of page.items)
+          rows.push({ id, subjectKind, productId, state: status, revisionN, rating, submittedAt });
+        if (offset + page.items.length >= page.total) return rows;
+      }
     },
     async exportReviewRatings(options = {}) {
       const products = new Map<string, number[]>();
@@ -7484,6 +7503,19 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getAttributionSummary(options = {}) {
       return attributionSummary(ctx.now(), options.days ?? 30);
+    },
+    async getReplyTemplates() {
+      return structuredClone(replySet);
+    },
+    async setReplyTemplates(input) {
+      if (!validTemplateSet(input)) fail(400, "invalid_command");
+      if (input.version !== replySet.version) fail(409, "command_conflict");
+      replySet = {
+        templates: structuredClone(input.templates),
+        version: input.version + 1,
+        canManage: true,
+      };
+      return structuredClone(replySet);
     },
     async getReviewViews() {
       return structuredClone(workspace);

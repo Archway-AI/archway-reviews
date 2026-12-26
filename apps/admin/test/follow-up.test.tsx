@@ -182,3 +182,31 @@ it("resets previews for a different filter and handles outdated counts without a
   expect(root.textContent).toContain("Narrow the filters");
   expect(root.textContent).not.toContain("Preview update");
 });
+
+it("keeps private team content and saved selections closed for a mismatched store", async () => {
+  const client = createSampleReviewsAdminClient();
+  const load = vi.spyOn(client, "getReviewViews");
+  const page = await client.listDecidedReviews({});
+  const runtime = runtimeFor(client);
+  const view = mount(
+    <>
+      <ReviewsView />
+      <FollowUpPanel reviewId={sampleId} />
+      <BulkFollowUp page={page} options={{}} />
+    </>,
+    {
+      runtime: { ...runtime, location: { ...runtime.location, tab: "published" } },
+      tenant: {
+        state: "mismatch",
+        tenantId: "a",
+        store: { domain: "one", name: "A", timezone: "UTC" },
+        expectedDomain: "two",
+      },
+    },
+  );
+  mounted.push(view);
+  await settle();
+  expect(load).not.toHaveBeenCalled();
+  expect(view.container.textContent).not.toContain("Open team follow-up");
+  expect(view.container.textContent).not.toContain("Preview update");
+});

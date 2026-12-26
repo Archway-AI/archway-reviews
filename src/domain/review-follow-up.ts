@@ -37,7 +37,7 @@ export function validTeamFields(input: Record<string, unknown>) {
     input.version <= 2147483647 &&
     typeof input.note === "string" &&
     input.note.length <= 2000 &&
-    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(input.note) &&
+    !/[^\P{Cc}\t\n\r]|\p{Cs}/u.test(input.note) &&
     typeof input.escalated === "boolean" &&
     Array.isArray(input.tags) &&
     input.tags.length <= 12 &&

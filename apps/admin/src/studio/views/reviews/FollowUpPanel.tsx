@@ -6,7 +6,7 @@ import {
   type FollowUpEdit,
 } from "../../../../../../src/domain/review-follow-up.ts";
 import { ReviewsAdminApiError, type ReviewsAdminClient } from "../../../client.ts";
-import { useStudio } from "../../runtime.tsx";
+import { canMutate, useStudio, useTenant } from "../../runtime.tsx";
 import { Field, inputClass, SectionCard, useStoreTime } from "../../ui.tsx";
 
 interface Draft {
@@ -18,7 +18,14 @@ interface Draft {
   escalated: boolean;
 }
 
-export function FollowUpPanel({
+export function FollowUpPanel(props: { reviewId: string; disabled?: boolean }) {
+  const tenant = useTenant();
+  if (!canMutate(tenant)) return null;
+  return (
+    <VerifiedFollowUp key={tenant.state === "verified" ? tenant.tenantId : "sample"} {...props} />
+  );
+}
+function VerifiedFollowUp({
   reviewId,
   disabled = false,
 }: {

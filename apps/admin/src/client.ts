@@ -605,11 +605,17 @@ export type AdminConfigExport = ReviewsConfigExportResult;
 export type AdminConfigApplyReceipt = ReviewsConfigApplyReceipt;
 
 import {
+  isReplyTemplates,
+  type ReplyTemplates,
+  type TemplateSet,
+} from "../../../src/domain/reply-templates.ts";
+import {
   type ExtraReviewFilters,
   type ReviewWorkspace,
   type SavedReviewView,
   isReviewWorkspace,
 } from "../../../src/domain/review-views.ts";
+import { isReviewExport, type ReviewExportRow } from "../../../src/domain/review-export.ts";
 import {
   isRatingSnapshotList,
   type RatingSnapshot,
@@ -815,6 +821,9 @@ export interface ReviewsAdminClient {
   ): Promise<BulkFollowUpResult>;
   getReviewFollowUp(reviewId: string): Promise<FollowUp>;
   saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
+  exportReviewRows(
+    options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+  ): Promise<ReviewExportRow[]>;
   exportReviewRatings(
     options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
   ): Promise<RatingSnapshot[]>;
@@ -1045,6 +1054,8 @@ export interface ReviewsAdminClient {
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
   /** `days` defaults to the backend's own window when omitted. */
   getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
+  getReplyTemplates(): Promise<ReplyTemplates>;
+  setReplyTemplates(input: TemplateSet): Promise<ReplyTemplates>;
   getReviewViews(): Promise<ReviewWorkspace>;
   setReviewViews(input: { version: number; views: SavedReviewView[] }): Promise<ReviewWorkspace>;
   previewImport(input: {
@@ -2516,6 +2527,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         (v) => isFollowUp(v) && sameId(v.reviewId, reviewId),
         edit,
       ),
+    exportReviewRows: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({ export: "rows", ...decidedQuery(options) })}`,
+        isReviewExport,
+      ),
     exportReviewRatings: (options = {}) =>
       call(
         "GET",
@@ -3235,6 +3252,9 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/attribution/summary${query({ days: options.days })}`,
         isAttributionSummary,
       ),
+    getReplyTemplates: () => call("GET", "/v1/admin/reply-templates", isReplyTemplates),
+    setReplyTemplates: (input) =>
+      call("POST", "/v1/admin/reply-templates", isReplyTemplates, input),
     getReviewViews: () => call("GET", "/v1/admin/review-views", isReviewWorkspace),
     setReviewViews: (input) => call("POST", "/v1/admin/review-views", isReviewWorkspace, input),
     previewImport: (input) => call("POST", "/v1/admin/imports/preview", isPreview, input),

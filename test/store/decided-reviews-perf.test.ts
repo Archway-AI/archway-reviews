@@ -3,9 +3,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DecisionAction } from "../../src/domain/decision.ts";
 import type { DecidedState } from "../../src/domain/publication.ts";
 import type { RejectionReason } from "../../src/domain/reasons.ts";
+import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
 import type { FlagView } from "../../src/domain/views.ts";
 import {
   decidedReviewPage,
+  decidedReviewExport,
   type DecidedReviewAttribute,
   type DecidedReviewFilter,
   type DecidedReviewListItem,
@@ -103,6 +105,18 @@ async function expectedPage(
        (select count(*)::int from review_media m where m.review_id = r.id) as media
      from review r where r.tenant_id = $1`,
   );
+  const team = await q<{
+    review_id: string;
+    tags: string[];
+    owner_id: string | null;
+    escalated: boolean;
+  }>("select review_id, tags, owner_id, escalated from review_follow_up where tenant_id=$1");
+  const followUps = new Map(
+    team.map((t) => [
+      t.review_id,
+      { tags: t.tags, assigned: t.owner_id !== null, escalated: t.escalated },
+    ]),
+  );
   const latestReplies = await q<{
     reviewId: string;
     body: string;
@@ -147,6 +161,11 @@ async function expectedPage(
     const n = r.state === "rejected" ? eff.revisionN : (r.publishedRevision ?? eff.revisionN);
     const v = revision.get(`${r.id}:${n}`);
     if (!v) return [];
+    const followUp = followUps.get(r.id) ?? null;
+    if (filter.tag && !followUp?.tags.includes(filter.tag)) return [];
+    if (filter.assignment === "assigned" && !followUp?.assigned) return [];
+    if (filter.assignment === "unassigned" && followUp?.assigned) return [];
+    if (filter.escalation && !!followUp?.escalated !== (filter.escalation === "open")) return [];
     if (filter.state !== undefined && r.state !== filter.state) return [];
     if (filter.productId !== undefined && r.productId !== filter.productId) return [];
     if (filter.rating !== undefined && v.rating !== filter.rating) return [];
@@ -161,6 +180,7 @@ async function expectedPage(
     const { publishedRevision: _, ...review } = r;
     const item: DecidedReviewListItem = {
       ...review,
+      followUp,
       productName: r.productId !== null ? (productNameOf.get(r.productId) ?? null) : null,
       revisionN: v.n,
       rating: v.rating,
@@ -207,6 +227,13 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     const otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
     await seedDecidedReviews(w.pool, tenantId, w.clock.now(), REVIEWS);
     await seedDecidedReviews(w.pool, otherTenantId, w.clock.now(), REVIEWS * 4);
+    for (const id of [tenantId, otherTenantId])
+      await w.pool.query(
+        `insert into review_follow_up (tenant_id,review_id,version,owner_id,tags,escalated,note,history)
+         select $1,id,1,case when g%3=0 then 'team-member' end,array[$2::text],g%4=0,'private','[]'
+         from ${seedTable(id)} where g%2=0`,
+        [id, id === tenantId ? "fit" : "different-store"],
+      );
     await w.pool.query("analyze");
     appPool = await reviewsAppPool(w.pool);
   }, 300_000);
@@ -246,6 +273,9 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
   const page = { limit: 25, offset: 0 } as const;
   const filters: readonly DecidedReviewFilter[] = [
     page,
+    { ...page, tag: "fit", assignment: "assigned", escalation: "open" },
+    { ...page, assignment: "unassigned", escalation: "none" },
+    { ...page, tag: "different-store" },
     { ...page, offset: 25 },
     { ...page, offset: 4_000 },
     { ...page, state: "published" },
@@ -322,8 +352,26 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     expect(decisionSeqScans).toEqual([]);
   });
 
+  it("refuses a partial review index and keeps filtered exports tenant scoped", async () => {
+    await withRepeatableReadTenantTransaction(appPool, tenantId, async (db) => {
+      expect(await decidedReviewExport(db, tenantId, page)).toBeNull();
+      const filter = { ...page, tag: "fit" };
+      const result = await decidedReviewExport(db, tenantId, filter);
+      const expected = await decidedReviewPage(db, tenantId, filter);
+      expect(expected.total).toBeGreaterThan(page.limit);
+      expect(result).toHaveLength(expected.total);
+      expect(result?.slice(0, page.limit).map((row) => row.id)).toEqual(
+        expected.items.map((row) => row.id),
+      );
+      expect(await decidedReviewExport(db, tenantId, { ...page, tag: "different-store" })).toEqual(
+        [],
+      );
+    });
+  });
+
   it("reads revisions only of the listed reviews for the default first page", async () => {
     const [count, ...rest] = await explainPage(page);
+    expect(rest).toHaveLength(2);
     const revisionRows = (plans: readonly Explained[]) =>
       plans
         .flatMap((e) => executedNodes(e.plan))

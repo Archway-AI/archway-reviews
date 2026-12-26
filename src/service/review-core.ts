@@ -93,6 +93,7 @@ import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
   decidedRatingSnapshot,
+  decidedReviewExport,
   decidedReviewReplyCount,
   decidedReviewReplyPage,
   MAX_DECIDED_RESPONSE_BYTES,
@@ -612,6 +613,10 @@ export interface ReviewCore {
     options?: ProductListOptions,
   ): Promise<{ readonly items: readonly ListedProduct[] }>;
   /** Published, rejected and unpublished reviews only; never pending, received or erased. */
+  exportReviewRows(
+    tenantId: string,
+    options?: DecidedReviewListOptions,
+  ): ReturnType<typeof decidedReviewExport>;
   exportReviewRatings(
     tenantId: string,
     options?: DecidedReviewListOptions,
@@ -2294,6 +2299,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from reply_templates where tenant_id = $1", [tenantId]);
         await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);
         await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
@@ -2862,6 +2868,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async listDecidedReviews(tenantId, options = {}) {
       const filter = checkedDecidedReviewFilter(options);
       return readDecided(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+    },
+    async exportReviewRows(tenantId, options = {}) {
+      if (options.limit !== undefined || options.offset !== undefined)
+        throw new ReviewError("invalid_command");
+      const filter = checkedDecidedReviewFilter(options);
+      return readDecided(tenantId, (db) => decidedReviewExport(db, tenantId, filter));
     },
     async exportReviewRatings(tenantId, options = {}) {
       if (options.limit !== undefined || options.offset !== undefined)

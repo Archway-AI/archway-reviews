@@ -8,7 +8,14 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
-import { useMetaWrites, useResource, useSetupCounts, useStudio } from "../../runtime.tsx";
+import {
+  canMutate,
+  useTenant,
+  useMetaWrites,
+  useResource,
+  useSetupCounts,
+  useStudio,
+} from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
@@ -25,7 +32,7 @@ import { OffsetRecovery } from "./OffsetRecovery.tsx";
 import {
   REVIEW_STATE_LABELS,
   REVIEW_STATE_TONES,
-  ReviewCard,
+  ReviewFeed,
   FollowUpBadges,
 } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
@@ -152,22 +159,7 @@ export function DecidedList(props: {
 }) {
   if (props.items.length === 0)
     return <Empty title="No reviews match" description="Try a different filter or search." />;
-  if ((props.view ?? "cards") === "cards")
-    return (
-      <ul className="min-w-0 space-y-3" data-review-feed="">
-        {props.items.map((item) => (
-          <li key={canonicalId(item.id)} className="min-w-0">
-            <ReviewCard
-              item={item}
-              formatTime={props.formatTime}
-              onOpen={props.onOpen}
-              onReply={props.onReply}
-              interactive={Boolean(props.onOpen || props.onReply)}
-            />
-          </li>
-        ))}
-      </ul>
-    );
+  if ((props.view ?? "cards") === "cards") return <ReviewFeed {...props} />;
   return (
     <>
       <div className="hidden min-w-0 overflow-x-auto md:block">
@@ -209,7 +201,7 @@ export function DecidedList(props: {
                         props.onOpen?.(item);
                       }}
                     >
-                      {title ?? excerpt(item.body)}
+                      {title ?? (excerpt(item.body) || "Rating only")}
                     </button>
                     {title ? <p className="text-xs text-ds-muted">{excerpt(item.body)}</p> : null}
                     <FollowUpBadges item={item} />
@@ -254,7 +246,7 @@ export function DecidedList(props: {
                   </Badge>
                 </span>
                 <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
-                  {title ?? excerpt(item.body)}
+                  {title ?? (excerpt(item.body) || "Rating only")}
                 </span>
                 <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
                   {item.authorDisplayName ?? "Anonymous"} ·{" "}
@@ -263,6 +255,7 @@ export function DecidedList(props: {
                 <span className="block text-xs text-ds-muted tabular-nums">
                   {props.formatTime(item.submittedAt)}
                 </span>
+                <FollowUpBadges item={item} />
               </button>
             </li>
           );
@@ -442,6 +435,11 @@ function TagFilter({ tag, onApply }: { tag: string; onApply: (value: string) => 
 }
 
 export function DecidedTab() {
+  const tenant = useTenant();
+  return <StoreDecidedTab key={tenant.state === "verified" ? tenant.tenantId : tenant.state} />;
+}
+function StoreDecidedTab() {
+  const verified = canMutate(useTenant());
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [filters, setFilters] = useState<DecidedFilters>(INITIAL_DECIDED_FILTERS);
@@ -562,9 +560,16 @@ export function DecidedTab() {
         title="All reviews"
         description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
-        {listPage && listPage.total > 0 && typeof client.exportReviewRatings === "function" && (
-          <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
-        )}
+        {verified &&
+          listPage &&
+          listPage.total > 0 &&
+          typeof client.exportReviewRatings === "function" && (
+            <RatingsExport
+              client={client}
+              options={decidedOptions(filters)}
+              total={listPage.total}
+            />
+          )}
         <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
         <SavedViews
           client={client}
