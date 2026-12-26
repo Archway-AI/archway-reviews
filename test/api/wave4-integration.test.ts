@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { isRecord } from "../../src/domain/policy.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
@@ -106,6 +107,8 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
       };
       const preview = await post("preview");
       expect(preview).toMatchObject({ wouldCreate: 50, inserted: 0, planHash: expect.any(String) });
+      if (!isRecord(preview) || typeof preview.planHash !== "string")
+        throw new Error("Missing plan hash");
       expect(await post("apply", preview.planHash)).toMatchObject({
         inserted: 50,
         answersInserted: 250,
