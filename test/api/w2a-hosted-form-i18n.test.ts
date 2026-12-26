@@ -123,11 +123,13 @@ describe("hosted review form language", () => {
     }
   });
 
-  it("keeps the prompt empty before an explicit action in every language", async () => {
+  it("mounts an empty live region before revealing a prompt in every language", async () => {
     const handler = handlerFor(makeView());
     for (const locale of SUPPORTED_LOCALES) {
       const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
-      expect(html).toContain('<p id="writing-prompt" role="status" hidden>');
+      expect(html).toContain(
+        '<div role="status" aria-atomic="true"><p id="writing-prompt" hidden>',
+      );
       expect(html).toContain('<span id="writing-question"></span>');
       if (process.env.REVIEWS_PROMPT_BENCH === "1")
         console.info(

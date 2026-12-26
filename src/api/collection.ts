@@ -1007,7 +1007,7 @@ ${productCards}
 <button type="button" id="writing-toggle" aria-controls="writing-prompt" aria-expanded="false" hidden></button>
 <span class="count" id="body-count">0 / 5000</span>
 </div>
-<p id="writing-prompt" role="status" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p>
+<div role="status" aria-atomic="true"><p id="writing-prompt" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p></div>
 </div>
 ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <div class="field">

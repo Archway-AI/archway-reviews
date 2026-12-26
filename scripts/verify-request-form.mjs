@@ -179,6 +179,15 @@ async function verify(width, scheme) {
     const initialRequests = requestCount;
     const writing = FORM_STRINGS.en.client.writing;
     const idea = () => inspect("document.querySelector('#writing-question').textContent");
+    assert.equal(
+      await inspect(`(() => {
+        const prompt = document.querySelector("#writing-prompt");
+        const region = prompt.parentElement;
+        return prompt.hidden && !region.textContent && region.getAttribute("role") === "status"
+          && region.checkVisibility() && !region.closest('[aria-hidden="true"]');
+      })()`),
+      true,
+    );
     const openIdea = async () => {
       await inspect("document.querySelector('#body').focus()");
       await browser("press", "Tab");
