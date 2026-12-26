@@ -373,6 +373,8 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       { total_price_cents: "1.5" },
       { total_price_cents: -5 },
       { currency: "invalid" },
+      { currency: undefined },
+      { total_price: undefined },
     ]) {
       expect(extractCheckoutAttribution({ ...base, ...excluded }, "order")).toBeNull();
     }

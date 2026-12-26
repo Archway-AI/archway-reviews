@@ -44,6 +44,7 @@ import {
 } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { removeCheckoutOrders } from "../store/checkout-cro.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
 import { stopTenantIntegrationDeliveries } from "../store/ecosystem-integrations.ts";
 import { getProgram } from "../store/incentives.ts";
@@ -2081,6 +2082,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         await lockTenantState(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+        await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
         // A cancelled order is never texted, so its phone is not kept.
         await clearOrderPhone(db, tenantId, orderId);
         for (const step of REQUEST_STEPS) {

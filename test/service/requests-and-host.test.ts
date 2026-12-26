@@ -340,6 +340,17 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       report.variants.find((v) => v.variantKey === "rating_plus_trust_grid")?.revenueCents,
     ).toBe(5900);
 
+    const daily = async (id: string) =>
+      (
+        await w.pool.query(
+          "select sessions, orders, revenue_cents from checkout_cro_daily_rollup where tenant_id=$1 and experiment_id='exp_checkout_reviews_banner_v1'",
+          [id],
+        )
+      ).rows;
+    await cro.refreshDailyRollups(tenantId);
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 1, revenue_cents: "5900" }]);
+    w.clock.advance(25 * DAY);
+
     // 2. Seed a review for customer 501, then send signed customers/redact -> erases review & scrubs order email!
     const { reviewId } = await w.core.submitReview(tenantId, {
       subject: { kind: "product", productId: "777" },
@@ -364,6 +375,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     expect(redactResp.status).toBe(200);
     expect(redactResp.outcome).toBe("processed");
+    expect(await daily(tenantId)).toEqual([]);
 
     const revState = await w.pool.query<{ state: string }>(
       "select state from review where id = $1",
@@ -397,6 +409,12 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       clock: w.clock,
       ...webhookLedgers(w),
     });
+    await w.pool.query(
+      `insert into checkout_cro_exposure
+         (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
+       values ($1, 'exp_checkout_reviews_banner_v1', 'cm_cart_1', 'control', 'before_express_checkout', 'USD', 4500, $2)`,
+      [commerceTenant.id, w.clock.now()],
+    );
     const cmOrder = signedWebhook({
       secret: commerceSecret,
       topic: "orders/create",
@@ -432,6 +450,24 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(cmDelivResp.status).toBe(200);
     const cmHealth = await requests.healthCard(commerceTenant.id);
     expect(cmHealth.byState.scheduled).toBe(1);
+    const cmId = commerceTenant.id;
+    await cro.refreshDailyRollups(cmId);
+    expect(await daily(cmId)).toEqual([{ sessions: 1, orders: 1, revenue_cents: "4500" }]);
+    await requests.handleOrderCancelled(cmId, "cm_ord_1");
+    await requests.handleOrderCancelled(cmId, "cm_ord_1");
+    expect(
+      await cro.recordOrderAttribution(cmId, {
+        cartToken: "cm_cart_1",
+        currencyCode: "USD",
+        totalCents: 4500,
+        orderId: "cm_ord_1",
+        checkoutExperiments: { exp_checkout_reviews_banner_v1: "control" },
+      }),
+    ).toEqual({ recorded: 0 });
+    expect(await daily(cmId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
+    expect(
+      (await cro.experimentLiftReport(cmId, "exp_checkout_reviews_banner_v1")).variants[0],
+    ).toMatchObject({ sessions: 1, orders: 0, completionRate: 0 });
   });
 });
 

@@ -585,6 +585,11 @@ export async function recordCheckoutOrderAttributions(
      select $1::uuid, u.experiment_id, $2::text, u.variant_key, u.cart_token, $3::text, $4::bigint, $5::timestamptz, true
      from unnest($6::text[], $7::text[], $8::text[])
        with ordinality as u(experiment_id, variant_key, cart_token, ord)
+     where not exists (
+       select 1 from review_request_order
+       where tenant_id = $1 and order_id = $2
+         and (cancelled_at is not null or is_test_order)
+     )
      order by u.ord
      on conflict (tenant_id, experiment_id, order_id) do nothing
      returning experiment_id as "experimentId", variant_key as "variantKey", cart_token as "cartToken"`,
@@ -602,15 +607,58 @@ export async function recordCheckoutOrderAttributions(
   return rows;
 }
 
+/** Called under the same tenant lock as attribution writes and rollup refreshes. */
+export async function removeCheckoutOrders(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderIds: readonly string[],
+  reason: "cancelled" | "erased",
+  now: Date,
+) {
+  if (!orderIds.length) return;
+  const { rows } = await db.query<{ day: string }>(
+    `
+    with removed as (
+      delete from checkout_cro_order_attribution
+      where tenant_id = $1 and order_id = any($2::text[])
+      returning cart_token, attributed_at
+    ), exposures as (
+      delete from checkout_cro_exposure
+      where tenant_id = $1 and $3::boolean and cart_token in (select cart_token from removed)
+      returning exposed_at
+    )
+    select (attributed_at at time zone 'UTC')::date::text as day from removed
+    union
+    select (exposed_at at time zone 'UTC')::date::text from exposures
+  `,
+    [tenantId, orderIds, reason === "erased"],
+  );
+  if (!rows.length) return;
+  const days = rows.map((r) => r.day).sort();
+  // A day can now be empty. Clear its derived records in this transaction
+  // before recomputing the remaining variants, even outside the rolling window.
+  await db.query(
+    "delete from checkout_cro_daily_rollup where tenant_id=$1 and day_utc=any($2::date[])",
+    [tenantId, days],
+  );
+  await refreshDailyRollupsSql(db, tenantId, now, { days });
+}
+
 /** SQL set-operation refresh of daily experiment lift rollups in Postgres. */
 export async function refreshDailyRollupsSql(
   db: Pick<Db, "query">,
   tenantId: string,
   now: Date,
-  { fullBackfill = false }: { fullBackfill?: boolean } = {},
+  { fullBackfill = false, days }: { fullBackfill?: boolean; days?: readonly string[] } = {},
 ): Promise<number> {
   const since = new Date(now.getTime() - 14 * 86_400_000);
   since.setUTCHours(0, 0, 0, 0);
+  const range = (column: "exposed_at" | "attributed_at") =>
+    days
+      ? `${column} >= ($3::date::timestamp at time zone 'UTC')
+     and ${column} < (($4::date + 1)::timestamp at time zone 'UTC')
+     and (${column} at time zone 'UTC')::date = any($5::date[])`
+      : `${column} >= $3`;
   const { rowCount } = await db.query(
     `with exp_days as (
        select
@@ -619,7 +667,7 @@ export async function refreshDailyRollupsSql(
          (exposed_at at time zone 'UTC')::date as day_utc,
          count(*)::int as sessions
        from checkout_cro_exposure
-       where tenant_id = $1 and exposed_at >= $3
+       where tenant_id = $1 and ${range("exposed_at")}
        group by experiment_id, variant_key, (exposed_at at time zone 'UTC')::date
      ),
      cart_days as (
@@ -629,7 +677,7 @@ export async function refreshDailyRollupsSql(
               min(currency_code) as first_code, max(currency_code) as last_code,
               sum(order_total_cents) as total
        from checkout_cro_order_attribution
-       where tenant_id = $1 and attributed_at >= $3
+       where tenant_id = $1 and ${range("attributed_at")}
        group by experiment_id, variant_key, (attributed_at at time zone 'UTC')::date, cart_token
      ),
      ord_days as (
@@ -668,7 +716,9 @@ export async function refreshDailyRollupsSql(
        revenue_cents = excluded.revenue_cents,
        revenue_sq_sum = excluded.revenue_sq_sum,
        updated_at = excluded.updated_at`,
-    [tenantId, now, fullBackfill ? "-infinity" : since],
+    days
+      ? [tenantId, now, days[0], days.at(-1), days]
+      : [tenantId, now, fullBackfill ? "-infinity" : since],
   );
   return rowCount ?? 0;
 }
