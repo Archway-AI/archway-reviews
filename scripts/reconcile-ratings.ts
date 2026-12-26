@@ -1,48 +1,13 @@
-import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { fieldCount, readBounded, writeReport } from "./migration-files.ts";
 import { isSafeKey } from "../src/domain/safe-key.ts";
 import { isUuid } from "../src/domain/uuid.ts";
 import { isRecord } from "../src/domain/policy.ts";
 import { reconcileRatingParts, reconcileRatings } from "../src/domain/migration-reconciliation.ts";
 
-function readBounded(path: string, limit: number, expected?: string) {
-  if (!statSync(path).isFile()) throw new Error("Invalid file");
-  const fd = openSync(path, "r");
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile() || info.size > limit) throw new Error("Invalid file");
-    const bytes = Buffer.allocUnsafe(info.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const n = readSync(fd, bytes, offset, bytes.length - offset, null);
-      if (!n) throw new Error("Input truncated");
-      offset += n;
-    }
-    if (readSync(fd, Buffer.alloc(1)) !== 0) throw new Error("Input grew");
-    if (expected !== undefined && createHash("sha256").update(bytes).digest("hex") !== expected)
-      throw new Error("Unapproved bytes");
-    return bytes;
-  } finally {
-    closeSync(fd);
-  }
-}
-
 const isDigest = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{64}$/.test(x);
 const isList = (x: unknown): x is string[] =>
   Array.isArray(x) && x.length > 0 && x.length <= 64 && x.every(isDigest);
-
-// The receipt and page rows have fixed, flat fields. Count unquoted colons
-// before accepting the parsed shape so a repeated name cannot hide a value.
-function fieldCount(json: string) {
-  let quoted = false;
-  let count = 0;
-  for (let i = 0; i < json.length; i++) {
-    if (json[i] === "\\") i++;
-    else if (json[i] === '"') quoted = !quoted;
-    else if (!quoted && json[i] === ":") count++;
-  }
-  return count;
-}
 
 function receipt(path: string | undefined, pin: string | undefined) {
   if (!path || !isDigest(pin)) throw new Error("Missing receipt");
@@ -136,11 +101,7 @@ function run(args: string[]) {
 try {
   const result = run(process.argv.slice(2));
   if (!result.matched) process.exitCode = 1;
-  process.stdout.once("error", () => {
-    process.exitCode = 2;
-    console.error("Unable to write the complete comparison report.");
-  });
-  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+  writeReport(result);
 } catch {
   console.error(
     "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects.",

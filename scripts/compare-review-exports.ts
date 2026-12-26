@@ -1,7 +1,9 @@
 /** Read-only operator preflight. Inputs are local. No tenant writes or external calls. */
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import { isRecord } from "../src/domain/policy.ts";
+import { fieldCount, readBounded, writeReport } from "./migration-files.ts";
 import {
   explicitImportStatus,
   importMapping,
@@ -326,11 +328,19 @@ export async function compareReviewExports(
   };
 }
 
-async function readReceipt(path: string): Promise<unknown> {
-  const meta = await stat(path);
-  requireInput(meta.isFile() && meta.size <= 4096, "Invalid receipt");
-  return JSON.parse(await readFile(path, "utf8"));
+export function parseExportReceipt(bytes: Uint8Array) {
+  requireInput(bytes.byteLength <= 4096, "Oversized receipt");
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const value: unknown = JSON.parse(json);
+  requireInput(isRecord(value), "Invalid receipt");
+  const expected = Object.hasOwn(value, "vendor") ? 8 : 7;
+  requireInput(
+    Object.keys(value).length === expected && fieldCount(json) === expected,
+    "Ambiguous receipt",
+  );
+  return value;
 }
+
 async function* localFile(path: string) {
   const meta = await stat(path);
   requireInput(meta.isFile() && meta.size <= maxBytes, "Invalid export");
@@ -347,14 +357,14 @@ export async function runComparison(legacyYotpo = false) {
   } else {
     try {
       const report = await compareReviewExports(
-        await readReceipt(firstReceipt),
+        parseExportReceipt(readBounded(firstReceipt, 4096)),
         localFile(first),
-        await readReceipt(lastReceipt),
+        parseExportReceipt(readBounded(lastReceipt, 4096)),
         localFile(last),
         { legacyYotpo, ledger },
       );
-      console.log(JSON.stringify(report, null, ledger ? 0 : 2));
       if (report.needsReview) process.exitCode = 1;
+      writeReport(report, ledger);
     } catch {
       console.error(
         "Unable to compare. Check receipt scope, UTC overlap, digests, counts, CSV shape and unique review IDs.",
