@@ -521,11 +521,14 @@ describe("Review migrations and operator views", () => {
         [true, ["112", "113", "114"]],
       ] as const) {
         const options = { state: "published", replied } as const;
-        const page = await client.listDecidedReviews({ ...options, limit: 1 });
-        expect(page).toMatchObject({
-          total: expected.length,
-          items: [{ productId: expect.any(String) }],
-        });
+        const listed = [];
+        for (let offset = 0; offset < expected.length; offset++) {
+          const page = await client.listDecidedReviews({ ...options, limit: 1, offset });
+          expect(page).toMatchObject({ total: expected.length, limit: 1, offset });
+          expect(page.items).toHaveLength(1);
+          listed.push(page.items[0]!.productId);
+        }
+        expect(listed.toSorted()).toEqual(expected);
         const rows = await client.exportReviewRows(options);
         expect(rows.map((r) => r.productId).toSorted()).toEqual(expected);
         expect(JSON.stringify(rows)).not.toContain("Hidden");
