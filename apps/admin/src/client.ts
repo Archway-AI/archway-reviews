@@ -127,6 +127,8 @@ import {
 } from "../../../src/domain/checkout-cro-spec.ts";
 import type { BulkDecideResult } from "../../../src/service/bulk-moderation.ts";
 import type {
+  ImportPreview,
+  PreviewRow,
   ImportHistoryEntry,
   ImportPart,
   ImportPicturesReport,
@@ -602,7 +604,13 @@ export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
 export type AdminConfigExport = ReviewsConfigExportResult;
 export type AdminConfigApplyReceipt = ReviewsConfigApplyReceipt;
 
-export interface AdminDecidedReviewListOptions {
+import {
+  type ExtraReviewFilters,
+  type ReviewWorkspace,
+  type SavedReviewView,
+  isReviewWorkspace,
+} from "../../../src/domain/review-views.ts";
+export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
@@ -1012,6 +1020,13 @@ export interface ReviewsAdminClient {
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
   /** `days` defaults to the backend's own window when omitted. */
   getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
+  getReviewViews(): Promise<ReviewWorkspace>;
+  setReviewViews(input: { version: number; views: SavedReviewView[] }): Promise<ReviewWorkspace>;
+  previewImport(input: {
+    format: AdminImportFormat;
+    payload: string;
+    part?: ImportPart;
+  }): Promise<ImportPreview>;
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
@@ -2041,6 +2056,26 @@ const isImportCounts = shape<ImportReport["counts"]>({
   conflicts: isCount,
   mediaNotImported: optional(isCount),
 });
+const isPreview = shape<ImportPreview>({
+  id: isId,
+  rows: arrayOf(
+    shape<PreviewRow>({
+      row: isCount,
+      reason: isString,
+      productId: isNullableString,
+      sourceVariantId: isNullableString,
+      privateReply: isBoolean,
+      rating: nullable(isCount),
+      action: memberOf<PreviewRow["action"]>({
+        create: true,
+        hold: true,
+        merge: true,
+        skip: true,
+        reject: true,
+      }),
+    }),
+  ),
+});
 const isImportReport = shape<ImportReport>({
   batchId: isId,
   source: memberOf<ImportSource>({
@@ -2380,6 +2415,11 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       call(
         "GET",
         `/v1/admin/reviews${query({
+          source: options.source,
+          from: options.from,
+          through: options.through,
+          media: options.media,
+          products: options.products,
           state: options.state,
           productId: options.productId,
           rating: options.rating,
@@ -3088,6 +3128,9 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/attribution/summary${query({ days: options.days })}`,
         isAttributionSummary,
       ),
+    getReviewViews: () => call("GET", "/v1/admin/review-views", isReviewWorkspace),
+    setReviewViews: (input) => call("POST", "/v1/admin/review-views", isReviewWorkspace, input),
+    previewImport: (input) => call("POST", "/v1/admin/imports/preview", isPreview, input),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     copyImportPictures: (input) =>
       call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),

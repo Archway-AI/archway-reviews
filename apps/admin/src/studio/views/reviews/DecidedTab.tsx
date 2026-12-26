@@ -32,7 +32,9 @@ export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
 
-export interface DecidedFilters {
+import type { ExtraReviewFilters } from "../../../../../../src/domain/review-views.ts";
+import { SOURCE_LABELS } from "./sources.ts";
+export interface DecidedFilters extends ExtraReviewFilters {
   readonly state: AdminDecidedState | "all";
   readonly rating: 1 | 2 | 3 | 4 | 5 | "all";
   readonly subject: "product" | "store" | "all";
@@ -59,6 +61,11 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
   const productId = filters.productId.trim();
   const search = filters.search.trim();
   return {
+    ...(filters.source ? { source: filters.source } : {}),
+    ...(filters.media ? { media: filters.media } : {}),
+    ...(filters.from ? { from: filters.from } : {}),
+    ...(filters.through ? { through: filters.through } : {}),
+    ...(filters.products ? { products: filters.products } : {}),
     ...(filters.state === "all" ? {} : { state: filters.state }),
     ...(productId === "" ? {} : { productId }),
     ...(filters.rating === "all" ? {} : { rating: filters.rating }),
@@ -103,6 +110,11 @@ const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 
 /** How many filters narrow the list. An unsubmitted search draft does not count. */
 export function activeFilterCount(filters: DecidedFilters): number {
   return [
+    filters.source,
+    filters.from,
+    filters.through,
+    filters.media,
+    filters.products,
     filters.state !== "all",
     filters.rating !== "all",
     filters.subject !== "all",
@@ -480,7 +492,8 @@ export function DecidedTab() {
           apply={(next, layout) => {
             setSearchDraft(next.search);
             setView(layout);
-            change(next);
+            setHistory([]);
+            setFilters({ ...next, offset: 0 });
           }}
         />
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -572,7 +585,11 @@ export function DecidedTab() {
                     }
                     pageReviews={listPage?.items ?? []}
                     onChange={(product) =>
-                      change({ productId: product?.id ?? "", productName: product?.name ?? null })
+                      change({
+                        products: "",
+                        productId: product?.id ?? "",
+                        productName: product?.name ?? null,
+                      })
                     }
                   />
                 )}
@@ -598,6 +615,121 @@ export function DecidedTab() {
               </Field>
             </div>
           </div>
+          <details className="mt-2 text-sm">
+            <summary className="cursor-pointer">More filters</summary>
+            <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
+              <Field label="Source">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.source || "all"}
+                    options={[
+                      { value: "all", label: "Any source" },
+                      ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
+                    ]}
+                    onValueChange={(source) => change({ source: source === "all" ? "" : source })}
+                  />
+                )}
+              </Field>
+              <Field label="Media">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.media ?? "all"}
+                    options={[
+                      { value: "all", label: "Any media" },
+                      { value: "with", label: "With media" },
+                      { value: "without", label: "Without media" },
+                    ]}
+                    onValueChange={(media) => {
+                      const { media: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(media === "with" || media === "without" ? { media } : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Submitted from (UTC)">
+                {(id) => (
+                  <input
+                    type="date"
+                    id={id}
+                    className={inputClass}
+                    max={filters.through || undefined}
+                    value={filters.from ?? ""}
+                    onChange={(e) => change({ from: e.target.value })}
+                  />
+                )}
+              </Field>
+              <Field label="Through (UTC)">
+                {(id) => (
+                  <input
+                    type="date"
+                    id={id}
+                    className={inputClass}
+                    min={filters.from || undefined}
+                    value={filters.through ?? ""}
+                    onChange={(e) => change({ through: e.target.value })}
+                  />
+                )}
+              </Field>
+            </div>
+            {filters.productId && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  change({ products: filters.productId, productId: "", productName: null })
+                }
+              >
+                Start a product list
+              </Button>
+            )}
+            {filters.products && (
+              <div className="flex flex-wrap items-center gap-2 py-2">
+                <span>Product IDs</span>
+                {filters.products.split(",").map((id) => (
+                  <Button
+                    type="button"
+                    size="sm"
+                    key={id}
+                    variant="secondary"
+                    aria-label={"Remove product " + id}
+                    onClick={() =>
+                      change({
+                        products:
+                          filters.products
+                            ?.split(",")
+                            .filter((x) => x !== id)
+                            .join(",") ?? "",
+                      })
+                    }
+                  >
+                    {id} ×
+                  </Button>
+                ))}
+                {filters.products.split(",").length < 20 && (
+                  <ProductPicker
+                    id="more-review-products"
+                    value={null}
+                    pageReviews={listPage?.items ?? []}
+                    onChange={(p) => {
+                      if (p)
+                        change({
+                          products: [...new Set([...filters.products!.split(","), p.id])].join(","),
+                        });
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </details>
         </form>
         {activeFilters > 0 ? (
           <div

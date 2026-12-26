@@ -67,6 +67,7 @@ import {
   ImportProgress,
   ImportResult,
 } from "./importing/ImportResult.tsx";
+import { ServerPreview } from "./importing/ServerPreview.tsx";
 import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
 import { FileCheck } from "./importing/FileCheck.tsx";
@@ -730,7 +731,8 @@ function ImportersTab() {
                     Drop a CSV or XML file, or browse
                   </span>
                   <span className="text-xs text-ds-muted">
-                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you run the import.
+                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you check against the
+                    store or run the import.
                   </span>
                 </label>
               )}
@@ -824,7 +826,10 @@ function ImportersTab() {
         ) : null}
 
         {!otherApp && payload.trim() && canCheck(format) ? (
-          <FileCheck source={format} text={payload} />
+          <>
+            <FileCheck source={format} text={payload} />
+            {ready && <ServerPreview client={client} format={format} payload={payload} />}
+          </>
         ) : (
           <p className="text-xs text-ds-muted">
             Check ratings, dates and publication status in the source file before importing.

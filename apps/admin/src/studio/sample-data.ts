@@ -6742,6 +6742,18 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   const matches = decidedReviews(state)
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
+    .filter(() => !options.source || options.source === "request_email")
+    .filter((review) => !options.media || review.media.length > 0 === (options.media === "with"))
+    .filter(
+      (review) => !options.products || options.products.split(",").includes(review.productId ?? ""),
+    )
+    .filter(
+      (review) => !options.from || review.submittedAt.toISOString().slice(0, 10) >= options.from,
+    )
+    .filter(
+      (review) =>
+        !options.through || review.submittedAt.toISOString().slice(0, 10) <= options.through,
+    )
     .filter((review) => rating === undefined || review.decided.rating === rating)
     .filter(() => subject !== "store")
     .filter((review) => replied === undefined || review.replies.length > 0 === replied)
@@ -6785,7 +6797,15 @@ function listQuestions(
   );
 }
 
+import { isSavedView, type ReviewWorkspace } from "../../../../src/domain/review-views.ts";
+import { streamCsvRecords } from "../../../../src/domain/streaming-import.ts";
+import {
+  normalizeJudgemeRecord,
+  normalizeOkendoRecord,
+  normalizeYotpoRecord,
+} from "../../../../src/domain/csv-vendors.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
+  let workspace: ReviewWorkspace = { version: 0, views: [], shared: [] };
   const { state } = ctx;
   return {
     async getModerationQueue() {
@@ -7330,6 +7350,47 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getAttributionSummary(options = {}) {
       return attributionSummary(ctx.now(), options.days ?? 30);
+    },
+    async getReviewViews() {
+      return structuredClone(workspace);
+    },
+    async setReviewViews(input) {
+      if (input.version !== workspace.version) fail(409, "command_conflict");
+      if (input.views.length > 12 || !input.views.every(isSavedView)) fail(400, "invalid_command");
+      workspace = {
+        version: workspace.version + 1,
+        views: structuredClone(input.views),
+        shared: [],
+      };
+      return structuredClone(workspace);
+    },
+    async previewImport(input) {
+      const rows = [];
+      const parse =
+        input.format === "judgeme"
+          ? normalizeJudgemeRecord
+          : input.format === "okendo"
+            ? normalizeOkendoRecord
+            : normalizeYotpoRecord;
+      for await (const { record, rowIndex } of streamCsvRecords([input.payload], {
+        strictColumns: true,
+      })) {
+        const row = parse(record);
+        rows.push({
+          row: rowIndex + 1 + (input.part?.offset ?? 0),
+          action: !row
+            ? ("reject" as const)
+            : row.sourceStatus === "published"
+              ? ("create" as const)
+              : ("hold" as const),
+          reason: row?.sourceStatus ?? "invalid_content",
+          productId: row?.productId ?? null,
+          sourceVariantId: null,
+          rating: row?.rating ?? null,
+          privateReply: !!row?.replyBody && !row.replyIsPublic,
+        });
+      }
+      return { id: "sample", rows };
     },
     async runImport(input) {
       const report = runImport(input);

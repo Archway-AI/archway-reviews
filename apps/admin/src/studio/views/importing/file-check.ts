@@ -1,4 +1,5 @@
 import {
+  hasImportDisclosure,
   normalizeJudgemeRecord,
   normalizeOkendoRecord,
   normalizeYotpoRecord,
@@ -21,11 +22,11 @@ export const warnings = {
   date: "Missing or invalid dates. The import date will be used for new reviews.",
   repeat: "Repeated review IDs. Compare these rows with the first occurrence.",
   video: "Video links need a separate transfer.",
-  disclosure: "Check incentive or gifted-product disclosures. Transfer them before publishing.",
+  disclosure: "Gifted or incentivized reviews are held for disclosure checks before publication.",
   variant: "Verify variant and recommendation data separately. This file maps to parent products.",
   extra:
     "Check custom questions, attributes or tags separately. These fields do not transfer here.",
-  reply: "Reply visibility is missing. The importer assumes the reply is public.",
+  reply: "Private or unconfirmed replies stay off the storefront.",
   store: "No product match key or explicit store marker. These rows will count as store reviews.",
 };
 
@@ -65,7 +66,6 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
   const ids = new Set<string>();
   let videos: string[] = [];
   let extras: string[] = [];
-  let disclosures: string[] = [];
   let variants: string[] = [];
   function mark(key: keyof typeof warnings) {
     const item = issues[key];
@@ -77,9 +77,6 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     if (result.total === 0) {
       result.hasStatus = status.some((field) => headers.includes(field));
       videos = headers.filter((key) => /video.*(url|link)|^videos?$/.test(key));
-      disclosures = headers.filter((key) =>
-        /incentiv|gifted|reward|disclosure|sponsored/.test(key),
-      );
       variants = headers.filter((key) => /variant|recommend/.test(key));
       extras = headers.filter((key) =>
         /attribute|custom_?question|^tags?$|^review_tags$/.test(key),
@@ -90,8 +87,7 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     }
     signal.throwIfAborted();
     result.total++;
-    if (disclosures.some((key) => record[key] && !/^(?:0|false|no|none)$/i.test(record[key]!)))
-      mark("disclosure");
+    if (hasImportDisclosure(record)) mark("disclosure");
     if (variants.some((key) => record[key])) mark("variant");
     if (videos.some((key) => record[key])) mark("video");
     if (extras.some((key) => record[key])) mark("extra");
@@ -127,14 +123,7 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     if (row.vendorVerifiedClaim) result.claims++;
     if (row.replyBody) {
       result[row.replyIsPublic ? "publicReplies" : "privateReplies"]++;
-      if (
-        row.replyIsPublic &&
-        (source === "judgeme" ||
-          (source === "yotpo"
-            ? !headers.includes("comment_public")
-            : !headers.includes("replyispublic") && !headers.includes("reply_is_public")))
-      )
-        mark("reply");
+      if (!row.replyIsPublic) mark("reply");
     }
   }
   return result;

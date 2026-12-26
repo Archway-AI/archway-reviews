@@ -1,3 +1,4 @@
+import { hasImportDisclosure } from "../domain/csv-vendors.ts";
 import { detectLanguage } from "../domain/locales.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
@@ -253,7 +254,27 @@ export interface ImportServiceDeps {
   readonly retainedKeyIds?: (tenantId: string) => readonly string[];
 }
 
+export interface PreviewRow {
+  readonly row: number;
+  readonly action: "create" | "hold" | "merge" | "reject" | "skip";
+  readonly reason: string;
+  readonly productId: string | null;
+  readonly sourceVariantId: string | null;
+  readonly privateReply: boolean;
+  readonly rating: number | null;
+}
+export interface ImportPreview {
+  id: string;
+  rows: readonly PreviewRow[];
+}
 export interface ImportService {
+  previewCsv?(
+    tenantId: string,
+    source: CsvImportFormat,
+    payload: string,
+    offset?: number,
+  ): Promise<ImportPreview>;
+  readPreview?(tenantId: string, id: string): Promise<ImportPreview | null>;
   /** The newest imports of this store. Leaves out the Shop app sync, which nobody starts by hand. */
   listImports(tenantId: string): Promise<readonly ImportHistoryEntry[]>;
   importJudgemeCsv(tenantId: string, csvText: string): Promise<ImportReport>;
@@ -322,6 +343,7 @@ export function importKeyInput(
 }
 
 interface PreparedRow {
+  readonly index: number;
   readonly row: NormalizedImportRow;
   readonly parsedContent: ReviewContent;
   readonly resolvedProductId: string | null;
@@ -354,8 +376,147 @@ interface NewRowPlan {
   readonly authorEmailKeyId: string | null;
 }
 
+function prepareImportRow(
+  deps: ImportServiceDeps,
+  tenantId: string,
+  retainedKeys: readonly string[],
+  sliceRow: NormalizedImportRow,
+  i: number,
+): PreparedRow | "invalid_content" | "product_unmatched" {
+  const { keyring, resolveProductId } = deps;
+  const parsedContent = parseReviewContent({
+    title: sliceRow.title,
+    body: sliceRow.body,
+    rating: sliceRow.rating,
+  });
+  const parsedName = parseAuthorDisplayName(sliceRow.authorName);
+  const replyBody = sliceRow.replyBody?.trim() || null;
+  const replyOk = replyBody === null || isImportableReply(replyBody);
+  if (!parsedContent.ok || !parsedName.ok || !replyOk) {
+    return "invalid_content";
+  }
+  const row: NormalizedImportRow = { ...sliceRow, authorName: parsedName.value, replyBody };
+  let resolvedProductId: string | null = null;
+  if (row.subjectKind === "product") {
+    resolvedProductId = resolveProductId({
+      productId: row.productId,
+      handle: row.productHandle,
+      sku: row.sku,
+    });
+    if (!resolvedProductId) {
+      return "product_unmatched";
+    }
+  }
+  const bodySha256 = bodyHash(parsedContent.value.body);
+  const keyInput = importKeyInput(row, resolvedProductId, parsedContent.value.body, i);
+  const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
+  const keyCandidates = productMatchKeys(row.source, keyInput.productMatchKey).flatMap((key) =>
+    importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey: key }, retainedKeys, {
+      bodySha256,
+    }),
+  );
+  return {
+    row,
+    parsedContent: parsedContent.value,
+    resolvedProductId,
+    bodySha256,
+    importKey,
+    keyCandidates,
+    index: i,
+    verifiedOrder: false,
+  };
+}
+
+async function loadImportMatches(
+  db: pg.PoolClient,
+  tenantId: string,
+  live: readonly PreparedRow[],
+  existingByRef = new Map<string, MatchedReview>(),
+  existingByKey = new Map<string, MatchedReview>(),
+) {
+  const liveRefs: { source: string; sourceId: string }[] = [];
+  const liveRefSeen = new Set<string>();
+  const liveKeySet = new Set<string>();
+  for (const item of live) {
+    for (const key of item.keyCandidates) liveKeySet.add(key);
+    if (item.row.sourceId) {
+      const rk = `${item.row.source}\0${item.row.sourceId}`;
+      if (!liveRefSeen.has(rk)) {
+        liveRefSeen.add(rk);
+        liveRefs.push({ source: item.row.source, sourceId: item.row.sourceId });
+      }
+    }
+  }
+
+  if (liveRefs.length > 0) {
+    const byRef = await db.query<{
+      source: string;
+      sourceId: string;
+      id: string;
+      state: string;
+      productId: string | null;
+    }>(
+      `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId"
+             from review_external_ref ref
+             join unnest($2::text[], $3::text[]) as q(source, source_id)
+               on ref.source = q.source and ref.source_id = q.source_id
+             join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
+             where ref.tenant_id = $1`,
+      [tenantId, liveRefs.map((r) => r.source), liveRefs.map((r) => r.sourceId)],
+    );
+    for (const row of byRef.rows) {
+      existingByRef.set(`${row.source}\0${row.sourceId}`, {
+        id: row.id,
+        state: row.state,
+        productId: row.productId,
+      });
+    }
+  }
+
+  const liveKeys = [...liveKeySet];
+  if (liveKeys.length > 0) {
+    const byKey = await db.query<{
+      importKey: string;
+      id: string;
+      state: string;
+      productId: string | null;
+    }>(
+      `select import_key as "importKey", id, state::text, product_id as "productId"
+             from review
+             where tenant_id = $1 and import_key = any($2::text[])`,
+      [tenantId, liveKeys],
+    );
+    for (const row of byKey.rows) {
+      existingByKey.set(row.importKey, {
+        id: row.id,
+        state: row.state,
+        productId: row.productId,
+      });
+    }
+  }
+
+  return { existingByRef, existingByKey };
+}
+function matchImportRow(
+  item: PreparedRow,
+  existingByRef: Map<string, MatchedReview>,
+  existingByKey: Map<string, MatchedReview>,
+) {
+  let matched: MatchedReview | undefined;
+  if (item.row.sourceId) {
+    matched = existingByRef.get(`${item.row.source}\0${item.row.sourceId}`);
+  }
+  if (!matched) {
+    for (const candidate of item.keyCandidates) {
+      matched = existingByKey.get(candidate);
+      if (matched) break;
+    }
+  }
+  return matched;
+}
+
 export function createImportService(deps: ImportServiceDeps): ImportService {
-  const { pool, clock, keyring, resolveProductId, verifyOrderMatch } = deps;
+  const { pool, clock, keyring, verifyOrderMatch } = deps;
 
   async function runImport(
     tenantId: string,
@@ -439,76 +600,30 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       for (const sliceRow of slice) {
         const i = firstRow + total++;
         if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
-        const parsedContent = parseReviewContent({
-          title: sliceRow.title,
-          body: sliceRow.body,
-          rating: sliceRow.rating,
-        });
-        const parsedName = parseAuthorDisplayName(sliceRow.authorName);
-        const replyBody = sliceRow.replyBody?.trim() || null;
-        const replyOk = replyBody === null || isImportableReply(replyBody);
-        if (!parsedContent.ok || !parsedName.ok || !replyOk) {
-          unmappedCount++;
-          if (unmapped.length < MAX_IMPORT_REPORT_DETAILS) {
-            unmapped.push({ rowIndex: i, reason: "invalid_content" });
+        const result = prepareImportRow(deps, tenantId, retainedKeys, sliceRow, i);
+        if (result !== "invalid_content") {
+          const row = sliceRow;
+          for (const mediaUrl of row.imageUrls) {
+            const check = validateHttpsMediaUrl(mediaUrl);
+            if (check.ok) mediaNotImported++;
+            else if (rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
+              rejectedMediaUrls.push(mediaUrl);
+            }
           }
+        }
+        if (typeof result === "string") {
+          unmappedCount++;
+          if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
+            unmapped.push({ rowIndex: i, reason: result });
           continue;
         }
-        const row: NormalizedImportRow = { ...sliceRow, authorName: parsedName.value, replyBody };
-
-        for (const mediaUrl of row.imageUrls) {
-          const check = validateHttpsMediaUrl(mediaUrl);
-          if (check.ok) mediaNotImported++;
-          else if (rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
-            rejectedMediaUrls.push(mediaUrl);
-          }
-        }
-
-        let resolvedProductId: string | null = null;
-        if (row.subjectKind === "product") {
-          resolvedProductId = resolveProductId({
-            productId: row.productId,
-            handle: row.productHandle,
-            sku: row.sku,
-          });
-          if (!resolvedProductId) {
-            unmappedCount++;
-            if (unmapped.length < MAX_IMPORT_REPORT_DETAILS) {
-              unmapped.push({ rowIndex: i, reason: "product_unmatched" });
-            }
-            continue;
-          }
-        }
-
-        const bodySha256 = bodyHash(parsedContent.value.body);
-        const keyInput = importKeyInput(row, resolvedProductId, parsedContent.value.body, i);
-        const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
-        const keyCandidates = productMatchKeys(row.source, keyInput.productMatchKey).flatMap(
-          (key) =>
-            importKeyWindow(
-              keyring,
-              tenantId,
-              { ...keyInput, productMatchKey: key },
-              retainedKeys,
-              {
-                bodySha256,
-              },
-            ),
-        );
+        const { row, keyCandidates } = result;
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
           const rk = `${row.source}\0${row.sourceId}`;
           if (!refMap.has(rk)) refMap.set(rk, { source: row.source, sourceId: row.sourceId });
         }
-        prepared.push({
-          row,
-          parsedContent: parsedContent.value,
-          resolvedProductId,
-          bodySha256,
-          importKey,
-          keyCandidates,
-          verifiedOrder: false,
-        });
+        prepared.push(result);
       }
 
       if (prepared.length === 0) return;
@@ -569,85 +684,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const live = dropTombstoned(probed, await batchTombstoneHits(db, tenantId, tombstoneProbe));
         if (live.length === 0) return;
 
-        const existingByRef = new Map<string, MatchedReview>();
-        const existingByKey = new Map<string, MatchedReview>();
-
-        const liveRefs: { source: string; sourceId: string }[] = [];
-        const liveRefSeen = new Set<string>();
-        const liveKeySet = new Set<string>();
-        for (const item of live) {
-          for (const key of item.keyCandidates) liveKeySet.add(key);
-          if (item.row.sourceId) {
-            const rk = `${item.row.source}\0${item.row.sourceId}`;
-            if (!liveRefSeen.has(rk)) {
-              liveRefSeen.add(rk);
-              liveRefs.push({ source: item.row.source, sourceId: item.row.sourceId });
-            }
-          }
-        }
-
-        if (liveRefs.length > 0) {
-          const byRef = await db.query<{
-            source: string;
-            sourceId: string;
-            id: string;
-            state: string;
-            productId: string | null;
-          }>(
-            `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId"
-             from review_external_ref ref
-             join unnest($2::text[], $3::text[]) as q(source, source_id)
-               on ref.source = q.source and ref.source_id = q.source_id
-             join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
-             where ref.tenant_id = $1`,
-            [tenantId, liveRefs.map((r) => r.source), liveRefs.map((r) => r.sourceId)],
-          );
-          for (const row of byRef.rows) {
-            existingByRef.set(`${row.source}\0${row.sourceId}`, {
-              id: row.id,
-              state: row.state,
-              productId: row.productId,
-            });
-          }
-        }
-
-        const liveKeys = [...liveKeySet];
-        if (liveKeys.length > 0) {
-          const byKey = await db.query<{
-            importKey: string;
-            id: string;
-            state: string;
-            productId: string | null;
-          }>(
-            `select import_key as "importKey", id, state::text, product_id as "productId"
-             from review
-             where tenant_id = $1 and import_key = any($2::text[])`,
-            [tenantId, liveKeys],
-          );
-          for (const row of byKey.rows) {
-            existingByKey.set(row.importKey, {
-              id: row.id,
-              state: row.state,
-              productId: row.productId,
-            });
-          }
-        }
-
+        const { existingByRef, existingByKey } = await loadImportMatches(db, tenantId, live);
         const newPlans: NewRowPlan[] = [];
         const merges: { readonly prep: PreparedRow; readonly matched: MatchedReview }[] = [];
 
         for (const item of live) {
-          let matched: MatchedReview | undefined;
-          if (item.row.sourceId) {
-            matched = existingByRef.get(`${item.row.source}\0${item.row.sourceId}`);
-          }
-          if (!matched) {
-            for (const candidate of item.keyCandidates) {
-              matched = existingByKey.get(candidate);
-              if (matched) break;
-            }
-          }
+          const matched = matchImportRow(item, existingByRef, existingByKey);
           if (matched) {
+            if (matched.productId !== item.resolvedProductId) {
+              unmappedCount++;
+              if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
+                unmapped.push({ rowIndex: item.index, reason: "product_conflict" });
+              continue;
+            }
             if (item.row.sourceId) {
               existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, matched);
             }
@@ -1151,6 +1200,136 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       importWholeCsv(tenantId, "klaviyo_csv", csvText, streamKlaviyoCsv(csvText)),
     importReviewsIoCsv: async (tenantId, csvText) =>
       importWholeCsv(tenantId, "reviewsio_csv", csvText, streamReviewsIoCsv(csvText)),
+    async readPreview(tenantId, id) {
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        const res = await db.query<ImportPreview>(
+          "select id,manifest as rows from import_preview where tenant_id=$1 and id=$2",
+          [tenantId, id],
+        );
+        return res.rows[0] ?? null;
+      });
+    },
+    async previewCsv(tenantId, source, payload, offset = 0) {
+      if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
+        throw new ReviewError("invalid_command");
+      const format = CSV_IMPORT_FORMATS[source];
+      const rows: PreviewRow[] = [];
+      const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
+      const refs = new Map<string, MatchedReview>(),
+        keys = new Map<string, MatchedReview>();
+      const catalogKey = (s: string | null | undefined) =>
+        s && /^[a-z0-9_:/.-]{1,160}$/i.test(s) ? s : null;
+      let normalizedIndex = offset;
+      const id = randomUUID();
+      const records = streamCsvRecords([payload], { strictColumns: true });
+      // No writes to reviews, outbox, contacts or import_batch. Matching is a forecast.
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        for await (const group of batchByCountAndBytes(
+          records,
+          IMPORT_TX_CHUNK_SIZE,
+          IMPORT_STREAM_CHUNK_BYTES,
+          (r) => Object.values(r.record).reduce((sum, v) => sum + v.length, 0) + 256,
+        )) {
+          const ready: { item: PreparedRow; index: number }[] = [];
+          for (const { record, rowIndex } of group) {
+            if (rowIndex >= 100_001) throw new ReviewError("invalid_command");
+            const row = withRecordLanguage(format.normalize(record), record);
+            const index = rows.length;
+            const rating = Number(record.review_score || record.rating);
+            const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+            rows.push({
+              row: offset + rowIndex + 1,
+              action: "reject",
+              reason:
+                validRating && !(record.body || record.review_content)
+                  ? "rating_only"
+                  : "invalid_content",
+              productId: catalogKey(row?.productId ?? record.product_id ?? record.productid),
+              sourceVariantId: catalogKey(
+                record.variant_id || record.variantid || record.product_variant_id,
+              ),
+              privateReply: !!row?.replyBody && !row.replyIsPublic,
+              rating: validRating ? rating : null,
+            });
+            if (!row) continue;
+            const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
+            if (typeof item === "string") {
+              rows[index] = { ...rows[index]!, reason: item };
+              continue;
+            }
+            rows[index] = {
+              ...rows[index]!,
+              productId: catalogKey(item.resolvedProductId),
+              reason: hasImportDisclosure(record) ? "disclosure" : row.sourceStatus,
+            };
+            ready.push({ item, index });
+          }
+          const items = ready.map((x) => x.item);
+          const erased = await batchTombstoneHits(db, tenantId, {
+            importKeys: items.flatMap((x) => x.keyCandidates),
+            refs: items.flatMap(({ row }) =>
+              row.sourceId ? [{ source: row.source, sourceId: row.sourceId }] : [],
+            ),
+          });
+          await loadImportMatches(db, tenantId, items, refs, keys);
+          for (const { item, index } of ready) {
+            const { row } = item;
+            const ref = row.sourceId ? row.source + "\0" + row.sourceId : null;
+            const base = rows[index]!;
+            if (
+              (ref && erased.refs.has(ref)) ||
+              item.keyCandidates.some((k) => erased.importKeys.has(k))
+            ) {
+              rows[index] = {
+                ...base,
+                action: "skip",
+                reason: "erased",
+                rating: null,
+                productId: null,
+                sourceVariantId: null,
+                privateReply: false,
+              };
+              continue;
+            }
+            const match = matchImportRow(item, refs, keys);
+            if (match) {
+              const conflict = match.productId !== item.resolvedProductId;
+              rows[index] = {
+                ...base,
+                action: conflict ? "reject" : "merge",
+                reason: conflict
+                  ? "product_conflict"
+                  : ref && refs.has(ref)
+                    ? "external_id"
+                    : "content_match",
+              };
+              if (ref && !conflict) refs.set(ref, match);
+            } else {
+              rows[index] = {
+                ...base,
+                action: row.sourceStatus === "published" ? "create" : "hold",
+              };
+              const planned = {
+                id: String(index),
+                productId: item.resolvedProductId,
+                state: row.sourceStatus,
+              };
+              if (ref) refs.set(ref, planned);
+              keys.set(item.importKey, planned);
+            }
+          }
+          await setImmediate();
+        }
+        if (!rows.length) throw new ReviewError("invalid_content");
+        await db.query(
+          "insert into import_preview(tenant_id,id,source,created_at,manifest) values($1,$2,$3,$4,$5::jsonb)",
+          [tenantId, id, format.source, clock.now(), JSON.stringify(rows)],
+        );
+      });
+      return { id, rows };
+    },
     async importCsvStream(tenantId, input) {
       const format = Object.hasOwn(CSV_IMPORT_FORMATS, input.source)
         ? CSV_IMPORT_FORMATS[input.source]

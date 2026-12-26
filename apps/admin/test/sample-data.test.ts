@@ -1226,6 +1226,9 @@ describe("sample data: every client method", () => {
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
+    getReviewViews: (c) => c.getReviewViews(),
+    setReviewViews: (c) => c.setReviewViews({ version: 0, views: [] }),
+    previewImport: (c) => c.previewImport({ format: "judgeme", payload: "body,rating\nGreat,5" }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
     copyImportPictures: (c) =>
       c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),

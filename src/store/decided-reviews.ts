@@ -1,3 +1,4 @@
+import type { ExtraReviewFilters } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
 import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
@@ -11,7 +12,7 @@ export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
 const PAGE_ENVELOPE_BYTES = 256;
 const REPLY_PREVIEW_CHARS = 2_000;
 
-export interface DecidedReviewFilter {
+export interface DecidedReviewFilter extends ExtraReviewFilters {
   readonly state?: DecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
@@ -156,6 +157,19 @@ function filterSql(
     params.push(value);
     return `$${params.length}`;
   };
+  if (filter.source) clauses.push(`r.source = ${param(filter.source)}::review_source`);
+  if (filter.products)
+    clauses.push(`r.product_id = any(${param(filter.products.split(","))}::text[])`);
+  if (filter.from)
+    clauses.push(`r.submitted_at >= ${param(filter.from + "T00:00:00Z")}::timestamptz`);
+  if (filter.through)
+    clauses.push(
+      `r.submitted_at < (${param(filter.through + "T00:00:00Z")}::timestamptz + interval '24 hours')`,
+    );
+  if (filter.media)
+    clauses.push(
+      `${filter.media === "with" ? "" : "not "}exists(select 1 from review_media m where m.tenant_id=r.tenant_id and m.review_id=r.id)`,
+    );
   if (filter.state !== undefined)
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);

@@ -355,11 +355,14 @@ export const DECIDED_REVIEW_LIMITS = {
   maxSearchChars: 120,
 } as const;
 
+import { validExtraFilters } from "../domain/review-views.ts";
 function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
   const { limit = DECIDED_REVIEW_LIMITS.defaultLimit, offset = 0, ...filters } = options;
   if (
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
+    !validExtraFilters(filters) ||
+    !!(filters.products && filters.productId) ||
     limit > DECIDED_REVIEW_LIMITS.maxLimit ||
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
@@ -2259,6 +2262,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
+        await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(
           "delete from product_rating_summary where tenant_id = $1 and published_count = 0",

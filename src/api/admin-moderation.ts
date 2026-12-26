@@ -1,3 +1,7 @@
+import type pg from "pg";
+import { reviewWorkspace } from "../service/review-workspace.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { validExtraFilters, type ExtraReviewFilters } from "../domain/review-views.ts";
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
 import { isAnalyticsRange } from "../domain/analytics.ts";
@@ -88,6 +92,11 @@ function isoParam(value: string | null): number | undefined {
 }
 
 const DECIDED_REVIEW_PARAMS = [
+  "from",
+  "through",
+  "source",
+  "media",
+  "products",
   "state",
   "productId",
   "rating",
@@ -101,6 +110,13 @@ const DECIDED_REVIEW_PARAMS = [
 /** Query string → typed options. Ranges (limit, offset, search length) are the core's to enforce. */
 export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewListOptions {
   if (DECIDED_REVIEW_PARAMS.some((name) => params.getAll(name).length > 1))
+    throw new ReviewError("invalid_command");
+  const additional = Object.fromEntries(
+    ["from", "through", "source", "media", "products"].flatMap((k) =>
+      params.has(k) ? [[k, params.get(k)]] : [],
+    ),
+  ) as ExtraReviewFilters;
+  if (!validExtraFilters(additional) || (additional.products && params.has("productId")))
     throw new ReviewError("invalid_command");
   const state = params.get("state");
   const productId = params.get("productId");
@@ -120,6 +136,7 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   )
     throw new ReviewError("invalid_command");
   return {
+    ...additional,
     ...(state === null ? {} : { state: state as DecidedState }),
     ...(productId === null ? {} : { productId }),
     ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
@@ -228,7 +245,7 @@ const CSV_RECORDS_PER_TICK = 500;
 
 async function assertCsvParses(csv: string): Promise<void> {
   let records = 0;
-  for await (const _ of streamCsvRecords([csv])) {
+  for await (const _ of streamCsvRecords([csv], { strictColumns: true })) {
     void _;
     if (++records % CSV_RECORDS_PER_TICK === 0) await setImmediate();
   }
@@ -266,6 +283,7 @@ function isImportPart(value: unknown): value is ImportPart {
 }
 
 export interface AdminModerationHandlerDeps {
+  readonly pool?: pg.Pool;
   readonly core: Pick<
     ReviewCore,
     | "moderationQueue"
@@ -628,6 +646,49 @@ export function createAdminModerationHandler(
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
 
+        case "GET review-views":
+        case "POST review-views": {
+          if (!deps.pool) break;
+          return jsonResponse(
+            200,
+            await reviewWorkspace(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              request.method === "POST" ? await readJsonBody(request) : undefined,
+            ),
+          );
+        }
+        case "GET imports/preview": {
+          requireLead(auth.actor);
+          const key = url.searchParams.get("id");
+          if (!deps.importer?.readPreview || !key || !isUuid(key)) break;
+          const preview = await deps.importer.readPreview(auth.tenantId, key);
+          if (!preview) break;
+          return jsonResponse(200, preview);
+        }
+        case "POST imports/preview": {
+          requireLead(auth.actor);
+          if (!deps.importer?.previewCsv) break;
+          const body = await readJsonBody(request);
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            body.format === "powerreviews_xml" ||
+            typeof body.payload !== "string" ||
+            (body.part !== undefined && !isImportPart(body.part))
+          )
+            throw new ReviewError("invalid_command");
+          return jsonResponse(
+            200,
+            await deps.importer.previewCsv(
+              auth.tenantId,
+              CSV_STREAM_FORMATS[body.format],
+              body.payload,
+              body.part?.offset,
+            ),
+          );
+        }
         case "GET imports": {
           if (!deps.importer) break;
           return jsonResponse(200, { imports: await deps.importer.listImports(auth.tenantId) });

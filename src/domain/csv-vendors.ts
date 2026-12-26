@@ -116,7 +116,7 @@ export type CsvRecordNormalizer = (
   record: Readonly<Record<string, string>>,
 ) => NormalizedImportRow | null;
 
-export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
+export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
   const body = r.body ?? "";
   const rating = clampRating(r.rating);
   if (!body || rating === 0) return null;
@@ -139,13 +139,13 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
     sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-    replyIsPublic: true,
+    replyIsPublic: explicitPublicReply(r, "reply_is_public", "reply_public", "replyispublic"),
     imageUrls: parseUrls(r.picture_urls || r.images),
     vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
   };
-};
+});
 
-export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
+export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
   const body = r.body ?? "";
   const rating = clampRating(r.rating);
   if (!body || rating === 0) return null;
@@ -171,11 +171,11 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     replyBody: r.reply || null,
     replyDate:
       r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
-    replyIsPublic: isPublicReply(columnValue(r, "replyispublic", "reply_is_public")),
+    replyIsPublic: explicitPublicReply(r, "replyispublic", "reply_is_public"),
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
   };
-};
+});
 
 export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
   const body = r.body || r.text || "";
@@ -212,9 +212,34 @@ function isTruthy(raw: string | undefined): boolean {
   return ["true", "t", "yes", "y", "1", "verified"].includes(s);
 }
 
-/** Without such a column every reply was public. An unclear value keeps the reply off the site. */
-function isPublicReply(raw: string | undefined): boolean {
-  return raw === undefined || isTruthy(raw) || raw.trim().toLowerCase() === "public";
+/** A blank, missing or conflicting permission must never release a private response. */
+function explicitPublicReply(
+  record: Readonly<Record<string, string>>,
+  ...names: string[]
+): boolean {
+  const fields = names.filter((name) => Object.hasOwn(record, name));
+  return (
+    fields.length > 0 &&
+    fields.every((name) => /^(?:true|t|yes|y|1|public)$/i.test(record[name]?.trim() ?? ""))
+  );
+}
+
+export function hasImportDisclosure(record: Readonly<Record<string, string>>): boolean {
+  return Object.entries(record).some(
+    ([key, value]) =>
+      /incentiv|gifted|reward|disclosure|sponsored/.test(key) &&
+      !!value &&
+      !/^(?:0|false|no|none)$/i.test(value),
+  );
+}
+
+function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
+  return (record) => {
+    const row = normalize(record);
+    return row?.sourceStatus === "published" && hasImportDisclosure(record)
+      ? { ...row, sourceStatus: "hidden" }
+      : row;
+  };
 }
 
 export interface VendorFields {
@@ -298,7 +323,7 @@ const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
  * Yotpo CSV export. Yotpo documents headers such as `Review Score` and `Reviewer Display Name`;
  * older exports have `review_score` and `display_name`.
  */
-export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
+export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
   const productId = r.product_id || "";
   const published = columnValue(r, "published");
   const reviewStatus = statusValue(r, "review_status", "status");
@@ -331,5 +356,7 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
     productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
       /^site[ _]review$/i.test(r.review_type ?? ""),
   );
-  return row && { ...row, replyIsPublic: isPublicReply(columnValue(r, "comment_public")) };
-};
+  return (
+    row && { ...row, replyIsPublic: explicitPublicReply(r, "comment_public", "comment_is_public") }
+  );
+});

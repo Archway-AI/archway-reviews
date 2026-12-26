@@ -1,4 +1,8 @@
 // @vitest-environment happy-dom
+import { ServerPreview } from "../src/studio/views/importing/ServerPreview.tsx";
+import { SavedViews } from "../src/studio/views/reviews/SavedViews.tsx";
+import { INITIAL_DECIDED_FILTERS } from "../src/studio/views/reviews/DecidedTab.tsx";
+import type { SavedReviewView } from "../../../src/domain/review-views.ts";
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
@@ -52,7 +56,8 @@ describe("Local CSV preview", () => {
     );
     expect(r).toMatchObject({
       product: 1,
-      published: 1,
+      published: 0,
+      held: 1,
       hasStatus: false,
       issues: {
         rating: { count: 1 },
@@ -121,7 +126,7 @@ describe("Review views", () => {
     mounted.push(view);
     return view.container;
   };
-  it("restores a named query and layout across navigation only in the same store session", async () => {
+  it("restores filters and layout across navigation for the current store", async () => {
     const sample = createSampleReviewsAdminClient();
     const list = vi.spyOn(sample, "listDecidedReviews");
     const root = open(sample);
@@ -138,13 +143,14 @@ describe("Review views", () => {
     click(button("Compact table"));
     setValue(root.querySelector('input[placeholder^="Search reviews"]')!, "unsubmitted");
     click(button("Save view"));
-    expect(root.textContent).toContain("unsubmitted search is excluded");
+    expect(root.textContent).toContain("Search text is excluded");
     setValue(root.querySelector('input[autocomplete="off"][maxlength="48"]')!, "Morning");
-    click(button("Save for this session"));
+    click(button("Save changes"));
+    await settle();
     expect(button("Morning")).toBeTruthy();
     click(button("Save view"));
     setValue(root.querySelector('input[autocomplete="off"][maxlength="48"]')!, " morning ");
-    expect(root.textContent).toContain("already in use");
+    expect(root.textContent).toContain("unique name");
     mounted.pop()!.unmount();
     const other = open(createSampleReviewsAdminClient());
     await settle();
@@ -163,6 +169,92 @@ describe("Review views", () => {
       "true",
     );
     click(back.querySelector('[aria-label="Remove view Morning"]')!);
+    await settle();
     expect(back.textContent).not.toContain("Morning");
+  });
+});
+
+describe("Store-backed migration tools", () => {
+  it("never uploads for a local preview and clears the report when the input changes", async () => {
+    const previewImport = vi.fn(async () => ({
+      id: "manifest",
+      rows: [
+        {
+          row: 1,
+          action: "hold" as const,
+          reason: "disclosure",
+          productId: "3",
+          sourceVariantId: null,
+          privateReply: true,
+          rating: 4,
+        },
+      ],
+    }));
+    const client = { ...createSampleReviewsAdminClient(), previewImport };
+    const view = mount(
+      <ServerPreview client={client} format="judgeme" payload={"body,rating\ntest,4"} />,
+    );
+    mounted.push(view);
+    await settle();
+    expect(previewImport).not.toHaveBeenCalled();
+    click(byText(view.container, "button", "Check against store"));
+    await settle();
+    expect(previewImport).toHaveBeenCalledTimes(1);
+    expect(view.container.textContent).toContain("disclosure");
+    view.rerender(
+      <ServerPreview client={client} format="judgeme" payload={"body,rating\nnew,5"} />,
+    );
+    expect(view.container.textContent).not.toContain("disclosure");
+  });
+  it("excludes private searches and sends versioned, explicitly shared operator filters", async () => {
+    const setReviewViews = vi.fn(async (input: { version: number; views: SavedReviewView[] }) => ({
+      ...input,
+      version: 4,
+      shared: [],
+    }));
+    const client = {
+      ...createSampleReviewsAdminClient(),
+      getReviewViews: async () => ({ version: 3, views: [], shared: [] }),
+      setReviewViews,
+    };
+    const view = mount(
+      <SavedViews
+        client={client}
+        layout="table"
+        draft="buyer name"
+        initial={INITIAL_DECIDED_FILTERS}
+        filters={{
+          ...INITIAL_DECIDED_FILTERS,
+          search: "buyer name",
+          from: "2025-03-01",
+          media: "with",
+          source: "import_yotpo",
+        }}
+        apply={() => {}}
+      />,
+    );
+    mounted.push(view);
+    await settle();
+    const root = view.container;
+    click(byText(root, "button", "Save view"));
+    setValue(root.querySelector("input[maxlength]")!, "Migrated reviews");
+    click(root.querySelector('input[type="checkbox"]')!);
+    click(byText(root, "button", "Save changes"));
+    await settle();
+    const saved = setReviewViews.mock.calls[0]?.[0];
+    expect(saved).toMatchObject({
+      version: 3,
+      views: [
+        {
+          layout: "table",
+          shared: true,
+          pinned: false,
+          name: "Migrated reviews",
+          filters: { from: "2025-03-01", media: "with", source: "import_yotpo" },
+        },
+      ],
+    });
+    expect(JSON.stringify(saved)).not.toMatch(/search|buyer name/);
+    expect(root.textContent).toContain("Migrated reviews");
   });
 });

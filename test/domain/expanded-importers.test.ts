@@ -378,7 +378,7 @@ describe("a status or reply setting that is not clear", () => {
     expect(parseYotpoCsv(csv)[0]?.replyIsPublic).toBe(shown);
     expect(
       parseYotpoCsv("Review Content,Review Score,Comment Content\nGood,5,Hi\n")[0]?.replyIsPublic,
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("reads column names with spaces in every format", () => {

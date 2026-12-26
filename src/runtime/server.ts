@@ -224,6 +224,7 @@ function isLargeBodyRoute(pathname: string): boolean {
   const normalizedPath = pathname.slice(0, end);
   return (
     normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/imports/preview" ||
     normalizedPath === "/v1/admin/imports" ||
     normalizedPath === "/v1/admin/imports/pictures" ||
     normalizedPath === "/v1/import/canonical-ndjson"
