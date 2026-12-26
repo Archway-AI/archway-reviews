@@ -157,10 +157,7 @@ const DECIDED_FROM_REVIEWS = `from review r
   where ${DECIDED_REVIEW}`;
 
 /** A published review's rating is `r.published_rating`, so only other ratings and search read `v`. */
-function filterSql(
-  filter: DecidedReviewFilter,
-  params: unknown[],
-): { readonly sql: string; readonly readsRevision: boolean } {
+function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
   const clauses: string[] = [];
   let readsRevision = false;
   const param = (value: unknown) => {
@@ -225,7 +222,10 @@ function filterSql(
     );
     readsRevision = true;
   }
-  return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision };
+  // Published reviews have a non-null revision and rating (0001 and 0026).
+  // The effective decision check still excludes imports without a decision.
+  const usePublished = filter.state === "published" && !readsRevision;
+  return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision, usePublished };
 }
 
 /** Aggregate the whole selection in one snapshot. No review text, replies or buyer fields.
@@ -237,16 +237,13 @@ export async function decidedRatingSnapshot(
 ): Promise<RatingSnapshot[] | null> {
   const params: unknown[] = [tenantId];
   const filters = filterSql(filter, params);
-  // Published ratings have a non-null projection (migration 0026). Keep the
-  // effective-decision check, but avoid looking up revisions unless needed for search.
-  const published = filter.state === "published" && !filters.readsRevision;
-  const rating = published ? "r.published_rating" : "v.rating";
+  const rating = filters.usePublished ? "r.published_rating" : "v.rating";
   const { rows } = await db.query<RatingSnapshot>(
     `select r.subject_kind::text as scope, coalesce(r.product_id,'site') as id,
       array[count(*) filter(where ${rating}=1), count(*) filter(where ${rating}=2),
             count(*) filter(where ${rating}=3), count(*) filter(where ${rating}=4),
             count(*) filter(where ${rating}=5)]::int[] as stars
-     ${published ? DECIDED_FROM_REVIEWS : DECIDED_FROM_REVISIONS}${filters.sql}
+     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_REVISIONS}${filters.sql}
      group by r.subject_kind,r.product_id
      order by r.subject_kind,r.product_id
      limit 10001`,
@@ -256,6 +253,9 @@ export async function decidedRatingSnapshot(
     return null;
   return rows;
 }
+
+const DECIDED_FROM_EFFECTIVE_REVISION = `from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
+  where ${DECIDED_REVIEW}`;
 
 /** One database snapshot. Refuse overflow rather than return a plausible partial file.
  * Use the page's ordering and effective revision, including when a newer edit is pending. */
@@ -268,9 +268,9 @@ export async function decidedReviewExport(
   const filters = filterSql(filter, params);
   const { rows } = await db.query<ReviewExportRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
-      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
-     from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
-     where ${DECIDED_REVIEW}${filters.sql}
+      ${filters.usePublished ? "r.published_revision" : "v.n"} as "revisionN",
+      ${filters.usePublished ? "r.published_rating" : "v.rating"} as rating, r.submitted_at as "submittedAt"
+     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
      order by r.submitted_at desc,r.id desc limit ${REVIEW_EXPORT_LIMIT + 1}`,
     params,
   );
@@ -281,14 +281,17 @@ export async function decidedReviewExport(
 }
 
 /** Read just identities and team flags. No reviewer or private note content enters a bulk plan. */
-export async function followUpSelection(db: Db, tenantId: string, filter: DecidedReviewFilter) {
+export async function followUpSelection(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+) {
   const params: unknown[] = [tenantId];
-  const conditions = filterSql(filter, params);
+  const filters = filterSql(filter, params);
   const { rows } = await db.query<TeamRow & { revision: number; state: string }>(
     `select chosen.*,coalesce(f.version,0) as version,coalesce(f.tags,'{}'::text[]) as tags,coalesce(f.escalated,false) as escalated
-   from (select r.id,r.state,v.n as revision
-     from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
-     where ${DECIDED_REVIEW}${conditions.sql}
+   from (select r.id,r.state,${filters.usePublished ? "r.published_revision" : "v.n"} as revision
+     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
      order by r.id limit ${FOLLOW_UP_LIMIT + 1}) chosen
    left join review_follow_up f on f.tenant_id=$1 and f.review_id=chosen.id order by chosen.id`,
     params,
