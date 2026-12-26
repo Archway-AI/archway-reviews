@@ -7,6 +7,9 @@ it.each(spanishWidthLabels)("checks the complete Spanish statement %s", (body, s
 });
 
 it.each([
+  "La horma es estrecha. Perdón, me refería al modelo anterior.",
+  "Las botas son estrechas. Rectifico, no lo son.",
+  "El zapato es estrecho. No es así, fue un error.",
   "La horma es estrecha. Hablaba de otro calzado.",
   "La horma es estrecha. Me confundí de modelo.",
   "La horma es estrecha. Retiro lo dicho.",
@@ -34,10 +37,22 @@ it.each([
   expect([...fitExcerpts(body, "es")]).toEqual([]);
 });
 
-it("retains verbatim opposing observations once per signal and never quotes an unrelated sentence", () => {
+it.each([
+  "Mi dirección es calle Sol. La puntera es muy estrecha. La horma es ancha.",
+  "El zapato es ancho. No hagan caso a lo de antes.",
+  "La horma es estrecha. ¡Error de talla! Era otro envío.",
+  "La horma es estrecha. La puntera es amplia. El color es precioso.",
+  "El ancho es normal. Escribe a persona@example.org. Las sandalias son estrechas.",
+  "La puntera es estrecha. ¿La horma es ancha?",
+  "La horma es estrecha. " + "a".repeat(241),
+])("withholds all Spanish claims if another sentence is inconclusive in %s", (body) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([]);
+});
+
+it("retains verbatim opposing observations once per signal when every sentence is direct", () => {
   const narrow = "La puntera es muy estrecha.";
   const wide = "La horma es ancha.";
-  const body = `Mi dirección es calle Sol. ${narrow} La horma es estrecha. ${wide}`;
+  const body = `  ${narrow} La horma es estrecha. ${wide}  `;
   expect([...fitExcerpts(body, "es")]).toEqual([
     ["narrow", narrow],
     ["wide", wide],
@@ -47,9 +62,9 @@ it("retains verbatim opposing observations once per signal and never quotes an u
 
 it("excludes retracted statements from product and variant alerts across both periods", () => {
   const corrections = [
-    "La horma es estrecha. Perdón, me refería al modelo anterior.",
-    "Las botas son estrechas. Rectifico, no lo son.",
-    "El zapato es estrecho. No es así, fue un error.",
+    "La horma es estrecha. Dejo sin efecto mi opinión anterior.",
+    "Las botas son estrechas. Anulo todo el comentario.",
+    "El zapato es estrecho. Ignoren la primera frase.",
   ];
   const period = (offset: number) =>
     Array.from({ length: 10 }, (_, index) => ({

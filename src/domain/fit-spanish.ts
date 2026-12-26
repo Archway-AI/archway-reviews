@@ -1,11 +1,6 @@
 import type { FitSignal } from "./fit-evidence.ts";
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 
-// A correction anywhere in a review can invalidate an otherwise complete sentence.
-const correction =
-  /\b(?:me equivoqu[eé]|me confund[ií]|me retracto|retiro lo dicho|me corrijo|rectifico|correcci[oó]n|quise decir|mentira|broma|fue un error|no es (?:as[ií]|cierto|verdad)|no lo (?:es|son)|en realidad no|no estoy (?:de acuerdo|segur[oa])|tal vez|quiz[aá]s?)(?![\p{L}\p{M}\p{N}])/iu;
-const differentProduct =
-  /\b(?:otr[oa]s? (?:par|calzado|zapatos?|botas?|sandalias?|zapatillas?|deportivas?|tenis|producto|modelo)|(?:calzado|zapatos?|botas?|sandalias?|zapatillas?|deportivas?|tenis|par|modelo|producto) anterior(?:es)?|(?:talla|par|modelo|producto) equivocad[oa]|no corresponde (?:a|al))(?![\p{L}\p{M}\p{N}])/iu;
 const footwear =
   /^(?:(?:el|este|mi) (?:zapato|calzado)|(?:los|estos|mis) (?:zapatos|tenis)|(?:la|esta|mi) (?:bota|zapatilla|sandalia|deportiva)|(?:las|estas|mis) (?:botas|zapatillas|sandalias|deportivas))(?= |$)/;
 const fitArea = /^(?:la|esta|mi) (?:horma|puntera|parte delantera)(?= |$)/;
@@ -47,15 +42,15 @@ function signalFor(sentence: string): FitSignal | null {
 export function spanishFitExcerpts(body: string) {
   const found = new Map<FitSignal, string>();
   if (!/(?:estrech|angost|anch|ampli|aprietan)/i.test(body)) return found;
-  const context = body.normalize("NFC").replace(/\s+/gu, " ");
-  if (correction.test(context) || differentProduct.test(context)) return found;
-  for (const sentence of body.split(/(?<=[.!?])\s+/u)) {
-    const quote = sentence.trim();
-    if (!quote || quote.length > 240) continue;
-    // Only cite complete affirmative statements. Never include arbitrary trailing text.
+  // A detached claim can omit its own retraction. Require direct evidence throughout.
+  for (const quote of body.trim().split(/(?<=[.!?])\s+/u)) {
     const statement = quote.toLowerCase().replace(/^¡/, "").replace(/[.!]$/, "");
-    const direction = signalFor(statement);
-    if (direction && !found.has(direction) && isSafeAiExcerpt(quote)) found.set(direction, quote);
+    const direction = quote.length <= 240 ? signalFor(statement) : null;
+    if (!direction || !isSafeAiExcerpt(quote)) {
+      found.clear();
+      break;
+    }
+    if (!found.has(direction)) found.set(direction, quote);
   }
   return found;
 }
