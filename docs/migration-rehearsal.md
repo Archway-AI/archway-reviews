@@ -88,6 +88,15 @@ The regression bound allows 20 page visits per requested ID plus one per seeded 
 
 ## First-load diagnostic
 
+Run the [opt-in profile](../test/service/migration-cold-write.test.ts) on its own.
+The test skips when `TEST_DATABASE_URL` is set. It records only aggregate counters.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_COLD_WRITE_PROFILE=1 pnpm test --silent=false --maxWorkers=1 \
+  test/service/migration-cold-write.test.ts
+```
+
 On a new disposable cluster, import 15,001 generated Yotpo rows using one application
 connection. Instrument the existing revision and outbox inserts with
 `EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON)`. This command executes each insert,
@@ -109,7 +118,14 @@ lag. Median outbox WAL stayed at 916,559 bytes per batch. No checkpoints ran.
 Of 431 active samples from `pg_stat_activity` at roughly 100 ms intervals, six
 reported `DataFileExtend` and 425 reported no wait. Short waits can escape sampling.
 
-This run points to foreign key lookup costs before the planner has fresh statistics.
+A repeat using the committed profile and sampling only the importer connection found
+median outbox insert times of 944.702 and 18.475 ms before and after the refresh.
+The foreign key accounted for 912.734 and 8.089 ms at the median. The index tuple
+fetch counts and median WAL volume matched the first run. Four of 383 active samples
+reported `DataFileExtend`, and the rest reported no wait. Both runs used a busy
+shared host.
+
+These runs point to foreign key lookup costs before the planner has fresh statistics.
 For a slow initial load, inspect the table's last analysis, index tuple fetches and
 foreign key trigger timings in staging. Ask the database operator to assess a
 statistics refresh after a representative initial slice. Keep the application role
