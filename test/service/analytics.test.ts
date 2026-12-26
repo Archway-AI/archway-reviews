@@ -172,6 +172,54 @@ describe("review analytics through the RLS-bound app role", () => {
     expect(weeks.timeline[0]?.startAt).toEqual(weeks.sinceAt);
   });
 
+  it("follows the first send through reminders, excluding impossible event times and other stores", async () => {
+    const tenant = (await w.tenant("requests.myshopify.com")).id;
+    const sibling = (await w.tenant("other-requests.myshopify.com")).id;
+    const now = w.clock.now();
+    const first = new Date(now.getTime() - DAY_MS);
+    const before = new Date(first.getTime() - 1);
+    const future = new Date(now.getTime() + 1);
+    await w.pool.query(
+      `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, opened_at, clicked_at, submitted_at, bounced_at)
+       values
+         ($1,'a','first','sent',$3,$3,null,$5,null,null),
+         ($1,'a','reminder','sent',$3,$3,null,null,null,null),
+         ($1,'a','reminder_2','submitted',$4,$4,$4,$4,$4,null),
+         ($1,'b','first','submitted',$3,$5,$6,$6,$6,null),
+         ($1,'c','first','submitted',$3,null,null,null,$5,$4),
+         ($1,'c','reminder','sent',$4,$3,$3,$3,null,null),
+         ($1,'d','first','submitted',$3,null,null,$4,$4,null),
+         ($1,'e','first','scheduled',$3,null,null,null,null,null),
+         ($1,'e','reminder','sent',$4,$4,null,null,null,null),
+         ($1,'b','reminder','scheduled',$3,$3,$3,$3,$3,null),
+         ($1,'f','first','sent',$6,null,null,null,null,null),
+         ($2,'c','first','submitted',$3,$4,$4,$4,$4,null)`,
+      [tenant, sibling, first, now, before, future],
+    );
+    for (const [owner, orderId, productId] of [
+      [tenant, "a", "p1"],
+      [tenant, "a", "p2"],
+      [sibling, "d", "p3"],
+    ] as const) {
+      const id = await review(owner, { rating: 4, productId, source: "request_email" });
+      await w.pool.query(
+        "update review set order_id=$2, verification_method='signed_link' where id=$1",
+        [id, orderId],
+      );
+    }
+    const result = await read("30d", tenant);
+    expect(result.requests).toEqual({ sent: 4, reviewed: 2, previousSent: 0 });
+    expect(result.requestCohort).toEqual({
+      measuredAt: now,
+      delivered: 1,
+      opened: 1,
+      clicked: 2,
+      bounced: 1,
+      published: 1,
+    });
+    expect((await read("all", sibling)).requestCohort?.published).toBe(0);
+  });
+
   it("answers for a store without a review or a request", async () => {
     for (const range of ["30d", "all"] as const) {
       expect(await read(range, empty)).toMatchObject({
