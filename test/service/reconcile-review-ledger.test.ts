@@ -8,6 +8,7 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, type World } from "../support/world.ts";
@@ -563,6 +564,22 @@ it("keeps a leading BOM in direct whole-stream import hashes", async () => {
   expect(studio.batches.final.missingRows).toBe(2);
 });
 
+type PlanNode = {
+  "Actual Rows": number;
+  "Actual Loops": number;
+  "Rows Removed by Filter"?: number;
+  "Rows Removed by Join Filter"?: number;
+  Plans?: PlanNode[];
+};
+
+function peakNodeVisits(node: PlanNode): number {
+  const rows =
+    node["Actual Rows"] +
+    (node["Rows Removed by Filter"] ?? 0) +
+    (node["Rows Removed by Join Filter"] ?? 0);
+  return Math.max(rows * node["Actual Loops"], ...(node.Plans ?? []).map(peakNodeVisits));
+}
+
 it("checks actual Studio part digests and counts, including incomplete uploads", async () => {
   const size =
     process.env.REVIEWS_LEDGER_SCALE === "1" && !process.env.TEST_DATABASE_URL ? 100001 : 2101;
@@ -621,4 +638,20 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
         }),
       );
   }
+  // Inspect the same cursor outside the timed runs, only on the isolated fixture.
+  if (process.env.TEST_DATABASE_URL) return;
+  const cursor = counter.statements.find((sql) => sql.startsWith("declare ledger_refs "));
+  if (!cursor) throw new Error("Missing ledger cursor");
+  await withRepeatableReadTenantTransaction(pool, id, async (db) => {
+    const { rows: plans } = await db.query<{
+      "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
+    }>("explain (analyze, timing off, format json) " + cursor, [id, "import_yotpo"]);
+    const plan = plans[0]["QUERY PLAN"][0];
+    const peakVisits = peakNodeVisits(plan.Plan);
+    if (process.env.REVIEWS_LEDGER_BENCH === "1")
+      console.info(JSON.stringify({ size, replies, peakVisits, cursorMs: plan["Execution Time"] }));
+    // Allow different plan shapes while catching one full tenant scan per review.
+    expect(peakVisits).toBeGreaterThanOrEqual(size);
+    expect(peakVisits).toBeLessThan(size * 8);
+  });
 }, 600_000);

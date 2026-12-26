@@ -125,6 +125,8 @@ type Observation = {
 
 // Fetch bounded pages from one snapshot. Only hashed identifiers, text and
 // product keys cross the database boundary. Never fetch erased text.
+// Drive both unique lookups from refs. With fresh imports and stale statistics,
+// an unrestricted join can rescan every tenant revision once per reference.
 async function* observations(db: Db, tenant: string, source: string) {
   await db.query(
     `declare ledger_refs no scroll cursor for
@@ -146,10 +148,17 @@ async function* observations(db: Db, tenant: string, source: string) {
            encode(sha256(convert_to(coalesce(r.product_id,''),'UTF8') || decode('00','hex') ||
                   convert_to(coalesce(r.variant_id,''),'UTF8')),'hex') as subject
     from refs f
-    join review r on r.tenant_id=$1 and r.id=f.review_id
-    left join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id
-      and not f.tombstone and r.state<>'erased'
-      and v.n=case when r.state='published' then r.published_revision else r.current_revision end
+    join lateral (
+      select id,state,held_back_as,source,submitted_at,published_rating,product_id,variant_id,
+             case when state='published' then published_revision else current_revision end as revision
+      from review where tenant_id=$1 and id=f.review_id limit 1
+    ) r on true
+    left join lateral (
+      select rating,body,title from review_revision
+      where tenant_id=$1 and review_id=r.id and n=r.revision
+        and not f.tombstone and r.state<>'erased'
+      limit 1
+    ) v on true
     left join lateral (
       select count(*)::int as copies,coalesce(bool_or(shown_on_site),false) as shown,
              coalesce(bool_or(emailed),false) as emailed,min(posted_at) as posted,

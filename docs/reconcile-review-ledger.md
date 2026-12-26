@@ -159,3 +159,15 @@ database reads and matching. They exclude import and fixture setup.
 Throughput counts both source files. Statement counts include transaction
 and tenant setup. CPU and cumulative peak RSS cover the Node worker only.
 These samples do not establish tail latency or production capacity.
+
+On an isolated fixture the test also inspects the read-only PostgreSQL
+cursor with `EXPLAIN ANALYZE` after the three timed runs. `peakVisits`
+estimates the largest number of rows processed by a single plan node,
+including filtered rows and repeated loops. A newly imported tenant can
+have stale statistics. The previous query scanned 2,101 references 2,101
+times and repeated a full tenant revision index scan for each one on a
+fresh PostgreSQL 18 fixture. Looking up the unique review and selected
+revision from each reference reduced the largest observed count from
+4,414,201 to 2,101. The synthetic check allows fewer than eight times the
+fixture size to accommodate plan variation while detecting full rescans.
+It skips shared databases, where other tenants can affect scan counts.
