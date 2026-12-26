@@ -13,6 +13,7 @@ import { isSafeKey } from "../../../src/domain/safe-key.ts";
 import { hasNarrowSample } from "../../../src/domain/fit-thresholds.ts";
 import type {
   FitEvidence,
+  FitLanguage,
   MerchantFitEvidence,
   RecurringFitVariant,
 } from "../../../src/domain/fit-evidence.ts";
@@ -942,7 +943,11 @@ export interface ReviewsAdminClient {
     replyId: string,
     input: { readonly body: string; readonly leadOverride?: boolean },
   ): Promise<AdminReply>;
-  getFitEvidence(productId: string, variantId?: string): Promise<MerchantFitEvidence>;
+  getFitEvidence(
+    productId: string,
+    variantId?: string,
+    language?: FitLanguage,
+  ): Promise<MerchantFitEvidence>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -2287,7 +2292,7 @@ const isRecurringVariant = shape<RecurringFitVariant>({
 });
 const isFitEvidenceShape = shape<MerchantFitEvidence>({
   topic: (x) => x === "width",
-  language: (x) => x === "en",
+  language: oneOf("en", "es"),
   current: isFitWindow,
   previous: isFitWindow,
   status: oneOf("mixed", "mentions", "insufficient"),
@@ -2296,9 +2301,10 @@ const isFitEvidenceShape = shape<MerchantFitEvidence>({
   recurringVariants: optional(arrayOf(isRecurringVariant)),
   fallback: (x) => x === null || x === "read_reviews",
 });
-function isFitEvidence(value: unknown): boolean {
+function isFitEvidence(value: unknown, language: FitLanguage): boolean {
   if (!isFitEvidenceShape(value)) return false;
   const report = value as MerchantFitEvidence;
+  if (report.language !== language) return false;
   const rows = report.recurringVariants;
   if (!rows?.length) return true;
   if (
@@ -3071,11 +3077,11 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         ),
         (reply) => [reply.reviewId],
       ),
-    getFitEvidence: (productId, variantId) =>
+    getFitEvidence: (productId, variantId, language = "en") =>
       call(
         "GET",
-        `/v1/admin/ai/products/${seg(productId)}/fit-evidence${query({ variantId })}`,
-        isFitEvidence,
+        `/v1/admin/ai/products/${seg(productId)}/fit-evidence${query({ variantId, language: language === "en" ? undefined : language })}`,
+        (value) => isFitEvidence(value, language),
       ),
     listQaQueue: (options) =>
       call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),

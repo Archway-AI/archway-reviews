@@ -7117,7 +7117,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);
     },
-    async getFitEvidence() {
+    async getFitEvidence(_productId, _variantId, language = "en") {
       const end = ctx.now().getTime(),
         span = 28 * 86400000;
       const period = (until: number) => ({
@@ -7131,7 +7131,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       });
       return {
         topic: "width",
-        language: "en",
+        language,
         current: period(end),
         previous: period(end - span),
         status: "insufficient",

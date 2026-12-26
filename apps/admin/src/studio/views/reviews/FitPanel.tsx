@@ -1,8 +1,17 @@
 import { Button } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ReviewsAdminClient } from "../../../client.ts";
-import type { MerchantFitEvidence } from "../../../../../../src/domain/fit-evidence.ts";
-import { FIT_MIN_NARROW, FIT_MIN_REVIEWS } from "../../../../../../src/domain/fit-thresholds.ts";
+import { Field, inputClass } from "../../ui.tsx";
+import type {
+  FitLanguage,
+  MerchantFitEvidence,
+} from "../../../../../../src/domain/fit-evidence.ts";
+import {
+  FIT_LIMIT,
+  FIT_MIN_MATCHES,
+  FIT_MIN_NARROW,
+  FIT_MIN_REVIEWS,
+} from "../../../../../../src/domain/fit-thresholds.ts";
 
 export function FitPanel({ client, productId }: { client: ReviewsAdminClient; productId: string }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -10,32 +19,52 @@ export function FitPanel({ client, productId }: { client: ReviewsAdminClient; pr
     client: ReviewsAdminClient;
     productId: string;
     variantId: string | undefined;
-    result: MerchantFitEvidence | "loading" | "error";
+    language: FitLanguage;
+    result: MerchantFitEvidence | "loading" | "error" | null;
   }>();
   useEffect(() => set(undefined), [client, productId]);
   const active = state?.client === client && state.productId === productId ? state : null;
   const result = active?.result;
+  const language = active?.language ?? "en";
   const check = (variantId?: string) => {
     // A scope change removes the button that opened it. Keep keyboard focus in the panel.
     if (active?.variantId !== variantId) heading.current?.focus();
-    const pending = { client, productId, variantId, result: "loading" as const };
+    const pending = { client, productId, variantId, language, result: "loading" as const };
     set(pending);
     const finish = (data: MerchantFitEvidence | "error") =>
       set((current) => (current === pending ? { ...pending, result: data } : current));
-    const request = variantId
-      ? client.getFitEvidence(productId, variantId)
-      : client.getFitEvidence(productId);
-    void request.then(finish, () => finish("error"));
+    void client.getFitEvidence(productId, variantId, language).then(finish, () => finish("error"));
   };
   return (
     <section
       aria-label="Product fit"
       className="space-y-2 rounded-ds-md border border-ds-line p-3 text-sm"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 ref={heading} tabIndex={-1} className="font-semibold tracking-[-0.025em]">
-          Does this {active?.variantId ? "variant" : "product"} run narrow?
-        </h3>
+      <h3 ref={heading} tabIndex={-1} className="font-semibold tracking-[-0.025em]">
+        Does this {active?.variantId ? "variant" : "product"} run narrow?
+      </h3>
+      <div className="flex flex-wrap items-end gap-2">
+        <Field label="Review language">
+          {(id) => (
+            <select
+              id={id}
+              className={inputClass}
+              value={language}
+              onChange={(event) =>
+                set({
+                  client,
+                  productId,
+                  variantId: active?.variantId,
+                  language: event.currentTarget.value === "es" ? "es" : "en",
+                  result: null,
+                })
+              }
+            >
+              <option value="en">English</option>
+              <option value="es">Spanish</option>
+            </select>
+          )}
+        </Field>
         <Button
           variant="secondary"
           size="sm"
@@ -83,12 +112,18 @@ export function FitPanel({ client, productId }: { client: ReviewsAdminClient; pr
             </p>
           )}
           <p className="text-xs text-ds-muted">
-            Two consecutive 28-day periods. English phrases in published reviews{" "}
+            Two consecutive 28-day periods. {result.language === "es" ? "Spanish" : "English"}{" "}
+            phrases in published reviews{" "}
             {active.variantId ? "for this variant" : "across all variants"}. Star ratings do not
             affect the counts.{" "}
+            {result.language === "es"
+              ? "Only reviews tagged Spanish are sampled. A sentence about another topic can exclude the whole review from the width counts. "
+              : "The sample includes reviews with no language tag. "}
             {result.current.truncated || result.previous.truncated
-              ? "Only the latest 500 reviews per period are included. Recurrence is unavailable for partial samples."
-              : ""}
+              ? `Only the latest ${FIT_LIMIT} reviews per period are included. Partial samples cannot show change or recurrence.`
+              : result.narrowShareChangePoints === null
+                ? `To compare periods, each needs at least ${FIT_MIN_REVIEWS} reviews with ${FIT_MIN_MATCHES} or more mentioning width.`
+                : ""}
           </p>
           {!active.variantId && result.recurringVariants && result.recurringVariants.length > 0 && (
             <div className="space-y-2">
@@ -137,7 +172,7 @@ export function FitPanel({ client, productId }: { client: ReviewsAdminClient; pr
                     className="my-2 border-l-2 border-ds-line pl-2 wrap-anywhere"
                     key={c.reviewId + c.signal}
                   >
-                    “{c.quote}”
+                    <span lang={result.language}>“{c.quote}”</span>
                     <footer className="break-all text-xs text-ds-muted">
                       {c.signal} · {c.reviewId} · revision {c.revision}
                     </footer>

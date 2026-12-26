@@ -9,9 +9,9 @@ GET /v1/admin/ai/products/{productId}/fit-evidence?language=es&variantId=azul
 
 The read-only MCP tool `reviews_fit_evidence` accepts `{"productId":"boots","language":"es","variantId":"azul"}`. It returns untrusted review text. Only the merchant product report can include recurring variants.
 
-The response identifies the selected language. Omitting the parameter or choosing `en` keeps the English sample, which includes untagged rows. Spanish uses only reviews stored as `es`. The submission path normalizes regional tags such as `es-MX` to `es`. The query accepts only `en` and `es` and rejects repeated parameters. Studio still requests English.
+The response identifies the selected language. Omitting the parameter or choosing `en` keeps the English sample, which includes untagged rows. Spanish uses only reviews stored as `es`. The submission path normalizes regional tags such as `es-MX` to `es`. The query accepts only `en` and `es` and rejects repeated parameters. In Studio, open a product review and choose **Review language → Spanish** in the product fit panel. Press **Check published reviews**. Switching languages clears the evidence and keeps the selected variant. It sends no request until you check again or return to all variants. Product or store changes reset the panel to English. The panel ignores late results, rejects a response in a different language and marks each quoted excerpt with its original language for screen readers.
 
-PostgreSQL applies language, tenant, publication, product, time and optional variant filters before selecting the newest 500 reviews in each consecutive 28-day period. Both periods share a snapshot. Reads bypass caches, so erasure removes the review from the next sample. With fewer than three current matched reviews the response suggests reading reviews. Comparisons require two complete periods with at least ten sampled reviews each.
+PostgreSQL applies language, tenant, publication, product, time and optional variant filters before selecting the newest 500 reviews in each consecutive 28-day period. Both periods share a snapshot. Reads bypass caches, so erasure removes the review from the next sample. With fewer than three current matched reviews the response suggests reading reviews. A change in share requires two complete periods with at least ten sampled reviews and three reviews mentioning width in each. Recurring narrow fit also requires three narrow mentions in each period.
 
 ## What the rules can support
 
@@ -26,8 +26,12 @@ Use the repository Node version and a disposable PostgreSQL 18 instance for the 
 ```sh
 pnpm test --maxWorkers=1 test/domain/fit-spanish.test.ts test/service/fit-spanish.test.ts test/api/wave4-integration.test.ts
 node scripts/fit-evidence-benchmark.ts
+pnpm --dir apps/admin test --maxWorkers=1 test/fit-variants.test.tsx test/review-migration.test.tsx
+node scripts/check-fit-variants.mjs
 for run in 1 2 3 4 5; do node scripts/fit-spanish-benchmark.ts; done
 ```
+
+The Studio browser check uses a local fixture and requires Chromium and `playwright-core` on the Node module path. It checks six screen and theme combinations. Each language gets a product read, variant read, variant refresh and return to the product. The times include keyboard input and browser automation. They do not estimate production latency. The `fonts` array records which fonts loaded. Use `--serve` with `?show=es` to inspect the Spanish result.
 
 The previous English matcher run directly on the [44 development labels](../test/support/fit-spanish-labels.ts) missed all 17 expected Spanish statements and accepted one English example. The Spanish matcher returned all 17 exact excerpts and abstained on the other 27. The unchanged English benchmark matched 51 of 51 labels and all 21 additional reviews. These fixtures describe development coverage. They do not estimate production accuracy.
 

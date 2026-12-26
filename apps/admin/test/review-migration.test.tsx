@@ -424,7 +424,7 @@ it("fetches evidence on demand, abstains on sparse data and clears it on product
   expect(load).not.toHaveBeenCalled();
   click(byText(view.container, "button", "Check published reviews"));
   await settle();
-  expect(load).toHaveBeenCalledWith("boots");
+  expect(load).toHaveBeenCalledWith("boots", undefined, "en");
   expect(view.container.textContent).toContain("Too few");
   view.rerender(<FitPanel client={client} productId="socks" />);
   expect(view.container.textContent).not.toContain("Too few");

@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { createReviewsAdminClient } from "../src/client.ts";
 import { FitPanel } from "../src/studio/views/reviews/FitPanel.tsx";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
-import { byText, click, deferred, mount, settle } from "./dom-harness.tsx";
+import { byText, click, deferred, mount, selectValue, settle } from "./dom-harness.tsx";
 
 const variantId = "gid://shopify/ProductVariant/123";
 const counts = { sampled: 10, narrow: 3 };
@@ -43,10 +43,10 @@ it("loads the chosen variant afresh and ignores a late response after returning 
     expect(view.container.textContent).toContain("Reviewers describe different fits.");
     expect(view.container.textContent).toContain(variantId);
     press("View variant evidence");
-    expect(get).toHaveBeenLastCalledWith("boots", variantId);
+    expect(get).toHaveBeenLastCalledWith("boots", variantId, "en");
     press("All variants");
     await settle();
-    expect(get).toHaveBeenLastCalledWith("boots");
+    expect(get).toHaveBeenLastCalledWith("boots", undefined, "en");
     late.resolve(product);
     await settle();
     expect(view.container.textContent).toContain("Too few");
@@ -104,5 +104,97 @@ it("accepts the optional variant breakdown and rejects malformed or undersized r
     await expect(client.getFitEvidence("boots")).rejects.toMatchObject({
       code: "invalid_response",
     });
+  }
+});
+
+it("requires the requested language and preserves the encoded variant when reading Spanish", async () => {
+  const product = await productEvidence();
+  const spanish = { ...product, language: "es" as const };
+  const fetchImpl = vi.fn(async (_url: RequestInfo | URL) => Response.json(spanish));
+  const client = createReviewsAdminClient({ baseUrl: "https://admin.example.com", fetchImpl });
+  await expect(client.getFitEvidence("boots")).rejects.toMatchObject({ code: "invalid_response" });
+  expect(fetchImpl.mock.calls[0]?.[0]).toBe(
+    "https://admin.example.com/v1/admin/ai/products/boots/fit-evidence",
+  );
+  expect(await client.getFitEvidence("boots", variantId, "es")).toEqual(spanish);
+  expect(fetchImpl.mock.calls[1]?.[0]).toBe(
+    "https://admin.example.com/v1/admin/ai/products/boots/fit-evidence?variantId=gid%3A%2F%2Fshopify%2FProductVariant%2F123&language=es",
+  );
+  fetchImpl.mockResolvedValueOnce(Response.json(product));
+  await expect(client.getFitEvidence("boots", undefined, "es")).rejects.toMatchObject({
+    code: "invalid_response",
+  });
+});
+
+it("waits for an explicit check after a language change and ignores late results in either language", async () => {
+  const client = createSampleReviewsAdminClient();
+  const product = await productEvidence();
+  const late = deferred<typeof product>();
+  const get = vi.spyOn(client, "getFitEvidence").mockImplementationOnce(() => late.promise);
+  const view = mount(<FitPanel client={client} productId="boots" />);
+  try {
+    const language = view.container.querySelector("select")!;
+    const press = () => click(byText(view.container, "button", "Check published reviews"));
+    expect(language.value).toBe("en");
+    press();
+    selectValue(language, "es");
+    expect(get).toHaveBeenCalledTimes(1);
+    press();
+    await settle();
+    expect(get).toHaveBeenLastCalledWith("boots", undefined, "es");
+    expect(view.container.textContent).toContain("Spanish phrases");
+    expect(view.container.textContent).toContain("Only reviews tagged Spanish");
+    expect(view.container.textContent).not.toContain("percentage points");
+    expect(view.container.textContent).toContain("10 reviews with 3 or more mentioning width");
+    expect(view.container.textContent).toContain("Too few");
+    late.resolve(product);
+    await settle();
+    expect(view.container.textContent).not.toContain(variantId);
+    selectValue(language, "en");
+    expect(view.container.textContent).not.toContain("Too few");
+    expect(get).toHaveBeenCalledTimes(2);
+
+    const delayed = deferred<typeof product>();
+    get.mockImplementationOnce(() => delayed.promise);
+    selectValue(language, "es");
+    press();
+    view.rerender(<FitPanel client={client} productId="socks" />);
+    expect(language.value).toBe("en");
+    press();
+    await settle();
+    delayed.resolve({ ...product, language: "es" });
+    await settle();
+    expect(view.container.textContent).toContain("English phrases");
+    expect(view.container.textContent).not.toContain(variantId);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps the variant selected when checking a different language", async () => {
+  const client = createSampleReviewsAdminClient();
+  const product = await productEvidence();
+  const get = vi.spyOn(client, "getFitEvidence").mockResolvedValueOnce(product);
+  const view = mount(<FitPanel client={client} productId="boots" />);
+  try {
+    const press = (name: string) => click(byText(view.container, "button", name));
+    press("Check published reviews");
+    await settle();
+    press("View variant evidence");
+    await settle();
+    selectValue(view.container.querySelector("select")!, "es");
+    expect(view.container.textContent).toContain(variantId);
+    expect(get).toHaveBeenCalledTimes(2);
+    press("Check published reviews");
+    await settle();
+    expect(get).toHaveBeenLastCalledWith("boots", variantId, "es");
+    expect(view.container.textContent).toContain(
+      "Spanish phrases in published reviews for this variant",
+    );
+    press("All variants");
+    await settle();
+    expect(get).toHaveBeenLastCalledWith("boots", undefined, "es");
+  } finally {
+    view.unmount();
   }
 });

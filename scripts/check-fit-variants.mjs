@@ -13,21 +13,28 @@ const admin = createRequire(new URL("../apps/admin/package.json", import.meta.ur
 const { createServer } = await import(admin.resolve("vite"));
 const variantId = "gid://shopify/ProductVariant/100";
 const end = Date.parse("2026-10-28T00:00:00Z");
-const sample = (period, narrow) =>
-  Array.from({ length: 12 }, (_, i) => ({
-    id: period + "-" + i,
-    revision: 1,
-    variantId: i < 10 ? variantId : "other",
-    body: i < narrow ? "Runs narrow." : "The width was perfect.",
-  }));
-const recent = sample("recent", 4),
-  previous = sample("previous", 3);
 const variant = (row) => row.variantId === variantId;
-const product = merchantFitReport(recent, previous, end);
-const focused = compareFit(
-  fitWindow(recent.filter(variant), end),
-  fitWindow(previous.filter(variant), end - FIT_PERIOD),
-);
+function reports(language, narrowText, standardText, count) {
+  const sample = (period, narrow) =>
+    Array.from({ length: 12 }, (_, i) => ({
+      id: period + "-" + i,
+      revision: 1,
+      variantId: i < 10 ? variantId : "other",
+      body: i < narrow ? narrowText : standardText,
+    }));
+  const recent = sample("recent", count);
+  const previous = sample("previous", count - 1);
+  return {
+    product: merchantFitReport(recent, previous, end, language),
+    focused: compareFit(
+      fitWindow(recent.filter(variant), end, language),
+      fitWindow(previous.filter(variant), end - FIT_PERIOD, language),
+      language,
+    ),
+  };
+}
+const english = reports("en", "Runs narrow.", "The width was perfect.", 4);
+const spanish = reports("es", "La puntera es muy estrecha.", "El ancho es normal.", 5);
 
 const html = `<!doctype html>
 <html lang="en" data-ds-theme="archway" data-ds-surface="app" data-ds-preset="teal">
@@ -47,7 +54,15 @@ const html = `<!doctype html>
  const client = createReviewsAdminClient({baseUrl:location.origin});
  const root = createRoot(document.querySelector("#root"));
  flushSync(()=>root.render(createElement(FitPanel,{client,productId:"boots"})));
- if(location.search==="?show") document.querySelector("button").click();
+ const params = new URLSearchParams(location.search);
+ if(params.has("show")) {
+   if(params.get("show")==="es"){
+     const selector = document.querySelector("select");
+     selector.value="es";
+     flushSync(()=>selector.dispatchEvent(new Event("change", {bubbles:true})));
+   }
+   document.querySelector("button").click();
+ }
 </script></html>`;
 const app = await createServer({
   root: fileURLToPath(new URL("../apps/admin/", import.meta.url)),
@@ -69,6 +84,9 @@ const app = await createServer({
           if (url.pathname === "/v1/admin/ai/products/boots/fit-evidence" && req.method === "GET") {
             const id = url.searchParams.get("variantId");
             if (id !== null && id !== variantId) return res.writeHead(404).end();
+            const language = url.searchParams.get("language");
+            if (language !== null && language !== "es") return res.writeHead(400).end();
+            const { focused, product } = language === "es" ? spanish : english;
             res.setHeader("Content-Type", "application/json");
             return res.end(JSON.stringify(id ? focused : product));
           }
@@ -109,40 +127,87 @@ try {
         const checkLayout = async () => {
           assert(
             await page.evaluate(() =>
-              [...document.querySelectorAll("section,li,button,blockquote")].every(
+              [...document.querySelectorAll("section,li,button,blockquote,select")].every(
                 (el) => el.scrollWidth <= el.clientWidth + 1,
               ),
             ),
           );
         };
-        await press("Check published reviews");
-        await page.getByText("4 of 12 recent reviews", { exact: false }).waitFor();
+        const selector = page.getByRole("combobox", { name: "Review language" });
+        const checks = [];
+        page.on("request", (r) => {
+          const path = new URL(r.url());
+          if (path.pathname.endsWith("/fit-evidence")) checks.push(path.searchParams.toString());
+        });
         await page.evaluate(() => document.fonts.ready);
         assert.equal(await page.locator("html").getAttribute("data-ds-mode"), colorScheme);
-        await checkLayout();
-        await press("View variant evidence for " + variantId);
-        await page.getByText("4 of 10 recent reviews", { exact: false }).waitFor();
-        assert.equal(await page.locator("h3:focus").count(), 1);
-        await page.keyboard.press("Tab");
-        await page.keyboard.press("Tab");
-        assert.equal(await page.locator("button:focus").textContent(), "All variants");
-        const refreshed = page.waitForResponse(
-          (response) => new URL(response.url()).searchParams.get("variantId") === variantId,
-        );
-        await press("Refresh evidence");
-        assert.equal((await refreshed).status(), 200);
-        await page.getByText("Reviewers describe different fits.").waitFor();
-        for (const summary of await page.locator("summary").all()) {
-          await summary.focus();
-          await page.keyboard.press("Enter");
+        const results = [];
+        for (const [language, count] of [
+          ["en", 4],
+          ["es", 5],
+        ]) {
+          if (language === "es") {
+            await page.keyboard.press("Tab");
+            assert.equal(await selector.evaluate((node) => node === document.activeElement), true);
+            await page.keyboard.press("s");
+            assert.equal(await selector.inputValue(), "es");
+            assert.equal(await page.locator("summary").count(), 0);
+          }
+          assert.equal(await selector.inputValue(), language);
+          const start = performance.now();
+          await press("Check published reviews");
+          await page.getByText(count + " of 12 recent reviews", { exact: false }).waitFor();
+          const productMs = performance.now() - start;
+          await checkLayout();
+          const open = performance.now();
+          await press("View variant evidence for " + variantId);
+          await page.getByText(count + " of 10 recent reviews", { exact: false }).waitFor();
+          const variantMs = performance.now() - open;
+          assert.equal(await page.locator("h3:focus").count(), 1);
+          await page.keyboard.press("Tab");
+          assert.equal(await selector.evaluate((node) => node === document.activeElement), true);
+          await page.keyboard.press("Tab");
+          await page.keyboard.press("Tab");
+          assert.equal(await page.locator("button:focus").textContent(), "All variants");
+          const refreshed = page.waitForResponse(
+            (response) => new URL(response.url()).searchParams.get("variantId") === variantId,
+          );
+          await press("Refresh evidence");
+          assert.equal((await refreshed).status(), 200);
+          await page.getByText("Reviewers describe different fits.").waitFor();
+          for (const summary of await page.locator("summary").all()) {
+            await summary.focus();
+            await page.keyboard.press("Enter");
+          }
+          const quotes = page.locator("blockquote:visible span[lang=" + language + "]");
+          assert.equal(await quotes.count(), 12);
+          const quote = language === "es" ? "La puntera es muy estrecha." : "Runs narrow.";
+          assert((await quotes.allTextContents()).includes("“" + quote + "”"));
+          await checkLayout();
+          await press("All variants");
+          await page.getByText(count + " of 12 recent reviews", { exact: false }).waitFor();
+          assert.equal(await page.locator("h3:focus").count(), 1);
+          results.push({ language, productMs, variantMs });
         }
-        assert.equal(await page.locator("blockquote:visible").count(), 12);
-        await checkLayout();
-        await press("All variants");
-        await page.getByText("4 of 12 recent reviews", { exact: false }).waitFor();
-        assert.equal(await page.locator("h3:focus").count(), 1);
+        const focusedQuery = new URLSearchParams({ variantId }).toString();
+        assert.deepEqual(checks, [
+          "",
+          focusedQuery,
+          focusedQuery,
+          "",
+          "language=es",
+          focusedQuery + "&language=es",
+          focusedQuery + "&language=es",
+          "language=es",
+        ]);
+        await page.evaluate(() => document.fonts.ready);
+        const fonts = await page.evaluate(() =>
+          [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family),
+        );
         assert.deepEqual(errors, []);
-        console.log(JSON.stringify({ width, colorScheme, keyboard: true, excerpts: 12 }));
+        console.log(
+          JSON.stringify({ width, colorScheme, keyboard: true, excerpts: 12, results, fonts }),
+        );
         await page.close();
       }
     }
