@@ -27,6 +27,16 @@ function compare(args: string[], code: number) {
     timeout: 10000,
   });
   expect(result.status, result.stderr).toBe(code);
+  if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1") {
+    const rust = spawnSync("tools/reviews-ratings/target/release/reviews-ratings", args, {
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    expect(rust.error).toBeUndefined();
+    expect(rust.status).toBe(code);
+    expect(rust.stdout).toBe(result.stdout);
+    expect(rust.stderr).toBe(result.stderr);
+  }
   if (code === 2) {
     expect(result.stdout).toBe("");
     expect(result.stderr).not.toContain(dir);
@@ -73,4 +83,33 @@ it("rejects invalid inventory, overlap and incomplete arguments before printing 
     [a, a, "--inventory", catalog, "--source-part", file("late", [])],
   ])
     compare(args, 2);
+});
+
+it("checks every bucket and refuses malformed rows, including at the end of a file", () => {
+  const changed = file("counts", [{ ...row, stars: [0, 2, 0, 0, 0] }]);
+  expect(compare([a, changed], 1)).toMatchObject({
+    matched: false,
+    differences: [{ subject: "product/42", reason: "rating_delta", byStar: [-1, 2, -1, 0, 0] }],
+  });
+  const max = file("max", [
+    { ...row, id: "a".repeat(128), stars: [Number.MAX_SAFE_INTEGER, 0, 0, 0, 0] },
+  ]);
+  compare([max, max], 0);
+  for (const bad of [
+    group,
+    [row.scope, row.id, row.stars],
+    { ...row, id: "" },
+    { ...row, id: "a".repeat(129) },
+    { ...row, id: "a b" },
+    { ...row, scope: "other" },
+    { ...row, extra: null },
+    { ...row, stars: [0, 1, 2, 3, 1.5] },
+    { ...row, stars: [0, 1, 2, 3, "4"] },
+    { ...row, stars: [0, 1, 2, 3, Number.MAX_SAFE_INTEGER + 1] },
+  ])
+    compare([a, file("invalid", [group, bad])], 2);
+  const invalid = join(dir, "trailing");
+  writeFileSync(invalid, JSON.stringify([row]) + "[]");
+  compare([a, invalid], 2);
+  compare([a, join(dir, "missing")], 2);
 });
