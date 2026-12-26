@@ -15,14 +15,15 @@ import {
 } from "../../src/store/decided-reviews.ts";
 import { seedDecidedReviews, seedTable } from "../support/decided-reviews-fixture.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld, type World } from "../support/world.ts";
+import { createWorld, lead, type World } from "../support/world.ts";
 
 const REVIEWS = 10_000;
 
 interface PlanNode {
   readonly "Node Type": string;
   readonly "Relation Name"?: string;
-  readonly "Index Name"?: string;
+  readonly "Shared Hit Blocks": number;
+  readonly "Shared Read Blocks": number;
   readonly "Actual Rows": number;
   readonly "Actual Loops": number;
   readonly Plans?: readonly PlanNode[];
@@ -249,12 +250,12 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     await w.close();
   });
 
-  async function explainPage(filter: DecidedReviewFilter): Promise<Explained[]> {
+  async function explainPage(filter: DecidedReviewFilter, store = tenantId): Promise<Explained[]> {
     const explained: Explained[] = [];
     const client = await appPool.connect();
     try {
       await client.query("set statement_timeout = '600s'");
-      await client.query("select set_config('app.tenant_id', $1, false)", [tenantId]);
+      await client.query("select set_config('app.tenant_id', $1, false)", [store]);
       const listed = await decidedReviewPage(
         {
           async query(text: string, values?: unknown[]) {
@@ -266,11 +267,11 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
             return (await client.query(text, values)) as never;
           },
         } as Parameters<typeof decidedReviewPage>[0],
-        tenantId,
+        store,
         filter,
       );
       // Under FORCE RLS a missing tenant setting would read nothing and still plan cleanly.
-      expect(listed.total).toBe((await decidedReviewPage(w.pool, tenantId, filter)).total);
+      expect(listed.total).toBe((await decidedReviewPage(w.pool, store, filter)).total);
     } finally {
       client.release();
     }
@@ -378,11 +379,52 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
 
   it("avoids probing a revert target for every ordinary decision in the inbox count", async () => {
     const [count] = await explainPage(page);
-    const probes = executedNodes(count!.plan)
-      .filter((node) => node["Index Name"] === "decision_reverts_decision")
+    const visits = executedNodes(count!.plan)
+      .filter((node) => node["Relation Name"] === "decision")
       .reduce((n, node) => n + node["Actual Loops"], 0);
-    // Three of twenty histories have reverts. A single set lookup is also fine.
-    expect(probes).toBeLessThan(REVIEWS / 2);
+    // Allow one decision probe per review plus extra work for the three
+    // histories in twenty with reversals. The old plan made 18,000 probes.
+    expect(visits).toBeLessThan(REVIEWS * 1.5);
+  });
+
+  it("keeps only effective decisions for a small store alongside reversal-heavy neighbors", async () => {
+    const { id } = await w.tenant();
+    await seedDecidedReviews(w.pool, id, w.clock.now(), 20);
+    const table = seedTable(id);
+    // Simulate historical state with a decision that was fully reverted.
+    await w.pool.query(
+      `update review set state='rejected' where tenant_id=$1 and id=(select id from ${table} where g=18)`,
+      [id],
+    );
+    const { rows } = await w.pool.query<{ id: string }>(`select id from ${table} where g=10`);
+    const target = rows[0]!.id;
+    const unpublish = await w.decide(
+      id,
+      target,
+      { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "Body" } },
+      lead,
+      "repeat-unpublish",
+    );
+    await w.decide(
+      id,
+      target,
+      { action: "revert", decisionId: unpublish.id },
+      lead,
+      "repeat-revert",
+    );
+    const expected = await expectedPage(w.pool, id, page);
+    expect(expected.total).toBe(17);
+    expect(expected.items.filter((r) => r.id === target)).toHaveLength(1);
+    await withRepeatableReadTenantTransaction(appPool, id, async (db) => {
+      expect(await decidedReviewPage(db, id, page)).toEqual(expected);
+    });
+    const [count] = await explainPage(page, id);
+    const blocks = count!.plan["Shared Hit Blocks"] + count!.plan["Shared Read Blocks"];
+    if (process.env.REVIEWS_INBOX_MIXED_BASELINE)
+      console.info(
+        JSON.stringify({ smallStore: 20, neighbors: REVIEWS * 5, blocks, ms: count!.executionMs }),
+      );
+    expect(blocks).toBeLessThan(REVIEWS / 10);
   });
 
   it("reads revisions only of the listed reviews for the default first page", async () => {
