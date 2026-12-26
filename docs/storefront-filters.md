@@ -36,9 +36,12 @@ repo-run pnpm build:widgets --check
 repo-run pnpm --filter @archwayai/reviews-widgets typecheck
 repo-run pnpm exec vitest run --maxWorkers=2 packages/reviews-widgets/test test/domain/theme-widget-i18n.test.ts test/domain/widgets-w1a-theme.test.ts test/domain/theme-check-static.test.ts test/domain/w0c-widgets-theme.test.ts test/api/w1b-public-filters.test.ts
 repo-run node packages/reviews-widgets/scripts/verify-filters.mjs
+repo-run node packages/reviews-widgets/scripts/verify-sort-layout.mjs
 ```
 
-An optional output directory argument captures three screenshots. The script prints JSON lines with the browser version and raw timings. It intercepts every request, uses two synthetic reviews and checks the generated storefront scripts against the server query parser. It exercises keyboard selection, removal, reset, focus, RTL layout, the painted star fill bounds and stable structured data. After the timing samples it checks the localized search hint, tabs from the variant picker to the sort menu, and verifies both highest-first and lowest-first ordering against the two reviews. It fails the first report form download and verifies that a deliberate retry opens the form. No review or report is sent.
+The sort layout script loads the all-reviews widget in each of the 20 theme locales at 320 px with 16 px page margins and 24 px inherited text. It checks the page width, the select bounds and the writing direction. Native picker menus and screen reader output still need device testing.
+
+The filter script accepts an optional output directory for three screenshots. The script prints JSON lines with the browser version and raw timings. It intercepts every request, uses two synthetic reviews and checks the generated storefront scripts against the server query parser. It exercises keyboard selection, removal, reset, focus, RTL layout, the painted star fill bounds and stable structured data. After the timing samples it checks the localized search hint, tabs from the variant picker to the sort menu, and verifies both highest-first and lowest-first ordering against the two reviews. It fails the first report form download and verifies that a deliberate retry opens the form. No review or report is sent.
 
 For each viewport the script alternates variants ten times to warm up, then records 100 changes. Times below are milliseconds from dispatch to the matching DOM update, including Playwright interception. Each run issued one list request per change. These local numbers exclude actual network, database and paint time.
 
