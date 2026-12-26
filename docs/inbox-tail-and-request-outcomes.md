@@ -1,0 +1,55 @@
+# Inbox latency and request outcomes
+
+These are local synthetic results from 26 December 2026. Keep pilot, production and live comparison gates open. See the [earlier six-to-three statement change](reviews-resumption.md#verification-on-26-december-2026) and [comparison register](reviews-parity.md).
+
+## Inbox
+
+`ae2bc66` changes the search and rating paths. Counting already requires the effective revision. PostgreSQL materializes matching IDs and timestamps for the count and ordered slice in one statement. Only the bounded page of IDs crosses the connection. The remaining statements load those reviews and flags under the same repeatable-read snapshot. The default list still avoids revisions in its count. Publication of a replacement revision between selection and hydration affects the next read.
+
+On 10,000 reviews with 8,500 effective decisions, the production role visited 8,500 revision rows to count and 8,525 to load a 25-row filtered page before the change. Afterward it visited 8,500 and 25. The [plan test](../test/store/decided-reviews-perf.test.ts) checks both terms, result equality and the empty page beyond the last result. The [race test](../test/service/r1-decided-flags-and-qa-all.test.ts) publishes an edit on a separate connection. Blanket membership and alternate decision counts failed the dense-store scan check or increased median time despite fewer buffer hits. They are excluded.
+
+### Mixed reads and edits
+
+The [harness](../test/store/inbox-mixed.test.ts) compares against `278f790b7e65b95eabeb02c6fcd73d33d9fed8a6`. It imports code from a trusted checkout. Use a disposable local PostgreSQL 18 instance and the workspace's frozen dependencies.
+
+```sh
+unset TEST_DATABASE_URL
+export REVIEWS_INBOX_MIXED_BASELINE=/path/to/trusted/278f790
+pnpm test --maxWorkers=1 --silent=false test/store/inbox-mixed.test.ts \
+  test/store/decided-reviews-perf.test.ts test/service/r1-decided-flags-and-qa-all.test.ts
+```
+
+Two tenants have 10,000 and 40,000 reviews. Six concurrent reads rotate their launch order across two pool clients. Each batch also writes one private note over a separate connection. Three warmup pairs precede 125 measured pairs per workload, alternating which version goes first. All 1,500 measured reads agreed across versions and used three page statements, in addition to transaction control, tenant setting and status. The writer confirmed all 256 version increments including warmup. The five-pair smoke mode (`REVIEWS_INBOX_MIXED_QUICK=1`) is for integration only.
+
+Times are nearest-rank p50 / p95 / p99 in milliseconds. Entry includes pool wait, BEGIN and setting the tenant. Processing starts after entry and ends after commit. Total includes both. Separate percentiles cannot be added.
+
+| Workload                 | Processing before | Processing after | Total before      | Total after       |
+| ------------------------ | ----------------- | ---------------- | ----------------- | ----------------- |
+| 10k, first 100           | 147 / 296 / 397   | 159 / 306 / 338  | 288 / 938 / 1193  | 248 / 887 / 1118  |
+| 40k, first 100           | 546 / 836 / 1090  | 543 / 947 / 1103 | 682 / 1293 / 1440 | 684 / 1120 / 1345 |
+| 10k, offset 4000         | 240 / 494 / 592   | 258 / 444 / 564  | 415 / 878 / 1072  | 410 / 770 / 943   |
+| 10k, published rating    | 179 / 361 / 454   | 108 / 253 / 311  | 437 / 919 / 1288  | 406 / 904 / 1012  |
+| 10k, text                | 274 / 478 / 565   | 143 / 298 / 392  | 577 / 1038 / 1115 | 317 / 899 / 1118  |
+| 40k, assigned and tagged | 73 / 181 / 225    | 79 / 191 / 248   | 309 / 923 / 1065  | 163 / 875 / 1171  |
+
+The fixture observed 216.14 seconds for the paired batches, 3.74 seconds of Node CPU and 198,768 KiB peak Node RSS. The one-minute host load average ended near 180. Fifty snapshots at batch launch saw no lock waits. They cannot exclude waits later in a request. The peak immediate pool queue reading was six, including connection setup. Text search entry p99 rose from 810 to 913 ms. Its page statement median fell from 118 to 12 ms. The 40k first-page count alone took 442 ms at the candidate median.
+
+**Decision.** Keep the reduction in revision reads. Total search p99 remained flat and team-filter p99 rose. Do not raise pool limits or claim fleet-wide p99 improvement from this comparison. Repeat on a quiet host with a fixed arrival rate, production pool limits and separate wait measurements before changing concurrency. Measure temporary disk use on wider search matches. A long list of IDs in application memory would break the page bound.
+
+## Request reporting
+
+[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) has two independent tables. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. Each CSV contains one aggregate row, the interval and the same counts as its table. No names, addresses, search terms, order IDs or free text are exported.
+
+- **Request schedule** follows the first due time. It excludes undated rows and reminders. Sent, skipped, failed and unconfirmed partition the due orders. Late sends are also in sent. Skipped reflects a recorded exclusion and can include a cancellation that raced delivery.
+- **Request outcomes** follows the first accepted send. A provisional timestamp alone does not qualify. First sends and both sent reminders contribute at most one report of each event per order. Events before their own send or after the cutoff are excluded. Reports may be missing or overlap. One failed attempt and one delivery can belong to the same order.
+- **Published** requires an observed submission and a currently published signed-link product review on that order in the same tenant, submitted since the first send. Multiple products count once. This association cannot establish which message, link or channel caused the review. Edits, erasure and moderation may change a later report.
+
+The [service](../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_COHORT_PROFILE=1 pnpm test --maxWorkers=1 --silent=false \
+  test/store/request-cohort.test.ts test/service/analytics.test.ts
+```
+
+The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. Product, variant, channel and locale drilldowns and full provider reconciliation remain open.
