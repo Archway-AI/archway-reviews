@@ -2,6 +2,8 @@
 
 The product widget starts with all variants and the latest reviews. Shoppers can combine one variant with rating, text search, media, verified purchase, topic and up to six different single-choice buyer answers. A second answer for the same question replaces the first. At six, other questions become unavailable until the shopper removes a selection. The All button clears filters and keeps the sort order. Counts in the rating summary and aggregate JSON-LD continue to describe the whole product.
 
+The product and all-reviews controls distinguish sorting reviews with media first from showing only reviews with media. The theme supplies translated control names, search guidance and sort labels through its existing dictionary. Missing keys use the English defaults. The product search needs at least two characters including a letter or number. Clearing it preserves the selected order. The [rendered check](../packages/reviews-widgets/scripts/verify-filters.mjs) covers English, French and Arabic, including a multiword search and clearing it while sorted. The synthetic search fixture does not measure PostgreSQL relevance or native translation quality.
+
 Signed invitation forms use the current verified order when a new review is submitted. The product gets a variant only when every line for that product identifies the same valid variant. A change to the buyer, eligible line or variant evidence during the write can invalidate the submission. An edit cannot reassign a review to a different variant. Unattributed on-site reviews remain product-only. The selected shopper filter never supplies purchase evidence.
 
 ## Bind a catalog
