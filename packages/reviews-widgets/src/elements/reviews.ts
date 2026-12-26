@@ -8,6 +8,7 @@
 // translations into that locale unless `translate="false"`. AI topic chips filter the list.
 // Engagement beacons (`telemetry="false"` turns them off) go to `POST /v1/:pk/telemetry`.
 
+import { CARD_CSS, QA_CSS, REVIEWS_CSS, SUMMARY_CSS } from "./styles.ts";
 import {
   buildProductQaJsonLd,
   buildProductReviewsJsonLd,
@@ -18,14 +19,14 @@ import {
   type ReviewsTelemetryEventType,
   type WidgetReviewItem,
 } from "../index.ts";
-import { searchable, type ReviewsApi } from "./api.ts";
+import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { SUMMARY_CSS, appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
-import { CARD_CSS, mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
+import { appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
+import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
-import { buildQa, QA_CSS } from "./qa.ts";
+import { buildQa } from "./qa.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
@@ -54,7 +55,7 @@ interface HubState {
   phase: "loading" | "ready" | "error";
   tab: "reviews" | "qa";
   query: ReviewQuery;
-  reviews: Review[];
+  reviews: readonly Review[];
   nextCursor: string | null;
   summary: RatingSummary;
   /** How many reviews the current filters keep, from the last list response. */
@@ -76,7 +77,7 @@ const initial = (): HubState => ({
   query: DEFAULT_QUERY,
   reviews: [],
   nextCursor: null,
-  summary: { count: 0, average: null, histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 } },
+  summary: parseSummary(null),
   filteredCount: null,
   config: DEFAULT_DISPLAY,
   list: "idle",
@@ -98,43 +99,6 @@ const isFiltered = (q: ReviewQuery): boolean =>
   !!q.topic;
 
 const SEARCH_HINT = "Enter at least 2 characters to search";
-
-const CSS = `
-.ar-hub{display:grid;gap:1.25rem;overflow-wrap:anywhere}
-.ar-hrow,.ar-orow{min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:start}
-.ar-orow:disabled{cursor:default;opacity:.6}
-.ar-hrow:hover,.ar-orow:hover{background:var(--_surface)}
-.ar-hrow[aria-pressed=true],.ar-orow[aria-pressed=true]{border-color:var(--_accent);background:var(--_surface)}
-.ar-orow{display:grid;width:100%;grid-template-columns:minmax(5rem,9rem) 1fr 2.4rem;align-items:center;gap:.6rem}
-.ar-bar,.ar-track{position:relative;display:block;border:1px solid var(--_border)}
-.ar-track{height:8px;border-radius:99px;background:var(--_surface)}
-.ar-orow .ar-bar>span{background:var(--_accent)}
-.ar-pill{display:flex;flex-wrap:wrap;gap:.3rem .8rem;align-items:center;padding:.6rem .9rem;border-radius:var(--_radius);background:var(--_surface);margin:0}
-.ar-card-ai,.ar-attr{display:grid;gap:.6rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-hub h2,.ar-hub h3.ar-h{margin:0;font-size:1.05rem}
-.ar-hub p{margin:0}
-.ar-pills{display:flex;flex-wrap:wrap;gap:.4rem;list-style:none;margin:0;padding:0}
-.ar-pills .ar-badge{background:var(--_surface);border-color:var(--_border);color:var(--_text)}
-.ar-attrs{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
-.ar-scale{display:grid;grid-template-columns:1fr auto;align-items:center;gap:.6rem}
-.ar-track>span{position:absolute;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:var(--_accent);border:2px solid var(--_bg)}
-.ar-strip{display:flex;gap:.5rem;overflow-x:auto;padding-bottom:.3rem;scroll-snap-type:x proximity}
-.ar-strip .ar-thumb{flex:none;width:96px;height:96px;scroll-snap-align:start}
-.ar-tools{display:grid;gap:.6rem}
-.ar-in{width:100%;min-height:40px;padding:.5rem .7rem;border:1px solid var(--_border);border-radius:calc(var(--_radius) - 2px);background:var(--_bg)}
-.ar-hint{font-size:.82rem}
-.ar-hint:empty{position:absolute}
-.ar-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-.ar-row .ar-in{flex:1 1 200px;width:auto;min-width:0}
-.ar-chips{display:flex;flex-wrap:wrap;gap:.4rem;flex:1}
-.ar-chip{display:inline-flex;align-items:center;gap:.35em;min-height:36px;padding:.2rem .8rem;border:1px solid var(--_border);border-radius:99px;background:var(--_bg)}
-.ar-chip[aria-pressed=true],.ar-chip-x{border-color:var(--_accent);background:var(--_surface)}
-.ar-tabs{display:flex;gap:.25rem;border-bottom:1px solid var(--_border);overflow-x:auto}
-.ar-tab{min-height:44px;padding:.4rem 1rem;border:0;border-bottom:3px solid transparent;background:none;font-weight:600;color:var(--_muted);white-space:nowrap}
-.ar-tab[aria-selected=true]{color:var(--_text);border-bottom-color:var(--_accent)}
-.ar-list{display:grid;gap:.8rem}
-[part=load-more]{justify-self:center}
-`;
 
 type Ui = {
   sum: HTMLElement;
@@ -190,7 +154,7 @@ const removable = (label: string, aria: string, k: string, onClick: () => void) 
 export class ArchwayReviews extends ArchwayElement {
   static observedAttributes = ["product-id", "public-key", "api-origin"];
 
-  protected readonly css = CARD_CSS + QA_CSS + SUMMARY_CSS + CSS;
+  protected readonly css = CARD_CSS + QA_CSS + SUMMARY_CSS + REVIEWS_CSS;
   #s: HubState = initial();
   #seq = 0;
   #started = false;
@@ -312,11 +276,7 @@ export class ArchwayReviews extends ArchwayElement {
       this.#s = {
         ...this.#s,
         phase: "ready",
-        reviews: [...page.reviews],
-        nextCursor: page.nextCursor,
-        summary: page.summary,
-        filteredCount: page.filteredCount,
-        config: page.config,
+        ...page,
         aiSummary,
         attributes,
         questions,
@@ -905,7 +865,6 @@ export class ArchwayReviews extends ArchwayElement {
         ...r,
         ...(translation ? { title: translation.title, body: translation.body } : {}),
         language: translation?.from ?? null,
-        media: r.media.map((m) => ({ ...m })),
       }));
       add(
         serializeSafeJsonLd(

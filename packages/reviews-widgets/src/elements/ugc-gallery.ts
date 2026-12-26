@@ -1,6 +1,7 @@
 // <archway-ugc-gallery>: a photo and video wall. Every tile shows stars, the reviewer name and the
 // disclosure badges at all times (never only on hover), and opens the shared lightbox.
 
+import { UGC_GALLERY_CSS } from "./styles.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { authorName, disclosureBadges, moreButton, thumbnailUrl } from "./card.ts";
 import { h, icon, ICONS, stars } from "./dom.ts";
@@ -20,29 +21,6 @@ import type { ReviewsApi } from "./api.ts";
 
 export const UGC_GALLERY_TAG = "archway-ugc-gallery";
 
-const COLUMNS = [2, 3, 4, 5, 6].map((n) => `.ar-ugc[data-c="${n}"]{--n:${n}}`).join("");
-
-// Let the aspect ratio set a minimum size. A long disclosure must be able to grow the tile.
-const CSS = `
-.ar-ugc{--n:4;display:grid;gap:.75rem}
-${COLUMNS}
-@media (max-width:900px){.ar-ugc[data-c="4"],.ar-ugc[data-c="5"],.ar-ugc[data-c="6"]{--n:3}}
-@media (max-width:600px){.ar-ugc[data-c]{--n:2}}
-.ar-h{margin:0;font-size:1.25rem}
-.ar-wall{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:.5rem}
-.ar-masonry{display:block;column-count:var(--n);column-gap:.5rem}
-.ar-tile{position:relative;display:grid;align-items:end;width:100%;padding:0;border:0;border-radius:calc(var(--_radius) - 2px);overflow:hidden;background:var(--_surface);color:#fff;text-align:start}
-.ar-tile:before{content:"";grid-area:1/1;aspect-ratio:var(--ratio,1)}
-.ar-masonry .ar-tile{margin-bottom:.5rem;break-inside:avoid}
-.ar-tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform .2s}
-.ar-tile:hover img{transform:scale(1.04)}
-.ar-play{position:absolute;top:.5rem;right:.5rem;display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--_overlay)}
-.ar-ov{position:relative;display:grid;grid-area:1/1;gap:.2rem;margin-top:5rem;padding:3rem .6rem .5rem;background:linear-gradient(transparent,var(--_overlay) 3rem);font-size:.8rem}
-.ar-who{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ar-ov .ar-badge{background:var(--_bg);color:var(--_text);border-color:var(--_border);line-height:1.3}
-.ar-more{display:flex;justify-content:center}
-`;
-
 export class ArchwayUgcGallery extends ArchwayElement {
   static readonly observedAttributes = [
     "product-id",
@@ -52,7 +30,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
     "layout",
     "heading",
   ];
-  protected readonly css = CSS;
+  protected readonly css = UGC_GALLERY_CSS;
 
   #run = 0;
   #reviews: Review[] = [];

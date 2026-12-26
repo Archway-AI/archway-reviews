@@ -24,36 +24,7 @@ export interface CardOptions {
   readonly actions?: CardActions;
 }
 
-export const CARD_CSS = `
-.ar-card{display:grid;gap:.55rem;padding:1.1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg);min-width:0}
-.ar-card-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35rem .6rem}
-.ar-card-author{font-weight:600}
-.ar-card-date{margin-left:auto;font-size:.8rem;color:var(--_muted)}
-.ar-card-profile{font-size:.8rem;color:var(--_muted);margin:0}
-.ar-card-title{margin:0;font-size:1rem;font-weight:650}
-.ar-card-body{margin:0;white-space:pre-line;overflow-wrap:anywhere}
-.ar-card.ar-compact .ar-card-body{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.ar-card-product{font-size:.8rem;color:var(--_muted)}
-.ar-card-product a{color:inherit}
-.ar-thumbs{display:flex;flex-wrap:wrap;gap:.4rem}
-.ar-thumb{position:relative;width:72px;height:72px;padding:0;border:1px solid var(--_border);border-radius:calc(var(--_radius) - 4px);overflow:hidden;background:var(--_surface)}
-.ar-thumb img{width:100%;height:100%;object-fit:cover;display:block}
-.ar-thumb-play{position:absolute;inset:0;display:grid;place-items:center;color:#fff;background:rgba(0,0,0,.28)}
-.ar-reply{margin:0;padding:.6rem .8rem;border-left:3px solid var(--_accent);background:var(--_surface);border-radius:0 calc(var(--_radius) - 4px) calc(var(--_radius) - 4px) 0;font-size:.92rem}
-.ar-reply strong{display:block;font-size:.8rem}
-.ar-card-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font-size:.82rem;color:var(--_muted)}
-.ar-vote{display:inline-flex;align-items:center;gap:.3rem;min-height:32px;padding:.15rem .6rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg);color:var(--_muted)}
-.ar-vote[aria-pressed=true]{color:var(--_accent);border-color:var(--_accent)}
-.ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
-.ar-link{border:0;background:none;padding:.25rem;color:var(--_muted);text-decoration:underline;font-size:.8rem}
-.ar-report{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;width:100%}
-summary{cursor:pointer;min-height:32px}
-summary .ar-badges{vertical-align:top;max-width:calc(100% - 1.2em)}
-details{flex:auto}
-details p{margin:.4rem 0;font-size:.875rem}
-.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:0 .4rem;font-size:.8rem;color:var(--_muted);margin:0}
-.ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
-`;
+export { CARD_CSS } from "./styles.ts";
 
 const votedReviews = new Map<string, HelpfulVote>();
 
