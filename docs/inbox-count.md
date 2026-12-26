@@ -2,11 +2,65 @@
 
 An unfiltered page must exclude a decided review with no effective review decision. That includes some imports and histories in which all decisions were reverted. Multiple decisions on one review must still count once. Pending edits and their ratings stay out of the page.
 
-The [unfiltered count](../src/store/decided-reviews.ts) first identifies distinct reviews with reversals in this tenant. Only these reviews need a check against each decision's revert target. The others need one review-scope decision that is not a revert. Both probes stop at the first match. This changes only the count. Page selection, byte limits, filtered counts, role, snapshot isolation, three page statements and pool bounds stay the same. The [regressions](../test/store/decided-reviews-perf.test.ts) cover repeated reversals and a historical review whose only decision was undone.
+The [unfiltered count](../src/store/decided-reviews.ts) reads the tenant’s review-scope decisions and subtracts each exact pair of review ID and reverted decision ID. PostgreSQL intersects the surviving review IDs with the tenant’s published, rejected and unpublished reviews. This counts each review once even after repeated changes. Page selection, the decided revision check, byte limits, filtered counts, role, snapshot isolation, three page statements and pool bounds stay the same.
 
-## Reproduce the comparisons
+The lowest review ID in the tenant gives PostgreSQL a starting point in the partial decision index. Looking for the lowest and highest _decided_ IDs made the trial walk a pending-only store twice. The [regressions](../test/store/decided-reviews-perf.test.ts) cover that case, both tenant sizes below, empty results, reversals recorded against another review and a historical review whose only decision was undone.
 
-Use a clean trusted checkout at `a68244a4b035ca4f0c3f3591bb019c7ae5df8358` for the previous three-statement implementation. Install the frozen dependencies for both revisions. Use disposable local PostgreSQL 18. The [earlier study](inbox-tail-and-request-outcomes.md) retains the six-statement comparison at `402ddd3b` in mode `1`.
+## Compare the two three-statement versions
+
+Use a trusted clean checkout of `277b583dfc04facd988da9e4c0b65701eeca2bed` for the baseline. Install frozen dependencies in both checkouts and use disposable local PostgreSQL 18. The backend process sampler requires macOS.
+
+```sh
+unset TEST_DATABASE_URL
+base=/path/to/clean/277b583d
+pnpm test --maxWorkers=1 test/store/decided-reviews-perf.test.ts test/store/decided-reviews-indexes.test.ts
+REVIEWS_INBOX_PROFILE_BASELINE="$base" pnpm test --maxWorkers=1 --silent=false \
+  test/store/inbox-backend-profile.test.ts
+REVIEWS_INBOX_BASELINE="$base" REVIEWS_INBOX_ARRIVALS=sets \
+  pnpm test --maxWorkers=1 --silent=false test/store/inbox-arrivals.test.ts
+REVIEWS_INBOX_MIXED_BASELINE="$base" pnpm test --maxWorkers=1 --silent=false \
+  test/store/inbox-mixed.test.ts
+```
+
+### Backend profile
+
+The Mini compared `277b583d` with `1c196426` under application row security on December 26, 2026. Six paired blocks alternated the order of the two versions. Each block requested the first page with a limit of 25, 30 times in the same transaction and checked every total. The profile compared complete pages before timing. Times show the median of six block averages and their range in milliseconds per read. They exclude transaction setup and commit. CPU is cumulative across 180 reads per version. Block counts include shared hits and reads for the count only.
+
+| Reviews | Previous ms         | Revised ms          | Count blocks    | PostgreSQL CPU ms | Node CPU ms  |
+| ------- | ------------------- | ------------------- | --------------- | ----------------- | ------------ |
+| 20      | 1.46 (1.38–1.52)    | 1.43 (1.29–1.49)    | 88 → 20         | 210 → 210         | 53.6 → 38.8  |
+| 10,000  | 12.52 (10.70–13.12) | 7.57 (6.49–7.89)    | 40,049 → 961    | 2,130 → 1,260     | 101.0 → 97.0 |
+| 40,000  | 39.82 (39.48–41.00) | 23.02 (21.81–23.21) | 160,131 → 3,779 | 7,070 → 4,000     | 87.8 → 72.3  |
+
+The new plans replaced thousands of individual lookups with two scans of decision rows in the 10,000 and 40,000 review fixtures. The 20-review timing ranges overlap. No profiled statement wrote temporary blocks. The shared backend reached 94,832 KiB at block boundaries. That measure includes shared memory and cannot isolate either version’s allocation.
+
+### Scheduled reads and concurrent editing
+
+The [arrival test](../test/store/inbox-arrivals.test.ts) on the same revisions and Node 24.24.0 admitted all 2,160 scheduled reads across four alternating rounds per rate. Both versions returned identical pages. Four shared connections served at most four outstanding reads per store. Each cell compares 120 requests per side, in milliseconds from the scheduled time through commit. The second slowest request sets p99. The 40/s case added a 2 ms timer after each of three page statements.
+
+| Offered reads/s | 10k first p99 | 10k offset 4,000 p99 | 40k first p50 / p95 / p99                     |
+| --------------- | ------------- | -------------------- | --------------------------------------------- |
+| 20              | 19.16 → 10.91 | 30.36 → 23.88        | 41.71 / 44.25 / 46.38 → 29.43 / 34.48 / 35.61 |
+| 40              | 29.41 → 19.69 | 45.72 → 33.17        | 50.16 / 62.39 / 74.67 → 31.89 / 34.65 / 41.39 |
+| 80              | 21.77 → 10.74 | 39.04 → 28.33        | 47.39 / 64.60 / 69.44 → 24.71 / 28.89 / 30.68 |
+
+The actual 40k p99 observations at 80/s spent 64.88 and 27.03 ms respectively in the count. Pool waits were 0.07 and 0.01 ms. The test sampled no lock wait in 1,525 polls. One-minute load ranged from 3.08 to 4.01 at block boundaries. The harness used 1.66 seconds of Node CPU and reached 204,624 KiB peak RSS.
+
+The [mixed run](../test/store/inbox-mixed.test.ts) rotated six tasks through two readers while a third connection edited a private note. All 1,500 measured reads agreed across 125 paired rounds. All 256 edits including warmups incremented the version once. No lock wait appeared in 50 samples. For the 40k first page of 100 reviews, total p50 / p95 / p99 fell from 55.78 / 74.58 / 77.71 to 37.76 / 52.59 / 56.18 ms. The unchanged search query shared the pool. Its median rose from 23.94 to 25.08 ms while p99 fell from 66.57 to 50.90 ms.
+
+### Limits and rollback
+
+The new query processes the tenant’s decision history even when few reviews remain visible. In a separate plan check with 17 visible items and 2,048 erased histories, count block accesses rose from 64 to 69. With 2,048 publish and revert pairs on one pending review, the prior query used 141 blocks and the new query used 149. The neighboring 20-review tenant used fewer blocks in both checks. All result pages matched. These single plan observations measure work only.
+
+Retain pool limits. Measure older stores, large histories, memory, temporary files and sustained writes over the intended network before setting service targets. Polling can miss short waits. The local synthetic results do not establish production p99. To roll back, restore the previous unfiltered count in `src/store/decided-reviews.ts` from `277b583d` and rerun the comparisons. There is no schema or persisted-state change.
+
+## Earlier count comparison
+
+The previous query first identified distinct reviews with reversals in the tenant. Only these reviews needed a check against each decision's revert target. The others needed one review-scope decision that was not a revert. Both probes stopped at the first match.
+
+### Reproduce the earlier comparison
+
+Run these commands from the earlier implementation at `277b583d`. Use a clean trusted checkout at `a68244a4b035ca4f0c3f3591bb019c7ae5df8358` for the previous three-statement implementation. Install the frozen dependencies for both revisions. Use disposable local PostgreSQL 18. The [earlier study](inbox-tail-and-request-outcomes.md) retains the six-statement comparison at `402ddd3b` in mode `1`.
 
 ```sh
 unset TEST_DATABASE_URL
@@ -20,7 +74,7 @@ REVIEWS_INBOX_PROFILE_BASELINE="$base" \
   pnpm test --maxWorkers=1 --silent=false test/store/inbox-backend-profile.test.ts
 ```
 
-## Measurements on 26 December 2026
+### Measurements on 26 December 2026
 
 The Mini used PostgreSQL 18.7, Node 24.24.0 and the application role. Both implementations returned the same pages. A set-based alternative scanned the full decision table for the larger store. The selected query kept the indexed plans in the scale fixtures. The smaller store regression used 96 shared blocks for 20 reviews alongside 50,000 others. The partial revert index starts with the target decision, so very high reversal rates in neighboring stores still need qualification.
 
