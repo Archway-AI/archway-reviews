@@ -237,7 +237,16 @@ describe("renderReviewsWidgetSectionHtml with topics", () => {
       expect(html).toContain(`${mixed}：Runs small，提及 9 次`);
       expect(html).toContain(`${positive}：Great fit，提及 42 次`);
       expect(html).not.toContain("<大>");
-      expect(html).toContain(renderTopicChipsHtml(ordered, "arrived-damaged", locale));
+      expect(html.match(/aria-description=/g)).toHaveLength(1);
+      expect(html).toContain(`aria-description="${empty}"`);
+      const populated = renderReviewsWidgetSectionHtml({
+        ...base,
+        locale,
+        topics: ordered,
+        activeTopic: "arrived-damaged",
+      });
+      expect(populated).toContain(renderTopicChipsHtml(ordered, "arrived-damaged", locale));
+      expect(populated).not.toContain("aria-description=");
       expect(renderTopicChipsHtml(ordered, null, locale)).not.toContain(all);
     },
   );
@@ -255,7 +264,8 @@ describe("renderReviewsWidgetSectionHtml with topics", () => {
       topics,
       activeTopic: "runs-small",
     });
-    expect(html).toContain("No reviews mention this topic yet.");
+    expect(html).toContain('aria-description="No reviews mention this topic yet."');
+    expect(html).toContain('role="status">No reviews mention this topic yet.</p>');
     expect(html).not.toContain("No published reviews yet.");
     expect(html).toContain('data-topic-slug=""');
   });

@@ -558,6 +558,7 @@ export function renderTopicChipsHtml(
   topics: readonly WidgetTopic[],
   activeSlug: string | null,
   localeTag?: string,
+  hasEmptyResult = false,
 ): string {
   if (topics.length === 0) return "";
   const locale = topicLocale(localeTag);
@@ -570,11 +571,14 @@ export function renderTopicChipsHtml(
     const count = safeCount(topic.mentionCount);
     const display = formatWidgetNumber(count, locale);
     const label = escapeHtml(topic.label);
+    // Hydration moves focus back to this chip after rebuilding the list.
+    const description =
+      hasEmptyResult && topic.slug === activeSlug ? ` aria-description="${esc(words.empty)}"` : "";
     const name =
       locale === "en"
         ? `${meaning}: ${topic.label}, ${display} ${count === 1 ? "mention" : "mentions"}`
         : `${meaning}：${topic.label}，提及 ${display} 次`;
-    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}">${glyph} ${label} (${display})</button>`;
+    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}"${description}>${glyph} ${label} (${display})</button>`;
   });
   const all =
     activeSlug !== null
@@ -1274,10 +1278,13 @@ function renderWidgetBodyHtml(
   if (theme?.showMediaStrip && input.display?.showPhotos !== false) {
     parts.push(renderMediaStripHtml(shown));
   }
-  parts.push(renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null, input.locale));
+  const emptyTopic = Boolean(input.activeTopic) && shown.length === 0;
   parts.push(
-    input.activeTopic && shown.length === 0
-      ? `<section class="archway-reviews-list"><p>${esc(TOPIC_LABELS[topicLocale(input.locale)].empty)}</p></section>`
+    renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null, input.locale, emptyTopic),
+  );
+  parts.push(
+    emptyTopic
+      ? `<section class="archway-reviews-list"><p role="status">${esc(TOPIC_LABELS[topicLocale(input.locale)].empty)}</p></section>`
       : renderReviewList(shown, theme?.starStyle ?? null, { ...input.display, ...localeOption }),
   );
   parts.push(sections.qa);

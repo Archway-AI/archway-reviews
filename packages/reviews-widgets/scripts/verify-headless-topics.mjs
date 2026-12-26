@@ -105,6 +105,7 @@ try {
         chips.locator("button").evaluateAll((nodes) => nodes.map((n) => n.dataset.topicSlug));
       assert.deepEqual(await slugs(), ["wear", "fit", "style"]);
       assert.equal(await first.getAttribute("aria-pressed"), "false");
+      assert.equal(await first.getAttribute("aria-description"), null);
       assert.equal(
         await page.evaluate(async () => {
           const { hydrateReviewsWidgets } = await import("/index.ts");
@@ -123,6 +124,8 @@ try {
       await page.getByText(empty, { exact: true }).waitFor();
       assert.deepEqual(await slugs(), ["", "wear", "fit", "style"]);
       assert.equal(await first.getAttribute("aria-pressed"), "true");
+      assert.equal(await first.getAttribute("aria-description"), empty);
+      assert.equal(await page.getByRole("status").textContent(), empty);
       assert.ok(await first.evaluate((el) => document.activeElement === el));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.equal(await chips.locator("a").count(), 0);
@@ -137,6 +140,7 @@ try {
       await page.locator("#review-r").waitFor();
       assert.deepEqual(await slugs(), ["wear", "fit", "style"]);
       assert.equal(await first.getAttribute("aria-pressed"), "false");
+      assert.equal(await first.getAttribute("aria-description"), null);
       assert.ok(await first.evaluate((el) => document.activeElement === el));
       // Measure rendering the three chips and forcing layout, excluding network and hydration.
       const layoutMs = await page.evaluate(
