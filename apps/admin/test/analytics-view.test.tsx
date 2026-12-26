@@ -98,6 +98,7 @@ describe("Analytics", () => {
 
   it("exports only the displayed counts and interval with one denominator", () => {
     const html = render({
+      sinceAt: new Date("2026-11-25T00:00:00Z"),
       requests: { sent: 10, reviewed: 3, previousSent: null },
       requestCohort: {
         delivered: 9,
@@ -112,7 +113,7 @@ describe("Analytics", () => {
     expect(html).toContain(">Orders<");
     expect(html).toContain("30%");
     expect(decodeURIComponent(html.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!)).toContain(
-      "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced\r\n30d,2026-11-24T00:00:00.000Z,2026-12-24T00:00:00.000Z,10,9,0,5,3,1,2\r\n",
+      "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced\r\n30d,2026-11-25T00:00:00.000Z,2026-12-24T00:00:00.000Z,10,9,0,5,3,1,2\r\n",
     );
     expect(render()).not.toContain("Download request outcomes");
   });
@@ -127,6 +128,9 @@ describe("Analytics", () => {
     const sample = await createSampleReviewsAdminClient().getAnalytics("30d");
     response = sample;
     expect(await client.getAnalytics("30d")).toEqual(sample);
+    response = { ...sample, sinceAt: new Date(sample.sinceAt!.getTime() - 86400000) };
+    await expect(client.getAnalytics("30d")).rejects.toThrow();
+    response = sample;
     await expect(client.getAnalytics("90d")).rejects.toThrow();
     const schedule = sample.requestCohort!.schedule!;
     for (const change of [{ sent: 500 }, { late: schedule.sent + 1 }, { failed: -1 }]) {

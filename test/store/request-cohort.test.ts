@@ -17,7 +17,23 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
        union all select $1,g::text,'reminder_2','submitted',$2,$2,$2,null from generate_series(3,10000,3) g`,
       [id, now],
     );
+    // A signed-link review for every fourth order exercises both hits and misses.
+    await w.pool.query(
+      `with accepted as (
+         insert into review (tenant_id, order_id, product_id, subject_kind, source, collection_method,
+           app_verification_status, verification_method, verified_at, state, published_rating,
+           current_revision, published_revision, submitted_at, published_at, created_at, updated_at)
+         select $1, g::text, 'mug', 'product', 'request_email', 'post_fulfillment',
+           'verified_buyer', 'signed_link', $2, 'published', 4, 1, 1, $2, $2, $2, $2
+         from generate_series(4,10000,4) g
+         returning tenant_id, id, submitted_at
+       )
+       insert into review_revision (tenant_id, review_id, n, body, rating, body_hash, submitted_at)
+       select tenant_id, id, 1, 'Comfortable handle', 4, md5('Comfortable handle'), submitted_at from accepted`,
+      [id, now],
+    );
     await w.pool.query("analyze request");
+    await w.pool.query("analyze review");
     const times: number[] = [];
     const runs = process.env.REVIEWS_COHORT_PROFILE === "1" ? 101 : 1;
     for (let i = 0; i < runs; i++) {
@@ -45,7 +61,7 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
         opened: 0,
         clicked: 0,
         bounced: 0,
-        published: 0,
+        published: 2500,
         schedule: { due: 10000, sent: 10000, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
       });
     }

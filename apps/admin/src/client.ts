@@ -99,6 +99,7 @@ import {
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import {
   ANALYTICS_RANGES,
+  analyticsWindow,
   type AnalyticsRange,
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
@@ -2078,9 +2079,7 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   )
     return false;
   return (
-    (data.sinceAt === null
-      ? range === "all"
-      : range !== "all" && data.sinceAt <= cohort.measuredAt) &&
+    data.sinceAt?.getTime() === analyticsWindow(range, cohort.measuredAt)?.since.getTime() &&
     cohort.published <= reviewed &&
     [cohort.delivered, cohort.opened, cohort.clicked, cohort.bounced].every((n) => n <= sent)
   );
