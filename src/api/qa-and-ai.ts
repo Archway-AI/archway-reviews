@@ -365,7 +365,7 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             url.searchParams.getAll("variantId").length > 1
           )
             throw new ReviewError("invalid_command");
-          return jsonResponse(200, await qaAndAi.getFitEvidence(tenantId, id, variant));
+          return jsonResponse(200, await qaAndAi.getFitEvidence(tenantId, id, variant, "merchant"));
         }
         case "POST qa/questions/moderate": {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");

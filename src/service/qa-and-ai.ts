@@ -628,8 +628,13 @@ export function createQaAndAiService({
         return current === summary.inputHash ? summary : null;
       });
     },
-    getFitEvidence(tenant: string, product: string, variant: string | null = null) {
-      return run(tenant, (db) => productFit(db, tenant, product, variant, clock.now()));
+    getFitEvidence(
+      tenant: string,
+      product: string,
+      variant: string | null = null,
+      audience: "public" | "merchant" = "public",
+    ) {
+      return run(tenant, (db) => productFit(db, tenant, product, variant, clock.now(), audience));
     },
     /** The stored topics, only while they describe the reviews now published. Else empty. */
     getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {

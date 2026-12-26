@@ -4,6 +4,7 @@ import {
   FIT_LIMIT,
   compareFit,
   fitWindow,
+  merchantFitReport,
   type FitReview,
 } from "../domain/fit-evidence.ts";
 
@@ -14,14 +15,15 @@ export async function productFit(
   product: string,
   variant: string | null,
   now: Date,
+  audience: "public" | "merchant" = "public",
 ) {
   const end = now.getTime() + 1;
   const { rows } = await db.query<FitReview & { period: number }>(
     `
- select p.period, v.id,v.revision,v.body
+ select p.period, v.id,v.revision,v.body,v.variant_id as "variantId"
  from (values(0,$4::timestamptz,$5::timestamptz),(1,$5::timestamptz,$6::timestamptz)) as p(period,lo,hi)
  cross join lateral (
-  select r.id,r.published_revision as revision,rv.body,r.submitted_at
+  select r.id,r.published_revision as revision,rv.body,r.submitted_at,r.variant_id
   from review r
   join review_revision rv on rv.tenant_id=r.tenant_id and rv.review_id=r.id and rv.n=r.published_revision
   join tenant t on t.id=r.tenant_id and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
@@ -42,14 +44,9 @@ export async function productFit(
       FIT_LIMIT + 1,
     ],
   );
-  return compareFit(
-    fitWindow(
-      rows.filter((r) => r.period === 1),
-      end,
-    ),
-    fitWindow(
-      rows.filter((r) => r.period === 0),
-      end - FIT_PERIOD,
-    ),
-  );
+  const recent = rows.filter((r) => r.period === 1);
+  const earlier = rows.filter((r) => r.period === 0);
+  return audience === "merchant" && variant === null
+    ? merchantFitReport(recent, earlier, end)
+    : compareFit(fitWindow(recent, end), fitWindow(earlier, end - FIT_PERIOD));
 }

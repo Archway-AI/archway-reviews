@@ -1,4 +1,5 @@
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
+import { isSafeKey } from "./safe-key.ts";
 
 export const FIT_LIMIT = 500;
 export const FIT_PERIOD = 28 * 86400000;
@@ -6,6 +7,18 @@ export interface FitReview {
   id: string;
   revision: number;
   body: string;
+  variantId?: string | null;
+}
+const MIN_REVIEWS = 10;
+const MIN_NARROW = 3;
+interface VariantSample {
+  sampled: number;
+  narrow: number;
+}
+export interface RecurringFitVariant {
+  variantId: string;
+  current: VariantSample;
+  previous: VariantSample;
 }
 export type FitSignal = "narrow" | "wide" | "standard";
 // Match the start of a clause so an unrelated subject ("the packaging was narrow")
@@ -98,13 +111,23 @@ export function fitExcerpts(body: string) {
   return found;
 }
 
-export function fitWindow(rows: readonly FitReview[], end: number) {
+function measureWindow(
+  rows: readonly FitReview[],
+  end: number,
+  byVariant: Map<string, VariantSample> | null,
+) {
   const mentions = { narrow: 0, wide: 0, standard: 0 };
   const citations: { reviewId: string; revision: number; quote: string; signal: FitSignal }[] = [];
   let matched = 0;
   const sample = rows.slice(0, FIT_LIMIT);
   for (const row of sample) {
     const signals = fitExcerpts(row.body);
+    if (byVariant && row.variantId && isSafeKey(row.variantId)) {
+      const counts = byVariant.get(row.variantId) ?? { sampled: 0, narrow: 0 };
+      counts.sampled++;
+      if (signals.has("narrow")) counts.narrow++;
+      byVariant.set(row.variantId, counts);
+    }
     if (signals.size) matched++;
     for (const [signal, quote] of signals) {
       if (++mentions[signal] <= 3)
@@ -122,6 +145,10 @@ export function fitWindow(rows: readonly FitReview[], end: number) {
   };
 }
 
+export function fitWindow(rows: readonly FitReview[], end: number) {
+  return measureWindow(rows, end, null);
+}
+
 export function compareFit(
   current: ReturnType<typeof fitWindow>,
   previous: ReturnType<typeof fitWindow>,
@@ -130,7 +157,10 @@ export function compareFit(
   const mixed =
     current.mentions.narrow > 0 && current.mentions.standard + current.mentions.wide > 0;
   const comparable =
-    !current.truncated && !previous.truncated && current.sampled >= 10 && previous.sampled >= 10;
+    !current.truncated &&
+    !previous.truncated &&
+    current.sampled >= MIN_REVIEWS &&
+    previous.sampled >= MIN_REVIEWS;
   const difference = comparable
     ? current.mentions.narrow / current.sampled - previous.mentions.narrow / previous.sampled
     : null;
@@ -145,9 +175,41 @@ export function compareFit(
         ? ("mixed" as const)
         : ("mentions" as const),
     narrowShareChangePoints: difference === null ? null : Math.round(difference * 1000) / 10,
-    recurringNarrowFit: comparable && current.mentions.narrow >= 3 && previous.mentions.narrow >= 3,
+    recurringNarrowFit:
+      comparable && current.mentions.narrow >= MIN_NARROW && previous.mentions.narrow >= MIN_NARROW,
     fallback: insufficient ? ("read_reviews" as const) : null,
   };
 }
 
 export type FitEvidence = ReturnType<typeof compareFit>;
+export type MerchantFitEvidence = FitEvidence & { recurringVariants?: RecurringFitVariant[] };
+
+export function merchantFitReport(
+  recent: readonly FitReview[],
+  earlier: readonly FitReview[],
+  end: number,
+): MerchantFitEvidence {
+  if (recent.length > FIT_LIMIT || earlier.length > FIT_LIMIT) {
+    return compareFit(fitWindow(recent, end), fitWindow(earlier, end - FIT_PERIOD));
+  }
+  const now = new Map<string, VariantSample>();
+  const before = new Map<string, VariantSample>();
+  const evidence = compareFit(
+    measureWindow(recent, end, now),
+    measureWindow(earlier, end - FIT_PERIOD, before),
+  );
+  const recurringVariants: RecurringFitVariant[] = [];
+  for (const [variantId, current] of now) {
+    const previous = before.get(variantId);
+    if (
+      previous &&
+      current.sampled >= MIN_REVIEWS &&
+      previous.sampled >= MIN_REVIEWS &&
+      current.narrow >= MIN_NARROW &&
+      previous.narrow >= MIN_NARROW
+    ) {
+      recurringVariants.push({ variantId, current, previous });
+    }
+  }
+  return { ...evidence, recurringVariants };
+}
