@@ -11,7 +11,7 @@ import { signShopifySessionToken } from "../../src/domain/shopify-session-token.
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { createWorld, lead, reviewInput } from "../support/world.ts";
+import { agent, createWorld, lead, reviewInput } from "../support/world.ts";
 
 const adminSecret = randomSecret();
 const shopifySecret = randomSecret();
@@ -118,6 +118,100 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
       await w.close();
     }
   });
+
+  it.each(["shopify", "commerce"] as const)(
+    "serves published width evidence through read-only MCP on %s",
+    async (host) => {
+      const w = await createWorld();
+      try {
+        const { core, mcp, billing } = composeReviewsApp(
+          w.pool,
+          parseRuntimeConfig(baseEnv),
+          w.clock,
+        );
+        const { id } = await core.createTenant({ host, shopKey: "fit.example.org" });
+        const tool = "reviews_fit_evidence";
+        const read = (args: Record<string, unknown> = {}) =>
+          mcp.callTool({ tenantId: id, actor: agent }, tool, { productId: "boots", ...args });
+        expect(mcp.listTools().find((t) => t.name === tool)).toMatchObject({
+          readOnly: true,
+          personOnly: false,
+        });
+        await billing.recordSubscriptionUpdate(id, { planTier: "starter", status: "active" });
+        await expect(read()).rejects.toMatchObject({ code: "plan_upgrade_required" });
+        await billing.recordSubscriptionUpdate(id, { planTier: "enterprise", status: "active" });
+        for (const args of [
+          { minRating: 4 },
+          { variantId: "" },
+          { productId: "not a key" },
+          { audience: "merchant" },
+          { tenantId: id },
+        ]) {
+          await expect(read(args)).rejects.toMatchObject({ code: "invalid_command" });
+        }
+        const ids: string[] = [];
+        for (const [index, body] of [
+          "Runs narrow.",
+          "The width was perfect.",
+          "Runs narrow.",
+          "The width was perfect.",
+        ].entries()) {
+          const { reviewId } = await core.submitReview(
+            id,
+            reviewInput({
+              subject: { kind: "product", productId: "boots", variantId: "v1" },
+              author: { displayName: "Do not return this name" },
+              content: { rating: index % 2 === 0 ? 1 : 5, body },
+              language: "en",
+            }),
+          );
+          if (index < 3)
+            await core.decide(
+              id,
+              reviewId,
+              { action: "publish", revision: 1 },
+              lead,
+              "publish-" + index,
+            );
+          ids.push(reviewId);
+        }
+        w.clock.advance(1000);
+        const report = await read();
+        expect(report).toMatchObject({
+          untrustedUserContent: true,
+          data: {
+            status: "mixed",
+            current: {
+              sampled: 3,
+              matched: 3,
+              mentions: { narrow: 2, standard: 1 },
+              citations: expect.arrayContaining(
+                ids
+                  .slice(0, 3)
+                  .map((reviewId) => expect.objectContaining({ reviewId, revision: 1 })),
+              ),
+            },
+          },
+        });
+        expect(JSON.stringify(report)).not.toMatch(
+          /recurringVariants|Do not return this name|rating/,
+        );
+        expect(JSON.stringify(report)).not.toContain(ids[3]!);
+        expect(await read({ variantId: "v1" })).toEqual(report);
+        expect(await read({ variantId: "v2" })).toMatchObject({
+          data: { status: "insufficient", current: { sampled: 0, citations: [] } },
+        });
+        await core.eraseReview(id, ids[0]!);
+        const after = await read();
+        expect(after).toMatchObject({
+          data: { status: "insufficient", fallback: "read_reviews", current: { sampled: 2 } },
+        });
+        expect(JSON.stringify(after)).not.toContain(ids[0]!);
+      } finally {
+        await w.close();
+      }
+    },
+  );
 
   it("routes bare-hostname Shopify session tokens, checkout_token orders/create attribution, expanded imports, Q&A, attributes, AI and GDPR Q&A erasure", async () => {
     const w = await createWorld();

@@ -437,7 +437,8 @@ export const localChecks: LocalCheck[] = [
   {
     id: "A05",
     tasks: ["Verify MCP permissions"],
-    scope: "Person-only reply tool. Replayed commands conflict without duplicate side effects.",
-    files: ["test/service/replies-and-mcp.test.ts"],
+    scope:
+      "Person-only reply commands and read-only width evidence for agents. No installed MCP client.",
+    files: ["test/service/replies-and-mcp.test.ts", "test/api/wave4-integration.test.ts"],
   },
 ];
