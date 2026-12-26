@@ -323,7 +323,7 @@ export function ActivityEntryRow(props: { readonly entry: ActivityEntry }) {
     >
       <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-muted" />
       <div className="min-w-0 flex-1 space-y-2">
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{copy.title}</p>
           <Badge tone={copy.tone}>{copy.status}</Badge>
         </div>

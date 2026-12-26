@@ -45,6 +45,7 @@ import {
   type UpsertProductGroupInput,
 } from "../../client.ts";
 import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
+import { activeTab } from "../routes.ts";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import {
@@ -2473,8 +2474,10 @@ function SyndicationTab() {
 }
 
 export function CatalogView() {
+  const { location } = useStudio();
+  // Import is a form. The other tabs hold tables, so they use the full width.
   return (
-    <Page wide>
+    <Page wide={activeTab(location) !== "importers"}>
       <PageHeader
         title="Catalog & feeds"
         description="Import reviews, group related products, and publish feeds to retail channels."
