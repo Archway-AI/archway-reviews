@@ -21,7 +21,9 @@ Changing products requires matching template data for the next product. If the t
 
 The Shopify Reviews block emits escaped numeric IDs and variant titles for products with 2–50 variants. It checks [the product variant count](https://shopify.dev/docs/api/liquid/objects/product) before rendering to avoid an incomplete picker beyond the [Liquid loop limit](https://shopify.dev/docs/api/liquid/tags/for). Check imported IDs against the catalog before enabling the block. A host with a different ID scheme should supply the template with its own IDs. Products with more than 50 variants still have the other filters. No picker for those products has been verified on Shopify.
 
-The theme app embed supplies the filter labels and report load error in 20 storefront locales. Headless hosts can supply the same keys in `script[type="application/json"][data-archway-i18n]`. Preserve the literal `{name}` in `filter_by` and `remove_filter`. English is the fallback. Some existing strings, including sort options and review counts, remain English.
+The theme app embed supplies filter labels, search guidance, sort choices and the report load error in 20 storefront locales. Both the product and all-reviews widgets start with the newest reviews. Choosing “Photos & videos first” moves reviews with media to the top and keeps text-only reviews. The “With photos & video” filter hides text-only reviews. Neither control changes the headline rating.
+
+Headless hosts can supply [the widget dictionary](../extensions/theme-app-extension/locales/en.default.json) under `archway_reviews.widget` as a flat object in `script[type="application/json"][data-archway-i18n]` before mounting. Preserve the literal `{name}` in `filter_by` and `remove_filter`. Translate the five `sort_*` choices and the `sort_reviews` control label. Keep `sort_with_media` distinct from `with_media`. The optional `heading` attribute overrides the all-reviews heading. Set `locale` or the document language for text direction. Missing strings fall back to English. Some existing strings, including review counts, remain English.
 
 ## Verify locally
 
@@ -34,7 +36,7 @@ repo-run pnpm exec vitest run --maxWorkers=2 packages/reviews-widgets/test test/
 repo-run node packages/reviews-widgets/scripts/verify-filters.mjs
 ```
 
-An optional output directory argument captures three screenshots. The script prints JSON lines with the browser version and raw timings. It intercepts every request, uses two synthetic reviews and checks the generated storefront scripts against the server query parser. It exercises keyboard selection, removal, reset, focus, RTL layout, the painted star fill bounds and stable structured data. It fails the first report form download and verifies that a deliberate retry opens the form. No review or report is sent.
+An optional output directory argument captures three screenshots. The script prints JSON lines with the browser version and raw timings. It intercepts every request, uses two synthetic reviews and checks the generated storefront scripts against the server query parser. It exercises keyboard selection, removal, reset, focus, RTL layout, the painted star fill bounds and stable structured data. After the timing samples it checks the localized search hint, tabs from the variant picker to the sort menu, and verifies both highest-first and lowest-first ordering against the two reviews. It fails the first report form download and verifies that a deliberate retry opens the form. No review or report is sent.
 
 For each viewport the script alternates variants ten times to warm up, then records 100 changes. Times below are milliseconds from dispatch to the matching DOM update, including Playwright interception. Each run issued one list request per change. These local numbers exclude actual network, database and paint time.
 

@@ -390,7 +390,10 @@ describe("summary, list and filters", () => {
     for (const text of ["a", "!!"]) {
       box.value = text;
       box.dispatchEvent(new Event("input"));
-      await until(() => hint.textContent === "Enter at least 2 characters to search", "hint");
+      await until(
+        () => hint.textContent === "Enter at least 2 characters, including a letter or number.",
+        "hint",
+      );
       await wait(350);
       expect(listCalls().length).toBe(before);
     }

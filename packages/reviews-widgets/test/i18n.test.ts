@@ -2,6 +2,7 @@
 // Storefront chrome strings come from the theme locale files: the `reviews-core` app embed writes
 // `<script type="application/json" data-archway-i18n>` and the elements read it through `t()`.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ArchwayAllReviews, ALL_REVIEWS_TAG } from "../src/elements/all-reviews.ts";
 import { ArchwayElement, define } from "../src/elements/base.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import { ArchwayReviewsCarousel, CAROUSEL_TAG } from "../src/elements/carousel.ts";
@@ -51,6 +52,15 @@ const FR = {
   ai_summary: "Résumé des avis par l'IA",
   show_more: "Plus d'avis",
   search_placeholder: "Rechercher dans les avis",
+  customer_reviews: "Avis clients",
+  search_hint: "Saisissez au moins 2 caractères, dont une lettre ou un chiffre.",
+  filter_reviews: "Filtrer les avis",
+  sort_reviews: "Trier les avis",
+  sort_most_recent: "Les plus récents",
+  sort_most_helpful: "Les plus utiles",
+  sort_highest_rating: "Les mieux notés",
+  sort_lowest_rating: "Les moins bien notés",
+  sort_with_media: "Photos et vidéos en premier",
   with_media: "Avec photos et vidéos",
   verified_only: "Acheteurs vérifiés",
   all_variants: "Toutes les variantes",
@@ -131,6 +141,7 @@ const tabs = (root: ShadowRoot) =>
   Array.from(root.querySelectorAll("[role=tab]"), (tab) => tab.textContent?.trim());
 
 beforeEach(() => {
+  define(ALL_REVIEWS_TAG, ArchwayAllReviews);
   define(CAROUSEL_TAG, ArchwayReviewsCarousel);
   define(REVIEWS_TAG, ArchwayReviews);
   define(STAR_BADGE_TAG, ArchwayStarBadge);
@@ -185,6 +196,92 @@ describe("t()", () => {
 });
 
 describe("translated storefront chrome", () => {
+  it.each([REVIEWS_TAG, ALL_REVIEWS_TAG])(
+    "%s distinguishes media-first order from a media-only filter in the shopper's language",
+    async (tag) => {
+      dictionary(JSON.stringify(FR));
+      setup([
+        review("new", { submittedAt: "2026-12-02T00:00:00Z" }),
+        review("photo", {
+          rating: 1,
+          media: [
+            { id: "m", kind: "image", url: "https://cdn.example/m.jpg", width: 1, height: 1 },
+          ],
+        }),
+      ]);
+      const element = document.createElement(tag);
+      if (tag === REVIEWS_TAG) element.setAttribute("product-id", "p1");
+      document.body.append(element);
+      const titles = () =>
+        Array.from(
+          element.shadowRoot!.querySelectorAll("[part=review-title]"),
+          (node) => node.textContent,
+        );
+      await until(() => titles().length === 2);
+      const root = element.shadowRoot!;
+      if (tag === ALL_REVIEWS_TAG)
+        expect(root.querySelector("h2")?.textContent).toBe(FR.customer_reviews);
+      else
+        expect(root.querySelector('[role="region"]')?.getAttribute("aria-label")).toBe(
+          FR.customer_reviews,
+        );
+      const sort = root.querySelector<HTMLSelectElement>("select")!;
+      expect(sort.getAttribute("aria-label")).toBe(FR.sort_reviews);
+      expect(Array.from(sort.options, (o) => [o.value, o.textContent])).toEqual([
+        ["most_recent", FR.sort_most_recent],
+        ["most_helpful", FR.sort_most_helpful],
+        ["highest_rating", FR.sort_highest_rating],
+        ["lowest_rating", FR.sort_lowest_rating],
+        ["with_media", FR.sort_with_media],
+      ]);
+      expect(sort.value).toBe("most_recent");
+      expect(titles()).toEqual(["Title new", "Title photo"]);
+      sort.value = "with_media";
+      sort.dispatchEvent(new Event("change"));
+      await until(() => titles()[0] === "Title photo");
+      expect(titles()).toEqual(["Title photo", "Title new"]);
+      const media = Array.from(root.querySelectorAll("button")).find(
+        (button) => button.textContent === FR.with_media,
+      )!;
+      media.click();
+      await until(() => titles().length === 1);
+      expect(titles()).toEqual(["Title photo"]);
+      expect(sort.value).toBe("with_media");
+    },
+  );
+
+  it("honors the all-reviews locale and merchant heading alongside a partial dictionary", async () => {
+    dictionary(JSON.stringify({ sort_reviews: "ترتيب التقييمات", sort_most_recent: "الأحدث" }));
+    setup([review("one")]);
+    const element = document.createElement(ALL_REVIEWS_TAG);
+    element.setAttribute("locale", "ar-EG");
+    element.setAttribute("heading", "آراء المشترين");
+    document.body.append(element);
+    await until(() => !!element.shadowRoot?.querySelector("select"));
+    const root = element.shadowRoot!;
+    const section = root.querySelector("section")!;
+    expect(section.lang).toBe("ar-EG");
+    expect(section.dir).toBe("rtl");
+    expect(section.querySelector("h2")?.textContent).toBe("آراء المشترين");
+    expect(section.querySelector("select")?.getAttribute("aria-label")).toBe("ترتيب التقييمات");
+    expect(section.querySelector("option")?.textContent).toBe("الأحدث");
+    expect(section.querySelector("[value=with_media]")?.textContent).toBe("Photos & videos first");
+  });
+
+  it("names the review filters and explains rejected searches in French", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([review("one")]);
+    const root = await hub();
+    expect(
+      root.querySelector(".ar-chips [data-k=media]")?.parentElement?.getAttribute("aria-label"),
+    ).toBe(FR.filter_reviews);
+    const search = root.querySelector<HTMLInputElement>("input[type=search]")!;
+    search.value = "!!";
+    search.dispatchEvent(new Event("input"));
+    await until(() => !!root.querySelector("#ar-search-hint")?.textContent);
+    expect(root.querySelector("#ar-search-hint")?.textContent).toBe(FR.search_hint);
+  });
+
   it("names the carousel and each control with the host's slide order", async () => {
     dictionary(JSON.stringify(widgetTrustLabels("ja-JP")));
     setup([review("one"), review("two")]);
