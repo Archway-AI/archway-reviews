@@ -125,7 +125,7 @@ import {
   type RejectionReason,
 } from "../../../src/domain/reasons.ts";
 import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../../src/domain/screening.ts";
-import { sameId } from "../../../src/domain/uuid.ts";
+import { canonicalId, sameId } from "../../../src/domain/uuid.ts";
 import { parseStrictIsoTimestamp } from "../../../src/domain/strict-iso-timestamp.ts";
 import { parseApiBaseUrl, pathSegment } from "../../../src/domain/base-url.ts";
 import { SHA256_HEX_PATTERN } from "../../../src/domain/config-preconditions.ts";
@@ -2450,24 +2450,40 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
   return value;
 }
 
-/** Rejects a bulk result that reports a review the request did not send, or a mismatched decision. */
+function invalidBulkResult(): never {
+  throw new ReviewsAdminApiError(
+    200,
+    "invalid_response",
+    "The API did not return one matching result for each review.",
+  );
+}
+
+/** Require exactly one receipt per item before the queue offers retries or undo. */
 function sameBulkReviews(
-  items: readonly AdminBulkDecideItem[],
+  input: AdminBulkDecideInput,
   result: AdminBulkDecideResult,
 ): AdminBulkDecideResult {
-  const sent = (reviewId: string) => items.some((item) => sameId(item.reviewId, reviewId));
-  const reported = [
-    ...result.succeeded.map(({ reviewId, decision }) => [reviewId, decision.reviewId]),
-    ...result.failed.map(({ reviewId }) => [reviewId, reviewId]),
-  ];
-  if (
-    reported.some(([reviewId = "", decided = ""]) => !sent(reviewId) || !sameId(decided, reviewId))
-  )
-    throw new ReviewsAdminApiError(
-      200,
-      "invalid_response",
-      "The API reported a review that was not in the request.",
-    );
+  const remaining = new Map(input.items.map((item) => [canonicalId(item.reviewId), item]));
+  if (remaining.size !== input.items.length) invalidBulkResult();
+  for (const { reviewId, decision } of result.succeeded) {
+    const key = canonicalId(reviewId);
+    const item = remaining.get(key);
+    if (
+      !item ||
+      !sameId(decision.reviewId, reviewId) ||
+      decision.revisionN !== item.expectedRevision ||
+      decision.action !== input.action ||
+      decision.reason !== (input.action === "reject" ? input.reason : null) ||
+      decision.actor.kind !== "person" ||
+      decision.commandId !== `${input.commandId}:${item.reviewId}`
+    )
+      invalidBulkResult();
+    remaining.delete(key);
+  }
+  for (const { reviewId } of result.failed) {
+    if (!remaining.delete(canonicalId(reviewId))) invalidBulkResult();
+  }
+  if (remaining.size !== 0) invalidBulkResult();
   return result;
 }
 
@@ -2972,7 +2988,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, isDecisionRecord, input),
     bulkDecide: async (input) =>
       sameBulkReviews(
-        input.items,
+        input,
         await call<AdminBulkDecideResult>(
           "POST",
           "/v1/admin/moderation/bulk-decide",
