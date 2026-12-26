@@ -69,6 +69,8 @@ import {
 } from "./importing/ImportResult.tsx";
 import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
+import { FileCheck } from "./importing/FileCheck.tsx";
+import { canCheck } from "./importing/file-check.ts";
 import { copyPictures } from "./importing/pictures.ts";
 import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
@@ -516,7 +518,9 @@ function ImportersTab() {
           tone: created > 0 || (report.pictures?.added ?? 0) > 0 ? "ok" : "warn",
           title,
           description:
-            created + merged > 0 ? summary : "Open Import under Syndication to see the reasons.",
+            created + merged > 0
+              ? summary
+              : "Open Import under Catalog & feeds to see the reasons.",
         });
       },
     },
@@ -819,10 +823,13 @@ function ImportersTab() {
           </p>
         ) : null}
 
-        <p className="text-xs text-ds-muted">
-          Star ratings and dates stay as they are in the file. Reviews that were not live in the
-          other app wait for your decision.
-        </p>
+        {!otherApp && payload.trim() && canCheck(format) ? (
+          <FileCheck source={format} text={payload} />
+        ) : (
+          <p className="text-xs text-ds-muted">
+            Check ratings, dates and publication status in the source file before importing.
+          </p>
+        )}
 
         <ButtonRow>
           <Button

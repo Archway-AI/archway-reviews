@@ -343,7 +343,7 @@ describe("catalog view", () => {
     expect(html).toContain("Paste CSV or XML instead");
     expect(html).not.toContain("<textarea");
     expect(html).toContain(
-      "Star ratings and dates stay as they are in the file. Reviews that were not live in the other app wait for your decision.",
+      "Check ratings, dates and publication status in the source file before importing.",
     );
   });
 

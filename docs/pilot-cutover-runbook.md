@@ -526,17 +526,20 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 1. Apply the pilot profile with `export`, `diff`, then `apply`. Keep
    `requestPolicy.senderAdapter = "capture"` until mail is verified.
-2. Export reviews from the previous vendor and import them at `/v1/admin/imports`.
+2. Export reviews from the previous vendor. Record independent source totals by product, visibility and star rating before relying on the file. For Yotpo, collect Q&A separately and plan a final overlapping export at least 24 hours after the last source submission. For Judge.me, split exports at the 100,000-review file limit. For Okendo, compare attributes, incentives, variants and video separately.
+3. In Catalog & feeds → Import, check the preview against those totals. Resolve missing publication flags, private reply visibility, unreadable records, dates and omitted disclosures before sending data. The preview is advisory. It cannot validate product matches, tombstones, remote media or prior imports. Log aggregate discrepancies only.
+4. Import at `/v1/admin/imports`.
    The Studio copies the pictures of a CSV file afterwards, through `/v1/admin/imports/pictures`. Keep
    its browser tab open until the page shows the result. Do this while the previous vendor still
    serves the pictures. Importing the same file again gets the ones that are missing.
-3. Run a rating sync drain.
+5. Reconcile the final delta and prior requests, including suppressions. Confirm only one system will send requests or write ratings during the handoff. Run a rating sync drain.
 
 **Verify.**
 
 - The import report's `counts.total` equals the vendor export's row count. Investigate any
   `unmapped` or `conflicts`.
-- On 10 products, the average and count match the previous vendor within rounding.
+- Compare published counts and each 1–5 star bucket for every product and store reviews, before and after grouping. Explain every difference, including merges and erasures. On 10 representative product pages verify the displayed average and count, replies, badges and media.
+- Before switching, complete the [migration checks](reviews-parity.md#1-switch-a-store-safely). Record any unresolved items and keep the original service available for rollback.
 - On Shopify, `product_rating_sync_state.synced_value` is set for every product with a published
   review, and the host admin shows the same `reviews.rating` metafields. Skip this check on Archway
   Commerce. It has no rating writer, so `synced_value` stays empty there.

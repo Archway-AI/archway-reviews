@@ -102,6 +102,23 @@ const listed = (...imports: Parameters<typeof joinImportParts>[0]) =>
     .map(({ status, title, detail }) => [status, title, detail]);
 
 describe("the import screen", () => {
+  it("checks Yotpo data on the device before sending anything", async () => {
+    const run = vi.fn(async () => report());
+    const { root } = open(run);
+    await addFile(
+      root,
+      "Review ID,Review Score,Review Content,Product ID,Review Status\na,1,example,123,hidden",
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    const preview = root.querySelector('[aria-label="File preview"]');
+    expect(preview?.textContent).toContain("Held back1");
+    expect(preview?.textContent).toContain("24 hours");
+    expect(preview?.textContent).not.toContain("example");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("shows progress, then what came in, then a blank form", async () => {
     const pending = deferred<ImportReport>();
     const runImport = vi.fn(() => pending.promise);
@@ -299,7 +316,9 @@ describe("the import screen", () => {
     mounted.splice(0).forEach((view) => view.unmount());
     await act(async () => nothing.resolve(report({ total: 0, created: 0, publishedOnImport: 0 })));
     expect(other.runtime.notify).toHaveBeenCalledWith(
-      expect.objectContaining({ description: "Open Import under Syndication to see the reasons." }),
+      expect.objectContaining({
+        description: "Open Import under Catalog & feeds to see the reasons.",
+      }),
     );
   });
 

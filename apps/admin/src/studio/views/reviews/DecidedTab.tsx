@@ -25,6 +25,7 @@ import { OffsetRecovery } from "./OffsetRecovery.tsx";
 import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
+import { SavedViews } from "./SavedViews.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
 export const DECIDED_PAGE_SIZE = 25;
@@ -470,6 +471,18 @@ export function DecidedTab() {
         title="All reviews"
         description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
+        <SavedViews
+          client={client}
+          initial={INITIAL_DECIDED_FILTERS}
+          filters={filters}
+          draft={searchDraft}
+          layout={view}
+          apply={(next, layout) => {
+            setSearchDraft(next.search);
+            setView(layout);
+            change(next);
+          }}
+        />
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <div role="group" aria-label="Status" className="flex min-w-0 flex-wrap gap-1.5">
             {STATUS_CHIPS.map((chip) => (
