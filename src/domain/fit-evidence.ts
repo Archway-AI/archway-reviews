@@ -1,7 +1,7 @@
 import { spanishFitExcerpts } from "./fit-spanish.ts";
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 import { isSafeKey } from "./safe-key.ts";
-import { FIT_LIMIT, FIT_MIN_REVIEWS, hasNarrowSample } from "./fit-thresholds.ts";
+import { FIT_LIMIT, FIT_MIN_MATCHES, FIT_MIN_REVIEWS, hasNarrowSample } from "./fit-thresholds.ts";
 
 export { FIT_LIMIT };
 export const FIT_PERIOD = 28 * 86400000;
@@ -157,13 +157,12 @@ export function compareFit(
   previous: ReturnType<typeof fitWindow>,
   language: FitLanguage = "en",
 ) {
-  const minimumMatches = 3;
-  const insufficient = current.matched < minimumMatches;
+  const insufficient = current.matched < FIT_MIN_MATCHES;
   const mixed =
     current.mentions.narrow > 0 && current.mentions.standard + current.mentions.wide > 0;
   const comparable =
     !insufficient &&
-    previous.matched >= minimumMatches &&
+    previous.matched >= FIT_MIN_MATCHES &&
     !current.truncated &&
     !previous.truncated &&
     current.sampled >= FIT_MIN_REVIEWS &&
