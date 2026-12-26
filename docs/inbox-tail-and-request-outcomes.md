@@ -36,6 +36,28 @@ The fixture observed 216.14 seconds for the paired batches, 3.74 seconds of Node
 
 **Decision.** Keep the reduction in revision reads. Total search p99 remained flat and team-filter p99 rose. Do not raise pool limits or claim fleet-wide p99 improvement from this comparison. Repeat on a quiet host with a fixed arrival rate, production pool limits and separate wait measurements before changing concurrency. Measure temporary disk use on wider search matches. A long list of IDs in application memory would break the page bound.
 
+### Recheck the six-to-three statement change
+
+The separate [first-page test](../test/store/inbox-benchmark.test.ts) compared the original integration revision `402ddd3` to `e704f0e` during the combined PostgreSQL run. Each case has 125 paired observations. Run the analyzer against the unabridged Vitest log. It checks contiguous pair numbers and statement counts, then attributes the actual nearest-rank p99 request. It does not add independently sorted percentiles.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_INBOX_BASELINE=/path/to/trusted/402ddd3 pnpm test --maxWorkers=1 \
+  --silent=false test/store/inbox-benchmark.test.ts > /tmp/reviews-first-page.log
+node scripts/inbox-tail.ts < /tmp/reviews-first-page.log
+```
+
+| Rows, page | Traffic    | Faster pairs | Paired median difference ms | Original p99 ms | Revised p99 ms | Count in revised p99 ms | Details in revised p99 ms |
+| ---------- | ---------- | ------------ | --------------------------- | --------------- | -------------- | ----------------------- | ------------------------- |
+| 10k, 25    | Alone      | 73           | −11.8                       | 258.6           | 223.1          | 25.1                    | 165.4                     |
+| 10k, 25    | Concurrent | 71           | −19.2                       | 521.3           | 526.9          | 242.7                   | 137.8                     |
+| 40k, 25    | Concurrent | 69           | −16.9                       | 1216.4          | 1095.0         | 991.6                   | 77.1                      |
+| 10k, 100   | Alone      | 84           | −38.3                       | 388.4           | 367.2          | 279.4                   | 70.0                      |
+| 10k, 100   | Concurrent | 75           | −20.4                       | 447.9           | 484.4          | 337.7                   | 140.9                     |
+| 40k, 100   | Concurrent | 68           | −23.4                       | 1022.0          | 1087.1         | 956.8                   | 114.0                     |
+
+The candidate won 440 of 750 pairs. In every workload the median paired difference favored the candidate in both execution orders. Three concurrent p99 values rose. At 125 observations, p99 is the second-slowest request. For the 40k store with 100 rows, pair 13 took 1,087.1 ms while its matched baseline took 978.7 ms. Entry took 2.7 ms, and count accounted for 956.8 ms of the candidate. This differs from the overloaded pool in the mixed read test. Both tests ran under unrelated host load. Repeat before treating a change in the tail as stable.
+
 ## Request reporting
 
 [Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) has two independent tables. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. Each CSV contains one aggregate row, the interval and the same counts as its table. No names, addresses, search terms, order IDs or free text are exported.
