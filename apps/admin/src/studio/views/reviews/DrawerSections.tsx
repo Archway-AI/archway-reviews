@@ -1,5 +1,5 @@
 import { Badge, Button, Checkbox, SelectField, Switch } from "@archwayai/ui";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
@@ -134,8 +134,17 @@ export function ReplyHistory(props: {
   const firstPage = () => setPaging({ offset: 0, history: [] });
   const [editingId, setEditingId] = useState<string | null>(null);
   const total = replies.status === "ready" ? replies.data.total : props.replyCount;
+  const { notices, onShown } = props;
+  const items = replies.status === "ready" ? replies.data.items : undefined;
+  // The email receipt can be uncertain even when the site update committed.
+  useEffect(() => {
+    if (!items || !notices.size) return;
+    for (const reply of items) {
+      if (reply.shownOnSite && notices.has(reply.id)) onShown(reply.id);
+    }
+  }, [items, notices, onShown]);
   const noticeFor = (id: string) => {
-    const message = props.notices.get(id);
+    const message = notices.get(id);
     return message ? (
       <p key={id} role="alert" data-reply-notice={id} className="text-sm text-ds-warning">
         {message}
@@ -147,10 +156,8 @@ export function ReplyHistory(props: {
       <p className="text-xs text-ds-muted tabular-nums">
         {total} {total === 1 ? "reply" : "replies"}
       </p>
-      {Array.from(props.notices.keys(), (id) =>
-        replies.status === "ready" && replies.data.items.some((item) => item.id === id)
-          ? null
-          : noticeFor(id),
+      {Array.from(notices.keys(), (id) =>
+        items?.some((item) => item.id === id) ? null : noticeFor(id),
       )}
       <ResourceView resource={replies} label="replies">
         {(page) => (
@@ -191,7 +198,7 @@ export function ReplyHistory(props: {
                                 replyId={reply.id}
                                 onShown={() => {
                                   replies.reload();
-                                  props.onShown(reply.id);
+                                  onShown(reply.id);
                                 }}
                               />
                             )}
@@ -394,7 +401,16 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiDraft, setAiDraft] = useState(false);
+  const [hasPosted, setHasPosted] = useState(false);
   const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const clearNotice = useCallback((replyId: string) => {
+    setNotices((current) => {
+      if (!current.has(replyId)) return current;
+      const next = new Map(current);
+      next.delete(replyId);
+      return next;
+    });
+  }, []);
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -431,6 +447,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       success: (reply) =>
         reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
       onSuccess: (reply) => {
+        setHasPosted(true);
         const message = reply.notice;
         if (message) setNotices((current) => new Map(current).set(reply.id, message));
         commandId.current = null;
@@ -473,20 +490,13 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
-      {props.item.replyCount > 0 || notices.size > 0 ? (
+      {props.item.replyCount > 0 || hasPosted ? (
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
           reviewPublished={props.item.state === "published"}
           notices={notices}
-          onShown={(replyId) => {
-            setNotices((current) => {
-              if (!current.has(replyId)) return current;
-              const next = new Map(current);
-              next.delete(replyId);
-              return next;
-            });
-          }}
+          onShown={clearNotice}
         />
       ) : null}
 

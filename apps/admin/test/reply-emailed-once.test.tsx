@@ -148,6 +148,52 @@ describe("an emailed reply that is not on the site", () => {
     expect(container.querySelectorAll("[data-reply-notice]")).toHaveLength(2);
     expect(container.textContent).toContain("The last attempt may have succeeded.");
   });
+
+  it("retires an uncertain delivery after history confirms it, even on the next page", async () => {
+    const page = await sample.listDecidedReviews({ state: "published", limit: 1 });
+    const item = { ...page.items[0]!, replyCount: 0 };
+    const postReply = vi.fn(async () => ({
+      id: "confirmed",
+      shownOnSite: false,
+      emailed: true,
+      notice: NOTICE,
+    }));
+    const listReviewReplies = async (_id: string, { offset = 0 } = {}) => ({
+      items: [
+        {
+          id: offset ? "other" : "confirmed",
+          body: offset ? "Earlier reply" : "Confirmed reply",
+          shownOnSite: true,
+          emailed: true,
+          createdAt: new Date("2026-11-30T12:00:00Z"),
+        },
+      ],
+      total: 2,
+      limit: 1,
+      offset,
+    });
+    const view = mount(<ReplyComposer item={item} />, {
+      client: { ...sample, postReply, listReviewReplies },
+    });
+    mounted.push(view);
+    const { container } = view;
+    await settle();
+    setValue(textareaByLabel(container, "Your reply"), "Confirmed reply");
+    click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
+    click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
+    setValue(container.querySelector('input[type="email"]') as HTMLInputElement, "sam@example.com");
+    click(byText(container, "button", "Send reply"));
+    await settle();
+    expect(container.querySelector('[data-reply="confirmed"]')?.textContent).toContain(
+      "Shown on site",
+    );
+    expect(container.querySelector("[data-reply-notice]")).toBeNull();
+    click(byText(container, "button", "Next"));
+    await settle();
+    expect(container.textContent).toContain("Earlier reply");
+    expect(container.querySelector("[data-reply-notice]")).toBeNull();
+    expect(postReply).toHaveBeenCalledOnce();
+  });
 });
 
 describe("an emailed reply on a review that is not published", () => {
