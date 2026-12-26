@@ -173,7 +173,7 @@ async function loadReviewRows(
        and r.subject_kind = 'product'
        and r.product_id is not null
        and (
-         (r.state = 'published' and (f.state in ('not_sent', 'sent') or (not $2 and f.state is null)))
+         (r.state = 'published' and v.body <> '' and (f.state in ('not_sent', 'sent') or (not $2 and f.state is null)))
          or ($2 and f.state = 'sent_as_spam')
        )
        ${cursorSql}

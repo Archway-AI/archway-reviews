@@ -23,6 +23,9 @@ export interface NormalizedImportRow {
   readonly productId: string | null;
   readonly variantId?: string;
   readonly variantConflict?: boolean;
+  readonly ratingOnly?: boolean;
+  readonly visibilityUnconfirmed?: boolean;
+  readonly productConflict?: boolean;
   readonly productHandle: string | null;
   readonly sku: string | null;
   /** The product's name, from exports that carry one. */
@@ -96,8 +99,8 @@ export function statusValue(
 const HIDDEN_STATUSES = new Set(["hidden", "spam", "flagged", "unpublished", "deleted", "removed"]);
 
 /**
- * An export without a status column holds published reviews. An empty status or one we do not know
- * waits for moderation, because a published row goes live without it.
+ * Legacy formats retain their original default. The guarded migration formats below
+ * require an explicit status and put ambiguous rows on an indefinite hold.
  */
 function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceStatus"] {
   if (raw === undefined) return "published";
@@ -122,7 +125,7 @@ export type CsvRecordNormalizer = (
 export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
   const body = r.body ?? "";
   const rating = clampRating(r.rating);
-  if (!body || rating === 0) return null;
+  if (rating === 0) return null;
   const productId = r.product_id || null;
   const productHandle = r.product_handle || null;
   const isStore = !productId && !productHandle;
@@ -151,7 +154,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
 export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
   const body = r.body ?? "";
   const rating = clampRating(r.rating);
-  if (!body || rating === 0) return null;
+  if (rating === 0) return null;
   const handle = r.handle || null;
   const productId = okendoProductId(r.productid || r.product_id || "") || null;
   const sku = r.sku || null;
@@ -240,6 +243,48 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
   return (record) => {
     const row = normalize(record);
     if (!row) return null;
+    // Never truncate a malformed or fractional star value into a valid score.
+    const rawScore = (row.source === "import_yotpo" && record.review_score) || record.rating;
+    if (!/^[1-5](?:\.0+)?$/.test(rawScore ?? "")) return null;
+    const ratingOnly = !row.body;
+    if (ratingOnly) {
+      // A missing text column may be the wrong export. Only accept an explicitly empty
+      // field, a stable vendor ID, a date and an unambiguous subject.
+      const hasBody =
+        Object.hasOwn(record, "body") ||
+        (row.source === "import_yotpo" && Object.hasOwn(record, "review_content"));
+      const explicitStore =
+        row.source === "import_yotpo"
+          ? record.product_id?.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
+            /^site[ _]review$/i.test(record.review_type ?? "")
+          : row.source === "import_okendo" && record.handle?.toLowerCase() === "site_review";
+      if (
+        !hasBody ||
+        !row.sourceId ||
+        !isSafeKey(row.sourceId) ||
+        row.submittedAt.getTime() <= 0 ||
+        (!row.productId && !explicitStore)
+      )
+        return null;
+    }
+    const status =
+      row.source === "import_yotpo"
+        ? statusValue(record, "review_status", "status")
+        : row.source === "import_judgeme"
+          ? statusValue(record, "status", "curated")
+          : columnValue(record, "status");
+    const hasPublishedFlag = row.source === "import_yotpo" && !!record.published;
+    const visibilityUnconfirmed =
+      (!status && !hasPublishedFlag) ||
+      (row.sourceStatus === "pending" && !/^(?:pending|not-yet|in_review)$/i.test(status ?? ""));
+    const productConflict =
+      (row.source === "import_yotpo" &&
+        /^product[ _]review$/i.test(record.review_type ?? "") &&
+        row.subjectKind === "store") ||
+      (row.source === "import_okendo" &&
+        !!record.productid &&
+        !!record.product_id &&
+        okendoProductId(record.productid) !== okendoProductId(record.product_id));
     const variants = [
       ...new Set(
         [record.variantid, record.variant_id, record.product_variant_id, record.productvariantid]
@@ -252,8 +297,12 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
       !!variant && (variants.length !== 1 || !isSafeKey(variant) || row.subjectKind !== "product");
     return {
       ...row,
+      ...(ratingOnly ? { ratingOnly: true } : {}),
       ...(variantConflict ? { variantConflict: true } : variant ? { variantId: variant } : {}),
-      ...(row.sourceStatus === "published" && hasImportDisclosure(record)
+      ...(productConflict ? { productConflict: true } : {}),
+      ...(visibilityUnconfirmed ? { visibilityUnconfirmed: true } : {}),
+      ...((row.sourceStatus === "published" || row.sourceStatus === "pending") &&
+      (visibilityUnconfirmed || hasImportDisclosure(record))
         ? { sourceStatus: "hidden" as const }
         : {}),
     };
@@ -286,7 +335,7 @@ export function toNormalizedRow(
   isStoreReview: boolean,
 ): NormalizedImportRow | null {
   const rating = clampRating(f.rating);
-  if (!f.body || rating === 0) return null;
+  if ((!f.body && source !== "import_yotpo") || rating === 0) return null;
   const isStore = isStoreReview || (!f.productId && !f.productHandle && !f.sku);
   return {
     source,

@@ -1,3 +1,4 @@
+import { confirmImportPurchases } from "../store/import-evidence.ts";
 import { detectLanguage } from "../domain/locales.ts";
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
@@ -402,7 +403,17 @@ export function createCanonicalImportService(
       }
 
       const tombstones = await batchTombstoneHits(db, tenantId, { importKeys, refs });
+      const { byImportKey, byExternalId } = await loadExistingReviews(
+        db,
+        tenantId,
+        importKeys,
+        externalIds,
+        !dryRun,
+      );
+
       const erased = (item: NormalizedCanonicalReview) =>
+        byImportKey.get(item.importKey)?.state === "erased" ||
+        byExternalId.get(item.externalId)?.state === "erased" ||
         tombstones.importKeys.has(item.importKey) ||
         tombstones.refs.has(`${item.reviewSource}\0${item.externalId}`);
       // A stale record can still name its product, but an erased one must have no effect.
@@ -413,14 +424,20 @@ export function createCanonicalImportService(
           newestProductNames(validated.filter((item) => !erased(item)).flatMap(namedProducts)),
         );
       }
-      const { byImportKey, byExternalId } = await loadExistingReviews(
+      const purchases = await confirmImportPurchases(
         db,
         tenantId,
-        importKeys,
-        externalIds,
-        !dryRun,
+        keyring,
+        validated
+          .filter((item) => !erased(item) && item.verifiedBuyer && !item.isDeleted)
+          .map((item) => ({
+            item,
+            productId: item.productId,
+            email: item.authorEmail,
+            writtenAt: item.sourceCreatedAt?.isoMicros ?? null,
+          })),
+        now,
       );
-
       let policyCache: Awaited<ReturnType<typeof activePolicy>> | null = null;
       const getPolicy = async () => {
         policyCache ??= await activePolicy(db, tenantId);
@@ -555,6 +572,7 @@ export function createCanonicalImportService(
           continue;
         }
 
+        const confirmed = purchases.has(item);
         const existing = byImportKey.get(item.importKey) ?? byExternalId.get(item.externalId);
         const effectiveCreatedIso =
           item.sourceCreatedAt?.isoMicros ?? item.sourceUpdatedAt?.isoMicros ?? nowUtc.isoMicros;
@@ -574,7 +592,7 @@ export function createCanonicalImportService(
           const publishedRevision = isPublished ? 1 : null;
           const publishedRating = isPublished ? (item.content?.rating ?? null) : null;
           const publishedAtIso = isPublished ? effectiveCreatedIso : null;
-          const verifiedAtIso = item.verifiedBuyer ? effectiveCreatedIso : null;
+          const verifiedAtIso = confirmed ? nowUtc.isoMicros : null;
           const sourceDeletedAtIso = item.isDeleted ? effectiveUpdatedIso : null;
 
           if (!dryRun) {
@@ -594,8 +612,8 @@ export function createCanonicalImportService(
               authorEmailHmac: hashedEmail?.hmac ?? null,
               authorEmailKeyId: hashedEmail?.keyId ?? null,
               source: item.reviewSource,
-              verificationStatus: item.verifiedBuyer ? "verified_buyer" : "unverified",
-              verificationMethod: item.verifiedBuyer ? "order_match" : "none",
+              verificationStatus: confirmed ? "verified_buyer" : "unverified",
+              verificationMethod: confirmed ? "order_match" : "none",
               verifiedAtIso,
               state: item.targetState,
               currentRevision: 1,
@@ -698,7 +716,7 @@ export function createCanonicalImportService(
             accumulateSummaryDelta(
               summaryDelta,
               { published: false, rating: null, verified: false },
-              { published: isPublished, rating: publishedRating, verified: item.verifiedBuyer },
+              { published: isPublished, rating: publishedRating, verified: confirmed },
             );
           }
 
@@ -711,7 +729,7 @@ export function createCanonicalImportService(
             currentRevision: 1,
             publishedRevision,
             publishedRating,
-            verifiedBuyer: item.verifiedBuyer,
+            verifiedBuyer: confirmed,
             verifiedAtIso,
             publishedAtIso,
             sourceUpdatedAtMicros: item.sourceUpdatedAt?.epochMicros ?? null,
@@ -841,9 +859,7 @@ export function createCanonicalImportService(
         const nextPublishedAtIso = goesLive
           ? (existing.publishedAtIso ?? effectiveCreatedIso)
           : existing.publishedAtIso;
-        const nextVerifiedAtIso = item.verifiedBuyer
-          ? (existing.verifiedAtIso ?? effectiveCreatedIso)
-          : null;
+        const nextVerifiedAtIso = confirmed ? nowUtc.isoMicros : null;
         const nextSourceDeletedAtIso = item.isDeleted ? effectiveUpdatedIso : null;
 
         if (!dryRun) {
@@ -871,8 +887,8 @@ export function createCanonicalImportService(
             createdRow.authorDisplayName = item.authorDisplayName;
             if (hashedEmail?.hmac !== undefined) createdRow.authorEmailHmac = hashedEmail.hmac;
             if (hashedEmail?.keyId !== undefined) createdRow.authorEmailKeyId = hashedEmail.keyId;
-            createdRow.verificationStatus = item.verifiedBuyer ? "verified_buyer" : "unverified";
-            createdRow.verificationMethod = item.verifiedBuyer ? "order_match" : "none";
+            createdRow.verificationStatus = confirmed ? "verified_buyer" : "unverified";
+            createdRow.verificationMethod = confirmed ? "order_match" : "none";
             createdRow.verifiedAtIso = nextVerifiedAtIso;
             createdRow.state = nextState;
             createdRow.currentRevision = nextRevision;
@@ -893,8 +909,8 @@ export function createCanonicalImportService(
               authorDisplayName: item.authorDisplayName,
               authorEmailHmac: hashedEmail?.hmac ?? prevUpdated?.authorEmailHmac ?? null,
               authorEmailKeyId: hashedEmail?.keyId ?? prevUpdated?.authorEmailKeyId ?? null,
-              verificationStatus: item.verifiedBuyer ? "verified_buyer" : "unverified",
-              verificationMethod: item.verifiedBuyer ? "order_match" : "none",
+              verificationStatus: confirmed ? "verified_buyer" : "unverified",
+              verificationMethod: confirmed ? "order_match" : "none",
               verifiedAtIso: nextVerifiedAtIso,
               state: nextState,
               currentRevision: nextRevision,
@@ -978,7 +994,7 @@ export function createCanonicalImportService(
             {
               published: nextPublished,
               rating: nextPublishedRating,
-              verified: item.verifiedBuyer,
+              verified: confirmed,
             },
           );
         }
@@ -992,7 +1008,7 @@ export function createCanonicalImportService(
         existing.currentRevision = nextRevision;
         existing.publishedRevision = nextPublishedRevision;
         existing.publishedRating = nextPublishedRating;
-        existing.verifiedBuyer = item.verifiedBuyer;
+        existing.verifiedBuyer = confirmed;
         existing.verifiedAtIso = nextVerifiedAtIso;
         existing.publishedAtIso = nextPublishedAtIso;
         existing.sourceUpdatedAtMicros = incomingMicros;

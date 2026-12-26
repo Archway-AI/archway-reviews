@@ -119,8 +119,8 @@ function Summary({ report: r }: { report: Report }) {
       )}
       {!r.hasStatus && (
         <p className="font-medium">
-          No publication column. Reviews may go live immediately. Check the export includes only
-          live reviews.
+          No publication column. New reviews will stay off the storefront until someone approves
+          them. To preserve publication status, export again with visibility included.
         </p>
       )}
       {(Object.keys(warnings) as (keyof typeof warnings)[]).map((key) => {

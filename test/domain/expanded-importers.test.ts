@@ -333,8 +333,11 @@ describe("a status or reply setting that is not clear", () => {
     ["REVIEWS.io", parseReviewsIoCsv, "review,rating,status"],
   ])("waits for moderation when the %s status is empty", (_app, parse, header) => {
     const withoutStatus = header.split(",").slice(0, 2).join(",");
-    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe("pending");
-    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe("published");
+    const guarded = ["Yotpo", "Judge.me", "Okendo"].includes(_app);
+    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe(guarded ? "hidden" : "pending");
+    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe(
+      guarded ? "hidden" : "published",
+    );
   });
 
   it.each([
@@ -357,10 +360,10 @@ describe("a status or reply setting that is not clear", () => {
     ["1", "", "published"],
     ["true", "Approved", "published"],
     ["true", "Rejected", "rejected"],
-    ["true", "Escalated", "pending"],
+    ["true", "Escalated", "hidden"],
     ["0", "", "hidden"],
     ["no", "Approved", "hidden"],
-    ["", "", "pending"],
+    ["", "", "hidden"],
     ["", "Approved", "published"],
   ])("reads Yotpo's Published %j with Review Status %j as %s", (published, status, expected) => {
     const csv = `Review Content,Review Score,Published,Review Status\nGood,5,${published},${status}\n`;

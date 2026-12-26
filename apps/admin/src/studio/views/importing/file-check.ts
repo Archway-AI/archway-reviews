@@ -17,8 +17,12 @@ export function canCheck(source: string | undefined): source is CheckedSource {
 }
 
 export const warnings = {
-  skipped: "Missing text or unusable rating. These rows will be skipped.",
-  rating: "The rating will be read as a whole number. Check the original score.",
+  visibility: "Unclear publication status. New reviews need manual approval.",
+  mapping: "Conflicting product or variant IDs. Fix these rows before importing.",
+  skipped: "Incomplete review or unsupported rating. These rows will be skipped.",
+  ratingOnly:
+    "Rating without review text. Counted in ratings when published and excluded from text feeds.",
+  rating: "Use a whole number from one to five. Invalid scores are skipped.",
   date: "Missing or invalid dates. The import date will be used for new reviews.",
   repeat: "Repeated review IDs. Compare these rows with the first occurrence.",
   video: "Video links need a separate transfer.",
@@ -38,8 +42,11 @@ function issue() {
 export async function checkFile(source: CheckedSource, text: string, signal: AbortSignal) {
   const { normalize, status } = formats[source];
   const issues = {
+    visibility: issue(),
+    mapping: issue(),
     skipped: issue(),
     rating: issue(),
+    ratingOnly: issue(),
     date: issue(),
     repeat: issue(),
     video: issue(),
@@ -91,13 +98,19 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     if (variants.some((key) => record[key])) mark("variant");
     if (videos.some((key) => record[key])) mark("video");
     if (extras.some((key) => record[key])) mark("extra");
+    const score = (source === "yotpo" && record.review_score) || record.rating;
+    if (!/^[1-5](?:\.0+)?$/.test(score ?? "")) mark("rating");
     const row = normalize(record);
     if (!row) {
       mark("skipped");
       continue;
     }
-    const score = (source === "yotpo" && record.review_score) || record.rating;
-    if (Number(score) !== row.rating) mark("rating");
+    if (row.productConflict || row.variantConflict) {
+      mark("mapping");
+      continue;
+    }
+    if (row.visibilityUnconfirmed) mark("visibility");
+    if (row.ratingOnly) mark("ratingOnly");
     if (row.sourceId) {
       if (ids.has(row.sourceId)) mark("repeat");
       ids.add(row.sourceId);

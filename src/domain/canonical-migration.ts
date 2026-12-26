@@ -591,13 +591,8 @@ function mapCanonicalReviewStatus(
     heldBackAs,
   });
   if (isDeleted) return { targetState: "unpublished", heldBackAs: null };
-  if (
-    status === "" ||
-    status === "published" ||
-    status === "approved" ||
-    status === "ok" ||
-    status === "active"
-  ) {
+  if (status === "") return waits("hidden");
+  if (status === "published" || status === "approved" || status === "ok" || status === "active") {
     return { targetState: "published", heldBackAs: null };
   }
   if (status === "rejected" || status === "declined") return waits("rejected");
@@ -610,7 +605,7 @@ function mapCanonicalReviewStatus(
   ) {
     return waits("hidden");
   }
-  return waits(null);
+  return waits(["pending", "not-yet", "in_review"].includes(status) ? null : "hidden");
 }
 
 /**

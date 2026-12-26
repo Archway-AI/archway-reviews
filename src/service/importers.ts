@@ -1,3 +1,4 @@
+import { confirmImportPurchases } from "../store/import-evidence.ts";
 import { hasImportDisclosure } from "../domain/csv-vendors.ts";
 import { detectLanguage } from "../domain/locales.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import {
   bodyHash,
   hasControlChars,
   parseAuthorDisplayName,
-  parseReviewContent,
+  parseImportedContent,
   type ReviewContent,
 } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -334,13 +335,19 @@ function productHashKey(productId: string | null, hash: string): string {
 
 /** What tells one imported review from another. `index` stands in for a writer without a name. */
 export function importKeyInput(
-  row: Pick<NormalizedImportRow, "authorEmail" | "authorName" | "submittedAt">,
+  row: Pick<NormalizedImportRow, "authorEmail" | "authorName" | "submittedAt"> &
+    Partial<Pick<NormalizedImportRow, "source" | "sourceId" | "ratingOnly">>,
   productId: string | null,
   body: string,
   index: number,
 ) {
   return {
-    emailOrName: row.authorEmail?.trim() || row.authorName?.trim() || `anon-${index}`,
+    // Empty bodies provide no evidence of a cross-vendor match. Never collapse
+    // a buyer's distinct star-only ratings just because they came on the same day.
+    emailOrName:
+      row.ratingOnly && row.sourceId
+        ? "rating:" + sha256Hex(JSON.stringify([row.source, row.sourceId]))
+        : row.authorEmail?.trim() || row.authorName?.trim() || `anon-${index}`,
     productMatchKey: productId ?? "store",
     submittedAt: row.submittedAt,
     body,
@@ -388,14 +395,11 @@ function prepareImportRow(
   retainedKeys: readonly string[],
   sliceRow: NormalizedImportRow,
   i: number,
-): PreparedRow | "invalid_content" | "product_unmatched" | "variant_conflict" {
+): PreparedRow | "invalid_content" | "product_unmatched" | "variant_conflict" | "product_conflict" {
   const { keyring, resolveProductId } = deps;
+  if (sliceRow.productConflict) return "product_conflict";
   if (sliceRow.variantConflict) return "variant_conflict";
-  const parsedContent = parseReviewContent({
-    title: sliceRow.title,
-    body: sliceRow.body,
-    rating: sliceRow.rating,
-  });
+  const parsedContent = parseImportedContent(sliceRow);
   const parsedName = parseAuthorDisplayName(sliceRow.authorName);
   const replyBody = sliceRow.replyBody?.trim() || null;
   const replyOk = replyBody === null || isImportableReply(replyBody);
@@ -508,6 +512,20 @@ async function loadImportMatches(
 
   return { existingByRef, existingByKey };
 }
+// The first erasure transaction removes the review from circulation. Final
+// tombstones are written later, after cache purges and deliveries drain.
+function awaitingScrub(
+  item: PreparedRow,
+  refs: Map<string, MatchedReview>,
+  keys: Map<string, MatchedReview>,
+) {
+  return (
+    (item.row.sourceId &&
+      refs.get(`${item.row.source}\0${item.row.sourceId}`)?.state === "erased") ||
+    item.keyCandidates.some((key) => keys.get(key)?.state === "erased")
+  );
+}
+
 function mappingConflict(item: PreparedRow, match: MatchedReview) {
   if (match.productId !== item.resolvedProductId) return "product_conflict";
   if (item.row.variantId && match.variantId && item.row.variantId !== match.variantId)
@@ -661,12 +679,23 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       // The mandatory, locked tombstone check below remains the authority for all writes.
       const probed =
         verifyOrderMatch && prepared.some((p) => p.resolvedProductId && p.row.authorEmail)
-          ? dropTombstoned(
-              prepared,
-              await withTenantTransaction(pool, tenantId, (db) =>
-                batchTombstoneHits(db, tenantId, tombstoneProbe),
-              ),
-            )
+          ? await withTenantTransaction(pool, tenantId, async (db) => {
+              await assertTenantActive(db, tenantId);
+              const { existingByRef, existingByKey } = await loadImportMatches(
+                db,
+                tenantId,
+                prepared,
+              );
+              const live = dropTombstoned(
+                prepared,
+                await batchTombstoneHits(db, tenantId, tombstoneProbe),
+              );
+              return live.filter((item) => {
+                if (!awaitingScrub(item, existingByRef, existingByKey)) return true;
+                tombstoneSkipped++;
+                return false;
+              });
+            })
           : prepared;
 
       if (probed.length === 0) return;
@@ -722,6 +751,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         const names: NamedProduct[] = [];
         for (const item of live) {
+          if (awaitingScrub(item, existingByRef, existingByKey)) {
+            tombstoneSkipped++;
+            continue;
+          }
           const matched = matchImportRow(item, existingByRef, existingByKey);
           if (matched) {
             const conflict = mappingConflict(item, matched);
@@ -788,11 +821,33 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const states = new Map(locked.rows.map((r) => [r.id, r.state]));
           for (const merge of merges) {
             const state = states.get(merge.matched.id);
+            // Fail the slice if erasure began after matching and won the lock.
+            if (state === "erased")
+              throw new ReviewError("command_conflict", { reason: "import_erasure_in_progress" });
             if (state) merge.matched = { ...merge.matched, state };
           }
         }
 
         if (newPlans.length > 0) {
+          if (!verifyOrderMatch) {
+            const purchases = await confirmImportPurchases(
+              db,
+              tenantId,
+              keyring,
+              newPlans
+                .filter(({ prep }) => prep.row.vendorVerifiedClaim)
+                .map(({ prep }) => ({
+                  item: prep,
+                  productId: prep.resolvedProductId,
+                  email: prep.row.authorEmail,
+                  orderId: prep.row.orderId,
+                  writtenAt:
+                    prep.row.submittedAt.getTime() > 0 ? prep.row.submittedAt.toISOString() : null,
+                })),
+              now,
+            );
+            for (const prep of purchases) prep.verifiedOrder = true;
+          }
           const policy = newPlans.some((p) => p.state !== "published")
             ? await activePolicy(db, tenantId)
             : null;
@@ -960,7 +1015,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               publishedOnImport++;
             } else {
               if (!policy) throw new Error("Missing screening policy for pending import");
-              const dup = existingProductHashes.has(hashKey);
+              const dup = !plan.prep.row.ratingOnly && existingProductHashes.has(hashKey);
               const findings = runScreening(
                 {
                   title: plan.prep.parsedContent.title,
@@ -1475,7 +1530,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             rows[index] = {
               ...rows[index]!,
               productId: catalogKey(item.resolvedProductId),
-              reason: hasImportDisclosure(record) ? "disclosure" : row.sourceStatus,
+              reason: hasImportDisclosure(record)
+                ? "disclosure"
+                : row.visibilityUnconfirmed
+                  ? "unconfirmed_visibility"
+                  : row.ratingOnly && row.sourceStatus === "published"
+                    ? "rating_only"
+                    : row.sourceStatus,
             };
             ready.push({ item, index });
           }
@@ -1492,6 +1553,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             const ref = row.sourceId ? row.source + "\0" + row.sourceId : null;
             const base = rows[index]!;
             if (
+              awaitingScrub(item, refs, keys) ||
               (ref && erased.refs.has(ref)) ||
               item.keyCandidates.some((k) => erased.importKeys.has(k))
             ) {

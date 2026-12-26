@@ -322,7 +322,8 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       [tenantId],
     );
     const [firstId, secondId] = imported.rows.map((row) => row.id) as [string, string];
-    await w.core.eraseReview(tenantId, firstId);
+    // Leave the first review live through the preflight. The second is already
+    // awaiting finalization and must not reach the external verifier.
     await w.core.eraseReview(tenantId, secondId);
     const jobs = await w.core.outbox(tenantId, { open: true });
     await w.core.markOutboxDone(
@@ -338,11 +339,24 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       verifyOrderMatch: async () => {
         if (!finalized) {
           finalized = true;
+          await w.core.eraseReview(tenantId, firstId);
+          const purges = await w.core.outbox(tenantId, { open: true });
+          await w.core.markOutboxDone(
+            tenantId,
+            purges.map((job) => job.id),
+          );
           await w.core.finalizeErasure(tenantId, firstId);
         }
         return false;
       },
     });
+    const pending = await rotated.importNormalizedRows(tenantId, {
+      source: "import_okendo",
+      fileHash: "pending-scrub",
+      rows: [rows[1]!],
+    });
+    expect(pending.counts).toMatchObject({ created: 0, merged: 0, tombstoneSkipped: 1 });
+    expect(finalized).toBe(false);
     const rerun = await rotated.importNormalizedRows(tenantId, {
       source: "import_okendo",
       fileHash: "erase-race-b",

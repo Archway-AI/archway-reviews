@@ -52,7 +52,7 @@ describe("Local CSV preview", () => {
   it("shows unsupported data, unknown visibility and suspicious mappings", async () => {
     const r = await checkFile(
       "okendo",
-      "ReviewId,ProductId,Rating,Body,VideoUrls,Attribute Fit,Reply,Incentivized,VariantId\na,shopify-56,4.5,ok,clip,large,thanks,gifted,987",
+      "ReviewId,ProductId,Rating,Body,VideoUrls,Attribute Fit,Reply,Incentivized,VariantId\na,shopify-56,4,ok,clip,large,thanks,gifted,987\nb,shopify-56,4.5,ok,,,,,",
       signal,
     );
     expect(r).toMatchObject({
@@ -62,11 +62,34 @@ describe("Local CSV preview", () => {
       hasStatus: false,
       issues: {
         rating: { count: 1 },
+        skipped: { count: 1 },
         video: { count: 1 },
         disclosure: { count: 1 },
         variant: { count: 1 },
         extra: { count: 1 },
         reply: { count: 1 },
+      },
+    });
+  });
+  it("counts star-only rows, blocked mappings and manual holds separately", async () => {
+    const r = await checkFile(
+      "okendo",
+      [
+        "ReviewId,ProductId,Product ID,Rating,Body,DateCreated,Status",
+        "a,shopify-10,10,1,,2025-01-01,approved",
+        "b,11,10,5,Wrong,2025-01-01,approved",
+        "c,10,,5,Good,2025-01-01,",
+      ].join("\n"),
+      signal,
+    );
+    expect(r).toMatchObject({
+      total: 3,
+      published: 1,
+      held: 1,
+      issues: {
+        ratingOnly: { count: 1 },
+        mapping: { examples: [2] },
+        visibility: { examples: [3] },
       },
     });
   });

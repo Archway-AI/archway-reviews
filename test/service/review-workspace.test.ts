@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { parseReviewContent } from "../../src/domain/content.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { reviewWorkspace } from "../../src/service/review-workspace.ts";
@@ -35,7 +37,7 @@ describe("Review migrations and operator views", () => {
     const { id } = await w.tenant();
     const svc = importer();
     const res = await svc.previewCsv!(id, "yotpo_csv", file);
-    expect(res.rows.map((r) => r.action)).toEqual(["create", "merge", "hold", "reject", "reject"]);
+    expect(res.rows.map((r) => r.action)).toEqual(["create", "merge", "hold", "create", "reject"]);
     expect(res.rows.map((r) => r.reason)).toEqual([
       "published",
       "external_id",
@@ -58,7 +60,7 @@ describe("Review migrations and operator views", () => {
       (await w.pool.query("select id from review where tenant_id=$1", [id])).rows,
     ).toHaveLength(0);
     const run = await svc.importYotpoCsv(id, file);
-    expect(run.counts).toMatchObject({ created: 2, merged: 1, unmapped: 1, publishedOnImport: 1 });
+    expect(run.counts).toMatchObject({ created: 3, merged: 1, unmapped: 1, publishedOnImport: 2 });
     expect(
       (await w.pool.query("select shown_on_site,emailed from reply where tenant_id=$1", [id])).rows,
     ).toEqual([{ shown_on_site: false, emailed: false }]);
@@ -67,7 +69,7 @@ describe("Review migrations and operator views", () => {
       "merge",
       "merge",
       "merge",
-      "reject",
+      "merge",
       "reject",
     ]);
     const options = parseDecidedReviewQuery(
@@ -78,8 +80,8 @@ describe("Review migrations and operator views", () => {
     const page = await withTenantTransaction(w.pool, id, (db) =>
       decidedReviewPage(db, id, { ...options, limit: 20, offset: 0 }),
     );
-    expect(page.total).toBe(1);
-    expect(page.items).toHaveLength(1);
+    expect(page.total).toBe(2);
+    expect(page.items).toHaveLength(2);
   });
   it("preserves explicit variants, prevents reassignment and withdraws a restricted reply on overlap", async () => {
     const { id } = await w.tenant();
@@ -144,6 +146,62 @@ describe("Review migrations and operator views", () => {
       (await w.core.outbox(id, { open: true })).filter((job) => job.cause === "publish_revision"),
     ).toEqual([]);
   });
+  it.each([
+    [
+      "yotpo_csv",
+      "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Review Status,Reviewer Email",
+    ],
+    ["judgeme_csv", "id,product_id,rating,body,review_date,curated,reviewer_email"],
+    ["okendo_csv", "ReviewId,ProductId,Rating,Body,DateCreated,Status,Email"],
+  ] as const)(
+    "keeps distinct identified star-only %s rows without manufacturing text",
+    async (source, header) => {
+      const { id } = await w.tenant();
+      const svc = importer();
+      const csv = [
+        header,
+        "one,17,1,,2026-05-05,published,b@shop.example",
+        "two,17,5,,2026-05-05,published,b@shop.example",
+        "three,17,3,,2026-05-05,hidden,b@shop.example",
+        ",17,4,,2026-05-05,published,b@shop.example",
+        "four,17,4.5,Excellent,2026-05-05,published,b@shop.example",
+      ].join("\n");
+      expect((await svc.previewCsv!(id, source, csv)).rows.map((r) => r.action)).toEqual([
+        "create",
+        "create",
+        "hold",
+        "reject",
+        "reject",
+      ]);
+      const run = await svc.importCsvStream(id, {
+        source,
+        chunks: [csv],
+        fileHash: "a".repeat(64),
+      });
+      expect(run.counts).toMatchObject({
+        created: 3,
+        publishedOnImport: 2,
+        queuedForModeration: 1,
+      });
+      const reads = createPublicReads(w.pool);
+      const page = await reads.productPage(id, "17", {});
+      expect(page.summary).toMatchObject({ count: 2, average: 3 });
+      expect(page.reviews.map((r) => r.body)).toEqual(["", ""]);
+      expect(parseReviewContent({ rating: 5, body: "" }).ok).toBe(false);
+      await w.core.eraseReview(id, page.reviews[0]!.id);
+      const recheck = await svc.previewCsv!(id, source, csv);
+      expect(recheck.rows.filter((row) => row.action === "skip")).toMatchObject([
+        { reason: "erased", productId: null, rating: null },
+      ]);
+      const replay = await svc.importCsvStream(id, {
+        source,
+        chunks: [csv + "\n"],
+        fileHash: "b".repeat(64),
+      });
+      expect(replay.counts).toMatchObject({ created: 0, merged: 2, tombstoneSkipped: 1 });
+      expect((await reads.productPage(id, "17", {})).summary.count).toBe(1);
+    },
+  );
   it.each([
     "source=oops",
     "from=2025-02-29",

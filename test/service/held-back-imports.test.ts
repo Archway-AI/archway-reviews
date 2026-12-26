@@ -312,7 +312,7 @@ describe("a review that the old app held back", () => {
        from store_rating_summary where tenant_id = $1`,
       [tenantId],
     );
-    expect(rows).toEqual([{ count: 1, verified: 1 }]);
+    expect(rows).toEqual([{ count: 1, verified: 0 }]);
   });
 
   it.each([

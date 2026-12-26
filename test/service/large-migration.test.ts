@@ -53,6 +53,20 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1")(
           code: "command_conflict",
         });
       }
+      // The final window can contain thousands of rows already present. A
+      // differently sized export must merge them all without changing totals.
+      const overlap = makeFile(80000, 10000);
+      const replay = await svc.importCsvStream(id, {
+        source: "judgeme_csv",
+        ...csvImportHashes("judgeme_csv", overlap),
+        chunks: [overlap],
+      });
+      expect(replay.counts).toMatchObject({
+        created: 0,
+        merged: 10000,
+        unmapped: 0,
+        remoderationOpened: 0,
+      });
       const actual = await w.pool.query<{ key: string; n: number }>(
         "select product_id||'/'||published_rating as key,count(*)::int n from review where tenant_id=$1 and state='published' group by 1",
         [id],

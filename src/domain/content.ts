@@ -53,6 +53,24 @@ export function parseReviewContent(input: {
   body: string;
   rating: number;
 }): Result<ReviewContent, ContentError> {
+  return validateContent(input, false);
+}
+
+/** Empty bodies are only meaningful on explicitly identified historical ratings. */
+export function parseImportedContent(
+  input: ReviewContent & { readonly ratingOnly?: boolean; readonly sourceId: string | null },
+): Result<ReviewContent, ContentError> {
+  return validateContent(input, input.ratingOnly === true && !!input.sourceId && input.body === "");
+}
+
+function validateContent(
+  input: {
+    title?: string | null | undefined;
+    body: string;
+    rating: number;
+  },
+  allowRatingOnly: boolean,
+): Result<ReviewContent, ContentError> {
   if (!Number.isInteger(input.rating) || input.rating < 1 || input.rating > 5) {
     return err("rating_out_of_range");
   }
@@ -60,7 +78,7 @@ export function parseReviewContent(input: {
     return err("invalid_characters");
   }
   const body = input.body.trim();
-  if (body === "") return err("body_required");
+  if (!allowRatingOnly && body === "") return err("body_required");
   if (body.length > MAX_BODY_CHARS) return err("body_too_long");
   const title = input.title?.trim() || null;
   if (title !== null && title.length > MAX_TITLE_CHARS) return err("title_too_long");

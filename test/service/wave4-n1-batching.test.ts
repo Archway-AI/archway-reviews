@@ -229,6 +229,108 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
     await w.close();
   });
 
+  it("requires fulfilled order evidence and keeps missing visibility off site after deadlines", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    const ring = derivedKeyring(
+      { k1: new Uint8Array(32).fill(7), k2: new Uint8Array(32).fill(8) },
+      "k2",
+    );
+    const deps = { pool: rlsPool, clock: w.clock, keyring: ring };
+    const csv = createImportService({
+      ...deps,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    const canonical = createCanonicalImportService(deps);
+    const email = "customer@shop.example";
+    const hash = emailHmac(ring, id, email, "k1").hmac;
+    const products = [
+      "ok",
+      "test",
+      "cancelled",
+      "unfulfilled",
+      "revoked",
+      "late",
+      "other",
+      "retained",
+    ];
+    for (const product of products) {
+      await w.pool.query(
+        `insert into review_request_order
+          (tenant_id,order_id,email_key_id,email_hmac,items,is_test_order,cancelled_at,fulfilled_at,revoked_at,created_at,updated_at,retained_email_hmacs)
+        values ($1,$2,'k1',$3,$4,$5,$6,$7,$8,'2026-01-01','2026-02-01',$9)`,
+        [
+          product === "other" ? other.id : id,
+          product,
+          product === "retained" ? emailHmac(ring, id, "new@shop.example", "k1").hmac : hash,
+          JSON.stringify([{ productId: product, lineItemId: "li" }]),
+          product === "test",
+          product === "cancelled" ? "2026-01-05" : null,
+          product === "unfulfilled" ? null : product === "late" ? "2026-11-01" : "2026-01-02",
+          product === "revoked" ? "2026-01-04" : null,
+          [hash],
+        ],
+      );
+    }
+    const header =
+      "Review ID,Product ID,Review Score,Review Content,Published,Reviewer Email,Review Creation Date,Verified Buyer";
+    const file = [
+      header,
+      ...products.map((p, i) => `r${i},${p},1,Review ${i},true,${email},2026-09-01,true`),
+    ].join("\n");
+    await csv.importYotpoCsv(id, file);
+    const backfill = (product: string, status: string | null) =>
+      canonicalRecord({
+        external_id: "back-" + product,
+        product_external_id: product,
+        reviewer_email: email,
+        status,
+      });
+    await canonical.importCanonicalItems(id, {
+      items: asRawItems([
+        backfill("ok", "approved"),
+        backfill("other", "approved"),
+        backfill("test", null),
+      ]),
+    });
+    const verified = await w.pool.query(
+      "select product_id from review where tenant_id=$1 and app_verification_status='verified_buyer'",
+      [id],
+    );
+    expect(verified.rows).toEqual([{ product_id: "ok" }, { product_id: "ok" }]);
+    const summary = await w.pool.query(
+      "select verified_count from store_rating_summary where tenant_id=$1",
+      [id],
+    );
+    expect(summary.rows).toEqual([{ verified_count: 2 }]);
+    const noVisibility = [
+      ["judgeme_csv", "id,product_id,rating,body\nj,91,1,Stars"],
+      ["okendo_csv", "ReviewId,ProductId,Rating,Body,Status\no,92,5,Great,"],
+      [
+        "yotpo_csv",
+        "Review ID,Product ID,Review Score,Review Content,Review Status\ny,93,4,Good,Escalated",
+      ],
+    ] as const;
+    for (const [source, payload] of noVisibility) {
+      const preview = await csv.previewCsv!(id, source, payload);
+      expect(preview.rows[0]).toMatchObject({ action: "hold", reason: "unconfirmed_visibility" });
+      const result = await csv.importCsvStream(id, {
+        source,
+        chunks: [payload],
+        fileHash: "b".repeat(64),
+      });
+      expect(result.counts).toMatchObject({ queuedForModeration: 1, publishedOnImport: 0 });
+    }
+    w.clock.advance(30 * DAY);
+    expect(await w.core.sweepDeadlines(id)).toEqual([]);
+    const held = await w.pool.query(
+      "select count(*)::int n from review where tenant_id=$1 and state='pending' and held_back_as='hidden'",
+      [id],
+    );
+    expect(held.rows).toEqual([{ n: 4 }]);
+    w.clock.advance(-30 * DAY);
+  });
   describe("1. canonical-import.ts: importCanonicalItems", () => {
     it("executes O(1) queries across 2 vs 25 creates and 2 vs 25 updates under FORCE RLS", async () => {
       const counter = createQueryCounter(rlsPool);
@@ -255,8 +357,9 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
 
       expect(create2).toMatchObject({ created: 2, updated: 0, rejected: 0 });
       expect(create25).toMatchObject({ created: 25, updated: 0, rejected: 0 });
-      expect(createQueries2).toBe(19);
-      expect(createQueries25).toBe(19);
+      // One order-evidence lookup covers all vendor claims in the batch.
+      expect(createQueries2).toBe(20);
+      expect(createQueries25).toBe(20);
 
       // Update all 2 vs all 25 existing reviews (new content + status flip + screening + decisions).
       counter.reset();
@@ -516,7 +619,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 3,
-        verifiedBuyer: true,
+        verifiedBuyer: false,
         heldBackAs: null,
       });
       expect(intra.authorEmailHmac).toBe(emailHmac(keyring, tenantId, "keepme@example.com").hmac);
@@ -563,7 +666,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 5,
-        verifiedBuyer: true,
+        verifiedBuyer: false,
       });
       expect(preMulti.editedAt?.toISOString()).toBe("2026-10-05T11:00:00.000Z");
       expect(preMulti.authorEmailHmac).toBe(
