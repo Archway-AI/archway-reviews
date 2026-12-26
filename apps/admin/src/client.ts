@@ -10,7 +10,7 @@ import type {
 import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import { isSafeKey } from "../../../src/domain/safe-key.ts";
-import { hasNarrowSample } from "../../../src/domain/fit-thresholds.ts";
+import { hasNarrowSample, supportsFitComparison } from "../../../src/domain/fit-thresholds.ts";
 import type {
   FitEvidence,
   FitLanguage,
@@ -2305,6 +2305,11 @@ function isFitEvidence(value: unknown, language: FitLanguage): boolean {
   if (!isFitEvidenceShape(value)) return false;
   const report = value as MerchantFitEvidence;
   if (report.language !== language) return false;
+  if (
+    (report.narrowShareChangePoints !== null || report.recurringNarrowFit) &&
+    (!supportsFitComparison(report.current) || !supportsFitComparison(report.previous))
+  )
+    return false;
   const rows = report.recurringVariants;
   if (!rows?.length) return true;
   if (

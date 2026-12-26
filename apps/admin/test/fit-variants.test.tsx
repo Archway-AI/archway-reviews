@@ -107,6 +107,35 @@ it("accepts the optional variant breakdown and rejects malformed or undersized r
   }
 });
 
+it("rejects an unsupported comparison from an older server without dropping a supported zero", async () => {
+  const report = await productEvidence();
+  const read = vi.fn(async () => Response.json(report));
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: read,
+  });
+  const sparse = {
+    ...report,
+    previous: { ...report.previous, matched: 0, mentions: { narrow: 0, standard: 0, wide: 0 } },
+    recurringNarrowFit: false,
+    recurringVariants: [],
+  };
+  for (const invalid of [
+    { ...sparse, narrowShareChangePoints: 30 },
+    { ...sparse, current: sparse.previous, narrowShareChangePoints: 0 },
+    { ...sparse, previous: { ...report.previous, truncated: true } },
+    { ...sparse, previous: { ...report.previous, sampled: 9 } },
+  ]) {
+    read.mockResolvedValueOnce(Response.json(invalid));
+    await expect(client.getFitEvidence("boots")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  }
+  read.mockResolvedValueOnce(Response.json({ ...sparse, narrowShareChangePoints: null }));
+  expect((await client.getFitEvidence("boots")).narrowShareChangePoints).toBeNull();
+  expect((await client.getFitEvidence("boots")).narrowShareChangePoints).toBe(0);
+});
+
 it("requires the requested language and preserves the encoded variant when reading Spanish", async () => {
   const product = await productEvidence();
   const spanish = { ...product, language: "es" as const };
