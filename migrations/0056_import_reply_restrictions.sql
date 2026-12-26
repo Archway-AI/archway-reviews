@@ -3,8 +3,9 @@
 create table public.import_reply_restriction (
   tenant_id uuid not null references public.tenant(id),
   reference_digest bytea not null check (octet_length(reference_digest) = 32),
+  product_digest bytea not null check (octet_length(product_digest) = 32),
   permission_digest bytea not null check (octet_length(permission_digest) = 32),
-  primary key (tenant_id, reference_digest, permission_digest)
+  primary key (tenant_id, reference_digest, product_digest, permission_digest)
 );
 
 create function public.import_reply_reference(uuid,text,text) returns bytea

@@ -476,7 +476,7 @@ function replyCandidate(prep: MatchInput, match: MatchedReview) {
     source: prep.row.source,
     sourceId: prep.row.sourceId,
     productId: match.productId,
-    variantId: match.variantId,
+    variantId: match.variantId ?? prep.row.variantId ?? null,
     digest: prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
   };
 }
@@ -906,10 +906,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             match &&
             (match.state === "erased" ||
               match.productId !== prep.resolvedProductId ||
-              (prep.row.variantId && prep.row.variantId !== match.variantId))
+              (prep.row.variantId && match.variantId && prep.row.variantId !== match.variantId))
           )
             continue;
-          if (match) replyMatches.push({ prep, matched: match });
+          // Remember a specific variant without withdrawing an already public
+          // unscoped reply until a valid row confirms the variant.
+          if (match && (!prep.row.variantId || match.variantId))
+            replyMatches.push({ prep, matched: match });
           const { source, sourceId, replyBody, variantId } = prep.row;
           if (!sourceId || !replyBody) continue;
           const restriction = {

@@ -275,3 +275,42 @@ it("rechecks privacy after another upload commits during order verification", as
     await close();
   }
 });
+
+it.each(["shopify", "commerce"] as const)(
+  "keeps a variant restriction when the %s review has no variant in the first valid file",
+  async (host) => {
+    const { core, upload, reads, service, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "variant.example.org" });
+      const blocked = (n: string) => row(n, n, "Withheld", "false", "22");
+      await upload(id, blocked("51"), blocked("52"), blocked("53"), blocked("55"));
+      await upload(id, row("51", "51", ""), row("52", "52", ""), row("54", "54", ""));
+      await upload(id, blocked("54"));
+      const incoming = [
+        row("51", "51", "Withheld", "true", "22"),
+        row("52", "52", "Withheld"),
+        row("53", "53", "Withheld", "true", "23"),
+        row("54", "54", "Withheld", "true", "22"),
+        row("55", "55", "Withheld"),
+      ];
+      const preview = await service().previewCsv!(
+        id,
+        "yotpo_csv",
+        [header, ...incoming].join("\n"),
+      );
+      await upload(id, ...incoming);
+      const shown = [];
+      for (const product of ["51", "52", "53", "54", "55"]) {
+        const page = await reads.productPage(id, product, {});
+        expect(page.reviews).toHaveLength(1);
+        const review = page.reviews[0]!;
+        expect(await reads.review(id, review.id)).toEqual(review);
+        shown.push(review.replies.map((r) => r.body));
+      }
+      expect(shown).toEqual([[], [], ["Withheld"], [], []]);
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([true, true, false, true, true]);
+    } finally {
+      await close();
+    }
+  },
+);

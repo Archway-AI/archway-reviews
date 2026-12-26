@@ -84,9 +84,15 @@ or a reply.
 
 With [migration 0056](../migrations/0056_import_reply_restrictions.sql),
 a rejected copy can restrict a reply in another part or later upload.
-The server stores two 32-byte fingerprints per distinct restriction. One
+The server stores three 32-byte fingerprints per distinct restriction. One
 binds the tenant, source and source ID. The second binds that fingerprint
-to the mapped product, optional variant and trimmed reply. This table
+to the mapped product and trimmed reply. The third also includes the variant.
+A known variant on the review takes precedence. Otherwise the importer
+checks the incoming variant. If either side lacks variant information, a
+new reply stays private for that reference and product. Different explicit
+variants do not match. Withdrawing an existing public reply requires a
+matching variant if the restriction specifies one. Check previously
+published replies without a variant separately. This table
 contains no source IDs, author fields or reply text. Treat these fingerprints
 as sensitive pseudonymous data. A repeated restriction has no additional
 effect. An unchanged copy marked public cannot undo it.
