@@ -1,3 +1,4 @@
+import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
 import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
 import type { ExtraReviewFilters } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
@@ -244,6 +245,22 @@ export async function decidedRatingSnapshot(
   );
   if (rows.length > 10000 || Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES)
     return null;
+  return rows;
+}
+
+/** Read just identities and team flags. No reviewer or private note content enters a bulk plan. */
+export async function followUpSelection(db: Db, tenantId: string, filter: DecidedReviewFilter) {
+  const params: unknown[] = [tenantId];
+  const conditions = filterSql(filter, params);
+  const { rows } = await db.query<TeamRow & { revision: number; state: string }>(
+    `select chosen.*,coalesce(f.version,0) as version,coalesce(f.tags,'{}'::text[]) as tags,coalesce(f.escalated,false) as escalated
+   from (select r.id,r.state,v.n as revision
+     from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
+     where ${DECIDED_REVIEW}${conditions.sql}
+     order by r.id limit ${FOLLOW_UP_LIMIT + 1}) chosen
+   left join review_follow_up f on f.tenant_id=$1 and f.review_id=chosen.id order by chosen.id`,
+    params,
+  );
   return rows;
 }
 

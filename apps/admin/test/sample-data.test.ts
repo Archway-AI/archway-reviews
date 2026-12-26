@@ -1027,6 +1027,7 @@ describe("sample data: every client method", () => {
   > = {
     getModerationQueue: (c) => c.getModerationQueue(),
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
+    bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
     getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
     saveReviewFollowUp: (c) =>
       c.saveReviewFollowUp("rev-d-201", {

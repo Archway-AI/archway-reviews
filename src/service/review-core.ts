@@ -368,7 +368,7 @@ export const DECIDED_REVIEW_LIMITS = {
 } as const;
 
 import { validExtraFilters } from "../domain/review-views.ts";
-function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
+export function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
   const { limit = DECIDED_REVIEW_LIMITS.defaultLimit, offset = 0, ...filters } = options;
   if (
     !Number.isSafeInteger(limit) ||

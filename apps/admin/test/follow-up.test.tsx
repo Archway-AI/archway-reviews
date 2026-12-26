@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
+import { BulkFollowUp } from "../src/studio/views/reviews/BulkFollowUp.tsx";
 import { afterEach, expect, it, vi } from "vitest";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { ReviewsAdminApiError } from "../src/client.ts";
@@ -132,4 +133,52 @@ it("does not overwrite operator input when a default arrives late", async () => 
   await load();
   await settle();
   expect(list).toHaveBeenLastCalledWith({ subject: "store", limit: 25, offset: 0 });
+});
+
+it("previews across pages, keeps exclusions and requires confirmation to make changes", async () => {
+  const client = createSampleReviewsAdminClient();
+  const page = await client.listDecidedReviews({ limit: 2 });
+  const next = await client.listDecidedReviews({ limit: 2, offset: 2 });
+  expect(next.items.length).toBeGreaterThan(0);
+  const view = mount(<BulkFollowUp options={{ limit: 2, offset: 0 }} page={page} />, { client });
+  mounted.push(view);
+  const root = view.container;
+  setValue(root.querySelector<HTMLInputElement>("input[maxlength]")!, "Priority");
+  click(root.querySelector('input[type="checkbox"]')!);
+  view.rerender(<BulkFollowUp options={{ limit: 2, offset: 2 }} page={next} />);
+  click(byText(root, "button", "Preview update"));
+  await settle();
+  const apply = byText(root, "button", /Apply to/);
+  expect((await client.listDecidedReviews({ tag: "priority" })).total).toBe(0);
+  click(apply);
+  await settle();
+  const tagged = await client.listDecidedReviews({ tag: "priority" });
+  expect(tagged.total).toBe(page.total - 1);
+  expect((await client.getReviewFollowUp(page.items[0]!.id)).tags).not.toContain("priority");
+  expect(view.runtime.invalidate).toHaveBeenCalled();
+});
+
+it("resets previews for a different filter and handles outdated counts without applying", async () => {
+  const client = createSampleReviewsAdminClient();
+  const page = await client.listDecidedReviews({});
+  const view = mount(<BulkFollowUp options={{}} page={page} />, { client });
+  mounted.push(view);
+  const root = view.container;
+  const preview = async () => {
+    setValue(root.querySelector<HTMLInputElement>("input[maxlength]")!, "priority");
+    click(byText(root, "button", "Preview update"));
+    await settle();
+  };
+  await preview();
+  expect(root.textContent).toContain("Apply to");
+  view.rerender(
+    <BulkFollowUp options={{ state: "published" }} page={{ ...page, total: page.total + 1 }} />,
+  );
+  expect(root.textContent).not.toContain("Apply to");
+  await preview();
+  expect(root.textContent).toContain("Matches changed");
+  expect(root.textContent).not.toContain("Apply to");
+  view.rerender(<BulkFollowUp options={{}} page={{ ...page, total: 1001 }} />);
+  expect(root.textContent).toContain("Narrow the filters");
+  expect(root.textContent).not.toContain("Preview update");
 });

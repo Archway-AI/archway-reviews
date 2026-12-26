@@ -137,6 +137,64 @@ describe("Operator follow-up", () => {
     });
     expect(value.version).toBe(1);
   });
+  it("previews every page, respects exclusions and refuses stale approval without partial changes", async () => {
+    const { id, review, submit } = await fixture();
+    for (let i = 0; i < 26; i++) {
+      const current = await submit();
+      await w.core.decide(id, current, { action: "publish", revision: 1 }, lead, randomUUID());
+    }
+    const path = "/bulk/follow-up?state=published&productId=mug";
+    const batch = { action: "add_tag", tag: "fragile", exclude: [review] };
+    const post = async (body: unknown) => call(id, lead, path, body);
+    const preview = (await (await post(batch)).json()) as { selection: string };
+    expect(preview).toMatchObject({ matched: 27, excluded: 1, changes: 26, applied: false });
+    expect((await call(id, moderator, path, batch)).status).toBe(403);
+    expect((await call(id, agent, path, batch)).status).toBe(403);
+    for (const query of [
+      "&bogus=1",
+      "&offset=1",
+      "&limit=1",
+      "&operatorId=lead",
+      "&export=ratings",
+    ]) {
+      expect((await call(id, lead, path + query, batch)).status).toBe(400);
+    }
+    expect((await post({ ...batch, exclude: [randomUUID()] })).status).toBe(409);
+    expect((await post({ ...batch, action: "publish" })).status).toBe(400);
+    expect((await post({ ...batch, tag: "bad tag" })).status).toBe(400);
+    expect((await post({ ...batch, tag: "other", confirm: preview.selection })).status).toBe(409);
+    const other = (await w.core.listDecidedReviews(id, { limit: 30 })).items.find(
+      (x) => x.id !== review,
+    )!;
+    const route = "/" + other.id + "/follow-up";
+    await call(id, moderator, route, write);
+    expect((await post({ ...batch, confirm: preview.selection })).status).toBe(409);
+    expect((await w.core.listDecidedReviews(id, { tag: "fragile" })).total).toBe(0);
+    const ready = (await (await post(batch)).json()) as { selection: string };
+    const apply = { ...batch, confirm: ready.selection };
+    expect(await (await post(apply)).json()).toMatchObject({ applied: true, changes: 26 });
+    expect((await post(apply)).status).toBe(409);
+    expect((await w.core.listDecidedReviews(id, { tag: "fragile" })).total).toBe(26);
+    expect(await (await call(id, lead, route)).json()).toMatchObject({
+      tags: ["fit", "fragile", "shipping"],
+      note: write.note,
+      owner: moderator.id,
+      escalated: true,
+      version: 2,
+    });
+    expect(await (await call(id, lead, "/" + review + "/follow-up")).json()).toMatchObject({
+      tags: [],
+      version: 0,
+    });
+    expect(await (await post(batch)).json()).toMatchObject({ changes: 0 });
+    const clear = { action: "resolve", exclude: [] };
+    const proposed = (await (await post(clear)).json()) as { selection: string };
+    expect(await (await post({ ...clear, confirm: proposed.selection })).json()).toMatchObject({
+      changes: 1,
+      applied: true,
+    });
+    expect((await w.core.listDecidedReviews(id, { escalation: "open" })).total).toBe(0);
+  });
   it("includes untouched reviews in unassigned and rejects malformed changes and filters", async () => {
     const { id, review } = await fixture();
     expect(

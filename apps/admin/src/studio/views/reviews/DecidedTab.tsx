@@ -30,6 +30,7 @@ import {
 } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
+import { BulkFollowUp } from "./BulkFollowUp.tsx";
 import { RatingsExport } from "./RatingsExport.tsx";
 import { SavedViews } from "./SavedViews.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
@@ -564,6 +565,7 @@ export function DecidedTab() {
         {listPage && listPage.total > 0 && typeof client.exportReviewRatings === "function" && (
           <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
         )}
+        <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
         <SavedViews
           client={client}
           onDefault={applyDefault}

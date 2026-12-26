@@ -6837,7 +6837,10 @@ import {
   normalizeOkendoRecord,
   normalizeYotpoRecord,
 } from "../../../../src/domain/csv-vendors.ts";
+import { planChanges } from "../../../../src/domain/bulk-follow-up.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
+  let previewKey = "",
+    previewId = 0;
   let workspace: ReviewWorkspace = { version: 0, views: [], shared: [] };
   const { state } = ctx;
   return {
@@ -6846,6 +6849,49 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getModerationItem(reviewId) {
       return moderationItem(requireReview(state, reviewId)) ?? fail(404, "not_found");
+    },
+    async bulkReviewFollowUp(filters, cmd) {
+      const rows = listDecided(state, { ...filters, limit: 100 }).items.map((item) => ({
+        id: item.id,
+        ...(state.followUps.get(item.id) ?? emptyFollowUp()),
+      }));
+      const key = JSON.stringify([
+        filters,
+        cmd.action,
+        cmd.tag,
+        cmd.exclude,
+        rows.map((r) => [r.id, r.version]),
+      ]);
+      if (!cmd.confirm) {
+        previewKey = key;
+        previewId++;
+      }
+      const selection = previewId.toString(16).padStart(64, "0");
+      if (cmd.confirm && (cmd.confirm !== selection || key !== previewKey))
+        fail(409, "command_conflict");
+      const changes = planChanges(rows, cmd);
+      if (cmd.confirm) {
+        for (const { row, tags, escalated, event } of changes) {
+          state.followUps.set(row.id, {
+            version: row.version + 1,
+            tags,
+            escalated,
+            owner: row.owner,
+            note: row.note,
+            history: [
+              { by: "demo", whenMs: ctx.now().getTime(), changes: [event] },
+              ...row.history.slice(0, 19),
+            ],
+          });
+        }
+      }
+      return {
+        changes: changes.length,
+        matched: rows.length,
+        excluded: cmd.exclude.length,
+        applied: !!cmd.confirm,
+        selection,
+      };
     },
     async getReviewFollowUp(id) {
       requireDecided(state, id);

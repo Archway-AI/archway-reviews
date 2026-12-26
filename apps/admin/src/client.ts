@@ -620,6 +620,11 @@ import {
   type FollowUp,
   type FollowUpEdit,
 } from "../../../src/domain/review-follow-up.ts";
+import {
+  isBulkResult as isBulkFollowUpResult,
+  type BulkFollowUpRequest,
+  type BulkFollowUpResult,
+} from "../../../src/domain/bulk-follow-up.ts";
 export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
@@ -804,6 +809,10 @@ export class ReviewsAdminApiError extends Error {
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
   getModerationItem(reviewId: string): Promise<ModerationItem>;
+  bulkReviewFollowUp(
+    filters: Omit<AdminDecidedReviewListOptions, "limit" | "offset">,
+    cmd: BulkFollowUpRequest,
+  ): Promise<BulkFollowUpResult>;
   getReviewFollowUp(reviewId: string): Promise<FollowUp>;
   saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
   exportReviewRatings(
@@ -2483,6 +2492,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           isModerationItem,
         ),
         (item) => [item.review.id],
+      ),
+    bulkReviewFollowUp: (filters, cmd) =>
+      call(
+        "POST",
+        `/v1/admin/reviews/bulk/follow-up${query(decidedQuery(filters))}`,
+        (v) =>
+          isBulkFollowUpResult(v) &&
+          v.applied === (cmd.confirm !== undefined) &&
+          (!cmd.confirm || v.selection === cmd.confirm),
+        cmd,
       ),
     getReviewFollowUp: (reviewId) =>
       call(

@@ -1,6 +1,7 @@
 import type pg from "pg";
 import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { bulkFollowUp } from "../service/bulk-follow-up.ts";
 import { reviewFollowUp } from "../service/review-follow-up.ts";
 import { validExtraFilters, type ExtraReviewFilters } from "../domain/review-views.ts";
 import { setImmediate } from "node:timers/promises";
@@ -342,6 +343,7 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/moderation/bulk-decide        { action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
  *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
+ *   POST /v1/admin/reviews/bulk/follow-up     {action, tag?, exclude, confirm?}
  *   GET  /v1/admin/reviews/:reviewId/follow-up
  *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
@@ -453,6 +455,31 @@ export function createAdminModerationHandler(
       }
     }
 
+    if (request.method === "POST" && rest === "reviews/bulk/follow-up" && deps.pool) {
+      try {
+        requireLead(auth.actor);
+        if (
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !DECIDED_REVIEW_PARAMS.includes(key) || ["offset", "limit", "export"].includes(key),
+          )
+        )
+          throw new ReviewError("invalid_command");
+        const report = await bulkFollowUp(
+          deps.pool,
+          auth.tenantId,
+          auth.actor,
+          parseDecidedReviewQuery(url.searchParams),
+          await readJsonBody(request),
+          (deps.clock ?? systemClock).now(),
+        );
+        return report
+          ? jsonResponse(200, report)
+          : jsonResponse(413, { error: "selection_too_large" });
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
     const withId = /^(moderation\/items|reviews)\/([^/]+)(\/.*)?$/.exec(rest);
     const route = `${request.method} ${withId ? `${withId[1]}/:id${withId[3] ?? ""}` : rest}`;
     const id = decodePathSegment(withId?.[2] ?? "");

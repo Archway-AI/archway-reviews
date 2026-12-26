@@ -1,7 +1,8 @@
 import { it, expect } from "vitest";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
-import { createWorld } from "../support/world.ts";
+import { bulkFollowUp } from "../../src/service/bulk-follow-up.ts";
+import { createWorld, lead } from "../support/world.ts";
 
 const makeFile = (start: number, count: number) => {
   const rows = ["id,product_id,rating,body,review_date,reviewer_name,curated"];
@@ -108,6 +109,21 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1")(
         row.stars.forEach((n, i) => exported.set([row.id, i + 1].join("/"), n));
       }
       expect(exported).toEqual(expected);
+      const oversized = await measure("bulk-cap", 1001, () =>
+        bulkFollowUp(
+          w.pool,
+          id,
+          lead,
+          { state: "published" },
+          { action: "escalate", exclude: [] },
+          w.clock.now(),
+        ),
+      );
+      expect(oversized).toBeNull();
+      const team = await w.pool.query("select 1 from review_follow_up where tenant_id=$1 limit 1", [
+        id,
+      ]);
+      expect(team.rowCount).toBe(0);
     } finally {
       await w.close();
     }

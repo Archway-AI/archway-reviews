@@ -272,6 +272,13 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
   });
 
   it("round-trips a team note without adding a public response", async () => {
+    const preview = await same(
+      client.bulkReviewFollowUp(
+        { state: "published", productId: "mug" },
+        { action: "escalate", exclude: [ids.published] },
+      ),
+    );
+    expect(preview).toMatchObject({ matched: 3, changes: 2, excluded: 1, applied: false });
     const item = await same(client.getReviewFollowUp(ids.published));
     const changed = await same(
       client.saveReviewFollowUp(ids.published, {
