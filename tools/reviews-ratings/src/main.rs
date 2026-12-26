@@ -212,7 +212,16 @@ fn run() -> Option<bool> {
         None => None,
     };
     let report = compare(left, right, check);
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    // Unix stdout treats a bad descriptor as a successful write. Use a
+    // checked duplicate so a read-only destination fails the comparison.
+    #[cfg(unix)]
+    let output = {
+        use std::os::fd::AsFd;
+        File::from(io::stdout().as_fd().try_clone_to_owned().ok()?)
+    };
+    #[cfg(not(unix))]
+    let output = io::stdout().lock();
+    let mut out = io::BufWriter::new(output);
     serde_json::to_writer_pretty(&mut out, &report).ok()?;
     writeln!(out).ok()?;
     out.flush().ok()?;

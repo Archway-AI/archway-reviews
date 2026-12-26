@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
@@ -148,6 +148,60 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
     run("node", false, 0);
     run("rust", true, 2);
     run("node", true, 2);
+  },
+  120_000,
+);
+
+it("never certifies a comparison when stdout cannot accept the report", () => {
+  const fd = openSync(a, "r");
+  try {
+    const commands = [[process.execPath, "scripts/reconcile-ratings.ts"]];
+    if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1")
+      commands.push(["tools/reviews-ratings/target/release/reviews-ratings"]);
+    for (const [tool, ...args] of commands) {
+      const result = spawnSync(tool!, [...args, a, a], {
+        stdio: ["ignore", fd, "pipe"],
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      expect(result.status, tool + ": " + result.stderr).toBe(2);
+      expect(result.stderr).not.toContain(dir);
+    }
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
+  "bounds the inventory and total size and part count of disjoint exports",
+  () => {
+    const rows = Array.from({ length: 65 }, (_, i) => ({ ...row, id: String(i) }));
+    const parts = rows.map((item, i) => file("part" + i, [item]));
+    for (const count of [64, 65]) {
+      const selected = rows.slice(0, count);
+      const catalog = file(
+        "expected",
+        selected.map(({ scope, id }) => ({ scope, id })),
+      );
+      const more = parts.slice(1, count).flatMap((path) => ["--candidate-part", path]);
+      compare(
+        [file("all", selected), parts[0]!, "--inventory", catalog, ...more],
+        count === 64 ? 0 : 2,
+      );
+    }
+    const oversized = join(dir, "oversized");
+    const inventory = Array.from({ length: 300_001 }, (_, i) =>
+      JSON.stringify({ scope: "product", id: String(i) }),
+    );
+    writeFileSync(oversized, "[" + inventory.join(",") + "]");
+    compare([a, a, "--inventory", oversized], 2);
+    const large = join(dir, "padded");
+    writeFileSync(large, JSON.stringify([row]).padEnd(64 * 1024 * 1024, " "));
+    const single = file("single", [list[0]]);
+    compare([a, large, "--inventory", single], 0);
+    compare([a, large, "--inventory", catalog, "--candidate-part", b], 2);
+    appendFileSync(large, " ");
+    compare([a, large, "--inventory", single], 2);
   },
   120_000,
 );

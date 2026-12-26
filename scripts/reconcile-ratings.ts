@@ -44,8 +44,12 @@ function run(args: string[]) {
 
 try {
   const result = run(process.argv.slice(2));
-  console.log(JSON.stringify(result, null, 2));
   if (!result.matched) process.exitCode = 1;
+  process.stdout.once("error", () => {
+    process.exitCode = 2;
+    console.error("Unable to write the complete comparison report.");
+  });
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 } catch {
   console.error(
     "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--source-part file | --candidate-part file]...]. Check file bounds and unique subjects.",

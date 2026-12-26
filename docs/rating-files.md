@@ -29,11 +29,11 @@ node scripts/reconcile-ratings.ts source.json first.json --inventory catalog.jso
 
 Both inventory commands accept up to 64 regular files per side, one inventory file, 64 MiB per side and another 64 MiB for inventory. Each side and the inventory may have up to 300,000 subjects. The native two-file mode keeps those bounds. The original TypeScript two-file mode retains its historical behavior without these caps. Neither two-file mode can detect a subject omitted on both sides. Do not retry a rejected export through a more permissive path.
 
-| Exit | Action                                                                                                                                                                                             |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Preserve the report with the input receipts. Every supplied bucket agrees. Inventory mode also requires exact catalog coverage. Continue the other migration checks.                               |
-| 1    | Keep the switch paused. Inspect one-sided subjects and candidate minus source for each star. Check `inventory.missingFromBoth` and `inventory.unexpected`. Reconcile the records before repeating. |
-| 2    | Discard any incomplete report. Inspect file access, input shape, duplicate subjects, limits, arguments and output capacity. Regenerate complete inputs and run again.                              |
+| Exit | Action                                                                                                                                                                                                                 |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Require a complete, parseable report with `matched` true. Preserve it with the input receipts. Every supplied bucket agrees. Inventory mode also requires exact catalog coverage. Continue the other migration checks. |
+| 1    | Keep the switch paused. Inspect one-sided subjects and candidate minus source for each star. Check `inventory.missingFromBoth` and `inventory.unexpected`. Reconcile the records before repeating.                     |
+| 2    | Discard any incomplete report. Inspect file access, input shape, duplicate subjects, limits, arguments and output capacity. Regenerate complete inputs and run again.                                                  |
 
 The report's `subjects` counts the observed union. The inventory count is independent. Matching totals cannot establish identity, disclosure, consent, grouping or media fidelity. Never change visibility to close a difference.
 
