@@ -14,26 +14,31 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Stars = [i64; 5];
-type Observations = HashMap<String, Subject>;
+type Observations = HashMap<String, Observation>;
 
-struct Subject {
-    observation: Observation,
-    expected: bool,
+// Store the inventory flag next to the variant tag. An outer struct adds a
+// word of padding to every subject, even when no inventory was requested.
+enum Observation {
+    Source { counts: Stars, expected: bool },
+    Candidate { expected: bool },
+    Compared { delta: Stars, expected: bool },
 }
 
-impl Subject {
-    fn new(observation: Observation) -> Self {
-        Self {
-            observation,
+impl Observation {
+    fn source(counts: Stars) -> Self {
+        Self::Source {
+            counts,
             expected: false,
         }
     }
-}
 
-enum Observation {
-    Source(Stars),
-    Candidate,
-    Compared(Stars),
+    fn expected(&mut self) -> &mut bool {
+        match self {
+            Self::Source { expected, .. }
+            | Self::Candidate { expected }
+            | Self::Compared { expected, .. } => expected,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -137,14 +142,20 @@ fn read_parts(
 fn observe_candidate(rows: &mut Observations, key: String, counts: Stars) -> Option<()> {
     match rows.entry(key) {
         Entry::Vacant(entry) => {
-            entry.insert(Subject::new(Observation::Candidate));
+            entry.insert(Observation::Candidate { expected: false });
         }
         Entry::Occupied(mut entry) => {
-            let Observation::Source(original) = &entry.get().observation else {
+            let Observation::Source {
+                counts: original, ..
+            } = entry.get()
+            else {
                 return None;
             };
             let delta = std::array::from_fn(|i| counts[i] - original[i]);
-            entry.get_mut().observation = Observation::Compared(delta);
+            entry.insert(Observation::Compared {
+                delta,
+                expected: false,
+            });
         }
     }
     Some(())
@@ -165,10 +176,9 @@ fn check_inventory(
             return None;
         }
         if let Some(subject) = rows.get_mut(&row.key) {
-            if subject.expected {
+            if std::mem::replace(subject.expected(), true) {
                 return None;
             }
-            subject.expected = true;
         } else {
             missing_from_both.push(row.key);
         }
@@ -192,17 +202,20 @@ fn compare(
 ) -> Report {
     let subjects = rows.len();
     let mut differences = Vec::new();
-    for (subject, state) in rows {
+    for (subject, mut state) in rows {
         if let Some(catalog) = &mut inventory
-            && !state.expected
+            && !*state.expected()
         {
             catalog.unexpected.push(subject.clone());
         }
-        let (reason, by_star) = match state.observation {
-            Observation::Source(_) => ("missing_in_candidate", None),
-            Observation::Candidate => ("only_in_candidate", None),
-            Observation::Compared([0, 0, 0, 0, 0]) => continue,
-            Observation::Compared(delta) => ("rating_delta", Some(delta)),
+        let (reason, by_star) = match state {
+            Observation::Source { .. } => ("missing_in_candidate", None),
+            Observation::Candidate { .. } => ("only_in_candidate", None),
+            Observation::Compared {
+                delta: [0, 0, 0, 0, 0],
+                ..
+            } => continue,
+            Observation::Compared { delta, .. } => ("rating_delta", Some(delta)),
         };
         differences.push(Difference {
             subject,
@@ -262,7 +275,7 @@ fn run() -> Option<bool> {
             Some(
                 rows.len() < 300_000
                     && rows
-                        .insert(row.key, Subject::new(Observation::Source(row.stars?)))
+                        .insert(row.key, Observation::source(row.stars?))
                         .is_none(),
             )
         },
@@ -326,14 +339,8 @@ mod tests {
     #[test]
     fn reports_each_bucket_even_when_totals_and_mean_agree() {
         let mut rows = Observations::from([
-            (
-                "product/one".into(),
-                Subject::new(Observation::Source([0, 2, 0, 2, 0])),
-            ),
-            (
-                "store/site".into(),
-                Subject::new(Observation::Source([0; 5])),
-            ),
+            ("product/one".into(), Observation::source([0, 2, 0, 2, 0])),
+            ("store/site".into(), Observation::source([0; 5])),
         ]);
         observe_candidate(&mut rows, "product/one".into(), [1, 0, 2, 0, 1]).unwrap();
         observe_candidate(&mut rows, "group/one".into(), [0; 5]).unwrap();
