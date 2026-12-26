@@ -226,13 +226,14 @@ function revisionVisits({ plan }: Explained): number {
 describe(`decided review list over ${REVIEWS} reviews`, () => {
   let w: World;
   let tenantId: string;
+  let otherTenantId: string;
   /** The production role: `reviews_app`, NOBYPASSRLS, so every plan below runs under FORCE RLS. */
   let appPool: pg.Pool;
 
   beforeAll(async () => {
     w = await createWorld();
     tenantId = (await w.tenant("decided-perf.myshopify.com")).id;
-    const otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
+    otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
     await seedDecidedReviews(w.pool, tenantId, w.clock.now(), REVIEWS);
     await seedDecidedReviews(w.pool, otherTenantId, w.clock.now(), REVIEWS * 4);
     for (const id of [tenantId, otherTenantId])
@@ -377,15 +378,20 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     });
   });
 
-  it("avoids probing a revert target for every ordinary decision in the inbox count", async () => {
-    const [count] = await explainPage(page);
-    const visits = executedNodes(count!.plan)
-      .filter((node) => node["Relation Name"] === "decision")
-      .reduce((n, node) => n + node["Actual Loops"], 0);
-    // Allow one decision probe per review plus extra work for the three
-    // histories in twenty with reversals. The old plan made 18,000 probes.
-    expect(visits).toBeLessThan(REVIEWS * 1.5);
-  });
+  it.each([REVIEWS, REVIEWS * 4])(
+    "avoids per-review probes on ordinary histories in the %i-review count",
+    async (size) => {
+      const [count] = await explainPage(page, size === REVIEWS ? tenantId : otherTenantId);
+      const decisions = executedNodes(count!.plan).filter(
+        (node) => node["Relation Name"] === "decision",
+      );
+      const visits = decisions.reduce((n, node) => n + node["Actual Loops"], 0);
+      // Two set reads per store. Leave room for other index plans without
+      // permitting one lookup per review.
+      expect(visits).toBeLessThan(10);
+      expect(decisions.filter((node) => node["Node Type"] === "Seq Scan")).toEqual([]);
+    },
+  );
 
   it("keeps only effective decisions for a small store alongside reversal-heavy neighbors", async () => {
     const { id } = await w.tenant();

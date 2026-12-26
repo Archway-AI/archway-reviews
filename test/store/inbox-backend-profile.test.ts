@@ -32,7 +32,10 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
     const git = (...args: string[]) =>
       execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
     assert.equal(git("status", "--porcelain"), "");
-    assert.equal(git("rev-parse", "HEAD"), "a68244a4b035ca4f0c3f3591bb019c7ae5df8358");
+    const baseline = git("rev-parse", "HEAD");
+    const sets = baseline === "277b583dfc04facd988da9e4c0b65701eeca2bed";
+    if (!sets) assert.equal(baseline, "a68244a4b035ca4f0c3f3591bb019c7ae5df8358");
+    console.info(JSON.stringify({ profileBaseline: baseline }));
     const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
     const original: typeof import("../../src/store/decided-reviews.ts") = await import(
       /* @vite-ignore */ path
@@ -80,7 +83,8 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
           }
           assert.deepEqual(await profile("candidate"), await profile("baseline"));
           const order = ["baseline", "candidate"] as const;
-          for (let round = 0; round < 4; round++) {
+          const rounds = sets ? 6 : 4;
+          for (let round = 0; round < rounds; round++) {
             for (const side of round % 2 ? order.toReversed() : order) {
               const before = backend(pid);
               const cpu = process.cpuUsage();

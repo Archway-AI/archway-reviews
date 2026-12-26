@@ -181,24 +181,24 @@ const PUBLISHED_BY_RATING = `from review_revision v
   where v.tenant_id = $1 and ${DECIDED_REVIEW}`;
 
 /**
- * For the whole inbox, find reviews with a reversal once. Only those need to
- * compare decision IDs against revert targets. Ordinary histories can use
- * the smaller review-scope index. Each probe returns at most one row, even
- * when an operator has changed a decision several times.
+ * Bound the decision scan by the tenant's first and last decided review
+ * IDs. Remove only exact (review, decision) reversal targets, then count
+ * the distinct surviving review IDs that are still in a decided state.
  */
-const COUNT_INBOX = `select count(*)::int as total from review r
-  left join (
-    select distinct review_id from decision
+const COUNT_INBOX = `select count(*)::int as total from (
+  select r.id from review r where ${DECIDED_REVIEW}
+  intersect
+  select review_id from (
+    select d.review_id, d.id from decision d
+    where d.tenant_id = $1 and ${REVIEW_DECISION}
+      and d.review_id between
+        (select id from review r where ${DECIDED_REVIEW} order by id limit 1) and
+        (select id from review r where ${DECIDED_REVIEW} order by id desc limit 1)
+    except
+    select review_id, reverts_decision_id from decision
     where tenant_id = $1 and reverts_decision_id is not null
-  ) undone on undone.review_id = r.id
-  where ${DECIDED_REVIEW}
-    and case when undone.review_id is null then
-      (select true from decision d where d.tenant_id = r.tenant_id
-        and d.review_id = r.id and ${REVIEW_DECISION} limit 1)
-    else
-      (select true from decision d where d.tenant_id = r.tenant_id
-        and d.review_id = r.id and ${CANDIDATE_DECISION} limit 1)
-    end`;
+  ) effective
+) decided`;
 
 /** Match rating and text against the same decided revision the operator sees. */
 function filterSql(filter: DecidedReviewFilter, params: unknown[]) {

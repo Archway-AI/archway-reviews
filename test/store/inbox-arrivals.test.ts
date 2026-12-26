@@ -15,6 +15,11 @@ import { createWorld } from "../support/world.ts";
 
 const checkout = process.env.REVIEWS_INBOX_BASELINE;
 const mode = process.env.REVIEWS_INBOX_ARRIVALS;
+const expectedBaseline = new Map([
+  ["1", "402ddd3b66b5e27dd889b0a5afa505b0116fe569"],
+  ["count", "a68244a4b035ca4f0c3f3591bb019c7ae5df8358"],
+  ["sets", "277b583dfc04facd988da9e4c0b65701eeca2bed"],
+]).get(mode ?? "");
 const tasks = [
   { name: "first", tenant: 0, offset: 0 },
   { name: "large", tenant: 1, offset: 0 },
@@ -62,17 +67,12 @@ it("keeps small samples out of tail comparisons and counts the slowest reads", (
   });
 });
 
-it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && (mode === "1" || mode === "count"))(
+it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
   "compares scheduled arrivals under bounded tenant and pool admission",
   async () => {
     const baseline = cleanRevision(checkout!);
-    const compareCount = mode === "count";
-    assert.equal(
-      baseline,
-      compareCount
-        ? "a68244a4b035ca4f0c3f3591bb019c7ae5df8358"
-        : "402ddd3b66b5e27dd889b0a5afa505b0116fe569",
-    );
+    const compareCount = mode !== "1";
+    assert.equal(baseline, expectedBaseline);
     console.info(
       JSON.stringify({
         arrivals: "config",
