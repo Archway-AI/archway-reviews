@@ -64,6 +64,7 @@ import {
   lockInvitationAddress,
   listRequestsForOrder,
   markOrderTimestamp,
+  markRequestBounceByMessageId,
   markRequestEngagement,
   markRequestEngagementByMessageId,
   markTenantUninstalled,
@@ -389,6 +390,13 @@ export interface RequestService {
     tenantId: string,
     providerMessageId: string,
     kind: RequestEngagement,
+  ): Promise<boolean>;
+  /** First observed bounce, only for a matching provider send. Does not change delivery policy. */
+  recordBounceByMessageId(
+    tenantId: string,
+    provider: "resend" | "ses_tenant",
+    providerMessageId: string,
+    recipient: string,
   ): Promise<boolean>;
   handleOneClickUnsubscribe(
     token: string,
@@ -2885,6 +2893,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const state = await lockTenantState(db, tenantId);
         if (!state || state === "redacting") return false;
         return markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now());
+      });
+    },
+
+    async recordBounceByMessageId(tenantId, provider, providerMessageId, recipient) {
+      if (!isUuid(tenantId) || !providerMessageId.trim() || !isSingleEmailAddress(recipient))
+        return false;
+      const recipientHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, recipient);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockTenantState(db, tenantId)) !== "active") return false;
+        await lockTenantRedactionGateShared(db, tenantId);
+        return markRequestBounceByMessageId(
+          db,
+          tenantId,
+          provider,
+          providerMessageId,
+          recipientHash,
+          clock.now(),
+        );
       });
     },
 
