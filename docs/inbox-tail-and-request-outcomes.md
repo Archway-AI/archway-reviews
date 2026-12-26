@@ -36,6 +36,32 @@ The fixture observed 216.14 seconds for the paired batches, 3.74 seconds of Node
 
 **Decision.** Keep the reduction in revision reads. Total search p99 remained flat and team-filter p99 rose. Do not raise pool limits or claim fleet-wide p99 improvement from this comparison. Repeat on a quiet host with a fixed arrival rate, production pool limits and separate wait measurements before changing concurrency. Measure temporary disk use on wider search matches. A long list of IDs in application memory would break the page bound.
 
+### Scheduled arrivals with bounded admission
+
+The [scheduled test](../test/store/inbox-arrivals.test.ts) compares the original six page statements at `402ddd3b` with three at `f58440b8`. Use clean trusted checkouts, matching frozen dependencies and disposable PostgreSQL 18. This separate run used Node 24.24.0 on the Mini. Host load varied from 4.48 to 19.68 at block end.
+
+```sh
+env -u TEST_DATABASE_URL REVIEWS_INBOX_BASELINE=/path/to/trusted/402ddd3 \
+  REVIEWS_INBOX_ARRIVALS=1 pnpm test --maxWorkers=1 --silent=false test/store/inbox-arrivals.test.ts
+```
+
+Four rounds alternate the version order. Each round schedules 30 requests per task per version. The 10k store receives first-page and offset-4,000 requests. The 40k store receives first-page requests. Both return 25 reviews per page. The harness admits at most four outstanding reads per store across four shared connections. A refusal here is a skipped benchmark slot. It does not measure HTTP errors. Times start at the scheduled instant and include event-loop delay, pool wait, transaction and tenant setup, page work and commit. A 2 ms delay means a timer after each page statement, not a measured network round trip.
+
+Each row shows admitted requests out of 120 and p50 / p95 / p99 in milliseconds for those reads only. The second slowest observation determines p99 for 120 samples.
+
+| Offered reads/s | Delay | Task      | Six admitted | Six times                | Three admitted | Three times              |
+| --------------- | ----- | --------- | -----------: | ------------------------ | -------------: | ------------------------ |
+| 20              | 0     | 10k first |          120 | 20.25 / 68.10 / 75.02    |            120 | 18.11 / 38.96 / 47.57    |
+| 20              | 0     | 40k first |          120 | 69.25 / 173.33 / 203.90  |            120 | 62.23 / 134.74 / 143.18  |
+| 20              | 0     | 10k deep  |          120 | 36.53 / 95.09 / 125.11   |            120 | 33.21 / 72.41 / 79.71    |
+| 40              | 2 ms  | 10k first |          112 | 59.97 / 157.12 / 260.77  |            112 | 43.37 / 180.10 / 192.34  |
+| 40              | 2 ms  | 40k first |          118 | 144.26 / 279.97 / 333.29 |            117 | 125.74 / 302.23 / 355.90 |
+| 40              | 2 ms  | 10k deep  |          115 | 92.36 / 209.15 / 229.25  |            114 | 70.85 / 217.29 / 248.88  |
+
+At 20/s all requests completed. All six p99 observations and maxima came from the last round as host load rose. At 40/s with delay, all three p95s and two p99s increased. At 80/s with no added delay, the six-statement version refused 199 of 360 and the three-statement version refused 210. Completion rates including drain time were 29.80 and 27.04/s respectively. Every task had fewer than 100 admitted samples, so the harness omits p99.
+
+The 24 blocks used 2.63 seconds of Node CPU and peaked at 202,576 KiB process RSS. None of 1,588 activity samples saw a lock wait. The reported temporary-byte delta was zero. Brief waits and delayed database statistics can escape these checks. An independent calculation reproduced the 18 summaries from 2,160 scheduled slots. Keep the statement reduction and the existing pool limits. These measurements leave production tail latency and fairness under unequal demand open.
+
 ### Recheck the six-to-three statement change
 
 The separate [first-page test](../test/store/inbox-benchmark.test.ts) compared the original integration revision `402ddd3` to `e704f0e` during the combined PostgreSQL run. Each case has 125 paired observations. Run the analyzer against the unabridged Vitest log. It checks contiguous pair numbers and statement counts, then attributes the actual nearest-rank p99 request. It does not add independently sorted percentiles.
