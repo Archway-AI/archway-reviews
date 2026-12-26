@@ -1557,25 +1557,36 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const effectiveCustomerId = input.customerId ?? existing?.customerId ?? null;
         const incomingMatchesExisting =
           existing !== undefined && [...incomingHmacSet].some((h) => existingHmacSet.has(h));
+        const customerIdsConflict =
+          existing !== undefined &&
+          existing.customerId !== null &&
+          input.customerId != null &&
+          existing.customerId !== input.customerId;
+        const emailsDiffer =
+          existing !== undefined &&
+          existingHmacSet.size > 0 &&
+          incomingHmacSet.size > 0 &&
+          !incomingMatchesExisting;
+        const identitiesDiffer = customerIdsConflict || emailsDiffer;
+
         let existingLocked = false;
         let incomingLocked = false;
+        let existingHasOpenJob = false;
+        let incomingHasOpenJob = false;
         let preserveExistingEmail = false;
-        if (
-          existing &&
-          existing.revokedAt === null &&
-          existingHmacSet.size > 0 &&
-          hashed &&
-          !incomingMatchesExisting
-        ) {
-          // If this customer or either email (under any stored/retained keyring version) already
-          // carries an `erasure_locked` GDPR tombstone, preserve ALL of the existing order's
-          // identity columns untouched AND fail closed for delivery (FINAL4-P1-01 / FINAL12-P1-04).
-          // Track `existingLocked` separately from `incomingLocked` so a rejected foreign identity
-          // replayed onto an erasure-locked order can NEVER contaminate the existing order's open
-          // redaction job (FINAL13-P1-02).
+        if (existing && existing.revokedAt === null && identitiesDiffer) {
+          // If either the existing order identity or the differing incoming identity carries an
+          // `erasure_locked` GDPR tombstone OR an active open `customer_redaction_job`, preserve
+          // ALL of the existing order's identity columns untouched and fail closed for delivery
+          // (FINAL4-P1-01 / FINAL12-P1-04 / FINAL13-P1-02 / FINAL14-P1-01).
           const existingHmacList = [...existingHmacSet];
           const incomingHmacList = [...incomingHmacSet];
-          const locked = await db.query<{ existingLocked: boolean; incomingLocked: boolean }>(
+          const locked = await db.query<{
+            existingLocked: boolean;
+            incomingLocked: boolean;
+            existingHasOpenJob: boolean;
+            incomingHasOpenJob: boolean;
+          }>(
             `select
                exists (
                  select 1 from suppression
@@ -1583,7 +1594,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                    and erasure_locked = true
                    and (
                      ($2::text is not null and customer_id = $2)
-                     or email_hmac = any($3::text[])
+                     or (cardinality($3::text[]) > 0 and email_hmac = any($3::text[]))
                    )
                ) as "existingLocked",
                exists (
@@ -1592,31 +1603,70 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                    and erasure_locked = true
                    and (
                      ($4::text is not null and customer_id = $4)
-                     or email_hmac = any($5::text[])
+                     or (cardinality($5::text[]) > 0 and email_hmac = any($5::text[]))
                    )
-               ) as "incomingLocked"`,
+               ) as "incomingLocked",
+               exists (
+                 select 1 from customer_redaction_job
+                 where tenant_id = $1
+                   and completed_at is null
+                   and (
+                     ($2::text is not null and customer_id = $2)
+                     or $6 = any(order_ids)
+                     or (
+                       cardinality($3::text[]) > 0
+                       and jsonb_typeof(email_hmacs) = 'array'
+                       and exists (
+                         select 1
+                         from jsonb_array_elements(email_hmacs) as elem
+                         where elem->>'hmac' = any($3::text[])
+                       )
+                     )
+                   )
+               ) as "existingHasOpenJob",
+               exists (
+                 select 1 from customer_redaction_job
+                 where tenant_id = $1
+                   and completed_at is null
+                   and (
+                     ($4::text is not null and customer_id = $4)
+                     or (
+                       cardinality($5::text[]) > 0
+                       and jsonb_typeof(email_hmacs) = 'array'
+                       and exists (
+                         select 1
+                         from jsonb_array_elements(email_hmacs) as elem
+                         where elem->>'hmac' = any($5::text[])
+                       )
+                     )
+                   )
+               ) as "incomingHasOpenJob"`,
             [
               tenantId,
               existing.customerId,
               existingHmacList,
               input.customerId ?? null,
               incomingHmacList,
+              input.orderId,
             ],
           );
           existingLocked = locked.rows[0]?.existingLocked === true;
           incomingLocked = locked.rows[0]?.incomingLocked === true;
-          if (existingLocked || incomingLocked) {
+          existingHasOpenJob = locked.rows[0]?.existingHasOpenJob === true;
+          incomingHasOpenJob = locked.rows[0]?.incomingHasOpenJob === true;
+          if (existingLocked || incomingLocked || existingHasOpenJob || incomingHasOpenJob) {
             preserveExistingEmail = true;
           }
         }
-        // FINAL13-P1-02: when an existing order is already revoked (`WHERE revoked_at IS NULL`
-        // rejects the update) or its existing identity is already `erasure_locked` (so
-        // `preserveExistingEmail` rejects incoming's identity), a differing incoming identity was
-        // rejected by the order row and MUST NOT expand or match open redaction jobs.
+        // FINAL13-P1-02 / FINAL14-P1-01: whenever an existing order rejects a differing incoming
+        // identity (because the order is already revoked OR `preserveExistingEmail` rejected
+        // incoming due to `existingLocked`, `incomingLocked`, or an open redaction job), the order
+        // still belongs strictly to `existing`. Incoming MUST NOT match or expand any open job
+        // (including its own open job!) with `existing`'s email, hashes, or `input.orderId`.
         const incomingIdentityRejected =
           existing !== undefined &&
-          !incomingMatchesExisting &&
-          (existing.revokedAt !== null || existingLocked);
+          identitiesDiffer &&
+          (existing.revokedAt !== null || preserveExistingEmail);
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -1649,8 +1699,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
         // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
         // Match against ALL retained keyring versions so rotated-key guest orders still match
-        // pre-rotation open redaction jobs (FINAL10-P1-01), while excluding rejected foreign
-        // identities on preserved or already-revoked orders (FINAL13-P1-02).
+        // pre-rotation open redaction jobs (FINAL10-P1-01), while strictly isolating rejected
+        // foreign identities in both directions (FINAL13-P1-02 / FINAL14-P1-01).
         const skipNoopScrubbedOrder =
           incomingIdentityRejected &&
           existing.revokedAt !== null &&
@@ -1660,21 +1710,37 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           const openJobCustomerId = incomingIdentityRejected
             ? (existing?.customerId ?? null)
             : effectiveCustomerId;
-          const matchHmacs = incomingIdentityRejected
-            ? [...existingHmacSet]
-            : [...new Set([...existingHmacSet, ...incomingHmacSet])];
+          const existingMatchCustomerId = existing?.customerId ?? null;
+          const existingMatchHmacs = [...existingHmacSet];
           const incomingMatchCustomerId = incomingIdentityRejected
             ? null
             : (input.customerId ?? null);
           const incomingMatchHmacs = incomingIdentityRejected ? [] : [...incomingHmacSet];
+          const matchHmacs = incomingIdentityRejected
+            ? existingMatchHmacs
+            : [...new Set([...existingMatchHmacs, ...incomingMatchHmacs])];
           const { rows: openJobs } = await db.query<{
             id: string;
             customerId: string | null;
+            matchedExisting: boolean;
             matchedIncoming: boolean;
           }>(
             `select
                id,
                customer_id as "customerId",
+               (
+                 ($7::text is not null and customer_id = $7)
+                 or $3 = any(order_ids)
+                 or (
+                   cardinality($8::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($8::text[])
+                   )
+                 )
+               ) as "matchedExisting",
                (
                  ($5::text is not null and customer_id = $5)
                  or (
@@ -1711,6 +1777,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               matchHmacs,
               incomingMatchCustomerId,
               incomingMatchHmacs,
+              existingMatchCustomerId,
+              existingMatchHmacs,
             ],
           );
 
@@ -1752,19 +1820,28 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               );
             }
             for (const openJob of openJobs) {
+              // Strictly isolate differing identities per matched job:
+              // - When `incomingIdentityRejected` is true, only `existing`-matched jobs were
+              //   fetched and only `existing`'s identity is merged.
+              // - On a non-preserved differing-identity update, a job matching only `existing`
+              //   gets only `existing` and a job matching only `incoming` gets only `incoming`.
+              const includeExisting =
+                incomingIdentityRejected || !identitiesDiffer || openJob.matchedExisting;
               const includeIncoming =
-                !incomingIdentityRejected && (!preserveExistingEmail || openJob.matchedIncoming);
+                !incomingIdentityRejected && (!identitiesDiffer || openJob.matchedIncoming);
               await mergeCustomerRedactionJobInTx(
                 db,
                 tenantId,
                 openJob.id,
                 {
-                  emails: includeIncoming
-                    ? [...existingJobEmails, ...incomingJobEmails]
-                    : existingJobEmails,
-                  emailHmacs: includeIncoming
-                    ? [...existingJobHmacs, ...incomingJobHmacs]
-                    : existingJobHmacs,
+                  emails: [
+                    ...(includeExisting ? existingJobEmails : []),
+                    ...(includeIncoming ? incomingJobEmails : []),
+                  ],
+                  emailHmacs: [
+                    ...(includeExisting ? existingJobHmacs : []),
+                    ...(includeIncoming ? incomingJobHmacs : []),
+                  ],
                   orderIds: [input.orderId],
                   forceBumpRevision: true,
                 },
