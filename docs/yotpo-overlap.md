@@ -93,8 +93,8 @@ new reply stays private for that reference and product. Different explicit
 variants do not match. An empty reply can link a reference but cannot
 supply a missing variant for a different row's incoming text. If multiple
 copies of that text converge on a single review in one group and any
-copy matches a restriction, the review keeps the text private. Withdrawing an existing public reply requires a
-matching variant if the restriction specifies one. Check previously
+copy matches a restriction, the review keeps the text private. Withdrawing an
+existing public reply requires a matching variant if the restriction specifies one. Check previously
 published replies without a variant separately. This table
 contains no source IDs, author fields or reply text. Treat these fingerprints
 as sensitive pseudonymous data. A repeated restriction has no additional
@@ -116,6 +116,12 @@ the result. The importer rechecks after taking the store and erasure locks.
 Keep storefront and downstream writers paused through reconciliation. A
 future transaction cannot reverse past exposure. Check mismatched identifiers,
 other rejection reasons and changed text separately.
+
+### Measure the cost of persistence
+
+Run `REVIEWS_LARGE_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/large-migration.test.ts -t 'stream limit'` on a disposable PostgreSQL 18 instance. Compare the `reply-restriction-limit` record across checkouts. Run `test/service/import-reply-permissions.test.ts` with the same environment and no name filter to exercise the separate uploads.
+
+Five alternating pairs on the shared Apple M6 compared the stream-only behavior at `4b3de665` with durable restrictions at `98221203`. At 150,501 synthetic rows the median elapsed time increased from 2,118 to 5,103 ms and median Node CPU fell from 1,662 to 1,584 ms. Median peak RSS fell from 340 to 255 MiB. This stress case repeatedly writes rejected permissions and deliberately exceeds the stream cap. The baseline could forget them at the next upload. These runs predate the final variant lookup adjustments. Use the final rehearsal to check the current cost. The five pairs cannot establish a tail bound.
 
 ### Upgrade and recovery
 
