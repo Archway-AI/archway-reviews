@@ -1,0 +1,145 @@
+import { expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createWorld } from "../support/world.ts";
+
+const header =
+  "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Variant ID,Reviewer Email,Review Creation Date";
+
+const row = (id: string, product: string, reply: string, visibility = "true", variant = "") =>
+  [
+    id,
+    product,
+    5,
+    visibility === "true" ? 5 : 1,
+    "Original " + product,
+    true,
+    reply,
+    visibility,
+    variant,
+    "test@example.org",
+    "2025-01-01",
+  ].join(",");
+
+async function setup() {
+  const w = await createWorld();
+  const pool = await reviewsAppPool(w.pool);
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const core = createReviewCore({ pool, keyring, clock: w.clock });
+  const upload = (tenant: string, ...rows: string[]) =>
+    createImportService({
+      pool,
+      keyring,
+      core,
+      clock: w.clock,
+      resolveProductId: ({ productId }) => productId,
+    }).importYotpoCsv(tenant, [header, ...rows].join("\n"));
+  const reads = createPublicReads(pool);
+  const close = async () => {
+    await pool.end();
+    await w.close();
+  };
+  return { w, pool, core, upload, reads, close };
+}
+
+it.each(["shopify", "commerce"] as const)(
+  "keeps rejected private copies across files, aliases and retries on %s",
+  async (host) => {
+    const { w, pool, core, upload, reads, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "reply.example.org" });
+      const other = await core.createTenant({ host, shopKey: "other.example.org" });
+      const veto = [
+        row("first", "41", "Thanks", "false", "21"),
+        row("later", "42", "Thanks", "unclear"),
+        row("new", "43", "Thanks", "false"),
+        row("body", "44", "Different", "false"),
+        row("variant", "45", "Thanks", "false", "22"),
+        row("product", "46", "Thanks", "false"),
+        row("other", "48", "Thanks", "false"),
+        row("edited", "49", "Thanks", "false"),
+      ];
+      expect((await upload(id, ...veto)).counts).toMatchObject({
+        created: 0,
+        merged: 0,
+        unmapped: 8,
+      });
+      await expect(upload(id, ...veto)).rejects.toMatchObject({ code: "command_conflict" });
+      expect((await upload(id, ...veto.toReversed())).counts.unmapped).toBe(8);
+      const candidate = row("first", "41", "Thanks", "true", "21");
+      await upload(other.id, candidate);
+      await upload(
+        id,
+        candidate,
+        row("old", "42", ""),
+        row("prev", "43", "Thanks"),
+        row("body", "44", "Thanks"),
+        row("variant", "45", "Thanks", "true", "23"),
+        row("product", "47", "Thanks"),
+        row("ref", "48", "Thanks"),
+        row("initial", "49", "Thanks"),
+      );
+      const page = async (tenant: string, product: string, show: boolean) => {
+        const result = await reads.productPage(tenant, product, {});
+        expect(result.reviews).toHaveLength(1);
+        const item = result.reviews[0]!;
+        expect(
+          item.replies.map((x) => x.body),
+          product,
+        ).toEqual(show ? ["Thanks"] : []);
+        expect(await reads.review(tenant, item.id)).toEqual(item);
+        return item.id;
+      };
+      await page(other.id, "41", true);
+      const first = await page(id, "41", false);
+      for (const product of ["43", "44", "45", "47", "48", "49"]) await page(id, product, true);
+      await w.pool.query(
+        "update reply set edited_at=now() where tenant_id=$1 and review_id in (select id from review where tenant_id=$1 and product_id='49')",
+        [id],
+      );
+      await upload(id, row("later", "42", ""), row("new", "43", ""), row("edited", "49", ""));
+      await upload(id, row("old", "42", "Thanks"), row("prev", "43", "Thanks"));
+      await page(id, "42", false);
+      await page(id, "43", false);
+      await page(id, "49", true);
+      const jobs = (await core.outbox(id)).filter((j) => j.cause === "publish_revision");
+      expect(jobs.map((j) => j.productId)).toEqual(Array(4).fill("43"));
+      expect(
+        (
+          await w.pool.query(
+            "select 1 from reply where tenant_id=$1 and emailed union all select 1 from reply_command where tenant_id=$1",
+            [id],
+          )
+        ).rowCount,
+      ).toBe(0);
+
+      const count = async (tenant: string) =>
+        withTenantTransaction(
+          pool,
+          tenant,
+          async (db) => (await db.query("select 1 from import_reply_restriction")).rowCount,
+        );
+      expect(await count(id)).toBe(8);
+      expect(await count(other.id)).toBe(0);
+      await core.eraseReview(id, first);
+      await core.markOutboxDone(
+        id,
+        (await core.outbox(id, { open: true })).map((j) => j.id),
+      );
+      await core.finalizeErasure(id, first);
+      expect(await count(id)).toBe(7);
+      await upload(id, veto[0]!);
+      expect(await count(id)).toBe(7);
+      await w.pool.query("update tenant set uninstalled_at=now() where id=$1", [id]);
+      await core.requestTenantRedaction(id);
+      await core.processTenantRedaction(id);
+      expect(await count(id)).toBe(0);
+    } finally {
+      await close();
+    }
+  },
+);
