@@ -468,12 +468,21 @@ async function loadImportMatches(
       productId: string | null;
       variantId: string | null;
     }>(
-      `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId",r.variant_id as "variantId"
-             from review_external_ref ref
-             join unnest($2::text[], $3::text[]) as q(source, source_id)
-               on ref.source = q.source and ref.source_id = q.source_id
-             join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
-             where ref.tenant_id = $1`,
+      // Before the first ANALYZE, joining reviews ahead of the ID filter can scan
+      // all of a tenant's references once per existing review, even on a miss.
+      `with hits as materialized (
+         select ref.review_id, ref.source, ref.source_id
+         from review_external_ref ref
+         join unnest($2::text[], $3::text[]) as q(source, source_id)
+           on ref.source = q.source and ref.source_id = q.source_id
+         where ref.tenant_id = $1
+       ), matched as materialized (
+         select id, state, product_id, variant_id from review
+         where tenant_id = $1 and id = any(array(select review_id from hits))
+       )
+       select h.source, h.source_id as "sourceId", r.id, r.state::text,
+              r.product_id as "productId", r.variant_id as "variantId"
+       from hits h join matched r on r.id = h.review_id`,
       [tenantId, liveRefs.map((r) => r.source), liveRefs.map((r) => r.sourceId)],
     );
     for (const row of byRef.rows) {
