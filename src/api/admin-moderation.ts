@@ -194,6 +194,26 @@ export function reviewErrorResponse(error: unknown): Response {
   );
 }
 
+/** Postgres gave up waiting for a row that another change holds, such as a running import. */
+const LOCK_NOT_AVAILABLE = "55P03";
+
+/** Routes of the main switch that save everything in one transaction and call nothing before it. */
+const ONE_TRANSACTION_ROUTES = new Set([
+  "POST moderation/items/:id/decide",
+  "POST reviews/:id/affiliation",
+]);
+
+/**
+ * For routes that save everything in one transaction. A lock that did not free up in time → 503
+ * `busy`: nothing was saved, and the same request may be sent again. Other routes may have saved a
+ * part or sent an email by then, so they keep `reviewErrorResponse`.
+ */
+function oneTransactionErrorResponse(error: unknown): Response {
+  return (error as { code?: unknown } | null)?.code === LOCK_NOT_AVAILABLE
+    ? jsonResponse(503, { error: "busy" })
+    : reviewErrorResponse(error);
+}
+
 export const IMPORT_FORMATS = [
   "judgeme",
   "okendo",
@@ -388,7 +408,7 @@ export function createAdminModerationHandler(
         }
         return jsonResponse(404, { error: "not_found" });
       } catch (error) {
-        return reviewErrorResponse(error);
+        return oneTransactionErrorResponse(error);
       }
     }
 
@@ -414,7 +434,7 @@ export function createAdminModerationHandler(
         });
         return jsonResponse(200, reply);
       } catch (error) {
-        return reviewErrorResponse(error);
+        return oneTransactionErrorResponse(error);
       }
     }
 
@@ -688,7 +708,9 @@ export function createAdminModerationHandler(
       if (error instanceof BulkReasonRefusal) {
         return jsonResponse(400, { error: error.code, detail: error.detail });
       }
-      return reviewErrorResponse(error);
+      return ONE_TRANSACTION_ROUTES.has(route)
+        ? oneTransactionErrorResponse(error)
+        : reviewErrorResponse(error);
     }
   };
 }

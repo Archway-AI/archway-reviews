@@ -671,6 +671,12 @@ export function describeError(error: unknown): ErrorCopy {
         title: "Check the highlighted fields",
         description: "Some values were not accepted.",
       };
+    if (error.code === "busy")
+      return {
+        title: "Another change is still being saved",
+        description:
+          "Nothing was changed. This can happen while reviews are being imported. Try again in a moment.",
+      };
     if (error.status === 429)
       return { title: "Too many requests", description: "Wait a moment and try again." };
     return {
