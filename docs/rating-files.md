@@ -85,3 +85,19 @@ tools/reviews-ratings/target/release/reviews-ratings source.json first.json --in
 The same arguments work after `node scripts/reconcile-ratings.ts`. Require the exact approved digest in `receiptSha256` on the completed report. A mismatched or incomplete receipt, a changed file, or a different part order exits 2 without comparison output. A correctly bound report with rating differences exits 1. Treat both outcomes as a hold. Never remove the receipt flag to obtain a pass. The report includes subject keys, so retain it privately.
 
 Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for five synthetic bound comparisons covering agreement, sparse changes and dense changes. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.
+
+## Pinned file measurements
+
+On 26 December 2026 the shared 12-core Apple M6 ran the release build at `a9671e6c` with Rust 1.95.0 and Node 24.24.0. Each pair ran both commands in alternating order. The table shows Node followed by Rust. CPU is median process CPU time. RSS is the median process peak. Elapsed times include startup, reading, digest checks, comparison and writing the complete report. Node also loaded the local network guard. These synthetic inputs do not measure live imports, network costs or PostgreSQL.
+
+| Subjects | Changed subjects |        p50 ms |        p95 ms |        p99 ms |        CPU ms |      RSS MiB |
+| -------: | ---------------: | ------------: | ------------: | ------------: | ------------: | -----------: |
+|        7 |                1 |    64.1 / 2.7 |    79.5 / 5.9 |    86.9 / 6.4 |    86.3 / 1.7 |   81.5 / 1.8 |
+|   10,000 |              589 |   90.7 / 17.1 |  134.0 / 26.0 |  185.4 / 29.7 |  134.0 / 15.2 |  101.8 / 6.9 |
+|   10,000 |           10,000 |   69.8 / 14.5 |   89.9 / 19.8 |   99.9 / 21.8 |  101.9 / 13.3 |  107.2 / 6.9 |
+|  100,001 |            5,883 | 258.7 / 135.4 | 336.9 / 199.7 | 362.8 / 215.2 | 349.0 / 132.1 | 297.5 / 37.9 |
+|  100,001 |                0 | 220.6 / 117.6 | 243.8 / 138.4 | 251.8 / 142.8 | 294.9 / 113.2 | 291.4 / 37.8 |
+
+The benchmark checked 1,030 exit codes and reports against independently generated answers, including two warm-up pairs per case. Rust finished first in all 505 measured pairs. With 101 observations per engine and case, nearest-rank p99 is the second slowest observation. Shared load varied across cases. Compare engines within a case.
+
+A separate 21-pair comparison against Rust at `895d466b` covered six unpinned cases. With 100,001 subjects and a separate inventory, median time fell from 109.4 to 69.9 ms and median peak RSS from 49.5 to 37.9 MiB. The revised reader borrows fields from bounded files and keeps source counts and candidate differences in one table. The maximum benefit depends on how much of the result must be serialized. Keep the in-process TypeScript path for data already loaded by the application.
