@@ -16,6 +16,12 @@ const FR = {
   write_review: "Rédiger un avis",
   ask_question: "Poser une question",
   verified_buyer: "Acheteur vérifié",
+  note_verified: "Cet avis est lié à un achat.",
+  note_insider: "La personne qui a rédigé cet avis a un lien avec la marque.",
+  note_incentive: "Une contrepartie a été proposée pour cet avis.",
+  employee: "Personnel de la marque",
+  affiliate: "Personne affiliée à la marque",
+  sample: "Produit gratuit reçu en échange d’un avis honnête",
   helpful: "Utile ?",
   report: "Signaler",
   report_load_error: "Impossible de charger le formulaire de signalement. Réessayez.",
@@ -168,6 +174,41 @@ describe("t()", () => {
 });
 
 describe("translated storefront chrome", () => {
+  it("explains only visible disclosures and preserves custom labels as text", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([
+      review("yes", {
+        rating: 1,
+        insiderLabel: "Employee of this brand",
+        incentiveDisclosed: true,
+      }),
+      review("sample", {
+        verifiedBuyer: false,
+        insiderLabel: "Affiliated with this brand",
+        incentiveDisclosure: "Received free product in exchange for an honest review",
+      }),
+      review("custom", { verifiedBuyer: false, incentiveDisclosure: "<b>Gift</b>" }),
+      review("no", { verifiedBuyer: false }),
+    ]);
+    const root = await hub();
+    const details = (id: string) => root.querySelector(`#review-${id} details`);
+    const summary = (id: string) => details(id)?.querySelector("summary")?.textContent;
+    expect(summary("yes")).toContain(FR.verified_buyer);
+    expect(summary("yes")).toContain(FR.employee);
+    expect(summary("yes")).toContain(FR.free_product);
+    expect(Array.from(details("yes")!.querySelectorAll("p"), (p) => p.textContent)).toEqual([
+      FR.note_verified,
+      FR.note_insider,
+      FR.note_incentive,
+    ]);
+    expect(summary("sample")).toContain(FR.affiliate);
+    expect(summary("sample")).toContain(FR.sample);
+    expect(details("sample")?.textContent).not.toContain(FR.note_verified);
+    expect(summary("custom")).toBe("<b>Gift</b>");
+    expect(details("custom")?.querySelector("b")).toBeNull();
+    expect(details("no")).toBeNull();
+  });
+
   it("localizes report reasons, ARIA, failure and success without translating the submitted key", async () => {
     dictionary(JSON.stringify(FR));
     const { openReport } = await import("../src/elements/report.ts");

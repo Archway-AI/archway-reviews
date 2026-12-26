@@ -5,7 +5,7 @@
 
 import { ArchwayElement, define } from "./base.ts";
 import { CARD_CSS, authorName, disclosureBadges, profileLine } from "./card.ts";
-import { append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
+import { activeIn, append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
 export const LIGHTBOX_TAG = "archway-media-lightbox";
@@ -118,10 +118,9 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const view = this.#view;
     if (!view || this.#items.length < 2) return;
     this.#index = (this.#index + step + this.#items.length) % this.#items.length;
-    // Replacing a playing <video> drops focus; a focused button is never replaced.
-    const lost = !this.root.activeElement;
     this.#show();
-    if (lost) (step < 0 ? view.prev : view.next)?.focus();
+    // The new item can replace a focused disclosure, link or video. Keep surviving controls focused.
+    if (!activeIn(this.root)) (step < 0 ? view.prev : view.next)?.focus();
   }
 
   disconnectedCallback(): void {
@@ -141,7 +140,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       this.go(key === "ArrowLeft" ? -1 : 1);
     } else if (key === "Tab") {
       const focusable = this.root.querySelectorAll<HTMLElement>(
-        "button, a[href], video[controls], [tabindex]:not([tabindex='-1'])",
+        "button, summary, a[href], video[controls], [tabindex]:not([tabindex='-1'])",
       );
       wrapTab(event, [...focusable], this.root.activeElement);
     }

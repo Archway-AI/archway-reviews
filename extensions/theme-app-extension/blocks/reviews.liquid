@@ -230,9 +230,31 @@
             {%- endfor -%}
           </span>
           <strong>{% if rev.authorName != blank %}{{ rev.authorName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
-          {% if rev.verifiedBuyer and show_verified %}<span class="archway-verified">{{ 'reviews.verified_buyer' | t }}</span>{% endif %}
-          {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
-          {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% else %}{% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}{% endif %}
+          {%- capture review_badges -%}
+            {% if rev.verifiedBuyer and show_verified %}<span class="archway-verified">{{ 'reviews.verified_buyer' | t }}</span>{% endif %}
+            {% if rev.insiderLabel == 'Employee of this brand' %}
+              <span class="archway-insider">{{ 'archway_reviews.widget.employee' | t | escape }}</span>
+            {% elsif rev.insiderLabel == 'Affiliated with this brand' %}
+              <span class="archway-insider">{{ 'archway_reviews.widget.affiliate' | t | escape }}</span>
+            {% elsif rev.insiderLabel != blank %}
+              <span class="archway-insider">{{ rev.insiderLabel | escape }}</span>
+            {% endif %}
+            {% if rev.incentiveDisclosure == 'Received free product in exchange for an honest review' %}
+              <span class="archway-incentive">{{ 'archway_reviews.widget.sample' | t | escape }}</span>
+            {% elsif rev.incentiveDisclosure != blank and rev.incentiveDisclosure != 'Incentivized review' %}
+              <span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>
+            {% elsif rev.incentiveDisclosed or rev.incentiveDisclosure != blank %}
+              <span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>
+            {% endif %}
+          {%- endcapture -%}
+          {%- if review_badges != blank -%}
+            <details class="archway-review-trust">
+              <summary>{{ review_badges }}</summary>
+              {% if rev.verifiedBuyer and show_verified %}<p>{{ 'archway_reviews.widget.note_verified' | t | escape }}</p>{% endif %}
+              {% if rev.insiderLabel != blank %}<p>{{ 'archway_reviews.widget.note_insider' | t | escape }}</p>{% endif %}
+              {% if rev.incentiveDisclosed or rev.incentiveDisclosure != blank %}<p>{{ 'archway_reviews.widget.note_incentive' | t | escape }}</p>{% endif %}
+            </details>
+          {%- endif -%}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
         {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.title | escape }}</h3>{% endif %}

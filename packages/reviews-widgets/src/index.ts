@@ -165,6 +165,21 @@ function uiFor(tag: string | undefined): { locale: WidgetLocale; s: WidgetString
   return { locale, s: WIDGET_STRINGS[locale] };
 }
 
+/** Merge these entries into the headless host's data-archway-i18n dictionary. */
+export function widgetTrustLabels(tag?: string) {
+  const { s } = uiFor(tag);
+  return {
+    verified_buyer: s.verifiedBuyer,
+    free_product: s.incentivizedReview,
+    employee: s.employee,
+    affiliate: s.affiliate,
+    sample: s.sample,
+    note_verified: s.noteVerifiedBuyer,
+    note_insider: s.noteInsider,
+    note_incentive: s.noteIncentivized,
+  };
+}
+
 /** Escapes a localized string for HTML text. Language names and tags are untrusted input. */
 const esc = escapeHtml;
 
@@ -362,21 +377,35 @@ function renderReviewList(
       const body = `<p${textLang}>${escapeHtml(r.body)}</p>`;
       const notice = translated ? renderTranslationNotice(r, locale, s) : "";
       const badges: string[] = [];
-      if (r.verifiedBuyer && showVerifiedBadge)
+      const notes: string[] = [];
+      if (r.verifiedBuyer && showVerifiedBadge) {
         badges.push(`<span class="archway-badge-verified">${esc(s.verifiedBuyer)}</span>`);
+        notes.push(s.noteVerifiedBuyer);
+      }
       if (r.insiderLabel) {
-        badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
+        const label =
+          r.insiderLabel === WIDGET_STRINGS.en.employee
+            ? s.employee
+            : r.insiderLabel === WIDGET_STRINGS.en.affiliate
+              ? s.affiliate
+              : r.insiderLabel;
+        badges.push(`<span class="archway-badge-insider">${escapeHtml(label)}</span>`);
+        notes.push(s.noteInsider);
       }
-      // A specific disclosure (free product) shows its own words; the generic one is localized.
-      const specific =
-        r.incentiveDisclosure && r.incentiveDisclosure !== "Incentivized review"
-          ? r.incentiveDisclosure
-          : null;
-      if (specific || r.incentiveDisclosed || r.incentiveDisclosure) {
-        badges.push(
-          `<span class="archway-badge-incentive">${specific ? escapeHtml(specific) : esc(s.incentivizedReview)}</span>`,
-        );
+      if (r.incentiveDisclosed || r.incentiveDisclosure) {
+        const disclosure = r.incentiveDisclosure;
+        const label =
+          disclosure === WIDGET_STRINGS.en.sample
+            ? s.sample
+            : !disclosure || disclosure === "Incentivized review"
+              ? s.incentivizedReview
+              : disclosure;
+        badges.push(`<span class="archway-badge-incentive">${escapeHtml(label)}</span>`);
+        notes.push(s.noteIncentivized);
       }
+      const disclosures = badges.length
+        ? `<details class="archway-review-trust"><summary>${badges.join(" ")}</summary>${notes.map((note) => `<p>${esc(note)}</p>`).join("")}</details>`
+        : "";
       const replies = r.replies
         .map(
           (rep) =>
@@ -389,7 +418,7 @@ function renderReviewList(
         ? renderStarGlyphs(rating, starStyle, ratingLabel)
         : `<span aria-label="${ratingLabel}">${"★".repeat(rating)}${"☆".repeat(5 - rating)}</span>`;
       const media = showPhotos ? r.media.map((item) => renderMedia(item, s)).join("") : "";
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${disclosures} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -1214,7 +1243,7 @@ function renderWidgetBodyHtml(
       `<li class="archway-disclosure-insider"><strong>${esc(s.materialConnection)}</strong>${esc(s.labelSeparator)}${esc(s.noteMaterialConnection)}</li>`,
     );
   }
-  if (shown.some((r) => r.incentiveDisclosed)) {
+  if (shown.some((r) => r.incentiveDisclosed || r.incentiveDisclosure)) {
     notes.push(
       `<li class="archway-disclosure-incentive"><strong>${esc(s.incentivizedReview)}</strong>${esc(s.labelSeparator)}${esc(s.noteIncentivized)}</li>`,
     );

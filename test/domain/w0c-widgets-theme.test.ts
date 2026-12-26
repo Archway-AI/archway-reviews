@@ -209,12 +209,30 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
 
   it("never lets a toggle hide the insider or incentive disclosures (FTC 16 CFR 465)", () => {
     const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
-    expect(liquid).toContain(
-      `{% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}`,
+    const labels = liquid.split("capture review_badges")[1]!.split("endcapture")[0]!;
+    expect(labels).toContain(`{% if rev.verifiedBuyer and show_verified %}`);
+    expect(labels.indexOf("rev.insiderLabel")).toBeGreaterThan(labels.indexOf("endif"));
+    expect(labels).toContain(`{% elsif rev.insiderLabel != blank %}`);
+    expect(labels).toContain(
+      `<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>`,
     );
-    expect(liquid).toContain(
-      `{% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}`,
+    expect(labels).toContain(
+      `{% elsif rev.incentiveDisclosed or rev.incentiveDisclosure != blank %}`,
     );
+    expect(labels).toContain(
+      `<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>`,
+    );
+    expect(labels).toContain("{{ rev.incentiveDisclosure | escape }}");
+    expect(liquid).toContain(`<summary>{{ review_badges }}</summary>`);
+    for (const key of [
+      "employee",
+      "affiliate",
+      "sample",
+      "note_insider",
+      "note_incentive",
+      "note_verified",
+    ])
+      expect(liquid).toContain(`'archway_reviews.widget.${key}' | t | escape`);
     expect(lookup(storefrontLocale, "reviews.incentivized")).toBe("Incentivized review");
     // The disclosures stay in the JSON-LD review body too, in the package's order.
     const insiderAt = liquid.indexOf("[Disclosure: {{ rev.insiderLabel }}] ");

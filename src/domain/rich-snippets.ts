@@ -187,17 +187,25 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
       const title = r.title ? `<h3>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p>${escapeHtml(r.body)}</p>`;
       const badges: string[] = [];
-      if (r.verifiedBuyer)
+      const notes: string[] = [];
+      if (r.verifiedBuyer) {
         badges.push(`<span class="archway-badge-verified">Verified Buyer</span>`);
+        notes.push("A purchase is linked to this review.");
+      }
       if (r.insiderLabel) {
         badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
+        notes.push("The reviewer is connected to the brand.");
       }
       const incentiveText =
         specificIncentiveDisclosure(r.incentiveDisclosure) ??
         (r.incentiveDisclosed || r.incentiveDisclosure ? "Incentivized Review" : null);
       if (incentiveText) {
         badges.push(`<span class="archway-badge-incentive">${escapeHtml(incentiveText)}</span>`);
+        notes.push("A reward was offered for this review.");
       }
+      const disclosures = badges.length
+        ? `<details class="archway-review-trust"><summary>${badges.join(" ")}</summary>${notes.map((note) => `<p>${note}</p>`).join("")}</details>`
+        : "";
       const replies = r.replies
         .map(
           (rep) =>
@@ -206,7 +214,7 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
         .join("");
       const rating = starRating(r.rating);
       const stars = `${"★".repeat(rating)}${"☆".repeat(5 - rating)}`;
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${disclosures} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;

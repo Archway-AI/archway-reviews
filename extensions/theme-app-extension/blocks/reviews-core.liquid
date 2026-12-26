@@ -245,6 +245,10 @@
   }
 
   .archway-reviews-section .archway-review-translation { margin: 0; font-size: 0.85rem; opacity: 0.75; }
+  .archway-reviews-section .archway-review-trust { min-width: 0; overflow-wrap: anywhere; }
+  .archway-reviews-section .archway-review-trust summary { cursor: pointer; min-height: 32px; }
+  .archway-reviews-section .archway-review-trust summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .archway-reviews-section .archway-review-trust p { margin-block-start: 0.4rem; font-size: 0.875rem; }
   .archway-reviews-section .archway-review-original summary { cursor: pointer; font-size: 0.85rem; }
   .archway-reviews-section .archway-review-original > div { margin-top: 0.5rem; padding-inline-start: 0.75rem; border-inline-start: 3px solid rgba(127, 127, 127, 0.4); display: grid; gap: 0.35rem; }
 
@@ -279,6 +283,12 @@
   "write_review": {{ 'archway_reviews.widget.write_review' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "ask_question": {{ 'archway_reviews.widget.ask_question' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "verified_buyer": {{ 'archway_reviews.widget.verified_buyer' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "note_verified": {{ 'archway_reviews.widget.note_verified' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "note_insider": {{ 'archway_reviews.widget.note_insider' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "note_incentive": {{ 'archway_reviews.widget.note_incentive' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "employee": {{ 'archway_reviews.widget.employee' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "affiliate": {{ 'archway_reviews.widget.affiliate' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "sample": {{ 'archway_reviews.widget.sample' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "helpful": {{ 'archway_reviews.widget.helpful' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "report": {{ 'archway_reviews.widget.report' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "report_load_error": {{ 'archway_reviews.widget.report_load_error' | t | json | replace: '<', json_lt | replace: '>', json_gt }},

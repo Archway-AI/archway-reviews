@@ -26,7 +26,7 @@ export interface CardOptions {
 
 export const CARD_CSS = `
 .ar-card{display:grid;gap:.55rem;padding:1.1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg);min-width:0}
-.ar-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .6rem}
+.ar-card-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35rem .6rem}
 .ar-card-author{font-weight:600}
 .ar-card-date{margin-left:auto;font-size:.8rem;color:var(--_muted)}
 .ar-card-profile{font-size:.8rem;color:var(--_muted);margin:0}
@@ -47,41 +47,58 @@ export const CARD_CSS = `
 .ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
 .ar-link{border:0;background:none;padding:.25rem;color:var(--_muted);text-decoration:underline;font-size:.8rem}
 .ar-report{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;width:100%}
-.ar-badge-incentive{white-space:normal}
+summary{cursor:pointer;min-height:32px}
+summary .ar-badges{vertical-align:top;max-width:calc(100% - 1.2em)}
+details{flex:auto}
+details p{margin:.4rem 0;font-size:.875rem}
 .ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:0 .4rem;font-size:.8rem;color:var(--_muted);margin:0}
 .ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
 `;
 
 const votedReviews = new Map<string, HelpfulVote>();
 
-/** The disclosure badges, shared with gallery tiles and the lightbox. */
-export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpanElement {
-  return h(
-    "span",
-    { class: "ar-badges", part: "badges" },
-    review.verifiedBuyer && showVerified
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-verified", part: "badge badge-verified" },
-          icon(ICONS.check, 12),
-          t("verified_buyer", "Verified Buyer"),
-        )
-      : null,
-    review.insiderLabel
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-insider", part: "badge badge-insider" },
-          review.insiderLabel,
-        )
-      : null,
-    review.incentiveDisclosed
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-incentive", part: "badge badge-incentive" },
-          review.incentiveText ?? t("free_product", "Incentivized Review"),
-        )
-      : null,
-  );
+/** A gallery tile is already a button. Its lightbox has the interactive explanation. */
+export function disclosureBadges(review: Review, showVerified: boolean, tile = false): HTMLElement {
+  const insider = review.insiderLabel;
+  const incentive = review.incentiveText;
+  const badges = h("span", { class: "ar-badges", part: "badges" });
+  const notes: HTMLElement[] = [];
+  function badge(kind: string, label: string, note: string) {
+    badges.append(
+      h(
+        "span",
+        { class: "ar-badge ar-badge-" + kind, part: "badge badge-" + kind },
+        kind === "verified" && icon(ICONS.check, 12),
+        label,
+      ),
+    );
+    if (!tile) notes.push(h("p", null, note));
+  }
+  if (review.verifiedBuyer && showVerified)
+    badge(
+      "verified",
+      t("verified_buyer", "Verified Buyer"),
+      t("note_verified", "A purchase is linked to this review."),
+    );
+  if (insider)
+    badge(
+      "insider",
+      insider === "Employee of this brand"
+        ? t("employee", insider)
+        : insider === "Affiliated with this brand"
+          ? t("affiliate", insider)
+          : insider,
+      t("note_insider", "The reviewer is connected to the brand."),
+    );
+  if (review.incentiveDisclosed || incentive)
+    badge(
+      "incentive",
+      incentive === "Received free product in exchange for an honest review"
+        ? t("sample", incentive)
+        : incentive || t("free_product", "Incentivized Review"),
+      t("note_incentive", "A reward was offered for this review."),
+    );
+  return notes.length ? h("details", null, h("summary", null, badges), notes) : badges;
 }
 
 export function authorName(review: Review): string {

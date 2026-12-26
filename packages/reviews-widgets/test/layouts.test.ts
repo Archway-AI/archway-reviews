@@ -415,6 +415,7 @@ describe("<archway-ugc-gallery>", () => {
     expect(root(el).textContent).toContain("As seen on you");
     expect(tiles[0]?.textContent).toContain("Reviewer 1");
     expect(tiles[0]?.textContent).toContain("Affiliated");
+    expect(tiles[0]?.querySelector("details, summary")).toBeNull();
     expect(tiles[0]?.querySelector(".ar-stars")).not.toBeNull();
     expect(tiles[2]?.textContent).toContain("Incentivized Review");
     expect(tiles[2]?.querySelector(".ar-play")).not.toBeNull();
@@ -432,6 +433,12 @@ describe("<archway-ugc-gallery>", () => {
     expect(lightbox().currentIndex).toBe(2);
     expect(lightbox().shadowRoot?.textContent).toContain("Reviewer 2");
     expect(lightbox().shadowRoot?.textContent).toContain("Incentivized Review");
+    expect(lightbox().shadowRoot?.querySelector("summary")?.textContent).toContain(
+      "Incentivized Review",
+    );
+    expect(lightbox().shadowRoot?.querySelector("details")?.textContent).toContain(
+      "A reward was offered",
+    );
   });
 
   it("applies columns and layout, and appends more tiles on Load more", async () => {
