@@ -110,6 +110,16 @@ async function verify(width, scheme) {
     await browser("set", "viewport", String(width), "844");
     assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
     assert.equal(await inspect(`matchMedia('(prefers-color-scheme: ${scheme})').matches`), true);
+    const colors = await inspect(`({
+      panel: getComputedStyle(document.querySelector('#form-view')).backgroundColor,
+      text: getComputedStyle(document.querySelector('#body')).color,
+      send: getComputedStyle(document.querySelector('#submit-btn')).backgroundColor
+    })`);
+    assert.deepEqual(colors, {
+      panel: scheme === "dark" ? "rgb(22, 22, 26)" : "rgb(255, 255, 255)",
+      text: scheme === "dark" ? "rgb(250, 250, 249)" : "rgb(28, 25, 23)",
+      send: "rgb(15, 118, 110)",
+    });
     await browser("click", "label[for=rating-2]");
     await browser("fill", "#headline", "Narrow handle");
     await browser("fill", "#body", "The mug handle feels small.");
@@ -129,7 +139,19 @@ async function verify(width, scheme) {
     const mug = await state();
     assert.equal(mug.photos, 1);
     assert.equal(mug.disabled, 1);
+    const stars = () =>
+      inspect(
+        "Array.from(document.querySelectorAll('#stars svg')).filter(star => getComputedStyle(star).fill !== 'none').length",
+      );
+    assert.equal(await stars(), 2);
     await browser("press", "ArrowRight");
+    assert.equal(await stars(), 0);
+    assert.equal(
+      await inspect(
+        "getComputedStyle(document.querySelector('.product input:checked + .pbox')).outlineStyle",
+      ),
+      "solid",
+    );
     assert.deepEqual(await state(), {
       product: "p1",
       rating: "",
@@ -147,6 +169,7 @@ async function verify(width, scheme) {
     await inspect("document.querySelector('[name=productId]:checked').focus()");
     await browser("press", "ArrowLeft");
     assert.deepEqual(await state(), mug);
+    assert.equal(await stars(), 2);
     await browser("press", "ArrowRight");
     assert.deepEqual(await state(), kettle);
     await browser("click", "#submit-btn");
