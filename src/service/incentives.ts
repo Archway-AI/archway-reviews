@@ -534,7 +534,11 @@ export function createIncentiveService(deps: {
         store.listIssuances(db, tenantId, limit, offset),
       );
     },
-    async issueForReview(tenantId: string, reviewId: string): Promise<IssuedCouponResult> {
+    async issueForReview(
+      tenantId: string,
+      reviewId: string,
+      trigger?: IncentiveTrigger,
+    ): Promise<IssuedCouponResult> {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
       return serialized(`${tenantId}\0${reviewId}`, async () => {
         await requireAwardAccess(tenantId);
@@ -567,6 +571,9 @@ export function createIncentiveService(deps: {
           if (!program?.enabled) {
             return { done: true, result: { issued: false, reason: "program_disabled" } };
           }
+          // Optional uploads cannot revive a refused job or mail a manually issued code.
+          if (trigger === "media_attached" && !program.requireMedia)
+            return { done: true, result: { issued: false, reason: "media_not_required" } };
           const existing = await store.getIssuance(db, tenantId, reviewId);
           if (existing) {
             if (existing.state === "erased") {
@@ -859,7 +866,11 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     leaseRenewalIntervalMs: 0,
   });
 
-  async function issue(tenantId: string, reviewId: string): Promise<IssueStepResult> {
+  async function issue(
+    tenantId: string,
+    reviewId: string,
+    trigger: IncentiveTrigger,
+  ): Promise<IssueStepResult> {
     const verified = await withTenantTransaction(pool, tenantId, async (db) => {
       const { rows } = await db.query<{ verified: boolean }>(
         `select app_verification_status = 'verified_buyer' as verified
@@ -871,7 +882,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     if (verified === undefined) return { issued: false, reason: "not_found" };
     if (!verified) return { issued: false, reason: "not_verified_buyer" };
     try {
-      const result = await incentives.issueForReview(tenantId, reviewId);
+      const result = await incentives.issueForReview(tenantId, reviewId, trigger);
       if (!result.issued) return { issued: false, reason: result.reason };
       return {
         issued: true,
@@ -886,7 +897,11 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     }
   }
 
-  async function deliver(tenantId: string, reviewId: string): Promise<EmailStepResult> {
+  async function deliver(
+    tenantId: string,
+    reviewId: string,
+    trigger: IncentiveTrigger,
+  ): Promise<EmailStepResult> {
     if (
       deps.getEntitlements &&
       !hasCapability(await deps.getEntitlements(tenantId), "incentiveCoupons")
@@ -942,6 +957,9 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         return { reason: "no_recipient" } as const;
       }
       const program = await store.getProgram(db, tenantId);
+      // A workflow may resume an issue step completed before the program changed.
+      if (trigger === "media_attached" && (!program?.enabled || !program.requireMedia))
+        return { reason: "media_not_required" } as const;
       if (
         issuance.offerRef !== null &&
         (!program?.enabled || invitationOffer(program).ref !== issuance.offerRef)
@@ -1032,10 +1050,10 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
 
   runner.register<{ tenantId: string; reviewId: string; trigger: IncentiveTrigger }>(
     WORKFLOW_ISSUE_INCENTIVE,
-    async ({ tenantId, reviewId }, ctx) => {
-      const issued = await ctx.step("issue", () => issue(tenantId, reviewId));
+    async ({ tenantId, reviewId, trigger }, ctx) => {
+      const issued = await ctx.step("issue", () => issue(tenantId, reviewId, trigger));
       if (!issued.issued) return issued;
-      const emailed = await ctx.step("email", () => deliver(tenantId, reviewId), {
+      const emailed = await ctx.step("email", () => deliver(tenantId, reviewId, trigger), {
         sideEffect: true,
       });
       return { ...issued, ...emailed };

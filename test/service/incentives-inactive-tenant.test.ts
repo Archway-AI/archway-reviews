@@ -123,85 +123,102 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     return { id, reviewId, orderId: `ord-${n}`, email, requests, incentives, capture, issuance };
   }
 
-  it("lets only the store lead inspect an unresolved reservation without replaying a completed job", async () => {
-    const provider = createMemoryCouponProvider();
-    const t = await shop(provider);
-    const other = await w.tenant();
-    const pool = await reviewsAppPool(w.pool);
-    try {
-      let restored = false;
-      const incentives = createIncentiveService({
-        pool,
-        clock: w.clock,
-        couponProvider: provider,
-        getEntitlements: async () =>
-          resolveEntitlements({
-            planTier: "growth",
-            status: !restored && (await t.issuance())?.state === "pending" ? "cancelled" : "active",
-          }),
-      });
-      const automation = createIncentiveAutomation({
-        pool: w.pool,
-        clock: w.clock,
-        keyring,
-        senderHmacSecret: SENDER_SECRET,
-        incentives,
-        sender: t.requests.sender,
-      });
-      const run = async () => {
-        await automation.enqueue(t.id, t.reviewId, "submitted");
-        return automation.processDueJobs("reservations");
-      };
-      expect(await run()).toBe(1);
-      const reservation = await t.issuance();
-      expect(reservation?.state).toBe("pending");
-      restored = true;
-      expect(await run()).toBe(0);
-      const inspect = (tenantId = t.id, actor = lead, search = "") =>
-        createAdminIncentivesHandler({
+  it.each([true, false])(
+    "only leads inspect an unresolved reservation without a repeat send after manual recovery=%s",
+    async (recover) => {
+      const provider = createMemoryCouponProvider();
+      const t = await shop(provider);
+      const other = await w.tenant();
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        let restored = false;
+        const incentives = createIncentiveService({
+          pool,
+          clock: w.clock,
+          couponProvider: provider,
+          getEntitlements: async () =>
+            resolveEntitlements({
+              planTier: "growth",
+              status:
+                !restored && (await t.issuance())?.state === "pending" ? "cancelled" : "active",
+            }),
+        });
+        const automation = createIncentiveAutomation({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          senderHmacSecret: SENDER_SECRET,
           incentives,
-          authenticate: async () => ({ tenantId, actor }),
-        })(new Request("https://example.org/v1/admin/incentives/reservations" + search));
-      expect((await inspect(t.id, moderator)).status).toBe(403);
-      for (const query of [
-        "?limit=0",
-        "?limit=201",
-        "?after=oops",
-        "?limit=2&limit=3",
-        "?offset=0",
-      ]) {
-        expect((await inspect(t.id, lead, query)).status).toBe(400);
+          sender: t.requests.sender,
+        });
+        const run = async () => {
+          await automation.enqueue(t.id, t.reviewId, "submitted");
+          return automation.processDueJobs("reservations");
+        };
+        expect(await run()).toBe(1);
+        const job = await w.pool.query(
+          "select status,output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+          [t.id, "incentive:" + t.reviewId + ":submitted"],
+        );
+        expect(job.rows).toEqual([
+          { status: "completed", result: { issued: false, reason: "plan_entitlement_required" } },
+        ]);
+        const reservation = await t.issuance();
+        expect(reservation?.state).toBe("pending");
+        restored = true;
+        expect(await run()).toBe(0);
+        const inspect = (tenantId = t.id, actor = lead, search = "") =>
+          createAdminIncentivesHandler({
+            incentives,
+            authenticate: async () => ({ tenantId, actor }),
+          })(new Request("https://example.org/v1/admin/incentives/reservations" + search));
+        expect((await inspect(t.id, moderator)).status).toBe(403);
+        for (const query of [
+          "?limit=0",
+          "?limit=201",
+          "?after=oops",
+          "?limit=2&limit=3",
+          "?offset=0",
+        ]) {
+          expect((await inspect(t.id, lead, query)).status).toBe(400);
+        }
+        const empty = { reservations: [], next: null };
+        expect(await (await inspect(other.id)).json()).toEqual(empty);
+        const response = await inspect();
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(await response.json()).toEqual({
+          reservations: [
+            {
+              reviewId: t.reviewId,
+              reservedAt: w.clock.now().toISOString(),
+              expiresAt: new Date(
+                w.clock.now().getTime() + PROGRAM.expiresInDays * DAY,
+              ).toISOString(),
+              expired: false,
+            },
+          ],
+          next: null,
+        });
+        expect(await (await inspect(t.id, lead, "?after=" + t.reviewId)).json()).toEqual(empty);
+        expect(await incentives.listIssuances(t.id, {}, lead)).toEqual([]);
+        expect(await t.issuance()).toEqual(reservation);
+        expect(provider.issued).toEqual([]);
+        expect(t.capture.payloads).toEqual([]);
+        if (recover) {
+          expect(await incentives.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
+          expect(await (await inspect()).json()).toEqual(empty);
+        }
+        await automation.enqueue(t.id, t.reviewId, "media_attached");
+        expect(await automation.processDueJobs("after-recovery")).toBe(1);
+        expect(provider.issued.map((c) => c.code)).toEqual(
+          recover ? [reservation!.couponCode] : [],
+        );
+        expect(t.capture.payloads).toEqual([]);
+      } finally {
+        await pool.end();
       }
-      const empty = { reservations: [], next: null };
-      expect(await (await inspect(other.id)).json()).toEqual(empty);
-      const response = await inspect();
-      expect(response.headers.get("cache-control")).toBe("no-store");
-      expect(await response.json()).toEqual({
-        reservations: [
-          {
-            reviewId: t.reviewId,
-            reservedAt: w.clock.now().toISOString(),
-            expiresAt: new Date(
-              w.clock.now().getTime() + PROGRAM.expiresInDays * DAY,
-            ).toISOString(),
-            expired: false,
-          },
-        ],
-        next: null,
-      });
-      expect(await (await inspect(t.id, lead, "?after=" + t.reviewId)).json()).toEqual(empty);
-      expect(await incentives.listIssuances(t.id, {}, lead)).toEqual([]);
-      expect(await t.issuance()).toEqual(reservation);
-      expect(provider.issued).toEqual([]);
-      expect(t.capture.payloads).toEqual([]);
-      expect(await incentives.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
-      expect(await (await inspect()).json()).toEqual(empty);
-      expect(provider.issued.map((c) => c.code)).toEqual([reservation!.couponCode]);
-      expect(t.capture.payloads).toEqual([]);
-    } finally {
-      await pool.end();
-    }
-  });
+    },
+  );
 
   it.each(["shopify", "commerce"] as const)(
     "pages expired %s reservations once without disclosing erased reviews",
