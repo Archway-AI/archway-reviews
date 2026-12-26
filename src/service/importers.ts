@@ -624,6 +624,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     });
 
     let created = 0;
+    let awaitingReviewStatistics = true;
+    let firstWriter: number | null = null;
     let publishedOnImport = 0;
     let queuedForModeration = 0;
     let merged = 0;
@@ -882,6 +884,22 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
           }
 
+          // A pooled backend may have cached tenant-wide foreign key scans.
+          // Before ANALYZE, only a backend that started on an empty table gets
+          // the fast path after a full slice. Other sessions retain their plans.
+          if (awaitingReviewStatistics) {
+            const { rows } = await db.query<{ first_writer: number | null }>(
+              `select case when pg_relation_size(oid)=0 then pg_backend_pid() end as first_writer,
+                case when current_setting('plan_cache_mode') = 'auto'
+                  and pg_backend_pid() is distinct from $1::int
+                  then set_config('plan_cache_mode', 'force_custom_plan', true) end
+               from pg_catalog.pg_class
+               where oid = 'public.review'::regclass and reltuples <= 0`,
+              [created >= IMPORT_TX_CHUNK_SIZE ? firstWriter : null],
+            );
+            if (rows[0]) firstWriter ??= rows[0].first_writer;
+            else awaitingReviewStatistics = false;
+          }
           await db.query(
             `insert into review (
                id, tenant_id, subject_kind, product_id, variant_id, author_customer_id,
@@ -956,15 +974,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ],
           );
 
-          // Before the first statistics refresh PostgreSQL can cache a tenant-wide
-          // scan for each foreign key probe. Let it plan again after a full slice.
-          if (created < IMPORT_TX_CHUNK_SIZE) {
-            await db.query(`
-              select set_config('plan_cache_mode', 'force_custom_plan', true)
-              from pg_catalog.pg_class
-              where oid = 'public.review'::regclass and reltuples <= 0
-                and current_setting('plan_cache_mode') = 'auto'`);
-          }
           await db.query(
             `insert into review_revision (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
              select $1::uuid, u.review_id, 1, u.title, u.body, u.rating, u.body_hash, u.submitted_at
