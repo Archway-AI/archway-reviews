@@ -445,6 +445,103 @@ describe("recovering decisions outside the loaded page", () => {
 });
 
 describe("W0d bulk moderation: submit", () => {
+  it("confirms a lost publication by batch without resubmitting or clearing other retries", async () => {
+    const store = createSampleReviewsAdminClient();
+    const items = (await store.getModerationQueue()).slice(0, 2);
+    const reviewId = items[0]!.review.id;
+    const bulkDecide = vi.fn<ReviewsAdminClient["bulkDecide"]>(async (input) => {
+      await store.bulkDecide({ ...input, items: input.items.slice(0, 1) });
+      throw new Error("Response lost");
+    });
+    const getReviewTimeline = vi.fn(store.getReviewTimeline);
+    const { view, allBox, barButton } = await mountQueue(items, { bulkDecide, getReviewTimeline });
+    click(allBox());
+    click(barButton(/Publish selected/)!);
+    await settle();
+    expect(getReviewTimeline).not.toHaveBeenCalled();
+    const notice = view.container.querySelector("[data-bulk-outcome]")!;
+    const [first, second] = notice.querySelectorAll<HTMLButtonElement>(
+      '[aria-label^="Find receipt for"]',
+    );
+    expect(first).toBeDefined();
+    click(second!);
+    await settle();
+    expect(dialog()?.textContent).toContain("We couldn’t confirm");
+    click(byText(dialog()!, "button", "Done"));
+    expect(notice.textContent).toContain("2 unconfirmed");
+    const batchId = bulkDecide.mock.calls[0]![0].commandId;
+    const entry = (await store.getReviewTimeline(reviewId, { batchId })).entries[0];
+    if (entry?.kind !== "decision") throw new Error("Missing publication");
+    const mismatches = [
+      await store.getReviewTimeline(reviewId),
+      ...[{ action: "reject" as const }, { revisionN: 99 }, { commandId: "other" }].map(
+        (change) => ({
+          reviewId,
+          entries: [{ ...entry, decision: { ...entry.decision, ...change } }],
+        }),
+      ),
+    ];
+    for (const mismatch of mismatches) {
+      getReviewTimeline.mockResolvedValueOnce(mismatch);
+      click(first!);
+      await settle();
+      expect(dialog()?.textContent).toContain("We couldn’t confirm");
+      click(byText(dialog()!, "button", "Done"));
+      expect(notice.textContent).toContain("2 unconfirmed");
+    }
+    click(first!);
+    await settle();
+    expect(getReviewTimeline).toHaveBeenLastCalledWith(reviewId, {
+      batchId,
+      signal: expect.any(AbortSignal),
+    });
+    expect(dialog()?.textContent).toContain("Published");
+    expect(dialog()?.textContent).not.toMatch(/rating|flagId|person-sample-owner/);
+    click(byText(dialog()!, "button", "Done"));
+    await settle();
+    expect(notice.textContent).toContain("1 published, 1 unconfirmed");
+    expect(notice.textContent).toContain("Retry publishing (1)");
+    expect(notice.querySelectorAll('[aria-label^="Check history for"]')).toHaveLength(1);
+    expect(barButton(/Publish selected/)?.textContent).toContain("(1)");
+    expect(bulkDecide).toHaveBeenCalledTimes(1);
+    expect(getReviewTimeline).toHaveBeenCalledTimes(2 + mismatches.length);
+  });
+
+  it("finds a lost rejection and its reversal without offering a second undo", async () => {
+    const store = createSampleReviewsAdminClient();
+    const items = (await store.getModerationQueue()).filter(
+      ({ review }) => review.id === "rev-q-102",
+    );
+    const bulkDecide = vi.fn<ReviewsAdminClient["bulkDecide"]>(async (input) => {
+      const { succeeded } = await store.bulkDecide(input);
+      const { reviewId, decision } = succeeded[0]!;
+      await store.decideReview(reviewId, {
+        decision: { action: "revert", decisionId: decision.id },
+        commandId: "another-undo",
+      });
+      throw new Error("Response lost");
+    });
+    const { view, allBox, barButton } = await mountQueue(items, {
+      bulkDecide,
+      getReviewTimeline: store.getReviewTimeline,
+    });
+    click(allBox());
+    click(barButton(/Reject selected/)!);
+    selectValue(dialog()!.querySelector("select")!, "personal_info");
+    click(byText(dialog()!, "button", "Reject 1 review"));
+    await settle();
+    const notice = view.container.querySelector("[data-bulk-outcome]")!;
+    click(byText(notice, "button", "Find receipt"));
+    await settle();
+    expect(dialog()?.textContent).toContain("Personal information");
+    expect(dialog()?.textContent).toContain("Decision reversed");
+    click(byText(dialog()!, "button", "Done"));
+    await settle();
+    expect(notice.textContent).toContain("Decision reversed");
+    expect(notice.textContent).not.toMatch(/Undo rejection|Retry rejecting|unconfirmed/);
+    expect(bulkDecide).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a replay as a historical receipt and retires undo only after a newer queue confirms the same pending revision", async () => {
     const store = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
     const getModerationQueue = vi.fn(async () =>

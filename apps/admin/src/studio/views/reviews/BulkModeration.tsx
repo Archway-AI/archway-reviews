@@ -44,7 +44,7 @@ export interface BulkTarget extends AdminBulkDecideItem {
 export type BulkReceipt = BulkTarget & {
   readonly decisionId: string;
   readonly canUndo: boolean;
-  readonly returned?: "undone" | "queued";
+  readonly returned?: "undone" | "queued" | "reversed";
 };
 
 /** What one bulk submit did, with each refused review named the way its queue row names it. */
@@ -190,12 +190,13 @@ export function BulkOutcomeNotice(props: {
   readonly onCheck: (row: BulkTarget, trigger: HTMLButtonElement) => void;
   readonly onAttachments: (reviewId: string) => void;
   readonly onRetry: () => void;
+  readonly onConfirm: (receipt: BulkReceipt) => void;
   readonly onUndo: (decisionId: string) => void;
   readonly onDismiss: () => void;
 }) {
   const { intent, succeeded, failed } = props.outcome;
   const [targetId, setTargetId] = useState<string>();
-  const [history, setHistory] = useState<{ row: BulkReceipt; trigger: HTMLButtonElement }>();
+  const [history, setHistory] = useState<{ row: BulkTarget; trigger: HTMLButtonElement }>();
   const target = succeeded.find(
     (row) => row.canUndo && row.decisionId === targetId && !row.returned,
   );
@@ -226,8 +227,8 @@ export function BulkOutcomeNotice(props: {
         <>
           {unknown > 0 ? (
             <p className="text-ds-muted">
-              Retry selected reviews only if the revision is unchanged. Check reviews outside this
-              page one at a time.
+              Find a receipt to check whether a decision went through. Retry selected reviews only
+              if the revision is unchanged. Check reviews outside this page one at a time.
               {intent.action === "reject" ? ` Reason: ${REASON_LABELS[intent.reason]}.` : ""}
             </p>
           ) : null}
@@ -243,6 +244,17 @@ export function BulkOutcomeNotice(props: {
                       : "Could not confirm this decision."
                     : failure.message}
                 </span>
+                {unconfirmed(failure.code) ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={props.disabled}
+                    aria-label={`Find receipt for ${failure.label}, ${failure.reviewId}`}
+                    onClick={(event) => setHistory({ row: failure, trigger: event.currentTarget })}
+                  >
+                    Find receipt
+                  </Button>
+                ) : null}
                 {failure.code === "pending_media" ? (
                   <Button
                     size="sm"
@@ -296,7 +308,13 @@ export function BulkOutcomeNotice(props: {
                     Check history
                   </Button>
                   {row.returned ? (
-                    <span>{row.returned === "undone" ? "Rejection undone" : "Back in queue"}</span>
+                    <span>
+                      {row.returned === "undone"
+                        ? "Rejection undone"
+                        : row.returned === "reversed"
+                          ? "Decision reversed"
+                          : "Back in queue"}
+                    </span>
                   ) : row.canUndo ? (
                     <Button
                       size="sm"
@@ -319,7 +337,10 @@ export function BulkOutcomeNotice(props: {
           {...history}
           commandId={props.outcome.commandId}
           intent={intent}
-          onClose={() => setHistory(undefined)}
+          onClose={(receipt) => {
+            setHistory(undefined);
+            if (receipt) props.onConfirm(receipt);
+          }}
         />
       ) : null}
       {target ? (

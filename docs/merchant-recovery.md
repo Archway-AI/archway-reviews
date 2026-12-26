@@ -2,6 +2,8 @@
 
 In Studio, leave **Needs review** open after a bulk operation. The receipt lists decisions the server confirmed, refused or left unconfirmed. An absent row can mean that another moderator made a decision or that the page changed.
 
+Before retrying, choose **Find receipt**. A matching [decision history](bulk-audit.md) shows what the server recorded, including any reversal. Closing that history updates just the matching receipt without a second write. If the result is still unconfirmed, use the following steps.
+
 1. Choose **Check review** beside an unconfirmed review that left the loaded page. Studio requests just that review. It shows the pending text, screening flags and any hold from the previous app. Star ratings stay hidden.
 2. If a photo or video awaits approval, choose **Review attachments in queue**. Studio highlights the review in the full queue so you can preview its attachments. The recovery dialog cannot publish it.
 3. Compare the decision with the current review. **Escape** or **Cancel** leaves the review unchanged. If the review changed or no longer awaits a text decision, check **All reviews**. If the connection failed, close the dialog and try the check again.
@@ -29,7 +31,7 @@ node scripts/check-offpage-moderation.mjs
 
 The concurrency test holds the review lock during a synthetic upload, observes the waiting retry in PostgreSQL, commits the attachment, and verifies that the refusal writes no decision. It then confirms normal moderation still works and a subsequent retry replays the original decision without exposing a later upload.
 
-The browser check uses the real Studio shell, design system and queue with a synthetic in-memory client. It blocks requests other than loopback GETs. Each run simulates a lost publish response, drops the first row, opens and cancels with Escape, verifies focus returns, then opens again and confirms by keyboard. It checks the exact replay payload and the remaining receipt. Component tests also exercise reject, missing and changed items, media-only rows, mismatched reads, connection loss, late responses and cancellation.
+The browser check uses the real Studio shell, design system and queue with a synthetic in-memory client. It blocks requests other than loopback GETs. Each run simulates a lost publish response, drops the first row, opens and cancels with Escape, verifies focus returns, then opens again and confirms by keyboard. It checks the exact replay payload and the remaining receipt. At 50 rows, a second decision succeeds before the response disappears. The check records `receiptMs` from keyboard activation through visible publication history and verifies exactly one history read, no extra write, keyboard focus on the updated receipt and 48 remaining retries. Component tests also exercise reject, missing and changed items, media-only rows, mismatched reads, connection loss, late responses and cancellation.
 
 On 2026-12-26 Chromium passed all 24 combinations of the standalone and embedded Studio shells, 1440, 390 and 320 CSS pixels, light and dark mode, and one or 50 selected rows. Each case made zero speculative lookups, one lookup per open and one single-item replay. Dark mode used each shell's own keyboard control. Two additional 320-pixel dark mode cases tested a photo in standalone Studio and a video in embedded Studio. Both opened the full queue and made zero publication retries.
 
