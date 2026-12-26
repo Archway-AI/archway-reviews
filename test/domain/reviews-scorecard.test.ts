@@ -182,7 +182,14 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Explain a rating discrepancy")).toEqual([]);
     for (const task of ["Read reviews by API", "Export by API"])
       expect(files(task)).toEqual(["test/api/decided-review-exports.test.ts"]);
-    expect(files("Add media later")).toEqual([]);
+    expect(files("Add media later")).toContain("test/api/media-upload-hardening.test.ts");
+    expect(files("Check the audit trail")).toContain("apps/admin/test/w0d-queue-bulk.test.tsx");
+    expect(files("Check holdout stability")).toContain(
+      "test/domain/convert-wasm-live-parity.test.ts",
+    );
+    expect(files("Estimate conversion lift")).toContain("test/service/checkout-cro.test.ts");
+    expect(files("Separate influenced revenue")).toContain("test/service/w2b-attribution.test.ts");
+    expect(files("Estimate returns")).toEqual([]);
     for (const task of [
       "Award one coupon",
       "Retry a reward",

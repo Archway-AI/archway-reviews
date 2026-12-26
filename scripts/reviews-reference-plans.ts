@@ -339,7 +339,7 @@ export const localChecks: LocalCheck[] = [
     id: "M09",
     tasks: ["Compare independent star counts"],
     scope:
-      "Synthetic product and store counts and five-bucket file comparisons. An independent catalog can detect omissions from both files. Pinned receipts check bytes and scope declarations only.",
+      "Synthetic product and store counts and five-bucket file comparisons. An independent catalog can detect omissions from both files. Pinned receipts check ordered snapshot and catalog pages and scope declarations only.",
     files: ["test/service/migration-cutover.test.ts", "test/domain/rating-files.test.ts"],
   },
   {
@@ -401,6 +401,17 @@ export const localChecks: LocalCheck[] = [
     files: [
       "test/service/review-workspace.test.ts",
       "test/store/decided-reviews-perf.test.ts",
+      "scripts/check-studio-inbox.mjs",
+    ],
+  },
+  {
+    id: "R04",
+    tasks: ["Check the audit trail"],
+    scope:
+      "One confirmed publish or reject decision and its direct reversal in the open queue receipt. No history search after reload or for unknown outcomes.",
+    files: [
+      "test/api/w0d-bulk-moderation-and-reply-edit.test.ts",
+      "apps/admin/test/w0d-queue-bulk.test.tsx",
       "scripts/check-studio-inbox.mjs",
     ],
   },
@@ -523,9 +534,20 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C05",
+    tasks: ["Add media later"],
+    scope:
+      "Reopen the original valid hosted invitation for the submitted order line, attach media for moderation and keep the original review text. Local requests only.",
+    files: [
+      "test/api/media-upload-hardening.test.ts",
+      "test/service/w0a-auto-coupons.test.ts",
+      "scripts/verify-request-form.mjs",
+    ],
+  },
+  {
+    id: "C05",
     tasks: ["Skip a writing prompt", "Retain original opinion"],
     scope:
-      "Optional hosted questions use local time cues. Opening or skipping a question leaves shopper text intact in the current draft. No later media edits tested.",
+      "Optional hosted questions use local time cues. Opening or skipping a question leaves shopper text intact in the current draft.",
     files: ["scripts/verify-request-form.mjs", "test/api/w2a-hosted-form-i18n.test.ts"],
   },
   {
@@ -675,6 +697,31 @@ export const localChecks: LocalCheck[] = [
       "test/service/fit-variants.test.ts",
       "apps/admin/test/fit-variants.test.tsx",
       "scripts/check-fit-variants.mjs",
+    ],
+  },
+  {
+    id: "A03",
+    tasks: ["Check holdout stability"],
+    scope:
+      "Synthetic cart assignments across concurrent reads, kernel changes and duplicate orders. No evidence of exposure by a live checkout.",
+    files: ["test/service/checkout-cro.test.ts", "test/domain/convert-wasm-live-parity.test.ts"],
+  },
+  {
+    id: "A03",
+    tasks: ["Estimate conversion lift"],
+    scope:
+      "Identical and negative completion changes with repeat orders on both synthetic hosts. Single-currency cart totals and withheld revenue for mixed or historical amounts. No observed business lift or returns experiment.",
+    files: ["test/service/checkout-cro.test.ts", "apps/admin/test/admin-ui.test.tsx"],
+  },
+  {
+    id: "A03",
+    tasks: ["Separate influenced revenue"],
+    scope:
+      "Interaction attribution covers matched order lines, exclusions, cancellation and currency breakdowns. Checkout experiments use distinct exposed carts. Synthetic fixtures only.",
+    files: [
+      "test/service/w2b-attribution.test.ts",
+      "apps/admin/test/w2b-attribution-card.test.tsx",
+      "test/service/checkout-cro.test.ts",
     ],
   },
   {
