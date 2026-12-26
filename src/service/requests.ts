@@ -18,11 +18,11 @@ import {
 } from "@archwayai/sender-port";
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
-import { invitationDispatch } from "./invitation-dispatch.ts";
+import { invitationDispatch, type InvitationBilling } from "./invitation-dispatch.ts";
 import { createOptOutImporter } from "./opt-out-import.ts";
 import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
-import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
+import { allowsCapability } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import {
@@ -194,7 +194,7 @@ export interface OrderCreatedInput {
   readonly items: readonly OrderLineItemMeta[];
 }
 
-export interface RequestServiceDeps {
+export interface RequestServiceDeps extends InvitationBilling {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
@@ -213,8 +213,6 @@ export interface RequestServiceDeps {
   readonly senderHmacSecret: string;
   readonly appBaseUrl: string;
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
-  /** Optional billing entitlement resolver enforcing `monthlyOrderLimit` on review requests. */
-  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   /** SMS transport. Default: in-memory capture. Shadow Mode always uses the shadow sink. */
   readonly smsProvider?: SmsProvider;
   /** Bypass the tenant `sms.provider` equality check (`SMS_PROVIDER=shadow_sink`). */
@@ -445,6 +443,8 @@ async function readPolicy(
 
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
+  if (deps.getEntitlementsInTx && !getEntitlements)
+    throw new Error("Request plan checks require getEntitlements for quotas and coupon offers");
   const shadowMail = deps.shadowMode
     ? createShadowSinkMailProvider({
         ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
@@ -487,7 +487,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     leaseRenewalIntervalMs: 0,
   });
 
+  const billing: InvitationBilling = {
+    ...(getEntitlements ? { getEntitlements } : {}),
+    ...(deps.getEntitlementsInTx ? { getEntitlementsInTx: deps.getEntitlementsInTx } : {}),
+  };
   const sms = registerSmsRequestWorkflow({
+    billing,
     pool,
     clock,
     keyring,
@@ -898,6 +903,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             order,
             {
               requiresConsent: policy.consentMode === "subscribed_only",
+              offersCoupon: offered !== null,
+              billing,
               policyVersion,
               items,
               senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,

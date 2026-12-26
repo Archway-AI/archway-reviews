@@ -16,6 +16,14 @@ After waiting for locks and checking suppressions, email dispatch checks for a s
 
 The dispatch check covers changes visible to its database statement. It cannot recall an accepted send or eliminate the interval between a database check and an external provider call. A paused invitation needs review before any attempt to deliver it again. Existing suppression, idempotency and publication controls remain in place.
 
+### Recheck the plan for queued requests
+
+The runtime checks the current subscription on the dispatch transaction for both email and SMS, including reminders and resumed workflow steps. A cancelled or frozen plan pauses delivery. A plan in its grace period remains eligible. An email that advertises a coupon also requires that capability at dispatch. These checks do not change submitted reviews, the quota calculation for a first email, or buyer preferences.
+
+The plan read follows the order and recipient locks, before the provider starts. An existing subscription row stays locked through invocation. The network response is awaited outside the transaction. A tenant without a subscription row uses the default plan, with no existing row to lock. A custom standalone resolver runs outside the transaction to avoid a second checkout from a single-connection pool. That resolver cannot hold a plan lock. Keep the runtime transaction resolver wired when deploying or rolling back workers. A paused request is terminal. Never replay an uncertain send as a new command.
+
+Run `pnpm test --maxWorkers=1 test/service/sms-requests.test.ts -t 'checks the current plan'` with isolated PostgreSQL 18. The capture fixture uses each host, a single application connection and both resolver modes. Two initial orders and three subsequent steps on two channels require ten final plan reads in transaction mode. Check that the resumed cancelled order releases its email claim, paused phones are cleared and only the grace-period reminder reaches the captures.
+
 ### SMS decisions at dispatch
 
 After committing a unique attempt, the worker reacquires tenant, order and phone locks. A fresh read checks consent, eligibility, current phone and buyer, the first request and suppression. The worker checks quiet hours again after locking the attempt. An attempt created in this call that has never reached a provider can be released for a later wake. A prior ambiguous attempt always blocks another send. Inbound STOP and carrier opt-outs share the same phone lock. Delivery starts inside the transaction and the network response is awaited outside it.

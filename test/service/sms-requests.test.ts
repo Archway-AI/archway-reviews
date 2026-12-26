@@ -7,6 +7,7 @@ import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
 import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { extractOrderCreatedInput } from "../../src/service/order-webhook-payload.ts";
+import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
@@ -146,6 +147,114 @@ describe("SMS review requests", () => {
   }
 
   const sentTo = (tenantId: string) => sms.sent.filter((m) => m.tenantId === tenantId);
+
+  it("requires the quota and coupon resolver alongside the dispatch resolver", () => {
+    const billing = createBillingService({ pool: w.pool, clock: w.clock });
+    expect(() =>
+      createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: "https://reviews.example.com",
+        getEntitlementsInTx: billing.entitlementsInTx,
+      }),
+    ).toThrow("getEntitlements");
+  });
+
+  it.each([
+    ["shopify", "locked"],
+    ["commerce", "locked"],
+    ["shopify", "standalone"],
+    ["commerce", "standalone"],
+  ] as const)(
+    "checks the current plan before sending queued or resumed email and SMS on %s (%s)",
+    async (host, mode) => {
+      const pool = await reviewsAppPool(w.pool, 1);
+      try {
+        const mail = new CaptureMailProvider();
+        const billing = createBillingService({ pool, clock: w.clock });
+        const lockedRead = vi.fn(billing.entitlementsInTx);
+        requests = createRequestService({
+          pool,
+          clock: w.clock,
+          core: w.core,
+          keyring,
+          mailProvider: mail,
+          smsProvider: sms,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: "https://reviews.example.com",
+          getEntitlements: async (id: string) => (await billing.getSubscription(id)).entitlements,
+          ...(mode === "locked" ? { getEntitlementsInTx: lockedRead } : {}),
+        });
+        async function schedule(name: string) {
+          const { id } = await w.core.createTenant({ host, shopKey: name + ".example.com" });
+          const policy = smsPolicy();
+          await w.core.applyProfile(id, policy, await w.core.planProfile(id, policy), lead);
+          await billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "ACTIVE" });
+          await order(id, "order", { email: name + "@example.com", hasMarketingConsent: true });
+          await requests.handleFulfillmentDelivered(id, "order");
+          return id;
+        }
+        const frozen = await schedule("frozen");
+        const grace = await schedule("grace");
+        w.clock.advance(7 * DAY);
+        await requests.processDueJobs("initial");
+        expect(mail.sent).toHaveLength(2);
+        expect(sms.sent).toHaveLength(2);
+        await billing.recordSubscriptionUpdate(frozen, { planTier: "growth", status: "FROZEN" });
+        await billing.recordSubscriptionUpdate(grace, { planTier: "growth", status: "past_due" });
+        const cancelled = await schedule("cancelled");
+        const checkpoint = await w.pool.query(
+          `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+           select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $2
+           from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_request'`,
+          [cancelled, w.clock.now()],
+        );
+        expect(checkpoint.rowCount).toBe(1);
+        await w.pool.query("update request set sent_at=$2 where tenant_id=$1", [
+          cancelled,
+          w.clock.now(),
+        ]);
+        await billing.recordSubscriptionUpdate(cancelled, {
+          planTier: "growth",
+          status: "CANCELLED",
+        });
+        w.clock.advance(7 * DAY);
+        await requests.processDueJobs("resume");
+        await requests.processDueJobs("replay");
+        expect(mail.sent.slice(2).map((m) => m.toEmail)).toEqual(["grace@example.com"]);
+        expect(sms.sent.slice(2).map((m) => m.tenantId)).toEqual([grace]);
+        // Two initial orders and three subsequent steps, one lookup per channel.
+        expect(lockedRead).toHaveBeenCalledTimes(mode === "locked" ? 10 : 0);
+        for (const id of [frozen, cancelled]) {
+          expect(await phoneCipher(id, "order")).toBeNull();
+          const receipt = await w.pool.query(
+            "select step, state, exit_reason, sent_at from request where tenant_id=$1 and state<>'sent'",
+            [id],
+          );
+          expect(receipt.rows).toEqual([
+            {
+              step: id === frozen ? "reminder" : "first",
+              state: "not_requested",
+              exit_reason: "paused",
+              sent_at: null,
+            },
+          ]);
+          const jobs = await w.pool.query(
+            "select output_json from workflow_runs where workspace_id=$1 and input_json->>'step'=$2",
+            [id, id === frozen ? "reminder" : "first"],
+          );
+          expect(jobs.rows).toHaveLength(2);
+          for (const job of jobs.rows)
+            expect(job.output_json).toEqual({ action: "exit", reason: "paused" });
+        }
+      } finally {
+        await pool.end();
+      }
+    },
+  );
 
   it("sends one text with the collect link and the STOP line to a phone-only order, then the reminder, then drops the phone", async () => {
     const tenantId = await tenantWith();

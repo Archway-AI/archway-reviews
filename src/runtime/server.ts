@@ -1448,6 +1448,7 @@ export function composeReviewsApp(
     senderHmacSecret,
     appBaseUrl,
     getEntitlements,
+    getEntitlementsInTx: billing.entitlementsInTx,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),

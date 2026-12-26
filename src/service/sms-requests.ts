@@ -51,6 +51,7 @@ import {
   upsertSmsSuppression,
 } from "../store/sms.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
+import { invitationPlanReader, type InvitationBilling } from "./invitation-dispatch.ts";
 import type { SmsProvider, SmsSendResult } from "./sms-providers.ts";
 
 export const WORKFLOW_SEND_SMS_REQUEST = "reviews.send_sms_request";
@@ -99,6 +100,7 @@ interface Sendable {
 }
 
 export interface SmsRequestWorkflowDeps {
+  readonly billing: InvitationBilling;
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
@@ -277,6 +279,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
   async function dispatch(tenantId: string, orderId: string, step: SmsStep): Promise<Outcome> {
     const now = clock.now();
     const key = smsIdempotencyKey(orderId, step);
+    const readPlan = await invitationPlanReader(deps.billing, tenantId);
     const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
       const checked = await assess(db, tenantId, orderId, step, now);
       if (checked.action !== "send") return checked;
@@ -311,9 +314,14 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       );
       const publicKey = rows[0]?.publicKey;
       if (!publicKey) return { action: "exit", reason: "interrupted" } as const;
+      const plan = current.action === "send" ? await readPlan(db) : undefined;
       const at = clock.now();
       const blocked =
-        current.action === "send" ? quietHours(at, current.settings, current.phone) : current;
+        current.action !== "send"
+          ? current
+          : plan && !plan.active
+            ? { action: "exit" as const, reason: "paused" as const }
+            : quietHours(at, current.settings, current.phone);
       if (blocked?.action === "defer") {
         // Only this fresh, locked claim is known never to have reached the provider.
         // A replay finding an earlier dispatching row exits before entering this transaction.

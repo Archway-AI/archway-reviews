@@ -13,6 +13,9 @@ import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
+import { upsertProgram } from "../../src/store/incentives.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { lockInvitationAddress } from "../../src/store/requests.ts";
@@ -83,6 +86,7 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
     hooks: {
       readonly onDispatchStarted?: () => Promise<void>;
       readonly onSent?: () => Promise<void>;
+      readonly billing?: ReturnType<typeof createBillingService>;
     } = {},
   ) {
     const { id } = await w.tenant();
@@ -123,12 +127,20 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
           }),
         ),
     };
+    const { billing } = hooks;
     const requests = createRequestService({
       pool: w.pool,
       clock: w.clock,
       keyring,
       core: w.core,
       mailProvider: capture,
+      ...(billing
+        ? {
+            getEntitlements: async (tenantId: string) =>
+              (await billing.getSubscription(tenantId)).entitlements,
+            getEntitlementsInTx: billing.entitlementsInTx,
+          }
+        : {}),
       idempotencyStore,
       onMessagingEvent: async (event) => {
         if (event.event_name !== "message_sent" || event.tenant_id !== id || sent) return;
@@ -276,6 +288,52 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
+    it("withholds an advertised coupon when a downgrade wins during the sender claim", async () => {
+      const billing = createBillingService({ pool: w.pool, clock: w.clock });
+      const t = await shop({
+        billing,
+        onDispatchStarted: async () => {
+          await billing.recordSubscriptionUpdate(t.id, { planTier: "free", status: "active" });
+        },
+      });
+      await billing.recordSubscriptionUpdate(t.id, { planTier: "growth", status: "active" });
+      await withTenantTransaction(w.pool, t.id, (db) =>
+        upsertProgram(
+          db,
+          t.id,
+          {
+            enabled: true,
+            rewardType: "percentage_off",
+            rewardValue: 10,
+            currencyCode: null,
+            minOrderCents: null,
+            codePrefix: "THANKS",
+            expiresInDays: 30,
+            requireMedia: false,
+            disclosureText: "A coupon for any honest review regardless of rating.",
+          },
+          w.clock.now(),
+        ),
+      );
+      await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("dispatch");
+      expect((await billing.getSubscription(t.id)).entitlements).toMatchObject({
+        active: true,
+        capabilities: { incentiveCoupons: false },
+      });
+      expect(t.sentTo()).toHaveLength(0);
+      expect(await t.requestRows()).toEqual([
+        { step: "first", state: "not_requested", exitReason: "paused" },
+      ]);
+      expect(await suppressionsOf(t.id)).toEqual({ legacy: 0, sender: 0 });
+      expect(
+        await count(
+          "select count(*)::int as n from request where tenant_id=$1 and sent_at is not null",
+          [t.id],
+        ),
+      ).toBe(0);
+    });
     it("withholds a claimed email when the same customer reviews the product before transport", async () => {
       let reviewed = false;
       const t = await shop({

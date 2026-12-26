@@ -4,9 +4,14 @@ import type {
   SendIdempotencyStore,
 } from "@archwayai/sender-port";
 import type pg from "pg";
+import {
+  allowsCapability,
+  type GetEntitlements,
+  type TenantEntitlements,
+} from "../domain/billing.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
 import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
   isSuppressedInDb,
   lockInvitationAddress,
@@ -15,12 +20,30 @@ import {
 } from "../store/requests.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
 
+export interface InvitationBilling {
+  /** First-order quota and custom resolvers that can require a separate connection. */
+  readonly getEntitlements?: GetEntitlements;
+  /** Runtime billing reads the locked plan on the current dispatch transaction. */
+  readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
+}
+
+// A standalone resolver can need its own connection. Runtime instead reads
+// the plan on the locked dispatch transaction, even with a one-client pool.
+export async function invitationPlanReader(billing: InvitationBilling, tenantId: string) {
+  const { getEntitlements, getEntitlementsInTx } = billing;
+  if (getEntitlementsInTx) return (db: Db) => getEntitlementsInTx(db, tenantId);
+  const plan = await getEntitlements?.(tenantId);
+  return () => plan;
+}
+
 /** One invitation attempt. Support replies and other simultaneous sends never share this decision. */
 export function invitationDispatch(
   pool: pg.Pool,
   order: ReviewRequestOrderRow,
   invitation: {
     requiresConsent: boolean;
+    offersCoupon: boolean;
+    billing: InvitationBilling;
     senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
     policyVersion: number | null;
     items: readonly OrderLineItemMeta[];
@@ -43,6 +66,7 @@ export function invitationDispatch(
     marketingProvider: {
       provider: provider.provider,
       async sendRaw(payload) {
+        const readPlan = await invitationPlanReader(invitation.billing, tenantId);
         const started = await withTenantTransaction(pool, tenantId, async (db) => {
           // Tenant row first: an uninstall or shop/redact locks it before this order row.
           if ((await lockTenantLifecycle(db, tenantId)) !== "active") {
@@ -76,6 +100,15 @@ export function invitationDispatch(
             return { reason: "missing_consent" } as const;
           if (!rows[0].current) return { reason: "paused" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
+          // Both invitation channels lock the order and recipient before the plan.
+          const plan = await readPlan(db);
+          if (
+            plan &&
+            (!plan.active ||
+              (invitation.offersCoupon && !allowsCapability(plan, "incentiveCoupons")))
+          ) {
+            return { reason: "paused" } as const;
+          }
           if (await isSuppressedInDb(db, tenantId, recipientEmailHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }
