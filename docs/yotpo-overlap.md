@@ -105,9 +105,10 @@ the restriction with its other changes. Earlier committed slices keep their
 restrictions. Stop at the limit of 150,000 distinct restrictions per stream,
 inspect the source and reconcile all committed slices before retrying.
 
-The server preview reports an incoming private flag and checks persisted
-restrictions against the matching group of up to 500 rows. Treat it as a
-forecast. Uncommitted aliases from other groups and later uploads can change
+The server preview reports incoming private flags. Within each group of up to
+500 rows it checks saved restrictions and private replies on rejected score
+conflicts, even when the conflicting row comes last. Preview saves the
+manifest without committing those restrictions. Treat it as a forecast. Uncommitted aliases from other groups and later uploads can change
 the result. The importer rechecks after taking the store and erasure locks.
 Keep storefront and downstream writers paused through reconciliation. A
 future transaction cannot reverse past exposure. Check mismatched identifiers,

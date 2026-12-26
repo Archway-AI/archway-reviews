@@ -470,6 +470,14 @@ function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): Ma
   return { row: { ...row, replyBody }, resolvedProductId, keyCandidates: [] };
 }
 
+function matchesVeto(prep: MatchInput, match: MatchedReview) {
+  return (
+    match.state !== "erased" &&
+    match.productId === prep.resolvedProductId &&
+    (!prep.row.variantId || !match.variantId || prep.row.variantId === match.variantId)
+  );
+}
+
 function replyCandidate(prep: MatchInput, match: MatchedReview) {
   return {
     id: match.id,
@@ -902,13 +910,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const restrictionsToSave = [];
         for (const prep of activeVetoes) {
           const match = existingByRef.get(`${prep.row.source}\0${prep.row.sourceId}`);
-          if (
-            match &&
-            (match.state === "erased" ||
-              match.productId !== prep.resolvedProductId ||
-              (prep.row.variantId && match.variantId && prep.row.variantId !== match.variantId))
-          )
-            continue;
+          if (match && !matchesVeto(prep, match)) continue;
           // Remember a specific variant without withdrawing an already public
           // unscoped reply until a valid row confirms the variant.
           if (match && (!prep.row.variantId || match.variantId))
@@ -1647,6 +1649,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           (r) => Object.values(r.record).reduce((sum, v) => sum + v.length, 0) + 256,
         )) {
           const ready: { item: PreparedRow; index: number }[] = [];
+          const vetoes: MatchInput[] = [];
           for (const { record, rowIndex } of group) {
             if (rowIndex >= 100_001) throw new ReviewError("invalid_command");
             const row = withRecordLanguage(format.normalize(record), record);
@@ -1674,6 +1677,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
             if (typeof item === "string") {
               rows[index] = { ...rows[index]!, reason: item };
+              if (item === "score_conflict") {
+                const veto = privateReplyVeto(deps, row);
+                if (veto) vetoes.push(veto);
+              }
               continue;
             }
             rows[index] = {
@@ -1689,7 +1696,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             };
             ready.push({ item, index });
           }
-          const items = ready.map((x) => x.item);
+          const items: MatchInput[] = ready.map((x) => x.item);
+          items.push(...vetoes);
           const erased = await batchTombstoneHits(db, tenantId, {
             importKeys: items.flatMap((x) => x.keyCandidates),
             refs: items.flatMap(({ row }) =>
@@ -1697,6 +1705,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ),
           });
           await loadImportMatches(db, tenantId, items, refs, keys);
+          const checkReplies = erased.hasReplyRestrictions || vetoes.length > 0;
           const candidates: Array<ReturnType<typeof replyCandidate> & { index: number }> = [];
           for (const { item, index } of ready) {
             const { row } = item;
@@ -1727,7 +1736,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
               };
               if (ref && !conflict) refs.set(ref, match);
-              if (!conflict && erased.hasReplyRestrictions)
+              if (!conflict && checkReplies)
                 candidates.push({ ...replyCandidate(item, match), index });
             } else {
               rows[index] = {
@@ -1742,14 +1751,33 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               };
               if (ref) refs.set(ref, planned);
               keys.set(item.importKey, planned);
-              if (erased.hasReplyRestrictions)
-                candidates.push({ ...replyCandidate(item, planned), index });
+              if (checkReplies) candidates.push({ ...replyCandidate(item, planned), index });
             }
           }
-          const blocked = await restrictedReplies(db, tenantId, candidates);
-          for (const candidate of candidates) {
-            if (candidate.digest && blocked.get(candidate.id)?.has(candidate.digest)) {
-              rows[candidate.index] = { ...rows[candidate.index]!, privateReply: true };
+          // Resolve the whole group first. A later row can link a private source
+          // reference to a different source ID with the same review content.
+          const pending = new Map<string, Set<string | null>>();
+          for (const veto of vetoes) {
+            const { source, sourceId, replyBody, variantId } = veto.row;
+            const ref = source + "\0" + sourceId;
+            const match = refs.get(ref);
+            if (!replyBody || erased.refs.has(ref) || !match || !matchesVeto(veto, match)) continue;
+            const key = match.id + ":" + sha256Hex(replyBody);
+            const variants = pending.get(key) ?? new Set<string | null>();
+            variants.add(variantId ?? null);
+            pending.set(key, variants);
+          }
+          const blocked = erased.hasReplyRestrictions
+            ? await restrictedReplies(db, tenantId, candidates)
+            : new Map<string, Set<string>>();
+          for (const { id, digest, variantId, index } of candidates) {
+            if (!digest) continue;
+            const variants = pending.get(id + ":" + digest);
+            if (
+              blocked.get(id)?.has(digest) ||
+              (variants && (!variantId || variants.has(null) || variants.has(variantId)))
+            ) {
+              rows[index] = { ...rows[index]!, privateReply: true };
             }
           }
           await setImmediate();

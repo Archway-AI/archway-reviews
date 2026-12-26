@@ -314,3 +314,40 @@ it.each(["shopify", "commerce"] as const)(
     }
   },
 );
+
+it("forecasts an uncommitted private copy in either order without persisting the restriction", async () => {
+  const { core, service, w, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "forecast.example.org" });
+    for (const reversed of [false, true]) {
+      const records = [
+        row("one", "41", "Thanks", "false", "22"),
+        row("one", "41", "Thanks", "true", "22"),
+        row("two", "42", "Thanks", "false", "23"),
+        row("two", "42", "Thanks", "true", "24"),
+        row("three", "43", "Thanks", "false"),
+        row("three", "43", ""),
+        row("alias", "43", "Thanks"),
+      ];
+      if (reversed) records.reverse();
+      const preview = await service().previewCsv!(id, "yotpo_csv", [header, ...records].join("\n"));
+      const flags = preview.rows.map((x) => x.privateReply);
+      expect(reversed ? flags.toReversed() : flags).toEqual([
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+      ]);
+    }
+    expect(
+      (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+        .rowCount,
+    ).toBe(0);
+    expect((await core.outbox(id)).length).toBe(0);
+  } finally {
+    await close();
+  }
+});
