@@ -648,8 +648,15 @@ export const localChecks: LocalCheck[] = [
     host: "Archway Commerce",
     tasks: ["Test locale fallback"],
     scope:
-      "Carousel labels in 18 headless languages and widget English fallback for missing, partial and malformed dictionaries. No native speaker check.",
-    files: ["packages/reviews-widgets/test/i18n.test.ts"],
+      "Carousel labels in 18 headless languages with a Traditional Chinese display option. English fallback for missing, partial and malformed dictionaries. No host-supplied controls or native speaker check.",
+    files: [
+      "packages/reviews-widgets/test/i18n.test.ts",
+      "test/domain/w2a-widgets-element.test.ts",
+      "test/domain/w2a-widgets-locales.test.ts",
+      "test/domain/w2a-widgets-translation.test.ts",
+      "packages/reviews-widgets/scripts/verify-trust.mjs",
+      "packages/reviews-widgets/scripts/verify-carousel.mjs",
+    ],
   },
   {
     id: "S06",
@@ -694,7 +701,7 @@ export const localChecks: LocalCheck[] = [
     id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
     scope:
-      "English and opt-in Spanish width evidence in paired 28-day windows. Spanish requires direct claims throughout a review and misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
+      "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish requires direct claims throughout a review and misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
     files: [
       "test/service/fit-evidence.test.ts",
       "test/domain/fit-spanish.test.ts",
