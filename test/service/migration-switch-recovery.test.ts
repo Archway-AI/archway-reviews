@@ -136,9 +136,11 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
     const w = await createWorld();
     const app = await reviewsAppPool(w.pool);
     const counter = createQueryCounter(app);
+    const owner = createQueryCounter(w.pool);
     const { pool } = counter;
     async function measure<T>(phase: string, work: () => Promise<T>) {
       counter.reset();
+      owner.reset();
       const cpu = process.cpuUsage(),
         began = performance.now();
       const result = await work();
@@ -151,11 +153,23 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
             size,
             wallMs: Math.round(performance.now() - began),
             sql: counter.statements.length,
+            ownerSql: owner.statements.length,
             nodeCpuMs: Math.round((used.user + used.system) / 1000),
             nodePeakKiB: process.resourceUsage().maxRSS,
           }),
         );
       return result;
+    }
+    // A fresh cluster can finish the import before automatic analysis. Time
+    // the fixture owner's work separately. All checks still use reviews_app.
+    async function refreshStatistics(phase: string) {
+      if (!large) return;
+      await measure(phase, () =>
+        owner.pool.query(
+          `analyze review, review_revision, review_external_ref, import_batch, decision, outbox,
+            remoderation_item, request, mail_send_idempotency, sms_send_idempotency, reply_command`,
+        ),
+      );
     }
     try {
       expect(
@@ -213,6 +227,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
         }),
       );
       await w.pool.query("alter table outbox drop constraint switch_fault");
+      await refreshStatistics("analyze-committed-prefix");
       expect(await svc.listImports(id)).toMatchObject([
         { status: "failed", counts: null },
         { status: "completed" },
@@ -243,6 +258,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
       });
       w.clock.advance(DAY);
       const done = await measure("resume", () => svc.importCsvStream(id, delta));
+      await refreshStatistics("analyze-recovered");
       const created = size - committed;
       const released = after.published - partial.published;
       expect(done.counts).toMatchObject({
