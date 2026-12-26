@@ -99,6 +99,10 @@ python3 tools/reviews-ratings/benchmark.py --paged --pairs 21
 
 The benchmark checks exact output and exit status against an independent result for 100,001 subjects, including a separate entirely disjoint catalog, and 300,000 subjects. Use the same CLI arguments with Node for operators without a native build. Keep the approved files immutable and never bypass a rejection with another command.
 
+## Check the native result independently
+
+Run `cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml`. The [executable test](../tools/reviews-ratings/tests/partitions.rs) places the same ID in product, group and store scopes. Seven nonempty subsets on each of three sides give 343 combinations. It reverses candidate page order, checks the observed union and missing and unexpected subjects, and changes all five store buckets without changing the total or mean. Every run checks the exit status and the complete parsed report. This test exercises unpinned pages. The differential CLI tests cover receipt validation.
+
 ## Catalog memory and page order
 
 At `76c43a87` the Rust reader records catalog membership on the observed subjects. For the same 100,001-subject sparse comparison against Rust at `277b583d`, the revised command used 32.4 MiB median peak RSS instead of 37.9 MiB. It finished first in 81 of 101 pairs. Its median time fell from 123.9 to 121.3 ms. This comparison uses the original single catalog format. The earlier command cannot check a paged receipt.
