@@ -312,7 +312,7 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
                     ? "The same reward for every honest review."
                     : "A coupon for any honest review regardless of rating.",
               },
-              updatedAt,
+              changed && change === "same terms" ? w.clock.now() : updatedAt,
             ),
           );
         let claimed = false;
