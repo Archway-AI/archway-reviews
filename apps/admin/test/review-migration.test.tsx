@@ -217,8 +217,8 @@ describe("Review views", () => {
 
   it("keeps private replies out of unanswered and classifies mixed threads by any site reply", async () => {
     const sample = createSampleReviewsAdminClient();
-    const open = await sample.listDecidedReviews({ state: "published", replied: false });
-    const id = open.items[0]!.id;
+    const unanswered = await sample.listDecidedReviews({ state: "published", replied: false });
+    const id = unanswered.items[0]!.id;
     const site = async () =>
       (await sample.exportReviewRows({ replied: "site" })).map((row) => row.id);
     const hidden = async () =>

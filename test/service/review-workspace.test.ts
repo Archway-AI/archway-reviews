@@ -1,3 +1,5 @@
+import { isReviewExport } from "../../src/domain/review-export.ts";
+import { isRatingSnapshotList } from "../../src/domain/migration-reconciliation.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
@@ -529,10 +531,12 @@ describe("Review migrations and operator views", () => {
           items: [{ productId: expect.any(String) }],
         });
         const rows = await get(query + "&export=rows");
-        expect(rows.map((r: { productId: string }) => r.productId).toSorted()).toEqual(expected);
+        if (!isReviewExport(rows)) throw new Error("Expected a review index");
+        expect(rows.map((r) => r.productId).toSorted()).toEqual(expected);
         expect(JSON.stringify(rows)).not.toContain("Hidden");
         const ratings = await get(query + "&export=ratings");
-        expect(ratings.map((r: { id: string }) => r.id).toSorted()).toEqual(expected);
+        if (!isRatingSnapshotList(ratings)) throw new Error("Expected rating snapshots");
+        expect(ratings.map((r) => r.id).toSorted()).toEqual(expected);
       }
     },
   );
