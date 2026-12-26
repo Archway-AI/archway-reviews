@@ -6,11 +6,10 @@ import {
   normalizeOkendoRecord,
   normalizeYotpoRecord,
 } from "../src/domain/csv-vendors.ts";
-import { isRecord } from "../src/domain/policy.ts";
 import { heldBackAs } from "../src/domain/publication.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 import { isUuid } from "../src/domain/uuid.ts";
-import { compareReviewExports } from "./compare-review-exports.ts";
+import { compareReviewExports, parseExportReceipt } from "./compare-review-exports.ts";
 
 const normalizers = {
   yotpo: normalizeYotpoRecord,
@@ -51,10 +50,9 @@ function read(input: ExportFile, receiptDigest: string, scope: LedgerScope) {
   );
   const receipt = Buffer.from(input.receipt);
   check(sha(receipt) === receiptDigest);
-  const info: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(receipt));
+  const info = parseExportReceipt(receipt);
   check(
-    isRecord(info) &&
-      info.vendor === scope.vendor &&
+    info.vendor === scope.vendor &&
       info.account === scope.account &&
       info.host === scope.host &&
       info.store === scope.store,

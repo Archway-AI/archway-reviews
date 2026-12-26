@@ -401,6 +401,13 @@ it("requires independently pinned files, comparison, tenant, account, host, life
   await expect(
     reconcileReviewLedger(pool, pin, a, { ...b, receipt: Buffer.alloc(4097) }),
   ).rejects.toThrow("Unable to reconcile");
+  const ambiguous = Buffer.from('{"account":"another",' + b.receipt.toString().slice(1));
+  await expect(
+    reconcileReviewLedger(pool, { ...pin, finalReceiptSha256: sha(ambiguous) }, a, {
+      ...b,
+      receipt: ambiguous,
+    }),
+  ).rejects.toThrow("Unable to reconcile");
   const csv = Buffer.from([headers.judgeme, rows[0], rows[0]].join("\n"));
   const receipt = Buffer.from(JSON.stringify({ ...b.info, sha256: sha(csv) }));
   await expect(

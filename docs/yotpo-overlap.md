@@ -19,13 +19,15 @@ Record the vendor's export bounds in UTC, the independent count of nonblank data
 }
 ```
 
-Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Receipts are limited to 4 KiB each. Compare like-for-like filters. A shorter second window may omit old records by design.
+Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Use UTF-8 receipts of at most 4 KiB each without a byte order mark. Supply exactly the eight fields shown above. The legacy Yotpo command also accepts the seven-field format without a vendor. Both commands and the offline ledger check reject repeated names, including equivalent JSON escapes. If a receipt contains conflicting values, collect fresh evidence and obtain approval again. Compare like-for-like filters. A shorter second window may omit old records by design.
 
 Run with Node 24 from the repository root.
 
 ```sh
 node scripts/compare-review-exports.ts first.json first.csv final.json final.csv
 ```
+
+Exit 2 also covers failure to write the report. Discard partial output and resolve the destination problem before running the same comparison again.
 
 Both receipts must declare the same vendor. Choose the export shape that matches the [importer](../src/domain/csv-vendors.ts).
 
