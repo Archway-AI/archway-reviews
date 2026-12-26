@@ -67,10 +67,20 @@ describe("an emailed reply that is not on the site", () => {
 
     setValue(textareaByLabel(container, "Your reply"), "Sorry.");
     click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
+    expect(container.textContent).toContain("Private email to the buyer only");
+    click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
+    expect(container.textContent).toContain("Visible publicly and emailed to the buyer");
     setValue(container.querySelector('input[type="email"]') as HTMLInputElement, "sam@example.com");
     click(byText(container, "button", "Send reply"));
     await settle();
 
+    expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      body: "Sorry.",
+      shownOnSite: true,
+      emailed: true,
+      recipientEmail: "sam@example.com",
+      commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
     expect(container.querySelector("[data-reply-notice]")?.textContent).toBe(NOTICE);
     expect(runtime.notify).not.toHaveBeenCalledWith({ tone: "ok", title: "Reply sent" });
     expect(row("site").textContent).not.toContain("Show on site");
