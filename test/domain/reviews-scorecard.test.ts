@@ -165,6 +165,14 @@ it("keeps current fixture pointers separate from build results and host verifica
       shopify,
     );
     expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
+    expect(files("Inspect variant evidence")).toContain("test/service/fit-spanish.test.ts");
+    expect(files("Preserve public replies")).toContain(
+      "test/service/reconcile-review-ledger.test.ts",
+    );
+    expect(files("Separate email-only responses")).toEqual([]);
+    expect(files("Compare independent star counts")).toContain("test/domain/rating-files.test.ts");
+    expect(files("Retry partial failures")).toContain("apps/admin/test/w0d-admin-client.test.ts");
+    expect(files("Undo a bulk action")).not.toContain("apps/admin/test/w0d-admin-client.test.ts");
     expect(files("Export the same cohort")).toContain("test/store/request-cohort.test.ts");
     expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
     expect(files("Skip a writing prompt")).toContain("scripts/verify-request-form.mjs");

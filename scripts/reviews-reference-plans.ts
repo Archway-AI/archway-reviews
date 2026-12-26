@@ -258,7 +258,7 @@ export const localChecks: LocalCheck[] = [
     id: "M02",
     tasks: ["Overlap a delta"],
     scope:
-      "Synthetic overlap, batch hashes and current review fields on offline PostgreSQL snapshots. No verification of vendor ownership or historical outcomes per row.",
+      "Synthetic overlap, batch hashes and current review and imported reply fields on offline PostgreSQL snapshots. No verification of vendor ownership or historical outcomes per row.",
     files: [
       "test/service/migration-cutover.test.ts",
       "test/service/reconcile-review-ledger.test.ts",
@@ -278,8 +278,12 @@ export const localChecks: LocalCheck[] = [
       "Withdraw restricted replies",
     ],
     scope:
-      "Public and private replies on a synthetic baseline. An overlapping export withdraws a public reply without emailing it.",
-    files: ["test/service/migration-cutover.test.ts"],
+      "Synthetic public and private replies, withdrawal without email, and offline checks of text, supplied dates, display permission and earlier linked restrictions. No proof of delivery history.",
+    files: [
+      "test/service/migration-cutover.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
+      "test/service/import-reply-permissions.test.ts",
+    ],
   },
   {
     id: "M08",
@@ -334,8 +338,9 @@ export const localChecks: LocalCheck[] = [
   {
     id: "M09",
     tasks: ["Compare independent star counts"],
-    scope: "Small synthetic cutover with fixed per-product and store rating counts.",
-    files: ["test/service/migration-cutover.test.ts"],
+    scope:
+      "Synthetic product and store counts and five-bucket file comparisons. An independent catalog can detect omissions from both files. Pinned receipts check bytes and scope declarations only.",
+    files: ["test/service/migration-cutover.test.ts", "test/domain/rating-files.test.ts"],
   },
   {
     id: "M10",
@@ -407,7 +412,20 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "R04",
-    tasks: ["Retry partial failures", "Undo a bulk action", "Repeat with ratings permuted"],
+    tasks: ["Retry partial failures"],
+    scope:
+      "An unconfirmed decision outside the current queue page can be checked and retried once per confirmation, using the original command and unchanged revision. Pending media blocks an off-page publish. No session restoration after reload.",
+    files: [
+      "test/service/w0d-bulk-moderation.test.ts",
+      "test/api/w0d-bulk-moderation-and-reply-edit.test.ts",
+      "apps/admin/test/w0d-queue-bulk.test.tsx",
+      "apps/admin/test/w0d-admin-client.test.ts",
+      "scripts/check-studio-inbox.mjs",
+    ],
+  },
+  {
+    id: "R04",
+    tasks: ["Undo a bulk action", "Repeat with ratings permuted"],
     scope:
       "Current queue session, selected unchanged items with unknown outcomes and one confirmed rejection reversal. No publication undo. Swapped ratings in PostgreSQL.",
     files: [
@@ -641,9 +659,11 @@ export const localChecks: LocalCheck[] = [
     id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
     scope:
-      "English width signals in paired 28-day windows. Merchant variant recurrence requires complete samples. No causal claim or inferred rating.",
+      "English and opt-in Spanish width evidence in paired 28-day windows. Spanish requires direct claims throughout a review and misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
     files: [
       "test/service/fit-evidence.test.ts",
+      "test/domain/fit-spanish.test.ts",
+      "test/service/fit-spanish.test.ts",
       "scripts/fit-evidence-benchmark.ts",
       "test/service/fit-variants.test.ts",
       "apps/admin/test/fit-variants.test.tsx",
