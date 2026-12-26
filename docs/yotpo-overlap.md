@@ -85,7 +85,12 @@ or a reply.
 If the rejected copy comes first, the importer keeps a digest of the
 restriction for the rest of that stream. A matching public copy cannot
 release the reply in a later transaction, even when adding a first reply
-to an existing review. The importer stops after 150,000 distinct restrictions
+to an existing review. If the valid row links a new source reference to
+an existing review, the same restriction applies to a matching untouched
+reply even if the valid row has no reply text. The importer checks the
+original stored reply under lock and schedules a refresh on withdrawal.
+
+The importer allows up to 150,000 distinct restrictions
 per stream instead of forgetting earlier permissions. The failed transaction
 rolls back. Check earlier committed slices and correct the source before
 replaying the full stream.

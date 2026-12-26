@@ -15,6 +15,20 @@ import {
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const aliasCsvRow = (ref: string, product: string, reply: string, reject = false) =>
+  [
+    ref,
+    product,
+    4,
+    reject ? 1 : 4,
+    "Original",
+    true,
+    reply,
+    !reject,
+    "buyer@example.org",
+    "2025-01-01",
+  ].join(",");
+
 describe("Review migrations and operator views", () => {
   let w: World;
   beforeAll(async () => {
@@ -328,6 +342,62 @@ describe("Review migrations and operator views", () => {
       } finally {
         await app.end();
       }
+    },
+  );
+  it.each([1, 500])(
+    "withdraws a restricted copy on a newly matched reference with batch size %i",
+    async (batchSize) => {
+      const { id } = await w.tenant();
+      const svc = importer();
+      const header =
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Reviewer Email,Review Creation Date";
+      const products = ["41", "42", "43", "44", "45"];
+      await svc.importYotpoCsv(
+        id,
+        [
+          header,
+          ...products.map((product) => aliasCsvRow("old" + product, product, "Thanks")),
+        ].join("\n"),
+      );
+      await w.pool.query(
+        "update reply set edited_at=now() where tenant_id=$1 and review_id in (select id from review where tenant_id=$1 and product_id='44')",
+        [id],
+      );
+      const csv = [
+        header,
+        ...products.map((product) =>
+          aliasCsvRow("new" + product, product, product === "45" ? "Different" : "Thanks", true),
+        ),
+        ...products.map((product) =>
+          aliasCsvRow(
+            "new" + product,
+            product,
+            product === "42" ? "" : product === "43" ? "Other" : "Thanks",
+          ),
+        ),
+      ].join("\n");
+      const result = await svc.importCsvStream(id, {
+        source: "yotpo_csv",
+        ...csvImportHashes("yotpo_csv", csv),
+        chunks: [csv],
+        batchSize,
+      });
+      expect(result.counts).toMatchObject({ created: 0, merged: 5, unmapped: 5 });
+      const { rows } = await w.pool.query(
+        `select product_id,shown_on_site,emailed from review r join reply p on r.tenant_id=p.tenant_id and r.id=p.review_id where r.tenant_id=$1 order by product_id`,
+        [id],
+      );
+      expect(rows).toEqual(
+        products.map((product_id) => ({
+          product_id,
+          shown_on_site: product_id === "44" || product_id === "45",
+          emailed: false,
+        })),
+      );
+      const refresh = (await w.core.outbox(id, { open: true })).filter(
+        (job) => job.cause === "publish_revision",
+      );
+      expect(new Set(refresh.map((job) => job.productId))).toEqual(new Set(["41", "42", "43"]));
     },
   );
   it("shares verification within a slice and honors a later private reply before commit", async () => {
