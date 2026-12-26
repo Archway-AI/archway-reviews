@@ -88,6 +88,8 @@ const names = Object.keys(parsers);
 const checks = {};
 for (const name of names) checks[name] = await caller(name);
 const invalid = [
+  ['a,A\n"unfinished', "csv_duplicate_columns"],
+  ['a,b\n1\n"closed"x', "csv_column_count"],
   ["a,b\n1", "csv_column_count"],
   ["a,A\n1,2", "csv_duplicate_columns"],
   ['a\n"unterminated', "csv_invalid_quotes"],
@@ -110,7 +112,25 @@ for (const check of Object.values(checks)) {
     });
   }
 }
-console.info(JSON.stringify({ rejectionsPerEngine: invalid.length }));
+for (const url of Object.values(parsers)) {
+  const { streamCsvRecords } = await import(url.href);
+  for (const length of [3, 16_378, 16_384]) {
+    const value = "a".repeat(length);
+    const emitted = [];
+    await assert.rejects(
+      async () => {
+        for await (const row of streamCsvRecords(["a\n" + value + '\n"unfinished'], {
+          strictColumns: true,
+          maxTotalBytes: 20 * 1024 * 1024,
+        }))
+          emitted.push(row.record);
+      },
+      { code: "invalid_content", detail: { reason: "csv_invalid_quotes" } },
+    );
+    assert.deepEqual(emitted, [{ a: value }]);
+  }
+}
+console.info(JSON.stringify({ rejectionsPerEngine: invalid.length, partialRowsPerEngine: 3 }));
 const vendorHeaders = {
   yotpo:
     "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Reviewer Display Name,Review Status,Comment Content,Comment Public,Gifted",

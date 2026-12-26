@@ -24,11 +24,12 @@ function* delimiters(text) {
   for (let start = 0; start < text.length; start += BLOCK) {
     const length = Math.min(BLOCK, text.length - start);
     for (let i = 0; i < length; i++) input[i] = text.charCodeAt(start + i);
-    const count = wasm.scan(length, start === 0, start + length === text.length);
-    if (count < 0) throw new ReviewError("invalid_content", { reason: reasons[-count - 1] });
+    const result = wasm.scan(length, start === 0, start + length === text.length);
+    const count = result < 0 ? wasm.emitted() : result;
     work.blocks++;
-    work.units += length;
+    if (result >= 0) work.units += length;
     for (let j = 0; j < count; j++) yield start + offsets[j];
+    if (result < 0) throw new ReviewError("invalid_content", { reason: reasons[-result - 1] });
   }
   yield text.length;
 }

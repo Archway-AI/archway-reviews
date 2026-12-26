@@ -10,6 +10,7 @@ thread_local! {
 
 #[derive(Default)]
 struct Parser {
+    emitted: usize,
     total: usize,
     row: usize,
     field: usize,
@@ -20,7 +21,7 @@ struct Parser {
 
 impl Parser {
     fn scan(&mut self, input: &[u16], offsets: &mut [u16]) -> i32 {
-        let mut count = 0;
+        self.emitted = 0;
         for (i, &unit) in input.iter().enumerate() {
             // A surrogate pair contributes four UTF-8 bytes even if split across calls.
             let width = match unit {
@@ -51,8 +52,8 @@ impl Parser {
                 self.after_quote = self.quoted;
                 self.quoted = !self.quoted;
             } else if row_end || (!self.quoted && unit == 44) {
-                offsets[count] = i as u16;
-                count += 1;
+                offsets[self.emitted] = i as u16;
+                self.emitted += 1;
                 self.after_quote = false;
                 self.field = 0;
                 if row_end {
@@ -74,7 +75,7 @@ impl Parser {
                 return -5;
             }
         }
-        count as i32
+        self.emitted as i32
     }
 }
 
@@ -102,4 +103,10 @@ pub extern "C" fn scan(length: usize, first: bool, last: bool) -> i32 {
             count
         }
     })
+}
+
+// A later syntax error leaves all earlier delimiters readable in this block.
+#[unsafe(no_mangle)]
+pub extern "C" fn emitted() -> usize {
+    PARSER.with_borrow(|state| state.emitted)
 }
