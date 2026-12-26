@@ -88,6 +88,8 @@ The regression bound allows 20 page visits per requested ID plus one per seeded 
 
 ### Two-host repeat
 
+The [26 December verification](reviews-resumption.md#verification-on-26-december-2026) covers the subsequent cold query regression, the exact revision lookup, reply withdrawal and the final six scale cases.
+
 On 25 December the expanded fixture passed all 12 cases in 345.63 seconds. Both hosts ran three transaction recovery tests and three scale tests. This run used the scenario changes committed in `9b886d9`. It exercised tenant host configuration in the local service with generated exports and a local product resolver. It did not access an installed store. Other work ran on the same machine.
 
 Each scenario verified 100,001 distinct reviews after the overlapping imports, an additional 10,000-row merge, source IDs, text, ratings and all 35 star buckets. The lead rating snapshot succeeded. The row index rejected the over-limit set and the bulk cap stopped all follow-up writes. All times are milliseconds except where noted. The CPU column covers the Node worker during the two imports. Peak memory is cumulative.

@@ -2,6 +2,8 @@
 
 **Hold pilot and production.** Work started from `402ddd3b66b5e27dd889b0a5afa505b0116fe569` on 25 December 2026. The 33-file recovery patch applied cleanly in isolation. Its SHA-256 was `b1b1c1723f43a015c488b40da83a97c03fc3f594633c02defd9d2003b7ced5fb`. Both initial TS18046 errors reproduced. The [workspace regression](../test/service/review-workspace.test.ts) now verifies the JSON array and each ID at runtime before checking field names, order and revisions.
 
+See [the 26 December verification](#verification-on-26-december-2026) for the latest combined run, publication checks and longer inbox comparison. Earlier measurements below are retained against their original revisions.
+
 ## Comparison register
 
 Use Node 24 with a full commit ID. To prepare an operator worksheet and the complete matrix, run these commands from the root of the build under review. Keep filled worksheets with the private run evidence.
@@ -91,3 +93,97 @@ The first run's one-minute load at group completion ranged from 25 to 120. The r
 - **Rust.** The [paired reconciliation experiment](migration-rehearsal.md#rating-reconciliation-in-rust-and-typescript) matched all 108 comparisons. With 10,000 subjects the Rust child took 15.993 ms median including transfer and startup, versus 6.334 ms for TypeScript. Keep TypeScript here. CSV normalization, media, indexing and persistent analytics workers still need representative profiles before selecting a runtime.
 - **Reply attempts.** Under RLS, 125 measured internal replies per path gave 1.894 / 5.940 / 11.036 ms for legacy, 2.084 / 7.563 / 10.962 ms for claimed and 2.173 / 6.618 / 14.132 ms for duplicate conflicts. Combined Node CPU was 278 ms and peak RSS 129,872 KiB. On a repeat at `10a7a16`, the same percentiles were 0.509 / 1.160 / 1.561 ms, 0.567 / 1.204 / 1.911 ms and 0.578 / 1.523 / 2.429 ms. The repeat consumed 134 ms Node CPU with a 130,112 KiB peak. The extra receipt pays for duplicate protection. No external mail was timed.
 - **Width evidence.** The original extractor matched 22 of 51 development labels, with 18 unsupported and five missed opposing signals. The revised extractor matched 51, with zero of each error on those labels. Reviewers supplied another 21 cases. The first revision matched 13. After correcting ambiguous subjects and address-like excerpts it matched 21. All 72 are development examples now. The PostgreSQL-free repeat of 100 comparisons of 1,000 reviews measured p50/p95/p99 of 0.885 / 16.00 / 37.34 ms, 107.82 ms of Node CPU and 93,680 KiB peak RSS. This establishes no incremental revenue, independent accuracy or live answer cost.
+
+## Verification on 26 December 2026
+
+The large fixture initially passed on both tenant host configurations. Repeating it with the optional benchmarks exposed a cold-plan problem. The synthetic Shopify Yotpo import reconciled its 100,001 IDs and raw star counts, then its published rating export ran for 324 seconds before the test operator canceled that one read. The combined run at `42ed8bb` failed. Statistics on the disposable tables refreshed after that statement started. There was no lock wait at the observation points. PostgreSQL did not expose a plan for the running statement.
+
+The [regression fixture](../test/store/ratings-cold-plan.test.ts) reproduces excess work before explicit analysis. Run `pnpm test --silent=false --maxWorkers=1 test/store/ratings-cold-plan.test.ts test/store/product-rating-summary.test.ts`. It uses the restricted application role, 4,000 mixed histories, independent expected counts and actual plan rows multiplied by loops. The work estimate adds rows removed by filters and join filters across plan nodes. It counts repeated work, so it can greatly exceed the number of reviews. Times are single observations from a shared machine.
+
+| Query                                                  | Estimated plan rows processed | Buffer hits plus reads | Database ms |
+| ------------------------------------------------------ | ----------------------------: | ---------------------: | ----------: |
+| Previous revision join, before explicit analysis       |                    15,675,732 |                169,917 |      356.77 |
+| Lateral decision and revision lookups, before analysis |                    10,145,056 |                 80,024 |      147.60 |
+| Published rating projection, before analysis           |                        16,058 |                 13,824 |        7.55 |
+| Published rating projection, after analysis            |                        16,096 |                 13,811 |        7.53 |
+
+| Exact decided revision, before analysis | 27,256 | 20,624 | 11.68 |
+| Exact decided revision, after analysis | 24,896 | 20,411 | 10.13 |
+
+The lateral variant still read a 4,600-row bitmap 2,200 times. The stored rating was faster. A standalone run on that version passed all 12 migration checks in 331.26 seconds. Rating exports took 276 / 281 / 278 ms on Shopify and 272 / 274 / 272 ms on Commerce for Yotpo, Judge.me and Okendo respectively.
+
+At `bb54f9e`, all 5,964 root tests passed in 395.28 seconds. However, the oversized Shopify Judge.me index took 5,739 ms to refuse and the bulk preview took 104,640 ms. On the smaller fixture the two plans processed about 10.14 million rows each. No live plan was captured for the two slow statements. Reusing the published rating and revision also reduced this work, but independent review identified a correctness problem. Old data can pass the database rating constraint with a stored value of three and a visible revision of five. A pointer to a missing revision could also enter the bulk preview.
+
+**Selected query.** The [decided review store](../src/store/decided-reviews.ts) now probes the unique `(review_id, n)` key and checks the tenant on the join. PostgreSQL row security still applies. The inner lookup has a one-row limit to keep a tenant-wide bitmap out of the repeated key probe. The rating filter, histogram, row export and bulk preview use the exact decided revision. On the cold fixture the index processed 27,180 plan rows in 11.51 ms and the bulk preview processed 27,983 in 11.53 ms. The [two-tenant regression](../test/store/decided-publication.test.ts) covers shared tags and operator IDs, revision two with a newer pending edit, an in-range stale rating and a missing revision. The [cutover comparison](../scripts/check-published-ratings.sql) still matters for stored summaries. It runs in a separate snapshot from the export.
+
+A separate missing-revision check reproduced an inbox page with a total of one and no items. Recounting only that page with a revision join moved the next review into two adjacent pages. The service now fails the affected request before byte trimming if its raw row count differs from the expected window. This check assumes the service’s repeatable-read transaction. Empty offsets past the end remain valid. A complete page does not rule out damage on a different page. Hold cutover on any drift or unexplained count difference.
+
+The added six cutover tests leave two reviews public with identical reply text. A later file withdraws one reply. Each test checks both individual review reads and the product page, unchanged review and reply identities, an exact replay refusal, four invalidation jobs for the changed review and zero mail and reply-command receipts.
+
+### Longer inbox comparison
+
+The [paired harness](../test/store/inbox-benchmark.test.ts) at `f48048b` ran 1,000 measured pairs for the 100-row first page on the 10,000-review tenant. Reproduce in a disposable checkout with the baseline described [above](#inbox-read-comparison). Set `repeats` to 1000 and restrict the two loops to `[100]` and `[false]`. Keep both tenants in the database. This run shared the machine with other tests.
+
+| Path      | Statements | p50 ms | p95 ms | p99 ms | Max ms |
+| --------- | ---------: | -----: | -----: | -----: | -----: |
+| Baseline  |          6 |  30.35 |  45.56 |  62.15 | 107.12 |
+| Candidate |          3 |  28.66 |  39.43 |  48.27 |  73.34 |
+
+Every page matched. The candidate was faster in 802 pairs. The median paired difference was −1.53 ms, with −1.64 ms when baseline ran first and −1.44 ms when candidate ran first. The candidate request at p99 spent 38.02 ms counting. The Node worker consumed 5.43 CPU seconds in 64.43 seconds of measured wall time and peaked at 270,608 KiB. The pool queue reached one. All 400 lock samples were clear.
+
+In a separate run of 125 pairs on the same revision, the 100-row single-tenant p99 went from 42.2 to 50.8 ms. Keep the earlier regressions in the record. These first-page measurements cannot establish production tail latency, saturation, write contention or tenant fairness.
+
+At `5f7e47e` the same 1,000-pair trial matched every page and favored the candidate in 824 pairs. The median paired difference was −1.36 ms. Node consumed 5.65 CPU seconds over 69.41 seconds and peaked at 256,400 KiB. The queue reached one. None of the 400 samples reported a lock wait.
+
+| Path      | Statements | p50 ms | p95 ms | p99 ms | Max ms |
+| --------- | ---------: | -----: | -----: | -----: | -----: |
+| Baseline  |          6 |  29.04 |  69.26 |  92.34 | 125.70 |
+| Candidate |          3 |  27.72 |  54.13 |  74.51 | 140.61 |
+
+The candidate had a higher maximum. Its p99 request spent 49.65 ms counting. The shorter comparison at this revision also produced a regression. All six workloads on this run used 125 pairs apiece.
+
+| Rows / tenant | Load       | Baseline p50/p95/p99 ms | Candidate p50/p95/p99 ms |
+| ------------- | ---------- | ----------------------- | ------------------------ |
+| 25 / 10k      | Alone      | 57.9 / 102.4 / 210.9    | 46.5 / 91.7 / 131.6      |
+| 25 / 10k      | Concurrent | 35.7 / 63.3 / 92.9      | 33.6 / 62.9 / 105.2      |
+| 25 / 40k      | Concurrent | 104.5 / 136.2 / 199.2   | 103.7 / 144.7 / 155.3    |
+| 100 / 10k     | Alone      | 31.0 / 40.1 / 44.7      | 29.6 / 39.2 / 47.6       |
+| 100 / 10k     | Concurrent | 32.6 / 45.7 / 58.0      | 31.8 / 40.1 / 44.8       |
+| 100 / 40k     | Concurrent | 103.4 / 118.5 / 132.4   | 101.5 / 115.5 / 129.3    |
+
+The deployment decision remains open. Measure under sustained mixed writes and deep filters on a representative connection pool before drawing a service-level conclusion.
+
+### Integrated verification
+
+With the trusted baseline checkout and pinned Convert module described above, run the following in a network-isolated test environment. The PostgreSQL harness creates disposable databases with fsync, synchronous commit and full-page writes disabled.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_COLD_WRITE_PROFILE=1 REVIEWS_REPLY_BENCH=1 REVIEWS_LARGE_REHEARSAL=1 \
+  REVIEWS_INBOX_BASELINE="$baseline" CONVERT_WASM_PATH="$kernel" \
+  pnpm test --maxWorkers=2 --silent=false
+pnpm --filter @archway-ai/reviews-admin exec vitest run --maxWorkers=1
+```
+
+At [`5f7e47e`](https://github.com/Archway-AI/archway-reviews/commit/5f7e47e1d03a2edadbd372809122bbb937836b28), all 5,966 root tests passed in 318 files in 383.99 seconds. Studio passed all 1,732 tests in 72 files in 47.09 seconds. Neither run skipped cases. These counts include the optional tests described above. The previous run at `f48048b` also passed all 5,966 root tests in 353.75 seconds before the incomplete-page guard changed. Typechecks, boundary checks, Studio build, route budgets and widget checks passed. The Reviews route was 241,179 gzip bytes across 13 files. The shipped core IIFE used 24,927 of 25,000 gzip bytes. The Studio keyboard, private reply and download harness passed eight views at this build.
+
+Test-only cleanup at `6a75427` renamed a tenant variable and used a nonmutating sort. The 89 focused tests, including the revised fixture, and the typechecks passed again. Oxlint reported 113 existing warnings and no new warning against the starting build. No application code changed in that cleanup.
+
+The private matrix has 5,038 rows. Dated local test receipts apply to the narrower scopes on 1,112 rows. All 5,038 licensed comparisons remain blocked. Independent source review of the corrections does not verify a plan entitlement, test store, timed operator outcome or live provider.
+
+#### Repeat at 100,001 reviews per case
+
+All six synthetic imports reconciled the IDs, visible text, product/rating buckets and overlap. Each of the six separate failed-slice tests recovered. The row index and team preview refused over-limit results. The latter wrote no follow-up. Times are in milliseconds. The Node CPU column covers each import. Peak resident memory is cumulative in that worker. Each import read 50,001 rows.
+
+| Host     | Source   |     Import A / B |  Rows/s A / B | Node CPU A / B | 10k merge | Ratings | Refuse index / bulk | Peak KiB |
+| -------- | -------- | ---------------: | ------------: | -------------: | --------: | ------: | ------------------: | -------: |
+| Shopify  | Yotpo    | 136,740 / 18,048 |   366 / 2,770 |  3,045 / 2,502 |      4906 |     506 |            28 / 502 |  336,544 |
+| Shopify  | Judge.me |  25,129 / 11,565 | 1,990 / 4,323 |  2,948 / 2,318 |       507 |     423 |              28 / 9 |  389,632 |
+| Shopify  | Okendo   |  15,198 / 16,762 | 3,290 / 2,983 |  2,765 / 2,704 |      4879 |     511 |            28 / 513 |  435,664 |
+| Commerce | Yotpo    |  21,606 / 12,863 | 2,314 / 3,887 |  2,146 / 2,242 |       535 |     446 |              26 / 7 |  435,664 |
+| Commerce | Judge.me |  23,017 / 13,522 | 2,172 / 3,698 |  2,299 / 2,205 |       536 |     443 |             26 / 14 |  435,824 |
+| Commerce | Okendo   |  11,099 / 12,489 | 4,505 / 4,004 |  2,683 / 2,495 |       670 |     416 |              23 / 6 |  437,376 |
+
+The fastest bulk refusal took 6 ms and the slowest took 513 ms. The first Shopify Yotpo import took 136.74 seconds. Keep the [cold write investigation](migration-rehearsal.md#first-load-diagnostic) open. Faster revision reads do not resolve this variability.
+
+For a partial 262-second interval, 168 samples of this disposable cluster recorded 213.68 CPU seconds by differencing the first and last observed CPU time for each PostgreSQL process. Short-lived processes and work outside the sampled intervals can be missed. Peak observed RSS for one process was 275,520 KiB and includes shared pages. At roughly 1.5-second intervals the sampler read the postmaster and child process counters and active client wait classes from `pg_stat_activity`. Nine active-client observations showed a lock wait. These observations cover the full test cluster, including concurrent transaction tests. They cannot identify the cause of a particular slow import. No raw SQL or customer fields were retained by this sampler.
