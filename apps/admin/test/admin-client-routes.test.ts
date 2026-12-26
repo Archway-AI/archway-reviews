@@ -1186,6 +1186,27 @@ describe("admin client malformed 200 bodies", () => {
 });
 
 const invalid = { status: 200, code: "invalid_response" };
+
+it("accepts only complete variant targets from the question API", async () => {
+  const question = {
+    ...QUESTION,
+    scope: "variants",
+    variantProductId: "boots",
+    variantIds: ["small", "large"],
+  };
+  const { client } = harness(200, wire({ questions: [question] }));
+  await expect(client.listCustomQuestions()).resolves.toEqual([question]);
+  for (const changes of [
+    { variantProductId: undefined },
+    { variantIds: [] },
+    { variantIds: ["a", "a"] },
+    { productIds: ["boots"] },
+    { scope: "store" },
+  ]) {
+    const response = wire({ questions: [{ ...question, ...changes }] });
+    expect(await failure((c) => c.listCustomQuestions(), 200, response)).toMatchObject(invalid);
+  }
+});
 const queueItem = moderationItem(ISO);
 
 describe("W2B attribution summary validation", () => {

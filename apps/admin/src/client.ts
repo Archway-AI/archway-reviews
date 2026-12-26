@@ -7,6 +7,7 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import { isSafeKey } from "../../../src/domain/safe-key.ts";
 import { hasNarrowSample } from "../../../src/domain/fit-thresholds.ts";
@@ -421,49 +422,28 @@ export interface AdminOutboundWebhookEndpoint {
   readonly updatedAt: Date;
 }
 
-export type CustomQuestionKind =
-  "scale_1_5" | "single_choice" | "multi_choice" | "profile_attribute";
+export type CustomQuestionKind = CustomQuestionDefinition["kind"];
 
-interface CustomQuestionCommon {
-  readonly attributeKey: string;
-  readonly label: string;
-  readonly helpText: string | null;
-  readonly required: boolean;
-  readonly enabled: boolean;
-  readonly sortOrder: number;
-  readonly scope: "store" | "products";
-  /** Empty when `scope` is "store". */
-  readonly productIds: readonly string[];
-}
+type CustomQuestionCommon = Pick<
+  CustomQuestionDefinition,
+  | "attributeKey"
+  | "label"
+  | "helpText"
+  | "required"
+  | "enabled"
+  | "sortOrder"
+  | "scope"
+  | "productIds"
+  | "variantProductId"
+  | "variantIds"
+>;
 
-interface CustomQuestionRecord {
+/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
+export type CustomQuestion = CustomQuestionDefinition & {
   readonly id: string;
   readonly createdAt: Date;
   readonly updatedAt: Date;
-}
-
-/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
-export type CustomQuestion = CustomQuestionCommon &
-  CustomQuestionRecord &
-  (
-    | {
-        readonly kind: "scale_1_5";
-        readonly lowLabel: string;
-        readonly midLabel: string;
-        readonly highLabel: string;
-      }
-    | { readonly kind: "single_choice"; readonly options: readonly string[] }
-    | {
-        readonly kind: "multi_choice";
-        readonly options: readonly string[];
-        readonly maxSelections: number;
-      }
-    | {
-        readonly kind: "profile_attribute";
-        readonly options: readonly string[];
-        readonly displayOnReviewCard: boolean;
-      }
-  );
+};
 
 /** The create body. Fields the API defaults are optional; any unknown field is refused. */
 export type CustomQuestionInput = Pick<CustomQuestionCommon, "attributeKey" | "label"> &
@@ -1685,13 +1665,15 @@ const isCustomQuestion = (() => {
     required: isBoolean,
     enabled: isBoolean,
     sortOrder: intIn(0, 10_000),
-    scope: oneOf("store", "products"),
+    scope: oneOf("store", "products", "variants"),
     productIds: isIdArray,
+    variantProductId: optional(isId),
+    variantIds: optional(isIdArray),
     createdAt: isDate,
     updatedAt: isDate,
   } as const;
   const kind = (name: CustomQuestionKind): Shape => oneOf(name);
-  return anyOf(
+  const fields = anyOf(
     shape<Extract<CustomQuestion, { kind: "scale_1_5" }>>({
       ...common,
       kind: kind("scale_1_5"),
@@ -1717,6 +1699,22 @@ const isCustomQuestion = (() => {
       displayOnReviewCard: isBoolean,
     }),
   );
+  return (value: unknown) => {
+    if (!isRecord(value) || !fields(value)) return false;
+    if (value.scope !== "variants")
+      return value.variantIds === undefined && value.variantProductId === undefined;
+    return (
+      Array.isArray(value.productIds) &&
+      value.productIds.length === 0 &&
+      typeof value.variantProductId === "string" &&
+      isSafeKey(value.variantProductId) &&
+      Array.isArray(value.variantIds) &&
+      value.variantIds.length > 0 &&
+      value.variantIds.length <= 500 &&
+      value.variantIds.every(isSafeKey) &&
+      new Set(value.variantIds).size === value.variantIds.length
+    );
+  };
 })();
 const isIntegrationKind = oneOf(...INTEGRATION_KINDS);
 const isHelpdeskTrigger = oneOf(...HELPDESK_TRIGGERS);

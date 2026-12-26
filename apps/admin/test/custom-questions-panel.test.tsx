@@ -194,6 +194,46 @@ describe("Custom questions panel: templates and the editor", () => {
     expect(container.querySelector("form")).toBeNull();
   });
 
+  it("limits a question to purchased variants, preserves edits and removes the target on a scope switch", async () => {
+    const { client } = spied();
+    const { container, rerender, runtime } = await show(client);
+    const edit = () =>
+      click(byText(container.querySelector("[data-question-id='cq-1']")!, "button", "Edit"));
+    edit();
+    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "variants");
+    setValue(control<HTMLInputElement>(container, "Product ID"), "boots");
+    const variants = control<HTMLTextAreaElement>(container, "Variant IDs");
+    setValue(variants, "small, small");
+    await submit(container);
+    expect(container.textContent).toContain("A variant is listed more than once.");
+    setValue(variants, "small, medium");
+    await submit(container);
+    await settle();
+    expect(client.updateCustomQuestion).toHaveBeenLastCalledWith(
+      "cq-1",
+      expect.objectContaining({
+        scope: "variants",
+        variantProductId: "boots",
+        variantIds: ["small", "medium"],
+        productIds: [],
+      }),
+    );
+    expect(runtime.invalidate).toHaveBeenCalled();
+    rerender(<CustomQuestionsPanel key="reopen" />);
+    await settle();
+    expect(container.textContent).toContain("2 purchased variants");
+    edit();
+    expect(control<HTMLInputElement>(container, "Product ID").value).toBe("boots");
+    expect(control<HTMLTextAreaElement>(container, "Variant IDs").value).toBe("small\nmedium");
+    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "store");
+    await submit(container);
+    await settle();
+    const edited = (await client.listCustomQuestions()).find((q) => q.id === "cq-1");
+    expect(edited).toMatchObject({ scope: "store", productIds: [] });
+    expect(edited).not.toHaveProperty("variantProductId");
+    expect(edited).not.toHaveProperty("variantIds");
+  });
+
   it("sends the Beauty skin type template as a trait shown on the review card", async () => {
     const { client } = spied();
     const { container } = await show({ ...client, listCustomQuestions: async () => [] });
