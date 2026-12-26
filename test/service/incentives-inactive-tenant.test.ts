@@ -63,7 +63,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
   });
   afterAll(() => w.close());
 
-  async function shop(couponProvider = createMemoryCouponProvider()) {
+  async function shop(couponProvider = createMemoryCouponProvider(), legacy = false) {
     const { id } = await w.tenant();
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
@@ -105,7 +105,11 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         author: { customerId: `cust-${n}`, displayName: "Buyer", email },
         order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
         verification: { status: "verified_buyer", method: "signed_link" },
-        incentive: { kind: "coupon", disclosed: true, offerRef: invitationOffer(program).ref },
+        incentive: {
+          kind: "coupon",
+          disclosed: true,
+          ...(legacy ? {} : { offerRef: invitationOffer(program).ref }),
+        },
       }),
     );
     const issuance = async () => {
@@ -122,6 +126,28 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     };
     return { id, reviewId, orderId: `ord-${n}`, email, requests, incentives, capture, issuance };
   }
+
+  it("leaves a manual reservation alone when an optional legacy photo precedes a program change", async () => {
+    const provider = createMemoryCouponProvider();
+    const t = await shop(provider, true);
+    const automation = createIncentiveAutomation({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: SENDER_SECRET,
+      incentives: t.incentives,
+      sender: t.requests.sender,
+    });
+    expect(await t.incentives.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
+    await automation.enqueue(t.id, t.reviewId, "media_attached");
+    await t.incentives.upsertProgram(t.id, { ...PROGRAM, requireMedia: true }, lead);
+    expect(await automation.processDueJobs("changed")).toBe(0);
+    expect(t.capture.payloads).toEqual([]);
+    await automation.enqueue(t.id, t.reviewId, "media_attached");
+    expect(await automation.processDueJobs("repeated")).toBe(0);
+    expect(t.capture.payloads).toEqual([]);
+    expect(provider.issued).toHaveLength(1);
+  });
 
   it.each([true, false])(
     "only leads inspect an unresolved reservation without a repeat send after manual recovery=%s",
@@ -209,7 +235,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
           expect(await (await inspect()).json()).toEqual(empty);
         }
         await automation.enqueue(t.id, t.reviewId, "media_attached");
-        expect(await automation.processDueJobs("after-recovery")).toBe(1);
+        expect(await automation.processDueJobs("after-recovery")).toBe(0);
         expect(provider.issued.map((c) => c.code)).toEqual(
           recover ? [reservation!.couponCode] : [],
         );

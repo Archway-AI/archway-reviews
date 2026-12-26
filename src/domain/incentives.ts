@@ -81,7 +81,6 @@ export type IssuedCouponResult =
         | "offer_changed"
         | "order_inactive"
         | "media_required"
-        | "media_not_required"
         | "erased"
         | "loyalty_connector_missing"
         | "free_product_review"

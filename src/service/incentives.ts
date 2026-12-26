@@ -573,7 +573,7 @@ export function createIncentiveService(deps: {
           }
           // Optional uploads cannot revive a refused job or mail a manually issued code.
           if (trigger === "media_attached" && !program.requireMedia)
-            return { done: true, result: { issued: false, reason: "media_not_required" } };
+            throw new ReviewError("invalid_command", { reason: "media_not_required" });
           const existing = await store.getIssuance(db, tenantId, reviewId);
           if (existing) {
             if (existing.state === "erased") {
@@ -866,6 +866,20 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     leaseRenewalIntervalMs: 0,
   });
 
+  function needsMediaAward(tenantId: string, reviewId: string) {
+    return withTenantTransaction(pool, tenantId, async (db) => {
+      const result = await db.query(
+        `select 1 from incentive_program p
+         where p.tenant_id=$1 and p.enabled and p.require_media
+           and not exists (
+             select 1 from incentive_issuance i where i.tenant_id=p.tenant_id and i.review_id=$2
+           )`,
+        [tenantId, reviewId],
+      );
+      return result.rowCount === 1;
+    });
+  }
+
   async function issue(
     tenantId: string,
     reviewId: string,
@@ -1051,6 +1065,14 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
   runner.register<{ tenantId: string; reviewId: string; trigger: IncentiveTrigger }>(
     WORKFLOW_ISSUE_INCENTIVE,
     async ({ tenantId, reviewId, trigger }, ctx) => {
+      // Remember admission across provider retries, including a pending
+      // reservation created by this same workflow on its first attempt.
+      if (
+        trigger === "media_attached" &&
+        !(await ctx.step("mediaAdmission", () => needsMediaAward(tenantId, reviewId)))
+      ) {
+        return { issued: false, reason: "media_award_not_needed" };
+      }
       const issued = await ctx.step("issue", () => issue(tenantId, reviewId, trigger));
       if (!issued.issued) return issued;
       const emailed = await ctx.step("email", () => deliver(tenantId, reviewId, trigger), {
@@ -1063,6 +1085,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
   return {
     async enqueue(tenantId, reviewId, trigger) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return;
+      if (trigger === "media_attached" && !(await needsMediaAward(tenantId, reviewId))) return;
       await runner.start({
         workspaceId: tenantId,
         workflowName: WORKFLOW_ISSUE_INCENTIVE,
