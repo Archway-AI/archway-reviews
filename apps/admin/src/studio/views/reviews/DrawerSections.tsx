@@ -324,6 +324,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const send = useAction(
     () => {
       submittedRef.current = body;
+      // An email-only attempt stays private even when its response is lost.
+      if (emailed && !shownOnSite) setPrivateDraft(true);
       commandId.current ??= crypto.randomUUID();
       return client.postReply(props.item.id, {
         commandId: commandId.current,
@@ -424,10 +426,10 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           />
         )}
       </Field>
-      {send.error != null && body && commandId.current && emailed ? (
+      {send.error != null && body && commandId.current ? (
         <p role="alert" className="text-sm text-ds-warning">
-          Check delivery before clearing this draft or starting a new one. A reply may have been
-          sent.
+          Check delivery and reply history before clearing this draft. The last attempt may have
+          succeeded.
         </p>
       ) : null}
       {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}

@@ -12,7 +12,8 @@ export async function readCapped(
       if (done) break;
       size += value.byteLength;
       if (size > max) {
-        await reader.cancel();
+        // The size verdict is final even if the upstream never acknowledges cancellation.
+        void reader.cancel().catch(() => {});
         return null;
       }
       chunks.push(value);
@@ -25,6 +26,8 @@ export async function readCapped(
       return null;
     }
     throw error;
+  } finally {
+    reader.releaseLock();
   }
   const out = new Uint8Array(size);
   let offset = 0;

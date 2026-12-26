@@ -71,6 +71,36 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
     ).toBe("false");
   });
 
+  it("keeps an attempted private message off the storefront after a lost response", async () => {
+    const item = await publishedItem();
+    const postReply = vi
+      .fn<ReviewsAdminClient["postReply"]>()
+      .mockRejectedValue(new Error("lost response"));
+    const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
+    const draft = textareaByLabel(container, "Your reply");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.test",
+    );
+    setValue(draft, "Thanks for contacting us privately.");
+    const send = () => click(byText(container, "button", "Send reply"));
+    send();
+    await settle();
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    click(container.querySelector('[aria-label="Show publicly on site"]')!);
+    setValue(draft, "An updated private response.");
+    expect(container.textContent).toContain("Check delivery");
+    send();
+    await settle();
+    expect(postReply.mock.calls.map(([, input]) => [input.shownOnSite, input.emailed])).toEqual([
+      [false, true],
+      [false, true],
+    ]);
+    setValue(draft, "");
+    expect(container.textContent).not.toContain("Check delivery");
+  });
+
   it("keeps the command through a lost response until the draft is cleared", async () => {
     const item = await publishedItem();
     const postReply = vi

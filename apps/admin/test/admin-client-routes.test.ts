@@ -114,6 +114,28 @@ it.each(["exportReviewRows", "exportReviewRatings"] as const)(
   },
 );
 
+it.each(["stalled", "rejected"])(
+  "reports an oversized export even when cancellation is %s",
+  async (mode) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(1536 * 1024 + 1));
+      },
+      cancel() {
+        return mode === "stalled"
+          ? new Promise<void>(() => {})
+          : Promise.reject(new Error("closed upstream"));
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client.exportReviewRows()).rejects.toMatchObject({ status: 413 });
+  },
+  2000,
+);
+
 async function failure(
   run: (c: ReviewsAdminClient) => Promise<unknown>,
   status: number,
