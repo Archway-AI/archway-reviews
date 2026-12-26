@@ -416,3 +416,36 @@ it("rejects ambiguous receipt fields even if the approved bytes include both val
   writeFileSync(manifest, JSON.stringify(valid, null, 2));
   compare(args.with(6, fingerprint(manifest)), 0);
 });
+
+it("rejects ambiguous fields inside the approved pages even when the final value matches", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  const source = file("repeat-source", [group]);
+  const candidate = file("repeat-candidate", [row, group]);
+  const inventory = file("repeat-inventory", list);
+  const inputs = args.with(8, source).with(1, candidate).with(3, inventory);
+  function check(status: number) {
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        ...receipt,
+        source: [fingerprint(a), fingerprint(source)],
+        candidate: [fingerprint(candidate)],
+        inventory: fingerprint(inventory),
+      }),
+    );
+    compare(inputs.with(6, fingerprint(manifest)), status);
+  }
+  check(0);
+  for (const [path, rows, shadow] of [
+    [source, [group], '"stars":[0,0,0,0,9]'],
+    [candidate, [row, group], String.raw`"\u0069d":"other"`],
+    [inventory, list, '"scope":"store"'],
+    [inventory, list, '"id":"42"'],
+  ] as const) {
+    const original = JSON.stringify(rows);
+    writeFileSync(path, original.replace("{", "{" + shadow + ","));
+    check(2);
+    writeFileSync(path, original);
+  }
+  check(0);
+});

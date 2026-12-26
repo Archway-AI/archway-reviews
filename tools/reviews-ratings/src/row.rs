@@ -1,7 +1,6 @@
 use crate::{Stars, safe_key};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -40,30 +39,23 @@ impl<'de> Visitor<'de> for Object {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Row, A::Error> {
-        // Keep the last value per field, like JSON.parse. Borrow the slices from the
-        // bounded file so even a rejected row needs no generic JSON object tree.
         let (mut scope, mut id, mut stars) = (None, None, None);
+        let invalid = || A::Error::custom("invalid subject");
         while let Some(field) = map.next_key::<Field>()? {
-            let value = Some(map.next_value::<&RawValue>()?.get());
             match field {
-                Field::Scope => scope = value,
-                Field::Id => id = value,
-                Field::Stars => stars = value,
+                Field::Scope if scope.is_none() => scope = Some(map.next_value::<Text>()?.0),
+                Field::Id if id.is_none() => id = Some(map.next_value::<Text>()?.0),
+                Field::Stars if stars.is_none() => {
+                    stars = Some(counts(map.next_value()?).ok_or_else(invalid)?);
+                }
+                _ => return Err(A::Error::custom("duplicate field")),
             }
         }
-        let invalid = || A::Error::custom("invalid subject");
-        let Text(scope) =
-            serde_json::from_str(scope.ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let Text(id) = serde_json::from_str(id.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let scope = scope.ok_or_else(invalid)?;
+        let id = id.ok_or_else(invalid)?;
         if !matches!(scope.as_ref(), "product" | "store" | "group") || !safe_key(&id) {
             return Err(invalid());
         }
-        let stars = match stars {
-            Some(raw) => Some(
-                counts(serde_json::from_str(raw).map_err(|_| invalid())?).ok_or_else(invalid)?,
-            ),
-            None => None,
-        };
         let mut key = String::with_capacity(scope.len() + 1 + id.len());
         key.push_str(&scope);
         key.push('/');
@@ -119,6 +111,9 @@ mod tests {
             r#"{"scope":"other","id":"42"}"#,
             r#"{"scope":"store","id":"site","extra":0}"#,
             r#"["group","42"]"#,
+            r#"{"scope":"group","id":"a","id":"b"}"#,
+            r#"{"scope":"store","sc\u006fpe":"product","id":"a"}"#,
+            r#"{"scope":"group","id":"a","stars":[1,2,3,4,5],"stars":[5,4,3,2,1]}"#,
         ] {
             assert!(serde_json::from_str::<Row>(malformed).is_err());
         }

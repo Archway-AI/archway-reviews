@@ -27,6 +27,8 @@ For a host without the tool, use the repository's Node 24 command directly.
 node scripts/reconcile-ratings.ts source.json first.json --inventory catalog.json --candidate-part second.json
 ```
 
+Both commands reject duplicate field names in every input mode, even when the values agree or the name uses a JSON escape. This includes each row of every page. A pinned digest proves which bytes were read. It cannot settle conflicting values in those bytes. Regenerate ambiguous exports and obtain fresh approval before comparing them.
+
 Both inventory commands accept up to 64 regular files per side, up to 64 inventory files, 64 MiB per side and another 64 MiB for inventory. Each side and the inventory may have up to 300,000 subjects. The native two-file mode keeps those bounds. The original TypeScript two-file mode retains its historical behavior without these caps. Neither two-file mode can detect a subject omitted on both sides. Do not retry a rejected export through a more permissive path.
 
 | Exit | Action                                                                                                                                                                                                                 |
