@@ -23,7 +23,7 @@ export const warnings = {
   repeat: "Repeated review IDs. Compare these rows with the first occurrence.",
   video: "Video links need a separate transfer.",
   disclosure: "Gifted or incentivized reviews are held for disclosure checks before publication.",
-  variant: "Verify variant and recommendation data separately. This file maps to parent products.",
+  variant: "Verify source variant IDs against your catalog. Transfer recommendations separately.",
   extra:
     "Check custom questions, attributes or tags separately. These fields do not transfer here.",
   reply: "Private or unconfirmed replies stay off the storefront.",

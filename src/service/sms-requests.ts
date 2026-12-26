@@ -1,3 +1,4 @@
+import { requestItems } from "../domain/request-preview.ts";
 /**
  * The `reviews.send_sms_request` workflow. `requests.ts` composes it: scheduling starts the first
  * text next to the first email, and everything is checked again at send time.
@@ -169,11 +170,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     const phone = decryptPhone(order, tenantId);
     const hmac = phone ? phoneHmac(senderHmacSecret, tenantId, phone) : null;
     if (hmac) await lockSmsPhone(db, tenantId, hmac);
-    const excluded = new Set(policy.excludedProductIds);
-    const productIds = order.items
-      .filter((item) => !excluded.has(item.productId))
-      .slice(0, policy.maxProductsPerRequest)
-      .map((item) => item.productId);
+    const productIds = requestItems(policy, order.items).map((item) => item.productId);
     const firstRequest = await findRequestByOrderStep(db, tenantId, orderId, "first");
     const reviewed =
       (await hasExistingReviewForProducts(

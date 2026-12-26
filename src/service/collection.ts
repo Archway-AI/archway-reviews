@@ -199,6 +199,19 @@ function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+async function reviewableOrder(db: Db, tenantId: string, orderId: string, lock?: "share") {
+  const order = await readLiveOrder(db, tenantId, orderId, lock);
+  const profile = (await activeProfileRevision(db, tenantId))?.profile;
+  const policy =
+    (await activeRequestPolicy(db, tenantId))?.config ??
+    profile?.requestPolicy ??
+    DEFAULT_REQUEST_POLICY;
+  const excluded = new Set(policy.excludedProductIds);
+  // Email length limits are not a limit on how many purchased products a buyer may review.
+  const items = order.items.filter((item) => !excluded.has(item.productId));
+  return { order: { ...order, items }, profile, policy };
+}
+
 async function readLiveOrder(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -521,14 +534,10 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const { order, policy, defaultLocale, program, reviewed, questions } =
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockActiveTenant(db, tenantId);
-          const live = await readLiveOrder(db, tenantId, orderId);
-          const profile = (await activeProfileRevision(db, tenantId))?.profile;
+          const { order: live, profile, policy } = await reviewableOrder(db, tenantId, orderId);
           return {
             order: live,
-            policy:
-              (await activeRequestPolicy(db, tenantId))?.config ??
-              profile?.requestPolicy ??
-              DEFAULT_REQUEST_POLICY,
+            policy,
             defaultLocale: profile?.widgets.defaultLocale,
             program: await getProgram(db, tenantId),
             reviewed: await findReviewsByOrderAndProducts(
@@ -586,7 +595,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
         );
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+        const { order } = await reviewableOrder(db, claims.tenantId, claims.orderId);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -630,7 +639,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         rating: input.rating,
       };
       const assertInTx = async (db: Db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        const { order } = await reviewableOrder(db, claims.tenantId, claims.orderId, "share");
         const bound = order.items.some(
           (item) =>
             item.productId === input.productId &&

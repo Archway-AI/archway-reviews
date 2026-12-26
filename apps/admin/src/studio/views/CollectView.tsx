@@ -1,3 +1,4 @@
+import { RequestPreview } from "./RequestPreview.tsx";
 import { Badge, Button, Switch } from "@archwayai/ui";
 import { Scale } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
@@ -347,6 +348,7 @@ export function RequestPolicyForm(props: {
         value={draft.excludedProductIds}
         onChange={(value) => set("excludedProductIds", value)}
       />
+      <RequestPreview policy={draft} />
     </div>
   );
 }

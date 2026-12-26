@@ -1118,6 +1118,7 @@ describe("sample data: every client method", () => {
       });
       return c.editReply("rev-d-201", id, { body: "Thanks so much for the review." });
     },
+    getFitEvidence: (c) => c.getFitEvidence("boots"),
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>

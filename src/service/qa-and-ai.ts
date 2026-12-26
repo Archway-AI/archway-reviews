@@ -1,3 +1,4 @@
+import { productFit } from "../store/fit-evidence.ts";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import {
@@ -626,6 +627,9 @@ export function createQaAndAiService({
         const current = await store.publishedInputHash(db, tenant, product);
         return current === summary.inputHash ? summary : null;
       });
+    },
+    getFitEvidence(tenant: string, product: string, variant: string | null = null) {
+      return run(tenant, (db) => productFit(db, tenant, product, variant, clock.now()));
     },
     /** The stored topics, only while they describe the reviews now published. Else empty. */
     getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {

@@ -907,6 +907,7 @@ export interface ReviewsAdminClient {
     replyId: string,
     input: { readonly body: string; readonly leadOverride?: boolean },
   ): Promise<AdminReply>;
+  getFitEvidence(productId: string, variantId?: string): Promise<FitEvidence>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -2145,6 +2146,37 @@ const isQuestion = shape<AdminQaQuestion>({
   answerCount: optional(isCount),
 });
 /** Answers and their total come together, belong to the question, and never exceed the total. */
+import type { FitEvidence } from "../../../src/domain/fit-evidence.ts";
+const isFitWindow = shape<FitEvidence["current"]>({
+  from: isId,
+  untilExclusive: isId,
+  sampled: isCount,
+  truncated: isBoolean,
+  matched: isCount,
+  mentions: shape<FitEvidence["current"]["mentions"]>({
+    narrow: isCount,
+    wide: isCount,
+    standard: isCount,
+  }),
+  citations: arrayOf(
+    shape<FitEvidence["current"]["citations"][number]>({
+      reviewId: isId,
+      revision: isCount,
+      quote: isString,
+      signal: oneOf("narrow", "wide", "standard"),
+    }),
+  ),
+});
+const isFitEvidence = shape<FitEvidence>({
+  topic: (x) => x === "width",
+  language: (x) => x === "en",
+  current: isFitWindow,
+  previous: isFitWindow,
+  status: oneOf("mixed", "mentions", "insufficient"),
+  narrowShareChangePoints: nullable(isNumber),
+  recurringNarrowFit: isBoolean,
+  fallback: (x) => x === null || x === "read_reviews",
+});
 function isListedQuestion(value: unknown): boolean {
   if (!isQuestion(value)) return false;
   const { id, answers, answerCount } = value as AdminQaQuestion;
@@ -2812,6 +2844,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           input,
         ),
         (reply) => [reply.reviewId],
+      ),
+    getFitEvidence: (productId, variantId) =>
+      call(
+        "GET",
+        `/v1/admin/ai/products/${seg(productId)}/fit-evidence${query({ variantId })}`,
+        isFitEvidence,
       ),
     listQaQueue: (options) =>
       call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),

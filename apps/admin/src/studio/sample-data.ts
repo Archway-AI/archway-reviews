@@ -7070,6 +7070,29 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);
     },
+    async getFitEvidence() {
+      const end = ctx.now().getTime(),
+        span = 28 * 86400000;
+      const period = (until: number) => ({
+        from: new Date(until - span).toISOString(),
+        untilExclusive: new Date(until).toISOString(),
+        sampled: 0,
+        truncated: false,
+        matched: 0,
+        mentions: { narrow: 0, wide: 0, standard: 0 },
+        citations: [],
+      });
+      return {
+        topic: "width",
+        language: "en",
+        current: period(end),
+        previous: period(end - span),
+        status: "insufficient",
+        narrowShareChangePoints: null,
+        recurringNarrowFit: false,
+        fallback: "read_reviews",
+      };
+    },
     async listQaQueue(options) {
       return listQuestions(state, options);
     },

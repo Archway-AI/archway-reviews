@@ -109,7 +109,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const match =
-      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics)\/?$/.exec(
+      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics|fit-evidence)\/?$/.exec(
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
@@ -192,6 +192,29 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           }
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
           return summary ? publicCacheJson(summary, productId) : notFound();
+        }
+        case "fit-evidence": {
+          if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi"))
+            return notFound();
+          const variant = url.searchParams.get("variantId");
+          if (
+            (variant !== null && !isSafeKey(variant)) ||
+            url.searchParams.getAll("variantId").length > 1
+          )
+            return jsonResponse(400, { error: "invalid_command" });
+          const result = await qaAndAi.getFitEvidence(tenant.id, productId, variant);
+          const linked = (window: typeof result.current) => ({
+            ...window,
+            citations: window.citations.map((c) => ({
+              ...c,
+              href: `/v1/${publicKey}/reviews/${c.reviewId}`,
+            })),
+          });
+          return jsonResponse(200, {
+            ...result,
+            current: linked(result.current),
+            previous: linked(result.previous),
+          });
         }
         case "topics": {
           if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
@@ -333,6 +356,17 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       const { tenantId, actor } = auth;
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       switch (request.method + " " + match[1] + "/" + match[3]) {
+        case "GET ai/products/fit-evidence": {
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const variant = url.searchParams.get("variantId");
+          if (
+            !isSafeKey(id) ||
+            (variant !== null && !isSafeKey(variant)) ||
+            url.searchParams.getAll("variantId").length > 1
+          )
+            throw new ReviewError("invalid_command");
+          return jsonResponse(200, await qaAndAi.getFitEvidence(tenantId, id, variant));
+        }
         case "POST qa/questions/moderate": {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           const state = (await readJsonBody(request))?.state;

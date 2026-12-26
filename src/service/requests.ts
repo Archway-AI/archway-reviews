@@ -1,3 +1,4 @@
+import { requestDelay, requestItems } from "../domain/request-preview.ts";
 import { randomUUID } from "node:crypto";
 import {
   CaptureMailProvider,
@@ -512,7 +513,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   ): Promise<void> {
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
-    const delayDays = basis === "delivered" ? config.delayDays : config.fallbackDays;
+    const delayDays = requestDelay(config, basis);
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -540,7 +541,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         req = await insertRequestRow(db, {
           tenantId,
           orderId,
-          lineItemIds: order.items.slice(0, config.maxProductsPerRequest).map((i) => i.lineItemId),
+          lineItemIds: requestItems(config, order.items).map((i) => i.lineItemId),
           policyVersion: version,
           step: "first",
           state: created.to,
@@ -649,10 +650,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return failWith("no_email");
         }
 
-        const excludedSet = new Set(policy.excludedProductIds);
-        const eligibleItems = order.items
-          .filter((i) => !excludedSet.has(i.productId))
-          .slice(0, policy.maxProductsPerRequest);
+        const eligibleItems = requestItems(policy, order.items);
         if (eligibleItems.length === 0) return failWith("product_excluded");
 
         if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
@@ -827,16 +825,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
-        const excluded = new Set(policy.excludedProductIds);
         const email = renderReviewRequestEmail({
           template: policy.emailTemplate,
           step,
           storeName: fromName,
           collectUrl,
-          items: order.items
-            .filter((i) => !excluded.has(i.productId))
-            .slice(0, policy.maxProductsPerRequest)
-            .map((i) => ({ productId: i.productId, title: i.title, imageUrl: i.imageUrl })),
+          items: requestItems(policy, order.items).map((i) => ({
+            productId: i.productId,
+            title: i.title,
+            imageUrl: i.imageUrl,
+          })),
           incentiveDisclosure:
             program?.enabled &&
             allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")

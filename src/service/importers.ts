@@ -359,6 +359,7 @@ function namedProducts({ row, resolvedProductId: productId }: PreparedRow): Name
 }
 
 interface MatchedReview {
+  readonly variantId: string | null;
   readonly id: string;
   readonly state: string;
   readonly productId: string | null;
@@ -382,8 +383,9 @@ function prepareImportRow(
   retainedKeys: readonly string[],
   sliceRow: NormalizedImportRow,
   i: number,
-): PreparedRow | "invalid_content" | "product_unmatched" {
+): PreparedRow | "invalid_content" | "product_unmatched" | "variant_conflict" {
   const { keyring, resolveProductId } = deps;
+  if (sliceRow.variantConflict) return "variant_conflict";
   const parsedContent = parseReviewContent({
     title: sliceRow.title,
     body: sliceRow.body,
@@ -455,8 +457,9 @@ async function loadImportMatches(
       id: string;
       state: string;
       productId: string | null;
+      variantId: string | null;
     }>(
-      `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId"
+      `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId",r.variant_id as "variantId"
              from review_external_ref ref
              join unnest($2::text[], $3::text[]) as q(source, source_id)
                on ref.source = q.source and ref.source_id = q.source_id
@@ -469,6 +472,7 @@ async function loadImportMatches(
         id: row.id,
         state: row.state,
         productId: row.productId,
+        variantId: row.variantId,
       });
     }
   }
@@ -480,8 +484,9 @@ async function loadImportMatches(
       id: string;
       state: string;
       productId: string | null;
+      variantId: string | null;
     }>(
-      `select import_key as "importKey", id, state::text, product_id as "productId"
+      `select import_key as "importKey", id, state::text, product_id as "productId",variant_id as "variantId"
              from review
              where tenant_id = $1 and import_key = any($2::text[])`,
       [tenantId, liveKeys],
@@ -491,12 +496,20 @@ async function loadImportMatches(
         id: row.id,
         state: row.state,
         productId: row.productId,
+        variantId: row.variantId,
       });
     }
   }
 
   return { existingByRef, existingByKey };
 }
+function mappingConflict(item: PreparedRow, match: MatchedReview) {
+  if (match.productId !== item.resolvedProductId) return "product_conflict";
+  if (item.row.variantId && match.variantId && item.row.variantId !== match.variantId)
+    return "variant_conflict";
+  return null;
+}
+
 function matchImportRow(
   item: PreparedRow,
   existingByRef: Map<string, MatchedReview>,
@@ -691,10 +704,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         for (const item of live) {
           const matched = matchImportRow(item, existingByRef, existingByKey);
           if (matched) {
-            if (matched.productId !== item.resolvedProductId) {
+            const conflict = mappingConflict(item, matched);
+            if (conflict) {
               unmappedCount++;
               if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
-                unmapped.push({ rowIndex: item.index, reason: "product_conflict" });
+                unmapped.push({ rowIndex: item.index, reason: conflict });
               continue;
             }
             if (item.row.sourceId) {
@@ -730,6 +744,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             id: reviewId,
             state: targetState,
             productId: item.resolvedProductId,
+            variantId: item.row.variantId ?? null,
           };
           if (item.row.sourceId) {
             existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, newMatch);
@@ -774,7 +789,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                held_back_as
              )
              select
-               u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
+               u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, u.variant_id, null,
                u.author_display_name, u.author_email_hmac, u.author_email_key_id, u.order_id, null,
                u.language, u.source::review_source, 'unsolicited'::collection_method,
                u.verification_status::verification_status, u.verification_method::verification_method,
@@ -801,12 +816,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $18::text[],
                $19::text[],
                $20::text[],
-               $21::text[]
+               $21::text[], $22::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
                state, published_revision, published_rating, submitted_at, published_at, import_key,
-               order_id, language, held_back_as
+               order_id, language, held_back_as,variant_id
              )`,
             [
               tenantId,
@@ -834,6 +849,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   detectLanguage(`${p.prep.row.title ?? ""}\n${p.prep.row.body}`),
               ),
               newPlans.map((p) => heldBackAs(p.prep.row.sourceStatus)),
+              newPlans.map((p) => p.prep.row.variantId ?? null),
             ],
           );
 
@@ -1048,6 +1064,25 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             continue;
           }
           if (row.replyBody) {
+            // A later, more restrictive export can withdraw the original imported
+            // reply. Never rewrite an operator reply or promote a private one on replay.
+            if (!row.replyIsPublic && row.sourceId) {
+              const withdrawn = await db.query(
+                `update reply set shown_on_site=false
+                where tenant_id=$1 and review_id=$2 and author_id='import'
+                and shown_on_site and not emailed and edited_at is null and body=$3`,
+                [tenantId, matched.id, row.replyBody],
+              );
+              if (withdrawn.rowCount && matched.state === "published")
+                await enqueue(db, {
+                  tenantId,
+                  reviewId: matched.id,
+                  productId: matched.productId,
+                  cause: "publish_revision",
+                  decisionId: null,
+                  now,
+                });
+            }
             const hasReply = await db.query(
               "select 1 from reply where tenant_id = $1 and review_id = $2 limit 1",
               [tenantId, matched.id],
@@ -1248,7 +1283,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   : "invalid_content",
               productId: catalogKey(row?.productId ?? record.product_id ?? record.productid),
               sourceVariantId: catalogKey(
-                record.variant_id || record.variantid || record.product_variant_id,
+                row?.variantId ||
+                  record.variant_id ||
+                  record.variantid ||
+                  record.product_variant_id,
               ),
               privateReply: !!row?.replyBody && !row.replyIsPublic,
               rating: validRating ? rating : null,
@@ -1295,15 +1333,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
             const match = matchImportRow(item, refs, keys);
             if (match) {
-              const conflict = match.productId !== item.resolvedProductId;
+              const conflict = mappingConflict(item, match);
               rows[index] = {
                 ...base,
                 action: conflict ? "reject" : "merge",
-                reason: conflict
-                  ? "product_conflict"
-                  : ref && refs.has(ref)
-                    ? "external_id"
-                    : "content_match",
+                reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
               };
               if (ref && !conflict) refs.set(ref, match);
             } else {
@@ -1313,6 +1347,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               };
               const planned = {
                 id: String(index),
+                variantId: row.variantId ?? null,
                 productId: item.resolvedProductId,
                 state: row.sourceStatus,
               };

@@ -1,4 +1,5 @@
 // Browser-safe mappings shared by Studio file checks and the import service.
+import { isSafeKey } from "./safe-key.ts";
 import { cleanProductName } from "./product-name.ts";
 
 export const IMPORT_SOURCES = [
@@ -20,6 +21,8 @@ export interface NormalizedImportRow {
   readonly sourceId: string | null;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly variantId?: string;
+  readonly variantConflict?: boolean;
   readonly productHandle: string | null;
   readonly sku: string | null;
   /** The product's name, from exports that carry one. */
@@ -236,9 +239,24 @@ export function hasImportDisclosure(record: Readonly<Record<string, string>>): b
 function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
   return (record) => {
     const row = normalize(record);
-    return row?.sourceStatus === "published" && hasImportDisclosure(record)
-      ? { ...row, sourceStatus: "hidden" }
-      : row;
+    if (!row) return null;
+    const variants = [
+      ...new Set(
+        [record.variantid, record.variant_id, record.product_variant_id, record.productvariantid]
+          .filter((value): value is string => !!value)
+          .map((value) => (row.source === "import_okendo" ? okendoProductId(value) : value)),
+      ),
+    ];
+    const variant = variants[0];
+    const variantConflict =
+      !!variant && (variants.length !== 1 || !isSafeKey(variant) || row.subjectKind !== "product");
+    return {
+      ...row,
+      ...(variantConflict ? { variantConflict: true } : variant ? { variantId: variant } : {}),
+      ...(row.sourceStatus === "published" && hasImportDisclosure(record)
+        ? { sourceStatus: "hidden" as const }
+        : {}),
+    };
   };
 }
 

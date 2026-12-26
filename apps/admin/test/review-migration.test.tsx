@@ -3,6 +3,7 @@ import { ServerPreview } from "../src/studio/views/importing/ServerPreview.tsx";
 import { SavedViews } from "../src/studio/views/reviews/SavedViews.tsx";
 import { INITIAL_DECIDED_FILTERS } from "../src/studio/views/reviews/DecidedTab.tsx";
 import type { SavedReviewView } from "../../../src/domain/review-views.ts";
+import {FitPanel} from "../src/studio/views/reviews/FitPanel.tsx";
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
@@ -257,4 +258,18 @@ describe("Store-backed migration tools", () => {
     expect(JSON.stringify(saved)).not.toMatch(/search|buyer name/);
     expect(root.textContent).toContain("Migrated reviews");
   });
+});
+
+it("fetches evidence on demand, abstains on sparse data and clears it on product changes",async()=>{
+ const client=createSampleReviewsAdminClient();
+ const load=vi.spyOn(client,"getFitEvidence");
+ const view=mount(<FitPanel client={client} productId="boots"/>);
+ mounted.push(view);
+ expect(load).not.toHaveBeenCalled();
+ click(byText(view.container,"button","Check published reviews"));
+ await settle();
+ expect(load).toHaveBeenCalledWith("boots");
+ expect(view.container.textContent).toContain("Too few");
+ view.rerender(<FitPanel client={client} productId="socks"/>);
+ expect(view.container.textContent).not.toContain("Too few");
 });

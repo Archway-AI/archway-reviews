@@ -735,7 +735,7 @@ export function createReviewsAppHandler(
     }
     if (
       publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics)$/.test(
+      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
         path,
       )
     ) {
