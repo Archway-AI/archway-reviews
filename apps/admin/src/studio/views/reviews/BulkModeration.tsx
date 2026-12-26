@@ -14,6 +14,13 @@ import {
   type RejectionReason,
 } from "../../../../../../src/domain/reasons.ts";
 import type { ModerationItem } from "../../../../../../src/domain/views.ts";
+import { canonicalId } from "../../../../../../src/domain/uuid.ts";
+import {
+  ReviewsAdminApiError,
+  type AdminBulkDecideItem,
+  type AdminBulkDecideResult,
+  type ReviewsAdminClient,
+} from "../../../client.ts";
 import { Field, inputClass } from "../../ui.tsx";
 import { FLAG_CHECK_LABELS, REASON_LABELS, selectableFlags } from "./evidence.ts";
 
@@ -25,17 +32,61 @@ export const BULK_REASONS: readonly RejectionReason[] = REJECTION_REASONS.filter
   (reason) => REASON_INFO[reason].bulk,
 );
 
-export type BulkAction = "publish" | "reject";
+export type BulkIntent =
+  { readonly action: "publish" } | { readonly action: "reject"; readonly reason: RejectionReason };
+
+export interface BulkTarget extends AdminBulkDecideItem {
+  readonly label: string;
+}
 
 /** What one bulk submit did, with each refused review named the way its queue row names it. */
 export interface BulkOutcome {
-  readonly action: BulkAction;
-  readonly succeeded: number;
-  readonly failed: readonly {
-    readonly reviewId: string;
-    readonly label: string;
-    readonly message: string;
-  }[];
+  readonly intent: BulkIntent;
+  readonly commandId: string;
+  readonly succeeded: AdminBulkDecideResult["succeeded"];
+  readonly failed: readonly (BulkTarget & { readonly code: string; readonly message: string })[];
+}
+
+export function unconfirmed(code: string) {
+  return code === "internal_error" || code === "unconfirmed";
+}
+
+export async function submitBulk(
+  client: ReviewsAdminClient,
+  intent: BulkIntent,
+  targets: readonly BulkTarget[],
+  previous?: BulkOutcome,
+): Promise<BulkOutcome> {
+  const commandId = previous?.commandId ?? crypto.randomUUID();
+  const sent = new Map(targets.map((row) => [canonicalId(row.reviewId), row]));
+  let result: AdminBulkDecideResult;
+  try {
+    result = await client.bulkDecide({
+      ...intent,
+      commandId,
+      items: targets.map(({ reviewId, expectedRevision }) => ({ reviewId, expectedRevision })),
+    });
+  } catch (error) {
+    if (error instanceof ReviewsAdminApiError && error.status >= 400 && error.status < 500)
+      throw error;
+    result = {
+      succeeded: [],
+      failed: targets.map(({ reviewId }) => ({ reviewId, code: "unconfirmed", message: "" })),
+    };
+  }
+  return {
+    intent,
+    commandId,
+    succeeded: [...(previous?.succeeded ?? []), ...result.succeeded],
+    failed: [
+      ...(previous?.failed.filter((row) => !sent.has(canonicalId(row.reviewId))) ?? []),
+      ...result.failed.map(({ reviewId, code, message }) => ({
+        ...sent.get(canonicalId(reviewId))!,
+        code,
+        message,
+      })),
+    ],
+  };
 }
 
 const reviewCount = (n: number): string => (n === 1 ? "1 review" : `${n} reviews`);
@@ -106,35 +157,58 @@ export function BulkBar(props: {
 
 export function BulkOutcomeNotice(props: {
   readonly outcome: BulkOutcome;
+  readonly retry: readonly BulkTarget[];
+  readonly disabled: boolean;
+  readonly onRetry: () => void;
   readonly onDismiss: () => void;
 }) {
-  const { action, succeeded, failed } = props.outcome;
+  const { intent, succeeded, failed } = props.outcome;
+  const unknown = failed.filter(({ code }) => unconfirmed(code)).length;
+  const refused = failed.length - unknown;
+  const retryIds = new Set(props.retry.map((row) => row.reviewId));
   return (
     <div
       role="status"
       data-bulk-outcome=""
-      className="mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+      className="mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="font-medium text-ds-foreground">
-          {succeeded} {action === "publish" ? "published" : "rejected"}
-          {failed.length > 0 ? `, ${failed.length} not applied` : ""}
+          {succeeded.length} {intent.action === "publish" ? "published" : "rejected"}
+          {refused > 0 ? `, ${refused} not applied` : ""}
+          {unknown > 0 ? `, ${unknown} unconfirmed` : ""}
         </p>
-        <Button size="sm" variant="ghost" onClick={props.onDismiss}>
+        <Button size="sm" variant="ghost" disabled={props.disabled} onClick={props.onDismiss}>
           Dismiss
         </Button>
       </div>
       {failed.length > 0 ? (
         <>
-          <p className="text-ds-muted">These reviews stay selected so you can check them.</p>
+          {unknown > 0 ? (
+            <p className="text-ds-muted">
+              Check All reviews for missing items. Only selected, unchanged reviews can be retried.
+              {intent.action === "reject" ? ` Reason: ${REASON_LABELS[intent.reason]}.` : ""}
+            </p>
+          ) : null}
           <ul className="min-w-0 space-y-1">
             {failed.map((failure) => (
               <li key={failure.reviewId} data-bulk-failed={failure.reviewId} className="min-w-0">
                 <span className="font-medium text-ds-foreground">{failure.label}</span>:{" "}
-                <span className="text-ds-muted">{failure.message}</span>
+                <span className="text-ds-muted">
+                  {unconfirmed(failure.code)
+                    ? retryIds.has(failure.reviewId)
+                      ? "Selected for retry."
+                      : "Could not confirm this decision."
+                    : failure.message}
+                </span>
               </li>
             ))}
           </ul>
+          {retryIds.size > 0 ? (
+            <Button size="sm" variant="secondary" disabled={props.disabled} onClick={props.onRetry}>
+              Retry {intent.action === "publish" ? "publishing" : "rejecting"} ({retryIds.size})
+            </Button>
+          ) : null}
         </>
       ) : null}
     </div>
@@ -142,7 +216,6 @@ export function BulkOutcomeNotice(props: {
 }
 
 export function BulkRejectDialog(props: {
-  readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly items: readonly ModerationItem[];
   readonly pending: boolean;
@@ -156,13 +229,7 @@ export function BulkRejectDialog(props: {
       : props.items.filter((item) => selectableFlags(reason, item.review.pending.flags).length > 0)
           .length;
   return (
-    <Dialog
-      open={props.open}
-      onOpenChange={(open) => {
-        if (!open) setReason("");
-        props.onOpenChange(open);
-      }}
-    >
+    <Dialog open onOpenChange={props.onOpenChange}>
       <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Reject {reviewCount(props.items.length)}</DialogTitle>

@@ -14,13 +14,15 @@ import {
   type ReviewsAdminClient,
   ReviewsAdminApiError,
 } from "../../../client.ts";
-import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { useAction, useReadAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
-import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import {
   BulkBar,
+  type BulkIntent,
   type BulkOutcome,
+  submitBulk,
+  unconfirmed,
   BulkOutcomeNotice,
   BulkRejectDialog,
   MAX_BULK_SELECTION,
@@ -614,6 +616,19 @@ function QueueAlertsCard(props: {
 const QUEUE_LIMIT = 200;
 
 export function QueueTab() {
+  const tenant = useTenant();
+  const { setup } = useStudio();
+  if (tenant.state === "sample") return <StoreQueue key="sample" />;
+  const store =
+    tenant.state === "verified"
+      ? tenant.tenantId
+      : setup.status === "ready"
+        ? setup.data.tenantId
+        : tenant.state;
+  return <StoreQueue key={store} />;
+}
+
+function StoreQueue() {
   const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
   const [activeOnly, setActiveOnly] = useState(true);
@@ -840,83 +855,77 @@ export function QueueTab() {
     });
   };
 
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [selection, setSelection] = useState<ReadonlyMap<string, number>>(new Map());
   const [capped, setCapped] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
-  const [bulkIds, setBulkIds] = useState<ReadonlySet<string>>(new Set());
   const shown = queueData === null ? [] : withPinned(queueData, pinned);
-  // Only rows with text to decide can join a bulk decision.
   const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
-  // Rows that left the queue drop out of the selection; each keeps the revision its row shows.
-  const selectedItems = decidable.filter((item) => selected.has(canonicalId(item.review.id)));
-  const selectedIds = selectedItems.map((item) => canonicalId(item.review.id));
+  const selectedItems = decidable.filter(
+    ({ review }) => selection.get(canonicalId(review.id)) === review.pending.n,
+  );
+  const selected = new Set(selectedItems.map(({ review }) => canonicalId(review.id)));
+  useEffect(() => {
+    if (queueData === null || selected.size === selection.size) return;
+    setSelection(new Map([...selection].filter(([id]) => selected.has(id))));
+    setCapped(false);
+    setBulkRejectOpen(false);
+  }, [queueData, selected, selection]);
+  const select = (items: readonly ModerationItem[]) => {
+    setSelection(
+      new Map(
+        items
+          .slice(0, MAX_BULK_SELECTION)
+          .map(({ review }) => [canonicalId(review.id), review.pending.n]),
+      ),
+    );
+    setCapped(items.length > MAX_BULK_SELECTION);
+  };
   const toggleSelected = (item: ModerationItem) => {
     const id = canonicalId(item.review.id);
-    if (selected.has(id)) {
-      setSelected(new Set(selectedIds.filter((other) => other !== id)));
-      setCapped(false);
-    } else if (selectedIds.length >= MAX_BULK_SELECTION) {
-      setCapped(true);
-    } else {
-      setSelected(new Set([...selectedIds, id]));
-    }
+    select(
+      selected.has(id)
+        ? selectedItems.filter((other) => !sameId(other.review.id, id))
+        : [...selectedItems, item],
+    );
   };
-  const selectAll = (all: boolean) => {
-    const ids = all
-      ? decidable.slice(0, MAX_BULK_SELECTION).map((i) => canonicalId(i.review.id))
-      : [];
-    setSelected(new Set(ids));
-    setCapped(all && decidable.length > MAX_BULK_SELECTION);
-  };
+  const selectAll = (all: boolean) => select(all ? decidable : []);
+  const retry =
+    bulkOutcome?.failed.filter(
+      (row) =>
+        unconfirmed(row.code) &&
+        selected.has(canonicalId(row.reviewId)) &&
+        selection.get(canonicalId(row.reviewId)) === row.expectedRevision,
+    ) ?? [];
   const bulk = useAction(
-    async (
-      input:
-        | { readonly action: "publish" }
-        | { readonly action: "reject"; readonly reason: RejectionReason },
-    ) => {
-      const items = selectedItems;
-      setBulkIds(new Set(selectedIds));
-      try {
-        const result = await client.bulkDecide({
-          ...input,
-          commandId: crypto.randomUUID(),
-          items: items.map((item) => ({
-            reviewId: item.review.id,
-            expectedRevision: item.review.pending.n,
-          })),
-        });
-        return { action: input.action, items, result };
-      } finally {
-        setBulkIds(new Set());
-      }
-    },
+    (intent: BulkIntent, previous?: BulkOutcome) =>
+      submitBulk(
+        client,
+        intent,
+        previous
+          ? retry
+          : selectedItems.map((item) => ({
+              reviewId: item.review.id,
+              expectedRevision: item.review.pending.n,
+              label: reviewLabel(item),
+            })),
+        previous,
+      ),
     {
-      onSuccess: ({ action, items, result }) => {
-        const labels = new Map(items.map((item) => [canonicalId(item.review.id), item]));
-        setBulkOutcome({
-          action,
-          succeeded: result.succeeded.length,
-          failed: result.failed.map((failure) => {
-            const item = labels.get(canonicalId(failure.reviewId));
-            return {
-              reviewId: failure.reviewId,
-              label: item ? reviewLabel(item) : "A review",
-              message: failure.message,
-            };
-          }),
-        });
-        setSelected(new Set(result.failed.map((failure) => canonicalId(failure.reviewId))));
+      onSuccess: (outcome) => {
+        setBulkOutcome(outcome);
+        const decided = new Set(outcome.succeeded.map(({ reviewId }) => canonicalId(reviewId)));
+        setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
         setBulkRejectOpen(false);
         setPinnedReviewId((current) =>
-          current !== null && result.succeeded.some(({ reviewId }) => sameId(reviewId, current))
-            ? null
-            : current,
+          current && decided.has(canonicalId(current)) ? null : current,
         );
       },
     },
   );
+  const bulkBlocked =
+    bulk.blocked || queue.refreshing || queue.stale || pinError || pendingDecisions.size > 0;
 
   const loadedCount = queueData === null ? 0 : queueData.length;
   const cut = loadedCount >= QUEUE_LIMIT;
@@ -927,7 +936,7 @@ export function QueueTab() {
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set([
     ...pending.map((decision) => canonicalId(decision.reviewId)),
-    ...bulkIds,
+    ...(bulk.pending ? decidable.map((item) => canonicalId(item.review.id)) : []),
   ]);
   const rejectPending =
     rejecting !== null &&
@@ -969,7 +978,13 @@ export function QueueTab() {
           </div>
         ) : null}
         {bulkOutcome ? (
-          <BulkOutcomeNotice outcome={bulkOutcome} onDismiss={() => setBulkOutcome(null)} />
+          <BulkOutcomeNotice
+            outcome={bulkOutcome}
+            retry={retry}
+            disabled={bulkBlocked || bulk.pending}
+            onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
+            onDismiss={() => setBulkOutcome(null)}
+          />
         ) : null}
         <ResourceView resource={queue} label="the review queue">
           {() => (
@@ -980,7 +995,7 @@ export function QueueTab() {
                   onPage={decidable.length}
                   capped={capped}
                   pending={bulk.pending}
-                  disabled={bulk.blocked}
+                  disabled={bulkBlocked || retry.length > 0}
                   onSelectAll={selectAll}
                   onPublish={() => void bulk.run({ action: "publish" })}
                   onReject={() => setBulkRejectOpen(true)}
@@ -1052,14 +1067,15 @@ export function QueueTab() {
         }}
       />
 
-      <BulkRejectDialog
-        open={bulkRejectOpen && selectedItems.length > 0}
-        onOpenChange={setBulkRejectOpen}
-        items={selectedItems}
-        pending={bulk.pending}
-        disabled={bulk.blocked}
-        onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
-      />
+      {bulkRejectOpen && selectedItems.length > 0 ? (
+        <BulkRejectDialog
+          onOpenChange={setBulkRejectOpen}
+          items={selectedItems}
+          pending={bulk.pending}
+          disabled={bulkBlocked || retry.length > 0}
+          onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
+        />
+      ) : null}
     </>
   );
 }
