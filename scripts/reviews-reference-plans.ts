@@ -637,6 +637,17 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "S05",
+    tasks: ["Render headless"],
+    scope:
+      "Shared server-rendered HTML and local Chromium hydration. Traditional and Simplified Chinese topic controls preserve the negative filter, keyboard focus and source text. No installed Hydrogen or Archway Commerce storefront, real translations or native language signoff.",
+    files: [
+      "test/domain/w2b-widget-topics-telemetry.test.ts",
+      "test/domain/w2a-widgets-locales.test.ts",
+      "packages/reviews-widgets/scripts/verify-headless-topics.mjs",
+    ],
+  },
+  {
+    id: "S05",
     host: "Shopify Plus",
     tasks: ["Test locale fallback"],
     scope:

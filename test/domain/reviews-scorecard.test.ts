@@ -167,6 +167,9 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Test locale fallback")?.includes("test/domain/w2a-widgets-locales.test.ts")).toBe(
       !shopify,
     );
+    expect(files("Render headless")).toContain(
+      "packages/reviews-widgets/scripts/verify-headless-topics.mjs",
+    );
     expect(files("Abstain with sparse evidence")).toContain("test/domain/fit-evidence.test.ts");
     expect(files("Refresh after erasure")).toContain("test/service/fit-spanish.test.ts");
     expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
