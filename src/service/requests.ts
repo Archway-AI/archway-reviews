@@ -610,7 +610,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
     const { tenantId, orderId, requestId, step } = input;
     const now = clock.now();
-    const { config: policy } = await loadPolicy(tenantId);
+    const { config: policy, version: policyVersion } = await loadPolicy(tenantId);
 
     const evaluation = await ctx.step("evaluate_eligibility", async () => {
       // Before the transaction: the resolver may use its own pool connection.
@@ -774,6 +774,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ) {
             return "no_email" as const;
           }
+          if (order.cancelledAt !== null) return "order_cancelled" as const;
+          if (order.isTestOrder) return "test_order" as const;
+          if (firstReq?.state === "submitted") return "already_reviewed" as const;
+          const items = requestItems(policy, order.items);
+          if (!items.length) return "product_excluded" as const;
           const toEmail = decryptTenantText(
             keyring,
             tenantId,
@@ -804,6 +809,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return {
             order,
             firstReq,
+            items,
             toEmail,
             allKeyHmacs,
             program: await getProgram(db, tenantId),
@@ -813,7 +819,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq, toEmail, allKeyHmacs, program, locale } = loaded;
+        const { order, firstReq, items, toEmail, allKeyHmacs, program, locale } = loaded;
         if (!isSingleEmailAddress(toEmail)) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
@@ -860,11 +866,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           step,
           storeName: fromName,
           collectUrl,
-          items: requestItems(policy, order.items).map((i) => ({
-            productId: i.productId,
-            title: i.title,
-            imageUrl: i.imageUrl,
-          })),
+          items,
           incentiveDisclosure:
             program?.enabled &&
             allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
@@ -879,7 +881,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ...invitationDispatch(
             pool,
             order,
-            policy.consentMode === "subscribed_only",
+            { requiresConsent: policy.consentMode === "subscribed_only", policyVersion, items },
             senderEmailHash,
             mailProvider,
             senderOptions.idempotencyStore,

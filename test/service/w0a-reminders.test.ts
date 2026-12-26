@@ -94,6 +94,15 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
           [tenantId, orderId],
         )
       ).rows;
+    async function checkpoint(step: string) {
+      const saved = await w.pool.query(
+        `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+         select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $3
+         from workflow_runs where workspace_id = $1 and input_json->>'step' = $2`,
+        [tenantId, step, w.clock.now()],
+      );
+      expect(saved.rowCount).toBe(1);
+    }
     /** Moves to the first send, then through each reminder slot, then far past them. */
     async function runAll() {
       w.clock.advance(7 * DAY);
@@ -105,7 +114,18 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       w.clock.advance(30 * DAY);
       await requests.processDueJobs("w");
     }
-    return { tenantId, orderId, email, capture, requests, sentTo, steps, runAll, proposal };
+    return {
+      tenantId,
+      orderId,
+      email,
+      capture,
+      requests,
+      sentTo,
+      steps,
+      runAll,
+      proposal,
+      checkpoint,
+    };
   }
 
   it.each([0, 1, 2] as const)(
@@ -146,15 +166,7 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
     expect(t.sentTo()).toHaveLength(1 + cap);
     const queued = cap === 0 ? "reminder" : "reminder_2";
     expect((await t.steps()).at(-1)).toMatchObject({ step: queued, state: "scheduled" });
-    if (resume) {
-      const checkpoint = await w.pool.query(
-        `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
-         select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $3
-         from workflow_runs where workspace_id = $1 and input_json->>'step' = $2`,
-        [t.tenantId, queued, w.clock.now()],
-      );
-      expect(checkpoint.rowCount).toBe(1);
-    }
+    if (resume) await t.checkpoint(queued);
     const update = {
       ...t.proposal,
       requestPolicy: { ...t.proposal.requestPolicy, reminders: cap },
@@ -175,6 +187,27 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
     });
   });
 
+  it("rechecks product exclusions after resuming an eligible email", async () => {
+    const t = await setup(1);
+    w.clock.advance(7 * DAY);
+    await t.checkpoint("first");
+    const update = {
+      ...t.proposal,
+      requestPolicy: { ...t.proposal.requestPolicy, excludedProductIds: ["prod-1"] },
+    };
+    await w.core.applyProfile(
+      t.tenantId,
+      update,
+      await w.core.planProfile(t.tenantId, update),
+      lead,
+    );
+    await t.requests.processDueJobs("resume");
+    expect(t.sentTo()).toHaveLength(0);
+    expect(await t.steps()).toEqual([
+      { step: "first", state: "not_requested", exit_reason: "product_excluded" },
+    ]);
+  });
+
   it("sends reminder #2 three days after reminder #1, not before", async () => {
     const t = await setup(2);
     w.clock.advance(7 * DAY);
@@ -190,33 +223,37 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
     expect(t.sentTo()).toHaveLength(3);
   });
 
-  it("stops every later reminder once the buyer submits a review through the link", async () => {
-    const t = await setup(2);
-    w.clock.advance(7 * DAY);
-    await t.requests.processDueJobs("w");
-    w.clock.advance(3 * DAY);
-    await t.requests.processDueJobs("w");
-    expect(t.sentTo()).toHaveLength(2);
+  it.each([false, true])(
+    "stops after a signed review, including on replay (%s)",
+    async (resume) => {
+      const t = await setup(2);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("w");
+      w.clock.advance(3 * DAY);
+      await t.requests.processDueJobs("w");
+      expect(t.sentTo()).toHaveLength(2);
 
-    const token = /\/v1\/collect\/([^"]+)"/.exec(t.capture.htmls.at(-1)!)?.[1];
-    expect(token).toBeTruthy();
-    const collection = createCollectionService({
-      pool: w.pool,
-      clock: w.clock,
-      keyring,
-      core: w.core,
-    });
-    await collection.submitByToken(token!, { productId: "prod-1", rating: 2, body: "Chipped." });
+      if (resume) await t.checkpoint("reminder_2");
+      const token = /\/v1\/collect\/([^"]+)"/.exec(t.capture.htmls.at(-1)!)?.[1];
+      expect(token).toBeTruthy();
+      const collection = createCollectionService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+      });
+      await collection.submitByToken(token!, { productId: "prod-1", rating: 2, body: "Chipped." });
 
-    w.clock.advance(30 * DAY);
-    await t.requests.processDueJobs("w");
-    expect(t.sentTo()).toHaveLength(2);
-    expect(await t.steps()).toEqual([
-      { step: "first", state: "submitted", exit_reason: null },
-      { step: "reminder", state: "sent", exit_reason: null },
-      { step: "reminder_2", state: "not_requested", exit_reason: "already_reviewed" },
-    ]);
-  });
+      w.clock.advance(30 * DAY);
+      await t.requests.processDueJobs("w");
+      expect(t.sentTo()).toHaveLength(2);
+      expect(await t.steps()).toEqual([
+        { step: "first", state: "submitted", exit_reason: null },
+        { step: "reminder", state: "sent", exit_reason: null },
+        { step: "reminder_2", state: "not_requested", exit_reason: "already_reviewed" },
+      ]);
+    },
+  );
 
   it("stops the reminders once the buyer unsubscribes with one click", async () => {
     const t = await setup(2);

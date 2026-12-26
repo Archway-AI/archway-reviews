@@ -157,6 +157,7 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
       customerId,
       email,
       requests,
+      proposal,
       end: (ending: Ending) => w.pool.query(ENDINGS[ending], [id]),
       sentTo: () => capture.sent.filter((message) => message.toEmail === email),
       requestRows: async () =>
@@ -275,6 +276,66 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
+    it.each(["canceled", "test order", "replaced item", "paused", "excluded"])(
+      "withholds the rendered invitation if the order or policy changed at dispatch (%s)",
+      async (change) => {
+        let changed = false;
+        const t = await shop({
+          onDispatchStarted: async () => {
+            if (change === "canceled") {
+              await t.requests.handleOrderCancelled(t.id, t.orderId);
+            } else if (change === "test order" || change === "replaced item") {
+              await t.requests.recordOrderCreated(t.id, {
+                orderId: t.orderId,
+                customerId: t.customerId,
+                email: t.email,
+                hasMarketingConsent: true,
+                isTestOrder: change === "test order",
+                items:
+                  change === "test order"
+                    ? []
+                    : [{ lineItemId: "li-new", productId: "new", title: "Plate", imageUrl: null }],
+              });
+            } else {
+              const update = {
+                ...t.proposal,
+                requestPolicy: {
+                  ...t.proposal.requestPolicy,
+                  enabled: change !== "paused",
+                  excludedProductIds:
+                    change === "excluded" ? [t.orderId.replace("ord-", "prod-")] : [],
+                },
+              };
+              await w.core.applyProfile(t.id, update, await w.core.planProfile(t.id, update), lead);
+            }
+            changed = true;
+          },
+        });
+        await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("dispatch");
+        expect(changed).toBe(true);
+        w.clock.advance(10 * DAY);
+        await t.requests.processDueJobs("retry");
+        expect(t.sentTo()).toEqual([]);
+        expect(await t.requestRows()).toEqual([
+          {
+            step: "first",
+            state: "not_requested",
+            exitReason: change === "canceled" ? "order_cancelled" : "paused",
+          },
+        ]);
+        const receipt = await w.pool.query(
+          `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'status' as result
+           from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+          [t.id],
+        );
+        expect(receipt.rows).toEqual([
+          { sent_at: null, status: "completed", result: "paused_deliverability" },
+        ]);
+      },
+    );
+
     it.each(["uninstalled", "redacting"] as const)(
       "a shop %s right before the provider call gets no email, and dispatch waits on the tenant row before the order row",
       async (ending) => {

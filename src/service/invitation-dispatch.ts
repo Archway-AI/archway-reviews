@@ -9,6 +9,7 @@ import { withTenantTransaction } from "../store/db.ts";
 import {
   isSuppressedInDb,
   lockInvitationAddress,
+  type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
@@ -17,7 +18,11 @@ import { lockTenantLifecycle } from "../store/tenants.ts";
 export function invitationDispatch(
   pool: pg.Pool,
   order: ReviewRequestOrderRow,
-  requiresConsent: boolean,
+  invitation: {
+    requiresConsent: boolean;
+    policyVersion: number | null;
+    items: readonly OrderLineItemMeta[];
+  },
   senderHash: string,
   provider: MailProviderDispatch,
   store: SendIdempotencyStore,
@@ -40,15 +45,33 @@ export function invitationDispatch(
           }
           // A consent change updates this order before the receiver acknowledges it.
           // Read suppressions in a fresh statement after waiting for any earlier writer.
-          const { rows } = await db.query<{ consent: boolean }>(
-            `select has_marketing_consent as consent from review_request_order
+          // The merchant can edit the policy and the host can replace order lines while the
+          // sender claims the message. Compare only the lines in this invitation (at most seven).
+          const { rows } = await db.query<{ consent: boolean; current: boolean }>(
+            `select has_marketing_consent as consent,
+                    cancelled_at is null and not is_test_order
+                    and items @> $5::jsonb
+                    and (select version from request_policy where tenant_id=$1
+                         order by version desc limit 1) is not distinct from $6::int
+                    and not exists (select 1 from request where tenant_id=$1 and order_id=$2
+                                    and step='first' and state='submitted') as current
+             from review_request_order
              where tenant_id=$1 and order_id=$2 and revoked_at is null
                and customer_id is not distinct from $3 and email_hmac=$4
              for update`,
-            [tenantId, orderId, customerId, emailHmac],
+            [
+              tenantId,
+              orderId,
+              customerId,
+              emailHmac,
+              JSON.stringify(invitation.items),
+              invitation.policyVersion,
+            ],
           );
           if (!rows[0]) return { reason: "unsubscribe" } as const;
-          if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
+          if (invitation.requiresConsent && !rows[0].consent)
+            return { reason: "missing_consent" } as const;
+          if (!rows[0].current) return { reason: "paused" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
           if (await isSuppressedInDb(db, tenantId, suppressionHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
