@@ -112,6 +112,27 @@ describe("forms chunk loader", () => {
     expect(await second).toBe("used");
   });
 
+  it("releases all waiters on timeout and removes both stalled and incompatible scripts", async () => {
+    const { withForms } = await loaderWith(scriptAt(STOREFRONT));
+    vi.useFakeTimers();
+    try {
+      const one = open(withForms);
+      const two = open(withForms);
+      const remove = vi.spyOn(appended[0]!, "remove");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await Promise.all([one, two])).toEqual(["failed", "failed"]);
+      expect(remove).toHaveBeenCalledOnce();
+      const retry = open(withForms);
+      const clean = vi.spyOn(appended[1]!, "remove");
+      appended[1]!.dispatchEvent(new Event("load"));
+      expect(await retry).toBe("failed");
+      expect(clean).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares one in-flight script between different forms", async () => {
     const { withForms } = await loaderWith(scriptAt(STOREFRONT));
     const ask = vi.fn();

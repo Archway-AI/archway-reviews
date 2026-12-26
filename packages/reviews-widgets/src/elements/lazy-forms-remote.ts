@@ -36,15 +36,13 @@ function load(): Promise<void> {
     const script = document.createElement("script");
     script.src = src;
     script.async = true;
-    script.addEventListener("load", () => resolve(), { once: true });
-    script.addEventListener(
-      "error",
-      () => {
-        script.remove();
-        resolve();
-      },
-      { once: true },
-    );
+    const finish = () => {
+      clearTimeout(timeout);
+      script.remove();
+      resolve();
+    };
+    const timeout = setTimeout(finish, 15_000);
+    script.onload = script.onerror = finish;
     document.head.append(script);
   }).finally(() => {
     pending = null;

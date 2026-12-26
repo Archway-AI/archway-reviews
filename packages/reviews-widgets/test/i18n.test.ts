@@ -19,6 +19,16 @@ const FR = {
   helpful: "Utile ?",
   report: "Signaler",
   report_load_error: "Impossible de charger le formulaire de signalement. Réessayez.",
+  report_prompt: "Pourquoi signalez-vous cet avis ?",
+  report_submit: "Envoyer le signalement",
+  report_group: "Signaler un avis",
+  report_sent: "Merci. Nous examinerons cet avis.",
+  report_error: "Échec de l’envoi. Réessayez.",
+  report_spam: "Spam ou publicité",
+  report_abusive: "Contenu injurieux ou offensant",
+  report_personal_info: "Divulgation de données personnelles",
+  report_fake: "Avis faux ou trompeur",
+  report_unrelated: "Sans rapport avec ce produit ou cette boutique",
   show_original: "Voir l'original",
   translate: "Voir la traduction",
   ai_topics: "Sujets suggérés par l'IA :",
@@ -158,6 +168,31 @@ describe("t()", () => {
 });
 
 describe("translated storefront chrome", () => {
+  it("localizes report reasons, ARIA, failure and success without translating the submitted key", async () => {
+    dictionary(JSON.stringify(FR));
+    const { openReport } = await import("../src/elements/report.ts");
+    const wrap = document.createElement("div");
+    const reasons: string[] = [];
+    openReport(wrap, async (reason) => {
+      reasons.push(reason);
+      if (reasons.length === 1) throw new Error("offline");
+    });
+    const select = wrap.querySelector("select")!;
+    expect(select.getAttribute("aria-label")).toBe(FR.report_prompt);
+    expect(wrap.querySelector('[role="group"]')?.getAttribute("aria-label")).toBe(FR.report_group);
+    select.value = "personal_info";
+    expect(select.selectedOptions[0]?.textContent).toBe(FR.report_personal_info);
+    const submit = wrap.querySelector("button")!;
+    expect(submit.textContent).toBe(FR.report_submit);
+    submit.click();
+    await wait();
+    expect(wrap.querySelector('[role="alert"]')?.textContent).toBe(FR.report_error);
+    submit.click();
+    await wait();
+    expect(wrap.textContent).toBe(FR.report_sent);
+    expect(reasons).toEqual(["personal_info", "personal_info"]);
+  });
+
   it("renders French chrome from the dictionary", async () => {
     dictionary(JSON.stringify(FR));
     setup([review("r1"), review("r2", { verifiedBuyer: false })]);

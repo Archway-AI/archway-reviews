@@ -196,6 +196,12 @@ try {
     await page.keyboard.press("Enter");
     const reason = page.locator(".ar-report select");
     await reason.waitFor();
+    assert.equal(await reason.getAttribute("aria-label"), words.report_prompt);
+    assert.equal(
+      await reason.locator('[value="personal_info"]').textContent(),
+      words.report_personal_info,
+    );
+    assert.equal(await page.locator('[part="report-submit"]').textContent(), words.report_submit);
     assert.equal(await reason.evaluate((el) => el.matches(":focus")), true);
     assert.equal(forms, 2);
     assert.deepEqual(errors, []);

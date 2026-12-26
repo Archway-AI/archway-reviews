@@ -82,13 +82,13 @@ export const MEDIA_LIMITS = {
 } as const;
 
 /** Abuse report reasons, exactly as the API accepts them. */
-export const REPORT_REASONS: readonly (readonly [string, string])[] = [
+export const REPORT_REASONS = [
   ["spam", "Spam or advertising"],
   ["abusive", "Abusive or offensive"],
   ["personal_info", "Shares personal information"],
   ["fake", "Fake or misleading"],
   ["unrelated", "Not about this product or store"],
-];
+] as const;
 
 /**
  * True when the API will run this search: 2 to 100 characters after trimming, with at least one
