@@ -6,7 +6,7 @@ use row::Row;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -14,7 +14,21 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Stars = [i64; 5];
-type Observations = HashMap<String, Observation>;
+type Observations = HashMap<String, Subject>;
+
+struct Subject {
+    observation: Observation,
+    expected: bool,
+}
+
+impl Subject {
+    fn new(observation: Observation) -> Self {
+        Self {
+            observation,
+            expected: false,
+        }
+    }
+}
 
 enum Observation {
     Source(Stars),
@@ -123,33 +137,68 @@ fn read_parts(
 fn observe_candidate(rows: &mut Observations, key: String, counts: Stars) -> Option<()> {
     match rows.entry(key) {
         Entry::Vacant(entry) => {
-            entry.insert(Observation::Candidate);
+            entry.insert(Subject::new(Observation::Candidate));
         }
         Entry::Occupied(mut entry) => {
-            let Observation::Source(original) = entry.get() else {
+            let Observation::Source(original) = &entry.get().observation else {
                 return None;
             };
             let delta = std::array::from_fn(|i| counts[i] - original[i]);
-            entry.insert(Observation::Compared(delta));
+            entry.get_mut().observation = Observation::Compared(delta);
         }
     }
     Some(())
 }
 
+// The observed union is complete before the catalog is opened. Keep only
+// inventory-only keys separately, since those are needed in the report.
+fn check_inventory(
+    rows: &mut Observations,
+    paths: &[PathBuf],
+    digests: Option<&[String]>,
+) -> Option<Inventory> {
+    let mut subjects = 0;
+    let mut missing_from_both = Vec::new();
+    read_parts(paths, digests, |row| {
+        subjects += 1;
+        if subjects > 300_000 || row.stars.is_some() {
+            return None;
+        }
+        if let Some(subject) = rows.get_mut(&row.key) {
+            if subject.expected {
+                return None;
+            }
+            subject.expected = true;
+        } else {
+            missing_from_both.push(row.key);
+        }
+        Some(true)
+    })?;
+    missing_from_both.sort_unstable();
+    if missing_from_both.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    Some(Inventory {
+        subjects,
+        missing_from_both,
+        unexpected: Vec::new(),
+    })
+}
+
 fn compare(
     rows: Observations,
-    mut expected: Option<HashSet<String>>,
+    mut inventory: Option<Inventory>,
     receipt_sha256: Option<String>,
 ) -> Report {
     let subjects = rows.len();
     let mut differences = Vec::new();
-    let mut unexpected = Vec::new();
-    let inventory_count = expected.as_ref().map_or(0, HashSet::len);
     for (subject, state) in rows {
-        if expected.as_mut().is_some_and(|keys| !keys.remove(&subject)) {
-            unexpected.push(subject.clone());
+        if let Some(catalog) = &mut inventory
+            && !state.expected
+        {
+            catalog.unexpected.push(subject.clone());
         }
-        let (reason, by_star) = match state {
+        let (reason, by_star) = match state.observation {
             Observation::Source(_) => ("missing_in_candidate", None),
             Observation::Candidate => ("only_in_candidate", None),
             Observation::Compared([0, 0, 0, 0, 0]) => continue,
@@ -162,16 +211,9 @@ fn compare(
         });
     }
     differences.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
-    let inventory = expected.map(|missing| {
-        let mut missing_from_both: Vec<_> = missing.into_iter().collect();
-        missing_from_both.sort_unstable();
-        unexpected.sort_unstable();
-        Inventory {
-            subjects: inventory_count,
-            missing_from_both,
-            unexpected,
-        }
-    });
+    if let Some(catalog) = &mut inventory {
+        catalog.unexpected.sort_unstable();
+    }
     let matched = differences.is_empty()
         && inventory
             .as_ref()
@@ -219,7 +261,7 @@ fn run() -> Option<bool> {
             Some(
                 rows.len() < 300_000
                     && rows
-                        .insert(row.key, Observation::Source(row.stars?))
+                        .insert(row.key, Subject::new(Observation::Source(row.stars?)))
                         .is_none(),
             )
         },
@@ -237,15 +279,13 @@ fn run() -> Option<bool> {
         },
     )?;
     let inventory = if let Some(path) = catalog {
-        let mut keys = HashSet::new();
-        read_parts(
+        Some(check_inventory(
+            &mut rows,
             &[path],
             approval
                 .as_ref()
                 .map(|r| std::slice::from_ref(&r.inventory)),
-            |row| Some(keys.len() < 300_000 && row.stars.is_none() && keys.insert(row.key)),
-        )?;
-        Some(keys)
+        )?)
     } else {
         None
     };
@@ -287,8 +327,14 @@ mod tests {
     #[test]
     fn reports_each_bucket_even_when_totals_and_mean_agree() {
         let mut rows = Observations::from([
-            ("product/one".into(), Observation::Source([0, 2, 0, 2, 0])),
-            ("store/site".into(), Observation::Source([0; 5])),
+            (
+                "product/one".into(),
+                Subject::new(Observation::Source([0, 2, 0, 2, 0])),
+            ),
+            (
+                "store/site".into(),
+                Subject::new(Observation::Source([0; 5])),
+            ),
         ]);
         observe_candidate(&mut rows, "product/one".into(), [1, 0, 2, 0, 1]).unwrap();
         observe_candidate(&mut rows, "group/one".into(), [0; 5]).unwrap();

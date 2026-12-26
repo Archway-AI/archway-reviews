@@ -80,6 +80,19 @@ it("compares disjoint parts by scope even when partitioning differs", () => {
     inventory: { missingFromBoth: ["store/site"], unexpected: ["group/42", "product/42"] },
   });
 });
+it("rejects repeated catalog entries whether observed on both, one or neither side", () => {
+  const absent = { scope: "store", id: "site" };
+  for (const [left, right, repeated] of [
+    [a, a, list[0]],
+    [a, b, list[0]],
+    [a, b, list[1]],
+    [a, a, absent],
+  ] as const) {
+    const duplicate = file("repeat", [repeated, { scope: "store", id: "other" }, repeated]);
+    compare([left, right, "--inventory", duplicate], 2);
+  }
+});
+
 it("rejects invalid inventory, overlap and incomplete arguments before printing any result", () => {
   const bad = file("duplicate", [list[0], list[0]]);
   for (const args of [
