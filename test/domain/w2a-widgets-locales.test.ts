@@ -17,6 +17,7 @@ import {
   renderStarBadgeHtml,
   resolveWidgetLocale,
   widgetDirection,
+  widgetTrustLabels,
   type PluralForms,
   type WidgetLocale,
   type WidgetReviewItem,
@@ -231,7 +232,45 @@ describe("plurals and numbers", () => {
   });
 });
 
-describe("English output is unchanged", () => {
+describe("trust labels for signed and imported reviews", () => {
+  it.each(WIDGET_LOCALES)(
+    "%s shows independent, localized explanations and specific disclosures",
+    (locale) => {
+      const labels = widgetTrustLabels(locale);
+      const sample = review({
+        insiderLabel: WIDGET_STRINGS.en.employee,
+        incentiveDisclosed: false,
+        incentiveDisclosure: WIDGET_STRINGS.en.sample,
+      });
+      const html = renderReviewListHtml([sample], { locale });
+      const text = html.split("<summary>")[1]!.split("</summary>")[0]!;
+      for (const label of [labels.verified_buyer, labels.employee, labels.sample])
+        expect(text).toContain(label);
+      for (const note of [labels.note_verified, labels.note_insider, labels.note_incentive])
+        expect(html).toContain(note);
+      const hidden = renderReviewListHtml([sample], { locale, showVerifiedBadge: false });
+      expect(hidden).not.toContain("archway-badge-verified");
+      expect(hidden).not.toContain(labels.note_verified);
+      expect(hidden).toContain(labels.note_incentive);
+      expect(hidden).toContain(labels.note_insider);
+      const custom = renderReviewListHtml(
+        [review({ insiderLabel: "<i>Partner</i>", incentiveDisclosure: "<i>Gift</i>" })],
+        { locale },
+      );
+      expect(custom).toContain("&lt;i&gt;Gift&lt;/i&gt;");
+      expect(custom).toContain("&lt;i&gt;Partner&lt;/i&gt;");
+    },
+  );
+  it("leaves an unlabelled review without an empty disclosure control", () => {
+    expect(
+      renderReviewListHtml([
+        review({ verifiedBuyer: false, insiderLabel: null, incentiveDisclosed: false }),
+      ]),
+    ).not.toContain("<details");
+  });
+});
+
+describe("English output and fallback", () => {
   const summary = { count: 2, average: 4.5, histogram: { "1": 0, "2": 0, "3": 0, "4": 1, "5": 1 } };
 
   it("renders today's exact badge, list and disclosure markup with no locale or en", () => {
@@ -269,13 +308,13 @@ describe("English output is unchanged", () => {
       ),
     ).toBe(true);
     expect(none).toContain(
-      '<li class="archway-disclosure-verified"><strong>Verified Buyer</strong>: the reviewer bought this item from this store.</li>',
+      '<li class="archway-disclosure-verified"><strong>Verified Buyer</strong>: A purchase is linked to this review.</li>',
     );
     expect(none).toContain(
       '<li class="archway-disclosure-insider"><strong>Material connection</strong>: labelled reviews come from employees or others connected to the brand (FTC 16 CFR 465).</li>',
     );
     expect(none).toContain(
-      '<li class="archway-disclosure-incentive"><strong>Incentivized Review</strong>: the reviewer received an incentive that did not depend on their rating.</li>',
+      '<li class="archway-disclosure-incentive"><strong>Incentivized Review</strong>: A reward was offered for this review.</li>',
     );
     expect(none).toContain('data-next-cursor="c1">Load more reviews</button>');
     const ai = renderAiSummaryHtml({
@@ -333,6 +372,59 @@ describe("localized rendering", () => {
     expect(ar).toContain(WIDGET_STRINGS.ar.loadMoreReviews);
     expect(ar).not.toContain("Verified Buyer");
     expect(section("he")).toContain(WIDGET_STRINGS.he.incentivizedReview);
+  });
+
+  it.each(["ar", "he"])("lets buyer text set its own direction in %s", (locale) => {
+    expect(section(locale)).toContain('<h3 dir="auto">Great</h3><p dir="auto">Works well.</p>');
+    const translated = renderReviewListHtml(
+      [
+        review({
+          isTranslated: true,
+          translatedTo: locale,
+          translatedFrom: "en",
+          originalBody: "Original.",
+        }),
+      ],
+      { locale },
+    );
+    expect(translated).toContain(
+      `<h3 lang="${locale}" dir="rtl">Great</h3><p lang="${locale}" dir="rtl">Works well.</p>`,
+    );
+    expect(translated).toContain('<div lang="en" dir="ltr"><p>Original.</p></div>');
+    expect(translated).not.toContain('dir="auto"');
+    const toEnglish = renderReviewListHtml(
+      [
+        review({
+          isTranslated: true,
+          translatedTo: "en-US",
+          translatedFrom: locale,
+          originalBody: "מקור.",
+        }),
+      ],
+      { locale },
+    );
+    expect(toEnglish).toContain('<p lang="en-US" dir="ltr">Works well.</p>');
+    expect(toEnglish).toContain(`<div lang="${locale}" dir="rtl">`);
+  });
+
+  it.each(["fa", "ur-PK"])("isolates %s originals from the widget language", (translatedFrom) => {
+    for (const locale of ["en", "ar", "he"]) {
+      const html = renderReviewListHtml(
+        [
+          review({
+            isTranslated: true,
+            translatedTo: locale,
+            translatedFrom,
+            originalTitle: "A tall hat.",
+            originalBody: "کلاه خوبی است.",
+          }),
+        ],
+        { locale },
+      );
+      expect(html).toContain(
+        `<div lang="${translatedFrom}"><h3 dir="auto">A tall hat.</h3><p dir="auto">کلاه خوبی است.</p></div>`,
+      );
+    }
   });
 
   it.each(NON_ENGLISH)("%s renders no English chrome in the section", (locale) => {

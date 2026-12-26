@@ -20,6 +20,8 @@ const PLURAL_PATHS = new Set([
 /** Every message in a dictionary as `[path, variant strings]`; a plain string has one variant. */
 function messages(value: unknown, path = ""): [string, string[]][] {
   if (typeof value === "string") return [[path, [value]]];
+  // Time cues vary in number across languages. Validate every term as a variant of one key.
+  if (Array.isArray(value) && path === "client.writing.durationTerms") return [[path, value]];
   if (Array.isArray(value)) return value.flatMap((v, i) => messages(v, `${path}[${i}]`));
   if (typeof value !== "object" || value === null) return [[path, []]];
   if (PLURAL_PATHS.has(path)) return [[path, Object.values(value as Record<string, string>)]];
@@ -59,6 +61,17 @@ describe.each([
       }
     },
   );
+});
+
+it.each(SUPPORTED_LOCALES)("%s provides distinct, usable time cues", (locale) => {
+  const terms = FORM_STRINGS[locale].client.writing.durationTerms;
+  expect(terms.length).toBeGreaterThan(0);
+  expect(new Set(terms).size).toBe(terms.length);
+  for (const term of terms) {
+    expect(term.trim()).not.toBe("");
+    expect(placeholders(term)).toBe("");
+    expect(term.toLocaleLowerCase(locale)).toBe(term);
+  }
 });
 
 describe("form plural messages", () => {

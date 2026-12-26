@@ -33,7 +33,9 @@ export interface QuestionDraft {
   readonly helpText: string;
   readonly required: boolean;
   readonly enabled: boolean;
-  readonly scope: "store" | "products";
+  readonly scope: CustomQuestion["scope"];
+  readonly variantProductId: string;
+  readonly variantIds: string;
   readonly productIds: string;
   readonly lowLabel: string;
   readonly midLabel: string;
@@ -53,6 +55,8 @@ export function blankDraft(kind: CustomQuestionKind = "scale_1_5", enabled = tru
     enabled,
     scope: "store",
     productIds: "",
+    variantProductId: "",
+    variantIds: "",
     lowLabel: "",
     midLabel: "",
     highLabel: "",
@@ -136,6 +140,8 @@ export function draftFromQuestion(question: CustomQuestion): QuestionDraft {
     required: question.required,
     scope: question.scope,
     productIds: question.productIds.join("\n"),
+    variantProductId: question.variantProductId ?? "",
+    variantIds: question.variantIds?.join("\n") ?? "",
   };
   switch (question.kind) {
     case "scale_1_5":
@@ -186,6 +192,12 @@ function commonFields(draft: QuestionDraft) {
     enabled: draft.enabled,
     scope: draft.scope,
     productIds: draft.scope === "products" ? parseProductIds(draft.productIds) : [],
+    ...(draft.scope === "variants"
+      ? {
+          variantProductId: draft.variantProductId.trim(),
+          variantIds: parseProductIds(draft.variantIds),
+        }
+      : {}),
   };
 }
 
@@ -257,6 +269,8 @@ const FIELD_NAMES: Readonly<Record<string, string>> = {
   highLabel: "High end",
   scope: "Where it shows",
   productIds: "Product IDs",
+  variantProductId: "Product ID",
+  variantIds: "Variant IDs",
   required: "Required",
   enabled: "On",
   sortOrder: "Order",
@@ -278,6 +292,10 @@ const ISSUE_COPY: Readonly<Record<string, string>> = {
   out_of_range: "This number is out of range.",
   too_many_product_ids: "Use at most 500 products.",
   duplicate_product_id: "A product is listed more than once.",
+  too_many_variant_ids: "Use at most 500 variants.",
+  duplicate_variant_id: "A variant is listed more than once.",
+  invalid_target_id:
+    "Use 1 to 128 letters, digits, underscores, colons, periods, slashes or hyphens.",
   forbidden_signal:
     "Questions can't mention ratings, stars, sentiment, returns, refunds, tickets or satisfaction.",
   email_not_allowed: "Remove the email address.",
@@ -723,7 +741,7 @@ export function QuestionEditor(props: {
           ) : null}
           <Field
             label="Where it shows"
-            hint="Ask on every product, or only on the products you list."
+            hint="Choose all products, selected products or specific variants of one product."
             error={fieldError(failure, "scope")}
           >
             {(id) => (
@@ -731,13 +749,47 @@ export function QuestionEditor(props: {
                 id={id}
                 className={inputClass}
                 value={draft.scope}
-                onChange={(event) => set({ scope: event.target.value as "store" | "products" })}
+                onChange={(event) => set({ scope: event.target.value as QuestionDraft["scope"] })}
               >
                 <option value="store">Every product</option>
                 <option value="products">Only these products</option>
+                <option value="variants">Only these purchased variants</option>
               </select>
             )}
           </Field>
+          {draft.scope === "variants" ? (
+            <>
+              <Field
+                label="Product ID"
+                hint="Use the product ID from your store."
+                error={fieldError(failure, "variantProductId")}
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className={`${inputClass} font-mono text-xs`}
+                    value={draft.variantProductId}
+                    onChange={(event) => set({ variantProductId: event.target.value })}
+                  />
+                )}
+              </Field>
+              <Field
+                label="Variant IDs"
+                hint="List up to 500 IDs, separated by commas or line breaks. Buyers see this question through their review link only when the order identifies one variant of this product."
+                error={fieldError(failure, "variantIds")}
+              >
+                {(id) => (
+                  <textarea
+                    id={id}
+                    rows={4}
+                    className={`${inputClass} font-mono text-xs`}
+                    value={draft.variantIds}
+                    onChange={(event) => set({ variantIds: event.target.value })}
+                  />
+                )}
+              </Field>
+            </>
+          ) : null}
           {draft.scope === "products" ? (
             <Field
               label="Product IDs"
@@ -792,6 +844,10 @@ export function QuestionEditor(props: {
 
 function describeScope(question: CustomQuestion): string {
   if (question.scope === "store") return "Every product";
+  if (question.scope === "variants") {
+    const count = question.variantIds.length;
+    return count === 1 ? "1 purchased variant" : `${count} purchased variants`;
+  }
   const count = question.productIds.length;
   return count === 1 ? "1 product" : `${count} products`;
 }

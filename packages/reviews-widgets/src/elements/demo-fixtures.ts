@@ -236,6 +236,7 @@ function review(
     id: `${key}-${counter}`,
     subjectKind: key === "store" ? "store" : "product",
     productId: product?.id ?? null,
+    ...(key === "serum" ? { variantId: counter % 2 === 1 ? "30ml" : "60ml" } : {}),
     productTitle: product?.title ?? null,
     productUrl: product?.url ?? null,
     rating,

@@ -16,8 +16,25 @@ const FR = {
   write_review: "Rédiger un avis",
   ask_question: "Poser une question",
   verified_buyer: "Acheteur vérifié",
+  note_verified: "Cet avis est lié à un achat.",
+  note_insider: "La personne qui a rédigé cet avis a un lien avec la marque.",
+  note_incentive: "Une contrepartie a été proposée pour cet avis.",
+  employee: "Personnel de la marque",
+  affiliate: "Personne affiliée à la marque",
+  sample: "Produit gratuit reçu en échange d’un avis honnête",
   helpful: "Utile ?",
   report: "Signaler",
+  report_load_error: "Impossible de charger le formulaire de signalement. Réessayez.",
+  report_prompt: "Pourquoi signalez-vous cet avis ?",
+  report_submit: "Envoyer le signalement",
+  report_group: "Signaler un avis",
+  report_sent: "Merci. Nous examinerons cet avis.",
+  report_error: "Échec de l’envoi. Réessayez.",
+  report_spam: "Spam ou publicité",
+  report_abusive: "Contenu injurieux ou offensant",
+  report_personal_info: "Divulgation de données personnelles",
+  report_fake: "Avis faux ou trompeur",
+  report_unrelated: "Sans rapport avec ce produit ou cette boutique",
   show_original: "Voir l'original",
   translate: "Voir la traduction",
   ai_topics: "Sujets suggérés par l'IA :",
@@ -26,6 +43,13 @@ const FR = {
   search_placeholder: "Rechercher dans les avis",
   with_media: "Avec photos et vidéos",
   verified_only: "Acheteurs vérifiés",
+  all_variants: "Toutes les variantes",
+  all: "Tous",
+  clear_filters: "Effacer les filtres",
+  no_matches: "Aucun avis ne correspond à ces filtres.",
+  attribute_limit: "Sélectionnez jusqu’à six caractéristiques.",
+  remove_filter: "Supprimer le filtre {name}",
+  filter_by: "Filtrer par {name}",
   free_product: "Avis incité",
   store_response: "Réponse de la boutique",
   no_reviews: "Aucun avis pour le moment",
@@ -144,12 +168,72 @@ describe("t()", () => {
     expect(({} as Record<string, unknown>).reviews).toBeUndefined();
   });
 
-  it("has exactly the 18 keys the theme app embed writes", () => {
+  it("has exactly the keys the theme app embed writes", () => {
     expect(I18N_KEYS.toSorted()).toEqual(Object.keys(FR).toSorted());
   });
 });
 
 describe("translated storefront chrome", () => {
+  it("explains only visible disclosures and preserves custom labels as text", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([
+      review("yes", {
+        rating: 1,
+        insiderLabel: "Employee of this brand",
+        incentiveDisclosed: true,
+      }),
+      review("sample", {
+        verifiedBuyer: false,
+        insiderLabel: "Affiliated with this brand",
+        incentiveDisclosure: "Received free product in exchange for an honest review",
+      }),
+      review("custom", { verifiedBuyer: false, incentiveDisclosure: "<b>Gift</b>" }),
+      review("no", { verifiedBuyer: false }),
+    ]);
+    const root = await hub();
+    const details = (id: string) => root.querySelector(`#review-${id} details`);
+    const summary = (id: string) => details(id)?.querySelector("summary")?.textContent;
+    expect(summary("yes")).toContain(FR.verified_buyer);
+    expect(summary("yes")).toContain(FR.employee);
+    expect(summary("yes")).toContain(FR.free_product);
+    expect(Array.from(details("yes")!.querySelectorAll("p"), (p) => p.textContent)).toEqual([
+      FR.note_verified,
+      FR.note_insider,
+      FR.note_incentive,
+    ]);
+    expect(summary("sample")).toContain(FR.affiliate);
+    expect(summary("sample")).toContain(FR.sample);
+    expect(details("sample")?.textContent).not.toContain(FR.note_verified);
+    expect(summary("custom")).toBe("<b>Gift</b>");
+    expect(details("custom")?.querySelector("b")).toBeNull();
+    expect(details("no")).toBeNull();
+  });
+
+  it("localizes report reasons, ARIA, failure and success without translating the submitted key", async () => {
+    dictionary(JSON.stringify(FR));
+    const { openReport } = await import("../src/elements/report.ts");
+    const wrap = document.createElement("div");
+    const reasons: string[] = [];
+    openReport(wrap, async (reason) => {
+      reasons.push(reason);
+      if (reasons.length === 1) throw new Error("offline");
+    });
+    const select = wrap.querySelector("select")!;
+    expect(select.getAttribute("aria-label")).toBe(FR.report_prompt);
+    expect(wrap.querySelector('[role="group"]')?.getAttribute("aria-label")).toBe(FR.report_group);
+    select.value = "personal_info";
+    expect(select.selectedOptions[0]?.textContent).toBe(FR.report_personal_info);
+    const submit = wrap.querySelector("button")!;
+    expect(submit.textContent).toBe(FR.report_submit);
+    submit.click();
+    await wait();
+    expect(wrap.querySelector('[role="alert"]')?.textContent).toBe(FR.report_error);
+    submit.click();
+    await wait();
+    expect(wrap.textContent).toBe(FR.report_sent);
+    expect(reasons).toEqual(["personal_info", "personal_info"]);
+  });
+
   it("renders French chrome from the dictionary", async () => {
     dictionary(JSON.stringify(FR));
     setup([review("r1"), review("r2", { verifiedBuyer: false })]);
@@ -167,6 +251,7 @@ describe("translated storefront chrome", () => {
       "Réponse de la boutique",
       "Avec photos et vidéos",
       "Acheteurs vérifiés",
+      "Tous",
     ]) {
       expect(text).toContain(s);
     }

@@ -33,7 +33,10 @@ export interface ReviewQuery {
   readonly withMedia: boolean;
   readonly verifiedOnly: boolean;
   readonly search: string;
+  readonly variantId?: string;
+  /** The first answer stays on the original API and filter-change contract. */
   readonly attribute: AttributeFilter | null;
+  readonly attributes?: readonly AttributeFilter[];
   /** A W2-B topic slug from the product's topic chips. */
   readonly topic: string | null;
 }
@@ -44,7 +47,9 @@ export const DEFAULT_QUERY: ReviewQuery = {
   withMedia: false,
   verifiedOnly: false,
   search: "",
+  variantId: "",
   attribute: null,
+  attributes: [],
   topic: null,
 };
 

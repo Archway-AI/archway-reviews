@@ -14,6 +14,7 @@ import {
   type AttributionOrderLine,
   type ReviewAttributionOrderInput,
 } from "../domain/attribution.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { isRecord } from "../domain/policy.ts";
 import { removeAttributedOrders } from "../store/attribution.ts";
 import type { Db } from "../store/db.ts";
@@ -80,7 +81,15 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
       raw.product_id !== undefined && raw.product_id !== null ? String(raw.product_id) : "";
     const lineItemId = raw.id !== undefined && raw.id !== null ? String(raw.id) : productId;
     if (!productId) continue;
+    const rawVariant = raw.variant_id;
+    const variantId =
+      typeof rawVariant === "string"
+        ? rawVariant
+        : typeof rawVariant === "number" && Number.isSafeInteger(rawVariant) && rawVariant > 0
+          ? String(rawVariant)
+          : "";
     items.push({
+      ...(isSafeKey(variantId) ? { variantId } : {}),
       lineItemId,
       productId,
       title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",

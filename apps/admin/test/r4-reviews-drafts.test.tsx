@@ -62,6 +62,70 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
     },
   );
 
+  it("turns off public visibility when the operator chooses private email", async () => {
+    const item = await publishedItem();
+    const { container } = show(<ReplyComposer item={item} />, { client: sample });
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    expect(
+      container.querySelector('[aria-label="Show publicly on site"]')?.getAttribute("aria-checked"),
+    ).toBe("false");
+  });
+
+  it("keeps an attempted private message off the storefront after a lost response", async () => {
+    const item = await publishedItem();
+    const postReply = vi
+      .fn<ReviewsAdminClient["postReply"]>()
+      .mockRejectedValue(new Error("lost response"));
+    const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
+    const draft = textareaByLabel(container, "Your reply");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.test",
+    );
+    setValue(draft, "Thanks for contacting us privately.");
+    const send = () => click(byText(container, "button", "Send reply"));
+    send();
+    await settle();
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    click(container.querySelector('[aria-label="Show publicly on site"]')!);
+    setValue(draft, "An updated private response.");
+    expect(container.textContent).toContain("Check delivery");
+    send();
+    await settle();
+    expect(postReply.mock.calls.map(([, input]) => [input.shownOnSite, input.emailed])).toEqual([
+      [false, true],
+      [false, true],
+    ]);
+    setValue(draft, "");
+    expect(container.textContent).not.toContain("Check delivery");
+  });
+
+  it("keeps the command through a lost response until the draft is cleared", async () => {
+    const item = await publishedItem();
+    const postReply = vi
+      .fn<ReviewsAdminClient["postReply"]>()
+      .mockRejectedValue(new Error("offline"));
+    const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
+    const draft = textareaByLabel(container, "Your reply");
+    const send = () => click(byText(container, "button", "Send reply"));
+    setValue(draft, "Thanks.");
+    send();
+    await settle();
+    setValue(draft, "Thanks again.");
+    send();
+    await settle();
+    setValue(draft, "");
+    setValue(draft, "A new reply.");
+    send();
+    await settle();
+    const ids = postReply.mock.calls.map(([, input]) => input.commandId);
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
   it("still drafts when the tenant is verified", async () => {
     const item = await publishedItem();
     const draftAiReply = vi.fn(sample.draftAiReply);
@@ -177,5 +241,80 @@ describe("P2-9 late replies never erase a newer draft", () => {
     gate.resolve(await sample.answerQuestion(question.id, { body: "ignored" }));
     await settle();
     expect(field.value).toBe("");
+  });
+});
+
+describe("Team templates", () => {
+  it("creates a private draft, requires a new recipient, and only sends on explicit action", async () => {
+    const client = createSampleReviewsAdminClient();
+    const postReply = vi.spyOn(client, "postReply");
+    const item = await publishedItem();
+    const { container } = show(<ReplyComposer item={item} />, { client });
+    const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
+    click(button("Open reply templates"));
+    await settle();
+    click(button("New template"));
+    setValue(container.querySelector<HTMLInputElement>('input[maxlength="48"]')!, "Delivery");
+    setValue(textareaByLabel(container, "Template text"), "Thanks for letting us know.");
+    click(container.querySelector('input[type="checkbox"]')!);
+    click(button("Save team template"));
+    await settle();
+    expect(await client.getReplyTemplates()).toMatchObject({
+      version: 1,
+      templates: [{ name: "Delivery", channel: "private" }],
+    });
+    const draft = textareaByLabel(container, "Your reply");
+    setValue(draft, "Unfinished");
+    expect(button("Use draft").disabled).toBe(true);
+    setValue(draft, "");
+    click(button("Use draft"));
+    expect(draft.value).toBe("Thanks for letting us know.");
+    expect(container.textContent).toContain("Private email only.");
+    click(container.querySelector('[aria-label="Show publicly on site"]')!);
+    expect(button("Send reply").disabled).toBe(true);
+    expect(postReply).not.toHaveBeenCalled();
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.org",
+    );
+    click(button("Send reply"));
+    expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      commandId: expect.any(String),
+      body: draft.value,
+      shownOnSite: false,
+      emailed: true,
+      recipientEmail: "buyer@example.org",
+    });
+    await settle();
+    expect(container.querySelector<HTMLInputElement>('input[type="email"]')!.value).toBe("");
+    click(button("Remove template"));
+    click(button("Remove for everyone"));
+    await settle();
+    expect((await client.getReplyTemplates()).templates).toEqual([]);
+  });
+  it("makes public drafts available to a moderator without management controls", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
+      version: 1,
+      canManage: false,
+      templates: [{ name: "Thanks", channel: "public", body: "Thanks for the feedback." }],
+    });
+    const postReply = vi.spyOn(client, "postReply");
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    click(byText(container, "button", "Open reply templates"));
+    await settle();
+    expect(container.textContent).not.toContain("New template");
+    expect(container.textContent).not.toContain("Edit template");
+    click(byText(container, "button", "Use draft"));
+    expect(textareaByLabel(container, "Your reply").value).toBe("Thanks for the feedback.");
+    expect(container.textContent).toContain("Visible publicly on the storefront");
+    expect(postReply).not.toHaveBeenCalled();
+  });
+  it.each(tenants)("does not expose template text while the store is %s", async (_, tenant) => {
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, {
+      client: sample,
+      tenant,
+    });
+    expect(container.textContent).not.toContain("Open reply templates");
   });
 });

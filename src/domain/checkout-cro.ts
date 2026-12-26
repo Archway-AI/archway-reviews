@@ -410,7 +410,7 @@ export function renderCheckoutBlockSpec(params: {
       };
     }
     case "quote_card": {
-      if (!quote) return null;
+      if (!quote?.body.trim()) return null;
       const incentiveDisclosure =
         incentiveDisclosureLabel(quote.incentive) ??
         (quote.incentiveDisclosed ? INCENTIVIZED_REVIEW_LABEL : null);

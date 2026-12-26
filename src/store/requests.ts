@@ -8,6 +8,7 @@ import type { Db } from "./db.ts";
 import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
+  readonly variantId?: string;
   readonly lineItemId: string;
   readonly productId: string;
   readonly title: string;
@@ -1022,16 +1023,17 @@ export async function claimRequestSend(
   );
 }
 
-/** Releases a dedup claim when the sender refused the message, so it never counts as sent. */
+/** Refusal clears the claim and any provisional submission without changing a confirmed send. */
 export async function releaseRequestSendClaim(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
 ): Promise<void> {
-  await db.query("update request set sent_at = null where tenant_id = $1 and id = $2", [
-    tenantId,
-    requestId,
-  ]);
+  await db.query(
+    `update request set sent_at = null, submitted_at = null
+     where tenant_id = $1 and id = $2 and state in ('scheduled', 'waiting_for_trigger', 'not_requested')`,
+    [tenantId, requestId],
+  );
 }
 
 export async function findRequestByOrderStep(
@@ -1059,6 +1061,7 @@ export async function findRequestById(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
+  lock?: "update",
 ): Promise<RequestRow | undefined> {
   const { rows } = await db.query<RequestRow>(
     `select
@@ -1069,7 +1072,7 @@ export async function findRequestById(
        bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
        provider_message_id as "providerMessageId"
      from request
-     where tenant_id = $1 and id = $2`,
+     where tenant_id = $1 and id = $2${lock === "update" ? " for update" : ""}`,
     [tenantId, requestId],
   );
   return rows[0];
@@ -1202,6 +1205,41 @@ export async function markRequestEngagementByMessageId(
   return (rowCount ?? 0) > 0;
 }
 
+/**
+ * Message IDs have a non-unique tenant index. Refuse ambiguity before filtering
+ * on the recipient or prior bounces. Only SES has a unique transport label.
+ * A legacy Resend receipt cannot distinguish direct sends from other adapters.
+ */
+export async function markRequestBounceByMessageId(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  provider: "resend" | "ses_tenant",
+  providerMessageId: string,
+  recipientHash: string,
+  at: Date,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `with matches as (
+       select id from request where tenant_id=$1 and provider_message_id=$2 limit 2
+     )
+     update request r set bounced_at=$5
+     from matches m, mail_send_idempotency s
+     where (select count(*) from matches)=1 and r.id=m.id
+       and r.tenant_id=$1 and r.provider_message_id=$2 and r.bounced_at is null
+       and r.sent_at is not null and r.email_hmac is not null
+       and s.tenant_id=r.tenant_id
+       and s.scoped_key=r.tenant_id::text || ':reviews:' || r.id::text || ':' || r.step::text
+       and s.record @> '{"state":"completed","result":{"ok":true,"status":"sent"}}'
+       and s.record->>'workspaceId'=r.tenant_id::text
+       and s.record->>'recipientEmailHmac'=$4
+       and s.record->>'provider'=$3 and s.record#>>'{result,provider}'=$3
+       and s.record#>>'{result,providerMessageId}'=$2
+       and ($3='ses_tenant' or s.record#>>'{result,invitationAdapter}'=$3)`,
+    [tenantId, providerMessageId, provider, recipientHash, at],
+  );
+  return rowCount === 1;
+}
+
 export async function listRequestsForOrder(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -1239,6 +1277,23 @@ export async function hasRecentSentRequest(
        and sent_at >= $3
      limit 1`,
     [tenantId, emailHmac, since, excludeOrderId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** A signed-link review can cover any product on this order, including one beyond the invitation cap. */
+export async function hasOrderReviewForInvitation(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  productIds: readonly string[],
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+       and product_id is not null
+       and (verification_method='signed_link' or product_id = any($3::text[]))
+     limit 1`,
+    [tenantId, orderId, productIds],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -1396,9 +1451,11 @@ export async function findReviewByOrderAndProduct(
   tenantId: string,
   orderId: string,
   productId: string,
-): Promise<{ readonly id: string; readonly state: string } | undefined> {
-  const { rows } = await db.query<{ id: string; state: string }>(
-    `select id, state from review
+): Promise<
+  { readonly id: string; readonly state: string; readonly variantId: string | null } | undefined
+> {
+  const { rows } = await db.query<{ id: string; state: string; variantId: string | null }>(
+    `select id, state, variant_id as "variantId" from review
      where tenant_id = $1 and order_id = $2 and product_id = $3 and state <> 'erased'
      order by created_at asc
      limit 1`,
@@ -1412,17 +1469,27 @@ export async function findReviewsByOrderAndProducts(
   tenantId: string,
   orderId: string,
   productIds: readonly string[],
-): Promise<ReadonlyMap<string, { readonly id: string; readonly state: string }>> {
+): Promise<
+  ReadonlyMap<
+    string,
+    { readonly id: string; readonly state: string; readonly variantId: string | null }
+  >
+> {
   if (productIds.length === 0) return new Map();
   const uniqueIds = [...new Set(productIds)];
-  const { rows } = await db.query<{ productId: string; id: string; state: string }>(
-    `select distinct on (product_id) product_id as "productId", id, state
+  const { rows } = await db.query<{
+    productId: string;
+    id: string;
+    state: string;
+    variantId: string | null;
+  }>(
+    `select distinct on (product_id) product_id as "productId", id, state, variant_id as "variantId"
      from review
      where tenant_id = $1 and order_id = $2 and product_id = any($3::text[]) and state <> 'erased'
      order by product_id, created_at asc`,
     [tenantId, orderId, uniqueIds],
   );
-  return new Map(rows.map((row) => [row.productId, { id: row.id, state: row.state }]));
+  return new Map(rows.map(({ productId, ...review }) => [productId, review]));
 }
 
 export async function countMediaForReview(

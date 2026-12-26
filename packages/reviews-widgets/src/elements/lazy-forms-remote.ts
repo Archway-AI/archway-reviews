@@ -27,51 +27,49 @@ function chunkUrl(): string {
 
 // Read while the main script runs: `currentScript` is null once it has finished.
 const src = chunkUrl();
-let pending: Promise<Forms> | null = null;
+let pending: Promise<void> | null = null;
 
-function isFormsApi(v: unknown): v is Forms {
-  return (
-    v !== null &&
-    typeof v === "object" &&
-    typeof (v as Partial<Forms>).openWriteReview === "function" &&
-    typeof (v as Partial<Forms>).openAskQuestion === "function"
-  );
-}
-
-function load(): Promise<Forms> {
-  if (!src) return Promise.reject(new Error("The forms script has no trusted location"));
-  pending ??= new Promise<Forms>((resolve, reject) => {
-    const fail = () => {
-      pending = null;
-      reject(new Error("The forms could not load"));
-    };
+function load(): Promise<void> {
+  if (!src) return Promise.resolve();
+  // Completion only signals that callers can recheck their own form method.
+  pending ??= new Promise<void>((resolve) => {
     const script = document.createElement("script");
     script.src = src;
     script.async = true;
-    script.addEventListener(
-      "load",
-      () => {
-        const forms = window.ArchwayReviewsForms;
-        if (isFormsApi(forms)) resolve(forms);
-        else fail();
-      },
-      { once: true },
-    );
-    script.addEventListener(
-      "error",
-      () => {
-        script.remove();
-        fail();
-      },
-      { once: true },
-    );
+    const finish = () => {
+      clearTimeout(timeout);
+      script.remove();
+      resolve();
+    };
+    const timeout = setTimeout(finish, 15_000);
+    script.addEventListener("load", finish);
+    script.addEventListener("error", finish);
     document.head.append(script);
+  }).finally(() => {
+    pending = null;
   });
   return pending;
 }
 
-export function withForms(use: (forms: Forms) => void, failed: () => void): void {
-  const ready = window.ArchwayReviewsForms;
-  if (isFormsApi(ready)) use(ready);
-  else load().then(use, failed);
+function hasForm<K extends keyof Forms>(value: unknown, name: K): value is Pick<Forms, K> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as Partial<Forms>)[name] === "function"
+  );
+}
+
+export function withForms<K extends keyof Forms>(
+  name: K,
+  use: (open: Forms[K]) => void,
+  failed: () => void,
+): void {
+  // A cached chunk may still support writing a review while lacking a newer form.
+  const ready = () => {
+    const forms = window.ArchwayReviewsForms;
+    if (!hasForm(forms, name)) return false;
+    use(forms[name]);
+    return true;
+  };
+  if (!ready()) void load().then(() => ready() || failed(), failed);
 }

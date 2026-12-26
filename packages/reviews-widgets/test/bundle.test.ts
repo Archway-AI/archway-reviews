@@ -39,6 +39,8 @@ describe("widgets bundle", () => {
     expect(iife).toContain("archway-reviews-forms.js");
     expect(iife).not.toContain("Your rating (required)");
     expect(iife).not.toContain("Your question (required)");
+    expect(iife).not.toContain("Send report");
+    expect(forms).toContain("Send report");
     expect(forms).toContain("Your rating (required)");
     expect(forms).toContain("Your question (required)");
     expect(forms).toContain("ArchwayReviewsForms");

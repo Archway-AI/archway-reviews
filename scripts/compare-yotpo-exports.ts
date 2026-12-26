@@ -1,0 +1,249 @@
+/** Read-only operator preflight. Inputs are local. No tenant writes or external calls. */
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { explicitImportStatus, normalizeYotpoRecord } from "../src/domain/csv-vendors.ts";
+import { isSafeKey } from "../src/domain/safe-key.ts";
+import { streamCsvRecords } from "../src/domain/streaming-import.ts";
+
+type Bytes = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+const maxRows = 150_000;
+const maxBytes = 128 * 1024 * 1024;
+function requireInput(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new Error(reason);
+}
+function timestamp(text: unknown) {
+  requireInput(
+    typeof text === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(text),
+    "Expected UTC seconds",
+  );
+  const ms = Date.parse(text);
+  requireInput(
+    Number.isFinite(ms) && new Date(ms).toISOString() === text.slice(0, -1) + ".000Z",
+    "Invalid date",
+  );
+  return ms;
+}
+function receipt(value: unknown) {
+  requireInput(
+    value !== null && typeof value === "object" && !Array.isArray(value),
+    "Expected a receipt",
+  );
+  const { store, account, host, rows, from, through, sha256 } = value as Record<string, unknown>;
+  requireInput(
+    typeof store === "string" &&
+      isSafeKey(store) &&
+      typeof account === "string" &&
+      isSafeKey(account) &&
+      (host === "shopify" || host === "commerce"),
+    "Invalid scope",
+  );
+  requireInput(
+    typeof rows === "number" && Number.isSafeInteger(rows) && rows > 0 && rows <= maxRows,
+    "Invalid independent row count",
+  );
+  requireInput(typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256), "Invalid file digest");
+  return { store, account, host, rows, sha256, from: timestamp(from), through: timestamp(through) };
+}
+
+// Unknown flags and contradictions must remain visible even if both exports agree.
+function uncertainVisibility(record: Record<string, string>) {
+  const { published, status, review_status: reviewStatus } = record;
+  if (status && reviewStatus && status.toLowerCase() !== reviewStatus.toLowerCase()) return true;
+  if (!published) return false;
+  const positive = /^(true|t|yes|y|1)$/i.test(published);
+  if (!positive && !/^(false|f|no|n|0)$/i.test(published)) return true;
+  if (!status && !reviewStatus) return false;
+  const supplied = explicitImportStatus(reviewStatus || status);
+  return !supplied || positive !== (supplied === "published");
+}
+
+type Snapshot = ReturnType<typeof receipt>;
+async function* readRows(file: Bytes, expected: Snapshot) {
+  const digest = createHash("sha256");
+  async function* measured() {
+    for await (const chunk of file) {
+      digest.update(chunk);
+      yield chunk;
+    }
+  }
+  let count = 0;
+  let columns: string[] = [];
+  let schema = "";
+  let unsupportedDeletionFields: string[] = [];
+  for await (const { headers, record } of streamCsvRecords(measured(), {
+    strictColumns: true,
+    maxTotalBytes: maxBytes,
+  })) {
+    if (!count) {
+      columns = headers.toSorted();
+      unsupportedDeletionFields = columns.filter((key) =>
+        /^(?:is_?)?(?:deleted|removed)(?:_?at)?$/.test(key),
+      );
+      requireInput(
+        columns.every((name) => name.length <= 128),
+        "Oversized column name",
+      );
+      schema = createHash("sha256").update(JSON.stringify(columns)).digest("hex");
+      requireInput(
+        !columns.includes("") && (columns.includes("review_content") || columns.includes("body")),
+        "Expected review content column",
+      );
+    }
+    count++;
+    requireInput(count <= expected.rows, "Extra rows");
+    const id = record.review_id;
+    requireInput(id && isSafeKey(id), "Expected stable review ID");
+    // The CSV reader recognizes status labels, not canonical tombstone fields.
+    for (const key of unsupportedDeletionFields) {
+      const field = record[key];
+      requireInput(!field || /^(false|no|0)$/i.test(field), "Unsupported deletion field");
+    }
+    const deletionLabel = [record.review_status, record.status].some((s) =>
+      /^(deleted|removed)$/i.test(s ?? ""),
+    );
+    const normalized = normalizeYotpoRecord(record);
+    // Explicit removal rows can have a cleared body and rating.
+    requireInput(
+      normalized || (deletionLabel && !record.review_score && !record.rating),
+      "Unrecognized row",
+    );
+    const unresolved = !!(
+      uncertainVisibility(record) ||
+      normalized?.visibilityUnconfirmed ||
+      normalized?.productConflict ||
+      normalized?.variantConflict
+    );
+    // Manual-review flags are independent of the status the CSV normalizer projects.
+    const published = normalized?.sourceStatus === "published" && !deletionLabel;
+    // Compare every trimmed field, including information the importer cannot carry.
+    const fingerprint = createHash("sha256")
+      .update(schema)
+      .update(JSON.stringify(columns.map((k) => record[k])))
+      .digest("hex");
+    // Do not retain substring views of the decoded CSV or any raw IDs in the index.
+    const key = createHash("sha256").update(id).digest("hex");
+    yield { key, position: count, fingerprint, published, deletionLabel, unresolved };
+  }
+  requireInput(
+    count === expected.rows && digest.digest("hex") === expected.sha256,
+    "File did not match receipt",
+  );
+}
+
+export async function compareYotpoExports(
+  firstReceipt: unknown,
+  first: Bytes,
+  lastReceipt: unknown,
+  last: Bytes,
+) {
+  const a = receipt(firstReceipt);
+  const b = receipt(lastReceipt);
+  requireInput(
+    a.store === b.store && a.account === b.account && a.host === b.host,
+    "Different export scopes",
+  );
+  const overlapHours = (a.through - Math.max(a.from, b.from)) / 3_600_000;
+  requireInput(
+    b.through > a.through && overlapHours >= 24,
+    "Need a later export covering at least the final 24 hours",
+  );
+  const baseline = new Map<string, { position: number; fingerprint: string; published: boolean }>();
+  let unresolvedRows = 0;
+  for await (const row of readRows(first, a)) {
+    requireInput(!baseline.has(row.key), "Repeated review ID");
+    const { position, fingerprint, published } = row;
+    baseline.set(row.key, { position, fingerprint, published });
+    if (row.unresolved) unresolvedRows++;
+  }
+  const seen = new Set<string>();
+  const totals = {
+    onlyInBaseline: 0,
+    onlyInFinal: 0,
+    changed: 0,
+    unchanged: 0,
+    publishedToHeld: 0,
+    heldToPublished: 0,
+    deletionLabels: 0,
+  };
+  const examples: { before: number | null; after: number | null; reason: string }[] = [];
+  function difference(
+    reason: "onlyInBaseline" | "onlyInFinal" | "changed",
+    before: number | null,
+    after: number | null,
+  ) {
+    totals[reason]++;
+    if (examples.length < 25) examples.push({ before, after, reason });
+  }
+  for await (const row of readRows(last, b)) {
+    requireInput(!seen.has(row.key), "Repeated review ID");
+    seen.add(row.key);
+    if (row.unresolved) unresolvedRows++;
+    if (row.deletionLabel) totals.deletionLabels++;
+    const prior = baseline.get(row.key);
+    if (!prior) {
+      difference("onlyInFinal", null, row.position);
+      continue;
+    }
+    baseline.delete(row.key);
+    if (prior.published && !row.published) totals.publishedToHeld++;
+    if (!prior.published && row.published) totals.heldToPublished++;
+    if (prior.fingerprint === row.fingerprint) totals.unchanged++;
+    else difference("changed", prior.position, row.position);
+  }
+  for (const row of baseline.values()) difference("onlyInBaseline", row.position, null);
+  const needsReview = !!(
+    totals.changed ||
+    totals.onlyInFinal ||
+    totals.onlyInBaseline ||
+    totals.deletionLabels ||
+    unresolvedRows
+  );
+  return {
+    scope: "Declared Yotpo CSV windows and normalized source statuses only",
+    coverageVerified: false,
+    overlapHours,
+    baselineRows: a.rows,
+    finalRows: b.rows,
+    ...totals,
+    unresolvedRows,
+    needsReview,
+    examples,
+  };
+}
+
+async function readReceipt(path: string): Promise<unknown> {
+  const meta = await stat(path);
+  requireInput(meta.isFile() && meta.size <= 4096, "Invalid receipt");
+  return JSON.parse(await readFile(path, "utf8"));
+}
+async function* localFile(path: string) {
+  const meta = await stat(path);
+  requireInput(meta.isFile() && meta.size <= maxBytes, "Invalid export");
+  yield* createReadStream(path);
+}
+if (import.meta.main) {
+  const [firstReceipt, first, lastReceipt, last, ...rest] = process.argv.slice(2);
+  if (!firstReceipt || !first || !lastReceipt || !last || rest.length) {
+    console.error(
+      "Usage: node scripts/compare-yotpo-exports.ts first.json first.csv final.json final.csv",
+    );
+    process.exitCode = 2;
+  } else {
+    try {
+      const report = await compareYotpoExports(
+        await readReceipt(firstReceipt),
+        localFile(first),
+        await readReceipt(lastReceipt),
+        localFile(last),
+      );
+      console.log(JSON.stringify(report, null, 2));
+      if (report.needsReview) process.exitCode = 1;
+    } catch {
+      console.error(
+        "Unable to compare. Check receipt scope, UTC overlap, digests, counts, CSV shape and unique review IDs.",
+      );
+      process.exitCode = 2;
+    }
+  }
+}

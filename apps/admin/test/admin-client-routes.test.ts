@@ -84,6 +84,58 @@ function harness(status: number, payload: unknown) {
   return { calls, client: createReviewsAdminClient({ baseUrl: BASE, fetchImpl }) };
 }
 
+it.each(["exportReviewRows", "exportReviewRatings"] as const)(
+  "caps %s before parsing and cancels overlong streams",
+  async (name) => {
+    const limit = 1536 * 1024;
+    const run = (n: number) =>
+      createReviewsAdminClient({
+        baseUrl: BASE,
+        fetchImpl: async () => new Response("[]".padEnd(n)),
+      })[name]();
+    await expect(run(limit)).resolves.toEqual([]);
+    await expect(run(limit + 1)).rejects.toMatchObject({ status: 413 });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("[]"));
+        c.enqueue(new Uint8Array(limit).fill(32));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client[name]()).rejects.toMatchObject({ status: 413 });
+    expect(cancelled).toBe(true);
+  },
+);
+
+it.each(["stalled", "rejected"])(
+  "reports an oversized export even when cancellation is %s",
+  async (mode) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(1536 * 1024 + 1));
+      },
+      cancel() {
+        return mode === "stalled"
+          ? new Promise<void>(() => {})
+          : Promise.reject(new Error("closed upstream"));
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client.exportReviewRows()).rejects.toMatchObject({ status: 413 });
+  },
+  2000,
+);
+
 async function failure(
   run: (c: ReviewsAdminClient) => Promise<unknown>,
   status: number,
@@ -439,6 +491,19 @@ const rows: readonly Row[] = [
     path: "/v1/admin/moderation/items/r",
     respond: moderationItem(ISO),
     result: moderationItem(DATE),
+  },
+  {
+    name: "exportReviewRatings for the full filtered set",
+    run: (c) =>
+      c.exportReviewRatings({
+        buyer: "verified",
+        media: "video",
+        source: "import_yotpo",
+        state: "published",
+      }),
+    method: "GET",
+    path: "/v1/admin/reviews?export=ratings&source=import_yotpo&media=video&buyer=verified&state=published",
+    respond: [{ scope: "product", id: "42", stars: [1, 0, 0, 0, 1] }],
   },
   {
     name: "listDecidedReviews (no options)",
@@ -1121,6 +1186,27 @@ describe("admin client malformed 200 bodies", () => {
 });
 
 const invalid = { status: 200, code: "invalid_response" };
+
+it("accepts only complete variant targets from the question API", async () => {
+  const question = {
+    ...QUESTION,
+    scope: "variants",
+    variantProductId: "boots",
+    variantIds: ["small", "large"],
+  };
+  const { client } = harness(200, wire({ questions: [question] }));
+  await expect(client.listCustomQuestions()).resolves.toEqual([question]);
+  for (const changes of [
+    { variantProductId: undefined },
+    { variantIds: [] },
+    { variantIds: ["a", "a"] },
+    { productIds: ["boots"] },
+    { scope: "store" },
+  ]) {
+    const response = wire({ questions: [{ ...question, ...changes }] });
+    expect(await failure((c) => c.listCustomQuestions(), 200, response)).toMatchObject(invalid);
+  }
+});
 const queueItem = moderationItem(ISO);
 
 describe("W2B attribution summary validation", () => {
@@ -1294,6 +1380,18 @@ describe("R7 P2-05 nested elements Studio reads", () => {
 const EVERY_JSON_CALL = {
   getModerationQueue: (c) => c.getModerationQueue(),
   getModerationItem: (c) => c.getModerationItem("r"),
+  bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
+  getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+  saveReviewFollowUp: (c) =>
+    c.saveReviewFollowUp("rev-d-201", {
+      version: 0,
+      tags: ["fit"],
+      note: "Review with team",
+      escalated: false,
+      assignment: "claim",
+    }),
+  exportReviewRows: (c) => c.exportReviewRows(),
+  exportReviewRatings: (c) => c.exportReviewRatings(),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
   listProducts: (c) => c.listProducts(),
@@ -1346,6 +1444,7 @@ const EVERY_JSON_CALL = {
   moderateReviewMedia: (c) => c.moderateReviewMedia("r", "m", "reject"),
   postReply: (c) => c.postReply("r", { body: "b", shownOnSite: true, emailed: false }),
   editReply: (c) => c.editReply("r", "p", { body: "b" }),
+  getFitEvidence: (c) => c.getFitEvidence("boots"),
   listQaQueue: (c) => c.listQaQueue(),
   moderateQuestion: (c) => c.moderateQuestion("q", "published"),
   answerQuestion: (c) => c.answerQuestion("q", { body: "b" }),
@@ -1409,6 +1508,11 @@ const EVERY_JSON_CALL = {
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
   getAttributionSummary: (c) => c.getAttributionSummary(),
+  getReplyTemplates: (c) => c.getReplyTemplates(),
+  setReplyTemplates: (c) => c.setReplyTemplates({ version: 0, templates: [] }),
+  getReviewViews: (c) => c.getReviewViews(),
+  setReviewViews: (c) => c.setReviewViews({ version: 0, views: [] }),
+  previewImport: (c) => c.previewImport({ format: "judgeme", payload: "body,rating\nGreat,5" }),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
   copyImportPictures: (c) => c.copyImportPictures({ format: "judgeme", payload: "", from: 0 }),
   listImports: (c) => c.listImports(),

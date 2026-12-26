@@ -43,8 +43,13 @@ import {
   allAppsHref,
   type StudioViews,
 } from "../src/studio/StudioApp.tsx";
-import { STUDIO_VIEWS } from "../src/studio/views.ts";
+import { STUDIO_VIEWS as browserViews, viewLoaders } from "../src/studio/views.ts";
+
 import { billingReturnUrl } from "../src/studio/views/settings/BillingPanel.tsx";
+
+// Static markup cannot suspend. Resolve the same modules that the browser loads on demand.
+const STUDIO_VIEWS: Record<StudioRouteId, ComponentType> = { ...browserViews };
+for (const id of STUDIO_ROUTE_IDS) STUDIO_VIEWS[id] = await viewLoaders[id]();
 
 const APP_BRIDGE_HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvZmllbGR3b3Jr";
 const SHOP = "fieldworkgoods.myshopify.com";
@@ -302,6 +307,25 @@ function upstream(response: () => Response = () => Response.json({ items: [] }))
 
 describe("BFF proxy", () => {
   const liveEnv = { REVIEWS_API_URL: "https://api.example.test/base" };
+
+  it.each([
+    ["content-length", "3145728", "upstream_response_too_large"],
+    ["content-type", "text/html", "upstream_unexpected_content_type"],
+  ] as const)(
+    "returns the %s refusal even if upstream cancellation stalls",
+    async (header, value, error) => {
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const h = handler(
+        liveEnv,
+        async () => new Response(new ReadableStream({ cancel }), { headers: { [header]: value } }),
+      );
+      const response = await get(h, "/api/v1/admin/reviews?export=rows");
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({ error });
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+    2000,
+  );
 
   it("forwards only allowlisted headers to allowlisted upstream paths", async () => {
     const fetchImpl = upstream();

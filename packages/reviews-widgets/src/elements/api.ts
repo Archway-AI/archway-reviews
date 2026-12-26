@@ -4,7 +4,7 @@
 //
 // Routes (query and body shapes match the server parsers in src/domain and src/api):
 //   GET  /v1/:pk/products/:id/reviews?sort&rating&withMedia&verifiedOnly&q&attributeKey
-//        &attributeValue&topic&translateTo&limit&cursor
+//        &attributeValue&attribute.<key>&variantId&topic&translateTo&limit&cursor
 //        { reviews, summary, filteredCount, nextCursor, config }
 //   GET  /v1/:pk/reviews?scope=all|store|product&...  same filters but no `q`
 //        { reviews, nextCursor, summary, config }
@@ -82,13 +82,13 @@ export const MEDIA_LIMITS = {
 } as const;
 
 /** Abuse report reasons, exactly as the API accepts them. */
-export const REPORT_REASONS: readonly (readonly [string, string])[] = [
+export const REPORT_REASONS = [
   ["spam", "Spam or advertising"],
   ["abusive", "Abusive or offensive"],
   ["personal_info", "Shares personal information"],
   ["fake", "Fake or misleading"],
   ["unrelated", "Not about this product or store"],
-];
+] as const;
 
 /**
  * True when the API will run this search: 2 to 100 characters after trimming, with at least one
@@ -462,10 +462,12 @@ function querySearch(options: ListOptions): URLSearchParams {
   if (query.verifiedOnly) params.set("verifiedOnly", "true");
   // The API answers 400 to a search it cannot run, so such a search is never sent.
   if (searchable(query.search)) params.set("q", query.search.trim());
+  if (query.variantId) params.set("variantId", query.variantId);
   if (query.attribute) {
     params.set("attributeKey", query.attribute.key);
     params.set("attributeValue", query.attribute.value);
   }
+  for (const { key, value } of query.attributes ?? []) params.append("attribute." + key, value);
   if (query.topic) params.set("topic", query.topic);
   if (translateTo) params.set("translateTo", translateTo);
   return params;

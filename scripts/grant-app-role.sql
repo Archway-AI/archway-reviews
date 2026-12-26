@@ -68,6 +68,8 @@ begin
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
+  -- Attempt identities are immutable until erasure.
+  revoke update on public.collection_command, public.reply_command from reviews_app;
   -- A shopper report and its threshold alert are never rewritten. Erasure deletes them.
   revoke update on public.review_abuse_report, public.review_abuse_alert from reviews_app;
   -- Sampling campaigns and rosters (migration 0044): retention, `customers/redact` and

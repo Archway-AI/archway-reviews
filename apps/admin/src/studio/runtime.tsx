@@ -661,6 +661,18 @@ export function describeError(error: unknown): ErrorCopy {
         title: "This file is still being imported",
         description: "Run the same file again in 15 minutes. It goes on from where it stopped.",
       };
+    if (
+      error.code === "command_conflict" &&
+      error.detail &&
+      typeof error.detail === "object" &&
+      "reason" in error.detail &&
+      error.detail.reason === "reply_already_attempted"
+    )
+      return {
+        title: "This reply was already attempted",
+        description:
+          "Check reply history and delivery before clearing the draft to start a new reply.",
+      };
     if (error.status === 409)
       return {
         title: "This changed since you opened it",
@@ -671,7 +683,7 @@ export function describeError(error: unknown): ErrorCopy {
         title: "Check the highlighted fields",
         description: "Some values were not accepted.",
       };
-    if (error.code === "busy")
+    if (error.status === 503 && error.code === "busy")
       return {
         title: "Another change is still being saved",
         description:

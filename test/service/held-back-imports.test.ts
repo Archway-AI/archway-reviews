@@ -162,6 +162,24 @@ describe("a review that the old app held back", () => {
     });
   });
 
+  it.each([1, 5])(
+    "keeps a pending %i-star Yotpo review offline if Published is false",
+    async (rating) => {
+      const { id } = await w.tenant();
+      const csv = [
+        "Review ID,Product ID,Review Score,Review Content,Review Status,Published",
+        `m1,101,${rating},${LEAKS},pending,false`,
+      ].join("\n");
+      await importer().importYotpoCsv(id, csv);
+      expect(await sweepAfterTwentyDays(id)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(id)).toMatchObject({
+        state: "pending",
+        live: null,
+        waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+      });
+    },
+  );
+
   it("goes back to waiting for a person when a rejection here is undone", async () => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, { status: "rejected" });
@@ -314,7 +332,7 @@ describe("a review that the old app held back", () => {
        from store_rating_summary where tenant_id = $1`,
       [tenantId],
     );
-    expect(rows).toEqual([{ count: 1, verified: 1 }]);
+    expect(rows).toEqual([{ count: 1, verified: 0 }]);
   });
 
   it("imports the old app's spam mark beside a published review whose photo waits", async () => {

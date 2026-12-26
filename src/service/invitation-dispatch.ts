@@ -5,10 +5,12 @@ import type {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import { isTenantInactiveError } from "../domain/errors.ts";
+import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import {
   isSuppressedInDb,
   lockInvitationAddress,
+  type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
@@ -17,16 +19,24 @@ import { lockTenantLifecycle } from "../store/tenants.ts";
 export function invitationDispatch(
   pool: pg.Pool,
   order: ReviewRequestOrderRow,
-  requiresConsent: boolean,
+  invitation: {
+    requiresConsent: boolean;
+    senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
+    policyVersion: number | null;
+    items: readonly OrderLineItemMeta[];
+  },
   senderHash: string,
   provider: MailProviderDispatch,
   store: SendIdempotencyStore,
   suppressionEmailHmacs?: readonly string[],
 ): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
   const { tenantId, orderId, customerId, emailHmac } = order;
-  const suppressionHmacs =
-    suppressionEmailHmacs && suppressionEmailHmacs.length > 0 ? suppressionEmailHmacs : emailHmac;
-  let blocked: "missing_consent" | "unsubscribe" | "paused" | undefined;
+  const recipientEmailHmacs = suppressionEmailHmacs?.length
+    ? suppressionEmailHmacs
+    : emailHmac
+      ? [emailHmac]
+      : [];
+  let blocked: "missing_consent" | "unsubscribe" | "paused" | "already_reviewed" | undefined;
   const withheld = new Error("Invitation withheld before provider dispatch");
 
   return {
@@ -40,19 +50,58 @@ export function invitationDispatch(
           }
           // A consent change updates this order before the receiver acknowledges it.
           // Read suppressions in a fresh statement after waiting for any earlier writer.
-          const { rows } = await db.query<{ consent: boolean }>(
-            `select has_marketing_consent as consent from review_request_order
+          // The merchant can edit the policy and the host can replace order lines while the
+          // sender claims the message. Compare only the lines in this invitation (at most seven).
+          const { rows } = await db.query<{ consent: boolean; current: boolean }>(
+            `select has_marketing_consent as consent,
+                    cancelled_at is null and not is_test_order
+                    and items @> $5::jsonb
+                    and (select version from request_policy where tenant_id=$1
+                         order by version desc limit 1) is not distinct from $6::int as current
+             from review_request_order
              where tenant_id=$1 and order_id=$2 and revoked_at is null
                and customer_id is not distinct from $3 and email_hmac=$4
              for update`,
-            [tenantId, orderId, customerId, emailHmac],
+            [
+              tenantId,
+              orderId,
+              customerId,
+              emailHmac,
+              JSON.stringify(invitation.items),
+              invitation.policyVersion,
+            ],
           );
           if (!rows[0]) return { reason: "unsubscribe" } as const;
-          if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
+          if (invitation.requiresConsent && !rows[0].consent)
+            return { reason: "missing_consent" } as const;
+          if (!rows[0].current) return { reason: "paused" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
-          if (await isSuppressedInDb(db, tenantId, suppressionHmacs, customerId, senderHash)) {
+          if (await isSuppressedInDb(db, tenantId, recipientEmailHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }
+          // Eligibility can be replayed. Recheck after lock waits and the sender claim.
+          // A signed link can collect a review for this order outside the invitation
+          // cap. For other orders only match the buyer and the rendered products.
+          const reviewed = await db.query(
+            `select 1 from request where tenant_id=$1 and order_id=$2
+                and step='first' and state='submitted'
+             union all
+             select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+                and verification_method='signed_link' and product_id is not null
+             union all
+             select 1 from review where tenant_id=$1 and state <> 'erased'
+                and product_id = any($3::text[])
+                and (author_customer_id = $4 or author_email_hmac = any($5::text[]))
+             limit 1`,
+            [
+              tenantId,
+              orderId,
+              invitation.items.map((item) => item.productId),
+              customerId,
+              recipientEmailHmacs,
+            ],
+          );
+          if (reviewed.rows.length) return { reason: "already_reviewed" } as const;
           // Start delivery while holding the row, but release it before waiting for the network.
           const delivery = provider.sendRaw(payload);
           void delivery.catch(() => {}); // A fast rejection may precede COMMIT.
@@ -76,6 +125,15 @@ export function invitationDispatch(
                 await ctx.markDispatchStarted(params);
                 deliveryId = params.deliveryId;
               },
+              recordResult(result, options) {
+                // Resend, Campaigns and Klaviyo share the transport label. The
+                // scheduled policy can differ from the one checked at dispatch.
+                if (result.ok && result.status === "sent" && result.provider === "resend") {
+                  const receipt = { ...result, invitationAdapter: invitation.senderAdapter };
+                  return ctx.recordResult(receipt, options);
+                }
+                return ctx.recordResult(result, options);
+              },
               async markDispatchUnknown() {
                 // sender-port treats every provider exception as ambiguous. Only this local
                 // refusal is conclusive. Preserve its normal recovery for all other failures.
@@ -94,23 +152,17 @@ export function invitationDispatch(
               };
             }
             if (error !== withheld || !blocked || !deliveryId) throw error;
-            // sender-port has no suppress reason for an ended shop. Its paused status is the
-            // request's "paused" exit.
-            const result: SendEmailResult =
-              blocked === "paused"
-                ? {
-                    ok: false,
-                    deliveryId,
-                    provider: provider.provider,
-                    status: "paused_deliverability",
-                  }
-                : {
-                    ok: false,
-                    deliveryId,
-                    provider: provider.provider,
-                    status: "suppressed",
-                    suppressReason: blocked,
-                  };
+            // A product already reviewed is a local refusal, never a recipient suppression.
+            // Keep its reason with the receipt so a replay reports the same request exit.
+            const receipt = { ok: false, deliveryId, provider: provider.provider };
+            let result: SendEmailResult & { requestExitReason?: "already_reviewed" };
+            if (blocked === "already_reviewed") {
+              result = { ...receipt, status: "rejected", requestExitReason: blocked };
+            } else if (blocked === "paused") {
+              result = { ...receipt, status: "paused_deliverability" };
+            } else {
+              result = { ...receipt, status: "suppressed", suppressReason: blocked };
+            }
             await ctx.recordResult(result, {
               countsForDeliverability: false,
               sentRecorded: true,
