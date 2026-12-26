@@ -101,7 +101,7 @@ try {
     const last = 5 - (width < 600 ? 1 : 3);
     const at = (index) =>
       page.waitForFunction(
-        ({ tag: selector, index: target }) => {
+        ({ selector, target }) => {
           const el = document.querySelector(selector);
           const row = el.shadowRoot.querySelector("[part=track]");
           return (
@@ -111,7 +111,7 @@ try {
             ) <= 2
           );
         },
-        { tag, index },
+        { selector: tag, target: index },
       );
     await track.hover();
     await page.mouse.wheel(step, 0);
