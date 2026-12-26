@@ -19,6 +19,7 @@ import {
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
+import { createOptOutImporter } from "./opt-out-import.ts";
 import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
 import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
@@ -254,6 +255,7 @@ export type RequestSender = UnifiedSenderService & {
 export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
   readonly sender: RequestSender;
+  readonly importOptOuts: ReturnType<typeof createOptOutImporter>;
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
   handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
@@ -1567,6 +1569,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   return {
     runner,
     sender,
+    importOptOuts: createOptOutImporter(deps),
 
     async recordOrderCreated(tenantId, input) {
       const now = clock.now();

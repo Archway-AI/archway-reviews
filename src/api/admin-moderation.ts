@@ -326,7 +326,8 @@ export interface AdminModerationHandlerDeps {
   readonly setupStatus?: Pick<SetupStatusService, "setupStatus">;
   readonly analytics?: AnalyticsService;
   readonly clock?: Clock;
-  readonly requests: Pick<RequestService, "healthCard">;
+  readonly requests: Pick<RequestService, "healthCard"> &
+    Partial<Pick<RequestService, "importOptOuts">>;
   readonly replies?: Pick<ReplyService, "postReply" | "editReply">;
   readonly importer?: ImportService;
   readonly importPictures?: ImportPictures;
@@ -359,6 +360,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/analytics?range=30d|90d|12m|all
  *   GET  /v1/admin/imports
  *   POST /v1/admin/imports                                            { format, payload, part? }
+ *   POST /v1/admin/imports/opt-outs                                   { mode, host, shopKey, vendor, rows, planHash? }
  *   POST /v1/admin/imports/pictures                                   { format, payload, from? }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
@@ -760,6 +762,24 @@ export function createAdminModerationHandler(
             ),
           );
         }
+        case "POST imports/opt-outs": {
+          requireLead(auth.actor);
+          if (!deps.requests.importOptOuts) break;
+          if (
+            url.search ||
+            request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
+              "application/json"
+          )
+            throw new ReviewError("invalid_command");
+          return jsonResponse(
+            200,
+            await deps.requests.importOptOuts(
+              auth.tenantId,
+              auth.actor,
+              await readJsonBody(request),
+            ),
+          );
+        }
         case "GET imports/preview": {
           requireLead(auth.actor);
           const key = url.searchParams.get("id");
@@ -847,9 +867,13 @@ export function createAdminModerationHandler(
       }
       return jsonResponse(404, { error: "not_found" });
     } catch (error) {
-      // Only a single decision is atomic. Multipart imports and bulk commands can
-      // already have committed earlier work when a later lock times out.
-      if (route === "POST moderation/items/:id/decide" && isRecord(error) && error.code === "55P03")
+      // A decision and a bounded opt-out batch each use one transaction.
+      // Multipart imports and bulk commands may already have committed earlier work.
+      if (
+        (route === "POST moderation/items/:id/decide" || route === "POST imports/opt-outs") &&
+        isRecord(error) &&
+        error.code === "55P03"
+      )
         return jsonResponse(503, { error: "busy" });
       if (error instanceof BulkReasonRefusal) {
         return jsonResponse(400, { error: error.code, detail: error.detail });

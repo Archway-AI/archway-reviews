@@ -729,6 +729,7 @@ export function createReviewsAppHandler(
       path === "/v1/admin/reply-templates" ||
       path === "/v1/admin/review-views" ||
       path === "/v1/admin/imports/preview" ||
+      path === "/v1/admin/imports/opt-outs" ||
       path === "/v1/admin/imports" ||
       path === "/v1/admin/imports/pictures"
     ) {
