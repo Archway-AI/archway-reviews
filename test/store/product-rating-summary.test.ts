@@ -599,6 +599,36 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
   });
 
+  it("detects an in-range published rating mismatch without exposing another store", async () => {
+    const check = readFileSync(
+      new URL("../../scripts/check-published-ratings.sql", import.meta.url),
+      "utf8",
+    );
+    const tenantId = (await w.tenant()).id;
+    const other = (await w.tenant()).id;
+    const review = await published(tenantId, "drift", 5);
+    const inspect = (id: string) =>
+      withTenantTransaction(app, id, async (db) => (await db.query(check)).rows);
+    expect((await app.query(check)).rows).toEqual([]);
+    expect(await inspect(tenantId)).toEqual([{ published: "1", mismatches: "0" }]);
+    // Model old data whose projection passes the range constraint, then roll back.
+    const client = await app.connect();
+    try {
+      await client.query("begin");
+      await client.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
+      await client.query("update review set published_rating=3 where tenant_id=$1 and id=$2", [
+        tenantId,
+        review,
+      ]);
+      expect((await client.query(check)).rows).toEqual([{ published: "1", mismatches: "1" }]);
+      await client.query("select set_config('app.tenant_id',$1,true)", [other]);
+      expect((await client.query(check)).rows).toEqual([{ published: "0", mismatches: "0" }]);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
   it("follows publish, edit, unpublish, revert, reject and erase exactly", async () => {
     const tenantId = (await w.tenant()).id;
     const product = "lifecycle";
