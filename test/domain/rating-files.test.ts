@@ -1,59 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  readFileSync,
-  appendFileSync,
-  closeSync,
-  mkdtempSync,
-  openSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, closeSync, openSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
+import { fingerprint, ratingFiles } from "../support/rating-files.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "reviews-snapshots-"));
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const { dir, file, compare } = ratingFiles(afterAll);
 const row = { scope: "product", id: "42", stars: [1, 0, 1, 0, 0] };
 const group = { ...row, scope: "group" };
 const list = [
   { scope: "product", id: "42" },
   { scope: "group", id: "42" },
 ];
-function file(name: string, rows: unknown) {
-  const path = join(dir, name);
-  writeFileSync(path, JSON.stringify(rows));
-  return path;
-}
 const a = file("a", [row]);
 const b = file("b", [group]);
 const catalog = file("subjects", list);
-
-function compare(args: string[], code: number) {
-  const result = spawnSync(process.execPath, ["scripts/reconcile-ratings.ts", ...args], {
-    encoding: "utf8",
-    timeout: 10000,
-  });
-  expect(result.status, result.stderr).toBe(code);
-  if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1") {
-    const rust = spawnSync("tools/reviews-ratings/target/release/reviews-ratings", args, {
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    expect(rust.error).toBeUndefined();
-    expect(rust.status).toBe(code);
-    expect(rust.stdout).toBe(result.stdout);
-    expect(rust.stderr).toBe(result.stderr);
-  }
-  if (code === 2) {
-    expect(result.stdout).toBe("");
-    expect(result.stderr).not.toContain(dir);
-  } else {
-    expect(result.stderr).toBe("");
-    return JSON.parse(result.stdout) as unknown;
-  }
-}
 
 it("keeps the old two-file format and catches an omission from both files with an independent inventory", () => {
   expect(compare([a, a], 0)).toEqual({ matched: true, subjects: 1, differences: [] });
@@ -247,8 +207,6 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
   },
   120_000,
 );
-
-const fingerprint = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 function approvedFiles() {
   const all = file("complete", [row, group]);

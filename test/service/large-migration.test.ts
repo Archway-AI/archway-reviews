@@ -1,10 +1,13 @@
 import type pg from "pg";
-import { it, expect } from "vitest";
+import { it, expect, onTestFinished } from "vitest";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import type { RatingSnapshot } from "../../src/domain/migration-reconciliation.ts";
 import { bulkFollowUp } from "../../src/service/bulk-follow-up.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import { readTenantStateWithGeneration, type TenantRow } from "../../src/store/tenants.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { fingerprint, ratingFiles } from "../support/rating-files.ts";
 import { createWorld, lead } from "../support/world.ts";
 
 const vendors = [
@@ -85,6 +88,88 @@ async function reconcile(pool: pg.Pool, tenantId: string, vendor: Vendor, size: 
     [tenantId, vendor.expectedSource, size],
   );
   return rows[0]!;
+}
+
+function checkPinnedExport(
+  vendor: Vendor,
+  tenant: TenantRow,
+  lifecycleGeneration: string,
+  cutoffUnixMs: number,
+  expected: ReadonlyMap<string, number>,
+  snapshot: readonly RatingSnapshot[],
+) {
+  const { file, compare } = ratingFiles(onTestFinished);
+  const subjects = ["1", "2", "3", "4", "5", "6", "7"].map((id) => ({ scope: "product", id }));
+  const reference = subjects.map((subject) => ({
+    ...subject,
+    stars: [1, 2, 3, 4, 5].map((star) => expected.get(subject.id + "/" + star)!),
+  }));
+  const source = file("source", reference);
+  const first = file("inventory-a", subjects.slice(0, 3));
+  const last = file("inventory-b", subjects.slice(3));
+  const candidate = file("published", snapshot);
+  const receipt = {
+    schema: "archway.reviews.rating-files.v2",
+    vendor: vendor.source.replace("_csv", ""),
+    account: "synthetic-" + vendor.source,
+    tenantId: tenant.id,
+    store: tenant.shopKey,
+    host: tenant.host,
+    lifecycleGeneration,
+    cutoffUnixMs,
+    inventory: [fingerprint(first), fingerprint(last)],
+    source: [fingerprint(source)],
+    candidate: [fingerprint(candidate)],
+  };
+  const manifest = file("receipt", receipt);
+  const pin = fingerprint(manifest);
+  const args = [
+    source,
+    candidate,
+    "--inventory",
+    first,
+    "--receipt",
+    manifest,
+    pin,
+    "--inventory-part",
+    last,
+  ];
+  const inventory = { subjects: 7, missingFromBoth: [], unexpected: [] };
+  expect(compare(args, 0)).toEqual({
+    matched: true,
+    subjects: 7,
+    differences: [],
+    inventory,
+    receiptSha256: pin,
+  });
+
+  // Preserve the number of reviews, but move one rating from one to two stars.
+  const changed = snapshot.map((row) => {
+    if (row.id !== "1") return row;
+    const [one, two, ...rest] = row.stars;
+    return { ...row, stars: [one! - 1, two! + 1, ...rest] };
+  });
+  file("published", changed);
+  compare(args, 2);
+  file("receipt", { ...receipt, candidate: [fingerprint(candidate)] });
+  const updated = fingerprint(manifest);
+  expect(compare(args.with(6, updated), 1)).toEqual({
+    matched: false,
+    subjects: 7,
+    differences: [{ subject: "product/1", reason: "rating_delta", byStar: [-1, 1, 0, 0, 0] }],
+    inventory,
+    receiptSha256: updated,
+  });
+  console.info(
+    JSON.stringify({
+      source: vendor.source,
+      host: tenant.host,
+      phase: "pinned-ratings",
+      subjects: snapshot.length,
+      inventoryPages: receipt.inventory.length,
+      nativeCompared: process.env.REVIEWS_TEST_NATIVE_RATINGS === "1",
+    }),
+  );
 }
 
 async function migrationFixture() {
@@ -237,10 +322,11 @@ it
   async (vendor) => {
     const { w, pool, core, svc } = await migrationFixture();
     try {
-      const { id } = await core.createTenant({
+      const tenant = await core.createTenant({
         host: vendor.host,
         shopKey: "synthetic.example.com",
       });
+      const { id } = tenant;
       const expected = new Map<string, number>();
       for (let i = 0; i < 100001; i++) {
         const key = [(i % 7) + 1, (i % 5) + 1].join("/");
@@ -313,6 +399,16 @@ it
         row.stars.forEach((n, i) => exported.set([row.id, i + 1].join("/"), n));
       }
       expect(exported).toEqual(expected);
+      const installation = await readTenantStateWithGeneration(w.pool, id);
+      expect(installation?.state).toBe("active");
+      checkPinnedExport(
+        vendor,
+        tenant,
+        installation!.lifecycleGeneration,
+        w.clock.now().getTime(),
+        expected,
+        snapshot!,
+      );
       const oversizedIndex = await measure(vendor, "index-cap", 5001, () =>
         core.exportReviewRows(id, { state: "published" }),
       );
