@@ -1,6 +1,6 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -104,6 +104,13 @@ describe("a reply that is emailed while an import holds the review", () => {
 
   it("emails the buyer once, says the reply is not on the site, then shows it without email", async () => {
     const body = "Thanks for telling us, Sam.";
+    const command = {
+      commandId: randomUUID(),
+      body,
+      shownOnSite: true,
+      emailed: true,
+      recipientEmail: "sam@example.com",
+    };
     const importer = await w.pool.connect();
     let posted: Response;
     try {
@@ -111,12 +118,7 @@ describe("a reply that is emailed while an import holds the review", () => {
         await importer.query("begin");
         await importer.query("select 1 from review where id = $1 for update", [reviewId]);
       };
-      posted = await admin("POST", `reviews/${reviewId}/replies`, {
-        body,
-        shownOnSite: true,
-        emailed: true,
-        recipientEmail: "sam@example.com",
-      });
+      posted = await admin("POST", `reviews/${reviewId}/replies`, command);
     } finally {
       mail.whileSending = async () => {};
       await importer.query("rollback");
@@ -130,6 +132,9 @@ describe("a reply that is emailed while an import holds the review", () => {
       shownOnSite: false,
       notice: expect.stringContaining("may not be on your site"),
     });
+    expect(mail.sent).toHaveLength(1);
+    const retry = await admin("POST", `reviews/${reviewId}/replies`, command);
+    expect(retry.status).toBe(409);
     expect(mail.sent).toHaveLength(1);
     const listed = await admin("GET", `reviews/${reviewId}/replies`);
     expect(await listed.json()).toMatchObject({
