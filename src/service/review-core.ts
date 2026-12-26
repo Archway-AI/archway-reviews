@@ -236,6 +236,16 @@ export interface ReviewCoreDeps {
   /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
   /**
+   * Runs once with all new moderation alerts inside the sweep's transaction, so what it writes
+   * commits with the alerts or not at all. Takes precedence over `onModerationAlertInTx`.
+   * A throw rolls the whole sweep back.
+   */
+  readonly onModerationAlertsInTx?: (
+    db: Db,
+    tenantId: string,
+    alerts: readonly ModerationAlertRecord[],
+  ) => Promise<void>;
+  /**
    * Runs once per new moderation alert inside the sweep's transaction, so what it writes commits
    * with the alert or not at all. A throw rolls the whole sweep back.
    */
@@ -1893,8 +1903,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           decisionSlaHours: policy.config.decision_sla_hours,
           deadlineDays: policy.config.deadline_days,
         });
-        if (deps.onModerationAlertInTx) {
-          for (const alert of recorded) await deps.onModerationAlertInTx(db, tenantId, alert);
+        if (recorded.length > 0) {
+          if (deps.onModerationAlertsInTx) {
+            await deps.onModerationAlertsInTx(db, tenantId, recorded);
+          } else if (deps.onModerationAlertInTx) {
+            for (const alert of recorded) await deps.onModerationAlertInTx(db, tenantId, alert);
+          }
         }
         return recorded;
       });

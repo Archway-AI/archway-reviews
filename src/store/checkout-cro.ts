@@ -419,6 +419,31 @@ export async function readCheckoutAssignment(
   return rows[0]?.variant_key ?? null;
 }
 
+export interface CheckoutAssignmentRow {
+  readonly experimentId: string;
+  readonly cartToken: string;
+  readonly variantKey: string;
+}
+
+/** Batch lookup of durable cart assignments across experiments and candidate cart tokens. */
+export async function readCheckoutAssignments(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  experimentIds: readonly string[],
+  cartTokens: readonly string[],
+): Promise<CheckoutAssignmentRow[]> {
+  if (experimentIds.length === 0 || cartTokens.length === 0) return [];
+  const { rows } = await db.query<CheckoutAssignmentRow>(
+    `select experiment_id as "experimentId", cart_token as "cartToken", variant_key as "variantKey"
+     from checkout_cro_exposure
+     where tenant_id = $1
+       and experiment_id = any($2::text[])
+       and cart_token = any($3::text[])`,
+    [tenantId, experimentIds, cartTokens],
+  );
+  return rows;
+}
+
 /**
  * A cold cart's first render, in one statement: waits its turn for `(tenant, experiment, cart)`,
  * keeps a stored variant that is still valid, and otherwise stores `candidateVariantKey`.
@@ -518,6 +543,52 @@ export async function recordCheckoutOrderAttribution(
     ],
   );
   return (rowCount ?? 0) > 0;
+}
+
+export interface RecordedOrderAttribution {
+  readonly experimentId: string;
+  readonly variantKey: string;
+  readonly cartToken: string;
+}
+
+/** Batch insert of order attributions in caller order, returning only newly inserted rows. */
+export async function recordCheckoutOrderAttributions(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly orderId: string;
+    readonly currencyCode: string;
+    readonly orderTotalCents: number;
+    readonly attributedAt: Date;
+    readonly attributions: readonly {
+      readonly experimentId: string;
+      readonly variantKey: string;
+      readonly cartToken: string;
+    }[];
+  },
+): Promise<RecordedOrderAttribution[]> {
+  if (input.attributions.length === 0) return [];
+  const { rows } = await db.query<RecordedOrderAttribution>(
+    `insert into checkout_cro_order_attribution
+       (tenant_id, experiment_id, order_id, variant_key, cart_token, currency_code, order_total_cents, attributed_at)
+     select $1::uuid, u.experiment_id, $2::text, u.variant_key, u.cart_token, $3::text, $4::bigint, $5::timestamptz
+     from unnest($6::text[], $7::text[], $8::text[])
+       with ordinality as u(experiment_id, variant_key, cart_token, ord)
+     order by u.ord
+     on conflict (tenant_id, experiment_id, order_id) do nothing
+     returning experiment_id as "experimentId", variant_key as "variantKey", cart_token as "cartToken"`,
+    [
+      input.tenantId,
+      input.orderId,
+      input.currencyCode,
+      Math.max(0, Math.round(input.orderTotalCents)),
+      input.attributedAt,
+      input.attributions.map((a) => a.experimentId),
+      input.attributions.map((a) => a.variantKey),
+      input.attributions.map((a) => a.cartToken),
+    ],
+  );
+  return rows;
 }
 
 /** SQL set-operation refresh of daily experiment lift rollups in Postgres. */
