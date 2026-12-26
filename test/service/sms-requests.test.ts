@@ -196,6 +196,23 @@ describe("SMS review requests", () => {
     ]);
   });
 
+  it("drops the phone without sending a queued text when reminders are turned off", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-disabled");
+    await requests.handleFulfillmentDelivered(tenantId, "o-disabled");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-disabled")).toEqual(expect.any(String));
+
+    const update = smsPolicy({ reminders: 0 });
+    await w.core.applyProfile(tenantId, update, await w.core.planProfile(tenantId, update), lead);
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("after-change");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-disabled")).toBeNull();
+  });
+
   it("skips the reminder once the order has a review, and drops the phone", async () => {
     const tenantId = await tenantWith();
     await order(tenantId, "o-rev");

@@ -105,7 +105,7 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       w.clock.advance(30 * DAY);
       await requests.processDueJobs("w");
     }
-    return { tenantId, orderId, email, capture, requests, sentTo, steps, runAll };
+    return { tenantId, orderId, email, capture, requests, sentTo, steps, runAll, proposal };
   }
 
   it.each([0, 1, 2] as const)(
@@ -130,6 +130,50 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       );
     },
   );
+
+  it.each([
+    { cap: 0, resume: false },
+    { cap: 1, resume: false },
+    { cap: 0, resume: true },
+  ])("honors a lower cap after queueing a reminder %j", async ({ cap, resume }) => {
+    const t = await setup(2);
+    w.clock.advance(7 * DAY);
+    await t.requests.processDueJobs("first");
+    if (cap === 1) {
+      w.clock.advance(3 * DAY);
+      await t.requests.processDueJobs("first-reminder");
+    }
+    expect(t.sentTo()).toHaveLength(1 + cap);
+    const queued = cap === 0 ? "reminder" : "reminder_2";
+    expect((await t.steps()).at(-1)).toMatchObject({ step: queued, state: "scheduled" });
+    if (resume) {
+      const checkpoint = await w.pool.query(
+        `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+         select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $3
+         from workflow_runs where workspace_id = $1 and input_json->>'step' = $2`,
+        [t.tenantId, queued, w.clock.now()],
+      );
+      expect(checkpoint.rowCount).toBe(1);
+    }
+    const update = {
+      ...t.proposal,
+      requestPolicy: { ...t.proposal.requestPolicy, reminders: cap },
+    };
+    await w.core.applyProfile(
+      t.tenantId,
+      update,
+      await w.core.planProfile(t.tenantId, update),
+      lead,
+    );
+    w.clock.advance(3 * DAY);
+    await t.requests.processDueJobs("after-change");
+    expect(t.sentTo()).toHaveLength(1 + cap);
+    expect((await t.steps()).at(-1)).toEqual({
+      step: queued,
+      state: "not_requested",
+      exit_reason: "paused",
+    });
+  });
 
   it("sends reminder #2 three days after reminder #1, not before", async () => {
     const t = await setup(2);

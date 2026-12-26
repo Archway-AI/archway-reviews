@@ -35,6 +35,7 @@ import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/ke
 import {
   REQUEST_STEPS,
   nextRequestStep,
+  requestStepEnabled,
   requestTransition,
   type RequestExitReason,
   type RequestStep,
@@ -642,7 +643,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         if (lifecycle !== "active") return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
-        if (!policy.enabled) return failWith("paused");
+        if (!requestStepEnabled(policy, step)) return failWith("paused");
         if (entitlements) {
           if (!entitlements.active) return failWith("paused");
           if (entitlements.monthlyOrderLimit !== null) {
@@ -744,7 +745,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter) {
+        // A resumed workflow may reuse eligibility decided before the merchant changed the policy.
+        if (
+          !requestStepEnabled(policy, step) ||
+          (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
+        ) {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {

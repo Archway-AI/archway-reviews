@@ -14,6 +14,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import { requestStepEnabled } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import {
   decideSmsEligibility,
@@ -187,7 +188,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       tenantInstalled: lifecycle === "active",
       testOrder: order.isTestOrder,
       orderClosed: order.cancelledAt !== null || order.revokedAt !== null,
-      policyEnabled: policy.enabled,
+      policyEnabled: requestStepEnabled(policy, step),
       smsEnabled: settings.enabled,
       providerMatches: deps.bypassProviderCheck || settings.provider === provider.name,
       hasPhone: phone !== null,
