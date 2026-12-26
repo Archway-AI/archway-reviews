@@ -99,7 +99,23 @@ python3 tools/reviews-ratings/benchmark.py --paged --pairs 21
 
 The benchmark checks exact output and exit status against an independent result for 100,001 subjects, including a separate entirely disjoint catalog, and 300,000 subjects. Use the same CLI arguments with Node for operators without a native build. Keep the approved files immutable and never bypass a rejection with another command.
 
-## Pinned file measurements
+## Catalog memory and page order
+
+At `76c43a87` the Rust reader records catalog membership on the observed subjects. For the same 100,001-subject sparse comparison against Rust at `277b583d`, the revised command used 32.4 MiB median peak RSS instead of 37.9 MiB. It finished first in 81 of 101 pairs. Its median time fell from 123.9 to 121.3 ms. This comparison uses the original single catalog format. The earlier command cannot check a paged receipt.
+
+On the shared 12-core Apple M6 on December 26, 2026, all 568 measured pairs against Node produced the expected reports and exit codes. Rust finished first in each pair. The table shows Node 24.24.0 then Rust 1.95.0. Each pair includes process startup. Node also loaded the local network guard. Each case excludes two warm-up pairs. Report p99 only for the 101-pair cases. A sparse case changes one subject in 17.
+
+| Subjects | Receipt          | Pairs |     Median ms |        p95 ms |        p99 ms | Median CPU ms | Median peak MiB |
+| -------: | ---------------- | ----: | ------------: | ------------: | ------------: | ------------: | --------------: |
+|  100,001 | Single, sparse   |   101 | 220.3 / 111.0 | 237.6 / 121.3 | 246.4 / 123.9 | 307.3 / 109.5 |    293.6 / 32.4 |
+|  100,001 | Single, matching |   101 | 205.8 / 105.4 | 238.2 / 128.0 | 258.6 / 134.5 | 286.1 / 104.4 |    287.0 / 32.3 |
+|  100,001 | Paged, sparse    |    21 | 232.9 / 116.9 | 253.0 / 130.6 |             — | 325.0 / 113.6 |    246.5 / 32.4 |
+|  100,001 | Paged, disjoint  |    21 | 315.6 / 151.5 | 337.9 / 167.9 |             — | 432.4 / 147.3 |    303.0 / 44.0 |
+|  300,000 | Paged, sparse    |    21 | 703.0 / 414.3 | 820.6 / 444.0 |             — | 944.4 / 407.5 |   578.7 / 111.4 |
+
+For unpinned inputs without a separate catalog the native revision showed no consistent gain. The sparse 100,001-subject median moved from 58.7 to 59.2 ms in 21 pairs with equal peak memory. On the 10,000-subject dense pinned case the native median fell from 14.3 to 13.9 ms, while p99 rose from 18.5 to 27.1 ms. Keep the native command for offline reconciliation of exported files. Keep online calculations in process and let PostgreSQL own transactional counts. These paired trials cannot predict hosted request latency.
+
+## Earlier pinned file measurements
 
 On 26 December 2026 the shared 12-core Apple M6 ran the release build at `a9671e6c` with Rust 1.95.0 and Node 24.24.0. Each pair ran both commands in alternating order. The table shows Node followed by Rust. CPU is median process CPU time. RSS is the median process peak. Elapsed times include startup, reading, digest checks, comparison and writing the complete report. Node also loaded the local network guard. These synthetic inputs do not measure live imports, network costs or PostgreSQL.
 
