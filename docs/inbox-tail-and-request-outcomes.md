@@ -58,6 +58,34 @@ node scripts/inbox-tail.ts < /tmp/reviews-first-page.log
 
 The candidate won 440 of 750 pairs. In every workload the median paired difference favored the candidate in both execution orders. Three concurrent p99 values rose. At 125 observations, p99 is the second-slowest request. For the 40k store with 100 rows, pair 13 took 1,087.1 ms while its matched baseline took 978.7 ms. Entry took 2.7 ms, and count accounted for 956.8 ms of the candidate. This differs from the overloaded pool in the mixed read test. Both tests ran under unrelated host load. Repeat before treating a change in the tail as stable.
 
+## Repeating both inbox comparisons under lighter load
+
+The run at `220beae0` used the same integration and mixed-load baselines and pair ordering as above. It shared Studio with PostgreSQL tests. The mixed run ended at a one-minute load of 13.67, down from about 180 during the earlier run. This was still a local closed-loop test. Neither run estimates production percentiles.
+
+The six-to-three comparison favored three statements in 523 of 750 pairs. Each row below uses 125 pairs. Each three-number group is total latency in milliseconds at p50 / p95 / p99. The last column uses the count from the actual three-statement p99 observation.
+
+| Reviews, page | Traffic    | Six statements           | Three statements         | Faster pairs | Count at p99 |
+| ------------- | ---------- | ------------------------ | ------------------------ | -----------: | -----------: |
+| 10k, 25       | Single     | 25.88 / 27.91 / 30.26    | 25.17 / 26.83 / 28.32    |          103 |        24.02 |
+| 10k, 25       | Concurrent | 29.33 / 34.30 / 38.26    | 28.64 / 32.96 / 37.71    |           80 |        33.92 |
+| 40k, 25       | Concurrent | 98.15 / 105.84 / 113.16  | 97.54 / 104.95 / 110.77  |           78 |       105.42 |
+| 10k, 100      | Single     | 27.84 / 40.96 / 58.03    | 26.50 / 35.66 / 44.46    |           99 |        28.44 |
+| 10k, 100      | Concurrent | 35.73 / 47.72 / 58.64    | 34.26 / 43.28 / 48.44    |           86 |        39.96 |
+| 40k, 100      | Concurrent | 106.29 / 127.28 / 141.97 | 104.76 / 126.76 / 142.63 |           77 |       132.73 |
+
+The separate mixed comparison repeated 1,500 reads with 256 confirmed note writes including warmup. The run took 41.91 seconds, used 2.97 seconds of Node CPU and reached 230,848 KiB peak process RSS. The peak immediate queue was six. All 50 lock samples were clear. The test checks page identity and statement counts on every measured pair.
+
+| Mixed workload           | Previous total           | Current total            |
+| ------------------------ | ------------------------ | ------------------------ |
+| 10k, first 100           | 76.05 / 159.14 / 197.55  | 58.96 / 143.26 / 170.64  |
+| 40k, first 100           | 147.76 / 201.64 / 237.69 | 135.17 / 183.52 / 201.71 |
+| 10k, offset 4000         | 90.16 / 159.75 / 172.40  | 89.94 / 138.77 / 182.52  |
+| 10k, published rating    | 112.40 / 169.20 / 202.46 | 98.66 / 149.95 / 178.80  |
+| 10k, text                | 115.74 / 196.97 / 224.16 | 61.66 / 170.31 / 205.74  |
+| 40k, assigned and tagged | 61.73 / 164.23 / 184.83  | 58.06 / 139.07 / 162.23  |
+
+Keep the statement reduction and the smaller revision scan. The 40k concurrent 100-row p99 and the deep-page p99 rose. The remaining first-page cost is concentrated in the exact count. A follow-up must verify the same snapshot, revision, tenant and filter semantics before changing how totals are obtained. A fixed-rate run remains necessary to measure queueing under saturation.
+
 ## Request reporting
 
 [Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) has two independent tables. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. Each CSV contains one aggregate row, the interval and the same counts as its table. No names, addresses, search terms, order IDs or free text are exported.

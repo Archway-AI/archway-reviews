@@ -4,7 +4,7 @@
 
 The follow-up covers [mixed-load inbox results and request reports](inbox-tail-and-request-outcomes.md), [cold import planning](cold-import-followup.md), [recovery, reminder and delivery evidence](collection-evidence.md) and [recurring fit reports](reviews-intelligence-followup.md). The latest checks add [identity and content reconciliation](migration-rehearsal.md#identity-checks-on-26-december-2026), optional prompts and [storefront disclosures](storefront-trust.md). Keep the original measurements for comparison.
 
-See [the 26 December verification](#verification-on-26-december-2026) for the latest combined run, publication checks and longer inbox comparison. Earlier measurements below are retained against their original revisions.
+The [follow-up checks](#follow-up-verification) cover the next integrated revision. The [earlier 26 December verification](#verification-on-26-december-2026) retains its original publication checks and database comparisons.
 
 ## Comparison register
 
@@ -189,3 +189,14 @@ All six synthetic imports reconciled the IDs, visible text, product/rating bucke
 The fastest bulk refusal took 6 ms and the slowest took 513 ms. The first Shopify Yotpo import took 136.74 seconds. Keep the [cold write investigation](migration-rehearsal.md#first-load-diagnostic) open. Faster revision reads do not resolve this variability.
 
 For a partial 262-second interval, 168 samples of this disposable cluster recorded 213.68 CPU seconds by differencing the first and last observed CPU time for each PostgreSQL process. Short-lived processes and work outside the sampled intervals can be missed. Peak observed RSS for one process was 275,520 KiB and includes shared pages. At roughly 1.5-second intervals the sampler read the postmaster and child process counters and active client wait classes from `pg_stat_activity`. Nine active-client observations showed a lock wait. These observations cover the full test cluster, including concurrent transaction tests. They cannot identify the cause of a particular slow import. No raw SQL or customer fields were retained by this sampler.
+
+## Follow-up verification
+
+At `220beae0`, the integrated PostgreSQL 18 run passed all 6,073 tests in 327 files in 382.31 seconds. The Studio suite passed 1,738 tests in 73 files. Type checks, build, import boundaries, formatting, lint and the Studio route budget passed. The lint inventory fell from 113 warnings to 112 with no new warning signatures. This run included the pinned local Convert artifact, all six 100,001-review imports and both inbox comparisons. See the [timings and limitations](inbox-tail-and-request-outcomes.md#repeating-both-inbox-comparisons-under-lighter-load).
+
+- The earlier Judge.me Commerce verifier exceeded the 600-second limit. The [identity-first verification](migration-rehearsal.md#identity-checks-on-26-december-2026) finished in 156 ms in this run. No timeout increase was needed. The [Yotpo preflight](yotpo-overlap.md) separately checks two declared windows. The follow-up in `bc50fc43` keeps discrepant label spellings separate from changes to the projected publication state.
+- After an earlier dictionary check failed in 12 languages, the form now requires a nonempty list of time cues and the tests check each cue, including casing, duplicates and placeholder integrity. Positional messages keep their original checks. Browser fixtures exercised all 18 languages across five ratings.
+- The inbox browser completed 48 request-report downloads and 16 keyboard moves across eight light and dark views from 320 to 1440 pixels. A separate six-case browser run opened variant evidence with the keyboard. The [English fit fixture](reviews-intelligence-followup.md) covered 51 labeled examples and 21 additional review cases. These are development fixtures.
+- The private worksheet links 1,348 task, plan and host combinations to scoped local receipts. All 5,038 comparisons remain blocked on licensed and installed reference evidence. Counting the associated local receipts as completed comparisons would overstate coverage.
+
+Apply migrations [0049](../migrations/0049_reply_templates.sql), [0050](../migrations/0050_reply_command.sql) and [0051](../migrations/0051_collection_command.sql) in sequence on an authorized disposable database before testing the candidate. Confirm the migration sequence against the destination branch and keep communications and publication paused for rehearsal. Check [the cutover conditions](pilot-cutover-runbook.md#5-migrate-live-reviews) before changing any live writer.
