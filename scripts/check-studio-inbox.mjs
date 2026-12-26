@@ -239,6 +239,19 @@ try {
           assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         }
       }
+      await page.goto(origin + "/reviews?tab=qa");
+      const question = page.locator('[data-question="qa-2"]');
+      const answer = question.locator('[data-answer="ans-qa-2"]');
+      const publish = { name: "Publish", exact: true };
+      await answer.getByText("Publish the question before publishing this answer.").waitFor();
+      assert.equal(await answer.getByRole("button", publish).count(), 0);
+      await byKey(question.getByRole("button", publish));
+      const publishAnswer = answer.getByRole("button", publish);
+      await publishAnswer.waitFor();
+      assert.equal(await answer.getByRole("button", { name: "Hide", exact: true }).count(), 0);
+      await byKey(publishAnswer);
+      await answer.getByRole("button", { name: "Hide", exact: true }).waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.deepEqual(errors, []);
       console.log(
         JSON.stringify({
@@ -247,6 +260,7 @@ try {
           rows: rows.length,
           keyboard: true,
           private: true,
+          separateQaApprovals: true,
           downloadRecovery: true,
           requestExports: 6,
           reorders,
