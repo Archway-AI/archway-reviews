@@ -12,13 +12,13 @@ export interface VariantAggregateInput {
   readonly revenueSqSumCents: number;
 }
 
-export interface VariantLiftComparison {
+export interface VariantLiftComparison<Money extends number | null = number> {
   readonly completionRateRelative: number | null;
   readonly completionRateAbsolute: number;
   readonly rpsRelative: number | null;
-  readonly rpsDeltaCents: number;
+  readonly rpsDeltaCents: Money;
   readonly aovRelative: number | null;
-  readonly aovDeltaCents: number;
+  readonly aovDeltaCents: Money;
   readonly completionZScore: number | null;
   readonly completionPValue: number | null;
   readonly rpsZScore: number | null;
@@ -27,21 +27,53 @@ export interface VariantLiftComparison {
   readonly isStatisticallySignificant: boolean;
 }
 
-export interface VariantLiftMetrics {
+export interface VariantLiftMetrics<Money extends number | null = number> {
   readonly variantKey: string;
   readonly sessions: number;
   readonly orders: number;
-  readonly revenueCents: number;
+  readonly revenueCents: Money;
   readonly completionRate: number;
-  readonly revenuePerSessionCents: number;
-  readonly aovCents: number;
-  readonly liftVsControl: VariantLiftComparison | null;
+  readonly revenuePerSessionCents: Money;
+  readonly aovCents: Money;
+  readonly liftVsControl: VariantLiftComparison<Money> | null;
 }
 
-export interface ExperimentLiftReport {
+export interface ExperimentLiftReport<Money extends number | null = number> {
   readonly experimentId: string;
   readonly controlVariantKey: string | null;
-  readonly variants: readonly VariantLiftMetrics[];
+  readonly variants: readonly VariantLiftMetrics<Money>[];
+}
+
+export interface CheckoutLiftReport extends ExperimentLiftReport<number | null> {
+  /** Absent before the first order. Null when amounts cannot be compared. */
+  readonly currencyCode?: string | null;
+}
+
+export function checkoutLiftReport(
+  report: ExperimentLiftReport,
+  currencyCode: string | null | undefined,
+): CheckoutLiftReport {
+  if (currencyCode === undefined) return report;
+  if (currencyCode !== null) return { ...report, currencyCode };
+  return {
+    ...report,
+    currencyCode: null,
+    variants: report.variants.map((row) => ({
+      ...row,
+      revenueCents: null,
+      revenuePerSessionCents: null,
+      aovCents: null,
+      liftVsControl: row.liftVsControl && {
+        ...row.liftVsControl,
+        rpsRelative: null,
+        rpsDeltaCents: null,
+        rpsZScore: null,
+        rpsPValue: null,
+        aovRelative: null,
+        aovDeltaCents: null,
+      },
+    })),
+  };
 }
 
 /** Abramowitz & Stegun 7.1.26 complementary error function approximation (max error < 1.5e-7). */

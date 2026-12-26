@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { extractCheckoutAttribution } from "../../src/service/order-webhook-payload.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { defaultTsExperimentKernel } from "../../src/domain/experiment-kernel.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
@@ -341,6 +342,241 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       await racing.end();
     }
   });
+
+  it("parses commerce minor units separately from decimal order prices and skips excluded orders", () => {
+    const base = {
+      checkout_experiments: { banner: "control" },
+      currency: "USD",
+      total_price: "21.005",
+    };
+    for (const [currency, total_price, expected] of [
+      ["USD", "21.005", 2101],
+      ["JPY", "1500", 1500],
+      ["KWD", "1.355", 1355],
+      ["USD", 22, 2200],
+    ] as const) {
+      expect(extractCheckoutAttribution({ ...base, currency, total_price }, "order")).toMatchObject(
+        { totalCents: expected, currencyCode: currency },
+      );
+    }
+    for (const total_price_cents of [2100, "2100"]) {
+      expect(extractCheckoutAttribution({ ...base, total_price_cents }, "order")?.totalCents).toBe(
+        2100,
+      );
+    }
+    for (const excluded of [
+      { test: true },
+      { cancelled_at: "now" },
+      { cancel_reason: "customer" },
+      { financial_status: "voided" },
+      { total_price: "12x" },
+      { total_price_cents: "1.5" },
+      { total_price_cents: -5 },
+      { currency: "invalid" },
+    ]) {
+      expect(extractCheckoutAttribution({ ...base, ...excluded }, "order")).toBeNull();
+    }
+  });
+
+  for (const host of ["shopify", "commerce"] as const) {
+    it(`keeps completion lift separate from mixed currencies and squares cart totals for ${host}`, async () => {
+      const { id } = await w.core.createTenant({ host, shopKey: `lift-${host}.example.com` });
+      const computeLift = vi.fn(defaultTsExperimentKernel.computeLift);
+      const cro = createCheckoutCroService({
+        pool: w.pool,
+        clock: w.clock,
+        core: w.core,
+        tenantSecret: () => "test",
+        kernel: { ...defaultTsExperimentKernel, computeLift },
+      });
+      const experimentId = "checkout-test";
+      await w.pool.query(
+        `insert into checkout_cro_exposure
+       (tenant_id,experiment_id,cart_token,variant_key,slot,currency_code,subtotal_cents,exposed_at)
+       select $1,$2,'cart-'||n,case when n<=2 then 'control' else 'test' end,'before_express_checkout','EUR',1000,$3
+       from generate_series(1,4) n`,
+        [id, experimentId, w.clock.now()],
+      );
+      async function order(
+        orderId: string,
+        cart: number,
+        totalCents: number,
+        currencyCode: string,
+      ) {
+        return cro.recordOrderAttribution(id, {
+          orderId,
+          cartToken: "cart-" + cart,
+          totalCents,
+          currencyCode,
+          checkoutExperiments: { [experimentId]: "untrusted" },
+        });
+      }
+      await order("one", 1, 100, "EUR");
+      await order("two", 1, 300, "EUR");
+      expect(await order("two", 1, 300, "EUR")).toEqual({ recorded: 0 });
+      await order("three", 3, 200, "EUR");
+      const report = await cro.experimentLiftReport(id, experimentId);
+      expect(computeLift.mock.calls[0]?.[2][0]).toMatchObject({
+        orders: 2,
+        convertedSessions: 1,
+        revenueCents: 400,
+        revenueSqSumCents: 160000,
+      });
+      expect(report).toMatchObject({
+        currencyCode: "EUR",
+        variants: [
+          { orders: 2, completionRate: 0.5, aovCents: 200 },
+          { orders: 1, liftVsControl: { completionRateAbsolute: 0, rpsDeltaCents: -100 } },
+        ],
+      });
+      expect(report.variants[1]?.liftVsControl?.rpsZScore).toBeCloseTo(-100 / Math.sqrt(50000));
+      await cro.refreshDailyRollups(id);
+      const daily = async () =>
+        (
+          await w.pool.query(
+            `select orders,amount_in_minor_units,currency_code,revenue_cents,revenue_sq_sum from checkout_cro_daily_rollup where tenant_id=$1 and variant_key='control'`,
+            [id],
+          )
+        ).rows;
+      expect(await daily()).toEqual([
+        {
+          orders: 2,
+          amount_in_minor_units: true,
+          currency_code: "EUR",
+          revenue_cents: "400",
+          revenue_sq_sum: "160000",
+        },
+      ]);
+      await order("four", 2, 900, "JPY");
+      await cro.refreshDailyRollups(id);
+      expect(await daily()).toEqual([
+        {
+          orders: 3,
+          amount_in_minor_units: false,
+          currency_code: null,
+          revenue_cents: null,
+          revenue_sq_sum: null,
+        },
+      ]);
+      const mixed = await cro.experimentLiftReport(id, experimentId);
+      expect(mixed).toMatchObject({
+        currencyCode: null,
+        variants: [
+          {
+            orders: 3,
+            completionRate: 1,
+            revenueCents: null,
+            aovCents: null,
+            revenuePerSessionCents: null,
+          },
+          {
+            orders: 1,
+            completionRate: 0.5,
+            revenueCents: null,
+            aovCents: null,
+            revenuePerSessionCents: null,
+            liftVsControl: {
+              completionRateAbsolute: -0.5,
+              rpsDeltaCents: null,
+              rpsRelative: null,
+              aovRelative: null,
+              aovDeltaCents: null,
+              rpsZScore: null,
+              rpsPValue: null,
+            },
+          },
+        ],
+      });
+    });
+  }
+
+  it("retains historical conversions but withholds legacy amounts after upgrade", async () => {
+    const { id } = await w.core.createTenant({
+      host: "shopify",
+      shopKey: "legacy-cro.example.com",
+    });
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "test",
+    });
+    await w.pool.query(
+      `insert into checkout_cro_exposure
+      (tenant_id,experiment_id,cart_token,variant_key,slot,currency_code,subtotal_cents,exposed_at)
+      values ($1,'legacy','one','control','before_express_checkout','JPY',1500,$2)`,
+      [id, w.clock.now()],
+    );
+    await w.pool.query(
+      `insert into checkout_cro_order_attribution
+      (tenant_id,experiment_id,order_id,variant_key,cart_token,currency_code,order_total_cents,attributed_at)
+      values ($1,'legacy','old','control','one','JPY',150000,$2)`,
+      [id, w.clock.now()],
+    );
+    expect(await cro.experimentLiftReport(id, "legacy")).toMatchObject({
+      currencyCode: null,
+      variants: [{ orders: 1, completionRate: 1, revenueCents: null }],
+    });
+  });
+
+  it.runIf(process.env.REVIEWS_LIFT_PROFILE === "1")(
+    "measures repeat-order lift with 10000 exposed carts",
+    async () => {
+      const { id } = await w.core.createTenant({
+        host: "commerce",
+        shopKey: "lift-bench.example.com",
+      });
+      const cro = createCheckoutCroService({
+        pool: w.pool,
+        clock: w.clock,
+        core: w.core,
+        tenantSecret: () => "test",
+      });
+      await w.pool.query(
+        `insert into checkout_cro_exposure
+      (tenant_id,experiment_id,cart_token,variant_key,slot,currency_code,subtotal_cents,exposed_at)
+      select $1,'bench',n::text,case when n%2=0 then 'control' else 'test' end,'before_express_checkout','EUR',1000,$2
+      from generate_series(1,10000) n`,
+        [id, w.clock.now()],
+      );
+      await w.pool.query(
+        `insert into checkout_cro_order_attribution
+      (tenant_id,experiment_id,order_id,variant_key,cart_token,currency_code,order_total_cents,attributed_at,amount_in_minor_units)
+      select tenant_id,experiment_id,cart_token||'-'||k,variant_key,cart_token,currency_code,100*k,$2,true
+      from checkout_cro_exposure cross join generate_series(1,2) k where tenant_id=$1 and cart_token::int<=2500`,
+        [id, w.clock.now()],
+      );
+      const elapsed: number[] = [];
+      for (let i = -3; i < 101; i++) {
+        const t = performance.now();
+        const report = await cro.experimentLiftReport(id, "bench");
+        if (i >= 0) elapsed.push(performance.now() - t);
+        expect(report.currencyCode).toBe("EUR");
+        expect(report.variants).toHaveLength(2);
+        for (const arm of report.variants)
+          expect(arm).toMatchObject({
+            sessions: 5000,
+            orders: 2500,
+            completionRate: 0.25,
+            aovCents: 150,
+            revenuePerSessionCents: 75,
+          });
+      }
+      elapsed.sort((a, b) => a - b);
+      console.log(
+        JSON.stringify({
+          phase: "checkout-lift",
+          carts: 10000,
+          orders: 5000,
+          ms: elapsed,
+          p50: elapsed[50],
+          p95: elapsed[95],
+          p99: elapsed[99],
+        }),
+      );
+    },
+    60000,
+  );
 
   it("replaces a stored variant that is no longer valid, and reports a new exposure only when it writes", async () => {
     const { id: tenantId } = await w.core.createTenant({

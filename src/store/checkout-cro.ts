@@ -513,6 +513,15 @@ export async function assignCheckoutVariant(
   return requiredRow(rows);
 }
 
+function checkCheckoutAmount(input: { currencyCode: string; orderTotalCents: number }) {
+  if (
+    !/^[A-Z]{3}$/.test(input.currencyCode) ||
+    !Number.isSafeInteger(input.orderTotalCents) ||
+    input.orderTotalCents < 0
+  )
+    throw new TypeError("Expected a currency and integer minor units");
+}
+
 export async function recordCheckoutOrderAttribution(
   db: Pick<Db, "query">,
   input: {
@@ -526,10 +535,11 @@ export async function recordCheckoutOrderAttribution(
     readonly attributedAt: Date;
   },
 ): Promise<boolean> {
+  checkCheckoutAmount(input);
   const { rowCount } = await db.query(
     `insert into checkout_cro_order_attribution
-       (tenant_id, experiment_id, order_id, variant_key, cart_token, currency_code, order_total_cents, attributed_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8)
+       (tenant_id, experiment_id, order_id, variant_key, cart_token, currency_code, order_total_cents, attributed_at, amount_in_minor_units)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, true)
      on conflict (tenant_id, experiment_id, order_id) do nothing`,
     [
       input.tenantId,
@@ -538,7 +548,7 @@ export async function recordCheckoutOrderAttribution(
       input.variantKey,
       input.cartToken,
       input.currencyCode,
-      Math.max(0, Math.round(input.orderTotalCents)),
+      input.orderTotalCents,
       input.attributedAt,
     ],
   );
@@ -568,10 +578,11 @@ export async function recordCheckoutOrderAttributions(
   },
 ): Promise<RecordedOrderAttribution[]> {
   if (input.attributions.length === 0) return [];
+  checkCheckoutAmount(input);
   const { rows } = await db.query<RecordedOrderAttribution>(
     `insert into checkout_cro_order_attribution
-       (tenant_id, experiment_id, order_id, variant_key, cart_token, currency_code, order_total_cents, attributed_at)
-     select $1::uuid, u.experiment_id, $2::text, u.variant_key, u.cart_token, $3::text, $4::bigint, $5::timestamptz
+       (tenant_id, experiment_id, order_id, variant_key, cart_token, currency_code, order_total_cents, attributed_at, amount_in_minor_units)
+     select $1::uuid, u.experiment_id, $2::text, u.variant_key, u.cart_token, $3::text, $4::bigint, $5::timestamptz, true
      from unnest($6::text[], $7::text[], $8::text[])
        with ordinality as u(experiment_id, variant_key, cart_token, ord)
      order by u.ord
@@ -581,7 +592,7 @@ export async function recordCheckoutOrderAttributions(
       input.tenantId,
       input.orderId,
       input.currencyCode,
-      Math.max(0, Math.round(input.orderTotalCents)),
+      input.orderTotalCents,
       input.attributedAt,
       input.attributions.map((a) => a.experimentId),
       input.attributions.map((a) => a.variantKey),
@@ -606,35 +617,39 @@ export async function refreshDailyRollupsSql(
          experiment_id,
          variant_key,
          (exposed_at at time zone 'UTC')::date as day_utc,
-         max(currency_code) as currency_code,
          count(*)::int as sessions
        from checkout_cro_exposure
        where tenant_id = $1 and exposed_at >= $3
        group by experiment_id, variant_key, (exposed_at at time zone 'UTC')::date
      ),
-     ord_days as (
-       select
-         experiment_id,
-         variant_key,
-         (attributed_at at time zone 'UTC')::date as day_utc,
-         max(currency_code) as currency_code,
-         count(*)::int as orders,
-         coalesce(sum(order_total_cents), 0)::bigint as revenue_cents,
-         coalesce(sum(order_total_cents::numeric * order_total_cents::numeric), 0) as revenue_sq_sum
+     cart_days as (
+       select experiment_id, variant_key, (attributed_at at time zone 'UTC')::date as day_utc,
+              cart_token, count(*) as orders,
+              bool_and(amount_in_minor_units) as verified,
+              min(currency_code) as first_code, max(currency_code) as last_code,
+              sum(order_total_cents) as total
        from checkout_cro_order_attribution
        where tenant_id = $1 and attributed_at >= $3
-       group by experiment_id, variant_key, (attributed_at at time zone 'UTC')::date
+       group by experiment_id, variant_key, (attributed_at at time zone 'UTC')::date, cart_token
+     ),
+     ord_days as (
+       select experiment_id, variant_key, day_utc, sum(orders)::int as orders,
+              case when bool_and(verified) and min(first_code) = max(last_code)
+                        and sum(total) <= 9007199254740991 then min(first_code) end as currency_code,
+              sum(total) as revenue_cents, sum(total * total) as revenue_sq_sum
+       from cart_days
+       group by experiment_id, variant_key, day_utc
      ),
      merged as (
        select
          coalesce(e.experiment_id, o.experiment_id) as experiment_id,
          coalesce(e.variant_key, o.variant_key) as variant_key,
          coalesce(e.day_utc, o.day_utc) as day_utc,
-         coalesce(e.currency_code, o.currency_code, 'USD') as currency_code,
+         o.currency_code,
          coalesce(e.sessions, 0) as sessions,
          coalesce(o.orders, 0) as orders,
-         coalesce(o.revenue_cents, 0) as revenue_cents,
-         coalesce(o.revenue_sq_sum, 0) as revenue_sq_sum
+         case when o.currency_code is not null then o.revenue_cents end as revenue_cents,
+         case when o.currency_code is not null then o.revenue_sq_sum end as revenue_sq_sum
        from exp_days e
        full outer join ord_days o
          on e.experiment_id = o.experiment_id
@@ -642,11 +657,12 @@ export async function refreshDailyRollupsSql(
         and e.day_utc = o.day_utc
      )
      insert into checkout_cro_daily_rollup
-       (tenant_id, experiment_id, variant_key, day_utc, currency_code, sessions, orders, revenue_cents, revenue_sq_sum, updated_at)
-     select $1, experiment_id, variant_key, day_utc, currency_code, sessions, orders, revenue_cents, revenue_sq_sum, $2
+       (tenant_id, experiment_id, variant_key, day_utc, currency_code, sessions, orders, revenue_cents, revenue_sq_sum, updated_at, amount_in_minor_units)
+     select $1, experiment_id, variant_key, day_utc, currency_code, sessions, orders, revenue_cents, revenue_sq_sum, $2, currency_code is not null
      from merged
      on conflict (tenant_id, experiment_id, variant_key, day_utc) do update set
        currency_code = excluded.currency_code,
+       amount_in_minor_units = excluded.amount_in_minor_units,
        sessions = excluded.sessions,
        orders = excluded.orders,
        revenue_cents = excluded.revenue_cents,
@@ -661,7 +677,7 @@ export async function readExperimentAggregates(
   db: Pick<Db, "query">,
   tenantId: string,
   experimentId: string,
-): Promise<VariantAggregateInput[]> {
+) {
   const { rows } = await db.query<{
     variantKey: string;
     sessions: string;
@@ -669,6 +685,9 @@ export async function readExperimentAggregates(
     convertedSessions: string;
     revenueCents: string;
     revenueSqSumCents: string;
+    verified: boolean | null;
+    firstCode: string | null;
+    lastCode: string | null;
   }>(
     `with exp_agg as (
        select variant_key, count(*)::bigint as sessions
@@ -676,21 +695,28 @@ export async function readExperimentAggregates(
        where tenant_id = $1 and experiment_id = $2
        group by variant_key
      ),
-     ord_agg as (
-       select
-         variant_key,
-         count(*)::bigint as orders,
-         count(distinct cart_token) as converted_sessions,
-         coalesce(sum(order_total_cents), 0)::bigint as revenue_cents,
-         coalesce(sum(order_total_cents::numeric * order_total_cents::numeric), 0) as revenue_sq_sum
+     carts as (
+       select variant_key, cart_token, count(*) as orders, bool_and(amount_in_minor_units) as verified,
+              min(currency_code) as first_code, max(currency_code) as last_code,
+              sum(order_total_cents) as total
        from checkout_cro_order_attribution
        where tenant_id = $1 and experiment_id = $2
+       group by variant_key, cart_token
+     ),
+     ord_agg as (
+       select variant_key, sum(orders) as orders,
+              count(cart_token) as converted_sessions, bool_and(verified) as verified,
+              min(first_code) as first_code, max(last_code) as last_code,
+              sum(total) as revenue_cents, sum(total * total) as revenue_sq_sum
+       from carts
        group by variant_key
      )
      select
        coalesce(e.variant_key, o.variant_key) as "variantKey",
        coalesce(e.sessions, 0) as sessions,
        coalesce(o.orders, 0) as orders,
+       o.verified, o.first_code as "firstCode",
+       o.last_code as "lastCode",
        coalesce(o.converted_sessions,0) as "convertedSessions",
        coalesce(o.revenue_cents, 0) as "revenueCents",
        coalesce(o.revenue_sq_sum, 0) as "revenueSqSumCents"
@@ -699,12 +725,30 @@ export async function readExperimentAggregates(
      order by "variantKey"`,
     [tenantId, experimentId],
   );
-  return rows.map((r) => ({
+  // Never pass money in different denominations to a lift kernel. Preserve the
+  // original order and session counts for the completion-rate comparison.
+  const codes = new Set(
+    rows.flatMap((row) => (row.firstCode === null ? [] : [row.firstCode, row.lastCode])),
+  );
+  const [code] = codes;
+  const currencyCode =
+    codes.size === 0
+      ? undefined
+      : codes.size === 1 &&
+          code &&
+          /^[A-Z]{3}$/.test(code) &&
+          rows.every(
+            (row) => row.verified !== false && Number.isSafeInteger(Number(row.revenueCents)),
+          )
+        ? code
+        : null;
+  const aggregates: VariantAggregateInput[] = rows.map((r) => ({
     variantKey: r.variantKey,
     sessions: Number(r.sessions),
     orders: Number(r.orders),
     convertedSessions: Number(r.convertedSessions),
-    revenueCents: Number(r.revenueCents),
-    revenueSqSumCents: Number(r.revenueSqSumCents),
+    revenueCents: currencyCode ? Number(r.revenueCents) : 0,
+    revenueSqSumCents: currencyCode ? Number(r.revenueSqSumCents) : 0,
   }));
+  return { currencyCode, aggregates };
 }

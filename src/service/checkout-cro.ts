@@ -13,7 +13,7 @@ import {
   type RenderedCheckoutBlock,
   type StoreSummarySnapshot,
 } from "../domain/checkout-cro.ts";
-import type { ExperimentLiftReport } from "../domain/cro-stats.ts";
+import { checkoutLiftReport, type CheckoutLiftReport } from "../domain/cro-stats.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
@@ -124,7 +124,7 @@ export interface CheckoutCroService {
     tenantId: string,
     options?: { fullBackfill?: boolean },
   ): Promise<{ upsertedRows: number }>;
-  experimentLiftReport(tenantId: string, experimentId: string): Promise<ExperimentLiftReport>;
+  experimentLiftReport(tenantId: string, experimentId: string): Promise<CheckoutLiftReport>;
   listExperiments(tenantId: string): Promise<readonly CheckoutCroExperimentConfig[]>;
   refreshStoreSummary(tenantId: string): Promise<void>;
 }
@@ -656,7 +656,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
     async experimentLiftReport(tenantId, experimentId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      const { aggregates, controlVariantKey } = await withTenantTransaction(
+      const { aggregates, controlVariantKey, currencyCode } = await withTenantTransaction(
         pool,
         tenantId,
         async (db) => {
@@ -669,12 +669,15 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
             variants.find((v) => v.blocks.some((b) => b.block.type === "control_holdout")) ??
             variants.find((v) => v.variantKey.toLowerCase().includes("control"));
           return {
-            aggregates: await readExperimentAggregates(db, tenantId, experimentId),
+            ...(await readExperimentAggregates(db, tenantId, experimentId)),
             controlVariantKey: control?.variantKey ?? null,
           };
         },
       );
-      return kernel.computeLift(experimentId, controlVariantKey, aggregates);
+      return checkoutLiftReport(
+        kernel.computeLift(experimentId, controlVariantKey, aggregates),
+        currencyCode,
+      );
     },
 
     async listExperiments(tenantId) {
