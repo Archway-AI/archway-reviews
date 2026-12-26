@@ -211,7 +211,6 @@ export function createCustomQuestionService({
           review.variantId ?? undefined,
           (await store.reviewAttributeKeys(db, tenantId, [reviewId])).get(reviewId),
         );
-        const keys = questions.map((question) => question.attributeKey);
         const parsed = parseAnswers(questions, answers, otherRows);
         if (!parsed.ok) {
           throw new ReviewError("invalid_command", {

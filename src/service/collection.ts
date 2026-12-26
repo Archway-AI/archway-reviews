@@ -312,7 +312,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       variantId,
       (await reviewAttributeKeys(db, tenantId, [reviewId])).get(reviewId),
     );
-    const keys = questions.map((question) => question.attributeKey);
     const parsed = parseAnswers(questions, answers, otherRows);
     if (!parsed.ok) {
       throw new ReviewError("invalid_content", {
