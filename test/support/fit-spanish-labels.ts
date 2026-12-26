@@ -46,3 +46,33 @@ export const spanishWidthLabels: readonly (readonly [string, FitSignal | null])[
   ["La horma es estrecha en la talla 39.", null],
   ["The boots are narrow.", null],
 ];
+
+// Every signal must cite the entire sentence, even when it contains a counterexample.
+export const spanishCompoundLabels: readonly (readonly [string, readonly FitSignal[]])[] = [
+  ["La horma es ancha, pero la puntera es estrecha.", ["wide", "narrow"]],
+  ["El ancho es normal pero la puntera es muy estrecha.", ["standard", "narrow"]],
+  ["Estas botas me aprietan los dedos y la horma es angosta.", ["narrow"]],
+  ["Los tenis son angostos, la puntera es estrecha.", ["narrow"]],
+  ["La horma es estrecha; la puntera es amplia.", ["narrow", "wide"]],
+  ["La anchura es la habitual y la puntera es amplia.", ["standard", "wide"]],
+  ["¡LAS BOTAS SON ANCHAS PERO ERA OTRO PAR!", []],
+  ["¡LA PUNTERA ES ESTRECHA Y LA HORMA ES AMPLIA!", ["narrow", "wide"]],
+  ["La puntera es angosta, pero el ancho es estándar.", ["narrow", "standard"]],
+  ["Los zapatos son de ancho normal, pero la parte delantera es ancha.", ["standard", "wide"]],
+  ["El zapato es ancho y la horma es amplia.", ["wide"]],
+  ["La horma es estrecha, pero no, era otra talla.", []],
+  ["La puntera es estrecha y la horma no es ancha.", []],
+  ["La horma es ancha, pero la puntera es estrecha. Retiro lo dicho.", []],
+  ["Era otro modelo. La puntera es amplia y la horma es angosta.", []],
+  ["La horma es estrecha, pero la puntera es ancha según mi hermana.", []],
+  ["La puntera es estrecha, rectifico, la horma es ancha.", []],
+  ["La horma es ancha, pero la puntera es estrecha, me equivoqué.", []],
+  ["La puntera es estrecha; quizá la horma es ancha.", []],
+  ["¿La puntera es estrecha y la horma es ancha?", []],
+  ["La horma es ancha o la puntera es estrecha.", []],
+  ["La horma es ancha y estrecha.", []],
+  ["La horma es ancha, pero mis pies son estrechos.", []],
+  ["La horma es amplia y la caja es estrecha.", []],
+  ["La horma es ancha y la puntera es estrecha, llama al ５５５３３３４４４.", []],
+  ["La horma es ancha, ana@example.org, la puntera es estrecha.", []],
+];

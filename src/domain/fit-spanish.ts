@@ -8,22 +8,22 @@ const normalWidth =
   /^(?:el ancho|la anchura) es (?:perfect[oa]|normal|est[aá]ndar|(?:el|la) habitual)$/;
 const relativeWidth = /^(?:el ancho|la anchura) es (menor|mayor) de lo normal$/;
 
-function signalFor(sentence: string): FitSignal | null {
-  if (normalWidth.test(sentence)) return "standard";
-  const comparison = relativeWidth.exec(sentence);
+function signalFor(clause: string): FitSignal | null {
+  if (normalWidth.test(clause)) return "standard";
+  const comparison = relativeWidth.exec(clause);
   if (comparison) return comparison[1] === "menor" ? "narrow" : "wide";
 
-  const exclamation = /^qu[eé] (estrech|angost|anch)[oa]s? (?:es|son) (.+)$/.exec(sentence);
+  const exclamation = /^qu[eé] (estrech|angost|anch)[oa]s? (?:es|son) (.+)$/.exec(clause);
   if (exclamation) {
     const subject = exclamation[2]!;
     if (footwear.exec(subject)?.[0] !== subject && fitArea.exec(subject)?.[0] !== subject)
       return null;
     return exclamation[1] === "anch" ? "wide" : "narrow";
   }
-  const area = fitArea.exec(sentence);
-  const subject = area ?? footwear.exec(sentence);
+  const area = fitArea.exec(clause);
+  const subject = area ?? footwear.exec(clause);
   if (!subject) return null;
-  const predicate = sentence.slice(subject[0].length + 1);
+  const predicate = clause.slice(subject[0].length + 1);
   if (!area && /^me aprietan (?:los dedos|en los laterales del pie)$/.test(predicate))
     return "narrow";
   const verb = /^(?:es|son|me quedan?|tienen? una horma) /.exec(predicate);
@@ -35,7 +35,7 @@ function signalFor(sentence: string): FitSignal | null {
       description,
     );
   if (!width) return null;
-  if (width[1] === "ampli" && !area && !sentence.includes(" horma ")) return null;
+  if (width[1] === "ampli" && !area && !clause.includes(" horma ")) return null;
   return width[1] === "estrech" || width[1] === "angost" ? "narrow" : "wide";
 }
 
@@ -44,13 +44,14 @@ export function spanishFitExcerpts(body: string) {
   if (!/(?:estrech|angost|anch|ampli|aprietan)/i.test(body)) return found;
   // A detached claim can omit its own retraction. Require direct evidence throughout.
   for (const quote of body.trim().split(/(?<=[.!?])\s+/u)) {
+    if (quote.length > 240) return new Map<FitSignal, string>();
     const statement = quote.toLowerCase().replace(/^¡/, "").replace(/[.!]$/, "");
-    const direction = quote.length <= 240 ? signalFor(statement) : null;
-    if (!direction || !isSafeAiExcerpt(quote)) {
-      found.clear();
-      break;
+    for (const clause of statement.split(/,? (?:pero|y) |[,;] /)) {
+      const direction = signalFor(clause);
+      if (!direction) return new Map<FitSignal, string>();
+      if (!found.has(direction)) found.set(direction, quote);
     }
-    if (!found.has(direction)) found.set(direction, quote);
+    if (!isSafeAiExcerpt(quote)) return new Map<FitSignal, string>();
   }
   return found;
 }

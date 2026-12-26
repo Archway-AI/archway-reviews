@@ -1,26 +1,30 @@
 import { strict as assert } from "node:assert";
 import { loadavg } from "node:os";
 import { fitExcerpts, FIT_PERIOD, merchantFitReport } from "../src/domain/fit-evidence.ts";
-import { spanishWidthLabels } from "../test/support/fit-spanish-labels.ts";
+import { spanishWidthLabels, spanishCompoundLabels } from "../test/support/fit-spanish-labels.ts";
 
+const labels = [
+  ...spanishWidthLabels.map(([body, signal]) => [body, signal ? [signal] : []] as const),
+  ...spanishCompoundLabels,
+];
 let correct = 0,
   unsupported = 0,
   missed = 0;
-for (const [body, signal] of spanishWidthLabels) {
+for (const [body, signals] of labels) {
   const matches = fitExcerpts(body, "es");
-  const hit = signal !== null && matches.get(signal) === body;
-  correct += Number(matches.size === Number(hit) && (signal === null || hit));
-  unsupported += matches.size - Number(hit);
-  missed += Number(signal !== null && !hit);
+  const hits = signals.filter((signal) => matches.get(signal) === body).length;
+  correct += Number(matches.size === hits && signals.length === hits);
+  unsupported += matches.size - hits;
+  missed += signals.length - hits;
 }
-console.log(JSON.stringify({ labels: spanishWidthLabels.length, correct, unsupported, missed }));
-assert.equal(correct, spanishWidthLabels.length);
+console.log(JSON.stringify({ labels: labels.length, correct, unsupported, missed }));
+assert.equal(correct, labels.length);
 for (const size of [10, 100, 500]) {
   const reviews = Array.from({ length: size * 2 }, (_, i) => ({
     id: String(i),
     revision: 1,
     variantId: "blue",
-    body: spanishWidthLabels[i % spanishWidthLabels.length]![0],
+    body: labels[i % labels.length]![0],
   }));
   const current = reviews.slice(0, size),
     previous = reviews.slice(size);
@@ -35,9 +39,7 @@ for (const size of [10, 100, 500]) {
     for (const direction of ["narrow", "wide", "standard"] as const) {
       assert.equal(
         window.mentions[direction],
-        sample.filter(
-          (r) => spanishWidthLabels[Number(r.id) % spanishWidthLabels.length]![1] === direction,
-        ).length,
+        sample.filter((r) => labels[Number(r.id) % labels.length]![1].includes(direction)).length,
       );
     }
   }

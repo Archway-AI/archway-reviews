@@ -1,9 +1,18 @@
 import { expect, it } from "vitest";
 import { FIT_PERIOD, fitExcerpts, merchantFitReport } from "../../src/domain/fit-evidence.ts";
-import { spanishWidthLabels } from "../support/fit-spanish-labels.ts";
+import { spanishWidthLabels, spanishCompoundLabels } from "../support/fit-spanish-labels.ts";
 
 it.each(spanishWidthLabels)("checks the complete Spanish statement %s", (body, signal) => {
   expect([...fitExcerpts(body, "es")]).toEqual(signal ? [[signal, body]] : []);
+});
+
+it.each(spanishCompoundLabels)("keeps the full context of %s", (body, signals) => {
+  expect([...fitExcerpts(body, "es")]).toEqual(signals.map((signal) => [signal, body]));
+});
+
+it("withholds earlier evidence when a later compound sentence is too long", () => {
+  const long = "La horma es estrecha y ".repeat(12) + "la puntera es ancha.";
+  expect([...fitExcerpts("El ancho es normal. " + long, "es")]).toEqual([]);
 });
 
 it.each([

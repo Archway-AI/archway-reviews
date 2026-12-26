@@ -48,7 +48,7 @@ it.each(["shopify", "commerce"] as const)(
         return reviewId;
       };
       const narrow = "La horma es estrecha.";
-      const wide = "La puntera es amplia.";
+      const opposed = "La horma es ancha, pero la puntera es estrecha.";
       const standard = "El ancho es normal.";
       for (let i = 0; i < 10; i++) await add(i < 3 ? narrow : standard);
       w.clock.advance(FIT_PERIOD);
@@ -57,9 +57,9 @@ it.each(["shopify", "commerce"] as const)(
       await add("Runs narrow.", "en");
       await add(narrow, "fr");
       await add(narrow, null);
-      for (let i = 0; i < 3; i++) await add(narrow);
-      const removed = await add(wide);
-      await add(standard);
+      for (let i = 0; i < 2; i++) await add(narrow);
+      const removed = await add(opposed);
+      for (let i = 0; i < 2; i++) await add(standard);
       for (let i = 0; i < 5; i++) await add("No son estrechos.");
       const query = "?language=es&variantId=azul";
       for (const merchant of [false, true]) {
@@ -83,16 +83,18 @@ it.each(["shopify", "commerce"] as const)(
           current: {
             sampled: 10,
             matched: 5,
-            mentions: { narrow: 3, wide: 1, standard: 1 },
-            citations: expect.arrayContaining([
-              expect.objectContaining({
-                reviewId: removed,
-                revision: 1,
-                signal: "wide",
-                quote: wide,
-                ...(merchant ? {} : { href: `/v1/${publicKey}/reviews/${removed}` }),
-              }),
-            ]),
+            mentions: { narrow: 3, wide: 1, standard: 2 },
+            citations: expect.arrayContaining(
+              ["wide", "narrow"].map((signal) =>
+                expect.objectContaining({
+                  reviewId: removed,
+                  revision: 1,
+                  signal,
+                  quote: opposed,
+                  ...(merchant ? {} : { href: `/v1/${publicKey}/reviews/${removed}` }),
+                }),
+              ),
+            ),
           },
           previous: { sampled: 10, matched: 10, mentions: { narrow: 3, wide: 0, standard: 7 } },
         });
@@ -124,7 +126,7 @@ it.each(["shopify", "commerce"] as const)(
         expect(after).toMatchObject({
           language: "es",
           recurringNarrowFit: false,
-          current: { sampled: 9, mentions: { wide: 0 } },
+          current: { sampled: 9, matched: 4, mentions: { narrow: 2, wide: 0 } },
         });
         expect(JSON.stringify(after)).not.toContain(removed);
       }
