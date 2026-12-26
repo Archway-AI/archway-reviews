@@ -6,7 +6,7 @@ The first fix limited parent reads on a new PostgreSQL 18.4 connection. Alternat
 
 The [importer](../src/service/importers.ts) inserts up to 500 reviews in a transaction, followed by revisions, references, publication decisions and other dependent rows. PostgreSQL checks the parent for each foreign key. Before table statistics exist, a connection can cache a plan that scans a tenant's email index for each review ID. The first diagnostic observed 4,500 probes of `review_tenant_email` across the first slice's writes. They fetched 1,127,250 entries.
 
-In `f433095` the importer requested transaction-local custom plans until it had created 500 reviews. The next slice then used the existing unique `(tenant_id, id)` index on a fresh connection. Disabling bitmap scans in a separate experiment left the costly lookups intact. The initial fix missed connections that had cached the broad plan before the import began.
+In `6524116` the importer requested transaction-local custom plans until it had created 500 reviews. The next slice then used the existing unique `(tenant_id, id)` index on a fresh connection. Disabling bitmap scans in a separate experiment left the costly lookups intact. The initial fix missed connections that had cached the broad plan before the import began.
 
 Each slice creating new rows now checks `public.review` before insertion until the planner reports a positive row estimate. An already analyzed table needs just one check per import. Otherwise each slice takes one SQL round trip for the check.
 
@@ -26,7 +26,7 @@ REVIEWS_COLD_WRITE_PROFILE=1 pnpm test --silent=false --maxWorkers=1 \
   test/service/import-fk-plan.test.ts test/service/migration-cold-write.test.ts
 ```
 
-| Batch of 2,000 jobs | Parent visits at 278f790 | Parent visits at f433095 |
+| Batch of 2,000 jobs | Parent visits at 278f790 | Parent visits at 6524116 |
 | ------------------- | -----------------------: | -----------------------: |
 | First               |                  501,000 |                  501,000 |
 | Second              |                1,501,000 |                    2,000 |
@@ -47,7 +47,7 @@ Two one-client pools use the application role. Both insert 16 outbox rows for a 
 
 Forcing custom plans on every unanalyzed slice, even for a fresh backend, cost a median 265.695 ms in outbox foreign key checks during the first 12 batches of the 15,001-row profile. Allowing the first writer on an empty table to reuse its plans brought this to 5.243 ms before analysis and 5.423 ms afterward. Both verified 15,001 reviews and 60,004 jobs. The shared machine was heavily loaded.
 
-For elapsed comparisons, alternate the order of the two versions over five pairs, starting with `14dde1f` then `a97e030`. Use the same two pools and CSV generator as the regression, fresh databases per trial, and no tuple counters. Time `importCsvStream` including hashing. Count SQL calls inside that interval. Check four jobs per new review. One-minute load ranged from 184 to 218 on the 12-core Studio.
+For elapsed comparisons, alternate the order of the two versions over five pairs, starting with `eebd141` then `5681e5b`. Use the same two pools and CSV generator as the regression, fresh databases per trial, and no tuple counters. Time `importCsvStream` including hashing. Count SQL calls inside that interval. Check four jobs per new review. One-minute load ranged from 184 to 218 on the 12-core Studio.
 
 | Previous activity on each backend      | New reviews | Calls before → after | Before median (range), ms | After median (range), ms |
 | -------------------------------------- | ----------: | -------------------: | ------------------------: | -----------------------: |
@@ -59,7 +59,7 @@ For the first row prime each connection by importing 16 published Yotpo rows usi
 
 ## Initial single-connection comparison
 
-Use `278f790b7e65b95eabeb02c6fcd73d33d9fed8a6` as baseline and `f433095e1031cd1ac1e450c487722a0e00c6ba87` as candidate. Alternate baseline then candidate five times for each condition, with a new database per import. The timing includes CSV hashing, parsing, matching, writes and transaction completion. Setup, fixture seeding, statistics maintenance and post-run counts are outside it. The two conditions have different input sizes. Compare versions within a row only.
+Use `278f790b7e65b95eabeb02c6fcd73d33d9fed8a6` as baseline and `6524116b2249ed12acaaf8c5d58eafdf99c362bb` as candidate. Alternate baseline then candidate five times for each condition, with a new database per import. The timing includes CSV hashing, parsing, matching, writes and transaction completion. Setup, fixture seeding, statistics maintenance and post-run counts are outside it. The two conditions have different input sizes. Compare versions within a row only.
 
 | Condition                                             | New reviews |   Jobs | Baseline median (range), ms | Candidate median (range), ms |
 | ----------------------------------------------------- | ----------: | -----: | --------------------------: | ---------------------------: |
