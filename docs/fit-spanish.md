@@ -31,6 +31,12 @@ for run in 1 2 3 4 5; do node scripts/fit-spanish-benchmark.ts; done
 
 The previous English matcher run directly on the [44 development labels](../test/support/fit-spanish-labels.ts) missed all 17 expected Spanish statements and accepted one English example. The Spanish matcher returned all 17 exact excerpts and abstained on the other 27. The unchanged English benchmark matched 51 of 51 labels and all 21 additional reviews. These fixtures describe development coverage. They do not estimate production accuracy.
 
+The checks also cover direct remarks about the shoe last, the front of the shoe and regional terms such as “Los tenis son angostos.” Review-wide corrections can invalidate a statement that sounds conclusive by itself. For example, “La horma es estrecha. Perdón, me refería al modelo anterior.” contributes to the sampled count and contributes no fit signal. The matcher can miss a valid observation if another sentence mentions a different pair or a wrong size.
+
+A separate reviewer wrote 70 synthetic examples before reading the matcher. At `4986bcc3`, it found 20 of 37 expected signals. A targeted check then exposed eight false signals in 12 corrections. Three retracted claims per period incorrectly triggered recurring alerts for a product and its variant. After using those examples for development, replay found 29 of 37 signals, no incorrect signals and no alerts from the retractions. The eight omissions include statements without an explicit subject. The original sets overlap the development labels. These are regression results. Validation against new human labels remains open.
+
+## Original measurements at `4986bcc3`
+
 Five Node 24.22.2 processes on a shared Apple M2 Max each warmed up ten comparisons per size, then measured 100 merchant reports across two equally sized periods. Each report was checked for equality outside its timed call. The table gives medians across runs in milliseconds. CPU and elapsed totals include checks. Peak RSS is the largest process high-water mark in KiB at that size.
 
 | Reviews per period |   p50 |   p95 |    p99 | CPU per 100 | Elapsed per 100 | Peak RSS |

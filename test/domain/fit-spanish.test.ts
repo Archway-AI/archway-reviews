@@ -7,6 +7,10 @@ it.each(spanishWidthLabels)("checks the complete Spanish statement %s", (body, s
 });
 
 it.each([
+  "La horma es estrecha. Hablaba de otro calzado.",
+  "La horma es estrecha. Me confundí de modelo.",
+  "La horma es estrecha. Retiro lo dicho.",
+  "La horma es estrecha. Corrección: me quedan bien.",
   "La horma es estrecha. Me equivoqué…",
   "Las botas son estrechas. Me equivoque\u0301…",
   "El zapato es ancho. No estoy segura…",
@@ -64,17 +68,24 @@ it("excludes retracted statements from product and variant alerts across both pe
 
 it.each([
   ["Los tenis son angostos.", "narrow"],
+  ["Estos tenis me aprietan en los laterales del pie.", "narrow"],
+  ["¡Qué anchas son estas sandalias!", "wide"],
+  ["¡Qué angosta es la puntera!", "narrow"],
   ["Mis botas son angostas de ancho.", "narrow"],
   ["El calzado tiene una horma estrecha.", "narrow"],
   ["El zapato tiene una horma ancha.", "wide"],
   ["Estas deportivas son de horma amplia.", "wide"],
   ["La parte delantera es ancha.", "wide"],
   ["La anchura es la habitual.", "standard"],
+  ["El ancho es menor de lo normal.", "narrow"],
+  ["La anchura es mayor de lo normal.", "wide"],
 ] as const)("reports direct footwear descriptions verbatim in %s", (body, signal) => {
   expect([...fitExcerpts(body, "es")]).toEqual([[signal, body]]);
 });
 
 it.each([
+  "¡Qué ancha es la caja!",
+  "¡Qué anchas son estas sandalias según mi amiga!",
   "Los tenis no son angostos.",
   "El zapato tiene una horma ancha según el fabricante.",
   "La parte delantera de la caja es ancha.",
