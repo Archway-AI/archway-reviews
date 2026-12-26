@@ -113,3 +113,41 @@ it("checks every bucket and refuses malformed rows, including at the end of a fi
   compare([a, invalid], 2);
   compare([a, join(dir, "missing")], 2);
 });
+
+it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
+  "enforces the native and inventory limits without narrowing the original two-file command",
+  () => {
+    const path = join(dir, "boundary");
+    const rows = Array.from({ length: 300_000 }, (_, i) =>
+      JSON.stringify({ ...row, id: String(i) }),
+    ).join(",");
+    function run(engine: "node" | "rust", inventory: boolean, status: number) {
+      const args = [path, path, ...(inventory ? ["--inventory", catalog] : [])];
+      const rust = engine === "rust";
+      const result = spawnSync(
+        rust ? "tools/reviews-ratings/target/release/reviews-ratings" : process.execPath,
+        rust ? args : ["scripts/reconcile-ratings.ts", ...args],
+        { encoding: "utf8", timeout: 60_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(status);
+      if (status === 2) {
+        expect(result.stdout).toBe("");
+        expect(result.stderr).not.toContain(dir);
+      } else
+        expect(JSON.parse(result.stdout)).toEqual({
+          matched: true,
+          subjects: rust ? 300_000 : 300_001,
+          differences: [],
+        });
+    }
+    writeFileSync(path, "[" + rows + "]");
+    run("rust", false, 0);
+    writeFileSync(path, "[" + rows + "," + JSON.stringify(group) + "]");
+    run("rust", false, 2);
+    run("node", false, 0);
+    run("rust", true, 2);
+    run("node", true, 2);
+  },
+  120_000,
+);
