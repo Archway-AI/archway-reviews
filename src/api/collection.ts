@@ -702,8 +702,9 @@ const FORM_SCRIPT = `(function () {
       if (!confirmedReview(res.status, data)) return keepDraft();
       clearAttempt(product);
       say("");
-      var offered = data.created && data.incentiveStatus === "offered" && product.dataset.reward === "1";
-      if (data.incentiveStatus === "unavailable") {
+      var matches = cfg.incentiveVersion === data.incentiveVersion;
+      var offered = matches && data.created && data.incentiveStatus === "offered" && product.dataset.reward === "1";
+      if (!matches || data.incentiveStatus === "unavailable") {
         products.forEach(function (p) { p.dataset.reward = "0"; });
       }
       markReviewed(product);
@@ -912,6 +913,10 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       : null;
   const storeName = view.storeName?.trim() || null;
   const reward = view.incentiveDisclosure?.trim() || null;
+  const version =
+    reward && view.incentiveVersion
+      ? ` data-incentive-version="${escapeHtml(view.incentiveVersion)}"`
+      : "";
   const maxVideos = view.allowVideo ? MAX_VIDEOS_PER_REVIEW : 0;
   const accept = [...IMAGE_TYPES, ...(view.allowVideo ? VIDEO_TYPES : [])].join(",");
   const preview = endpoints === null;
@@ -992,7 +997,7 @@ ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` :
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-<form id="review-form" novalidate autocomplete="off" data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
+<form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}

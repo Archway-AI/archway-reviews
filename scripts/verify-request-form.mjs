@@ -22,14 +22,15 @@ let interruption;
 const handler = createCollectionHandler({
   collection: {
     async loadFormByToken(token) {
-      const reward = ["revision", "disabled", "offered"].includes(token);
+      const reward = ["revision", "disabled", "offered", "legacy", "changed"].includes(token);
       return {
         orderId: "sample",
         storeName: "Fieldwork Goods",
         accentColor: "#0F766E",
         logoUrl: null,
         incentiveDisclosure: reward ? "Synthetic thank-you" : null,
-        incentiveRequiresMedia: token === "revision" || token === "disabled",
+        incentiveRequiresMedia: reward && token !== "offered",
+        ...(token === "legacy" || token === "changed" ? { incentiveVersion: "first" } : {}),
         allowVideo: false,
         items: ["Stoneware mug", "Copper kettle"].map((title, i) => ({
           productId: "p" + i,
@@ -79,6 +80,14 @@ const handler = createCollectionHandler({
       if (token === "revision" && input.productId === "p0") {
         return { reviewId, created: false, revision: 2, incentiveStatus: "reviewed" };
       }
+      if (token === "legacy" || token === "changed")
+        return {
+          reviewId,
+          created: true,
+          revision: 1,
+          incentiveStatus: "offered",
+          incentiveVersion: token === "changed" ? "second" : "first",
+        };
       if (token === "disabled")
         return { reviewId, created: true, revision: 1, incentiveStatus: "unavailable" };
       if (token === "offered" || token === "revision")
@@ -194,7 +203,7 @@ async function verify(width, scheme) {
         assert.equal(await inspect("document.activeElement.id"), "done-view");
         assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
       };
-      for (const token of ["revision", "disabled", "offered"]) {
+      for (const token of ["revision", "disabled", "offered", "legacy", "changed"]) {
         await browser("open", origin + "/v1/collect/" + token + "?productId=p0");
         const mixed = token === "revision";
         assert.equal(await shown(".reward"), !mixed);
@@ -209,10 +218,11 @@ async function verify(width, scheme) {
         }
         await submit();
         assert.equal(await shown("#reward-sent-note"), token === "offered");
-        if (token !== "offered") assert.equal(await shown("#reward-media-note"), false);
+        if (token !== "offered")
+          assert.equal(await shown("#reward-media-note"), token === "legacy");
         await browser("click", "#next-btn");
         assert.equal((await state()).product, "p1");
-        assert.equal(await shown(".reward"), token !== "disabled");
+        assert.equal(await shown(".reward"), token !== "disabled" && token !== "changed");
         if (mixed) {
           await submit();
           assert.equal(await shown("#reward-media-note"), true);
@@ -756,7 +766,7 @@ try {
     await verify(390, "light");
     await verify(1440, "dark");
     const offers = process.argv.includes("--offers-only");
-    assert.equal(submissions.length, offers ? 8 : 17);
+    assert.equal(submissions.length, offers ? 12 : 17);
     assert.equal(checks.length, offers ? 0 : 13);
     assert.equal(uploads.length, offers ? 0 : 4);
   }

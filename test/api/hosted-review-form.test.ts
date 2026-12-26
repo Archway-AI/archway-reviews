@@ -243,6 +243,60 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(view.incentiveDisclosure).toBeNull();
   });
 
+  it.each(["unchanged", "changed", "disabled"] as const)(
+    "reports live media terms on a new submission through a link without an offer claim (%s)",
+    async (scenario) => {
+      const { id } = await w.tenant();
+      await applyPolicy(id);
+      await enableIncentive(id);
+      const { requests, handler } = services(
+        undefined,
+        resolveEntitlements({ planTier: "growth", status: "active" }),
+      );
+      const token = await seedOrder(requests, id, "media-" + scenario);
+      expect(
+        JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString()),
+      ).not.toHaveProperty("offer");
+      const url = APP + "/v1/collect/" + token;
+      const html = await (await handler(htmlGet(url))).text();
+      expect(html).toContain(DISCLOSURE);
+      expect(html).toContain('id="reward-media-note"');
+      const version = /data-incentive-version="([^"]+)"/.exec(html)?.[1];
+      if (scenario === "changed")
+        await createIncentiveService({ pool: w.pool, clock: w.clock }).upsertProgram(
+          id,
+          { ...program, rewardValue: 20 },
+          lead,
+        );
+      if (scenario === "disabled") await enableIncentive(id, { enabled: false });
+      const submit = () =>
+        handler(
+          new Request(url + "/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": randomUUID() },
+            body: JSON.stringify({ productId: "prod-mug", body: "The handle chipped.", rating: 1 }),
+          }),
+        );
+      const submitted = await submit();
+      expect(submitted.status).toBe(201);
+      const receipt = await submitted.json();
+      expect(receipt).toMatchObject({
+        created: true,
+        incentiveStatus: scenario === "disabled" ? "unavailable" : "offered",
+      });
+      expect(version).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+      if (scenario === "unchanged") expect(receipt).toHaveProperty("incentiveVersion", version);
+      else if (scenario === "changed") {
+        expect(receipt).toHaveProperty("incentiveVersion", expect.any(String));
+        expect(receipt).not.toHaveProperty("incentiveVersion", version);
+      } else expect(receipt).not.toHaveProperty("incentiveVersion");
+      expect(await (await submit()).json()).toMatchObject({
+        created: false,
+        incentiveStatus: scenario === "disabled" ? "unavailable" : "reviewed",
+      });
+    },
+  );
+
   it.each(["absent", "disabled", "lapsed", "points"] as const)(
     "captures only the entitled offer on the first signed submission (%s)",
     async (state) => {
@@ -368,6 +422,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       accentColor: "#0F766E",
       logoUrl: "https://cdn.example.com/logo.png",
       incentiveDisclosure: DISCLOSURE,
+      incentiveVersion: expect.stringMatching(/^[a-zA-Z0-9_-]{43}$/),
       incentiveRequiresMedia: true,
       allowVideo: false,
       items: [

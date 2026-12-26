@@ -96,6 +96,8 @@ export interface CollectionFormView {
   readonly logoUrl: string | null;
   /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
   readonly incentiveDisclosure: string | null;
+  /** Links without signed terms use this value only to match the displayed offer to the receipt. */
+  readonly incentiveVersion?: string;
   /** The reward needs a photo or video. False whenever no reward is offered. */
   readonly incentiveRequiresMedia: boolean;
   readonly allowVideo: boolean;
@@ -189,7 +191,8 @@ export interface CollectionService {
     readonly reviewId: string;
     readonly revision: number;
     readonly created: boolean;
-    /** Only a new review under the matching email offer can confirm reward terms. */
+    /** Only a new review with a live offer can confirm reward terms. */
+    readonly incentiveVersion?: string;
     readonly incentiveStatus?: "offered" | "unavailable" | "reviewed";
   }>;
   uploadMediaByToken(token: string, reviewId: string, bytes: Uint8Array): Promise<UploadedMedia>;
@@ -626,6 +629,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         accentColor: template.accentColor,
         logoUrl: template.logoUrl,
         incentiveDisclosure: reward?.disclosureText ?? null,
+        ...(claims.offer === undefined && reward && ref ? { incentiveVersion: ref } : {}),
         incentiveRequiresMedia: reward?.requireMedia ?? false,
         allowVideo: allowsCapability(entitlements, "videoReviews"),
         ...(defaultLocale ? { defaultLocale } : {}),
@@ -675,7 +679,8 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         throw new ReviewError("invalid_command_id");
       const now = clock.now();
 
-      const emailGrant = claims.offer ? await getEntitlements?.(claims.tenantId) : undefined;
+      const entitlements =
+        claims.offer === null ? undefined : await getEntitlements?.(claims.tenantId);
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await lockActiveTenant(db, claims.tenantId);
         await db.query(
@@ -727,7 +732,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           existing,
           email,
           variantId: variants.get(matchedItem.productId),
-          program: existing && !claims.offer ? null : await getProgram(db, claims.tenantId),
+          program: claims.offer === null ? null : await getProgram(db, claims.tenantId),
         };
       });
 
@@ -807,10 +812,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         created = false;
       };
 
-      const entitlements =
-        claims.offer === undefined && context.program?.enabled
-          ? await getEntitlements?.(claims.tenantId)
-          : emailGrant;
       const offer = offeredProgram(context.program, entitlements, claims.offer);
       if (context.existing) {
         await reviseExisting(context.existing.id, context.existing.variantId);
@@ -877,9 +878,11 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       }
 
       const result = { reviewId: reviewId!, revision: revision!, created: created! };
-      if (claims.offer === undefined) return result;
       return {
         ...result,
+        ...(claims.offer === undefined && offer
+          ? { incentiveVersion: invitationOffer(offer).ref }
+          : {}),
         incentiveStatus: !offer ? "unavailable" : result.created ? "offered" : "reviewed",
       };
     },
