@@ -603,26 +603,69 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
           };
           return { email: row.email, insert };
         });
-        const inserts = prepared.map((item) => item.insert);
+        const candidateHmacs = prepared.flatMap(
+          (item) => item.insert.retainedEmailHmacs ?? [item.insert.emailHmac],
+        );
+        // FINAL13-P1-01: resolve existing campaign recipients via primary OR retained HMAC overlap
+        // under the campaign `FOR UPDATE` lock BEFORE inserting, so rotated-key re-enrollment
+        // (k1 -> k2, k2 -> k1, or pre-0046 scrubbed rows) never creates duplicate recipients.
+        const existingMatches = await store.findExistingCampaignRecipientMatches(
+          db,
+          tenantId,
+          campaignId,
+          candidateHmacs,
+        );
+        const existingHmacSet = new Set<string>();
+        for (const match of existingMatches) {
+          if (match.emailHmac) existingHmacSet.add(match.emailHmac);
+          for (const h of match.retainedEmailHmacs) {
+            if (h) existingHmacSet.add(h);
+          }
+        }
+        const existingDuplicates: typeof prepared = [];
+        const toInsert: typeof prepared = [];
+        for (const item of prepared) {
+          const itemHmacs = item.insert.retainedEmailHmacs ?? [item.insert.emailHmac];
+          if (itemHmacs.some((h) => existingHmacSet.has(h))) {
+            existingDuplicates.push(item);
+          } else {
+            toInsert.push(item);
+          }
+        }
+
         const now = clock.now();
-        const inserted = await store.insertRecipients(db, tenantId, campaignId, inserts, now);
+        const inserted =
+          toInsert.length > 0
+            ? await store.insertRecipients(
+                db,
+                tenantId,
+                campaignId,
+                toInsert.map((item) => item.insert),
+                now,
+              )
+            : [];
         const insertedIds = new Set(inserted);
-        const skippedDuplicates = prepared.filter((item) => !insertedIds.has(item.insert.id));
-        const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
-        // FINAL12-P1-02: backfill/union `retained_email_hmacs` on existing duplicate or
-        // earlier-key recipients in this campaign without altering duplicate return counts or
-        // recipient status/schedule.
+        const allDuplicates = [
+          ...existingDuplicates,
+          ...toInsert.filter((item) => !insertedIds.has(item.insert.id)),
+        ];
+        // FINAL12-P1-02 / FINAL13-P1-01: backfill/union `retained_email_hmacs` on existing
+        // duplicate or rotated-key recipients in this campaign without altering duplicate return
+        // counts, recipient status, schedule, or existing ciphertext retention state.
         const backfilledIds =
-          skippedDuplicates.length > 0 || heldKeyIds.length > 1
+          allDuplicates.length > 0
             ? await store.backfillRetainedEmailHmacsForCampaign(
                 db,
                 tenantId,
                 campaignId,
-                prepared.map((item) => item.insert.retainedEmailHmacs ?? [item.insert.emailHmac]),
+                allDuplicates.map(
+                  (item) => item.insert.retainedEmailHmacs ?? [item.insert.emailHmac],
+                ),
               )
             : [];
-        const newlyInserted = prepared.filter((item) => insertedIds.has(item.insert.id));
-        const toCoordinate = backfilledIds.length > 0 ? prepared : newlyInserted;
+        const newlyInserted = toInsert.filter((item) => insertedIds.has(item.insert.id));
+        const toCoordinate =
+          backfilledIds.length > 0 ? [...newlyInserted, ...allDuplicates] : newlyInserted;
         if (toCoordinate.length > 0) {
           // Match each recipient independently (with rotated-key derivation while plaintext is in
           // hand) so an unrelated batch recipient's hash is never merged into another customer's
@@ -640,7 +683,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         }
         return {
           enrolled: inserted.length,
-          duplicates: inserts.length - inserted.length,
+          duplicates: prepared.length - inserted.length,
           duplicatesInBatch,
         };
       });

@@ -1557,6 +1557,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const effectiveCustomerId = input.customerId ?? existing?.customerId ?? null;
         const incomingMatchesExisting =
           existing !== undefined && [...incomingHmacSet].some((h) => existingHmacSet.has(h));
+        let existingLocked = false;
+        let incomingLocked = false;
         let preserveExistingEmail = false;
         if (
           existing &&
@@ -1568,22 +1570,53 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           // If this customer or either email (under any stored/retained keyring version) already
           // carries an `erasure_locked` GDPR tombstone, preserve ALL of the existing order's
           // identity columns untouched AND fail closed for delivery (FINAL4-P1-01 / FINAL12-P1-04).
-          const suppressionCheckHmacs = [...new Set([...existingHmacSet, ...incomingHmacSet])];
-          const locked = await db.query(
-            `select 1 from suppression
-             where tenant_id = $1
-               and erasure_locked = true
-               and (
-                 ($2::text is not null and customer_id = $2)
-                 or email_hmac = any($3::text[])
-               )
-             limit 1`,
-            [tenantId, effectiveCustomerId, suppressionCheckHmacs],
+          // Track `existingLocked` separately from `incomingLocked` so a rejected foreign identity
+          // replayed onto an erasure-locked order can NEVER contaminate the existing order's open
+          // redaction job (FINAL13-P1-02).
+          const existingHmacList = [...existingHmacSet];
+          const incomingHmacList = [...incomingHmacSet];
+          const locked = await db.query<{ existingLocked: boolean; incomingLocked: boolean }>(
+            `select
+               exists (
+                 select 1 from suppression
+                 where tenant_id = $1
+                   and erasure_locked = true
+                   and (
+                     ($2::text is not null and customer_id = $2)
+                     or email_hmac = any($3::text[])
+                   )
+               ) as "existingLocked",
+               exists (
+                 select 1 from suppression
+                 where tenant_id = $1
+                   and erasure_locked = true
+                   and (
+                     ($4::text is not null and customer_id = $4)
+                     or email_hmac = any($5::text[])
+                   )
+               ) as "incomingLocked"`,
+            [
+              tenantId,
+              existing.customerId,
+              existingHmacList,
+              input.customerId ?? null,
+              incomingHmacList,
+            ],
           );
-          if (locked.rows.length > 0) {
+          existingLocked = locked.rows[0]?.existingLocked === true;
+          incomingLocked = locked.rows[0]?.incomingLocked === true;
+          if (existingLocked || incomingLocked) {
             preserveExistingEmail = true;
           }
         }
+        // FINAL13-P1-02: when an existing order is already revoked (`WHERE revoked_at IS NULL`
+        // rejects the update) or its existing identity is already `erasure_locked` (so
+        // `preserveExistingEmail` rejects incoming's identity), a differing incoming identity was
+        // rejected by the order row and MUST NOT expand or match open redaction jobs.
+        const incomingIdentityRejected =
+          existing !== undefined &&
+          !incomingMatchesExisting &&
+          (existing.revokedAt !== null || existingLocked);
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -1615,77 +1648,129 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
         // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
-        // Match against ALL retained keyring versions (`existing` + `incoming`) so rotated-key
-        // guest orders still match pre-rotation open redaction jobs (FINAL10-P1-01), durably
-        // merging all prior + incoming emails and keyed HMACs and bumping `revision`.
-        const matchHmacs = [...new Set([...existingHmacSet, ...incomingHmacSet])];
-        const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
-          `select id, customer_id as "customerId"
-           from customer_redaction_job
-           where tenant_id = $1
-             and completed_at is null
-             and (
-               ($2::text is not null and customer_id = $2)
-               or $3 = any(order_ids)
-               or (
-                 cardinality($4::text[]) > 0
-                 and jsonb_typeof(email_hmacs) = 'array'
-                 and exists (
-                   select 1
-                   from jsonb_array_elements(email_hmacs) as elem
-                   where elem->>'hmac' = any($4::text[])
+        // Match against ALL retained keyring versions so rotated-key guest orders still match
+        // pre-rotation open redaction jobs (FINAL10-P1-01), while excluding rejected foreign
+        // identities on preserved or already-revoked orders (FINAL13-P1-02).
+        const skipNoopScrubbedOrder =
+          incomingIdentityRejected &&
+          existing.revokedAt !== null &&
+          existing.customerId === null &&
+          existingHmacSet.size === 0;
+        if (!skipNoopScrubbedOrder) {
+          const openJobCustomerId = incomingIdentityRejected
+            ? (existing?.customerId ?? null)
+            : effectiveCustomerId;
+          const matchHmacs = incomingIdentityRejected
+            ? [...existingHmacSet]
+            : [...new Set([...existingHmacSet, ...incomingHmacSet])];
+          const incomingMatchCustomerId = incomingIdentityRejected
+            ? null
+            : (input.customerId ?? null);
+          const incomingMatchHmacs = incomingIdentityRejected ? [] : [...incomingHmacSet];
+          const { rows: openJobs } = await db.query<{
+            id: string;
+            customerId: string | null;
+            matchedIncoming: boolean;
+          }>(
+            `select
+               id,
+               customer_id as "customerId",
+               (
+                 ($5::text is not null and customer_id = $5)
+                 or (
+                   cardinality($6::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($6::text[])
+                   )
+                 )
+               ) as "matchedIncoming"
+             from customer_redaction_job
+             where tenant_id = $1
+               and completed_at is null
+               and (
+                 ($2::text is not null and customer_id = $2)
+                 or $3 = any(order_ids)
+                 or (
+                   cardinality($4::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($4::text[])
+                   )
                  )
                )
-             )
-           order by id asc`,
-          [tenantId, effectiveCustomerId, input.orderId, matchHmacs],
-        );
-
-        if (openJobs.length > 0) {
-          const jobEmails: string[] = [];
-          const jobHmacs: KeyedEmailHmac[] = [];
-          if (existing?.emailHmac) {
-            jobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
-          }
-          for (const retained of existing?.retainedEmailHmacs ?? []) {
-            if (retained) jobHmacs.push({ hmac: retained, keyId: null });
-          }
-          for (const entry of existingAllKeyedHmacs) {
-            jobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
-          }
-          if (priorEmail) jobEmails.push(priorEmail);
-          if (email) jobEmails.push(email.toLowerCase());
-          if (hashed) jobHmacs.push({ hmac: hashed.hmac, keyId: hashed.keyId });
-          for (const entry of incomingAllKeyedHmacs) {
-            jobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
-          }
-
-          const advisoryCustomers = [
-            ...new Set(
-              openJobs
-                .map((job) => job.customerId)
-                .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
-            ),
-          ].sort();
-          for (const advisoryCustomerId of advisoryCustomers) {
-            await db.query(
-              "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
-              [tenantId, advisoryCustomerId],
-            );
-          }
-          for (const openJob of openJobs) {
-            await mergeCustomerRedactionJobInTx(
-              db,
+             order by id asc`,
+            [
               tenantId,
-              openJob.id,
-              {
-                emails: jobEmails,
-                emailHmacs: jobHmacs,
-                orderIds: [input.orderId],
-                forceBumpRevision: true,
-              },
-              now,
-            );
+              openJobCustomerId,
+              input.orderId,
+              matchHmacs,
+              incomingMatchCustomerId,
+              incomingMatchHmacs,
+            ],
+          );
+
+          if (openJobs.length > 0) {
+            const existingJobEmails: string[] = [];
+            const existingJobHmacs: KeyedEmailHmac[] = [];
+            if (existing?.emailHmac) {
+              existingJobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
+            }
+            for (const retained of existing?.retainedEmailHmacs ?? []) {
+              if (retained) existingJobHmacs.push({ hmac: retained, keyId: null });
+            }
+            for (const entry of existingAllKeyedHmacs) {
+              existingJobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
+            }
+            if (priorEmail) existingJobEmails.push(priorEmail);
+
+            const incomingJobEmails: string[] = [];
+            const incomingJobHmacs: KeyedEmailHmac[] = [];
+            if (!incomingIdentityRejected) {
+              if (email) incomingJobEmails.push(email.toLowerCase());
+              if (hashed) incomingJobHmacs.push({ hmac: hashed.hmac, keyId: hashed.keyId });
+              for (const entry of incomingAllKeyedHmacs) {
+                incomingJobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
+              }
+            }
+
+            const advisoryCustomers = [
+              ...new Set(
+                openJobs
+                  .map((job) => job.customerId)
+                  .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+              ),
+            ].sort();
+            for (const advisoryCustomerId of advisoryCustomers) {
+              await db.query(
+                "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+                [tenantId, advisoryCustomerId],
+              );
+            }
+            for (const openJob of openJobs) {
+              const includeIncoming =
+                !incomingIdentityRejected && (!preserveExistingEmail || openJob.matchedIncoming);
+              await mergeCustomerRedactionJobInTx(
+                db,
+                tenantId,
+                openJob.id,
+                {
+                  emails: includeIncoming
+                    ? [...existingJobEmails, ...incomingJobEmails]
+                    : existingJobEmails,
+                  emailHmacs: includeIncoming
+                    ? [...existingJobHmacs, ...incomingJobHmacs]
+                    : existingJobHmacs,
+                  orderIds: [input.orderId],
+                  forceBumpRevision: true,
+                },
+                now,
+              );
+            }
           }
         }
       });

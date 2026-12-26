@@ -191,6 +191,50 @@ export interface RecipientInsert {
   readonly shipmentReference: string | null;
 }
 
+export interface ExistingCampaignRecipientMatch {
+  readonly id: string;
+  readonly emailHmac: string | null;
+  readonly retainedEmailHmacs: readonly string[];
+}
+
+/**
+ * Resolves existing recipients in a campaign that match any candidate HMAC via primary
+ * `email_hmac` OR `retained_email_hmacs` overlap, locking matched rows in deterministic
+ * `id ASC` order before insertion (`FINAL13-P1-01`).
+ */
+export async function findExistingCampaignRecipientMatches(
+  db: Q,
+  tenantId: string,
+  campaignId: string,
+  candidateHmacs: readonly string[],
+): Promise<readonly ExistingCampaignRecipientMatch[]> {
+  const unique = [
+    ...new Set(candidateHmacs.filter((h): h is string => typeof h === "string" && h.length > 0)),
+  ];
+  if (unique.length === 0) return [];
+  const { rows } = await db.query<{
+    id: string;
+    emailHmac: string | null;
+    retainedEmailHmacs: string[];
+  }>(
+    `select
+       id,
+       email_hmac as "emailHmac",
+       retained_email_hmacs as "retainedEmailHmacs"
+     from sampling_recipient
+     where tenant_id = $1
+       and campaign_id = $2
+       and (
+         email_hmac = any($3::text[])
+         or retained_email_hmacs && $3::text[]
+       )
+     order by id asc
+     for update`,
+    [tenantId, campaignId, unique],
+  );
+  return rows;
+}
+
 /** Returns the ids it inserted. An address already on the roster is skipped. */
 export async function insertRecipients(
   db: Q,
