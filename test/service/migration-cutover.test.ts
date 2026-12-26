@@ -3,13 +3,14 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { reconcileRatings } from "../../src/domain/migration-reconciliation.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
 import {
   createRatingSyncService,
   type HostMetafieldWritePayload,
 } from "../../src/service/rating-sync.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld, DAY, lead } from "../support/world.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const sources = [
   {
@@ -47,6 +48,121 @@ const cases = sources.flatMap((vendor) =>
   (["shopify", "commerce"] as const).map((host) => ({ host, ...vendor })),
 );
 
+function importFixture(pool: World["pool"], clock: World["clock"]) {
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const core = createReviewCore({ pool, clock, keyring });
+  const svc = createImportService({
+    pool,
+    core,
+    clock,
+    keyring,
+    resolveProductId: ({ productId }) => productId,
+  });
+  return { core, svc };
+}
+
+it.each(cases)(
+  "withdraws only the restricted $source reply while both reviews stay published on $host",
+  async ({ host, source, header, visible, product }) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { core, svc } = importFixture(pool, w.clock);
+      const { id } = await core.createTenant({ host, shopKey: "synthetic.example.com" });
+      const reads = createPublicReads(pool);
+      // Identical reply text on another review must remain visible.
+      const receive = (showReply: boolean) => {
+        const csv = [
+          header,
+          `a,${product},1,Too narrow,2026-11-29T06:00:00Z,${visible},Thanks,${showReply}`,
+          `b,${product},5,Fits well,2026-11-29T10:00:00Z,${visible},Thanks,true`,
+        ].join("\n");
+        return svc.importCsvStream(id, { source, ...csvImportHashes(source, csv), chunks: [csv] });
+      };
+      const baseline = await receive(true);
+      expect(baseline.counts).toMatchObject({ created: 2, publishedOnImport: 2 });
+      const replies = async () =>
+        (
+          await w.pool.query<{
+            source_id: string;
+            review_id: string;
+            reply_id: string;
+            body: string;
+            shown_on_site: boolean;
+            emailed: boolean;
+          }>(
+            `select f.source_id, f.review_id, p.id as reply_id, p.body, p.shown_on_site, p.emailed
+             from review_external_ref f join reply p
+               on p.tenant_id=f.tenant_id and p.review_id=f.review_id
+             where f.tenant_id=$1 and f.source=$2 order by f.source_id`,
+            [id, baseline.source],
+          )
+        ).rows;
+      const original = await replies();
+      expect(original).toMatchObject([
+        { source_id: "a", shown_on_site: true, emailed: false },
+        { source_id: "b", shown_on_site: true, emailed: false },
+      ]);
+      const target = original[0]!;
+      const control = original[1]!;
+      const checkPublic = async (showReply: boolean) => {
+        const page = await reads.productPage(id, "42", {});
+        const expected = [
+          {
+            id: target.review_id,
+            body: "Too narrow",
+            rating: 1,
+            replies: showReply ? [{ body: "Thanks" }] : [],
+          },
+          { id: control.review_id, body: "Fits well", rating: 5, replies: [{ body: "Thanks" }] },
+        ];
+        expect(page.summary.count).toBe(2);
+        expect(page.reviews.toSorted((a, b) => a.rating - b.rating)).toMatchObject(expected);
+        for (const review of expected)
+          expect(await reads.review(id, review.id)).toMatchObject(review);
+      };
+      await checkPublic(true);
+      w.clock.advance(DAY);
+      const delta = await receive(false);
+      expect(delta.counts).toMatchObject({
+        created: 0,
+        merged: 2,
+        unmapped: 0,
+        remoderationOpened: 0,
+      });
+      await expect(receive(false)).rejects.toMatchObject({ code: "command_conflict" });
+      expect(await replies()).toEqual([{ ...target, shown_on_site: false }, control]);
+      await checkPublic(false);
+      expect(await svc.listImports(id)).toMatchObject(
+        [delta, baseline].map((report) => ({
+          batchId: report.batchId,
+          source: report.source,
+          counts: report.counts,
+          status: "completed",
+        })),
+      );
+      const sends = await w.pool.query(
+        `select 1 from reply_command where tenant_id=$1
+         union all select 1 from mail_send_idempotency where tenant_id=$1`,
+        [id],
+      );
+      expect(sends.rowCount).toBe(0);
+      const jobs = (await core.outbox(id)).filter((job) => job.cause === "publish_revision");
+      expect(jobs.map((job) => job.kind).toSorted()).toEqual([
+        "purge_cdn",
+        "revalidate_storefront",
+        "rewrite_widget_metafield",
+        "sync_rating",
+      ]);
+      for (const job of jobs)
+        expect(job).toMatchObject({ reviewId: target.review_id, productId: "42" });
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
 it.each(cases)(
   "reconciles the $source delta and rolls back the $host profile without losing history",
   async ({ host, source, header, visible, hidden, product, store }) => {
@@ -68,16 +184,8 @@ it.each(cases)(
     const w = await createWorld();
     const pool = await reviewsAppPool(w.pool);
     try {
-      const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
-      const core = createReviewCore({ pool, clock: w.clock, keyring });
+      const { core, svc } = importFixture(pool, w.clock);
       const { id } = await core.createTenant({ host, shopKey: "synthetic.example.com" });
-      const svc = createImportService({
-        pool,
-        core,
-        clock: w.clock,
-        keyring,
-        resolveProductId: ({ productId }) => productId,
-      });
       const receive = (csv: string) =>
         svc.importCsvStream(id, {
           source,
