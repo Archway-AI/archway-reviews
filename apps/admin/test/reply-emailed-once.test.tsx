@@ -152,23 +152,23 @@ describe("an emailed reply that is not on the site", () => {
   it("retires an uncertain delivery after history confirms it, even on the next page", async () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 1 });
     const item = { ...page.items[0]!, replyCount: 0 };
-    const postReply = vi.fn(async () => ({
+    const confirmed = {
       id: "confirmed",
+      body: "Confirmed reply",
+      shownOnSite: true,
+      emailed: true,
+      createdAt: new Date("2026-11-30T12:00:00Z"),
+    };
+    const postReply = vi.fn(async () => ({
+      id: confirmed.id,
       shownOnSite: false,
       emailed: true,
       notice: NOTICE,
     }));
+    const history = [confirmed, { ...confirmed, id: "other", body: "Earlier reply" }];
     const listReviewReplies = async (_id: string, { offset = 0 } = {}) => ({
-      items: [
-        {
-          id: offset ? "other" : "confirmed",
-          body: offset ? "Earlier reply" : "Confirmed reply",
-          shownOnSite: true,
-          emailed: true,
-          createdAt: new Date("2026-11-30T12:00:00Z"),
-        },
-      ],
-      total: 2,
+      items: history.slice(offset, offset + 1),
+      total: history.length,
       limit: 1,
       offset,
     });
@@ -178,7 +178,7 @@ describe("an emailed reply that is not on the site", () => {
     mounted.push(view);
     const { container } = view;
     await settle();
-    setValue(textareaByLabel(container, "Your reply"), "Confirmed reply");
+    setValue(textareaByLabel(container, "Your reply"), confirmed.body);
     click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
     click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
     setValue(container.querySelector('input[type="email"]') as HTMLInputElement, "sam@example.com");
