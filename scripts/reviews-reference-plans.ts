@@ -1,34 +1,40 @@
-// Public plan names and selected documented feature families, checked 2026-12-25.
+// Public plan names and selected documented feature families, checked 2026-12-26.
 // A family mention does not establish every workflow, market, add-on or host entitlement.
+const yotpoFree = "M01 R01 R02 R03 R05 R06 C01 C02 C06 S01 S03 S07 A01 A07";
+const yotpoStarter = yotpoFree + " C03 C08 S02 S04 S05";
+const yotpoPro = yotpoStarter + " R08 C04 C05 S06 S08 S09 A04 A06";
+const yotpoPremium = yotpoPro + " R07 A02 A05";
+
 export const plans = [
   {
     vendor: "Yotpo",
     source: "https://www.yotpo.com/pricing/reviews/",
     tiers: {
-      Starter: "C06 S01",
-      Pro: "C05 C08 S06 S07",
-      Premium: "S01 S04 S05 S06 S08 A02 A06 A07",
-      Enterprise: "S04 S08 A05 A07",
+      Free: yotpoFree,
+      Starter: yotpoStarter,
+      Pro: yotpoPro,
+      Premium: yotpoPremium,
+      Enterprise: yotpoPremium,
     },
   },
   {
     vendor: "Judge.me",
-    source: "https://judge.me/app/pricing",
+    source: "https://judge.me/pricing",
     tiers: {
-      Free: "C03 S01 S07 A07",
-      Awesome: "R07 C08 S05 S06 S07 S09 A04",
+      Free: "C01 C02 C03 S01 S07 A07",
+      Awesome: "R07 C01 C02 C03 C08 S01 S05 S06 S07 S09 A04 A07",
     },
   },
   {
     vendor: "Okendo",
     source: "https://okendo.io/pricing/",
     tiers: {
-      Essentials: "",
-      Growth: "",
-      Power: "",
-      Advanced: "",
+      Essentials: "R07 C03 S07",
+      Growth: "R07 C03 S06 S07 A05",
+      Power: "R07 C03 S04 S06 S07 A04 A05",
+      Advanced: "R07 C03 S04 S06 S07 S08 A04 A05",
       Enterprise:
-        "M01 R02 R03 R04 R05 R06 R08 C01 C02 C03 C04 C05 C06 C08 S01 S03 S04 S05 S07 S08 S09 A01 A02 A04 A05 A07",
+        "M01 R02 R03 R04 R05 R06 R07 R08 C01 C02 C03 C04 C05 C06 C08 S01 S03 S04 S05 S06 S07 S08 S09 A01 A02 A04 A05 A07",
     },
   },
 ] as const;
@@ -53,6 +59,135 @@ export function* comparisons() {
       }
     }
   }
+}
+
+// A condition is attached only to the comparison it qualifies. In particular
+// a storefront connector says nothing about merchant access or webhooks.
+export function publicCondition(vendor: string, plan: string, id: string, task: string) {
+  if (vendor === "Yotpo") {
+    if (
+      (plan === "Free" || plan === "Starter") &&
+      (id === "C01" || id === "C02" || task === "Compare plan limits")
+    )
+      return {
+        featureSource: "https://support.yotpo.com/docs/free-growth-plans-faq",
+        qualification:
+          plan === "Free"
+            ? "Check the 50-order and 500-email monthly limits separately. First-month credits expire."
+            : "Check the order band and total outgoing emails including reminders.",
+      };
+    if ((plan === "Premium" || plan === "Enterprise") && task === "Walmart")
+      return {
+        featureSource: "https://support.yotpo.com/docs/walmart-syndication",
+        qualification:
+          "Paid add-on. Check original product, GTIN and transaction evidence. Retailer moderation can differ from local visibility. Keep unapproved content private.",
+      };
+  }
+  if (vendor === "Judge.me") {
+    if (id === "C01")
+      return {
+        featureSource: "https://judge.me/help/en/articles/8379844-automatic-review-request-emails",
+        qualification:
+          "Check automatic requests separately from reminders. Pickup scheduling requires Shopify Plus or Enterprise and fulfillment order access.",
+      };
+    if (task === "Change a reminder")
+      return {
+        featureSource:
+          "https://judge.me/help/en/articles/11792628-automatic-review-request-reminder-emails",
+        qualification:
+          "Reminder settings require Awesome. Verify the limit of three reminders per order.",
+      };
+    if (task === "Google seller ratings")
+      return {
+        featureSource:
+          "https://judge.me/help/en/articles/13845576-syncing-product-reviews-to-google-shopping",
+        qualification:
+          "Seller ratings are listed as unsupported. Check product ratings separately.",
+      };
+    if (plan === "Awesome" && task === "Google product feeds")
+      return {
+        featureSource:
+          "https://judge.me/help/en/articles/13845576-syncing-product-reviews-to-google-shopping",
+        qualification:
+          "The feed can include hidden, archived and pending items. Require separate export authorization and preserve Archway visibility rules.",
+      };
+    if (plan === "Awesome" && task === "Render headless")
+      return {
+        featureSource: "https://judge.me/help/en/articles/8394958-platform-independent-widgets",
+        qualification:
+          "External pages require a Shopify store backend and use the legacy review widget. Check native host support separately.",
+      };
+  }
+  if (vendor === "Okendo") {
+    const advanced = plan === "Advanced" || plan === "Enterprise";
+    const power = advanced || plan === "Power";
+    const growth = power || plan === "Growth";
+    if (task === "Google seller ratings")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/5746151-connecting-displaying-google-seller-ratings",
+        qualification:
+          plan === "Enterprise"
+            ? "Seller ratings are listed as included. Verify account eligibility."
+            : "Seller ratings are a paid add-on. Verify entitlement and account eligibility.",
+      };
+    if (advanced && task === "Replay webhooks")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/15162377-getting-started-with-webhooks-and-okendo",
+        qualification:
+          "Advanced or above. Capture real retry and deduplication results for Reviews events.",
+      };
+    if (advanced && task === "Bazaarvoice")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/14537930-syndicate-reviews-to-the-bazaarvoice-retail-network",
+        qualification:
+          "Advanced or above plus a separate contract. Confirm historical backfill rights.",
+      };
+    if (power && task === "Klaviyo")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/7220816-display-specific-product-reviews-in-klaviyo-emails",
+        qualification: "Review blocks require Power or above. Test event delivery separately.",
+      };
+    if (power && id === "S04")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/1364635-how-does-review-syncing-between-stores-work",
+        qualification:
+          "Cross-store syndication is listed for Power or above. Verify grouping and withdrawal independently.",
+      };
+    if (id === "R07")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/2881122-reply-to-your-customer-reviews",
+        qualification:
+          "AI reply suggestions are listed on all plans. Automatic responses require Growth or above. Test human approval separately.",
+      };
+    if (task === "Review multiple items")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/14482904-collecting-reviews-for-bundled-products",
+        qualification:
+          "Check bundled products from Essentials upward. A bundle does not establish general multi-item completion.",
+      };
+    if (growth && task === "Verify MCP permissions")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/18626252-getting-started-with-the-okendo-storefront-mcp",
+        qualification:
+          "Growth or above covers public Shopify storefront reads. Verify merchant tools and authorization separately.",
+      };
+    if (growth && id === "S06")
+      return {
+        featureSource:
+          "https://support.okendo.io/en/articles/10001265-getting-started-with-reviews-summaries",
+        qualification:
+          "Growth or above lists summaries. Verify citations, opposing evidence and abstention separately.",
+      };
+  }
+  return undefined;
 }
 
 // Pointers to relevant synthetic fixtures in this checkout. A pointer records no test
