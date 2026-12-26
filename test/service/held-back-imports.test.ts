@@ -631,7 +631,7 @@ describe("a review that the old app held back", () => {
                 body: `Held ${product}`,
               }),
             );
-            const command = {
+            const bulkCommand = {
               action: "publish",
               commandId: "multi-publish",
               items: [before, contested, earlier, after].map(({ id }) => ({
@@ -643,7 +643,7 @@ describe("a review that the old app held back", () => {
             const stale = first === "publish" ? [earlier] : [contested, earlier];
             let initial: BulkDecideResult | undefined;
             const publish = async () => {
-              const result = await bulkDecide(core, tenantId, command, lead);
+              const result = await bulkDecide(core, tenantId, bulkCommand, lead);
               expect(result.succeeded).toMatchObject(
                 visible.map(({ id }) => ({
                   reviewId: id,
@@ -652,7 +652,7 @@ describe("a review that the old app held back", () => {
                     reviewId: id,
                     revisionN: 1,
                     action: "publish",
-                    commandId: `${command.commandId}:${id}`,
+                    commandId: `${bulkCommand.commandId}:${id}`,
                   },
                 })),
               );
@@ -678,17 +678,17 @@ describe("a review that the old app held back", () => {
                 });
               }
               for (const row of rows) {
-                const review = await storefront.review(tenantId, row.id);
+                const publicReview = await storefront.review(tenantId, row.id);
                 const page = await storefront.productPage(tenantId, row.product, {});
                 if (visible.includes(row))
-                  expect(review).toMatchObject({
+                  expect(publicReview).toMatchObject({
                     id: row.id,
                     body: `Original ${row.product}`,
                     rating,
                   });
-                else expect(review).toBeNull();
-                expect(page.reviews).toEqual(review ? [review] : []);
-                expect(page.summary.count).toBe(review ? 1 : 0);
+                else expect(publicReview).toBeNull();
+                expect(page.reviews).toEqual(publicReview ? [publicReview] : []);
+                expect(page.summary.count).toBe(publicReview ? 1 : 0);
               }
               const decisions = await w.pool.query(
                 "select id, review_id, revision_n, action, command_id from decision where tenant_id=$1",
@@ -702,7 +702,7 @@ describe("a review that the old app held back", () => {
                     review_id: id,
                     revision_n: 1,
                     action: "publish",
-                    command_id: `${command.commandId}:${id}`,
+                    command_id: `${bulkCommand.commandId}:${id}`,
                   })),
                 ),
               );
@@ -715,7 +715,7 @@ describe("a review that the old app held back", () => {
               rejected: 0,
             });
             await check();
-            expect(await bulkDecide(core, tenantId, command, lead)).toEqual(initial);
+            expect(await bulkDecide(core, tenantId, bulkCommand, lead)).toEqual(initial);
             await check();
             expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
             await check();
