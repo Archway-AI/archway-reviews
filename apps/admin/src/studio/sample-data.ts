@@ -6893,14 +6893,20 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async getReviewTimeline(reviewId, options) {
       const review = requireReview(state, reviewId);
       if (options) {
+        const target = review.decisions.find(
+          (row) =>
+            row.actor.kind === "person" &&
+            (row.action === "publish" || row.action === "reject") &&
+            (options.batchId !== undefined
+              ? row.commandId === `${options.batchId}:${reviewId}`
+              : row.id === options.decisionId),
+        );
+        if (!target) return fail(404, "not_found");
         const records = review.decisions.filter(
           (row) =>
             row.actor.kind === "person" &&
-            ((row.id === options.decisionId &&
-              (row.action === "publish" || row.action === "reject")) ||
-              row.revertsDecisionId === options.decisionId),
+            (row.id === target.id || row.revertsDecisionId === target.id),
         );
-        if (records[0]?.id !== options.decisionId) return fail(404, "not_found");
         return out({
           reviewId,
           entries: records.map((row): AdminAuditEntry => ({

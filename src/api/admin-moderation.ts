@@ -371,7 +371,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/follow-up
  *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
- *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId=
+ *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId= or ?batchId=
  *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
@@ -675,13 +675,14 @@ export function createAdminModerationHandler(
           if (!deps.core.auditTimeline) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           const decisions = url.searchParams.getAll("decisionId");
-          if (decisions.length > 1) throw new ReviewError("invalid_command");
-          const decisionId = decisions[0];
-          if (decisionId !== undefined) requireBulkModerator(auth.actor);
+          const batches = url.searchParams.getAll("batchId");
+          if (decisions.length + batches.length > 1) throw new ReviewError("invalid_command");
+          const filter = batches[0] === undefined ? decisions[0] : { batchId: batches[0] };
+          if (filter !== undefined) requireBulkModerator(auth.actor);
           const entries =
-            decisionId === undefined
+            filter === undefined
               ? await deps.core.auditTimeline(auth.tenantId, id)
-              : await deps.core.auditTimeline(auth.tenantId, id, decisionId);
+              : await deps.core.auditTimeline(auth.tenantId, id, filter);
           return jsonResponse(200, { reviewId: id, entries });
         }
 

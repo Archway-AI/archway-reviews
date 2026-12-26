@@ -136,6 +136,19 @@ describe("W0d bulkDecide", () => {
     ).toMatchObject([{ kind: "decision", decision: { id: "d1", actor: { id: null } } }]);
   });
 
+  it("looks up a missing decision id with the original batch id", async () => {
+    const { client, calls } = harness(200, { reviewId: "r1", entries: [] });
+    const batchId = crypto.randomUUID();
+    await client.getReviewTimeline("r1", { batchId });
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        url: `https://api.example.test/v1/admin/reviews/r1/timeline?batchId=${batchId}`,
+        body: undefined,
+      },
+    ]);
+  });
+
   it("posts the command and decodes a partial result", async () => {
     const result = {
       succeeded: [{ reviewId: "r1", decision: DECISION }],

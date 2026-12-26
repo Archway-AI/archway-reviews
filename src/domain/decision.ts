@@ -41,6 +41,10 @@ export type DecisionCommand =
 /** What the decision log stores. A change of reason is logged as its revert and its new decision. */
 export type DecisionAction = "publish" | "reject" | "unpublish" | "revert";
 
+export type DecisionLookup =
+  | { readonly decisionId: string; readonly batchId?: never }
+  | { readonly batchId: string; readonly decisionId?: never };
+
 export type DecisionParseError = {
   readonly code:
     | "invalid_command"
