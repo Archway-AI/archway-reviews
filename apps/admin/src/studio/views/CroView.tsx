@@ -12,7 +12,7 @@ import type {
   ProfileExport,
   StaticCheckoutBlockEntry,
 } from "../../../../../src/domain/reviews-profile.ts";
-import type { ExperimentLiftReport } from "../../../../../src/domain/cro-stats.ts";
+import type { CheckoutLiftReport } from "../../../../../src/domain/cro-stats.ts";
 import { CheckoutCroLiftDashboard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
 import {
@@ -330,7 +330,7 @@ export function BayesianExplainer() {
 
 function ExperimentLift(props: { readonly experimentId: string }) {
   const { client } = useStudio();
-  const report = useResource<ExperimentLiftReport>(experimentLiftKey(props.experimentId), () =>
+  const report = useResource<CheckoutLiftReport>(experimentLiftKey(props.experimentId), () =>
     client.getExperimentLift(props.experimentId),
   );
   const refresh = useAction(() => client.refreshExperimentRollups(), {

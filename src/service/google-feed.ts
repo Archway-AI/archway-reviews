@@ -147,7 +147,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
              and r.subject_kind = 'product'
              and r.product_id is not null
              and (
-               (r.state = 'published' and f.state in ('not_sent', 'sent'))
+               (r.state = 'published' and v.body <> '' and f.state in ('not_sent', 'sent'))
                or f.state = 'sent_as_spam'
              )
            order by r.submitted_at asc, r.id asc`,

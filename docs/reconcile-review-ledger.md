@@ -1,0 +1,184 @@
+# Reconcile a review ledger against an offline import snapshot
+
+Use the [post-import verifier](../scripts/reconcile-review-ledger.ts) to
+compare the [approved source comparison](yotpo-overlap.md) with completed
+CSV batches and current reviews. The verifier reads the two files again
+because ledger positions alone cannot identify a review in PostgreSQL.
+It accepts Yotpo, Judge.me and Okendo on Shopify and Archway Commerce.
+
+Keep the original files, approvals, isolated database and report inside the
+store's private retention boundary. Row numbers can identify people when
+joined with the files. Never copy them into shared logs. Run against a
+disposable offline snapshot using the existing `reviews_app` role. The
+caller supplies the pool. The verifier reads no environment credentials
+and runs its queries through the supplied pool in a single
+tenant-scoped, read-only, repeatable-read transaction.
+
+## Prepare independently reviewed inputs
+
+1. Retain both original CSVs, the exact receipt bytes from collection
+   and the complete output of `node scripts/compare-review-exports.ts --ledger`
+   described in the [comparison guide](yotpo-overlap.md#account-for-every-source-record).
+   Keep the final newline. Require a reviewed decision for changed or missing
+   records before drawing conclusions. A digest cannot grant approval.
+2. Obtain the expected `tenantId`, `lifecycleGeneration` as decimal text,
+   `host`, `store` (exact shop key), `account` and `vendor` from the approved
+   migration record. Keep the two receipt SHA-256 digests and the SHA-256
+   digest of the full comparison output with that record. Pass those values
+   independently of the files under verification. Recomputing an approval
+   from candidate files defeats the check.
+3. Set `delivery` to `whole` for complete CSV streams or `studio` for Studio's
+   default uploads, including small files sent as one request. The same
+   choice applies to both files. Studio reads files with `File.text()`,
+   which strips a leading UTF-8 byte order mark before splitting. The
+   source digests and direct whole-stream imports retain the original bytes.
+   Verify the snapshot source, collection time and database target separately.
+   Never pass a live database pool. The verifier cannot distinguish two
+   copies of the same tenant and installation.
+
+## Invoke from the trusted snapshot harness
+
+With Node 24, import the module from the repository root. Supply the existing
+offline application-role pool, reviewed scope and two bounded byte pairs.
+The [executable fixture](../test/service/reconcile-review-ledger.test.ts)
+shows how to exercise the same entry point with synthetic records.
+
+```ts
+import type pg from "pg";
+import { reconcileReviewLedger } from "./scripts/reconcile-review-ledger.ts";
+import type { ExportFile, LedgerScope } from "./scripts/review-ledger-source.ts";
+
+export async function inspectImport(
+  offlineSnapshot: pg.Pool,
+  approved: LedgerScope,
+  baseline: ExportFile,
+  final: ExportFile,
+) {
+  return reconcileReviewLedger(offlineSnapshot, approved, baseline, final);
+}
+```
+
+Each `ExportFile` contains `receipt` and `csv` as original UTF-8 bytes
+(`Buffer` or `Uint8Array`). In addition to the scope and delivery fields
+above, `LedgerScope` requires `baselineReceiptSha256`, `finalReceiptSha256`
+and `comparisonSha256` as lowercase hex. The verifier checks receipt scope,
+row counts, stable IDs and file digests, regenerates the complete version 1
+comparison and checks it against the approved digest before reading the store.
+
+Bound input reads to 4 KiB per receipt and 20 MiB per CSV. The verifier
+allows 150,000 data records per file, 256 distinct batch digests, 1,024
+matching attempts and 300,000 vendor references including erasure markers.
+It fetches at most 2,048 current records per round trip. Invalid evidence,
+duplicates within one source CSV, unsupported sizes, inactive tenants,
+inactive host installations, scope mismatches and malformed completed
+counts raise a generic error without returning a partial report. A tenant
+without a host installation record is checked against the tenant row alone.
+
+## Read the result
+
+- **Source** counts changes, transitions and unpaired identities. Each final
+  record supplies the expected current fields. For records absent from the
+  final window the verifier compares the prior fields and flags the omission.
+  Absence carries no deletion instruction.
+- **Batches** checks the importer's vendor-specific file hash and, in Studio
+  mode, the splitter's repeated headers, offsets, part sizes and file totals.
+  Missing rows include unmatched parts and records omitted by normalization.
+  Reused parts count a receipt matched by more than one input. Never add
+  their totals as independent imports. Failed or running attempts remain
+  open. Legacy hashes, changed encoding and custom part boundaries require
+  separate investigation.
+- **Snapshot** partitions source identities into linked, erased and missing.
+  Outside references may belong to another window. Shared targets mark
+  references that point at the same review and need a deduplication check.
+  A legitimate catalog mapping or cross-vendor merge may also explain a
+  difference. The verifier compares the visible revision for published
+  reviews and current revision otherwise. It checks normalized title, body,
+  rating, published rating projection, product and variant IDs, original
+  timestamp, public visibility and pending holds. An earlier hidden marker
+  retained after an explicit pending update counts as a hold difference.
+  The verifier never clears that marker. Differences may overlap.
+  `matchedFields` counts matching checked fields by identity. It cannot
+  establish parity for author details, media, orders, incentives,
+  translations, edited drafts or provider delivery.
+- **Examples** contains at most 25 before and after positions with a reason.
+  Source identifiers, customer text, file digests, account names and tenant
+  identifiers stay out of the result. Compare the aggregate counts even if
+  the examples omit a particular category.
+
+### Imported replies
+
+Reply counters cover linked, unerased ledger identities. A review can have
+more than one vendor reference. `sourceReplies` counts identities whose
+latest available source record has reply text. `importedReplies` counts
+identities with at least one stored reply marked `author_id='import'`.
+Merchant replies with other authors stay outside this comparison. The marker
+alone cannot establish who wrote a response or its edit history.
+
+- `missingReplies`, `unexpectedReplies` and `multipleReplies` flag absent,
+  extra and ambiguous imports. A blank final reply field can signal a gap
+  without authorizing removal. `emailedReplies` flags any imported reply
+  marked emailed. That field alone cannot prove delivery.
+- With one stored import, `replyContentDifferences` checks a digest of the
+  trimmed source text against the exact stored text. `replyTimestampDifferences`
+  checks a supplied posting time. When the source omits a date, the importer
+  can supply its clock time, so the verifier skips that check.
+- `replyPermissionDifferences` compares explicit public permission against
+  whether any stored import is marked for display, even on held reviews.
+  Missing or unclear permission never grants display. `replyExposureDifferences`
+  checks whether a published review with a visible revision exposes the
+  expected reply. A hidden review or withdrawn permission requires no public
+  reply. Unexpected public text and multiple imports with any visible reply
+  also trigger investigation. This models visibility in the snapshot.
+  Confirm the actual storefront and any cached responses separately.
+- `restrictedPublicReplies` counts single imported replies marked for display
+  that conflict with a saved restriction on the same text and product. The
+  check includes linked aliases across vendors, product-wide restrictions
+  and the current variant. It also checks held reviews before they could
+  go live. Multiple imported replies and shared targets already require
+  manual investigation and skip this single-reply check. The offline
+  cursor groups linked aliases across the tenant before filtering to one
+  vendor. Allow for a tenant-wide sort on the offline database.
+  Check unlinked identities separately. A new public CSV never clears an
+  earlier privacy decision. Keep the switch paused and investigate the source
+  of the conflict. The comparison does not change visibility.
+
+The generation check applies to the current tenant. `import_batch` has no
+lifecycle generation column, so a matching batch may predate a reinstall.
+The database does not retain the vendor account or a complete immutable
+row-to-batch decision history. Batch hashes and matching current references
+cannot prove which attempt created a row or who approved it. Consequently
+`coverageVerified`, `sourceAccountVerified` and `historicalRowOutcomesVerified`
+remain false. A false `needsReview` means these checks found no discrepancy.
+No result authorizes a write, publication, customer contact, cutover or
+rollback. Preserve the [pilot gates](pilot-cutover-runbook.md).
+
+## Reproduce the measurement
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_LEDGER_BENCH=1 repo-run pnpm test --maxWorkers=1 --silent=false test/service/reconcile-review-ledger.test.ts
+```
+
+Set `REVIEWS_LEDGER_SCALE=1` alongside the benchmark flag to increase the
+multipart case from 2,101 to 100,001 records per file on a disposable
+database. Add `REVIEWS_LEDGER_REPLIES=1` to include a dated reply on every
+record, alternating private and public permission. Both cases check every
+identity and require the same statement count. Each run measures three
+reconciliations after the actual imports.
+Times cover receipt validation, regenerated comparisons, split reconstruction,
+database reads and matching. They exclude import and fixture setup.
+Throughput counts both source files. Statement counts include transaction
+and tenant setup. CPU and cumulative peak RSS cover the Node worker only.
+These samples do not establish tail latency or production capacity.
+
+On an isolated fixture the test also inspects the read-only PostgreSQL
+cursor with `EXPLAIN ANALYZE` after the three timed runs. `peakVisits`
+estimates the largest number of rows processed by a single plan node,
+including filtered rows and repeated loops. A newly imported tenant can
+have stale statistics. The previous query scanned 2,101 references 2,101
+times and repeated a full tenant revision index scan for each one on a
+fresh PostgreSQL 18 fixture. Looking up the unique review and selected
+revision from each reference reduced the largest observed count from
+4,414,201 to 2,101. The synthetic check allows fewer than eight times the
+fixture size to accommodate plan variation while detecting full rescans.
+It skips shared databases, where other tenants can affect scan counts.

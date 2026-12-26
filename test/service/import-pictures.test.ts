@@ -42,6 +42,11 @@ const jpeg = (width: number) =>
   ]);
 
 const picture = (n: number) => `https://pictures.example.com/${n}.jpg`;
+const yotpoPictureFile = (alias: number) =>
+  "Review ID,Product ID,Review Score,Rating,Review Content,Published,Published Image URL\nx,42,4," +
+  alias +
+  ",Original,true," +
+  picture(7);
 const HEADER =
   "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated";
 const row = (body: string, pictures: readonly string[], curated = "ok", product = "p1") =>
@@ -101,6 +106,8 @@ describe("pictures of imported reviews", () => {
       stored,
       deleted,
       read,
+      importYotpo: (payload: string) =>
+        createImportService({ ...matching, core: w.core }).importYotpoCsv(tenantId, payload),
       import: (payload: string) =>
         createImportService({ ...matching, core: w.core }).importJudgemeCsv(tenantId, payload),
       importRows: (rows: ReturnType<typeof parseOkendoCsv>) =>
@@ -226,6 +233,42 @@ describe("pictures of imported reviews", () => {
 
     expect(report).toMatchObject({ added: 1 });
     expect(await shop.media()).toHaveLength(1);
+  });
+
+  it("blocks picture transfers from a rejected Yotpo rating conflict even for an existing public review", async () => {
+    const shop = await setup("photo-score");
+    await shop.importYotpo(yotpoPictureFile(4));
+    const before = await shop.read("select id from outbox where tenant_id=$1 order by id");
+    expect(await shop.copy(yotpoPictureFile(2), 0, undefined, "yotpo_csv")).toMatchObject({
+      added: 0,
+    });
+    expect(shop.fetched).toEqual([]);
+    expect(shop.stored).toEqual([]);
+    expect(await shop.media()).toEqual([]);
+    expect(await shop.read("select id from outbox where tenant_id=$1 order by id")).toEqual(before);
+    expect(await shop.copy(yotpoPictureFile(4), 0, undefined, "yotpo_csv")).toMatchObject({
+      added: 1,
+    });
+  });
+
+  it("rechecks visibility and product and variant identity before fetching by vendor ID", async () => {
+    const s = await setup("picture-identity");
+    const input = (product: string, variant: string, status: string) =>
+      [
+        "id,product_id,variant_id,rating,body,curated,picture_urls",
+        `x,${product},${variant},4,Great,${status},${picture(6)}`,
+      ].join("\n");
+    await s.import(input("42", "a", "ok"));
+    for (const payload of [
+      input("43", "a", "ok"),
+      input("42", "b", "ok"),
+      input("42", "a", "spam"),
+      input("42", "a", ""),
+    ]) {
+      expect(await s.copy(payload)).toMatchObject({ added: 0 });
+    }
+    expect(s.fetched).toEqual([]);
+    expect(await s.copy(input("42", "a", "ok"))).toMatchObject({ added: 1 });
   });
 
   it("gives an erased review no picture, also when it is erased meanwhile", async () => {

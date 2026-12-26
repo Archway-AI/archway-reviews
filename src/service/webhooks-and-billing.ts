@@ -55,6 +55,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import {
+  createDispatchLookup,
   createPinnedHttpsTransport,
   defaultResolveHostIps,
   selectPinnedIp,
@@ -160,6 +161,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     tenantId: string,
     row: store.DueDelivery,
     now: Date,
+    lookup: typeof defaultResolveHostIps,
     onSendLease: (sendLeaseUntil: Date) => void,
   ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | "withdrawn"> {
     const checked = validateHttpsMediaUrl(row.url);
@@ -167,8 +169,9 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
     let ips: readonly string[];
     try {
-      ips = await resolveHostIps(hostname);
-    } catch {
+      ips = await lookup(hostname);
+    } catch (error) {
+      if (error instanceof Error && error.message === "timeout") return fail("timeout");
       return fail("ssrf_rejected:dns_error");
     }
     const pinnedIp = selectPinnedIp(ips);
@@ -452,6 +455,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         claimed += rows.length;
 
         const leaseByRowId = new Map(rows.map((row) => [row.id, row.leaseUntil]));
+        const lookup = createDispatchLookup(resolveHostIps, timeoutMs);
         let cursor = 0;
         const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
         const workers = Array.from({ length: workerCount }, async () => {
@@ -459,7 +463,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
             const row = rows[cursor++];
             if (!row) break;
             const outcome = row.enabled
-              ? await attempt(tenantId, row, clock.now(), (sendLeaseUntil) =>
+              ? await attempt(tenantId, row, clock.now(), lookup, (sendLeaseUntil) =>
                   leaseByRowId.set(row.id, sendLeaseUntil),
                 )
               : fail("endpoint_disabled");

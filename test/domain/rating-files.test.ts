@@ -1,0 +1,460 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  readFileSync,
+  appendFileSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, expect, it } from "vitest";
+
+const dir = mkdtempSync(join(tmpdir(), "reviews-snapshots-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const row = { scope: "product", id: "42", stars: [1, 0, 1, 0, 0] };
+const group = { ...row, scope: "group" };
+const list = [
+  { scope: "product", id: "42" },
+  { scope: "group", id: "42" },
+];
+function file(name: string, rows: unknown) {
+  const path = join(dir, name);
+  writeFileSync(path, JSON.stringify(rows));
+  return path;
+}
+const a = file("a", [row]);
+const b = file("b", [group]);
+const catalog = file("subjects", list);
+
+function compare(args: string[], code: number) {
+  const result = spawnSync(process.execPath, ["scripts/reconcile-ratings.ts", ...args], {
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  expect(result.status, result.stderr).toBe(code);
+  if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1") {
+    const rust = spawnSync("tools/reviews-ratings/target/release/reviews-ratings", args, {
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    expect(rust.error).toBeUndefined();
+    expect(rust.status).toBe(code);
+    expect(rust.stdout).toBe(result.stdout);
+    expect(rust.stderr).toBe(result.stderr);
+  }
+  if (code === 2) {
+    expect(result.stdout).toBe("");
+    expect(result.stderr).not.toContain(dir);
+  } else {
+    expect(result.stderr).toBe("");
+    return JSON.parse(result.stdout) as unknown;
+  }
+}
+
+it("keeps the old two-file format and catches an omission from both files with an independent inventory", () => {
+  expect(compare([a, a], 0)).toEqual({ matched: true, subjects: 1, differences: [] });
+  expect(compare([a, a, "--inventory", catalog], 1)).toEqual({
+    matched: false,
+    subjects: 1,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: ["group/42"], unexpected: [] },
+  });
+});
+it("compares disjoint parts by scope even when partitioning differs", () => {
+  const all = file("all", [group, row]);
+  expect(compare([a, all, "--inventory", catalog, "--source-part", b], 0)).toEqual({
+    matched: true,
+    subjects: 2,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
+  });
+  const other = file("other", [{ scope: "store", id: "site" }]);
+  expect(
+    compare([b, a, "--inventory", other, "--source-part", a, "--candidate-part", b], 1),
+  ).toMatchObject({
+    matched: false,
+    inventory: { missingFromBoth: ["store/site"], unexpected: ["group/42", "product/42"] },
+  });
+});
+it("rejects repeated catalog entries whether observed on both, one or neither side", () => {
+  const absent = { scope: "store", id: "site" };
+  for (const [left, right, repeated] of [
+    [a, a, list[0]],
+    [a, b, list[0]],
+    [a, b, list[1]],
+    [a, a, absent],
+  ] as const) {
+    const duplicate = file("repeat", [repeated, { scope: "store", id: "other" }, repeated]);
+    compare([left, right, "--inventory", duplicate], 2);
+  }
+});
+
+it("rejects invalid inventory, overlap and incomplete arguments before printing any result", () => {
+  const bad = file("duplicate", [list[0], list[0]]);
+  for (const args of [
+    [a, a, "--inventory", bad],
+    [a, a, "--inventory", a],
+    [a, a, "--inventory", catalog, "--candidate-part", a],
+    [a, a, "--source-part", b],
+    [a, a, "--inventory", catalog, "--source-part"],
+    [a, a, "--inventory", catalog, "--inventory", catalog],
+    [a, a, "--inventory", catalog, "--source-part", file("late", [])],
+  ])
+    compare(args, 2);
+});
+
+it("checks every bucket and refuses malformed rows, including at the end of a file", () => {
+  const changed = file("counts", [{ ...row, stars: [0, 2, 0, 0, 0] }]);
+  expect(compare([a, changed], 1)).toMatchObject({
+    matched: false,
+    differences: [{ subject: "product/42", reason: "rating_delta", byStar: [-1, 2, -1, 0, 0] }],
+  });
+  const max = file("max", [
+    { ...row, id: "a".repeat(128), stars: [Number.MAX_SAFE_INTEGER, 0, 0, 0, 0] },
+  ]);
+  compare([max, max], 0);
+  for (const bad of [
+    group,
+    [row.scope, row.id, row.stars],
+    { ...row, id: "" },
+    { ...row, id: "a".repeat(129) },
+    { ...row, id: "a b" },
+    { ...row, scope: "other" },
+    { ...row, extra: null },
+    { ...row, stars: [0, 1, 2, 3, 1.5] },
+    { ...row, stars: [0, 1, 2, 3, "4"] },
+    { ...row, stars: [0, 1, 2, 3, Number.MAX_SAFE_INTEGER + 1] },
+  ])
+    compare([a, file("invalid", [group, bad])], 2);
+  const invalid = join(dir, "trailing");
+  writeFileSync(invalid, JSON.stringify([row]) + "[]");
+  compare([a, invalid], 2);
+  compare([a, join(dir, "missing")], 2);
+});
+
+it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
+  "enforces the native and inventory limits without narrowing the original two-file command",
+  () => {
+    const path = join(dir, "boundary");
+    const rows = Array.from({ length: 300_000 }, (_, i) =>
+      JSON.stringify({ ...row, id: String(i) }),
+    ).join(",");
+    function run(engine: "node" | "rust", inventory: boolean, status: number) {
+      const args = [path, path, ...(inventory ? ["--inventory", catalog] : [])];
+      const rust = engine === "rust";
+      const result = spawnSync(
+        rust ? "tools/reviews-ratings/target/release/reviews-ratings" : process.execPath,
+        rust ? args : ["scripts/reconcile-ratings.ts", ...args],
+        { encoding: "utf8", timeout: 60_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(status);
+      if (status === 2) {
+        expect(result.stdout).toBe("");
+        expect(result.stderr).not.toContain(dir);
+      } else
+        expect(JSON.parse(result.stdout)).toEqual({
+          matched: true,
+          subjects: rust ? 300_000 : 300_001,
+          differences: [],
+        });
+    }
+    writeFileSync(path, "[" + rows + "]");
+    run("rust", false, 0);
+    writeFileSync(path, "[" + rows + "," + JSON.stringify(group) + "]");
+    run("rust", false, 2);
+    run("node", false, 0);
+    run("rust", true, 2);
+    run("node", true, 2);
+  },
+  120_000,
+);
+
+it("never certifies a comparison when stdout cannot accept the report", () => {
+  const fd = openSync(a, "r");
+  try {
+    const commands = [[process.execPath, "scripts/reconcile-ratings.ts"]];
+    if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1")
+      commands.push(["tools/reviews-ratings/target/release/reviews-ratings"]);
+    for (const [tool, ...args] of commands) {
+      const result = spawnSync(tool!, [...args, a, a], {
+        stdio: ["ignore", fd, "pipe"],
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      expect(result.status, tool + ": " + result.stderr).toBe(2);
+      expect(result.stderr).not.toContain(dir);
+    }
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
+  "bounds the inventory and total size and part count of disjoint exports",
+  () => {
+    const rows = Array.from({ length: 65 }, (_, i) => ({ ...row, id: String(i) }));
+    const parts = rows.map((item, i) => file("part" + i, [item]));
+    for (const count of [64, 65]) {
+      const selected = rows.slice(0, count);
+      const expectedCatalog = file(
+        "expected",
+        selected.map(({ scope, id }) => ({ scope, id })),
+      );
+      const pages = selected.map(({ scope, id }, i) => file("catalog" + i, [{ scope, id }]));
+      const all = file("all", selected);
+      compare(
+        [
+          all,
+          all,
+          "--inventory",
+          pages[0]!,
+          ...pages.slice(1).flatMap((page) => ["--inventory-part", page]),
+        ],
+        count === 64 ? 0 : 2,
+      );
+      const more = parts.slice(1, count).flatMap((path) => ["--candidate-part", path]);
+      compare([all, parts[0]!, "--inventory", expectedCatalog, ...more], count === 64 ? 0 : 2);
+    }
+    const oversized = join(dir, "oversized");
+    const inventory = Array.from({ length: 300_001 }, (_, i) =>
+      JSON.stringify({ scope: "product", id: String(i) }),
+    );
+    writeFileSync(oversized, "[" + inventory.join(",") + "]");
+    compare([a, a, "--inventory", oversized], 2);
+    writeFileSync(oversized, "[" + inventory.slice(0, -1).join(",") + "]");
+    compare(
+      [a, a, "--inventory", oversized, "--inventory-part", file("last-subject", [list[1]])],
+      2,
+    );
+    const paddedCatalog = join(dir, "padded-catalog");
+    writeFileSync(paddedCatalog, JSON.stringify([list[0]]).padEnd(64 * 1024 * 1024, " "));
+    compare(
+      [a, a, "--inventory", paddedCatalog, "--inventory-part", file("extra-catalog", [list[1]])],
+      2,
+    );
+    const large = join(dir, "padded");
+    writeFileSync(large, JSON.stringify([row]).padEnd(64 * 1024 * 1024, " "));
+    const single = file("single", [list[0]]);
+    compare([a, large, "--inventory", single], 0);
+    compare([a, large, "--inventory", catalog, "--candidate-part", b], 2);
+    appendFileSync(large, " ");
+    compare([a, large, "--inventory", single], 2);
+  },
+  120_000,
+);
+
+const fingerprint = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+function approvedFiles() {
+  const all = file("complete", [row, group]);
+  const receipt = {
+    schema: "archway.reviews.rating-files.v1",
+    vendor: "judgeme",
+    account: "private-account",
+    tenantId: "019b65a7-a1d9-74a1-b33d-aa81f04e4200",
+    lifecycleGeneration: "4",
+    store: "approved-store.example",
+    host: "shopify",
+    cutoffUnixMs: 1798300000000,
+    inventory: fingerprint(catalog),
+    source: [fingerprint(a), fingerprint(b)],
+    candidate: [fingerprint(all)],
+  };
+  const manifest = file("approved", receipt);
+  const pin = fingerprint(manifest);
+  const args = [a, all, "--inventory", catalog, "--receipt", manifest, pin, "--source-part", b];
+  return { manifest, pin, receipt, args };
+}
+
+it("binds ordered inventory pages independently from both observed partitions", () => {
+  const { receipt, args } = approvedFiles();
+  const first = file("catalog-a", [list[1]]);
+  const last = file("catalog-b", [list[0]]);
+  const schema = "archway.reviews.rating-files.v2";
+  const inventory = [fingerprint(first), fingerprint(last)];
+  const manifest = file("approved-pages", { ...receipt, schema, inventory });
+  const pin = fingerprint(manifest);
+  const inputs = [...args.with(3, first).with(5, manifest).with(6, pin), "--inventory-part", last];
+  expect(compare(inputs, 0)).toEqual({
+    matched: true,
+    subjects: 2,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
+    receiptSha256: pin,
+  });
+  const lastPart = inputs.length - 1;
+  for (const changed of [
+    inputs.slice(0, -2),
+    inputs.with(3, last).with(lastPart, first),
+    [...inputs, "--inventory-part", catalog],
+    inputs.with(lastPart, catalog),
+    [...args, "--inventory-part", last],
+  ])
+    compare(changed, 2);
+  for (const bad of [
+    { inventory },
+    { schema },
+    { schema, inventory: [] },
+    { schema, inventory: [inventory[0], "bad"] },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(inputs.with(6, fingerprint(manifest)), 2);
+  }
+});
+
+it("preserves omissions and rejects duplicate subjects across inventory pages", () => {
+  const missing = file("missing", [{ scope: "store", id: "closed" }]);
+  const first = file("first", [list[0]]);
+  const inputs = [a, a, "--inventory", first, "--inventory-part", missing];
+  expect(compare(inputs, 1)).toEqual({
+    matched: false,
+    subjects: 1,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: ["store/closed"], unexpected: [] },
+  });
+  for (const extra of [first, missing, file("empty", []), a])
+    compare([...inputs, "--inventory-part", extra], 2);
+});
+
+it("binds the ordered files and inventory to the independently reviewed rating receipt", () => {
+  const { pin, args, receipt, manifest } = approvedFiles();
+  expect(compare(args, 0)).toEqual({
+    matched: true,
+    subjects: 2,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
+    receiptSha256: pin,
+  });
+  for (const scope of [
+    { vendor: "okendo", host: "commerce" },
+    { vendor: "yotpo", host: "shopify" },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...scope, candidate: [fingerprint(a)] }));
+    const replacement = fingerprint(manifest);
+    const delta = compare(args.with(1, a).with(6, replacement), 1);
+    expect(delta).toMatchObject({
+      matched: false,
+      receiptSha256: replacement,
+      differences: [{ subject: "group/42", reason: "missing_in_candidate", byStar: null }],
+    });
+    expect(JSON.stringify(delta)).not.toContain(receipt.account);
+  }
+});
+
+it("rejects moved scope, reserialized counts, swapped parts and unapproved inventory", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  const alternate = join(dir, "same-values");
+  writeFileSync(alternate, JSON.stringify([row], null, 2));
+  for (const altered of [
+    args.with(0, alternate),
+    args.with(0, b).with(8, a),
+    args.with(1, file("reverse", [group, row])),
+    args.with(3, file("other-inventory", list.toReversed())),
+    args.slice(0, 7),
+    args.slice(0, 6),
+    args.with(6, "bad"),
+    [...args, "--candidate-part", b],
+    [...args, "--receipt", manifest, fingerprint(manifest)],
+  ])
+    compare(altered, 2);
+  for (const changed of [
+    { account: "other" },
+    { store: "second.example" },
+    { lifecycleGeneration: "5" },
+    { cutoffUnixMs: receipt.cutoffUnixMs + 1 },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...changed }));
+    compare(args, 2);
+  }
+});
+
+it("requires a bounded complete rating receipt even with a matching approval digest", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  for (const bad of [
+    { vendor: "other" },
+    { host: "staging" },
+    { tenantId: "missing" },
+    { lifecycleGeneration: "0" },
+    { account: "" },
+    { store: "invalid store" },
+    { schema: "old" },
+    { cutoffUnixMs: 0 },
+    { cutoffUnixMs: 1.25 },
+    { source: receipt.source[0] },
+    { candidate: [] },
+    { extra: true },
+    { inventory: null },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(args.with(6, fingerprint(manifest)), 2);
+  }
+  writeFileSync(manifest, JSON.stringify(receipt).padEnd(16385, " "));
+  compare(args.with(6, fingerprint(manifest)), 2);
+});
+
+it("retains every one-sided subject and detects duplicates after a match", () => {
+  const candidateOnly = { ...row, id: "new" };
+  const unchanged = { ...row, id: "kept" };
+  const changed = { ...row, stars: [0, 1, 0, 1, 0] };
+  const left = file("mixed-source", [unchanged, row, group]);
+  const right = file("mixed-target", [candidateOnly, changed, unchanged]);
+  const inventory = file("mixed-inventory", [...list, { scope: "product", id: "absent" }]);
+  expect(compare([left, right, "--inventory", inventory], 1)).toEqual({
+    matched: false,
+    subjects: 4,
+    differences: [
+      { subject: "group/42", reason: "missing_in_candidate", byStar: null },
+      { subject: "product/42", reason: "rating_delta", byStar: [-1, 1, -1, 1, 0] },
+      { subject: "product/new", reason: "only_in_candidate", byStar: null },
+    ],
+    inventory: {
+      subjects: 3,
+      missingFromBoth: ["product/absent"],
+      unexpected: ["product/kept", "product/new"],
+    },
+  });
+  for (const twice of [unchanged, changed, candidateOnly]) {
+    compare([left, right, "--inventory", inventory, "--candidate-part", file("again", [twice])], 2);
+  }
+});
+
+it("accepts escaped keys and exact JSON numbers but requires objects and complete buckets", () => {
+  const escaped = join(dir, "escaped");
+  writeFileSync(
+    escaped,
+    String.raw`[{"id":"4\u0032","stars":[1e0,-0,1.0,0,0],"sc\u006fpe":"product"}]`,
+  );
+  compare([a, escaped], 0);
+  for (const fields of [
+    [row.scope, row.id],
+    { ...list[0], stars: null },
+    { ...list[0], stars: [] },
+    { ...list[0], unexpected: true },
+  ])
+    compare([a, a, "--inventory", file("bad-catalog", [fields])], 2);
+  for (const stars of [null, false, {}, [1, 0, 1, 0], [1, 0, 1, 0, 0, 0], [1, false, 1, 0, 0]])
+    compare([a, file("bad-counts", [{ ...row, stars }])], 2);
+});
+
+it("rejects ambiguous receipt fields even if the approved bytes include both values", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  for (const field of [
+    '"account":"different"',
+    String.raw`"acc\u006funt":"different"`,
+    '"source":[]',
+    '"host":"commerce"',
+  ]) {
+    writeFileSync(manifest, "{" + field + "," + JSON.stringify(receipt).slice(1));
+    compare(args.with(6, fingerprint(manifest)), 2);
+  }
+  writeFileSync(manifest, JSON.stringify(Object.values(receipt)));
+  compare(args.with(6, fingerprint(manifest)), 2);
+  const valid = { ...receipt, account: "merchant:42", store: "store:demo" };
+  writeFileSync(manifest, JSON.stringify(valid, null, 2));
+  compare(args.with(6, fingerprint(manifest)), 0);
+});

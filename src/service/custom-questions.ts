@@ -8,6 +8,7 @@ import {
   parseCustomQuestionCreate,
   parseCustomQuestionPatch,
   questionLimitReason,
+  questionsForReview,
   toPublicQuestion,
   type AttributeRollup,
   type CustomQuestion,
@@ -19,15 +20,15 @@ import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { ReviewAttribute } from "../domain/review-attributes.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import * as store from "../store/custom-questions.ts";
 import {
   withRepeatableReadTenantTransaction,
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
-import { readAuthorizedOrderForToken } from "../store/requests.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import { reviewableOrder } from "./reviewable-order.ts";
 
 export type CustomQuestionService = ReturnType<typeof createCustomQuestionService>;
 
@@ -149,7 +150,10 @@ export function createCustomQuestionService({
     ): Promise<{ readonly productId: string; readonly questions: PublicQuestion[] }> {
       return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => ({
         productId,
-        questions: (await applicableQuestions(db, tenantId, productId)).map(toPublicQuestion),
+        questions: questionsForReview(
+          await store.listActiveCustomQuestions(db, tenantId),
+          productId,
+        ).questions.map(toPublicQuestion),
       }));
     },
 
@@ -175,7 +179,7 @@ export function createCustomQuestionService({
 
     /**
      * A verified buyer answers the questions on one of the link order's reviews. The answers
-     * replace the review's rows under every key the tenant defines and leave other keys alone.
+     * replace rows for the questions asked on this review and leave other keys alone.
      * The star rating is never read.
      */
     async submitAnswersByToken(
@@ -191,16 +195,23 @@ export function createCustomQuestionService({
         // An uninstalled or redacting tenant takes no new buyer data; the link alone is not enough.
         if ((await lockTenantLifecycle(db, tenantId)) !== "active")
           throw new ReviewError("not_found");
-        await readAuthorizedOrderForToken(db, claims, "share");
+        const { order, variants } = await reviewableOrder(db, claims, "share");
         const review = await store.lockOrderReview(db, tenantId, reviewId, orderId);
         if (!review) throw new ReviewError("not_found");
-        const questions = await store.listCustomQuestions(db, tenantId);
-        const keys = questions.map((question) => question.attributeKey);
-        const parsed = parseAnswers(
-          questions.filter((question) => isApplicable(question, review.productId)),
-          answers,
-          await store.countOtherAttributes(db, tenantId, reviewId, keys),
+        if (
+          review.variantId !== null &&
+          (review.productId === null ||
+            !order.items.some((item) => item.productId === review.productId) ||
+            variants.get(review.productId) !== review.variantId)
+        )
+          throw new ReviewError("not_found");
+        const { questions, otherRows } = questionsForReview(
+          await store.listCustomQuestions(db, tenantId),
+          review.productId,
+          review.variantId ?? undefined,
+          (await store.reviewAttributeKeys(db, tenantId, [reviewId])).get(canonicalUuid(reviewId)),
         );
+        const parsed = parseAnswers(questions, answers, otherRows);
         if (!parsed.ok) {
           throw new ReviewError("invalid_command", {
             reason: "invalid_answers",
@@ -211,7 +222,7 @@ export function createCustomQuestionService({
           db,
           tenantId,
           reviewId,
-          keys,
+          questions,
           parsed.value,
           clock.now(),
         );

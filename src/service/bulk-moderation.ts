@@ -18,7 +18,12 @@ export const MAX_BULK_COMMAND_ID_CHARS = 163;
 export const BULK_REASONS: readonly RejectionReason[] = REJECTION_REASONS.filter(
   (reason) => REASON_INFO[reason].bulk,
 );
-const BULK_ROLES: ReadonlySet<string> = new Set(["lead", "moderator"]);
+export function requireBulkModerator(
+  actor: Actor,
+): asserts actor is Extract<Actor, { kind: "person" }> {
+  if (actor.kind !== "person" || (actor.role !== "lead" && actor.role !== "moderator"))
+    throw new ReviewError("actor_not_allowed");
+}
 
 /** `resolve` finds a flag on the server; `refused` is evidence of a kind bulk reject never takes. */
 type BulkEvidence =
@@ -33,7 +38,12 @@ interface BulkItem {
 }
 
 type BulkDecideCommand =
-  | { readonly action: "publish"; readonly commandId: string; readonly items: readonly BulkItem[] }
+  | {
+      readonly action: "publish";
+      readonly requireNoPendingMedia?: true;
+      readonly commandId: string;
+      readonly items: readonly BulkItem[];
+    }
   | {
       readonly action: "reject";
       readonly reason: RejectionReason;
@@ -63,9 +73,10 @@ export class BulkReasonRefusal extends Error {
 }
 
 const EXPECTED = {
-  expected: "{ action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }",
+  expected:
+    "{ action, reason?, requireNoPendingMedia?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }",
 };
-const TOP_KEYS = ["action", "reason", "commandId", "items"];
+const TOP_KEYS = ["action", "reason", "requireNoPendingMedia", "commandId", "items"];
 const ITEM_KEYS = ["reviewId", "expectedRevision", "evidence"];
 
 const invalid = (field: string, extra: Record<string, unknown> = {}) =>
@@ -120,7 +131,7 @@ export function parseBulkDecide(raw: unknown): BulkDecideCommand {
   if (!isRecord(raw)) throw invalid("");
   const extra = unknownKey(raw, TOP_KEYS);
   if (extra !== undefined) throw new ReviewError("unknown_field", { field: extra });
-  const { action, reason, commandId } = raw;
+  const { action, reason, commandId, requireNoPendingMedia } = raw;
   if (action !== "publish" && action !== "reject") {
     throw invalid("action", { actions: ["publish", "reject"] });
   }
@@ -132,9 +143,19 @@ export function parseBulkDecide(raw: unknown): BulkDecideCommand {
   ) {
     throw invalid("commandId", { maxLength: MAX_BULK_COMMAND_ID_CHARS });
   }
+  if (
+    requireNoPendingMedia !== undefined &&
+    (action !== "publish" || requireNoPendingMedia !== true)
+  )
+    throw invalid("requireNoPendingMedia");
   if (action === "publish") {
     if (reason !== undefined) throw invalid("reason");
-    return { action, commandId, items: parseItems(raw.items, action) };
+    const items = parseItems(raw.items, action);
+    if (requireNoPendingMedia) {
+      if (items.length !== 1) throw invalid("items", { min: 1, max: 1 });
+      return { action, commandId, items, requireNoPendingMedia: true };
+    }
+    return { action, commandId, items };
   }
   const known = REJECTION_REASONS.find((candidate) => candidate === reason);
   if (known === undefined) throw invalid("reason", { bulkReasons: BULK_REASONS });
@@ -177,7 +198,14 @@ async function decideItem(
   const commandId = `${command.commandId}:${item.reviewId}`;
   const revision = item.expectedRevision;
   if (command.action === "publish") {
-    return core.decide(tenantId, item.reviewId, { action: "publish", revision }, actor, commandId);
+    return core.decide(
+      tenantId,
+      item.reviewId,
+      { action: "publish", revision },
+      actor,
+      commandId,
+      command.requireNoPendingMedia ? "no_pending_media" : undefined,
+    );
   }
   if (item.evidence.kind === "refused") throw new ReviewError("evidence_kind_not_allowed");
   const flagId =
@@ -212,6 +240,7 @@ const FAILURE_MESSAGES: Readonly<Record<string, string>> = {
   stale_revision: "The review changed after it was read. Read it again before deciding.",
   illegal_transition: "The review is not in a state this action applies to.",
   no_pending_revision: "The review has no revision waiting for a decision.",
+  pending_media: "Review the pending attachments in the queue before publishing.",
   command_conflict: "This command id was already used for a different decision.",
   evidence_required: "No open or upheld flag of a check this reason accepts is on the review.",
   evidence_kind_not_allowed: "A bulk reject cites a flag as its evidence, nothing else.",
@@ -232,9 +261,7 @@ export async function bulkDecide(
   raw: unknown,
   actor: Actor,
 ): Promise<BulkDecideResult> {
-  if (actor.kind !== "person" || !BULK_ROLES.has(actor.role)) {
-    throw new ReviewError("actor_not_allowed");
-  }
+  requireBulkModerator(actor);
   const command = parseBulkDecide(raw);
   const succeeded: BulkDecideResult["succeeded"][number][] = [];
   const failed: BulkDecideResult["failed"][number][] = [];

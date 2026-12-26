@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import {
@@ -80,6 +81,88 @@ describe("hosted review form language", () => {
     expect(await lang(withDefault, "?lang=xx", "es")).toEqual(["es", "ltr"]);
     expect(await lang(plain, "")).toEqual(["en", "ltr"]);
     expect(await lang(plain, "?lang=ru")).toEqual(["en", "ltr"]);
+  });
+
+  it("provides a localized unconfirmed submission warning distinct from a validation error", async () => {
+    const handler = handlerFor(makeView());
+    const warnings = new Set<string>();
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      const { submitErrors, checkReceipt, pendingReceipt, recovered } = JSON.parse(blobOf(html));
+      expect(checkReceipt, locale).toBe(FORM_STRINGS[locale].client.checkReceipt);
+      expect(pendingReceipt, locale).toBe(FORM_STRINGS[locale].client.pendingReceipt);
+      expect(recovered, locale).toBe(FORM_STRINGS[locale].client.recovered);
+      expect(html, locale).toContain(`id="check-btn" hidden>${checkReceipt}</button>`);
+      expect(html, locale).toContain(`id="recovery-note" hidden>${recovered}</p>`);
+      expect(submitErrors[0], locale).toBe(FORM_STRINGS[locale].client.submitErrors[0]);
+      expect(submitErrors[0], locale).not.toBe(submitErrors[400]);
+      warnings.add(submitErrors[0]);
+    }
+    expect(warnings.size).toBe(SUPPORTED_LOCALES.length);
+    expect(FORM_STRINGS.en.client.submitErrors[0]).toContain("Copy your draft");
+  });
+
+  it("keeps the writing aid optional and localized across every rating", async () => {
+    const handler = handlerFor(makeView());
+    for (const locale of SUPPORTED_LOCALES) {
+      const form = async (rating: number) =>
+        (await handler(page(`${APP}/v1/collect/tok?lang=${locale}&rating=${rating}`))).text();
+      const html = await form(1);
+      const prompt = JSON.parse(blobOf(html)).writing;
+      expect(prompt, locale).toBeDefined();
+      for (const rating of [2, 3, 4, 5]) {
+        expect(prompt).toEqual(JSON.parse(blobOf(await form(rating))).writing);
+      }
+      expect(prompt).toEqual(FORM_STRINGS[locale].client.writing);
+      expect(prompt.feature).not.toEqual(prompt.duration);
+      expect(prompt.durationTerms.length).toBeGreaterThan(0);
+      expect(html).toContain(
+        'type="button" id="writing-toggle" aria-controls="writing-prompt" aria-expanded="false"',
+      );
+      expect(html).toContain('id="writing-prompt"');
+    }
+  });
+
+  it("mounts an empty live region before revealing a prompt in every language", async () => {
+    const handler = handlerFor(makeView());
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      expect(html).toContain(
+        '<div role="status" aria-atomic="true"><p id="writing-prompt" hidden>',
+      );
+      expect(html).toContain('<span id="writing-question"></span>');
+      if (process.env.REVIEWS_PROMPT_BENCH === "1")
+        console.info(
+          JSON.stringify({ locale, raw: Buffer.byteLength(html), gzip: gzipSync(html).byteLength }),
+        );
+    }
+  });
+
+  it("localizes the attachment-only choice and action for every reopened form", async () => {
+    const handler = handlerFor(
+      makeView({
+        items: [
+          {
+            lineItemId: "l1",
+            productId: "p1",
+            title: "Mug",
+            imageUrl: null,
+            alreadyReviewed: true,
+            mediaBinding: "m".repeat(43),
+          },
+        ],
+      }),
+    );
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      const { filesOnly, attachFiles } = FORM_STRINGS[locale];
+      expect(html).toContain(`id="files-only" type="checkbox"><span>${filesOnly}</span>`);
+      expect(html).toContain(`id="attach-btn" hidden disabled>${attachFiles}</button>`);
+      if (locale !== "en") {
+        expect(filesOnly).not.toBe(FORM_STRINGS.en.filesOnly);
+        expect(attachFiles).not.toBe(FORM_STRINGS.en.attachFiles);
+      }
+    }
   });
 
   it("renders Arabic and Hebrew right to left", async () => {

@@ -235,6 +235,125 @@ describe("summary, list and filters", () => {
     expect(q(el, "[aria-label='Remove Fit filter']")).toBeNull();
   });
 
+  it("combines variants, two buyer attributes and verification across pages without changing ratings or JSON-LD", async () => {
+    const fit = { key: "fit", label: "Fit", valueText: "Large", numericScale: null };
+    const style = { key: "style", label: "Style", valueText: "A & B", numericScale: null };
+    const blue = { variantId: "gid://shopify/ProductVariant/22", attributes: [fit, style] };
+    setup({
+      reviews: [
+        review("r1", blue),
+        review("r2", { ...blue, verifiedBuyer: false }),
+        review("r3", { ...blue, variantId: "red" }),
+        review("r4", { ...blue, attributes: [style] }),
+        review("r5", { ...blue, attributes: [fit] }),
+        review("r6", blue),
+      ],
+      attributeRollups: {
+        p1: [fit, style].map((a) => ({
+          attributeKey: a.key,
+          label: a.label,
+          kind: "single_choice",
+          totalResponses: 5,
+          optionCounts: [{ option: a.valueText, count: 5 }],
+        })),
+      },
+    });
+    const el = document.createElement(REVIEWS_TAG);
+    el.setAttribute("product-id", "p1");
+    el.setAttribute("page-size", "1");
+    el.setAttribute("jsonld", "true");
+    el.setAttribute("product-name", "Hat");
+    el.setAttribute("product-url", "https://example.com/hat");
+    const variants = document.createElement("template");
+    variants.setAttribute("data-review-variants", "p1");
+    for (const [id, name] of [
+      [blue.variantId, "Blue"],
+      ["red", "Red"],
+      ["bad id", "Invalid"],
+    ] as const) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = name;
+      variants.content.append(option);
+    }
+    el.append(variants);
+    document.body.append(el);
+    await until(() => cardCount(el) === 1);
+    const jsonLd = el.querySelector("script")?.textContent;
+    expect(jsonLd).toBeTruthy();
+    const picker = q<HTMLSelectElement>(el, "select[aria-label='All variants']");
+    expect(picker).not.toBeNull();
+    expect(Array.from(picker!.options, (o) => o.textContent)).toEqual([
+      "All variants",
+      "Blue",
+      "Red",
+    ]);
+    expect(lastList().has("variantId")).toBe(false);
+    picker!.value = blue.variantId;
+    picker!.dispatchEvent(new Event("change"));
+    byText(el, ".ar-chip", "Verified buyers")!.click();
+    q(el, "[data-k='a:fit:Large']")!.click();
+    q(el, "[data-k='a:style:A & B']")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 2 reviews");
+    expect(lastList().get("variantId")).toBe(blue.variantId);
+    expect(lastList().get("attributeKey")).toBe("fit");
+    expect(lastList().get("attribute.style")).toBe("A & B");
+    q(el, "[part=load-more]")!.click();
+    await until(() => cardCount(el) === 2);
+    expect(qa(el, ".ar-card").map((c) => c.id)).toEqual(["review-r1", "review-r6"]);
+    expect(lastList().has("cursor")).toBe(true);
+    expect(q(el, "[role=tab]")?.textContent).toBe("Reviews (6)");
+    expect(el.querySelector("script")?.textContent).toBe(jsonLd);
+    q(el, "[aria-label='Remove Fit filter']")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 3 reviews");
+    expect(lastList().has("cursor")).toBe(false);
+    expect(lastList().get("attributeKey")).toBe("style");
+    expect(el.shadowRoot!.activeElement).toBe(q(el, "[data-k=all]"));
+    byText(el, ".ar-chip", "All")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 6 reviews");
+    expect(picker!.value).toBe("");
+    expect(Object.fromEntries(lastList())).toEqual({ limit: "1", sort: "most_recent" });
+    el.setAttribute("product-id", "p2");
+    await until(() => !!q(el, ".ar-hub"));
+    expect(q(el, "select[aria-label='All variants']")).toBeNull();
+  });
+
+  it("allows one value per question up to six, with replacement and individual removal at the limit", async () => {
+    setup({
+      attributeRollups: {
+        p1: Array.from({ length: 7 }, (_, i) => ({
+          attributeKey: "q" + i,
+          label: "Q" + i,
+          kind: "single_choice",
+          totalResponses: 2,
+          optionCounts: [
+            { option: "first", count: 1 },
+            { option: "second", count: 1 },
+          ],
+        })),
+      },
+    });
+    const el = await ready();
+    const choice = (i: number, value = "first") =>
+      q<HTMLButtonElement>(el, `[data-k='a:q${i}:${value}']`)!;
+    for (let i = 0; i < 6; i++) choice(i).click();
+    expect(choice(6).disabled).toBe(true);
+    expect(choice(3, "second").disabled).toBe(false);
+    choice(3, "second").click();
+    await until(() => lastList().get("attribute.q3") === "second");
+    expect(choice(3).getAttribute("aria-pressed")).toBe("false");
+    expect(choice(6).disabled).toBe(true);
+    choice(3, "second").click();
+    expect(choice(6).disabled).toBe(false);
+    choice(6).click();
+    await until(() => lastList().has("attribute.q6"));
+    expect(lastList().has("attribute.q3")).toBe(false);
+    await until(() => !!q(el, ".ar-empty button"));
+    byText(el, ".ar-empty button", "Clear filters")!.click();
+    await until(() => cardCount(el) === 3);
+    expect(qa(el, "[part=attributes] [disabled]")).toHaveLength(0);
+  });
+
   it("shows multi-choice attribute shares but offers no filter for them (M9)", async () => {
     setup({
       attributeRollups: {
@@ -1273,6 +1392,27 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(q(el, ".ar-hub[role=region]")!.getAttribute("dir")).toBe("ltr");
   });
 
+  it("lets a Persian original use its own direction when toggled", async () => {
+    setup({
+      reviews: [
+        review("r1", {
+          title: "Hat",
+          body: "Fits well.",
+          isTranslated: true,
+          translatedFrom: "fa",
+          originalTitle: "A tall hat.",
+          originalBody: "کلاه خوبی است.",
+        }),
+      ],
+    });
+    const el = await ready({ locale: "en" });
+    const card = q(el, ".ar-card")!;
+    card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!.click();
+    expect(card.querySelector("[part=review-body]")!.getAttribute("lang")).toBe("fa");
+    expect(card.querySelector("[part=review-body]")!.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+  });
+
   it("labels a machine translation and swaps in the original on request", async () => {
     setup({
       reviews: [
@@ -1293,6 +1433,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
     const body = card.querySelector("[part=review-body]")!;
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
     expect(body.hasAttribute("lang")).toBe(false);
+    expect(body.getAttribute("dir")).toBe("auto");
 
     const toggle = card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!;
     expect(toggle.textContent).toBe("Show original");
@@ -1304,6 +1445,9 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     toggle.click();
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
+    expect(body.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+    expect(body.hasAttribute("lang")).toBe(false);
     expect(toggle.textContent).toBe("Show original");
   });
 

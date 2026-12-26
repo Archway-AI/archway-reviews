@@ -1,0 +1,136 @@
+# Compare rating files before a switch
+
+Use the Rust command for large offline comparisons on an operator machine with a verified release build. It reads local files and writes the report to standard output. It has no database role. The TypeScript command accepts the same inventory inputs. Keep TypeScript for comparisons already in memory and keep PostgreSQL authoritative.
+
+1. Freeze the cutoff and record the store, host, source account, selection and time for every export. Store each receipt with its original file inside that store's access boundary. The files contain no tenant or cutoff proof. A mistaken combination can produce a plausible match.
+2. Prepare a separate catalog of expected subjects for the selection. Derive it from the authorized inventory independently of both snapshots. Include groups, the store and products with zero reviews when those subjects belong to the selection. Do not silently replace missing observations with zero counts.
+3. Export each side as nonempty JSON arrays of [five-bucket records](reviews-integration.md#compare-independent-ratings). Use exactly `scope`, `id` and `stars`. Scope is `product`, `group` or `store`. Use 1–128 ASCII letters, digits or characters from `_:./-` for the ID. The five nonnegative safe integer counts run from one star to five. Each scope and ID may appear only once per side. Partition by subject. Splitting the same subject across pages is an error.
+4. Supply a nonempty inventory array containing only scope and ID per record. For example, this selection has two subjects.
+
+```json
+[
+  { "scope": "store", "id": "site" },
+  { "scope": "product", "id": "42" }
+]
+```
+
+Build from the pinned lockfile. The following example has a single source file and two disjoint candidate files. Repeat `--source-part` or `--candidate-part` after the inventory as needed. Keep both inputs immutable while checking.
+
+```sh
+cargo build --release --locked --manifest-path tools/reviews-ratings/Cargo.toml
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --candidate-part second.json
+```
+
+For a host without the tool, use the repository's Node 24 command directly.
+
+```sh
+node scripts/reconcile-ratings.ts source.json first.json --inventory catalog.json --candidate-part second.json
+```
+
+Both inventory commands accept up to 64 regular files per side, up to 64 inventory files, 64 MiB per side and another 64 MiB for inventory. Each side and the inventory may have up to 300,000 subjects. The native two-file mode keeps those bounds. The original TypeScript two-file mode retains its historical behavior without these caps. Neither two-file mode can detect a subject omitted on both sides. Do not retry a rejected export through a more permissive path.
+
+| Exit | Action                                                                                                                                                                                                                 |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Require a complete, parseable report with `matched` true. Preserve it with the input receipts. Every supplied bucket agrees. Inventory mode also requires exact catalog coverage. Continue the other migration checks. |
+| 1    | Keep the switch paused. Inspect one-sided subjects and candidate minus source for each star. Check `inventory.missingFromBoth` and `inventory.unexpected`. Reconcile the records before repeating.                     |
+| 2    | Discard any incomplete report. Inspect file access, input shape, duplicate subjects, limits, arguments and output capacity. Regenerate complete inputs and run again.                                                  |
+
+The report's `subjects` counts the observed union. The inventory count is independent. Matching totals cannot establish identity, disclosure, consent, grouping or media fidelity. Never change visibility to close a difference.
+
+## Reproduce the engine decision
+
+Run from the repository root with the release build and dependencies present. The benchmark uses generated local data. It launches fresh processes in alternating order, captures complete output and checks every byte and exit code against an independently constructed result. It excludes build and fixture creation time. It includes startup, parsing, comparison and report writing.
+
+```sh
+cargo test --release --locked --manifest-path tools/reviews-ratings/Cargo.toml
+REVIEWS_TEST_NATIVE_RATINGS=1 pnpm test --maxWorkers=1 test/domain/rating-files.test.ts
+python3 tools/reviews-ratings/benchmark.py --pairs 101
+```
+
+On 26 December 2026 the shared 12-core Apple M6 ran Node 24.24.0 and Rust 1.95.0 from `ff4546e7`. Each cell shows Node then Rust. Times are milliseconds. Memory is median peak RSS in MiB. Each case used 101 measured pairs after two warm-up pairs. Sparse changes affect one subject in 17. Dense changes affect every subject. Inventory adds a separate catalog and 11 candidate files to the sparse case.
+
+| Subjects and case |   Elapsed p50 |           p95 |           p99 |       Maximum |       CPU p50 |     Peak RSS |
+| ----------------- | ------------: | ------------: | ------------: | ------------: | ------------: | -----------: |
+| 7 matching        |    85.8 / 5.4 |  122.8 / 10.0 |  156.7 / 12.7 |  164.7 / 24.8 |    70.8 / 2.3 |   68.9 / 1.7 |
+| 10,000 sparse     |  115.9 / 19.7 |  154.9 / 30.2 |  166.6 / 33.6 |  166.9 / 34.4 |   99.5 / 14.9 |   90.7 / 7.9 |
+| 10,000 dense      |  161.7 / 32.7 |  194.1 / 43.2 |  225.0 / 54.8 |  276.1 / 72.0 |  132.6 / 23.4 |   98.2 / 7.9 |
+| 100,001 matching  | 330.6 / 181.8 | 439.6 / 252.4 | 464.5 / 280.5 | 484.3 / 300.1 | 277.9 / 145.7 | 229.6 / 43.8 |
+| 100,001 sparse    | 295.6 / 175.3 | 395.9 / 228.8 | 423.3 / 287.1 | 464.0 / 913.9 | 280.0 / 147.2 | 234.4 / 43.8 |
+| 100,001 inventory | 315.3 / 205.0 | 400.6 / 267.9 | 465.7 / 306.1 | 490.5 / 322.3 | 395.3 / 189.5 | 268.5 / 49.8 |
+
+All 1,236 invocations including warm-ups matched the expected results. Rust finished first in 598 of 606 measured pairs. One sparse run took 914 ms. Sampled one-minute host load ranged from 17 to 40. With only 101 observations p99 is the second-slowest observation. Recheck on the target machine before setting a deadline. These measurements cover standalone commands only. The [earlier child process experiment](migration-rehearsal.md) found an extra encoding and process startup cost for data already in Node.
+
+## Bind the files to an approved migration
+
+Two stores can have the same rating buckets. The original two-file check cannot detect a subject absent from both sides. An inventory adds coverage. A receipt additionally checks the exact ordered bytes for the approved migration, including the inventory. Use both checks for a switch.
+
+The operator who collects the exports records the approved host, tenant, installation generation, shop key, vendor account, cutoff and ordered list of SHA-256 digests. Retain that JSON inside the tenant boundary. Use a separately supplied SHA-256 digest of the exact receipt bytes from the approved migration record. Include the final newline if present. The operator running the comparison must not derive the approval digest from the candidate files. A digest commits to the reviewed inputs. It cannot prove origin, entitlement, cutoff or approval on its own.
+
+| Field                             | Required value                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `schema`                          | `archway.reviews.rating-files.v1`                                                                        |
+| `tenantId`, `lifecycleGeneration` | Tenant UUID and installation generation as positive decimal text, up to 19 digits without leading zeroes |
+| `host`, `vendor`                  | `shopify` or `commerce` and `yotpo`, `judgeme` or `okendo`                                               |
+| `store`, `account`                | Exact shop key and vendor account key using the same characters and length as subject IDs                |
+| `cutoffUnixMs`                    | Shared cutoff in milliseconds since the Unix epoch, a positive safe integer                              |
+| `inventory`                       | One lowercase SHA-256 hex digest                                                                         |
+| `source`, `candidate`             | Arrays of lowercase SHA-256 hex digests, one per file in command order on each side                      |
+
+Keep the receipt at or below 16 KiB of UTF-8 without a byte order mark. Include each field exactly once. An escaped spelling of a field name counts as the same name. The receipt contains no paths. Supply the initial file of each side first, then the inventory and receipt, then additional parts. This example uses two candidate parts.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --candidate-part second.json
+```
+
+The same arguments work after `node scripts/reconcile-ratings.ts`. Require the exact approved digest in `receiptSha256` on the completed report. A mismatched or incomplete receipt, a changed file, or a different part order exits 2 without comparison output. A correctly bound report with rating differences exits 1. Treat both outcomes as a hold. Never remove the receipt flag to obtain a pass. The report includes subject keys, so retain it privately.
+
+Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for five synthetic bound comparisons covering agreement, sparse changes and dense changes. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.
+
+## Reconcile paginated inventories
+
+If the approved catalog spans pages, pass its first page after `--inventory` and each remaining page after `--inventory-part`. Every page is a nonempty JSON array. A subject may appear only once across all catalog pages, including subjects absent from both snapshots. The whole catalog shares the 64 MiB and 300,000-subject cap.
+
+Use receipt schema `archway.reviews.rating-files.v2` for a list of one to 64 inventory digests in page order. All other fields, approval process and size limits remain as in v1 above. A v1 receipt requires a single digest string. A v2 receipt requires an array. Neither form silently upgrades the other.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog1.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --inventory-part catalog2.json --candidate-part second.json
+python3 tools/reviews-ratings/benchmark.py --paged --pairs 21
+```
+
+The benchmark checks exact output and exit status against an independent result for 100,001 subjects, including a separate entirely disjoint catalog, and 300,000 subjects. Use the same CLI arguments with Node for operators without a native build. Keep the approved files immutable and never bypass a rejection with another command.
+
+## Check the native result independently
+
+Run `cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml`. The [executable test](../tools/reviews-ratings/tests/partitions.rs) places the same ID in product, group and store scopes. Seven nonempty subsets on each of three sides give 343 combinations. It reverses candidate page order, checks the observed union and missing and unexpected subjects, and changes all five store buckets without changing the total or mean. Every run checks the exit status and the complete parsed report. This test exercises unpinned pages. The differential CLI tests cover receipt validation.
+
+## Catalog memory and page order
+
+At `76c43a87` the Rust reader records catalog membership on the observed subjects. For the same 100,001-subject sparse comparison against Rust at `277b583d`, the revised command used 32.4 MiB median peak RSS instead of 37.9 MiB. It finished first in 81 of 101 pairs. Its median time fell from 123.9 to 121.3 ms. This comparison uses the original single catalog format. The earlier command cannot check a paged receipt.
+
+On the shared 12-core Apple M6 on December 26, 2026, all 568 measured pairs against Node produced the expected reports and exit codes. Rust finished first in each pair. The table shows Node 24.24.0 then Rust 1.95.0. Each pair includes process startup. Node also loaded the local network guard. Each case excludes two warm-up pairs. Report p99 only for the 101-pair cases. A sparse case changes one subject in 17.
+
+| Subjects | Receipt          | Pairs |     Median ms |        p95 ms |        p99 ms | Median CPU ms | Median peak MiB |
+| -------: | ---------------- | ----: | ------------: | ------------: | ------------: | ------------: | --------------: |
+|  100,001 | Single, sparse   |   101 | 220.3 / 111.0 | 237.6 / 121.3 | 246.4 / 123.9 | 307.3 / 109.5 |    293.6 / 32.4 |
+|  100,001 | Single, matching |   101 | 205.8 / 105.4 | 238.2 / 128.0 | 258.6 / 134.5 | 286.1 / 104.4 |    287.0 / 32.3 |
+|  100,001 | Paged, sparse    |    21 | 232.9 / 116.9 | 253.0 / 130.6 |             — | 325.0 / 113.6 |    246.5 / 32.4 |
+|  100,001 | Paged, disjoint  |    21 | 315.6 / 151.5 | 337.9 / 164.7 |             — | 432.4 / 147.3 |    303.0 / 44.0 |
+|  300,000 | Paged, sparse    |    21 | 703.0 / 414.3 | 820.6 / 444.0 |             — | 944.4 / 407.5 |   578.7 / 111.4 |
+
+For unpinned inputs without a separate catalog the native revision showed no consistent gain. The sparse 100,001-subject median moved from 58.7 to 59.2 ms in 21 pairs with equal peak memory. On the 10,000-subject dense pinned case the native median fell from 14.3 to 13.9 ms, while p99 rose from 18.5 to 27.1 ms. Keep the native command for offline reconciliation of exported files. Keep online calculations in process and let PostgreSQL own transactional counts. These paired trials cannot predict hosted request latency.
+
+## Earlier pinned file measurements
+
+On 26 December 2026 the shared 12-core Apple M6 ran the release build at `a9671e6c` with Rust 1.95.0 and Node 24.24.0. Each pair ran both commands in alternating order. The table shows Node followed by Rust. CPU is median process CPU time. RSS is the median process peak. Elapsed times include startup, reading, digest checks, comparison and writing the complete report. Node also loaded the local network guard. These synthetic inputs do not measure live imports, network costs or PostgreSQL.
+
+| Subjects | Changed subjects |        p50 ms |        p95 ms |        p99 ms |        CPU ms |      RSS MiB |
+| -------: | ---------------: | ------------: | ------------: | ------------: | ------------: | -----------: |
+|        7 |                1 |    64.1 / 2.7 |    79.5 / 5.9 |    86.9 / 6.4 |    86.3 / 1.7 |   81.5 / 1.8 |
+|   10,000 |              589 |   90.7 / 17.1 |  134.0 / 26.0 |  185.4 / 29.7 |  134.0 / 15.2 |  101.8 / 6.9 |
+|   10,000 |           10,000 |   69.8 / 14.5 |   89.9 / 19.8 |   99.9 / 21.8 |  101.9 / 13.3 |  107.2 / 6.9 |
+|  100,001 |            5,883 | 258.7 / 135.4 | 336.9 / 199.7 | 362.8 / 215.2 | 349.0 / 132.1 | 297.5 / 37.9 |
+|  100,001 |                0 | 220.6 / 117.6 | 243.8 / 138.4 | 251.8 / 142.8 | 294.9 / 113.2 | 291.4 / 37.8 |
+
+The benchmark checked 1,030 exit codes and reports against independently generated answers, including two warm-up pairs per case. Rust finished first in all 505 measured pairs. With 101 observations per engine and case, nearest-rank p99 is the second slowest observation. Shared load varied across cases. Compare engines within a case.
+
+A separate 21-pair comparison against Rust at `895d466b` covered six unpinned cases. With 100,001 subjects and a separate inventory, median time fell from 109.4 to 69.9 ms and median peak RSS from 49.5 to 37.9 MiB. The revised reader borrows fields from bounded files and keeps source counts and candidate differences in one table. The maximum benefit depends on how much of the result must be serialized. Keep the in-process TypeScript path for data already loaded by the application.

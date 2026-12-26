@@ -729,6 +729,22 @@ describe("<archway-media-lightbox>", () => {
     expect(document.activeElement).toBe(plain);
   });
 
+  it("keeps focus in the gallery when a new photo replaces a focused disclosure", async () => {
+    const review = await parsedReview({ media: photos(2), insiderLabel: "Affiliated" });
+    const box = openLightbox(mediaItems([review]), 0);
+    const root = box.shadowRoot!;
+    const summary = root.querySelector("summary")!;
+    summary.focus();
+    expect(root.activeElement).toBe(summary);
+    press(summary, "ArrowRight");
+    expect(root.activeElement).toBe(root.querySelector(".ar-lb-next"));
+    const close = root.querySelector<HTMLButtonElement>(".ar-lb-close")!;
+    close.focus();
+    press(close, "ArrowLeft");
+    expect(root.activeElement).toBe(close);
+    box.close();
+  });
+
   it("restores focus to an opener the caller names", async () => {
     const review = await parsedReview({ media: photos(1) });
     const opener = document.createElement("button");

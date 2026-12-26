@@ -6,6 +6,7 @@ import {
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
+import { TeamReplies } from "./ReplyTemplates.tsx";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import {
   type AdminAffiliation,
@@ -371,6 +372,7 @@ function ReplyEditor(props: {
 export function ReplyComposer(props: { readonly item: DecidedItem; readonly autoFocus?: boolean }) {
   const { client } = useStudio();
   const [body, setBody] = useState("");
+  const [privateDraft, setPrivateDraft] = useState(false);
   const [shownOnSite, setShownOnSite] = useState(true);
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
@@ -381,18 +383,28 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const bodyRef = useRef(body);
   bodyRef.current = body;
   const submittedRef = useRef("");
+  const commandId = useRef<string | null>(null);
   const draftSeqRef = useRef(0);
 
   const lint = lintMerchantReply(body);
   const reviewed = lint.clean || override;
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
-  const canSend = body.trim() !== "" && (shownOnSite || emailed) && emailOk && reviewed;
+  const canSend =
+    (!privateDraft || (!shownOnSite && emailed)) &&
+    body.trim() !== "" &&
+    (shownOnSite || emailed) &&
+    emailOk &&
+    reviewed;
 
   const send = useAction(
     () => {
       setNotice(null);
       submittedRef.current = body;
+      // An email-only attempt stays private even when its response is lost.
+      if (emailed && !shownOnSite) setPrivateDraft(true);
+      commandId.current ??= crypto.randomUUID();
       return client.postReply(props.item.id, {
+        commandId: commandId.current,
         body: body.trim(),
         shownOnSite,
         emailed,
@@ -405,8 +417,11 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
       onSuccess: (reply) => {
         setNotice(reply.notice ?? null);
+        commandId.current = null;
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
+        setRecipientEmail("");
+        setPrivateDraft(false);
         setOverride(false);
         setAiDraft(false);
       },
@@ -451,6 +466,27 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         />
       ) : null}
 
+      <TeamReplies
+        disabled={send.disabled || draft.disabled}
+        hasBody={body !== ""}
+        insert={(t) => {
+          if (bodyRef.current !== "" || draft.disabled || send.disabled) return;
+          draftSeqRef.current++;
+          const personal = t.channel === "private";
+          setBody(t.body);
+          setAiDraft(false);
+          setOverride(false);
+          setPrivateDraft(personal);
+          setRecipientEmail("");
+          setShownOnSite(!personal);
+          setEmailed(personal);
+        }}
+      />
+      {privateDraft && (
+        <p role="status" className="text-sm">
+          Private email only. Clear the draft to change destinations.
+        </p>
+      )}
       <Field label="Your reply">
         {(id) => (
           <textarea
@@ -462,12 +498,23 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             readOnly={send.pending || draft.pending}
             onChange={(event) => {
               setBody(event.target.value);
+              if (event.target.value === "") {
+                commandId.current = null;
+                setPrivateDraft(false);
+                setRecipientEmail("");
+              }
               setAiDraft(false);
               setOverride(false);
             }}
           />
         )}
       </Field>
+      {send.error != null && body && commandId.current ? (
+        <p role="alert" className="text-sm text-ds-warning">
+          Check delivery and reply history before clearing this draft. The last attempt may have
+          succeeded.
+        </p>
+      ) : null}
       {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}
       {!lint.clean ? (
         <div
@@ -495,6 +542,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={shownOnSite}
+            disabled={privateDraft || send.pending}
             onCheckedChange={setShownOnSite}
             aria-label="Show publicly on site"
           />
@@ -503,7 +551,11 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={emailed}
-            onCheckedChange={setEmailed}
+            disabled={privateDraft || send.pending}
+            onCheckedChange={(enabled) => {
+              setEmailed(enabled);
+              if (enabled) setShownOnSite(false);
+            }}
             aria-label="Email privately to buyer"
           />
           Email privately to buyer
@@ -520,6 +572,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
               type="email"
               autoComplete="off"
               className={inputClass}
+              readOnly={send.pending}
               value={recipientEmail}
               onChange={(event) => setRecipientEmail(event.target.value)}
             />
@@ -533,11 +586,20 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         </p>
       ) : null}
 
+      <p className="text-sm font-medium" role="status">
+        {shownOnSite
+          ? emailed
+            ? "Visible publicly and emailed to the buyer"
+            : "Visible publicly on the storefront"
+          : emailed
+            ? "Private email to the buyer only"
+            : "Choose where to send this reply"}
+      </p>
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           variant="secondary"
-          disabled={draft.disabled || send.pending}
+          disabled={privateDraft || draft.disabled || send.pending}
           onClick={() => void draft.run()}
         >
           {draft.pending ? "Drafting…" : "Draft with AI"}

@@ -129,6 +129,7 @@ export function ColumnChart(props: {
 
 export function BarTable(props: {
   readonly names: string;
+  readonly countLabel?: string;
   readonly values: string;
   readonly rows: readonly {
     readonly name: string;
@@ -146,7 +147,7 @@ export function BarTable(props: {
           </th>
           <td />
           <th scope="col" className="w-16 pb-2 text-right font-medium">
-            Reviews
+            {props.countLabel ?? "Reviews"}
           </th>
           <th scope="col" className="w-16 pb-2 text-right font-medium">
             {props.values}

@@ -122,11 +122,26 @@ export function aiText(
   return text;
 }
 
-function rejectMarkupLinksAndPhones(text: string, checkPhones: boolean): void {
+function aiTextViolation(text: string, checkPhones: boolean): string | null {
   const normalized = foldForChecks(text);
-  if (HTML.test(normalized)) invalid("html_not_allowed");
-  if (LINK.test(normalized)) invalid("url_not_allowed");
-  if (checkPhones && PHONE.test(normalized)) invalid("phone_not_allowed");
+  if (HTML.test(normalized)) return "html_not_allowed";
+  if (LINK.test(normalized)) return "url_not_allowed";
+  if (checkPhones && PHONE.test(normalized)) return "phone_not_allowed";
+  return null;
+}
+
+function rejectMarkupLinksAndPhones(text: string, checkPhones: boolean): void {
+  const reason = aiTextViolation(text, checkPhones);
+  if (reason) invalid(reason);
+}
+
+/** A citation must be verbatim. Skip unsafe or obfuscated text rather than publishing an edited quote. */
+export function isSafeAiExcerpt(text: string): boolean {
+  return (
+    !/[@<>\p{Cc}]/u.test(text) &&
+    normalizeForRedaction(text) === text &&
+    aiTextViolation(text, true) === null
+  );
 }
 
 function validateThemes(raw: unknown, count: number): string[] {

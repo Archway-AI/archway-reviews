@@ -1,4 +1,5 @@
 import { type Row, transition, type TransitionResult } from "./machine.ts";
+import type { RequestPolicyConfig } from "./reviews-profile.ts";
 
 /** Machine 4 (§4.4). Opens, clicks and mail delivery are timestamps, not states. */
 export const REQUEST_STATES = [
@@ -19,6 +20,12 @@ export type RequestFrom = RequestState | "none";
  */
 export const REQUEST_STEPS = ["first", "reminder", "reminder_2"] as const;
 export type RequestStep = (typeof REQUEST_STEPS)[number];
+
+/** Queued steps can outlive the policy that scheduled them. */
+export function requestStepEnabled(policy: RequestPolicyConfig, step: RequestStep): boolean {
+  const index = REQUEST_STEPS.indexOf(step);
+  return policy.enabled && index >= 0 && index <= policy.reminders;
+}
 
 /** The step to schedule after `step` is accepted, or null once `reminders` reminders are used. */
 export function nextRequestStep(step: RequestStep, reminders: number): RequestStep | null {

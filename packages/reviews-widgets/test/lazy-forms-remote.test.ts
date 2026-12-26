@@ -36,10 +36,11 @@ function scriptAt(src: string | null): HTMLScriptElement {
   return script;
 }
 
-type WithForms = (use: () => void, failed: () => void) => void;
+type WithForms = typeof import("../src/elements/lazy-forms-remote.ts").withForms;
 const open = (withForms: WithForms) =>
   new Promise<"used" | "failed">((resolve) =>
     withForms(
+      "openReport",
       () => resolve("used"),
       () => resolve("failed"),
     ),
@@ -111,11 +112,64 @@ describe("forms chunk loader", () => {
     expect(await second).toBe("used");
   });
 
+  it("releases all waiters on timeout and removes both stalled and incompatible scripts", async () => {
+    const { withForms } = await loaderWith(scriptAt(STOREFRONT));
+    vi.useFakeTimers();
+    try {
+      const one = open(withForms);
+      const two = open(withForms);
+      const remove = vi.spyOn(appended[0]!, "remove");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await Promise.all([one, two])).toEqual(["failed", "failed"]);
+      expect(remove).toHaveBeenCalledOnce();
+      const retry = open(withForms);
+      const clean = vi.spyOn(appended[1]!, "remove");
+      appended[1]!.dispatchEvent(new Event("load"));
+      expect(await retry).toBe("failed");
+      expect(clean).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares one in-flight script between different forms", async () => {
+    const { withForms } = await loaderWith(scriptAt(STOREFRONT));
+    const ask = vi.fn();
+    const failed = vi.fn();
+    withForms("openAskQuestion", ask, failed);
+    const report = open(withForms);
+    expect(appended).toHaveLength(1);
+    const { FORMS } = await import("../src/elements/lazy-forms.ts");
+    window.ArchwayReviewsForms = FORMS;
+    appended[0]?.dispatchEvent(new Event("load"));
+    expect(await report).toBe("used");
+    expect(ask).toHaveBeenCalledWith(FORMS.openAskQuestion);
+    expect(failed).not.toHaveBeenCalled();
+  });
+
+  it("reloads an older cached chunk missing the report form", async () => {
+    const { withForms } = await loaderWith(scriptAt(STOREFRONT));
+    window.ArchwayReviewsForms = { openWriteReview: vi.fn(), openAskQuestion: vi.fn() };
+    const write = vi.fn();
+    withForms("openWriteReview", write, () => {
+      throw new Error("Existing form was unavailable");
+    });
+    expect(write).toHaveBeenCalledOnce();
+    expect(appended).toHaveLength(0);
+    const opened = open(withForms);
+    expect(appended).toHaveLength(1);
+    const { FORMS } = await import("../src/elements/lazy-forms.ts");
+    window.ArchwayReviewsForms = FORMS;
+    appended[0]?.dispatchEvent(new Event("load"));
+    expect(await opened).toBe("used");
+  });
+
   it("ignores a window.ArchwayReviewsForms clobbered by an element", async () => {
     window.ArchwayReviewsForms = document.createElement("div");
     const { withForms } = await loaderWith(scriptAt(STOREFRONT));
     const used = vi.fn();
-    const result = new Promise<void>((resolve) => withForms(used, resolve));
+    const result = new Promise<void>((resolve) => withForms("openReport", used, resolve));
     // The element is not taken for the forms: the chunk is fetched instead.
     expect(appended).toHaveLength(1);
     appended[0]?.dispatchEvent(new Event("load"));

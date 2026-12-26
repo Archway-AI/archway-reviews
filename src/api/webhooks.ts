@@ -1,6 +1,10 @@
 import type { WebhookReceiver } from "@archwayai/host-kit";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/sender-port";
+import {
+  parseSesEventPayload,
+  verifyAndParseResendWebhook,
+  type ParsedMailWebhookEvent,
+} from "@archwayai/sender-port";
 import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
@@ -48,7 +52,7 @@ export interface WebhooksHandlerDeps {
   readonly commerce?: WebhookReceiver;
   /** `recordEngagementByMessageId` stamps provider delivery, open and click events on requests. */
   readonly requests: Pick<RequestService, "sender"> &
-    Partial<Pick<RequestService, "recordEngagementByMessageId">>;
+    Partial<Pick<RequestService, "recordEngagementByMessageId" | "recordBounceByMessageId">>;
   readonly resendSecrets?: readonly string[];
   readonly resolveMailWorkspaceId?: (
     request: Request,
@@ -169,6 +173,23 @@ function sesEngagement(rawBody: Uint8Array): EngagementEvent | null {
   const mail = body && isRecord(body.mail) ? body.mail : null;
   const id = mail?.messageId;
   return kind && typeof id === "string" && id.length > 0 ? { kind, providerMessageId: id } : null;
+}
+
+// Sender feedback owns suppression and telemetry for every recipient. Only a
+// single-recipient bounce can be attributed to one review invitation.
+async function recordBounce(
+  deps: WebhooksHandlerDeps,
+  tenantId: string,
+  event: ParsedMailWebhookEvent,
+) {
+  if (event.kind !== "hard_bounce" && event.kind !== "soft_bounce") return;
+  if (event.recipients.length !== 1) return;
+  await deps.requests.recordBounceByMessageId?.(
+    tenantId,
+    event.provider === "ses" ? "ses_tenant" : "resend",
+    event.providerMessageId,
+    event.recipients[0]!,
+  );
 }
 
 async function recordEngagement(
@@ -418,6 +439,7 @@ export function createWebhooksHandler(
             ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
           });
         }
+        await recordBounce(deps, workspaceId, event);
       });
     }
 
@@ -457,6 +479,7 @@ export function createWebhooksHandler(
             ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
           });
         }
+        await recordBounce(deps, workspaceId, event);
       });
     }
 

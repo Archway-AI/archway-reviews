@@ -23,9 +23,8 @@ import {
   useStoreTime,
 } from "../ui.tsx";
 import { AttributionCard } from "./AttributionCard.tsx";
-import { changeText, stars } from "./analytics/words.ts";
-import { analyticsKey, REQUESTS_HELD_BACK } from "./AnalyticsView.tsx";
-import { DecidedList } from "./reviews/DecidedTab.tsx";
+import { changeText, stars, analyticsKey, REQUESTS_HELD_BACK } from "./analytics/words.ts";
+import { ReviewFeed } from "./reviews/ReviewCard.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
 type Open = (route: StudioRouteId, options?: NavigateOptions) => void;
@@ -188,7 +187,7 @@ function LatestReviews({ onOpen }: { readonly onOpen: Open }) {
       <ResourceView resource={latest} label="your latest reviews">
         {(page) =>
           page.items.length > 0 ? (
-            <DecidedList items={page.items} formatTime={formatTime} />
+            <ReviewFeed items={page.items} formatTime={formatTime} />
           ) : (
             <div className="space-y-3">
               <Empty

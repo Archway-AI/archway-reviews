@@ -474,6 +474,10 @@
             page-size="5"
             jsonld
           >
+            <template data-review-variants="8101">
+              <option value="30ml">30 ml</option>
+              <option value="60ml">60 ml</option>
+            </template>
             <section class="ssr">
               <h2>Customer reviews</h2>
               <p>3.9 out of 5 stars, 10 reviews. This block is server-rendered HTML.</p>
@@ -704,6 +708,7 @@
 
         // Product picker: rebuilds the reviews element so each product starts clean.
         var pills = document.getElementById("product-pills");
+        var variants = document.querySelector("template[data-review-variants]");
         function showProduct(product) {
           document.getElementById("pdp-title").textContent = product.name;
           var badge = document.getElementById("pdp-badge");
@@ -719,6 +724,7 @@
           next.setAttribute("jsonld", "");
           next.setAttribute("theme", root.getAttribute("data-theme"));
           next.setAttribute("star-style", shape.value);
+          if (variants.dataset.reviewVariants === product.id) next.append(variants.cloneNode(true));
           holder.replaceChildren(next);
           each("[data-product]", function (btn) {
             btn.setAttribute(

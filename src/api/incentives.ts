@@ -8,7 +8,7 @@ import type { AdminAuthContext } from "./admin-profile.ts";
 export function createAdminIncentivesHandler(deps: {
   incentives: Pick<
     IncentiveService,
-    "getProgram" | "upsertProgram" | "listIssuances" | "issueForReview"
+    "getProgram" | "upsertProgram" | "listIssuances" | "pendingReservations" | "issueForReview"
   >;
   authenticate: (request: Request) => Promise<AdminAuthContext | null>;
 }) {
@@ -28,6 +28,24 @@ export function createAdminIncentivesHandler(deps: {
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command");
         return jsonResponse(200, await incentives.upsertProgram(tenantId, body, actor));
+      }
+      if (pathname === "/v1/admin/incentives/reservations" && request.method === "GET") {
+        requireLead(actor);
+        for (const key of searchParams.keys()) {
+          if ((key !== "after" && key !== "limit") || searchParams.getAll(key).length !== 1)
+            throw new ReviewError("invalid_command");
+        }
+        const size = searchParams.get("limit") ?? "50";
+        if (!/^\d{1,3}$/.test(size)) throw new ReviewError("invalid_command");
+        return jsonResponse(
+          200,
+          await incentives.pendingReservations(
+            tenantId,
+            actor,
+            searchParams.get("after"),
+            Number(size),
+          ),
+        );
       }
       if (pathname === "/v1/admin/incentives/issuances" && request.method === "GET") {
         const page: { limit?: number; offset?: number } = {};

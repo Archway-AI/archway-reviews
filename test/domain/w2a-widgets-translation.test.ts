@@ -371,6 +371,23 @@ describe("hydrateReviewsWidgets with a locale", () => {
     expect(el.attrs.has("dir")).toBe(false);
   });
 
+  it("preserves Traditional Chinese after hydration without requesting translation", async () => {
+    const { urls, fetchImpl } = fetchStub({
+      reviews: [review()],
+      summary: SUMMARY,
+      nextCursor: null,
+    });
+    const el = host({ publicKey: "pk", productId: "p1", locale: "zh-Hant" });
+    await hydrateReviewsWidgets({
+      root: { querySelectorAll: () => [el] },
+      apiOrigin: "https://api.example",
+      fetchImpl,
+    });
+    expect(new URL(urls[0] ?? "").searchParams.has("translateTo")).toBe(false);
+    expect(el.innerHTML).toContain("滿分 5 星");
+    expect(el.attrs.get("lang")).toBe("zh-Hant");
+  });
+
   it("renders English and sets no lang when no locale is configured", async () => {
     const { fetchImpl } = fetchStub({ reviews: [review()], summary: SUMMARY, nextCursor: null });
     const el = host({ publicKey: "pk", productId: "p1" });

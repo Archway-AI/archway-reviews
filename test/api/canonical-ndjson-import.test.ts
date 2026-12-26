@@ -529,7 +529,8 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
     expect(row.currentRevision).toBe(2);
     expect(row.publishedRevision).toBe(2);
     expect(row.publishedRating).toBe(5);
-    expect(row.verifiedStatus).toBe("verified_buyer");
+    // A source badge alone is not evidence of a fulfilled order here.
+    expect(row.verifiedStatus).toBe("unverified");
     expect(row.body).toBe("Version 2 updated text");
     // FTC 16 CFR 465: original source_created_at preserved, NEVER overwritten with NOW()
     expect(row.createdAt.toISOString()).toBe("2025-04-15T08:20:30.000Z");
@@ -672,7 +673,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
     const pageBefore = await reads.productPage(tenantId, "prod_mug_stone", {});
     expect(pageBefore.summary.count).toBe(1);
     expect(pageBefore.reviews).toHaveLength(1);
-    expect(pageBefore.reviews[0]?.verifiedBuyer).toBe(true);
+    expect(pageBefore.reviews[0]?.verifiedBuyer).toBe(false);
 
     // 3. Soft-delete the previously published review with a newer source_updated_at
     const deleteUpdate = reviewRecord({

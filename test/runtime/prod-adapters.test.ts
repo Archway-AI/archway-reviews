@@ -1713,19 +1713,34 @@ describe("request body caps before authentication", () => {
     });
     try {
       const { port } = await http.start();
-      const post = async (path: string, bytes: number, headers: Record<string, string> = {}) =>
-        (
-          await fetch(`http://127.0.0.1:${port}${path}`, {
-            method: "POST",
-            body: Buffer.alloc(bytes, "x"),
-            headers: { connection: "close", ...headers },
-          })
-        ).status;
+      // Both the declared-size check and rejection of the malformed credentials
+      // precede buffering. Avoid racing a rejected socket with a multi-MiB upload.
+      const post = (path: string, bytes: number, headers: Record<string, string> = {}) =>
+        new Promise<number>((resolve, reject) => {
+          const request = httpRequest(
+            {
+              host: "127.0.0.1",
+              port,
+              path,
+              method: "POST",
+              headers: { connection: "close", "content-length": bytes, ...headers },
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            },
+          );
+          request.on("error", reject);
+          request.setTimeout(5000, () => request.destroy(new Error("No pre-body decision")));
+          request.flushHeaders();
+        });
       const twoMiB = 2 * 1024 * 1024;
+      const qaPaths = ["/v1/admin/qa/imports/yotpo/preview", "/v1/admin/qa/imports/yotpo/apply"];
       for (const path of [
         "/v1/mcp",
         "/v1/admin/imports",
         "/v1/admin/imports/pictures",
+        ...qaPaths,
         "/v1/admin/import-anything",
       ]) {
         expect(await post(path, twoMiB)).toBe(413);
@@ -1733,6 +1748,7 @@ describe("request body caps before authentication", () => {
       }
       const wellFormedBearer = { authorization: "Bearer aaa.bbb.ccc" };
       expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(413);
+      for (const path of qaPaths) expect(await post(path, twoMiB, wellFormedBearer)).toBe(401);
       expect(await post("/v1/mcp", twoMiB, wellFormedBearer)).toBe(401);
       expect(
         await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),

@@ -1,5 +1,5 @@
 import { ReviewError } from "./errors.ts";
-import { csvColumn } from "./import-key.ts";
+import { csvColumn } from "./csv-vendors.ts";
 
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_BYTES = 128 * 1024;
@@ -8,6 +8,8 @@ const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 const DECODE_SLICE_SIZE = 16 * 1024;
 
 export interface StreamingCsvOptions {
+  /** Studio can report ambiguous data before import without changing legacy parsing. */
+  readonly strictColumns?: boolean;
   readonly maxColumns?: number;
   readonly maxFieldBytes?: number;
   readonly maxRowBytes?: number;
@@ -104,6 +106,7 @@ export async function* streamCsvRecords(
   );
 
   let headers: readonly string[] | undefined;
+  let template: Record<string, string> = {};
   let rowIndex = 0;
   let cells: string[] = [];
   let field = "";
@@ -128,9 +131,18 @@ export async function* streamCsvRecords(
     if (!values.some((value) => value !== "")) return;
     if (!headers) {
       headers = Object.freeze(values.map(csvColumn));
+      if (options.strictColumns && new Set(headers).size !== headers.length) {
+        throw invalidCsv("csv_duplicate_columns");
+      }
+      // Install own data properties once, including names like __proto__.
+      template = Object.fromEntries(headers.map((name) => [name, ""]));
       return;
     }
-    const record = Object.fromEntries(headers.map((name, index) => [name, values[index] ?? ""]));
+    if (options.strictColumns && values.length !== headers.length) {
+      throw invalidCsv("csv_column_count");
+    }
+    const record = { ...template };
+    for (let i = 0; i < headers.length; i++) record[headers[i]!] = values[i] ?? "";
     return { headers, rowIndex: rowIndex++, record };
   }
 
@@ -142,9 +154,11 @@ export async function* streamCsvRecords(
   function* read(text: string): Generator<CsvRecord> {
     let index = 0;
     let segmentStart = 0;
-    for (const char of text) {
+    while (index < text.length) {
       const start = index;
-      index += char.length;
+      const char = text[index]!;
+      const code = text.codePointAt(index)!;
+      index += code <= 0xffff ? 1 : 2;
       if (skipLineFeed) {
         skipLineFeed = false;
         if (char === "\n") {
@@ -154,8 +168,7 @@ export async function* streamCsvRecords(
       }
 
       const rowEnd = state !== "quoted" && (char === "\r" || char === "\n");
-      const code = char.charCodeAt(0);
-      const byteCount = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : char.length === 1 ? 3 : 4;
+      const byteCount = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
       if (!rowEnd) rowBytes += byteCount;
       if (rowBytes > maxRowBytes) throw invalidCsv("csv_row_too_large");
 

@@ -1,0 +1,111 @@
+import type { Db } from "./db.ts";
+
+interface Restriction {
+  source: string;
+  sourceId: string;
+  productId: string | null;
+  variantId: string | null;
+  digest: string;
+}
+
+export async function saveReplyRestrictions(
+  db: Db,
+  tenantId: string,
+  rows: readonly Restriction[],
+) {
+  if (!rows.length) return;
+  await db.query(
+    `insert into import_reply_restriction(tenant_id,reference_digest,product_digest,permission_digest)
+     select $1, ref, import_reply_permission(ref,product,null,decode(body,'hex')),
+            import_reply_permission(ref,product,variant,decode(body,'hex'))
+     from (
+       select import_reply_reference($1,source,source_id) as ref, product, variant, body
+       from unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+         as u(source,source_id,product,variant,body)
+     ) v
+     on conflict do nothing`,
+    [
+      tenantId,
+      rows.map((r) => r.source),
+      rows.map((r) => r.sourceId),
+      rows.map((r) => r.productId),
+      rows.map((r) => r.variantId),
+      rows.map((r) => r.digest),
+    ],
+  );
+}
+
+interface Candidate extends Omit<Restriction, "sourceId" | "digest"> {
+  id: string;
+  sourceId: string | null;
+  digest: string | null;
+}
+
+// Consider existing aliases and references first linked in this transaction.
+// Probe only actual candidate replies. A source may have many rejected copies.
+// Preview passes pending restrictions after resolving each source reference to
+// a review. Both paths must distinguish a new reply from one already public.
+export async function restrictedReplies(
+  db: Db,
+  tenantId: string,
+  rows: readonly Candidate[],
+  pending: readonly { id: string; digest: string; variantId: string | null }[] = [],
+) {
+  const result = new Map<string, Set<string>>();
+  if (!rows.length) return result;
+  const blocked = await db.query<{ id: string; digest: string }>(
+    `with incoming as materialized (
+       select * from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+         as u(id,source,source_id,product,variant,body)
+     ), refs as materialized (
+       select id, import_reply_reference($1,source,source_id) as ref from incoming where source_id is not null
+       union
+       select review_id, import_reply_reference(tenant_id,source,source_id)
+       from review_external_ref where tenant_id=$1 and review_id=any($2::uuid[])
+     ), published as materialized (
+       select review_id as id,sha256(convert_to(body,'UTF8')) as digest from reply
+       where tenant_id=$1 and review_id=any($2::uuid[]) and author_id='import'
+         and shown_on_site and not emailed and edited_at is null
+     ), replies as (
+       select id,product,variant,decode(body,'hex') as digest from incoming where body is not null
+       union
+       select p.id,i.product,i.variant,p.digest from published p join incoming i using(id)
+     ), targets as materialized (
+       select r.*, r.variant is null and not exists (
+         select 1 from published v where v.id=r.id and v.digest=r.digest
+       ) as new_unscoped
+       from replies r
+     )
+     select r.id,encode(r.digest,'hex') as digest
+     from targets r join refs f using(id)
+     join import_reply_restriction p on p.tenant_id=$1 and p.reference_digest=f.ref
+       and p.product_digest=import_reply_permission(f.ref,r.product,null,r.digest)
+       and (p.product_digest=p.permission_digest
+            or p.permission_digest=import_reply_permission(f.ref,r.product,r.variant,r.digest)
+            or r.new_unscoped)
+     union
+     select r.id,encode(r.digest,'hex') as digest
+     from targets r
+     join unnest($8::uuid[],$9::text[],$10::text[]) as p(id,body,variant)
+       on r.id=p.id and r.digest=decode(p.body,'hex')
+       and (p.variant is null or p.variant=r.variant or r.new_unscoped)`,
+    [
+      tenantId,
+      rows.map((r) => r.id),
+      rows.map((r) => r.source),
+      rows.map((r) => r.sourceId),
+      rows.map((r) => r.productId),
+      rows.map((r) => r.variantId),
+      rows.map((r) => r.digest),
+      pending.map((r) => r.id),
+      pending.map((r) => r.digest),
+      pending.map((r) => r.variantId),
+    ],
+  );
+  for (const { id, digest } of blocked.rows) {
+    const bodies = result.get(id) ?? new Set<string>();
+    bodies.add(digest);
+    result.set(id, bodies);
+  }
+  return result;
+}

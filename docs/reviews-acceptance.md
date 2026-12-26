@@ -1,0 +1,66 @@
+# Rehearse recovery, publication and withdrawal
+
+Use a clean checkout with Node 24, pnpm 10.34.7 and local PostgreSQL 18. Use only the generated fixtures and capture adapters. None of these tests authorizes a merchant cutover. Follow the [pilot runbook](pilot-cutover-runbook.md) for writer ownership and approval.
+
+## Recover an interrupted Yotpo overlap
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_SWITCH_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/migration-switch-recovery.test.ts
+```
+
+The [rehearsal](../test/service/migration-switch-recovery.test.ts) skips an externally supplied database because it changes the outbox constraint to inject a write failure. The fixture owner refreshes statistics and measures that cost separately. The import and reconciliation use the restricted application role. Without the scale flag each host uses 101 records. At scale the baseline has 90,000 records. The second file overlaps 5,000 and reaches 100,001 distinct identities.
+
+On 26 December 2026 both fixture hosts preserved 95,000 committed identities. These included 89,411 publication decisions and 5,589 held reviews without a decision. Retry merged 10,000 rows and created 5,001. The independent checks found 94,118 public reviews, 5,883 held reviews, matching five-star distributions and 376,472 distinct open publication jobs per store. No request, email, SMS or reply command was recorded. A cold verification read was cancelled after 126 seconds on the first Mini attempt. After a separate 233–440 ms statistics refresh, checking the preserved rows took 1.05–1.26 seconds on PostgreSQL 18.7.
+
+The test captures one Shopify rating write, pauses the writer during its next confirmation, resumes seven products manually and pauses again. Commerce has no Shopify writer. The open jobs remain queued. The operator must reconcile those jobs, prove a single writer and restore the prior provider in an authorized environment. A pause cannot reverse an earlier publication.
+
+## Check a two-product order
+
+```sh
+REVIEWS_JOURNEY_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/api/multi-product-journey.test.ts
+REVIEWS_PROMPT_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/api/w2a-hosted-form-i18n.test.ts
+node scripts/verify-request-form.mjs --offers-only
+```
+
+The [journey](../test/api/multi-product-journey.test.ts) runs both hosts through the application role. Duplicate delivery and worker retries must produce one captured invitation. The two signed submissions give one and five stars. Verify the incentive label on first publication, before the award worker runs, and again after equal coupon issuance. Compare individual reviews, public pages, rendered HTML, structured data and product feed XML at each withdrawal. The last replay must issue no extra award or invitation.
+
+Each new signed request email records the reward kind and a fixed-size reference to the tenant and program terms, or an explicit absence of an offer. The link omits the raw terms. The form advertises only a matching, enabled and entitled program. The first submission preserves the invitation’s disclosure even if those checks fail. In that case, or if the email offered nothing, the review cannot earn a later award. A required photo can delay an eligible award.
+
+On a reopened form, the selected product determines the visible offer. Check both the original link after restoring a disabled program and a later reward reminder after the shopper submitted through a link with no offer. A blocked review stays ineligible. Another product on that order can still qualify. The JSON response reports eligibility per product for new email links and reports the disclosure and media rule for the selected product. Switch products with the arrow keys and check both directions. The browser uses the submission result to hide stale terms and suppress reward messages on edits and recovered receipts. A missing required attachment shows only the media reminder. An offer at submission does not confirm that a provider issued or delivered a coupon.
+
+A changed program or inactive order blocks a new award or pending coupon retry. After resolving billing, the worker checks the pending reservation, order, review and program in a single database snapshot before requesting the coupon. It resolves billing again before reading the email recipient. Expired codes cannot be requested or mailed. An expired reservation remains available for reconciliation. Opting out stops email delivery without withdrawing an earned coupon.
+
+The two-host rehearsal on PostgreSQL 18 counted 37 and 36 statements per submission and 100 statements for 100 public page reads, unchanged from the prior rehearsal. Total statements rose from 466 to 476 per two-product journey. Each coupon adds two entitlement checks, a pending reservation check and a program read. The two deliberately replayed submissions also resolve billing before checking the saved command. The counts exclude transaction control and tenant setup. Timings cover local page calls and rendering.
+
+The loopback browser fixture exercises keyboard selection, disabled terms, edits and media reminders at 390 px light and 1440 px dark. Switching products made no requests. Against `4c565207`, the one-product hosted page grew 138–143 gzip bytes across 18 locales, including English from 11,094 to 11,235. The separate storefront widget measured 24,442 bytes at default gzip and 24,384 at level 9. Both pass the 25,000-byte gate.
+
+Before enabling new links, update all collection and award workers together. An older worker ignores the extra fields. Pause issuance before rollback and reconcile pending provider calls. Each link stands alone, including reminders. For older, SMS and customer-account links that carry no signed terms, new submissions save the active eligible program reference at submission. If no offer applies, the new review is ineligible even if a program starts before the worker runs. A later attachment cannot switch the award to a different program. No such reference can be inferred for historical reviews. Reconcile those separately before resuming jobs. To show reward messages, match the form’s `incentiveVersion` to the receipt’s version and require a new review with `incentiveStatus` set to `offered`. A version authorizes no reward. No prior invitations or reviews are reconstructed. Before a pilot, verify the handling of those links, in-flight provider changes, loyalty delivery and withdrawal receipts with the authorized operator.
+
+### Reconcile pending coupons
+
+A lead can read `GET /v1/admin/incentives/reservations?limit=50` in the active store. Follow the returned `next` value as `after` until it is null. The limit is 1–200. The list uses review UUID order and contains only review ID, reservation time, expiration time and an expiry flag. Erased reviews are excluded. A page is a live read. For a cutoff, pause writers and check again from the beginning.
+
+Pending means a reservation exists without a completed local issuance. A provider may already have accepted the request. Keep issuance and sending paused until the authorized operator reconciles the provider receipt, submitted terms, active order and eligibility. At expiry, leave the record for investigation. Never create a second code or email a customer based on this list.
+
+The [workflow regression](../test/service/incentives-inactive-tenant.test.ts) exercises loss of billing access after reservation. Restoring access and repeating the submitted event does not restart that completed job. The existing issue operation can retry a still-eligible reservation using the same code. It does not send the coupon email. Optional attachments do not start an award workflow. A required attachment can trigger one if the review has no existing reservation or issuance. The worker rechecks that condition at its first attempt and records the result so a provider timeout can reuse its own reservation. Before upgrading, drain or reconcile existing media jobs that lack this recorded check. Confirm delivery separately. To profile a two-row page on each local host fixture, set `REVIEWS_JOURNEY_BENCH=1` and run that file with `--silent=false`.
+
+## Compare concurrent inbox reads
+
+Use a second clean checkout of this repository with frozen dependencies at `496619706fb5d25715ef9aeb67c7b63c8648a321`. Both revisions perform three page statements. The [published filter](../src/store/decided-reviews.ts) now matches tenant revisions by rating and checks the published revision pointer before searching for active decisions. The cached published rating can drift. Pending edits remain excluded. Text search and other states retain the existing path.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_INBOX_MIXED_BASELINE=/path/to/clean/49661970 REVIEWS_INBOX_RATING_SCALE=1 \
+  pnpm test --maxWorkers=1 --silent=false test/store/inbox-mixed.test.ts
+```
+
+The [comparison](../test/store/inbox-mixed.test.ts) rotates eight reads across two connections while a third connection edits an internal note. Removing the scale flag preserves the [six-task run](inbox-count.md). The 26 December Mini run at `7eef3d8a` matched 2,000 measured pages across 125 pairs of bursts with 256 confirmed edits including warmups. Values below are nearest-rank wall milliseconds including queueing.
+
+| Task                         | Previous p50 / p95 / p99 | Revised p50 / p95 / p99  |
+| ---------------------------- | ------------------------ | ------------------------ |
+| 40,000 reviews, one star     | 140.57 / 281.23 / 304.14 | 109.76 / 234.94 / 259.07 |
+| 40,000 reviews, five stars   | 138.72 / 259.99 / 280.15 | 87.53 / 193.44 / 235.63  |
+| 10,000 reviews, offset 4,000 | 157.74 / 236.20 / 265.46 | 128.20 / 195.77 / 276.77 |
+
+Seven of eight p99 values fell. The deep page rose. A separate four-reader experiment also found higher tails for some unmodified queries. Giving the small store earlier access displaced a large-store read and raised the slowest delayed burst. Keep the existing pool settings and qualify sustained traffic on representative infrastructure before setting a service objective.

@@ -1,8 +1,9 @@
 import type pg from "pg";
-import { bodyHash, parseAuthorDisplayName, parseReviewContent } from "../domain/content.ts";
+import { bodyHash, parseAuthorDisplayName, parseImportedContent } from "../domain/content.ts";
+import { importRowConflict } from "../domain/csv-vendors.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { importKeyWindow, productMatchKeys } from "../domain/import-key.ts";
+import { importKeyWindow, productMatchKeys, okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW } from "../domain/media-upload.ts";
 import type { PublicationState } from "../domain/publication.ts";
@@ -72,16 +73,39 @@ interface SourceRef {
   readonly sourceId: string;
 }
 
-interface FoundReview {
+interface PictureTarget {
+  readonly productId: string | null;
+  readonly variantId: string | null;
+  readonly state: PublicationState;
+}
+interface FoundReview extends PictureTarget {
   readonly id: string;
   readonly pictures: number;
 }
 
 interface PictureRow {
+  readonly productId: string | null;
+  readonly variantId: string | null;
+  readonly source: CsvImportFormat;
+  readonly publicAtSource: boolean;
   readonly index: number;
   readonly ref: SourceRef | null;
   readonly keys: readonly string[];
   readonly urls: readonly string[];
+}
+
+// A prior association by external ID does not authorize moving photos onto another
+// product or exposing a more restrictive export on an already published review.
+function canAttach(row: PictureRow, target: PictureTarget) {
+  const productId =
+    row.source === "okendo_csv" && target.productId
+      ? okendoProductId(target.productId)
+      : target.productId;
+  return (
+    row.productId === productId &&
+    (!row.variantId || row.variantId === target.variantId) &&
+    (row.publicAtSource || target.state !== "published")
+  );
 }
 
 const refKey = ({ source, sourceId }: SourceRef) => `${source}\0${sourceId}`;
@@ -95,19 +119,21 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
     const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
     const rows: PictureRow[] = [];
     let index = -1;
-    for await (const { record } of streamCsvRecords([input.payload])) {
+    for await (const { record } of streamCsvRecords([input.payload], { strictColumns: true })) {
       index++;
       if (index < input.from) continue;
       const row = normalize(record);
-      const urls = [...new Set(row?.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
-      if (!row || urls.length === 0) continue;
-      const content = parseReviewContent({ title: row.title, body: row.body, rating: row.rating });
+      if (!row || importRowConflict(row)) continue;
+      const urls = [...new Set(row.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
+      if (urls.length === 0) continue;
+      const content = parseImportedContent(row);
       const name = parseAuthorDisplayName(row.authorName);
       if (!content.ok || !name.ok) continue;
       const productId =
         row.subjectKind === "product"
           ? resolveProductId({ productId: row.productId, handle: row.productHandle, sku: row.sku })
           : null;
+      if (row.subjectKind === "product" && !productId) continue;
       const { body } = content.value;
       const author = { ...row, authorName: name.value };
       const keyInput = importKeyInput(author, productId, body, index);
@@ -117,6 +143,10 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         Boolean(author.authorEmail?.trim() || author.authorName?.trim()) &&
         (row.subjectKind !== "product" || productId !== null);
       rows.push({
+        productId,
+        variantId: row.variantId ?? null,
+        publicAtSource: row.sourceStatus === "published",
+        source: input.source,
         index,
         ref: row.sourceId ? { source: row.source, sourceId: row.sourceId } : null,
         keys: hasKey
@@ -142,7 +172,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       db.query<
         FoundReview & { source: string | null; sourceId: string | null; key: string | null }
       >(
-        `select hit.source, hit.source_id as "sourceId", hit.key, r.id,
+        `select hit.source, hit.source_id as "sourceId", hit.key, r.id, r.product_id as "productId",r.variant_id as "variantId",r.state::text,
            (select count(*)::int from review_media m
              where m.tenant_id = $1 and m.review_id = r.id and m.kind = 'image') as pictures
          from (
@@ -176,6 +206,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   async function attach(
     tenantId: string,
     reviewId: string,
+    origin: PictureRow,
     pictures: readonly ImportedMedia[],
     generations: ReadonlyMap<string, string>,
   ) {
@@ -189,13 +220,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           [tenantId],
         );
         const currentGeneration = tenantRows[0]?.generation;
-        const { rows } = await db.query<{ state: PublicationState; productId: string | null }>(
-          `select state::text, product_id as "productId" from review
+        const { rows } = await db.query<PictureTarget>(
+          `select state::text, product_id as "productId",variant_id as "variantId" from review
            where tenant_id = $1 and id = $2 and state <> 'erased' for update`,
           [tenantId, reviewId],
         );
         const review = rows[0];
-        if (!review) return;
+        if (!review || !canAttach(origin, review)) return;
         const have = await db.query<{ sha256: string | null }>(
           `select b.sha256 from review_media m
            left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
@@ -266,12 +297,15 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       const rows = await readRows(tenantId, input);
       if (rows.length === 0) return { next: null, added: 0, refused: 0, failed: 0 };
       const reviews = await findReviews(tenantId, rows);
-      const work = rows.flatMap(({ index, ref, keys, urls }) => {
+      const work = rows.flatMap((origin) => {
+        const { index, ref, keys, urls } = origin;
         const known = [...(ref ? [refKey(ref)] : []), ...keys].find((key) => reviews.has(key));
         const review = known === undefined ? undefined : reviews.get(known);
         const wanted = urls.slice(0, MAX_IMAGES_PER_REVIEW);
         const tooMany = urls.length - wanted.length;
-        return review ? [{ ...review, index, wanted, tooMany }] : [];
+        return review && canAttach(origin, review)
+          ? [{ ...review, origin, index, wanted, tooMany }]
+          : [];
       });
 
       const report = { added: 0, refused: 0, failed: 0 };
@@ -291,8 +325,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         }
         const generations = new Map<string, string>();
         const fetched = await Promise.all(
-          slice.map(async ({ id, wanted }) => ({
+          slice.map(async ({ id, origin, wanted }) => ({
             id,
+            origin,
             results: await Promise.allSettled(
               wanted.map((rawUrl) =>
                 media.importFromUrl({
@@ -313,7 +348,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           })),
         );
         let problem: { readonly error: unknown } | undefined;
-        for (const { id, results } of fetched) {
+        for (const { id, origin, results } of fetched) {
           const pictures: ImportedMedia[] = [];
           for (const result of results) {
             if (result.status === "fulfilled") pictures.push(result.value);
@@ -334,7 +369,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            const { added, noRoom } = await attach(tenantId, id, pictures, generations);
+            const { added, noRoom } = await attach(tenantId, id, origin, pictures, generations);
             report.added += added;
             report.failed += noRoom;
           } catch (error) {

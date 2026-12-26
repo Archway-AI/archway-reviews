@@ -225,6 +225,9 @@ function isLargeBodyRoute(pathname: string): boolean {
   const normalizedPath = pathname.slice(0, end);
   return (
     normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/qa/imports/yotpo/preview" ||
+    normalizedPath === "/v1/admin/qa/imports/yotpo/apply" ||
+    normalizedPath === "/v1/admin/imports/preview" ||
     normalizedPath === "/v1/admin/imports" ||
     normalizedPath === "/v1/admin/imports/pictures" ||
     normalizedPath === "/v1/import/canonical-ndjson"
@@ -1903,8 +1906,8 @@ export function composeReviewsApp(
   const collection: typeof collectionService = {
     ...collectionService,
     // A program that asks for a photo or video issues its coupon once the first one is stored.
-    async uploadMediaByToken(token, reviewId, bytes) {
-      const uploaded = await collectionService.uploadMediaByToken(token, reviewId, bytes);
+    async uploadMediaByToken(token, target, bytes) {
+      const uploaded = await collectionService.uploadMediaByToken(token, target, bytes);
       const claims = verifyCollectionLinkToken(
         keyring,
         token,
@@ -1912,7 +1915,7 @@ export function composeReviewsApp(
       );
       if (claims.ok) {
         await incentiveAutomation
-          .enqueue(claims.tenantId, reviewId, "media_attached")
+          .enqueue(claims.tenantId, uploaded.reviewId, "media_attached")
           .catch(() => console.error("Incentive issuance enqueue failed"));
       }
       return uploaded;
@@ -1957,6 +1960,7 @@ export function composeReviewsApp(
   };
   const incentiveAutomation = createIncentiveAutomation({
     pool,
+    getEntitlements,
     clock,
     keyring,
     senderHmacSecret,

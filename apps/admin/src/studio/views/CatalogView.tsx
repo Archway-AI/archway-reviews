@@ -32,7 +32,6 @@ import {
 import type { ImportReport } from "../../../../../src/service/importers.ts";
 import type { SyndicationChannelStatus } from "../../../../../src/service/syndication-feed.ts";
 import type {
-  SyndicationDeliveryStatus,
   SyndicationDeliveryView,
   SyndicationTargetView,
 } from "../../../../../src/service/retail-syndication-delivery.ts";
@@ -47,6 +46,7 @@ import {
 import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
 import { activeTab } from "../routes.ts";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import { syndicationStatusBadge } from "./syndication-status.ts";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import {
   CopyField,
@@ -68,8 +68,11 @@ import {
   ImportProgress,
   ImportResult,
 } from "./importing/ImportResult.tsx";
+import { ServerPreview } from "./importing/ServerPreview.tsx";
 import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
+import { FileCheck } from "./importing/FileCheck.tsx";
+import { canCheck } from "./importing/file-check.ts";
 import { copyPictures } from "./importing/pictures.ts";
 import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
@@ -135,16 +138,6 @@ function partnerLabel(partner: RetailSyndicationPartner): string {
 
 function scopeLabel(scope: ProductGroupScope): string {
   return SCOPE_OPTIONS.find((option) => option.value === scope)?.label ?? scope;
-}
-
-export function syndicationStatusBadge(status: SyndicationDeliveryStatus): {
-  readonly tone: "ok" | "warn" | "err" | "neutral";
-  readonly label: string;
-} {
-  if (status === "delivered") return { tone: "ok", label: "Delivered" };
-  if (status === "failed") return { tone: "warn", label: "Failed, will retry" };
-  if (status === "dead_letter") return { tone: "err", label: "Failed, gave up" };
-  return { tone: "neutral", label: "Queued" };
 }
 
 export function feedPublicUrl(publicApiUrl: string | null, rotation: FeedTokenRotation): string {
@@ -517,7 +510,9 @@ function ImportersTab() {
           tone: created > 0 || (report.pictures?.added ?? 0) > 0 ? "ok" : "warn",
           title,
           description:
-            created + merged > 0 ? summary : "Open Import under Syndication to see the reasons.",
+            created + merged > 0
+              ? summary
+              : "Open Import under Catalog & feeds to see the reasons.",
         });
       },
     },
@@ -727,7 +722,8 @@ function ImportersTab() {
                     Drop a CSV or XML file, or browse
                   </span>
                   <span className="text-xs text-ds-muted">
-                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you run the import.
+                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you check against the
+                    store or run the import.
                   </span>
                 </label>
               )}
@@ -820,10 +816,16 @@ function ImportersTab() {
           </p>
         ) : null}
 
-        <p className="text-xs text-ds-muted">
-          Star ratings and dates stay as they are in the file. Reviews that were not live in the
-          other app wait for your decision.
-        </p>
+        {!otherApp && payload.trim() && canCheck(format) ? (
+          <>
+            <FileCheck source={format} text={payload} />
+            {ready && <ServerPreview client={client} format={format} payload={payload} />}
+          </>
+        ) : (
+          <p className="text-xs text-ds-muted">
+            Check ratings, dates and publication status in the source file before importing.
+          </p>
+        )}
 
         <ButtonRow>
           <Button

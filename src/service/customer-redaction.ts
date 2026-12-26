@@ -2,6 +2,7 @@ import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { removeCheckoutOrders } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { lockTenantState } from "../store/tenants.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
@@ -154,7 +155,6 @@ export async function executeCustomerRedaction(
   const MAX_JOB_PASSES = 12;
 
   for (let pass = 0; pass < MAX_JOB_PASSES; pass++) {
-    let deletedCro = false;
     let reopenedAfterHandle = false;
     const scrubOrderRecords = async (
       db: Db,
@@ -171,23 +171,7 @@ export async function executeCustomerRedaction(
       );
       if (redactedOrderIds.length === 0) return;
       await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
-      const delAttr = await db.query<{ cartToken: string | null }>(
-        `delete from checkout_cro_order_attribution
-         where tenant_id = $1 and order_id = any($2::text[])
-         returning cart_token as "cartToken"`,
-        [tenantId, [...redactedOrderIds]],
-      );
-      const cartTokens = [
-        ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
-      ];
-      if (cartTokens.length > 0) {
-        await db.query(
-          `delete from checkout_cro_exposure
-           where tenant_id = $1 and cart_token = any($2::text[])`,
-          [tenantId, cartTokens],
-        );
-      }
-      deletedCro ||= (delAttr.rowCount ?? 0) > 0;
+      await removeCheckoutOrders(db, tenantId, redactedOrderIds, "erased", deps.clock.now());
     };
 
     const handleResult = await deps.requests.handleCustomerRedact(
@@ -546,9 +530,6 @@ export async function executeCustomerRedaction(
     await withTenantTransaction(deps.pool, tenantId, (db) =>
       scrubOrderRecords(db, redactedOrderIds, allReviewIds),
     );
-    if (deletedCro) {
-      await deps.cro.refreshDailyRollups(tenantId);
-    }
     if (allReviewIds.length > 0) {
       await deps.core.finalizePendingErasures(tenantId, Math.max(100, allReviewIds.length), {
         reviewIds: allReviewIds,

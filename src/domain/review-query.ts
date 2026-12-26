@@ -1,3 +1,4 @@
+import { isSafeKey } from "./safe-key.ts";
 import { isUuid } from "./uuid.ts";
 
 /**
@@ -23,6 +24,8 @@ export interface ReviewFilters {
   readonly rating?: StarRating;
   readonly verifiedOnly: boolean;
   readonly withMedia: boolean;
+  readonly variantId?: string;
+  readonly attributes?: readonly { readonly key: string; readonly value: string }[];
   readonly attribute?: { readonly key: string; readonly value: string };
   /** Lowercase word prefixes. Every one must occur in the title or body. */
   readonly searchTerms?: readonly string[];
@@ -74,6 +77,8 @@ export function isDefaultQuery(query: Pick<ReviewQuery, "sort" | "filters">): bo
     !filters.verifiedOnly &&
     !filters.withMedia &&
     filters.attribute === undefined &&
+    filters.attributes === undefined &&
+    filters.variantId === undefined &&
     filters.searchTerms === undefined
   );
 }
@@ -175,12 +180,32 @@ export function parseReviewQuery(params: URLSearchParams): ReviewQuery {
     rating = Number(rawRating) as StarRating;
   }
 
+  const variantId = param(params, "variantId");
+  if ((variantId !== null && !isSafeKey(variantId)) || params.getAll("variantId").length > 1)
+    throw new BadReviewQuery("variantId");
   const key = attributePart(param(params, "attributeKey"), "attributeKey");
   const value = attributePart(param(params, "attributeValue"), "attributeValue");
   if ((key === null) !== (value === null)) {
     throw new BadReviewQuery(key === null ? "attributeKey" : "attributeValue");
   }
 
+  const attributes: { key: string; value: string }[] = [];
+  const used = new Set(key ? [key] : []);
+  for (const [name, raw] of params) {
+    if (!name.startsWith("attribute.")) continue;
+    const field = name.slice(10);
+    if (
+      !field ||
+      !raw ||
+      used.has(field) ||
+      used.size >= 6 ||
+      !attributePart(field, "attributeKey") ||
+      !attributePart(raw, "attributeValue")
+    )
+      throw new BadReviewQuery("attribute");
+    used.add(field);
+    attributes.push({ key: field, value: raw });
+  }
   const rawSearch = param(params, "q");
   let terms: readonly string[] | undefined;
   if (rawSearch !== null) {
@@ -194,6 +219,8 @@ export function parseReviewQuery(params: URLSearchParams): ReviewQuery {
 
   const filters: ReviewFilters = {
     ...(rating !== undefined ? { rating } : {}),
+    ...(variantId ? { variantId } : {}),
+    ...(attributes.length ? { attributes } : {}),
     verifiedOnly: flag(params, "verifiedOnly"),
     withMedia: flag(params, "withMedia"),
     ...(key !== null && value !== null ? { attribute: { key, value } } : {}),

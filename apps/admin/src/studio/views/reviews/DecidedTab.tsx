@@ -1,5 +1,5 @@
 import { Badge, Button, SelectField } from "@archwayai/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type AdminDecidedReview,
   type AdminDecidedReviewListOptions,
@@ -8,7 +8,14 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
-import { useMetaWrites, useResource, useSetupCounts, useStudio } from "../../runtime.tsx";
+import {
+  canMutate,
+  useTenant,
+  useMetaWrites,
+  useResource,
+  useSetupCounts,
+  useStudio,
+} from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
@@ -22,16 +29,30 @@ import {
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
-import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
+import {
+  REVIEW_STATE_LABELS,
+  REVIEW_STATE_TONES,
+  ReviewFeed,
+  FollowUpBadges,
+} from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
+import { BulkFollowUp } from "./BulkFollowUp.tsx";
+import { RatingsExport } from "./RatingsExport.tsx";
+import { SavedViews } from "./SavedViews.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
 export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
 
-export interface DecidedFilters {
+import type {
+  ExtraReviewFilters,
+  SavedReviewView,
+} from "../../../../../../src/domain/review-views.ts";
+import { validTag } from "../../../../../../src/domain/review-follow-up.ts";
+import { SOURCE_LABELS } from "./sources.ts";
+export interface DecidedFilters extends ExtraReviewFilters {
   readonly state: AdminDecidedState | "all";
   readonly rating: 1 | 2 | 3 | 4 | 5 | "all";
   readonly subject: "product" | "store" | "all";
@@ -58,6 +79,15 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
   const productId = filters.productId.trim();
   const search = filters.search.trim();
   return {
+    ...(filters.source ? { source: filters.source } : {}),
+    ...(filters.tag ? { tag: filters.tag } : {}),
+    ...(filters.assignment ? { assignment: filters.assignment } : {}),
+    ...(filters.escalation ? { escalation: filters.escalation } : {}),
+    ...(filters.buyer ? { buyer: filters.buyer } : {}),
+    ...(filters.media ? { media: filters.media } : {}),
+    ...(filters.from ? { from: filters.from } : {}),
+    ...(filters.through ? { through: filters.through } : {}),
+    ...(filters.products ? { products: filters.products } : {}),
     ...(filters.state === "all" ? {} : { state: filters.state }),
     ...(productId === "" ? {} : { productId }),
     ...(filters.rating === "all" ? {} : { rating: filters.rating }),
@@ -102,6 +132,15 @@ const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 
 /** How many filters narrow the list. An unsubmitted search draft does not count. */
 export function activeFilterCount(filters: DecidedFilters): number {
   return [
+    filters.source,
+    filters.from,
+    filters.through,
+    filters.media,
+    filters.tag,
+    filters.assignment,
+    filters.escalation,
+    filters.buyer,
+    filters.products,
     filters.state !== "all",
     filters.rating !== "all",
     filters.subject !== "all",
@@ -120,22 +159,7 @@ export function DecidedList(props: {
 }) {
   if (props.items.length === 0)
     return <Empty title="No reviews match" description="Try a different filter or search." />;
-  if ((props.view ?? "cards") === "cards")
-    return (
-      <ul className="min-w-0 space-y-3" data-review-feed="">
-        {props.items.map((item) => (
-          <li key={canonicalId(item.id)} className="min-w-0">
-            <ReviewCard
-              item={item}
-              formatTime={props.formatTime}
-              onOpen={props.onOpen}
-              onReply={props.onReply}
-              interactive={Boolean(props.onOpen || props.onReply)}
-            />
-          </li>
-        ))}
-      </ul>
-    );
+  if ((props.view ?? "cards") === "cards") return <ReviewFeed {...props} />;
   return (
     <>
       <div className="hidden min-w-0 overflow-x-auto md:block">
@@ -177,9 +201,10 @@ export function DecidedList(props: {
                         props.onOpen?.(item);
                       }}
                     >
-                      {title ?? excerpt(item.body)}
+                      {title ?? (excerpt(item.body) || "Rating only")}
                     </button>
                     {title ? <p className="text-xs text-ds-muted">{excerpt(item.body)}</p> : null}
+                    <FollowUpBadges item={item} />
                   </td>
                   <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
                     {item.authorDisplayName ?? "Anonymous"}
@@ -221,7 +246,7 @@ export function DecidedList(props: {
                   </Badge>
                 </span>
                 <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
-                  {title ?? excerpt(item.body)}
+                  {title ?? (excerpt(item.body) || "Rating only")}
                 </span>
                 <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
                   {item.authorDisplayName ?? "Anonymous"} ·{" "}
@@ -230,6 +255,7 @@ export function DecidedList(props: {
                 <span className="block text-xs text-ds-muted tabular-nums">
                   {props.formatTime(item.submittedAt)}
                 </span>
+                <FollowUpBadges item={item} />
               </button>
             </li>
           );
@@ -367,7 +393,53 @@ function ReviewsSummary(props: {
   );
 }
 
+function TagFilter({ tag, onApply }: { tag: string; onApply: (value: string) => void }) {
+  const [text, setText] = useState(tag);
+  const value = text.trim().normalize("NFC").toLowerCase();
+  const invalid = !!value && !validTag(value);
+  return (
+    <Field label="Tag" error={invalid ? "Enter one tag, using hyphens for spaces." : null}>
+      {(id) => (
+        <div className="flex gap-1">
+          <input
+            id={id}
+            maxLength={32}
+            className={inputClass}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!invalid) onApply(value);
+              }
+            }}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={invalid}
+            onClick={() => {
+              if (value === tag && tag) {
+                setText("");
+                onApply("");
+              } else onApply(value);
+            }}
+          >
+            {tag && value === tag ? "Remove tag filter" : "Apply tag"}
+          </Button>
+        </div>
+      )}
+    </Field>
+  );
+}
+
 export function DecidedTab() {
+  const tenant = useTenant();
+  return <StoreDecidedTab key={tenant.state === "verified" ? tenant.tenantId : tenant.state} />;
+}
+function StoreDecidedTab() {
+  const verified = canMutate(useTenant());
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [filters, setFilters] = useState<DecidedFilters>(INITIAL_DECIDED_FILTERS);
@@ -376,6 +448,13 @@ export function DecidedTab() {
   const [history, setHistory] = useState<readonly number[]>([]);
   const [selected, setSelected] = useState<DrawerSession | null>(null);
   const metaWrites = useMetaWrites();
+  // Never replace a selection or draft after the operator starts working.
+  const interacted = useRef(false);
+  const applyDefault = useCallback((v: SavedReviewView) => {
+    if (interacted.current) return;
+    setView(v.layout);
+    setFilters({ ...INITIAL_DECIDED_FILTERS, ...v.filters });
+  }, []);
   const drawerSessionRef = useRef(0);
   const resource = useResource(decidedReviewsKey(filters), () =>
     client.listDecidedReviews(decidedOptions(filters)),
@@ -460,7 +539,18 @@ export function DecidedTab() {
   const session = selected?.session;
 
   return (
-    <>
+    <div
+      className="contents"
+      onClickCapture={() => {
+        interacted.current = true;
+      }}
+      onInputCapture={() => {
+        interacted.current = true;
+      }}
+      onKeyDownCapture={() => {
+        interacted.current = true;
+      }}
+    >
       <ReviewsSummary
         matching={listPage?.total ?? null}
         filtered={activeFilters > 0}
@@ -470,6 +560,31 @@ export function DecidedTab() {
         title="All reviews"
         description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
+        {verified &&
+          listPage &&
+          listPage.total > 0 &&
+          typeof client.exportReviewRatings === "function" && (
+            <RatingsExport
+              client={client}
+              options={decidedOptions(filters)}
+              total={listPage.total}
+            />
+          )}
+        <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
+        <SavedViews
+          client={client}
+          onDefault={applyDefault}
+          initial={INITIAL_DECIDED_FILTERS}
+          filters={filters}
+          draft={searchDraft}
+          layout={view}
+          apply={(next, layout) => {
+            setSearchDraft(next.search);
+            setView(layout);
+            setHistory([]);
+            setFilters({ ...next, offset: 0 });
+          }}
+        />
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <div role="group" aria-label="Status" className="flex min-w-0 flex-wrap gap-1.5">
             {STATUS_CHIPS.map((chip) => (
@@ -559,7 +674,11 @@ export function DecidedTab() {
                     }
                     pageReviews={listPage?.items ?? []}
                     onChange={(product) =>
-                      change({ productId: product?.id ?? "", productName: product?.name ?? null })
+                      change({
+                        products: "",
+                        productId: product?.id ?? "",
+                        productName: product?.name ?? null,
+                      })
                     }
                   />
                 )}
@@ -585,6 +704,205 @@ export function DecidedTab() {
               </Field>
             </div>
           </div>
+          <details className="mt-2 text-sm">
+            <summary className="cursor-pointer">More filters</summary>
+            <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
+              <Field label="Assignment">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.assignment ?? "all"}
+                    options={[
+                      { value: "all", label: "Any assignment" },
+                      { value: "mine", label: "Assigned to me" },
+                      { value: "assigned", label: "Assigned" },
+                      { value: "unassigned", label: "Unassigned" },
+                    ]}
+                    onValueChange={(value) => {
+                      const { assignment: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(value === "mine" || value === "assigned" || value === "unassigned"
+                          ? { assignment: value }
+                          : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Escalation">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.escalation ?? "all"}
+                    options={[
+                      { value: "all", label: "Any escalation" },
+                      { value: "open", label: "Escalated" },
+                      { value: "none", label: "No escalation" },
+                    ]}
+                    onValueChange={(value) => {
+                      const { escalation: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(value === "open" || value === "none" ? { escalation: value } : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <TagFilter
+                key={filters.tag ?? ""}
+                tag={filters.tag ?? ""}
+                onApply={(tag) => change({ tag })}
+              />
+              <Field label="Source">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.source || "all"}
+                    options={[
+                      { value: "all", label: "Any source" },
+                      ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
+                    ]}
+                    onValueChange={(source) => change({ source: source === "all" ? "" : source })}
+                  />
+                )}
+              </Field>
+              <Field label="Media">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.media ?? "all"}
+                    options={[
+                      { value: "all", label: "Any media" },
+                      { value: "with", label: "With media" },
+                      { value: "without", label: "Without media" },
+                      { value: "image", label: "With photos" },
+                      { value: "video", label: "With video" },
+                    ]}
+                    onValueChange={(media) => {
+                      const { media: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(media === "image" ||
+                        media === "video" ||
+                        media === "with" ||
+                        media === "without"
+                          ? { media }
+                          : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Buyer verification">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.buyer ?? "all"}
+                    options={[
+                      { value: "all", label: "All buyers" },
+                      { value: "verified", label: "Verified purchase" },
+                      { value: "other", label: "No verified purchase" },
+                    ]}
+                    onValueChange={(buyer) => {
+                      const { buyer: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(buyer === "verified" || buyer === "other" ? { buyer } : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Submitted from (UTC)">
+                {(id) => (
+                  <input
+                    type="date"
+                    id={id}
+                    className={inputClass}
+                    max={filters.through || undefined}
+                    value={filters.from ?? ""}
+                    onChange={(e) => change({ from: e.target.value })}
+                  />
+                )}
+              </Field>
+              <Field label="Through (UTC)">
+                {(id) => (
+                  <input
+                    type="date"
+                    id={id}
+                    className={inputClass}
+                    min={filters.from || undefined}
+                    value={filters.through ?? ""}
+                    onChange={(e) => change({ through: e.target.value })}
+                  />
+                )}
+              </Field>
+            </div>
+            {filters.productId && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  change({ products: filters.productId, productId: "", productName: null })
+                }
+              >
+                Start a product list
+              </Button>
+            )}
+            {filters.products && (
+              <div className="flex flex-wrap items-center gap-2 py-2">
+                <span>Product IDs</span>
+                {filters.products.split(",").map((id) => (
+                  <Button
+                    type="button"
+                    size="sm"
+                    key={id}
+                    variant="secondary"
+                    aria-label={"Remove product " + id}
+                    onClick={() =>
+                      change({
+                        products:
+                          filters.products
+                            ?.split(",")
+                            .filter((x) => x !== id)
+                            .join(",") ?? "",
+                      })
+                    }
+                  >
+                    {id} ×
+                  </Button>
+                ))}
+                {filters.products.split(",").length < 20 && (
+                  <ProductPicker
+                    id="more-review-products"
+                    value={null}
+                    pageReviews={listPage?.items ?? []}
+                    onChange={(p) => {
+                      if (p)
+                        change({
+                          products: [...new Set([...filters.products!.split(","), p.id])].join(","),
+                        });
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </details>
         </form>
         {activeFilters > 0 ? (
           <div
@@ -649,6 +967,6 @@ export function DecidedTab() {
           onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />
       </SectionCard>
-    </>
+    </div>
   );
 }

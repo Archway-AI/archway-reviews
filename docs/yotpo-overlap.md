@@ -1,0 +1,153 @@
+# Compare successive review exports before cutover
+
+Use the [local comparison](../scripts/compare-review-exports.ts) on two review CSV exports from the same vendor, account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
+
+## Collect evidence
+
+Record the vendor's export bounds in UTC, the independent count of nonblank data records excluding the header, and the exact file's SHA-256 digest at collection. Store one JSON receipt per file. Replace the illustrative digest and all other values with the observed data.
+
+```json
+{
+  "vendor": "yotpo",
+  "store": "synthetic-store",
+  "host": "shopify",
+  "account": "synthetic-account",
+  "from": "2026-12-01T00:00:00Z",
+  "through": "2026-12-24T00:00:00Z",
+  "rows": 100001,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Receipts are limited to 4 KiB each. Compare like-for-like filters. A shorter second window may omit old records by design.
+
+Run with Node 24 from the repository root.
+
+```sh
+node scripts/compare-review-exports.ts first.json first.csv final.json final.csv
+```
+
+Both receipts must declare the same vendor. Choose the export shape that matches the [importer](../src/domain/csv-vendors.ts).
+
+| Vendor field | Review identity | Review text            | Visibility columns                  |
+| ------------ | --------------- | ---------------------- | ----------------------------------- |
+| `yotpo`      | Review ID       | Review Content or body | Review Status, status and Published |
+| `judgeme`    | id              | body                   | status and curated                  |
+| `okendo`     | reviewId or id  | body                   | status                              |
+
+Check conflicting ID columns before running. The old `node scripts/compare-yotpo-exports.ts` accepts Yotpo receipts with or without a vendor field. Keep it for historical Yotpo runs only. A declared vendor selects a parser. Shared columns cannot prove file provenance. Do not infer that missing IDs are deletions, or that detecting a change to an attribute, answer, private reply or video URL imports it. The comparison counts a change in any trimmed field without printing that field or carrying it into Archway.
+
+The first and last files must each fit the limits. For split exports, check segment boundaries separately. A row repeated in one input is ambiguous even when it carries the same text. Resolve it at the source. Check identically named products against the mapping before reconciling star counts.
+
+## Account for every source record
+
+To pair every row, add `--ledger` immediately after `scripts/compare-review-exports.ts`.
+Run in the authorized store's private retention boundary. Save the JSON to a new
+file with restricted permissions. For example, in a shell with noclobber support:
+
+```sh
+(umask 077 && set -C && node scripts/compare-review-exports.ts --ledger first.json first.csv final.json final.csv >comparison.json)
+```
+
+Use a fresh destination each time. Accept only complete JSON and exit 0 or 1.
+Check both file digests against the receipts. Version 1 of `ledger.rows` lists
+each final row in file order, followed by the unpaired baseline rows. Each
+nonblank data record has exactly one one-based position in the corresponding
+`before` or `after` column. A null position means the record was absent from
+that input. Review `reason`, any visibility transition and the issue lists for
+each side. Changes to private text count without exposing the text. The ledger
+keeps at most 300,000 pairs or unmatched rows in memory. Row positions and file
+digests can link back to customer records. Protect and expire the report with
+the source data. It describes file differences only. Keep the separate store
+preview, import outcomes and operator decisions.
+
+## Interpret the report
+
+- Exit 2 means incompatible receipts, malformed or unsupported data, mismatched counts or digests, duplicate identities, or another input failure. Correct the source evidence before comparing again. No partial report is emitted.
+- Exit 1 requires review. The report partitions each file into unchanged, changed and unpaired records. It gives at most 25 examples by one-based nonblank data row, excluding the header. It compares normalized column names and every trimmed cell. A changed field name or metadata value can also flag a row.
+- `onlyInBaseline` means unobserved in the later export. Never delete on that basis. `deletionLabels` counts literal deleted or removed statuses in the final file, including sparse removal rows. Separate positive or unknown deletion flags such as `is_deleted` require manual reconciliation.
+- `publishedToHeld` and `heldToPublished` compare the CSV normalizer’s projected statuses, including disclosure holds. A non-public status includes a pending or hidden review. `unresolvedRows` separately counts flagged row occurrences across both inputs. Two distinct labels such as `published` and `approved` on one row require manual review but do not alone constitute a visibility change. Conflicting Yotpo scores or missing, unknown or contradictory permissions for a nonempty reply also require review. An explicitly private reply stays private. Equivalent scores such as `1` and `1.0` in two columns are consistent. Studio and the importer reject a Yotpo row with a valid Review Score but an inconsistent secondary rating. The importer reports `score_conflict`. A private or ambiguous permission in another supported reply column prevents release. A field from another vendor cannot grant permission on its own. Verify the actual vendor visibility separately. A visibility change can open a moderation item. A same-ID edit can leave the original public revision intact. Use the [two-host regression](../test/service/yotpo-delta.test.ts) as an example.
+- Exit 0 means the comparator found no differences or flagged holds requiring review. `coverageVerified` always remains false. The receipts are operator assertions. They cannot establish account ownership, file completeness, late-arriving records or the last customer submission time. The creation date in a CSV cannot serve as an edit watermark.
+
+Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
+
+## Handle rejected scores and private replies
+
+A Yotpo score conflict excludes the row from review creation, review updates,
+picture fetching and published star counts. It can still restrict a matching
+reply. For a private or unclear reply, the importer checks the store, stable
+source reference, product mapping, supplied variant and exact reply text.
+It can hide an unchanged imported reply in that transaction, including a
+reply from another row in the same slice. It never emails the reply or
+replaces an operator edit. A rejected row cannot create a review, a reference
+or a reply.
+
+With [migration 0056](../migrations/0056_import_reply_restrictions.sql),
+a rejected copy can restrict a reply in another part or later upload.
+The server stores three 32-byte fingerprints per distinct restriction. One
+binds the tenant, source and source ID. The second binds that fingerprint
+to the mapped product and trimmed reply. The third also includes the variant.
+A known variant on the review takes precedence. Otherwise the importer
+checks the incoming variant. If either side lacks variant information, a
+new reply stays private for that reference and product. Different explicit
+variants do not match. An empty reply can link a reference but cannot
+supply a missing variant for a different row's incoming text. If multiple
+copies of that text converge on a single review in one group and any
+copy matches a restriction, the review keeps the text private. Withdrawing an
+existing public reply requires a matching variant if the restriction specifies one. Check previously
+published replies without a variant separately. This table
+contains no source IDs, author fields or reply text. Treat these fingerprints
+as sensitive pseudonymous data. A repeated restriction has no additional
+effect. An unchanged copy marked public cannot undo it.
+
+An import can link another source reference to an existing review. The
+importer checks both the prior and incoming references under the review
+lock, including a new reference with an empty reply. It schedules a refresh
+if it withdraws an existing public reply. A failed transaction rolls back
+the restriction with its other changes. Earlier committed slices keep their
+restrictions. Stop at the limit of 150,000 distinct restrictions per stream,
+inspect the source and reconcile all committed slices before retrying.
+
+The server preview reports incoming private flags. Within each group of up to
+500 rows it checks saved restrictions and private replies on rejected score
+conflicts, even when the conflicting row comes last. Preview saves the
+manifest without committing those restrictions. Treat it as a forecast. Uncommitted aliases from other groups and later uploads can change
+the result. The importer rechecks after taking the store and erasure locks.
+Keep storefront and downstream writers paused through reconciliation. A
+future transaction cannot reverse past exposure. Check mismatched identifiers,
+other rejection reasons and changed text separately.
+
+### Measure the cost of persistence
+
+Run `REVIEWS_LARGE_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/large-migration.test.ts -t 'stream limit'` on a disposable PostgreSQL 18 instance. Compare the `reply-restriction-limit` record across checkouts. Run `test/service/import-reply-permissions.test.ts` with the same environment and no name filter to exercise the separate uploads.
+
+Five alternating pairs on the shared Apple M6 compared the stream-only behavior at `4b3de665` with durable restrictions at `98221203`. At 150,501 synthetic rows the median elapsed time increased from 2,118 to 5,103 ms and median Node CPU fell from 1,662 to 1,584 ms. Median peak RSS fell from 340 to 255 MiB. This stress case repeatedly writes rejected permissions and deliberately exceeds the stream cap. The baseline could forget them at the next upload. These runs predate the final variant lookup adjustments. Use the final rehearsal to check the current cost. The five pairs cannot establish a tail bound.
+
+### Upgrade and recovery
+
+Pause imports and erasure workers. Apply 0056 in order with the migration
+owner, reapply [runtime grants](../scripts/grant-app-role.sql), then update
+all readers and writers together. The runtime role cannot update permissions.
+It can remove them only for a tombstoned source reference or during shop
+redaction. Review erasure clears linked fingerprints before removing external
+references. Unlinked restrictions remain until a later match and erasure or
+shop redaction. Obtain retention approval before using merchant files.
+
+Earlier rejected rows left no durable record of their restrictions. The
+migration cannot reconstruct them. Reconcile the original exports under the
+pilot runbook. A completed file hash still refuses duplicate imports. Keep
+the table intact on rollback and leave imports and erasure paused until the
+running version reads and clears these restrictions. Reconcile public copies
+and outstanding refresh jobs before resuming storefront writes.
+
+## Repeat the local measurements
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts test/domain/vendor-overlap.test.ts
+pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts test/service/review-workspace.test.ts
+REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/import-reply-permissions.test.ts
+REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/large-migration.test.ts -t 'stream limit'
+```
+
+On 26 December 2026, three earlier Yotpo-only runs without the ledger each compared two generated files of 100,001 reviews. All counted 50,001 changes and 50,000 unchanged rows. Elapsed times were 1,329, 1,314 and 1,377 ms. Median throughput was 150,466 input rows/s and median Node CPU time was 1,470 ms. Peak process RSS reached 265,008 KiB including the test runner. Timings include generation of input chunks for the comparison and exclude receipt preparation, disk, database and network time. These observations cannot estimate tail latency.

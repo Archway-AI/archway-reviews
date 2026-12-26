@@ -416,6 +416,7 @@ export function createReviewsAppHandler(
     listMcpTools: () => deps.mcp.listTools(),
   });
   const adminModeration = createAdminModerationHandler({
+    pool: deps.pool,
     clock: deps.clock,
     core: deps.core,
     requests: deps.requests,
@@ -725,6 +726,10 @@ export function createReviewsAppHandler(
       path === "/v1/admin/setup" ||
       path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
+      path === "/v1/admin/reply-templates" ||
+      path === "/v1/admin/review-views" ||
+      path === "/v1/admin/imports/preview" ||
+      path === "/v1/admin/imports/opt-outs" ||
       path === "/v1/admin/imports" ||
       path === "/v1/admin/imports/pictures"
     ) {
@@ -732,7 +737,7 @@ export function createReviewsAppHandler(
     }
     if (
       publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics)$/.test(
+      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
         path,
       )
     ) {

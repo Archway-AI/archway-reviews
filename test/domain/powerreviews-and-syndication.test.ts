@@ -310,7 +310,7 @@ describe("PowerReviews & Yotpo parsers", () => {
     expect(rows.map((row) => row.sourceStatus)).toEqual([
       "published",
       "published",
-      "pending",
+      "hidden",
       "rejected",
     ]);
   });

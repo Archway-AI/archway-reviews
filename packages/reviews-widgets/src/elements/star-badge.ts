@@ -2,6 +2,7 @@
 // at once with no network call (server-rendered path). Otherwise every badge on the page asks the
 // batcher, so a 48-product grid makes one ratings-batch request.
 
+import { STAR_BADGE_CSS } from "./styles.ts";
 import { once } from "./all-reviews.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { requestRating } from "./batch.ts";
@@ -11,15 +12,9 @@ import type { RatingBadge } from "./types.ts";
 
 export const STAR_BADGE_TAG = "archway-star-badge";
 
-const CSS = `
-:host{display:inline-block}
-.ar-sb{display:inline-flex;align-items:center;gap:.4em;padding:0;border:0;background:none;color:inherit;font:inherit;line-height:1.3;text-decoration:none}
-a.ar-sb:hover,button.ar-sb:hover{text-decoration:underline}
-`;
-
 export class ArchwayStarBadge extends ArchwayElement {
   static readonly observedAttributes = ["product-id", "rating", "count"];
-  protected readonly css = CSS;
+  protected readonly css = STAR_BADGE_CSS;
   #run = 0;
 
   /** One load per microtask, so three attribute changes do not make three loads. */

@@ -1,0 +1,341 @@
+import type pg from "pg";
+import { it, expect } from "vitest";
+import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { bulkFollowUp } from "../../src/service/bulk-follow-up.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createWorld, lead } from "../support/world.ts";
+
+const vendors = [
+  {
+    name: "Yotpo",
+    source: "yotpo_csv",
+    expectedSource: "import_yotpo",
+    header:
+      "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Reviewer Display Name,Published",
+    status: "true",
+  },
+  {
+    name: "Judge.me",
+    source: "judgeme_csv",
+    expectedSource: "import_judgeme",
+    header: "id,product_id,rating,body,review_date,reviewer_name,curated",
+    status: "ok",
+  },
+  {
+    name: "Okendo",
+    source: "okendo_csv",
+    expectedSource: "import_okendo",
+    header: "reviewId,productId,rating,body,dateCreated,name,status",
+    status: "approved",
+  },
+] as const;
+const scenarios = (["shopify", "commerce"] as const).flatMap((host) =>
+  vendors.map((vendor) => ({ ...vendor, host })),
+);
+type Vendor = (typeof scenarios)[number];
+
+const makeFile = (vendor: Vendor, start: number, count: number) => {
+  const rows: string[] = [vendor.header];
+  for (let i = start; i < start + count; i++) {
+    const product = vendor.source === "okendo_csv" ? `shopify-${(i % 7) + 1}` : (i % 7) + 1;
+    rows.push(
+      `j${i},${product},${(i % 5) + 1},Test review number ${i},2026-01-02,Ava,${vendor.status}`,
+    );
+  }
+  return rows.join("\n");
+};
+
+// Report one synthetic worker only. Excludes Postgres CPU and memory. Keep hardware-sensitive
+// timings out of assertions and never emit review rows, tenant IDs or query parameters.
+async function measure<T>(vendor: Vendor, phase: string, rows: number, work: () => Promise<T>) {
+  const start = performance.now();
+  const cpu = process.cpuUsage();
+  const result = await work();
+  const elapsed = performance.now() - start;
+  const { user, system } = process.cpuUsage(cpu);
+  console.info(
+    JSON.stringify({
+      source: vendor.source,
+      host: vendor.host,
+      phase,
+      rows,
+      wallMs: Math.round(elapsed),
+      nodeCpuMs: Math.round((user + system) / 1000),
+      rowsPerSecond: Math.round((rows * 1000) / elapsed),
+      nodePeakRssKiB: process.resourceUsage().maxRSS,
+    }),
+  );
+  return result;
+}
+
+// Join by identity first. The expected product, text and rating all depend on
+// the same ordinal. Using them as independent join filters understates row counts.
+async function reconcile(pool: pg.Pool, tenantId: string, vendor: Vendor, size: number) {
+  const { rows } = await pool.query<{ linked: number; matched: number }>(
+    `select count(*)::int as linked,
+       count(*) filter (where r.source::text=$2 and r.product_id=(g.i%7+1)::text
+         and v.rating=g.i%5+1 and v.body='Test review number '||g.i
+         and r.state='published')::int as matched
+     from generate_series(0,$3::int-1) as g(i)
+     join review_external_ref f on f.tenant_id=$1 and f.source=$2 and f.source_id='j'||g.i
+     join review r on r.tenant_id=f.tenant_id and r.id=f.review_id
+     join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id and v.n=r.published_revision`,
+    [tenantId, vendor.expectedSource, size],
+  );
+  return rows[0]!;
+}
+
+async function migrationFixture() {
+  const w = await createWorld();
+  const pool = await reviewsAppPool(w.pool);
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const core = createReviewCore({ pool, clock: w.clock, keyring });
+  const svc = createImportService({
+    pool,
+    core,
+    clock: w.clock,
+    keyring,
+    resolveProductId: ({ productId }) => productId,
+  });
+  return { w, pool, core, svc };
+}
+
+it.each(scenarios)(
+  "rolls back a failed $name slice and resumes from committed rows on $host",
+  async (vendor) => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "synthetic.example.com",
+      });
+      const csv = makeFile(vendor, 0, 5);
+      const input = {
+        source: vendor.source,
+        ...csvImportHashes(vendor.source, csv),
+        chunks: [csv],
+        batchSize: 2,
+      };
+      const check = async (n: number) => {
+        const { rows } = await w.pool.query(
+          `select (select count(*)::int from review where tenant_id=$1) as reviews,
+                (select count(*)::int from review_external_ref where tenant_id=$1) as refs,
+                (select count(*)::int from decision where tenant_id=$1) as decisions,
+                (select count(*)::int from outbox where tenant_id=$1 and cause='publish') as jobs,
+                (select count(distinct (review_id,kind))::int from outbox
+                 where tenant_id=$1 and cause='publish') as unique_jobs`,
+          [id],
+        );
+        expect(rows).toEqual([
+          { reviews: n, refs: n, decisions: n, jobs: n * 4, unique_jobs: n * 4 },
+        ]);
+      };
+
+      // Force the second slice to fail after the review rows and decisions have been written.
+      await w.pool.query(
+        "alter table outbox add constraint synthetic_fault check (product_id <> '4')",
+      );
+      await expect(svc.importCsvStream(id, input)).rejects.toMatchObject({
+        code: "23514",
+        constraint: "synthetic_fault",
+      });
+      expect(await svc.listImports(id)).toMatchObject([{ status: "failed", counts: null }]);
+      await check(2);
+
+      await w.pool.query("alter table outbox drop constraint synthetic_fault");
+      const preview = await svc.previewCsv!(id, vendor.source, csv);
+      expect(preview.rows.map((r) => r.action)).toEqual([
+        "merge",
+        "merge",
+        "create",
+        "create",
+        "create",
+      ]);
+      const resumed = await svc.importCsvStream(id, input);
+      expect(resumed.counts).toMatchObject({
+        total: 5,
+        merged: 2,
+        created: 3,
+        remoderationOpened: 0,
+      });
+      await expect(svc.importCsvStream(id, input)).rejects.toMatchObject({
+        code: "command_conflict",
+      });
+      await check(5);
+      expect(await reconcile(w.pool, id, vendor, 5)).toEqual({ linked: 5, matched: 5 });
+
+      // A swapped external reference preserves the store and product histograms.
+      await w.pool.query(
+        `update review_external_ref f set review_id=other.review_id
+         from review_external_ref other
+         where f.tenant_id=$1 and f.source=$2 and f.source_id in ('j1','j2')
+           and other.tenant_id=f.tenant_id and other.source=f.source
+           and other.source_id=case f.source_id when 'j1' then 'j2' else 'j1' end`,
+        [id, vendor.expectedSource],
+      );
+      expect(await reconcile(w.pool, id, vendor, 5)).toEqual({ linked: 5, matched: 3 });
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "holds earlier private copies at the stream limit and refuses to evict them",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "shopify")!;
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "private-copy.example.org",
+      });
+      const csv = [
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public",
+        ...Array.from({ length: 150_000 }, (_, i) => "r" + i + ",42,5,1,Wrong,false,Private,false"),
+        ...Array.from(
+          { length: 500 },
+          (_, i) => "r" + i + ",42,4,4,Valid " + i + ",true,Private,true",
+        ),
+        "last,42,1,5,Wrong,false,Private,false",
+      ].join("\n");
+      await measure(vendor, "reply-restriction-limit", 150_501, () =>
+        expect(
+          svc.importCsvStream(id, {
+            source: vendor.source,
+            ...csvImportHashes(vendor.source, csv),
+            chunks: [csv],
+          }),
+        ).rejects.toMatchObject({
+          code: "invalid_content",
+          detail: { reason: "too_many_reply_restrictions" },
+        }),
+      );
+      const { rows } = await w.pool.query(
+        `select count(*)::int as saved, count(*) filter(where shown_on_site or emailed)::int as released
+          from reply where tenant_id=$1`,
+        [id],
+      );
+      expect(rows).toEqual([{ saved: 500, released: 0 }]);
+      expect((await svc.listImports(id)).map((run) => run.status)).toEqual(["failed"]);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+  120_000,
+);
+
+// Opt in on a disposable Postgres instance. No customer file or provider calls.
+it
+  .runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)
+  .each(scenarios)(
+  "reconciles 100,001 $name records across two overlapping exports on $host",
+  async (vendor) => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "synthetic.example.com",
+      });
+      const expected = new Map<string, number>();
+      for (let i = 0; i < 100001; i++) {
+        const key = [(i % 7) + 1, (i % 5) + 1].join("/");
+        expected.set(key, (expected.get(key) ?? 0) + 1);
+      }
+      for (const [start, count, overlap] of [
+        [0, 50001, 0],
+        [50000, 50001, 1],
+      ] as const) {
+        const exportText = makeFile(vendor, start, count);
+        const input = {
+          source: vendor.source,
+          ...csvImportHashes(vendor.source, exportText),
+          chunks: [exportText],
+        };
+        const preview = await measure(vendor, "preview", count, () =>
+          svc.previewCsv!(id, input.source, exportText),
+        );
+        expect(preview.rows.length).toBe(count);
+        expect(preview.rows.filter((r) => r.action === "merge").length).toBe(overlap);
+        expect(preview.rows.filter((r) => r.action === "create").length).toBe(count - overlap);
+        const run = await measure(vendor, "import", count, () => svc.importCsvStream(id, input));
+        expect(run.source).toBe(vendor.expectedSource);
+        expect(run.counts).toMatchObject({
+          total: count,
+          created: count - overlap,
+          publishedOnImport: count - overlap,
+          merged: overlap,
+          remoderationOpened: 0,
+          unmapped: 0,
+        });
+        await expect(svc.importCsvStream(id, input)).rejects.toMatchObject({
+          code: "command_conflict",
+        });
+      }
+      // The final window can contain thousands of rows already present. A
+      // differently sized export must merge them all without changing totals.
+      const overlap = makeFile(vendor, 80000, 10000);
+      const replay = await measure(vendor, "overlap", 10000, () =>
+        svc.importCsvStream(id, {
+          source: vendor.source,
+          ...csvImportHashes(vendor.source, overlap),
+          chunks: [overlap],
+        }),
+      );
+      expect(replay.counts).toMatchObject({
+        created: 0,
+        merged: 10000,
+        unmapped: 0,
+        remoderationOpened: 0,
+      });
+      const actual = await w.pool.query<{ key: string; n: number }>(
+        "select product_id||'/'||published_rating as key,count(*)::int n from review where tenant_id=$1 and state='published' group by 1",
+        [id],
+      );
+      expect(new Map(actual.rows.map((x) => [x.key, x.n]))).toEqual(expected);
+      const checked = await measure(vendor, "reconcile", 100001, () =>
+        reconcile(w.pool, id, vendor, 100001),
+      );
+      expect(checked).toEqual({ linked: 100001, matched: 100001 });
+
+      // Reconcile the merchant-facing output as well as the raw publication state.
+      const snapshot = await measure(vendor, "export", 100001, () =>
+        core.exportReviewRatings(id, { state: "published" }),
+      );
+      expect(snapshot).toHaveLength(7);
+      const exported = new Map<string, number>();
+      for (const row of snapshot!) {
+        expect(row.scope).toBe("product");
+        row.stars.forEach((n, i) => exported.set([row.id, i + 1].join("/"), n));
+      }
+      expect(exported).toEqual(expected);
+      const oversizedIndex = await measure(vendor, "index-cap", 5001, () =>
+        core.exportReviewRows(id, { state: "published" }),
+      );
+      expect(oversizedIndex).toBeNull();
+      const oversized = await measure(vendor, "bulk-cap", 1001, () =>
+        bulkFollowUp(
+          pool,
+          id,
+          lead,
+          { state: "published" },
+          { action: "escalate", exclude: [] },
+          w.clock.now(),
+        ),
+      );
+      expect(oversized).toBeNull();
+      const team = await w.pool.query("select 1 from review_follow_up where tenant_id=$1 limit 1", [
+        id,
+      ]);
+      expect(team.rowCount).toBe(0);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+  600_000,
+);

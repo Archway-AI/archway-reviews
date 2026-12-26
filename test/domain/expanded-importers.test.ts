@@ -333,8 +333,11 @@ describe("a status or reply setting that is not clear", () => {
     ["REVIEWS.io", parseReviewsIoCsv, "review,rating,status"],
   ])("waits for moderation when the %s status is empty", (_app, parse, header) => {
     const withoutStatus = header.split(",").slice(0, 2).join(",");
-    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe("pending");
-    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe("published");
+    const guarded = ["Yotpo", "Judge.me", "Okendo"].includes(_app);
+    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe(guarded ? "hidden" : "pending");
+    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe(
+      guarded ? "hidden" : "published",
+    );
   });
 
   it.each([
@@ -347,6 +350,25 @@ describe("a status or reply setting that is not clear", () => {
     expect(parse(`${header}\nGood,5,,published\n`)[0]?.sourceStatus).toBe("published");
   });
 
+  it.each([
+    ["Judge.me", parseJudgemeCsv, "body,rating,status,curated"],
+    ["Yotpo", parseYotpoCsv, "review_content,review_score,review_status,status"],
+  ])(
+    "keeps a stronger %s restriction even if a timed status comes first",
+    (_app, parse, header) => {
+      for (const pair of [
+        "pending,hidden",
+        "spam,pending",
+        "not-yet,unknown",
+        "unknown,in_review",
+      ]) {
+        expect(parse(`${header}\nGood,5,${pair}\n`)[0]?.sourceStatus).toBe("hidden");
+      }
+      expect(parse(`${header}\nGood,5,pending,rejected\n`)[0]?.sourceStatus).toBe("rejected");
+      expect(parse(`${header}\nGood,5,pending,\n`)[0]?.sourceStatus).toBe("pending");
+    },
+  );
+
   it("reads Okendo's reply setting with spaces in its name too", () => {
     const csv = "body,rating,reply,Reply Is Public\nGood,5,For the team,false\n";
     expect(parseOkendoCsv(csv)[0]?.replyIsPublic).toBe(false);
@@ -357,10 +379,15 @@ describe("a status or reply setting that is not clear", () => {
     ["1", "", "published"],
     ["true", "Approved", "published"],
     ["true", "Rejected", "rejected"],
-    ["true", "Escalated", "pending"],
+    ["true", "Escalated", "hidden"],
+    ["true", "Pending", "pending"],
+    ["false", "Pending", "hidden"],
+    ["false", "Archived", "archived"],
+    ["unknown", "in_review", "hidden"],
+    ["verified", "Approved", "hidden"],
     ["0", "", "hidden"],
     ["no", "Approved", "hidden"],
-    ["", "", "pending"],
+    ["", "", "hidden"],
     ["", "Approved", "published"],
   ])("reads Yotpo's Published %j with Review Status %j as %s", (published, status, expected) => {
     const csv = `Review Content,Review Score,Published,Review Status\nGood,5,${published},${status}\n`;
@@ -378,7 +405,7 @@ describe("a status or reply setting that is not clear", () => {
     expect(parseYotpoCsv(csv)[0]?.replyIsPublic).toBe(shown);
     expect(
       parseYotpoCsv("Review Content,Review Score,Comment Content\nGood,5,Hi\n")[0]?.replyIsPublic,
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("reads column names with spaces in every format", () => {

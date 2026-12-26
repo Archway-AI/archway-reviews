@@ -1,4 +1,5 @@
 import { Badge, type BadgeTone, Button } from "@archwayai/ui";
+import { canonicalId } from "../../../../../../src/domain/uuid.ts";
 import { CornerDownRight } from "lucide-react";
 import { useState } from "react";
 import type { AdminDecidedState } from "../../../client.ts";
@@ -37,6 +38,22 @@ const plural = (n: number, one: string, many: string) =>
  * One reviewed review in the All reviews feed. Clicking the card opens the drawer; the buttons are
  * the keyboard path. Ratings are allowed here because every item has already been reviewed.
  */
+export function FollowUpBadges({ item }: { item: DecidedItem }) {
+  const team = item.followUp;
+  if (!team || (!team.escalated && !team.assigned && !team.tags.length)) return null;
+  return (
+    <span className="flex flex-wrap gap-1 text-xs" aria-label="Team status">
+      {team.escalated && <Badge tone="warn">Escalated</Badge>}
+      {team.assigned && <Badge tone="neutral">Assigned</Badge>}
+      {team.tags.map((tag) => (
+        <Badge key={tag} tone="neutral">
+          {tag}
+        </Badge>
+      ))}
+    </span>
+  );
+}
+
 export function ReviewCard(props: {
   readonly item: DecidedItem;
   readonly formatTime: (at: Date | string | null | undefined) => string;
@@ -110,6 +127,7 @@ export function ReviewCard(props: {
         ) : null}
       </div>
 
+      <FollowUpBadges item={item} />
       {item.latestReply ? (
         <div className="flex gap-2 rounded-ds-md bg-ds-accent-soft px-3 py-2 text-sm">
           <CornerDownRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-accent" />
@@ -194,5 +212,29 @@ export function ReviewCard(props: {
         </div>
       ) : null}
     </article>
+  );
+}
+
+/** Overview shares the read-only feed without loading the editor and moderation controls. */
+export function ReviewFeed(props: {
+  readonly items: readonly DecidedItem[];
+  readonly formatTime: (at: Date | string | null | undefined) => string;
+  readonly onOpen?: (item: DecidedItem) => void;
+  readonly onReply?: (item: DecidedItem) => void;
+}) {
+  return (
+    <ul className="min-w-0 space-y-3" data-review-feed="">
+      {props.items.map((item) => (
+        <li key={canonicalId(item.id)} className="min-w-0">
+          <ReviewCard
+            item={item}
+            formatTime={props.formatTime}
+            onOpen={props.onOpen}
+            onReply={props.onReply}
+            interactive={Boolean(props.onOpen || props.onReply)}
+          />
+        </li>
+      ))}
+    </ul>
   );
 }
