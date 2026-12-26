@@ -1,3 +1,4 @@
+import type pg from "pg";
 import { it, expect } from "vitest";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -67,6 +68,23 @@ async function measure<T>(vendor: Vendor, phase: string, rows: number, work: () 
     }),
   );
   return result;
+}
+
+// Join by identity first. The expected product, text and rating all depend on
+// the same ordinal. Using them as independent join filters understates row counts.
+async function reconcile(pool: pg.Pool, tenantId: string, vendor: Vendor, size: number) {
+  const { rows } = await pool.query<{ linked: number; matched: number }>(
+    `select count(*)::int as linked,
+       count(*) filter (where r.source::text=$2 and r.product_id=(g.i%7+1)::text
+         and v.rating=g.i%5+1 and v.body='Test review number '||g.i
+         and r.state='published')::int as matched
+     from generate_series(0,$3::int-1) as g(i)
+     join review_external_ref f on f.tenant_id=$1 and f.source=$2 and f.source_id='j'||g.i
+     join review r on r.tenant_id=f.tenant_id and r.id=f.review_id
+     join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id and v.n=r.published_revision`,
+    [tenantId, vendor.expectedSource, size],
+  );
+  return rows[0]!;
 }
 
 async function migrationFixture() {
@@ -146,6 +164,18 @@ it.each(scenarios)(
         code: "command_conflict",
       });
       await check(5);
+      expect(await reconcile(w.pool, id, vendor, 5)).toEqual({ linked: 5, matched: 5 });
+
+      // A swapped external reference preserves the store and product histograms.
+      await w.pool.query(
+        `update review_external_ref f set review_id=other.review_id
+         from review_external_ref other
+         where f.tenant_id=$1 and f.source=$2 and f.source_id in ('j1','j2')
+           and other.tenant_id=f.tenant_id and other.source=f.source
+           and other.source_id=case f.source_id when 'j1' then 'j2' else 'j1' end`,
+        [id, vendor.expectedSource],
+      );
+      expect(await reconcile(w.pool, id, vendor, 5)).toEqual({ linked: 5, matched: 3 });
     } finally {
       await pool.end();
       await w.close();
@@ -221,17 +251,10 @@ it
         [id],
       );
       expect(new Map(actual.rows.map((x) => [x.key, x.n]))).toEqual(expected);
-      // Equal histograms alone cannot detect swapped external references or lost review text.
-      const matched = await w.pool.query(
-        `select count(*)::int as n from generate_series(0,100000) as g(i)
-         join review_external_ref f on f.tenant_id=$1 and f.source=$2 and f.source_id='j'||g.i
-         join review r on r.tenant_id=f.tenant_id and r.id=f.review_id
-         join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id and v.n=r.published_revision
-         where r.source::text=$2 and r.product_id=(g.i%7+1)::text and v.rating=g.i%5+1
-           and v.body='Test review number '||g.i and r.state='published'`,
-        [id, vendor.expectedSource],
+      const checked = await measure(vendor, "reconcile", 100001, () =>
+        reconcile(w.pool, id, vendor, 100001),
       );
-      expect(matched.rows).toEqual([{ n: 100001 }]);
+      expect(checked).toEqual({ linked: 100001, matched: 100001 });
 
       // Reconcile the merchant-facing output as well as the raw publication state.
       const snapshot = await measure(vendor, "export", 100001, () =>
