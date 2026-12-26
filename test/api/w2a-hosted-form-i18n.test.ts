@@ -82,6 +82,20 @@ describe("hosted review form language", () => {
     expect(await lang(plain, "?lang=ru")).toEqual(["en", "ltr"]);
   });
 
+  it("provides a localized unconfirmed submission warning distinct from a validation error", async () => {
+    const handler = handlerFor(makeView());
+    const warnings = new Set<string>();
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      const { submitErrors } = JSON.parse(blobOf(html));
+      expect(submitErrors[0], locale).toBe(FORM_STRINGS[locale].client.submitErrors[0]);
+      expect(submitErrors[0], locale).not.toBe(submitErrors[400]);
+      warnings.add(submitErrors[0]);
+    }
+    expect(warnings.size).toBe(SUPPORTED_LOCALES.length);
+    expect(FORM_STRINGS.en.client.submitErrors[0]).toContain("Copy your draft");
+  });
+
   it("renders Arabic and Hebrew right to left", async () => {
     const handler = handlerFor(makeView());
     for (const locale of SUPPORTED_LOCALES) {

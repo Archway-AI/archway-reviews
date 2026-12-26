@@ -6,14 +6,17 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { createCollectionHandler } from "../src/api/collection.ts";
+import { ReviewError } from "../src/domain/errors.ts";
+import { FORM_STRINGS } from "../src/domain/locales.ts";
 
 const submissions = [];
 const uploads = [];
 let gate;
 let failNextSubmit = false;
+let interruption;
 const handler = createCollectionHandler({
   collection: {
-    async loadFormByToken() {
+    async loadFormByToken(token) {
       return {
         orderId: "sample",
         storeName: "Fieldwork Goods",
@@ -27,7 +30,7 @@ const handler = createCollectionHandler({
           lineItemId: "l" + i,
           title,
           imageUrl: null,
-          alreadyReviewed: false,
+          alreadyReviewed: token === "revision" && i === 0,
         })),
         questions: [
           {
@@ -44,14 +47,17 @@ const handler = createCollectionHandler({
         ],
       };
     },
-    async submitByToken(_token, input) {
+    async submitByToken(token, input) {
       if (failNextSubmit) {
         failNextSubmit = false;
-        throw new Error("Synthetic service interruption");
+        throw new ReviewError("invalid_content");
       }
       const reviewId = randomUUID();
       submissions.push({ input, reviewId });
       await gate?.promise;
+      if (token === "revision" && input.productId === "p0") {
+        return { reviewId, created: false, revision: 2 };
+      }
       return { reviewId, created: true, revision: 1 };
     },
     async preflightMediaUpload() {
@@ -72,8 +78,29 @@ const server = createServer(async (req, res) => {
       ...(req.method === "POST" ? { body: req, duplex: "half" } : {}),
     }),
   );
+  const bytes = Buffer.from(await response.arrayBuffer());
+  // The service has accepted this review. Lose or damage only its acknowledgement.
+  if (interruption && req.url.endsWith("/submit")) {
+    const { mode, resume } = interruption;
+    interruption = undefined;
+    if (mode === "server-error") {
+      res.writeHead(500, { "content-type": "application/json" });
+      return res.end('{"error":"internal_error"}');
+    }
+    if (mode === "invalid-receipt") {
+      res.writeHead(response.status, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ reviewId: submissions.at(-1).reviewId }));
+    }
+    if (mode === "body") {
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.write(bytes.subarray(0, 3));
+      await resume.promise;
+      return res.end(bytes.subarray(3));
+    }
+    await resume.promise;
+  }
   res.writeHead(response.status, Object.fromEntries(response.headers));
-  res.end(Buffer.from(await response.arrayBuffer()));
+  res.end(bytes);
 });
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -175,7 +202,8 @@ async function verify(width, scheme) {
       input.files = data.files;
       input.dispatchEvent(new Event("change"));
       const timer = window.setTimeout;
-      window.setTimeout = (callback,ms,...args) => timer(callback,ms===30000?100:ms,...args);
+      window.setTimeout = (callback,ms,...args) =>
+        timer(callback,ms===30000 && document.querySelector("#form-view").hidden ? 100 : ms,...args);
       const send=XMLHttpRequest.prototype.send;
       XMLHttpRequest.prototype.send = function(file){
         if (file.name !== "stalled.png") return send.call(this,file);
@@ -236,6 +264,73 @@ async function verify(width, scheme) {
     console.info(
       JSON.stringify({ width, scheme, submissions: submissions.length, uploads: uploads.length }),
     );
+    const locale = width === 390 ? "es" : "en";
+    for (const mode of width === 390 ? ["headers", "server-error"] : ["body", "invalid-receipt"]) {
+      const before = submissions.length;
+      const filesBefore = uploads.length;
+      const resume = Promise.withResolvers();
+      try {
+        const editing = mode === "invalid-receipt";
+        const target = editing ? origin + "/v1/collect/revision" : url;
+        await browser("open", target + "?productId=p0&lang=" + locale);
+        await browser("click", "#submit-btn");
+        assert.equal(await inspect("document.activeElement.name"), "rating");
+        assert.equal(submissions.length, before);
+        await browser("click", "label[for=rating-2]");
+        await browser("fill", "#body", "The handle chipped.");
+        await browser("click", ".cq input[value=Small]");
+        await inspect(`(() => {
+          const data = new DataTransfer();
+          const bytes = Uint8Array.from(atob("${png}"), c => c.charCodeAt(0));
+          data.items.add(new File([bytes],"pending.png",{type:"image/png"}));
+          const input = document.querySelector("#media-input");
+          input.files = data.files;
+          input.dispatchEvent(new Event("change"));
+          const timer = window.setTimeout;
+          window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 30000 ? 500 : ms, ...args);
+        })()`);
+        const draft = await state();
+        assert.equal(draft.photos, 1);
+        interruption = { mode, resume };
+        await browser("click", "#submit-btn");
+        await browser("wait", "#status[data-tone=error]");
+        assert.equal(await inspect("document.activeElement.id"), "status");
+        assert.equal(
+          await inspect("document.querySelector('#status').textContent"),
+          FORM_STRINGS[locale].client.submitErrors[0],
+        );
+        assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
+        assert.deepEqual(await state(), { ...draft, disabled: 2 });
+        resume.resolve();
+        await inspect("document.querySelector('form').requestSubmit()");
+        await inspect("document.querySelector('[name=productId]:checked').focus()");
+        await browser("press", "ArrowRight");
+        assert.equal((await state()).product, "p1");
+        assert.equal((await state()).photos, 0);
+        assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), false);
+        await browser("click", "label[for=rating-4]");
+        await browser("fill", "#body", "Kettle pours well.");
+        await browser("click", "#submit-btn");
+        await browser("wait", "#next-btn:not([hidden]):enabled");
+        await browser("click", "#next-btn");
+        assert.deepEqual(await state(), { ...draft, disabled: 2 });
+        assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
+        await inspect("document.querySelector('form').requestSubmit()");
+        assert.equal(
+          await inspect("document.querySelector('[name=productId]:checked').dataset.reviewed"),
+          editing ? "1" : "0",
+        );
+        assert.deepEqual(
+          submissions.slice(before).map(({ input }) => input.productId),
+          ["p0", "p1"],
+        );
+        assert.equal(uploads.length, filesBefore);
+        console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 2, uploads: 0 }));
+      } finally {
+        resume.resolve();
+        interruption = undefined;
+      }
+    }
   } finally {
     gate.resolve();
     await browser("close");
@@ -250,7 +345,7 @@ try {
   } else {
     await verify(390, "light");
     await verify(1440, "dark");
-    assert.equal(submissions.length, 4);
+    assert.equal(submissions.length, 12);
     assert.equal(uploads.length, 2);
   }
 } finally {

@@ -263,6 +263,8 @@ const FORM_SCRIPT = `(function () {
   }
   var picked = [];
   var reviewed = Object.create(null);
+  // Resubmitting the same order and product creates a revision.
+  var unconfirmed = new Set();
   var drafts = new Map();
   var currentProduct = selectedProduct();
   var busy = false;
@@ -301,7 +303,7 @@ const FORM_SCRIPT = `(function () {
     return picked.filter(function (m) { return m.kind === kind; }).length;
   }
   function addFiles(list) {
-    if (busy) return;
+    if (fileInput.disabled) return;
     var problems = [];
     function note(text) { if (problems.indexOf(text) < 0) problems.push(text); }
     each(list, function (file) {
@@ -337,7 +339,7 @@ const FORM_SCRIPT = `(function () {
       remove.textContent = "\\u00d7";
       remove.setAttribute("aria-label", fmt(msg.removeFile, { name: m.file.name }));
       remove.addEventListener("click", function () {
-        if (busy) return;
+        if (fileInput.disabled) return;
         URL.revokeObjectURL(m.url);
         picked.splice(i, 1);
         renderMedia();
@@ -460,14 +462,18 @@ const FORM_SCRIPT = `(function () {
     if (draft) each(draft.answers, function (i) { i.checked = true; });
     questions.forEach(limitChoices);
     showQuestions();
+    setBusy(false);
+    if (unconfirmed.has(product)) say(SUBMIT_ERRORS[0], "error");
   }
   function nextUnreviewed(from) {
     var start = products.indexOf(from);
+    var pending = null;
     for (var i = 1; i <= products.length; i++) {
       var p = products[(start + i) % products.length];
-      if (!reviewed[p.value]) return p;
+      if (unconfirmed.has(p)) pending = pending || p;
+      else if (!reviewed[p.value]) return p;
     }
-    return null;
+    return pending;
   }
   function markReviewed(product) {
     reviewed[product.value] = true;
@@ -556,9 +562,40 @@ const FORM_SCRIPT = `(function () {
 
   function setBusy(value) {
     busy = value;
-    each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = value; });
-    headline.readOnly = body.readOnly = displayName.readOnly = value;
-    fileInput.disabled = nextBtn.disabled = value;
+    var locked = busy || unconfirmed.has(currentProduct);
+    each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = locked; });
+    form.querySelector(".products").disabled = nextBtn.disabled = busy;
+    headline.readOnly = body.readOnly = displayName.readOnly = fileInput.disabled = locked;
+    if (cfg.preview === "1") byId("submit-btn").disabled = true;
+  }
+  async function postReview(payload) {
+    // Keep the deadline active through the JSON body, even after headers arrive.
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 30000);
+    try {
+      var res = await fetch(cfg.submitUrl, {
+        method: "POST",
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(payload)
+      });
+      return { status: res.status, data: await res.json() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  function keepDraft(product) {
+    unconfirmed.add(product);
+    say(SUBMIT_ERRORS[0], "error");
+    status.focus();
+  }
+  function confirmedReview(statusCode, data) {
+    if (!data || typeof data.reviewId !== "string" || !Number.isSafeInteger(data.revision)) return false;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.reviewId)) return false;
+    return (statusCode === 201 && data.created === true && data.revision === 1)
+      || (statusCode === 200 && data.created === false && data.revision > 1);
   }
   form.addEventListener("submit", function (e) {
     e.preventDefault();
@@ -566,6 +603,7 @@ const FORM_SCRIPT = `(function () {
     var product = selectedProduct();
     var n = rating();
     if (!product) return say(SUBMIT_ERRORS.other, "error");
+    if (unconfirmed.has(product)) return status.focus();
     if (!n) { say(msg.chooseRating, "error"); ratings[0].focus(); return; }
     if (!body.value.trim()) { say(msg.writeBody, "error"); body.focus(); return; }
     var collected = collectAnswers();
@@ -574,13 +612,9 @@ const FORM_SCRIPT = `(function () {
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
     setBusy(true);
     say(msg.sending);
-    fetch(cfg.submitUrl, {
-      method: "POST",
-      credentials: "omit",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
+    postReview(payload).then(function (res) {
+      var data = res.data;
+      if ([400, 401, 404, 410, 429].includes(res.status) && data && typeof data.error === "string") {
         if (data.error === "invalid_custom_answers") {
           setBusy(false);
           var first = showAnswerIssues(data.issues);
@@ -588,17 +622,16 @@ const FORM_SCRIPT = `(function () {
           if (first) focusQuestion(first);
           return;
         }
-        if (!res.ok || typeof data.reviewId !== "string") {
-          say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
-          return;
-        }
-        say("");
-        markReviewed(product);
-        showDone(product);
-        return uploadAll(data.reviewId);
-      });
+        say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
+        return;
+      }
+      if (!confirmedReview(res.status, data)) return keepDraft(product);
+      say("");
+      markReviewed(product);
+      showDone(product);
+      return uploadAll(data.reviewId);
     }, function () {
-      say(SUBMIT_ERRORS[0], "error");
+      keepDraft(product);
     }).finally(function () {
       setBusy(false);
     });
@@ -871,7 +904,7 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 </div>
 ${rewardBanner}
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
-<p class="status" id="status" role="status" aria-live="polite"></p>
+<p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
 <noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
 </section>

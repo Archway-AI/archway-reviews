@@ -658,7 +658,7 @@ const FORM_EN: FormStrings = {
       "404": "This order can no longer be reviewed.",
       "410": "This review link has expired.",
       "429": "You have sent this review several times today. Please try again tomorrow.",
-      "0": "We could not reach the server. Check your connection and try again.",
+      "0": "We couldn’t confirm your review. No files were sent. Copy your draft and reopen your link later to check this item.",
       other: "We could not send your review. Please try again.",
     },
     uploadErrors: {
@@ -779,7 +779,7 @@ const FORM_ES: FormStrings = {
       "404": "Este pedido ya no se puede valorar.",
       "410": "Este enlace de valoración ha caducado.",
       "429": "Has enviado esta opinión varias veces hoy. Inténtalo de nuevo mañana.",
-      "0": "No hemos podido conectar con el servidor. Comprueba tu conexión e inténtalo de nuevo.",
+      "0": "No pudimos confirmar el envío de tu opinión. No se enviaron archivos. Copia tu borrador y vuelve a abrir el enlace más tarde para comprobar este artículo.",
       other: "No hemos podido enviar tu opinión. Inténtalo de nuevo.",
     },
     uploadErrors: {
@@ -901,7 +901,7 @@ const FORM_FR: FormStrings = {
       "404": "Cette commande ne peut plus être évaluée.",
       "410": "Ce lien d'évaluation a expiré.",
       "429": "Vous avez envoyé cet avis plusieurs fois aujourd'hui. Veuillez réessayer demain.",
-      "0": "Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.",
+      "0": "Nous n’avons pas pu confirmer l’envoi de votre avis. Aucun fichier n’a été envoyé. Copiez votre brouillon et rouvrez le lien plus tard pour vérifier cet article.",
       other: "Impossible d'envoyer votre avis. Veuillez réessayer.",
     },
     uploadErrors: {
@@ -1024,7 +1024,7 @@ const FORM_IT: FormStrings = {
       "404": "Questo ordine non può più essere recensito.",
       "410": "Questo link per la recensione è scaduto.",
       "429": "Hai inviato questa recensione più volte oggi. Riprova domani.",
-      "0": "Impossibile raggiungere il server. Controlla la connessione e riprova.",
+      "0": "Non abbiamo potuto confermare l’invio della recensione. Nessun file è stato inviato. Copia la bozza e riapri il link più tardi per controllare questo articolo.",
       other: "Impossibile inviare la tua recensione. Riprova.",
     },
     uploadErrors: {
@@ -1148,7 +1148,7 @@ const FORM_SV: FormStrings = {
       "404": "Den här beställningen kan inte längre recenseras.",
       "410": "Länken till recensionen har gått ut.",
       "429": "Du har skickat den här recensionen flera gånger i dag. Försök igen i morgon.",
-      "0": "Vi kunde inte nå servern. Kontrollera din anslutning och försök igen.",
+      "0": "Vi kunde inte bekräfta att ditt omdöme kom fram. Inga filer skickades. Kopiera utkastet och öppna länken igen senare för att kontrollera varan.",
       other: "Vi kunde inte skicka din recension. Försök igen.",
     },
     uploadErrors: {
@@ -1271,7 +1271,7 @@ const FORM_DA: FormStrings = {
       "404": "Denne ordre kan ikke længere anmeldes.",
       "410": "Dette anmeldelseslink er udløbet.",
       "429": "Du har sendt denne anmeldelse flere gange i dag. Prøv igen i morgen.",
-      "0": "Vi kunne ikke nå serveren. Tjek din internetforbindelse, og prøv igen.",
+      "0": "Vi kunne ikke bekræfte, at din anmeldelse nåede frem. Ingen filer blev sendt. Kopiér din kladde, og åbn linket igen senere for at tjekke varen.",
       other: "Vi kunne ikke sende din anmeldelse. Prøv igen.",
     },
     uploadErrors: {
@@ -1392,7 +1392,7 @@ const FORM_NO: FormStrings = {
       "404": "Denne bestillingen kan ikke lenger vurderes.",
       "410": "Lenken til omtalen har utløpt.",
       "429": "Du har sendt denne omtalen flere ganger i dag. Prøv igjen i morgen.",
-      "0": "Vi fikk ikke kontakt med serveren. Sjekk tilkoblingen og prøv igjen.",
+      "0": "Vi kunne ikke bekrefte at omtalen kom frem. Ingen filer ble sendt. Kopier utkastet og åpne lenken igjen senere for å sjekke varen.",
       other: "Vi kunne ikke sende omtalen din. Prøv igjen.",
     },
     uploadErrors: {
@@ -1506,7 +1506,7 @@ const FORM_JA: FormStrings = {
       "404": "このご注文はレビューできなくなりました。",
       "410": "このレビューリンクの有効期限が切れています。",
       "429": "本日このレビューは何度も送信されています。明日もう一度お試しください。",
-      "0": "サーバーに接続できませんでした。通信環境を確認して、もう一度お試しください。",
+      "0": "レビューの送信を確認できませんでした。ファイルは送信されていません。下書きをコピーし、後でもう一度リンクを開いてこの商品をご確認ください。",
       other: "レビューを送信できませんでした。もう一度お試しください。",
     },
     uploadErrors: {
@@ -1613,7 +1613,7 @@ const FORM_KO: FormStrings = {
       "404": "이 주문은 더 이상 리뷰할 수 없어요.",
       "410": "리뷰 링크가 만료되었어요.",
       "429": "오늘 이 리뷰를 여러 번 보내셨어요. 내일 다시 시도해 주세요.",
-      "0": "서버에 연결할 수 없어요. 인터넷 연결을 확인하고 다시 시도해 주세요.",
+      "0": "리뷰가 접수됐는지 확인할 수 없어요. 파일은 전송되지 않았어요. 초안을 복사하고 나중에 링크를 다시 열어 이 상품을 확인해 주세요.",
       other: "리뷰를 보내지 못했어요. 다시 시도해 주세요.",
     },
     uploadErrors: {
@@ -1720,7 +1720,7 @@ const FORM_ZH: FormStrings = {
       "404": "此订单已无法评价。",
       "410": "此评价链接已过期。",
       "429": "您今天已多次提交此评价，请明天再试。",
-      "0": "无法连接服务器。请检查网络连接后重试。",
+      "0": "无法确认评价是否提交成功。未发送任何文件。请复制草稿，稍后重新打开链接查看此商品。",
       other: "评价提交失败，请重试。",
     },
     uploadErrors: {
@@ -1838,7 +1838,7 @@ const FORM_DE: FormStrings = {
       "410": "Dieser Bewertungslink ist abgelaufen.",
       "429":
         "Sie haben diese Bewertung heute schon mehrmals gesendet. Bitte versuchen Sie es morgen erneut.",
-      "0": "Wir konnten den Server nicht erreichen. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
+      "0": "Wir konnten den Eingang Ihrer Bewertung nicht bestätigen. Es wurden keine Dateien gesendet. Kopieren Sie Ihren Entwurf und öffnen Sie den Link später erneut, um diesen Artikel zu überprüfen.",
       other: "Ihre Bewertung konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
     },
     uploadErrors: {
@@ -1961,7 +1961,7 @@ const FORM_NL: FormStrings = {
       "404": "Deze bestelling kan niet meer worden beoordeeld.",
       "410": "Deze reviewlink is verlopen.",
       "429": "Je hebt deze review vandaag al meerdere keren verstuurd. Probeer het morgen opnieuw.",
-      "0": "We konden de server niet bereiken. Controleer je verbinding en probeer het opnieuw.",
+      "0": "We konden de ontvangst van je review niet bevestigen. Er zijn geen bestanden verzonden. Kopieer je concept en open de link later opnieuw om dit artikel te controleren.",
       other: "We konden je review niet versturen. Probeer het opnieuw.",
     },
     uploadErrors: {
@@ -2083,7 +2083,7 @@ const FORM_PT: FormStrings = {
       "404": "Este pedido não pode mais ser avaliado.",
       "410": "Este link de avaliação expirou.",
       "429": "Você já enviou esta avaliação várias vezes hoje. Tente novamente amanhã.",
-      "0": "Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.",
+      "0": "Não foi possível confirmar o envio da sua avaliação. Nenhum arquivo foi enviado. Copie o rascunho e abra o link novamente mais tarde para conferir este item.",
       other: "Não foi possível enviar sua avaliação. Tente novamente.",
     },
     uploadErrors: {
@@ -2217,7 +2217,7 @@ const FORM_AR: FormStrings = {
       "404": "لم يعد بالإمكان تقييم هذا الطلب.",
       "410": "انتهت صلاحية رابط المراجعة هذا.",
       "429": "لقد أرسلت هذه المراجعة عدة مرات اليوم. يرجى المحاولة مرة أخرى غدًا.",
-      "0": "تعذّر الاتصال بالخادم. تحقق من اتصالك وحاول مرة أخرى.",
+      "0": "تعذّر تأكيد استلام مراجعتك. لم تُرسل أي ملفات. انسخ مسودتك وافتح الرابط مرة أخرى لاحقًا للتحقق من هذا المنتج.",
       other: "تعذّر إرسال مراجعتك. يرجى المحاولة مرة أخرى.",
     },
     uploadErrors: {
@@ -2349,7 +2349,7 @@ const FORM_HE: FormStrings = {
       "404": "כבר לא ניתן לכתוב חוות דעת על ההזמנה הזו.",
       "410": "תוקף הקישור לחוות הדעת פג.",
       "429": "שלחתם את חוות הדעת הזו כמה פעמים היום. נסו שוב מחר.",
-      "0": "לא הצלחנו להתחבר לשרת. בדקו את החיבור ונסו שוב.",
+      "0": "לא הצלחנו לאשר שהביקורת התקבלה. לא נשלחו קבצים. העתיקו את הטיוטה ופתחו את הקישור שוב מאוחר יותר כדי לבדוק את הפריט הזה.",
       other: "לא הצלחנו לשלוח את חוות הדעת. נסו שוב.",
     },
     uploadErrors: {
@@ -2472,7 +2472,7 @@ const FORM_FI: FormStrings = {
       "404": "Tätä tilausta ei voi enää arvioida.",
       "410": "Tämä arviolinkki on vanhentunut.",
       "429": "Olet lähettänyt tämän arvion jo useita kertoja tänään. Yritä uudelleen huomenna.",
-      "0": "Palvelimeen ei saatu yhteyttä. Tarkista verkkoyhteytesi ja yritä uudelleen.",
+      "0": "Emme voineet vahvistaa arvostelusi vastaanottoa. Tiedostoja ei lähetetty. Kopioi luonnos ja avaa linkki myöhemmin uudelleen tarkistaaksesi tämän tuotteen.",
       other: "Arviota ei voitu lähettää. Yritä uudelleen.",
     },
     uploadErrors: {
@@ -2603,7 +2603,7 @@ const FORM_PL: FormStrings = {
       "404": "Tego zamówienia nie można już ocenić.",
       "410": "Ten link do opinii wygasł.",
       "429": "Ta opinia została dziś wysłana już kilka razy. Spróbuj ponownie jutro.",
-      "0": "Nie udało się połączyć z serwerem. Sprawdź połączenie i spróbuj ponownie.",
+      "0": "Nie udało się potwierdzić odbioru opinii. Nie wysłano żadnych plików. Skopiuj wersję roboczą i otwórz link ponownie później, aby sprawdzić ten produkt.",
       other: "Nie udało się wysłać opinii. Spróbuj ponownie.",
     },
     uploadErrors: {
@@ -2730,7 +2730,7 @@ const FORM_TR: FormStrings = {
       "404": "Bu sipariş artık değerlendirilemez.",
       "410": "Bu değerlendirme bağlantısının süresi doldu.",
       "429": "Bu değerlendirmeyi bugün birkaç kez gönderdiniz. Lütfen yarın tekrar deneyin.",
-      "0": "Sunucuya ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin.",
+      "0": "Yorumunuzun alındığını doğrulayamadık. Hiçbir dosya gönderilmedi. Taslağınızı kopyalayın ve bu ürünü kontrol etmek için bağlantıyı daha sonra tekrar açın.",
       other: "Değerlendirmeniz gönderilemedi. Lütfen tekrar deneyin.",
     },
     uploadErrors: {
