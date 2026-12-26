@@ -847,7 +847,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
               incentive: {
                 kind: original?.kind ?? "none",
                 disclosed: original !== null,
-                ...(claims.offer ? { offerRef: claims.offer.ref } : {}),
+                ...(original ? { offerRef: original.ref } : {}),
                 ...(claims.offer !== undefined && !offer ? { awardBlocked: true } : {}),
               },
               source: "request_email",

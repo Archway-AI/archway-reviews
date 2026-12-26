@@ -325,7 +325,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       const token = await seedOrder(requests, id, "offer-" + state);
       const input = { productId: "prod-mug", rating: 2, body: "The handle is narrow." };
       const onsite = await collection.submitOnsite(publicKey, input);
-      const { reviewId } = await collection.submitByToken(token, input);
+      const { reviewId, incentiveVersion } = await collection.submitByToken(token, input);
       const stored = async (key: string) =>
         withTenantTransaction(
           w.pool,
@@ -339,7 +339,9 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
             ).rows[0]!.incentive,
         );
       const none = { kind: "none", disclosed: false };
-      const expected = state === "points" ? { kind: "points", disclosed: true } : none;
+      if (state === "points") expect(incentiveVersion).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+      const expected =
+        state === "points" ? { kind: "points", disclosed: true, offerRef: incentiveVersion } : none;
       expect(await stored(onsite.reviewId)).toEqual(none);
       expect(await stored(reviewId)).toEqual(expected);
       // A later program change cannot rewrite the original offer on edit.

@@ -534,6 +534,44 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     expect(coupon[0]!.text).toContain(coupons.issued[0]!.code);
   });
 
+  it.each([10, 25])(
+    "pins the submission-time offer for a link without terms when the photo worker sees %i percent",
+    async (rewardValue) => {
+      const { app, capture, coupons, tenantId } = await emailedBuyer("legacy-photo-" + rewardValue);
+      const token = app.requests.mintLinkForOrder(tenantId, "ord-e2e")!;
+      expect(
+        JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString()),
+      ).not.toHaveProperty("offer");
+      const review = await app.collection.submitByToken(token, {
+        productId: "prod-e2e",
+        rating: 1,
+        body: "Arrived cracked.",
+      });
+      expect(review).toMatchObject({ created: true, incentiveStatus: "offered" });
+      await app.incentiveAutomation.processDueJobs("submit");
+      expect(coupons.issued).toHaveLength(0);
+      await app.collection.uploadMediaByToken(token, review.reviewId, minimalPng());
+      await app.incentives.upsertProgram(
+        tenantId,
+        { ...PROGRAM, requireMedia: true, rewardValue },
+        lead,
+      );
+      await app.incentiveAutomation.processDueJobs("photo");
+      await app.incentiveAutomation.processDueJobs("replay");
+      const matches = rewardValue === PROGRAM.rewardValue;
+      expect(coupons.issued.map((item) => item.rewardValue)).toEqual(matches ? [10] : []);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(
+        matches ? 1 : 0,
+      );
+      const manual = await app.incentives.issueForReview(tenantId, review.reviewId);
+      expect(manual).toMatchObject(
+        matches
+          ? { issued: true, alreadyIssued: true }
+          : { issued: false, reason: "offer_changed" },
+      );
+    },
+  );
+
   it("auto_publish_clean publishes first, then takes the photo, issues and emails", async () => {
     const { app, capture, coupons, tenantId, token } = await emailedBuyer("e2e-auto", {
       autoPublishClean: true,
