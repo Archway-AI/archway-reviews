@@ -176,14 +176,16 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       record.rating &&
       (!/^[1-5](?:\.0+)?$/.test(record.rating) ||
         Number(record.review_score) !== Number(record.rating));
-    const unresolved = !!(
-      conflictingScore ||
-      (normalized?.replyBody && replyPermission(vendor, record) === "unconfirmed") ||
-      uncertainVisibility(vendor, record) ||
-      normalized?.visibilityUnconfirmed ||
-      normalized?.productConflict ||
-      normalized?.variantConflict
-    );
+    const issues: string[] = [];
+    const reply = vendor === "yotpo" ? record.comment_content : record.reply;
+    if (conflictingScore) issues.push("score");
+    if (reply && replyPermission(vendor, record) === "unconfirmed") issues.push("replyPermission");
+    if (uncertainVisibility(vendor, record) || normalized?.visibilityUnconfirmed)
+      issues.push("visibility");
+    if (normalized?.productConflict) issues.push("product");
+    if (normalized?.variantConflict) issues.push("variant");
+    const unresolved = issues.length > 0;
+    if (deletionLabel) issues.push("deletionLabel");
     // Manual-review flags are independent of the status the CSV normalizer projects.
     const published = normalized?.sourceStatus === "published" && !deletionLabel;
     // Compare every trimmed field, including information the importer cannot carry.
@@ -193,7 +195,15 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       .digest("hex");
     // Do not retain substring views of the decoded CSV or any raw IDs in the index.
     const key = createHash("sha256").update(id).digest("hex");
-    yield { key, position: count, fingerprint, published, deletionLabel, unresolved };
+    yield {
+      key,
+      position: count,
+      fingerprint,
+      published,
+      deletionLabel,
+      unresolved,
+      issues: issues.length ? issues : undefined,
+    };
   }
   requireInput(
     count === expected.rows && digest.digest("hex") === expected.sha256,
@@ -201,12 +211,27 @@ async function* readRows(file: Bytes, expected: Snapshot) {
   );
 }
 
+type Position = {
+  position: number;
+  fingerprint: string;
+  published: boolean;
+  issues: string[] | undefined;
+};
+type Comparison = {
+  before: number | null;
+  after: number | null;
+  reason: "onlyInBaseline" | "onlyInFinal" | "changed" | "unchanged";
+  visibility?: "publishedToHeld" | "heldToPublished";
+  beforeIssues?: string[];
+  afterIssues?: string[];
+};
+
 export async function compareReviewExports(
   firstReceipt: unknown,
   first: Bytes,
   lastReceipt: unknown,
   last: Bytes,
-  legacyYotpo = false,
+  { legacyYotpo = false, ledger = false }: { legacyYotpo?: boolean; ledger?: boolean } = {},
 ) {
   const a = receipt(firstReceipt, legacyYotpo);
   const b = receipt(lastReceipt, legacyYotpo);
@@ -219,12 +244,13 @@ export async function compareReviewExports(
     b.through > a.through && overlapHours >= 24,
     "Need a later export covering at least the final 24 hours",
   );
-  const baseline = new Map<string, { position: number; fingerprint: string; published: boolean }>();
+  const baseline = new Map<string, Position>();
+  const rows: Comparison[] | undefined = ledger ? [] : undefined;
   let unresolvedRows = 0;
   for await (const row of readRows(first, a)) {
     requireInput(!baseline.has(row.key), "Repeated review ID");
-    const { position, fingerprint, published } = row;
-    baseline.set(row.key, { position, fingerprint, published });
+    const { position, fingerprint, published, issues } = row;
+    baseline.set(row.key, { position, fingerprint, published, issues });
     if (row.unresolved) unresolvedRows++;
   }
   const seen = new Set<string>();
@@ -238,13 +264,26 @@ export async function compareReviewExports(
     deletionLabels: 0,
   };
   const examples: { before: number | null; after: number | null; reason: string }[] = [];
-  function difference(
-    reason: "onlyInBaseline" | "onlyInFinal" | "changed",
-    before: number | null,
-    after: number | null,
-  ) {
+  function account(reason: Comparison["reason"], prior?: Position, current?: Position) {
+    const before = prior?.position ?? null,
+      after = current?.position ?? null;
     totals[reason]++;
-    if (examples.length < 25) examples.push({ before, after, reason });
+    if (reason !== "unchanged" && examples.length < 25) examples.push({ before, after, reason });
+    const visibility =
+      prior && current && prior.published !== current.published
+        ? prior.published
+          ? "publishedToHeld"
+          : "heldToPublished"
+        : undefined;
+    if (visibility) totals[visibility]++;
+    rows?.push({
+      before,
+      after,
+      reason,
+      ...(visibility ? { visibility } : {}),
+      ...(prior?.issues ? { beforeIssues: prior.issues } : {}),
+      ...(current?.issues ? { afterIssues: current.issues } : {}),
+    });
   }
   for await (const row of readRows(last, b)) {
     requireInput(!seen.has(row.key), "Repeated review ID");
@@ -253,16 +292,13 @@ export async function compareReviewExports(
     if (row.deletionLabel) totals.deletionLabels++;
     const prior = baseline.get(row.key);
     if (!prior) {
-      difference("onlyInFinal", null, row.position);
+      account("onlyInFinal", undefined, row);
       continue;
     }
     baseline.delete(row.key);
-    if (prior.published && !row.published) totals.publishedToHeld++;
-    if (!prior.published && row.published) totals.heldToPublished++;
-    if (prior.fingerprint === row.fingerprint) totals.unchanged++;
-    else difference("changed", prior.position, row.position);
+    account(prior.fingerprint === row.fingerprint ? "unchanged" : "changed", prior, row);
   }
-  for (const row of baseline.values()) difference("onlyInBaseline", row.position, null);
+  for (const row of baseline.values()) account("onlyInBaseline", row);
   const needsReview = !!(
     totals.changed ||
     totals.onlyInFinal ||
@@ -280,6 +316,17 @@ export async function compareReviewExports(
     unresolvedRows,
     needsReview,
     examples,
+    ...(rows
+      ? {
+          ledger: {
+            version: 1,
+            vendor: a.vendor,
+            baselineSha256: a.sha256,
+            finalSha256: b.sha256,
+            rows,
+          },
+        }
+      : {}),
   };
 }
 
@@ -294,10 +341,11 @@ async function* localFile(path: string) {
   yield* createReadStream(path);
 }
 export async function runComparison(legacyYotpo = false) {
-  const [firstReceipt, first, lastReceipt, last, ...rest] = process.argv.slice(2);
+  const ledger = !legacyYotpo && process.argv[2] === "--ledger";
+  const [firstReceipt, first, lastReceipt, last, ...rest] = process.argv.slice(ledger ? 3 : 2);
   if (!firstReceipt || !first || !lastReceipt || !last || rest.length) {
     console.error(
-      `Usage: node scripts/compare-${legacyYotpo ? "yotpo" : "review"}-exports.ts first.json first.csv final.json final.csv`,
+      `Usage: node scripts/compare-${legacyYotpo ? "yotpo" : "review"}-exports.ts${legacyYotpo ? "" : " [--ledger]"} first.json first.csv final.json final.csv`,
     );
     process.exitCode = 2;
   } else {
@@ -307,9 +355,9 @@ export async function runComparison(legacyYotpo = false) {
         localFile(first),
         await readReceipt(lastReceipt),
         localFile(last),
-        legacyYotpo,
+        { legacyYotpo, ledger },
       );
-      console.log(JSON.stringify(report, null, 2));
+      console.log(JSON.stringify(report, null, ledger ? 0 : 2));
       if (report.needsReview) process.exitCode = 1;
     } catch {
       console.error(
