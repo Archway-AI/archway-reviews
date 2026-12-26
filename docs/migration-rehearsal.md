@@ -20,7 +20,7 @@ REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 \
   test/service/import-reference-plan.test.ts test/service/large-migration.test.ts
 ```
 
-The first command runs the small cases. The second adds three large imports and prints
+The first command runs the small cases. The second adds six large imports across the two host configurations and prints
 aggregate timings and buffer counts. Keep customer exports, connection details and
 review text out of test logs.
 
@@ -85,6 +85,23 @@ existing records, the old lookup visited 2,880,335 shared pages on a miss. Restr
 the join to matching references and reviews reduced that count to 349. A 500-hit slice
 visited 706 pages. The metric counts repeated buffer accesses, including cache hits.
 The regression bound allows 20 page visits per requested ID plus one per seeded row.
+
+### Two-host repeat
+
+On 25 December the expanded fixture passed all 12 cases in 345.63 seconds. Both hosts ran three transaction recovery tests and three scale tests. This run used the scenario changes committed in `9b886d9`. It exercised tenant host configuration in the local service with generated exports and a local product resolver. It did not access an installed store. Other work ran on the same machine.
+
+Each scenario verified 100,001 distinct reviews after the overlapping imports, an additional 10,000-row merge, source IDs, text, ratings and all 35 star buckets. The lead rating snapshot succeeded. The row index rejected the over-limit set and the bulk cap stopped all follow-up writes. All times are milliseconds except where noted. The CPU column covers the Node worker during the two imports. Peak memory is cumulative.
+
+| Host     | Source   |    Imports A / B |  Rows/s A / B | Node CPU A / B | 10k merge | Rating export | Reject index / bulk | Peak KiB |
+| -------- | -------- | ---------------: | ------------: | -------------: | --------: | ------------: | ------------------: | -------: |
+| Shopify  | Yotpo    | 126,984 / 11,589 |   394 / 4,315 |  3,296 / 2,426 |       653 |           417 |              22 / 6 |  350,592 |
+| Shopify  | Judge.me |  10,692 / 11,350 | 4,677 / 4,406 |  2,232 / 2,519 |       517 |           400 |              22 / 7 |  371,632 |
+| Shopify  | Okendo   |  13,305 / 13,037 | 3,758 / 3,835 |  2,683 / 3,010 |      1295 |           438 |             24 / 11 |  405,696 |
+| Commerce | Yotpo    |  23,002 / 12,159 | 2,174 / 4,112 |  2,277 / 2,522 |       571 |           403 |              21 / 7 |  405,696 |
+| Commerce | Judge.me |  12,762 / 12,974 | 3,918 / 3,854 |  2,026 / 2,628 |       765 |           413 |              24 / 7 |  418,480 |
+| Commerce | Okendo   |  30,257 / 21,061 | 1,653 / 2,374 |  3,443 / 3,419 |       895 |           419 |              22 / 9 |  422,544 |
+
+A separate repeat of the disposable 15,001-row profile observed 552.959 ms across 2,000 foreign-key trigger calls on the twelfth outbox batch. After updating table statistics, the next batch spent 5.612 ms across the same number of calls. The two batches wrote different rows. This is a diagnostic for a cold table, with the same production qualifications as the original profile.
 
 ## First-load diagnostic
 

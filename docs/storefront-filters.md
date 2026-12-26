@@ -2,6 +2,8 @@
 
 The product widget starts with all variants and the latest reviews. Shoppers can combine one variant with rating, text search, media, verified purchase, topic and up to six different single-choice buyer answers. A second answer for the same question replaces the first. At six, other questions become unavailable until the shopper removes a selection. The All button clears filters and keeps the sort order. Counts in the rating summary and aggregate JSON-LD continue to describe the whole product.
 
+Signed invitation forms use the current verified order when a new review is submitted. The product gets a variant only when every line for that product identifies the same valid variant. A change to the buyer, eligible line or variant evidence during the write can invalidate the submission. An edit cannot reassign a review to a different variant. Unattributed on-site reviews remain product-only. The selected shopper filter never supplies purchase evidence.
+
 ## Bind a catalog
 
 For a headless storefront, render a template inside the widget before mounting it. Escape catalog fields and use the product and variant IDs stored with Reviews. Include the complete set of choices. The widget copies only option values and text into its native select.
@@ -42,6 +44,10 @@ For each viewport the script alternates variants ten times to warm up, then reco
 | 390 px, dark, French           | 3.3 |  7.2 | 16.2 |
 | 320 px, dark, Arabic           | 3.4 |  6.1 |  8.6 |
 
-The level 9 gzip build on Node 24.22.2 measured 24,917 bytes for the core script, up from 24,716 at `402ddd3`. This leaves 83 bytes under the 25,000-byte gate. Default Node gzip measured 24,972 bytes. The optional forms script measured 6,155 bytes at level 9, up from 5,843. Serve both scripts in the same directory and update them together. The core fetches the shared forms script on first use of Write, Ask or Report. Existing cached form methods remain available if a newer method is missing.
+In a separate Chromium 159.0.8154.6 run with the final event listeners, the same three p50 / p95 / p99 measurements were 1.8 / 2.4 / 8.1, 1.7 / 2.3 / 3.2 and 1.8 / 2.4 / 3.2 ms. Browser versions and host load differ across runs.
+
+After the loader and translation corrections the level 9 gzip build on Node 24.22.2 measured 24,927 bytes for the core script, up from 24,716 at `402ddd3`. This leaves 73 bytes under the 25,000-byte gate. Default Node gzip measured 24,984 bytes. The optional forms script measured 6,199 bytes at level 9, up from 5,843. Serve both scripts in the same directory and update them together. The core fetches the shared forms script on first use of Write, Ask or Report. Existing cached form methods remain available if a newer method is missing.
 
 Local evidence covers synthetic browser interactions, static Shopify markup and the PostgreSQL-backed public API suite. Live Shopify rendering, a connected Commerce catalog, actual assistive technology, native-language review, large variant catalogs and production latency remain unverified.
+
+Form loading gives up after 15 seconds, releases all waiting controls and removes the script element. The next deliberate attempt may load it again. All 20 theme files cover report reasons, group and form labels, success and retry text. Chromium 159.0.8154.6 rechecked localized report labels and keyboard recovery after the change, with 119 list requests at each width. The 100-switch p50/p95/p99 measurements were 3.8/11.8/15.2 ms in English, 3.4/7.6/12.6 ms in French and 4.0/11.2/20.0 ms in Arabic. These are separate runs under different loads.
