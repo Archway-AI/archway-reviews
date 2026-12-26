@@ -458,6 +458,33 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     },
   );
 
+  it.each([1, 5] as const)(
+    "filters published rating %i before walking unrelated decision histories",
+    async (rating) => {
+      const filter = { ...page, offset: 125, state: "published", rating } as const;
+      const [matches, ...hydration] = await explainPage(filter);
+      const decisions = executedNodes(matches!.plan).filter(
+        (node) => node["Relation Name"] === "decision",
+      );
+      const visits = decisions.reduce(
+        (sum, node) => sum + Math.max(1, node["Actual Rows"]) * node["Actual Loops"],
+        0,
+      );
+      // Include unsuccessful revert probes. In each group of 20, two
+      // five-star matches need two probes each. The three one-star matches
+      // include an undone removal, so allow two extra decision probes.
+      const perGroup = rating === 1 ? 3 : 2;
+      const total = (REVIEWS / 20) * perGroup;
+      expect(visits).toBeLessThanOrEqual(2 * total + (rating === 1 ? REVIEWS / 10 : 0));
+      expect(hydration).toHaveLength(2);
+      const listed = await withRepeatableReadTenantTransaction(appPool, tenantId, (db) =>
+        decidedReviewPage(db, tenantId, filter),
+      );
+      expect(listed).toEqual(await expectedPage(w.pool, tenantId, filter));
+      expect(listed.total).toBe(total);
+    },
+  );
+
   it("serves the default first page in under 250 ms of database time", async () => {
     await explainPage(page);
     const ms: number[] = [];

@@ -159,11 +159,26 @@ const DECIDED_FROM_REVISIONS = `from review r
  * `limit 1`: an `exists` becomes a semi-join, which the planner may hash over a full scan of
  * `decision`.
  */
-const DECIDED_FROM_REVIEWS = `from review r
-  join lateral (select 1 from decision d
+const HAS_DECISION = `join lateral (select 1 from decision d
     where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
-    limit 1) decided on true
+    limit 1) decided on true`;
+const DECIDED_FROM_REVIEWS = `from review r ${HAS_DECISION}
   where ${DECIDED_REVIEW}`;
+
+/**
+ * A published review identifies its revision without a decision walk.
+ * Start with this tenant's matching ratings. Check the actual publication
+ * pointer before probing for a surviving decision, even if a cached rating
+ * has drifted. LIMIT keeps the review lookup on its unique key.
+ */
+const PUBLISHED_BY_RATING = `from review_revision v
+  join lateral (
+    select id, tenant_id, published_revision, submitted_at, state, product_id,
+           subject_kind, source, app_verification_status
+    from review where id = v.review_id limit 1
+  ) r on r.tenant_id = v.tenant_id and r.published_revision = v.n
+  ${HAS_DECISION}
+  where v.tenant_id = $1 and ${DECIDED_REVIEW}`;
 
 /**
  * For the whole inbox, find reviews with a reversal once. Only those need to
@@ -329,8 +344,10 @@ export async function decidedReviewPage(
 ): Promise<DecidedReviewPage> {
   const params: unknown[] = [tenantId];
   const filters = filterSql(filter, params);
-  const matched =
-    (filters.readsRevision ? DECIDED_FROM_REVISIONS : DECIDED_FROM_REVIEWS) + filters.sql;
+  const publishedRating =
+    filter.state === "published" && filter.rating !== undefined && filter.search === undefined;
+  const revisionSource = publishedRating ? PUBLISHED_BY_RATING : DECIDED_FROM_REVISIONS;
+  const matched = (filters.readsRevision ? revisionSource : DECIDED_FROM_REVIEWS) + filters.sql;
   const pageOrder = `order by r.submitted_at desc, r.id desc
     limit $${params.length + 1} offset $${params.length + 2}`;
   const pageParams = [...params, filter.limit, filter.offset];
