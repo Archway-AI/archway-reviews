@@ -164,7 +164,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
     sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-    replyIsPublic: explicitPublicReply(r, "reply_is_public", "reply_public", "replyispublic"),
+    replyIsPublic: replyPermission("judgeme", r) === "public",
     imageUrls: parseUrls(r.picture_urls || r.images),
     vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
   };
@@ -196,7 +196,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
     replyBody: r.reply || null,
     replyDate:
       r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
-    replyIsPublic: explicitPublicReply(r, "replyispublic", "reply_is_public"),
+    replyIsPublic: replyPermission("okendo", r) === "public",
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
   };
@@ -237,16 +237,24 @@ function isTruthy(raw: string | undefined): boolean {
   return ["true", "t", "yes", "y", "1", "verified"].includes(s);
 }
 
-/** A blank, missing or conflicting permission must never release a private response. */
-function explicitPublicReply(
+const replyPermissionColumns = {
+  judgeme: ["reply_is_public", "reply_public", "replyispublic"],
+  okendo: ["replyispublic", "reply_is_public"],
+  yotpo: ["comment_public", "comment_is_public"],
+} as const;
+
+/** Only unanimous explicit permission can release a reply. Keep uncertainty visible to the operator. */
+export function replyPermission(
+  vendor: keyof typeof replyPermissionColumns,
   record: Readonly<Record<string, string>>,
-  ...names: string[]
-): boolean {
-  const fields = names.filter((name) => Object.hasOwn(record, name));
-  return (
-    fields.length > 0 &&
-    fields.every((name) => /^(?:true|t|yes|y|1|public)$/i.test(record[name]?.trim() ?? ""))
-  );
+): "public" | "private" | "unconfirmed" {
+  const fields = replyPermissionColumns[vendor].filter((name) => Object.hasOwn(record, name));
+  if (!fields.length) return "unconfirmed";
+  if (fields.every((name) => /^(?:true|t|yes|y|1|public)$/i.test(record[name]?.trim() ?? "")))
+    return "public";
+  if (fields.every((name) => /^(?:false|f|no|n|0|private)$/i.test(record[name]?.trim() ?? "")))
+    return "private";
+  return "unconfirmed";
 }
 
 export function hasImportDisclosure(record: Readonly<Record<string, string>>): boolean {
@@ -442,7 +450,5 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
     productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
       /^site[ _]review$/i.test(r.review_type ?? ""),
   );
-  return (
-    row && { ...row, replyIsPublic: explicitPublicReply(r, "comment_public", "comment_is_public") }
-  );
+  return row && { ...row, replyIsPublic: replyPermission("yotpo", r) === "public" };
 });

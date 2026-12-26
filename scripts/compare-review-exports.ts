@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import {
   explicitImportStatus,
+  replyPermission,
   normalizeYotpoRecord,
   normalizeJudgemeRecord,
   normalizeOkendoRecord,
@@ -169,7 +170,15 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       normalized || (deletionLabel && !record.review_score && !record.rating),
       "Unrecognized row",
     );
+    const conflictingScore =
+      vendor === "yotpo" &&
+      record.review_score &&
+      record.rating &&
+      (!/^[1-5](?:\.0+)?$/.test(record.rating) ||
+        Number(record.review_score) !== Number(record.rating));
     const unresolved = !!(
+      conflictingScore ||
+      (normalized?.replyBody && replyPermission(vendor, record) === "unconfirmed") ||
       uncertainVisibility(vendor, record) ||
       normalized?.visibilityUnconfirmed ||
       normalized?.productConflict ||
