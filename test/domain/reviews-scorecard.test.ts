@@ -110,6 +110,13 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
     expect(files("Export the same cohort")).toContain("test/store/request-cohort.test.ts");
     expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
+    expect(files("Skip a writing prompt")).toContain("scripts/verify-request-form.mjs");
+    expect(files("Retain original opinion")).toContain("test/api/w2a-hosted-form-i18n.test.ts");
+    expect(files("Add media later")).toEqual([]);
+    expect(files("Explain trust indicators")).toContain(
+      "packages/reviews-widgets/scripts/verify-trust.mjs",
+    );
+    expect(files("Label curated picks")).toEqual([]);
     expect(files("Save and resume")).toEqual([]);
     expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
     expect(files("Compare independent star counts")).toContain(

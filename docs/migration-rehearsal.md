@@ -105,6 +105,23 @@ Each scenario verified 100,001 distinct reviews after the overlapping imports, a
 
 A separate repeat of the disposable 15,001-row profile observed 552.959 ms across 2,000 foreign-key trigger calls on the twelfth outbox batch. After updating table statistics, the next batch spent 5.612 ms across the same number of calls. The two batches wrote different rows. This is a diagnostic for a cold table, with the same production qualifications as the original profile.
 
+### Identity checks on 26 December 2026
+
+The original Judge.me Commerce case exceeded its 600 s limit while checking the imported rows. The revised [test](../test/service/large-migration.test.ts) joins generated ordinals to external references and published revisions, then counts both linked rows and rows with the expected publication state, product, rating and body. Each count must equal 100,001. Swapping two external IDs in each small fixture leaves all five reviews linked but only three correct. The test detects this even when all rating buckets are unchanged. The test does not independently verify source order IDs or timestamps.
+
+All 12 cases passed in 276 s on PostgreSQL 18 at `cc8e15ff`. Each large case imported two parts of 50,001 rows, replayed 10,000 rows, checked identities and all 35 product and rating buckets, and exercised both over-limit refusals. Each small case rolled back a failed slice and resumed. Timings are single observations in milliseconds on a busy host. RSS is the cumulative high-water mark of the Node worker.
+
+| Host     | Vendor   |   Imports A / B | Overlap | Identity check | Export | Peak KiB |
+| -------- | -------- | --------------: | ------: | -------------: | -----: | -------: |
+| Shopify  | Yotpo    | 15,130 / 50,662 |  10,107 |            416 |    702 |  385,552 |
+| Shopify  | Judge.me | 19,004 / 17,459 |   1,098 |            195 |    822 |  390,240 |
+| Shopify  | Okendo   | 18,189 / 13,434 |     818 |            208 |    695 |  423,488 |
+| Commerce | Yotpo    | 13,109 / 12,871 |     544 |            121 |    467 |  427,824 |
+| Commerce | Judge.me | 10,363 / 11,838 |     527 |            114 |    447 |  427,824 |
+| Commerce | Okendo   | 10,943 / 11,527 |     673 |            103 |    420 |  433,168 |
+
+For a plan comparison, run `EXPLAIN (ANALYZE, BUFFERS)` on the old and new identity checks against the same synthetic tenant immediately after overlap. Record the statistics and worker counts for each plan. Three runs of each query on the already analyzed Judge.me Commerce tables returned the same result. Median execution fell from 231.519 to 107.708 ms and shared buffer hits from 803,386 to 8,748. The new plan launched two workers and read and wrote 1,442 temporary blocks each way, up from 645. These later plans cannot explain the exact plan that timed out or bound worst-case performance. This change only affects the verifier.
+
 ## First-load diagnostic
 
 Run the [opt-in profile](../test/service/migration-cold-write.test.ts) on its own.

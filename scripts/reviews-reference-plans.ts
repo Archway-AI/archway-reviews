@@ -259,6 +259,13 @@ export const localChecks: LocalCheck[] = [
     ],
   },
   {
+    id: "C05",
+    tasks: ["Skip a writing prompt", "Retain original opinion"],
+    scope:
+      "Optional hosted questions use local time cues. Opening or skipping a question leaves shopper text intact in the current draft. No later media edits tested.",
+    files: ["scripts/verify-request-form.mjs", "test/api/w2a-hosted-form-i18n.test.ts"],
+  },
+  {
     id: "C07",
     host: "Shopify Plus",
     tasks: ["Opt out of SMS"],
@@ -277,6 +284,17 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Render rating stars", "Open review list"],
     scope: "Chromium product fixture with a 3/5 rating and star bounds.",
     files: ["packages/reviews-widgets/scripts/verify-filters.mjs"],
+  },
+  {
+    id: "S02",
+    tasks: ["Explain trust indicators"],
+    scope:
+      "Synthetic theme and headless reviews explain linked purchases, brand relationships and incentives. These checks do not establish certification or test curation.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-trust.mjs",
+      "packages/reviews-widgets/test/layouts.test.ts",
+      "test/domain/r4-widgets-importers-feed.test.ts",
+    ],
   },
   {
     id: "S03",
