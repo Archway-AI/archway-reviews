@@ -1,3 +1,4 @@
+import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
 import type { ExtraReviewFilters } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
 import type { DecidedState } from "../domain/publication.ts";
@@ -166,10 +167,19 @@ function filterSql(
     clauses.push(
       `r.submitted_at < (${param(filter.through + "T00:00:00Z")}::timestamptz + interval '24 hours')`,
     );
-  if (filter.media)
+  if (filter.buyer)
     clauses.push(
-      `${filter.media === "with" ? "" : "not "}exists(select 1 from review_media m where m.tenant_id=r.tenant_id and m.review_id=r.id)`,
+      `r.app_verification_status ${filter.buyer === "verified" ? "=" : "<>"} 'verified_buyer'`,
     );
+  if (filter.media) {
+    const kind =
+      filter.media === "image" || filter.media === "video"
+        ? ` and m.kind=${param(filter.media)}::media_kind`
+        : "";
+    clauses.push(
+      `${filter.media === "without" ? "not " : ""}exists(select 1 from review_media m where m.tenant_id=r.tenant_id and m.review_id=r.id${kind})`,
+    );
+  }
   if (filter.state !== undefined)
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
@@ -193,6 +203,31 @@ function filterSql(
     readsRevision = true;
   }
   return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision };
+}
+
+/** Aggregate the whole selection in one snapshot. No review text, replies or buyer fields.
+ * Never return a truncated file that would look like a complete reconciliation. */
+export async function decidedRatingSnapshot(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<RatingSnapshot[] | null> {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  const { rows } = await db.query<RatingSnapshot>(
+    `select r.subject_kind::text as scope, coalesce(r.product_id,'site') as id,
+      array[count(*) filter(where v.rating=1), count(*) filter(where v.rating=2),
+            count(*) filter(where v.rating=3), count(*) filter(where v.rating=4),
+            count(*) filter(where v.rating=5)]::int[] as stars
+     ${DECIDED_FROM_REVISIONS}${filters.sql}
+     group by r.subject_kind,r.product_id
+     order by r.subject_kind,r.product_id
+     limit 10001`,
+    params,
+  );
+  if (rows.length > 10000 || Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES)
+    return null;
+  return rows;
 }
 
 export async function decidedReviewPage(

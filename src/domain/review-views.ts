@@ -18,7 +18,8 @@ export const REVIEW_SOURCES = [
 ] as const;
 export interface ExtraReviewFilters {
   readonly source?: string;
-  readonly media?: "with" | "without";
+  readonly media?: "with" | "without" | "image" | "video";
+  readonly buyer?: "verified" | "other";
   readonly from?: string;
   readonly through?: string;
   readonly products?: string;
@@ -34,7 +35,12 @@ function validDay(value: string) {
 export function validExtraFilters(f: ExtraReviewFilters) {
   return (
     (f.source === undefined || (REVIEW_SOURCES as readonly string[]).includes(f.source)) &&
-    (f.media === undefined || f.media === "with" || f.media === "without") &&
+    (f.media === undefined ||
+      f.media === "with" ||
+      f.media === "without" ||
+      f.media === "image" ||
+      f.media === "video") &&
+    (f.buyer === undefined || f.buyer === "verified" || f.buyer === "other") &&
     (f.from === undefined || validDay(f.from)) &&
     (f.through === undefined || validDay(f.through)) &&
     (!f.from || !f.through || f.from <= f.through) &&
@@ -71,6 +77,7 @@ const fields = new Set([
   "reply",
   "productId",
   "media",
+  "buyer",
   "source",
   "from",
   "through",

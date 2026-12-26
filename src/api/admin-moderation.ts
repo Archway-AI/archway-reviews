@@ -96,6 +96,8 @@ const DECIDED_REVIEW_PARAMS = [
   "through",
   "source",
   "media",
+  "buyer",
+  "export",
   "products",
   "state",
   "productId",
@@ -112,7 +114,7 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   if (DECIDED_REVIEW_PARAMS.some((name) => params.getAll(name).length > 1))
     throw new ReviewError("invalid_command");
   const additional = Object.fromEntries(
-    ["from", "through", "source", "media", "products"].flatMap((k) =>
+    ["from", "through", "source", "media", "buyer", "products"].flatMap((k) =>
       params.has(k) ? [[k, params.get(k)]] : [],
     ),
   ) as ExtraReviewFilters;
@@ -299,6 +301,7 @@ export interface AdminModerationHandlerDeps {
         | "integrityReport"
         | "listModerationAlerts"
         | "listDecidedReviews"
+        | "exportReviewRatings"
         | "decidedReview"
         | "listProducts"
         | "listReviewReplies"
@@ -519,6 +522,21 @@ export function createAdminModerationHandler(
         }
 
         case "GET reviews": {
+          if (url.searchParams.has("export")) {
+            requireLead(auth.actor);
+            if (!deps.core.exportReviewRatings) break;
+            const options = parseDecidedReviewQuery(url.searchParams);
+            if (
+              url.searchParams.get("export") !== "ratings" ||
+              url.searchParams.has("limit") ||
+              url.searchParams.has("offset") ||
+              [...url.searchParams.keys()].some((key) => !DECIDED_REVIEW_PARAMS.includes(key))
+            )
+              throw new ReviewError("invalid_command");
+            const rows = await deps.core.exportReviewRatings(auth.tenantId, options);
+            if (rows === null) return jsonResponse(413, { error: "export_too_large" });
+            return jsonResponse(200, rows);
+          }
           if (!deps.core.listDecidedReviews) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           return jsonResponse(

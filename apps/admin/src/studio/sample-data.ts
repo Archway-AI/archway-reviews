@@ -6743,7 +6743,12 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
     .filter(() => !options.source || options.source === "request_email")
-    .filter((review) => !options.media || review.media.length > 0 === (options.media === "with"))
+    .filter((review) => !options.buyer || review.verifiedBuyer === (options.buyer === "verified"))
+    .filter((review) =>
+      options.media === "image" || options.media === "video"
+        ? review.media.some((m) => m.kind === options.media)
+        : !options.media || review.media.length > 0 === (options.media === "with"),
+    )
     .filter(
       (review) => !options.products || options.products.split(",").includes(review.productId ?? ""),
     )
@@ -6813,6 +6818,20 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getModerationItem(reviewId) {
       return moderationItem(requireReview(state, reviewId)) ?? fail(404, "not_found");
+    },
+    async exportReviewRatings(options = {}) {
+      const products = new Map<string, number[]>();
+      for (let offset = 0; ; offset += 100) {
+        const page = listDecided(state, { ...options, offset, limit: 100 });
+        for (const row of page.items) {
+          const id = row.productId!;
+          const stars = products.get(id) ?? [0, 0, 0, 0, 0];
+          stars[row.rating - 1] = (stars[row.rating - 1] ?? 0) + 1;
+          products.set(id, stars);
+        }
+        if (offset + page.items.length >= page.total) break;
+      }
+      return [...products].map(([id, stars]) => ({ scope: "product" as const, id, stars }));
     },
     async listDecidedReviews(options = {}) {
       return listDecided(state, options);

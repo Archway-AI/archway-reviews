@@ -441,6 +441,19 @@ const rows: readonly Row[] = [
     result: moderationItem(DATE),
   },
   {
+    name: "exportReviewRatings for the full filtered set",
+    run: (c) =>
+      c.exportReviewRatings({
+        buyer: "verified",
+        media: "video",
+        source: "import_yotpo",
+        state: "published",
+      }),
+    method: "GET",
+    path: "/v1/admin/reviews?export=ratings&source=import_yotpo&media=video&buyer=verified&state=published",
+    respond: [{ scope: "product", id: "42", stars: [1, 0, 0, 0, 1] }],
+  },
+  {
     name: "listDecidedReviews (no options)",
     run: (c) => c.listDecidedReviews(),
     method: "GET",
@@ -1294,6 +1307,7 @@ describe("R7 P2-05 nested elements Studio reads", () => {
 const EVERY_JSON_CALL = {
   getModerationQueue: (c) => c.getModerationQueue(),
   getModerationItem: (c) => c.getModerationItem("r"),
+  exportReviewRatings: (c) => c.exportReviewRatings(),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
   listProducts: (c) => c.listProducts(),

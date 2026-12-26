@@ -610,6 +610,10 @@ import {
   type SavedReviewView,
   isReviewWorkspace,
 } from "../../../src/domain/review-views.ts";
+import {
+  isRatingSnapshotList,
+  type RatingSnapshot,
+} from "../../../src/domain/migration-reconciliation.ts";
 export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
@@ -794,6 +798,9 @@ export class ReviewsAdminApiError extends Error {
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
   getModerationItem(reviewId: string): Promise<ModerationItem>;
+  exportReviewRatings(
+    options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+  ): Promise<RatingSnapshot[]>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
   /** Most published reviews first. An API older than this route answers 404. */
@@ -2411,6 +2418,20 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     );
   }
 
+  const decidedQuery = (options: AdminDecidedReviewListOptions) => ({
+    source: options.source,
+    from: options.from,
+    through: options.through,
+    media: options.media,
+    buyer: options.buyer,
+    products: options.products,
+    state: options.state,
+    productId: options.productId,
+    rating: options.rating,
+    subject: options.subject,
+    replied: options.replied,
+    search: options.search,
+  });
   return {
     async getModerationQueue() {
       const res = await call<
@@ -2443,21 +2464,17 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         ),
         (item) => [item.review.id],
       ),
+    exportReviewRatings: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({ export: "ratings", ...decidedQuery(options) })}`,
+        isRatingSnapshotList,
+      ),
     listDecidedReviews: (options = {}) =>
       call(
         "GET",
         `/v1/admin/reviews${query({
-          source: options.source,
-          from: options.from,
-          through: options.through,
-          media: options.media,
-          products: options.products,
-          state: options.state,
-          productId: options.productId,
-          rating: options.rating,
-          subject: options.subject,
-          replied: options.replied,
-          search: options.search,
+          ...decidedQuery(options),
           limit: options.limit,
           offset: options.offset,
         })}`,

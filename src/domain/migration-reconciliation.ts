@@ -30,6 +30,18 @@ function index(input: unknown) {
   return result;
 }
 
+/** Browser clients must reject malformed or partial rating reports. */
+export function isRatingSnapshotList(value: unknown): value is RatingSnapshot[] {
+  if (!Array.isArray(value) || value.length > 10000) return false;
+  if (!value.length) return true;
+  try {
+    index(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Never cancel differences across products, across groups or across ratings. */
 export function reconcileRatings(reference: unknown, candidate: unknown) {
   const before = index(reference),

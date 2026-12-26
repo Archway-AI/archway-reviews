@@ -1027,6 +1027,7 @@ describe("sample data: every client method", () => {
   > = {
     getModerationQueue: (c) => c.getModerationQueue(),
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
+    exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
     listProducts: (c) => c.listProducts(),

@@ -92,6 +92,7 @@ import { productList, type ListedProduct } from "../store/product-list.ts";
 import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
+  decidedRatingSnapshot,
   decidedReviewReplyCount,
   decidedReviewReplyPage,
   MAX_DECIDED_RESPONSE_BYTES,
@@ -200,6 +201,7 @@ import {
   lockTenantRedactionGateShared,
   lockTenantState,
   readPolicyVersion,
+  readTenantStateWithGeneration,
   tenantExists,
   type TenantRow,
 } from "../store/tenants.ts";
@@ -609,6 +611,10 @@ export interface ReviewCore {
     options?: ProductListOptions,
   ): Promise<{ readonly items: readonly ListedProduct[] }>;
   /** Published, rejected and unpublished reviews only; never pending, received or erased. */
+  exportReviewRatings(
+    tenantId: string,
+    options?: DecidedReviewListOptions,
+  ): ReturnType<typeof decidedRatingSnapshot>;
   listDecidedReviews(
     tenantId: string,
     options?: DecidedReviewListOptions,
@@ -1297,6 +1303,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     if (!isUuid(tenantId)) throw new ReviewError("not_found");
     return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
   };
+
+  // A decision between the count and the page must not change the list's snapshot.
+  function readDecided<T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> {
+    if (!isUuid(tenantId)) throw new ReviewError("not_found");
+    return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
+      const tenant = await readTenantStateWithGeneration(db, tenantId);
+      if (!tenant || tenant.state !== "active") throw new ReviewError("not_found");
+      return fn(db);
+    });
+  }
 
   async function emitPublished(
     tenantId: string,
@@ -2843,7 +2859,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async listDecidedReviews(tenantId, options = {}) {
       const filter = checkedDecidedReviewFilter(options);
-      return ttx(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+      return readDecided(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+    },
+    async exportReviewRatings(tenantId, options = {}) {
+      if (options.limit !== undefined || options.offset !== undefined)
+        throw new ReviewError("invalid_command");
+      const filter = checkedDecidedReviewFilter(options);
+      return readDecided(tenantId, (db) => decidedRatingSnapshot(db, tenantId, filter));
     },
 
     async listProducts(tenantId, options = {}) {

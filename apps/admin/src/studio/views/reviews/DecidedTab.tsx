@@ -25,6 +25,7 @@ import { OffsetRecovery } from "./OffsetRecovery.tsx";
 import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
+import { RatingsExport } from "./RatingsExport.tsx";
 import { SavedViews } from "./SavedViews.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
@@ -62,6 +63,7 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
   const search = filters.search.trim();
   return {
     ...(filters.source ? { source: filters.source } : {}),
+    ...(filters.buyer ? { buyer: filters.buyer } : {}),
     ...(filters.media ? { media: filters.media } : {}),
     ...(filters.from ? { from: filters.from } : {}),
     ...(filters.through ? { through: filters.through } : {}),
@@ -114,6 +116,7 @@ export function activeFilterCount(filters: DecidedFilters): number {
     filters.from,
     filters.through,
     filters.media,
+    filters.buyer,
     filters.products,
     filters.state !== "all",
     filters.rating !== "all",
@@ -483,6 +486,9 @@ export function DecidedTab() {
         title="All reviews"
         description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
+        {listPage && listPage.total > 0 && typeof client.exportReviewRatings === "function" && (
+          <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
+        )}
         <SavedViews
           client={client}
           initial={INITIAL_DECIDED_FILTERS}
@@ -640,6 +646,8 @@ export function DecidedTab() {
                       { value: "all", label: "Any media" },
                       { value: "with", label: "With media" },
                       { value: "without", label: "Without media" },
+                      { value: "image", label: "With photos" },
+                      { value: "video", label: "With video" },
                     ]}
                     onValueChange={(media) => {
                       const { media: old, ...rest } = filters;
@@ -648,7 +656,35 @@ export function DecidedTab() {
                       setFilters({
                         ...rest,
                         offset: 0,
-                        ...(media === "with" || media === "without" ? { media } : {}),
+                        ...(media === "image" ||
+                        media === "video" ||
+                        media === "with" ||
+                        media === "without"
+                          ? { media }
+                          : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Buyer verification">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.buyer ?? "all"}
+                    options={[
+                      { value: "all", label: "All buyers" },
+                      { value: "verified", label: "Verified purchase" },
+                      { value: "other", label: "No verified purchase" },
+                    ]}
+                    onValueChange={(buyer) => {
+                      const { buyer: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(buyer === "verified" || buyer === "other" ? { buyer } : {}),
                       });
                     }}
                   />

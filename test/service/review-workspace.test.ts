@@ -4,8 +4,11 @@ import { parseReviewContent } from "../../src/domain/content.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { reviewWorkspace } from "../../src/service/review-workspace.ts";
-import { createWorld, lead, type World } from "../support/world.ts";
-import { parseDecidedReviewQuery } from "../../src/api/admin-moderation.ts";
+import { createWorld, lead, moderator, agent, type World } from "../support/world.ts";
+import {
+  createAdminModerationHandler,
+  parseDecidedReviewQuery,
+} from "../../src/api/admin-moderation.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -204,6 +207,8 @@ describe("Review migrations and operator views", () => {
   );
   it.each([
     "source=oops",
+    "buyer=anyone",
+    "buyer=verified&buyer=other",
     "from=2025-02-29",
     "media=private",
     "through=2025-01-01&from=2025-01-02",
@@ -211,6 +216,58 @@ describe("Review migrations and operator views", () => {
     "products=a,,b",
   ])("rejects invalid filter %s", (query) => {
     expect(() => parseDecidedReviewQuery(new URLSearchParams(query))).toThrow();
+  });
+  it("exports matching star buckets beyond page one for leads only, without text or private replies", async () => {
+    const { id } = await w.tenant();
+    const rows = Array.from(
+      { length: 31 },
+      (_, i) =>
+        `${i},555,${(i % 5) + 1},Fit review ${i},published,Staff response,2025-02-01,Some buyer`,
+    );
+    const csv = [
+      "review_id,product_id,rating,body,status,comment_content,date,author_name",
+      ...rows,
+      "x,yotpo_site_reviews,3,Service,published,,2025-02-01,Ada",
+      "y,555,1,Pending,pending,,2025-02-01,Ada",
+    ].join("\n");
+    await importer().importYotpoCsv(id, csv);
+    await w.pool.query(
+      `insert into review_media(tenant_id,review_id,kind,storage_key)
+      select tenant_id,review_id,'image','image' from review_external_ref where tenant_id=$1 and source_id='0'`,
+      [id],
+    );
+    const get = (actor: typeof lead | typeof agent, query: string, tenantId = id) =>
+      createAdminModerationHandler({
+        core: w.core,
+        requests: {} as never,
+        authenticate: async () => ({ tenantId, actor }),
+      })(new Request("https://localhost/v1/admin/reviews?" + query));
+    const filters =
+      "buyer=other&state=published&source=import_yotpo&products=555,556&search=Fit&from=2025-02-01&through=2025-02-01";
+    const paged = await get(lead, filters + "&limit=1&offset=30");
+    expect(await paged.json()).toMatchObject({
+      total: 31,
+      offset: 30,
+      items: [{ productId: "555" }],
+    });
+    const report = "export=ratings&" + filters;
+    const response = await get(lead, report);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual([
+      { scope: "product", id: "555", stars: [7, 6, 6, 6, 6] },
+    ]);
+    expect(await (await get(lead, report + "&media=image")).json()).toEqual([
+      { scope: "product", id: "555", stars: [1, 0, 0, 0, 0] },
+    ]);
+    expect(await (await get(lead, report + "&media=video")).json()).toEqual([]);
+    expect(await (await get(lead, report.replace("other", "verified"))).json()).toEqual([]);
+    expect(await (await get(lead, "export=ratings&subject=store")).json()).toEqual([
+      { scope: "store", id: "site", stars: [0, 0, 1, 0, 0] },
+    ]);
+    expect(await (await get(lead, report, (await w.tenant()).id)).json()).toEqual([]);
+    for (const invalid of ["&offset=0", "&limit=1", "&bogus=3", "&export=ratings"])
+      expect((await get(lead, report + invalid)).status).toBe(400);
+    for (const actor of [moderator, agent]) expect((await get(actor, report)).status).toBe(403);
   });
   it("keeps saved views per person and store, rejects stale writes and never persists search strings", async () => {
     const { id } = await w.tenant();

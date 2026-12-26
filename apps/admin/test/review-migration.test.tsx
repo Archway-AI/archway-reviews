@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { ServerPreview } from "../src/studio/views/importing/ServerPreview.tsx";
+import { RatingsExport } from "../src/studio/views/reviews/RatingsExport.tsx";
 import { SavedViews } from "../src/studio/views/reviews/SavedViews.tsx";
 import { INITIAL_DECIDED_FILTERS } from "../src/studio/views/reviews/DecidedTab.tsx";
 import type { SavedReviewView } from "../../../src/domain/review-views.ts";
@@ -230,6 +231,27 @@ describe("Store-backed migration tools", () => {
     );
     expect(view.container.textContent).not.toContain("disclosure");
   });
+  it("exports all matching pages, declining stale totals instead of downloading a partial file", async () => {
+    const exportReviewRatings = vi.fn(async () => [
+      { scope: "product" as const, id: "42", stars: [1, 0, 0, 0, 0] },
+    ]);
+    const view = mount(
+      <RatingsExport
+        client={{ ...createSampleReviewsAdminClient(), exportReviewRatings }}
+        options={{ offset: 25, limit: 25, media: "image", state: "published", buyer: "verified" }}
+        total={30}
+      />,
+    );
+    mounted.push(view);
+    click(byText(view.container, "button", "Export ratings"));
+    await settle();
+    expect(exportReviewRatings).toHaveBeenCalledWith({
+      media: "image",
+      state: "published",
+      buyer: "verified",
+    });
+    expect(view.container.textContent).toContain("number of matches changed");
+  });
   it("excludes private searches and sends versioned, explicitly shared operator filters", async () => {
     const setReviewViews = vi.fn(async (input: { version: number; views: SavedReviewView[] }) => ({
       ...input,
@@ -251,7 +273,8 @@ describe("Store-backed migration tools", () => {
           ...INITIAL_DECIDED_FILTERS,
           search: "buyer name",
           from: "2025-03-01",
-          media: "with",
+          buyer: "verified",
+          media: "video",
           source: "import_yotpo",
         }}
         apply={() => {}}
@@ -274,7 +297,12 @@ describe("Store-backed migration tools", () => {
           shared: true,
           pinned: false,
           name: "Migrated reviews",
-          filters: { from: "2025-03-01", media: "with", source: "import_yotpo" },
+          filters: {
+            from: "2025-03-01",
+            buyer: "verified",
+            media: "video",
+            source: "import_yotpo",
+          },
         },
       ],
     });
