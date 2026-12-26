@@ -16,9 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "tools/reviews-ratings/target/release/reviews-ratings"
 
 
-def fixture(directory, count, case):
-    paged = case in ("paged", "paged-missing")
-    approved = case in ("approved", "approved-match", "approved-dense") or paged
+def snapshots(count, case):
     rows = [
         dict(scope="store" if not i else "group" if i % 5 == 0 else "product",
              id=f"gid://shopify/Product/{12000000+i}" if i else "site",
@@ -36,6 +34,34 @@ def fixture(directory, count, case):
                                 reason="rating_delta", byStar=[0, 0, 0, 1, 0]))
         else:
             candidate.append(row)
+    return rows, candidate, changes
+
+
+def long_id_snapshots(count):
+    # Exercise the maximum number of files and the longest permitted IDs.
+    rows = [
+        dict(scope="store" if not i else "group" if i % 5 == 0 else "product",
+             id="subject/" + str(i).zfill(120) if i else "site",
+             stars=[i % 17, i % 11, i % 3, i % 7, i % 13])
+        for i in range(count)
+    ]
+    candidate = list(reversed(rows))
+    changes = []
+    for i in range(0, count, 9973):
+        row = rows[i]
+        stars = row["stars"].copy()
+        stars[4] += 1
+        candidate[count - 1 - i] = dict(row, stars=stars)
+        changes.append(dict(subject=row["scope"] + "/" + row["id"],
+                            reason="rating_delta", byStar=[0, 0, 0, 0, 1]))
+    return rows, candidate, changes
+
+
+def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
+    full = case == "full-pages"
+    paged = case in ("paged", "paged-missing") or full
+    approved = case in ("approved", "approved-match", "approved-dense") or paged
+    rows, candidate, changes = long_id_snapshots(count) if full else snapshots(count, case)
     expected = dict(matched=not changes, subjects=count,
                     differences=sorted(changes, key=lambda r: r["subject"]))
 
@@ -43,6 +69,9 @@ def fixture(directory, count, case):
         path = directory / name
         path.write_text(json.dumps(records, separators=(",", ":")), encoding="utf8")
         return str(path)
+
+    def split(name, records):
+        return [write(name + str(i), records[i::64]) for i in range(64)]
 
     if case == "inventory" or approved:
         catalog = [dict(scope=r["scope"], id=r["id"]) for r in rows]
@@ -52,12 +81,20 @@ def fixture(directory, count, case):
                 unexpected.append(item["scope"] + "/" + item["id"])
                 item["id"] += "-absent"
                 missing.append(item["scope"] + "/" + item["id"])
-        if paged:
-            pages = [write("catalog" + str(i), catalog[i:i+10000]) for i in range(0, count, 10000)]
+        if full:
+            sources = split("source", rows)
+            parts = split("candidate", candidate)
+            pages = split("catalog", catalog[1:] + catalog[:1])
         else:
-            pages = [write("catalog", catalog)]
-        parts = [write("candidate" + str(i), candidate[i:i+10000]) for i in range(0, count, 10000)]
-        args = [write("source", rows), parts[0], "--inventory", pages[0]]
+            sources = [write("source", rows)]
+            parts = [write("candidate" + str(i), candidate[i:i+10000]) for i in range(0, count, 10000)]
+            if paged:
+                pages = [write("catalog" + str(i), catalog[i:i+10000]) for i in range(0, count, 10000)]
+            else:
+                pages = [write("catalog", catalog)]
+        args = [sources[0], parts[0], "--inventory", pages[0]]
+        for path in sources[1:]:
+            args.extend(["--source-part", path])
         for path in parts[1:]:
             args.extend(["--candidate-part", path])
         for path in pages[1:]:
@@ -70,10 +107,10 @@ def fixture(directory, count, case):
                 return hashlib.sha256(Path(path).read_bytes()).hexdigest()
             version = "v2" if paged else "v1"
             receipt = write("receipt", dict(schema="archway.reviews.rating-files." + version,
-                vendor="yotpo", account="reference", store="fixture.example", host="shopify",
+                vendor=vendor, account="reference", store="fixture.example", host=host,
                 tenantId="019b65a7-a1d9-74a1-b33d-aa81f04e4200", lifecycleGeneration="4",
                 cutoffUnixMs=1798300000000, inventory=list(map(sha, pages)) if paged else sha(pages[0]),
-                source=[sha(args[0])], candidate=list(map(sha, parts))))
+                source=list(map(sha, sources)), candidate=list(map(sha, parts))))
             expected["receiptSha256"] = sha(receipt)
             args[4:4] = ["--receipt", receipt, sha(receipt)]
     else:
@@ -111,6 +148,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paged", action="store_true", help="Include paged catalogs up to 300,000 subjects")
     mode.add_argument("--receipts", action="store_true", help="Time independently pinned exports at three sizes")
+    mode.add_argument("--full-pages", action="store_true",
+                      help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
@@ -135,9 +174,13 @@ def main():
         cases.extend([(10000, "approved-dense"), (100001, "approved-match")])
     if options.paged:
         cases = [(100001, "paged"), (100001, "paged-missing"), (300000, "paged")]
-    for count, case in cases:
+    runs = [(count, case, {}) for count, case in cases]
+    if options.full_pages:
+        runs = [(100001, "full-pages", dict(host=host, vendor=vendor))
+                for host in ("shopify", "commerce") for vendor in ("yotpo", "judgeme", "okendo")]
+    for count, case, scope in runs:
         with tempfile.TemporaryDirectory() as directory:
-            args, code, expected = fixture(Path(directory), count, case)
+            args, code, expected = fixture(Path(directory), count, case, **scope)
             samples = {name: [] for name in engines}
             for i in range(-2, options.pairs):
                 for name in (engines if i % 2 == 0 else reversed(engines)):
@@ -149,7 +192,7 @@ def main():
                                   outputBytes=len(expected), matchedRuns=2*(options.pairs+2),
                                   rustFaster=sum(b[0]<a[0] for a,b in zip(samples[reference],samples["rust"])),
                                   summary={k:list(map(stats,zip(*v))) for k,v in samples.items()},
-                                  samples=samples, load=os.getloadavg())), flush=True)
+                                  samples=samples, load=os.getloadavg(), **scope)), flush=True)
 
 
 if __name__ == "__main__":

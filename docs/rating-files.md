@@ -99,6 +99,14 @@ python3 tools/reviews-ratings/benchmark.py --paged --pairs 21
 
 The benchmark checks exact output and exit status against an independent result for 100,001 subjects, including a separate entirely disjoint catalog, and 300,000 subjects. Use the same CLI arguments with Node for operators without a native build. Keep the approved files immutable and never bypass a rejection with another command.
 
+## Compare all 64 pages of each input
+
+Run `python3 tools/reviews-ratings/benchmark.py --full-pages --pairs 21` after building the release executable. Each input has 100,001 subjects in 64 files. Product and group IDs fill the 128-byte limit. The inventory, candidate and source use different page orders. An independent answer requires eleven five-star bucket changes and exit 1. Each process must reproduce the entire report.
+
+The six receipts change only vendor and host labels over the same fixture. They cover the file-count limit. They do not reproduce vendor export formats or exercise the 64 MiB cap. Two warm-up pairs per label precede the timed runs. Use at least 100 pairs per label when reporting per-label p99.
+
+The initial trial on a shared Apple M6 on December 26, 2026 used the release binary from `55eded2f` with Node 24.24.0. Across 126 timed pairs with identical subjects, Node and Rust took 436.44 and 257.72 ms at p50, 508.41 and 305.89 ms at p95, and 529.74 and 329.97 ms at p99. Median peak RSS was 293.67 and 36.28 MiB. These are pooled nearest ranks from fresh local processes. They include reading and writing files. They exclude generating the fixtures and building the executable.
+
 ## Check the native result independently
 
 Run `cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml`. The [executable test](../tools/reviews-ratings/tests/partitions.rs) places the same ID in product, group and store scopes. Seven nonempty subsets on each of three sides give 343 combinations. It reverses candidate page order, checks the observed union and missing and unexpected subjects, and changes all five store buckets without changing the total or mean. Every run checks the exit status and the complete parsed report. This test exercises unpinned pages. The differential CLI tests cover receipt validation.
