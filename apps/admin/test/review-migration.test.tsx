@@ -152,6 +152,45 @@ describe("Review views", () => {
     mounted.push(view);
     return view.container;
   };
+  it("moves either way without changing pinned filters, team access or the default", async () => {
+    const sample = createSampleReviewsAdminClient();
+    const root = open(sample);
+    await settle();
+    const button = (name: string) => byText(root, "button", name);
+    for (const name of ["Morning", "Evening"]) {
+      click(button("Save view"));
+      setValue(root.querySelector('input[autocomplete="off"][maxlength="48"]')!, name);
+      const boxes = root.querySelectorAll<HTMLInputElement>("form input[type=checkbox]");
+      click(boxes[boxes.length - 1]!);
+      if (name === "Evening") click(boxes[boxes.length - 2]!);
+      click(button("Save changes"));
+      await settle();
+    }
+    const action = (name: string) =>
+      root.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+    click(action("Make default, Evening"));
+    await settle();
+    const before = await sample.getReviewViews();
+    expect(before.views[1]).toMatchObject({ shared: true, pinned: true, defaultView: true });
+    click(action("Move down, Morning"));
+    await settle();
+    const reordered = await sample.getReviewViews();
+    expect(reordered.views).toEqual(before.views.toReversed());
+    expect(root.textContent).toContain("Moved Morning to position 2 of 2");
+    expect(action("Move down, Morning")).toBeNull();
+    click(action("Move up, Morning"));
+    await settle();
+    expect((await sample.getReviewViews()).views).toEqual(before.views);
+    click(action("Edit view Evening"));
+    setValue(root.querySelector('input[autocomplete="off"][maxlength="48"]')!, "After hours");
+    click(button("Save changes"));
+    await settle();
+    expect((await sample.getReviewViews()).views[1]).toEqual({
+      ...before.views[1],
+      name: "After hours",
+    });
+  });
+
   it("restores filters and layout across navigation for the current store", async () => {
     const sample = createSampleReviewsAdminClient();
     const list = vi.spyOn(sample, "listDecidedReviews");

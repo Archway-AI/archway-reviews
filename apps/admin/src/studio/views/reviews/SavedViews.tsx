@@ -62,6 +62,7 @@ function StoreViews({
     workspace?: ReviewWorkspace;
     busy?: boolean;
     error?: string;
+    moved?: { name: string; position: number };
   }>();
   const [edit, setEdit] = useState<{
     index: number;
@@ -70,6 +71,12 @@ function StoreViews({
     pinned: boolean;
     replace: boolean;
   } | null>(null);
+  const movedButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // A successful move can remove the control that initiated it. If the
+    // operator tabbed elsewhere during the save, leave their focus alone.
+    if (state?.moved && document.activeElement === document.body) movedButton.current?.focus();
+  }, [state?.moved]);
   const [reload, setReload] = useState(0);
   const epoch = useRef(0);
   useEffect(() => {
@@ -104,14 +111,14 @@ function StoreViews({
   const workspace = state.workspace;
   if (!workspace) return <span className="text-xs text-ds-muted">Loading views…</span>;
   const { views, version, shared } = workspace;
-  const save = (next: SavedReviewView[]) => {
+  const save = (next: SavedReviewView[], moved?: { name: string; position: number }) => {
     if (state.busy) return;
     const token = ++epoch.current;
     setState({ client, workspace, busy: true });
     void client.setReviewViews({ version, views: next }).then(
       (result) => {
         if (epoch.current === token) {
-          setState({ client, workspace: result });
+          setState({ client, workspace: result, ...(moved ? { moved } : {}) });
           setEdit(null);
         }
       },
@@ -123,6 +130,14 @@ function StoreViews({
           });
       },
     );
+  };
+  const move = (index: number, target: number) => {
+    const view = views[index];
+    if (!view || target < 0 || target >= views.length || edit) return;
+    const next = views.slice();
+    next.splice(index, 1);
+    next.splice(target, 0, view);
+    save(next, { name: view.name, position: target + 1 });
   };
   const open = (v: SavedReviewView) => {
     setEdit(null);
@@ -158,15 +173,27 @@ function StoreViews({
           <summary className="cursor-pointer">
             My views ({views.length}) · Shared with me ({shared.length})
           </summary>
+          <div role="status" className="text-xs text-ds-muted">
+            {state.moved &&
+              `Moved ${state.moved.name} to position ${state.moved.position} of ${views.length}.`}
+          </div>
           {views.map((v, i) => (
             <div key={v.name} className="flex flex-wrap items-center gap-1 py-1">
-              <Button size="sm" variant="secondary" onClick={() => open(v)}>
+              <Button
+                ref={state.moved?.name === v.name ? movedButton : undefined}
+                size="sm"
+                variant="secondary"
+                onClick={() => open(v)}
+              >
                 {v.name}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
                 disabled={state.busy || !!edit}
+                aria-label={
+                  v.defaultView ? `Clear default view ${v.name}` : `Make default, ${v.name}`
+                }
                 aria-pressed={!!v.defaultView}
                 onClick={() =>
                   save(views.map((x, j) => ({ ...x, defaultView: j === i && !v.defaultView })))
@@ -175,7 +202,13 @@ function StoreViews({
                 {v.defaultView ? "Clear default" : "Make default"}
               </Button>
               {v.shared && <span className="text-xs text-ds-muted">Shared</span>}
-              <Button size="sm" variant="ghost" disabled={state.busy} onClick={() => start(i)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Edit view ${v.name}`}
+                disabled={state.busy || !!edit}
+                onClick={() => start(i)}
+              >
                 Edit
               </Button>
               {i > 0 && (
@@ -183,14 +216,21 @@ function StoreViews({
                   size="sm"
                   variant="ghost"
                   disabled={state.busy || !!edit}
-                  onClick={() => {
-                    const next = views.slice();
-                    next.splice(i, 1);
-                    next.splice(i - 1, 0, v);
-                    save(next);
-                  }}
+                  aria-label={`Move up, ${v.name}`}
+                  onClick={() => move(i, i - 1)}
                 >
                   Move up
+                </Button>
+              )}
+              {i < views.length - 1 && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={state.busy || !!edit}
+                  aria-label={`Move down, ${v.name}`}
+                  onClick={() => move(i, i + 1)}
+                >
+                  Move down
                 </Button>
               )}
               <Button

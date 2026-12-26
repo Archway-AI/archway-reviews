@@ -95,6 +95,52 @@ try {
       await page.getByRole("dialog").waitFor({ state: "hidden" });
       await byKey(replies.nth(1));
       assert.equal(await body.inputValue(), "");
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      const views = page.getByRole("group", { name: "Review views", exact: true });
+      const editName = views.getByRole("textbox", { name: "View name" });
+      for (const name of ["Morning", "Evening"]) {
+        await byKey(button("Save view"));
+        await editName.fill(name);
+        const pin = views.getByLabel("Pin above reviews");
+        await pin.focus();
+        await page.keyboard.press("Space");
+        await byKey(button("Save changes"));
+        await views.locator(":scope > button").filter({ hasText: name }).waitFor();
+      }
+      await byKey(views.locator("summary"));
+      await byKey(button("Make default, Evening"));
+      await button("Clear default view Evening").waitFor();
+      const shortcuts = views.locator(":scope > button").filter({ hasText: /^(Morning|Evening)$/ });
+      const reorders = [];
+      for (const [direction, position] of [
+        ["down", 2],
+        ["up", 1],
+      ]) {
+        const start = performance.now();
+        await byKey(button("Move " + direction + ", Morning"));
+        await views
+          .getByText(`Moved Morning to position ${position} of 2.`, { exact: true })
+          .waitFor();
+        await views
+          .locator("details button:focus")
+          .filter({ hasText: /^Morning$/ })
+          .waitFor();
+        reorders.push(performance.now() - start);
+        assert.deepEqual(
+          await shortcuts.allTextContents(),
+          position === 1 ? ["Morning", "Evening"] : ["Evening", "Morning"],
+        );
+        assert.equal(
+          await button("Clear default view Evening").getAttribute("aria-pressed"),
+          "true",
+        );
+      }
+      await byKey(button("Edit view Evening"));
+      await editName.fill("After hours");
+      await byKey(button("Save changes"));
+      await button("Clear default view After hours").waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.goto(origin + "/analytics");
       for (const [range, sent, submitted] of [
         ["30d", 78, 17],
@@ -109,6 +155,9 @@ try {
           });
           await choice.waitFor();
           await byKey(choice);
+          await choice.waitFor({ state: "hidden" });
+          // The picker restores focus as it closes. Let it finish before moving to the export.
+          await page.locator('[role="combobox"]:focus').waitFor();
         }
         for (const kind of ["outcomes", "schedule"]) {
           const schedule = kind === "schedule";
@@ -137,14 +186,12 @@ try {
           assert(Number.isFinite(Date.parse(fields[2])));
           assert.equal(Number(fields[schedule ? 4 : 3]), sent);
           if (!schedule) assert.equal(Number(fields[7]), submitted);
-          const grid = page
-            .getByRole("table")
-            .filter({
-              has: page.getByRole("rowheader", {
-                name: schedule ? "Due" : "Delivered",
-                exact: true,
-              }),
-            });
+          const grid = page.getByRole("table").filter({
+            has: page.getByRole("rowheader", {
+              name: schedule ? "Due" : "Delivered",
+              exact: true,
+            }),
+          });
           const values = await grid.locator("tbody tr td:nth-child(3)").allTextContents();
           assert.deepEqual(
             values.map((n) => Number(n.replaceAll(",", ""))),
@@ -163,6 +210,7 @@ try {
           private: true,
           downloadRecovery: true,
           requestExports: 6,
+          reorders,
         }),
       );
       await page.close();

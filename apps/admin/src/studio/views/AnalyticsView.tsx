@@ -111,7 +111,7 @@ function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
             { name: "Sent late", count: schedule.late },
           ]}
           description="First requests due in this period. Orders without a scheduled time are excluded."
-          note="Unconfirmed orders have no final send result. Sent late includes every send recorded after its due time. Those orders also count as sent."
+          note="Unconfirmed orders have no final send result. A cancellation during dispatch can appear as skipped even if a message went out. Late sends count toward the sent total."
         />
       )}
       <RequestTable
