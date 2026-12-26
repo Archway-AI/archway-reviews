@@ -36,3 +36,24 @@ describe("Independent rating checks", () => {
       expect(() => reconcileRatings([store], input)).toThrow();
   });
 });
+
+it("orders only discrepancies by the full case-sensitive key and counts matching subjects once", () => {
+  const row = (id: string, n = 0) => ({ scope: "product", id, stars: [0, 0, 0, 0, n] });
+  const reference = [row("Z"), row("a", Number.MAX_SAFE_INTEGER), row("same")];
+  const candidate = [row("same"), row("A"), row("a")];
+  const expected = {
+    matched: false,
+    subjects: 4,
+    differences: [
+      { subject: "product/A", reason: "only_in_candidate", byStar: null },
+      { subject: "product/Z", reason: "missing_in_candidate", byStar: null },
+      {
+        subject: "product/a",
+        reason: "rating_delta",
+        byStar: [0, 0, 0, 0, -Number.MAX_SAFE_INTEGER],
+      },
+    ],
+  };
+  expect(reconcileRatings(reference, candidate)).toEqual(expected);
+  expect(reconcileRatings(reference.toReversed(), candidate.toReversed())).toEqual(expected);
+});

@@ -46,21 +46,21 @@ export function isRatingSnapshotList(value: unknown): value is RatingSnapshot[] 
 export function reconcileRatings(reference: unknown, candidate: unknown) {
   const before = index(reference),
     after = index(candidate);
-  const subjects = new Set([...before.keys(), ...after.keys()]);
   const differences: { subject: string; reason: string; byStar: number[] | null }[] = [];
-  for (const subject of [...subjects].toSorted()) {
-    const left = before.get(subject),
-      right = after.get(subject);
-    if (!left || !right) {
-      differences.push({
-        subject,
-        reason: left ? "missing_in_candidate" : "only_in_candidate",
-        byStar: null,
-      });
+  for (const [subject, left] of before) {
+    const right = after.get(subject);
+    if (!right) {
+      differences.push({ subject, reason: "missing_in_candidate", byStar: null });
       continue;
     }
+    after.delete(subject);
+    if (right.stars.every((count, i) => count === left.stars[i])) continue;
     const byStar = right.stars.map((count, i) => count - left.stars[i]!);
-    if (byStar.some((x) => x !== 0)) differences.push({ subject, reason: "rating_delta", byStar });
+    differences.push({ subject, reason: "rating_delta", byStar });
   }
-  return { matched: differences.length === 0, subjects: subjects.size, differences };
+  for (const subject of after.keys()) {
+    differences.push({ subject, reason: "only_in_candidate", byStar: null });
+  }
+  differences.sort((a, b) => (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0));
+  return { matched: differences.length === 0, subjects: before.size + after.size, differences };
 }
