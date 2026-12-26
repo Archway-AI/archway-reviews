@@ -30,7 +30,10 @@ const vendors = [
     status: "approved",
   },
 ] as const;
-type Vendor = (typeof vendors)[number];
+const scenarios = (["shopify", "commerce"] as const).flatMap((host) =>
+  vendors.map((vendor) => ({ ...vendor, host })),
+);
+type Vendor = (typeof scenarios)[number];
 
 const makeFile = (vendor: Vendor, start: number, count: number) => {
   const rows: string[] = [vendor.header];
@@ -54,6 +57,7 @@ async function measure<T>(vendor: Vendor, phase: string, rows: number, work: () 
   console.info(
     JSON.stringify({
       source: vendor.source,
+      host: vendor.host,
       phase,
       rows,
       wallMs: Math.round(elapsed),
@@ -80,12 +84,15 @@ async function migrationFixture() {
   return { w, pool, core, svc };
 }
 
-it.each(vendors)(
-  "rolls back a failed $name slice and resumes from committed rows",
+it.each(scenarios)(
+  "rolls back a failed $name slice and resumes from committed rows on $host",
   async (vendor) => {
-    const { w, pool, svc } = await migrationFixture();
+    const { w, pool, core, svc } = await migrationFixture();
     try {
-      const { id } = await w.tenant();
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "synthetic.example.com",
+      });
       const csv = makeFile(vendor, 0, 5);
       const input = {
         source: vendor.source,
@@ -147,12 +154,17 @@ it.each(vendors)(
 );
 
 // Opt in on a disposable Postgres instance. No customer file or provider calls.
-it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1").each(vendors)(
-  "reconciles 100,001 $name records across two overlapping exports",
+it
+  .runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)
+  .each(scenarios)(
+  "reconciles 100,001 $name records across two overlapping exports on $host",
   async (vendor) => {
     const { w, pool, core, svc } = await migrationFixture();
     try {
-      const { id } = await w.tenant();
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "synthetic.example.com",
+      });
       const expected = new Map<string, number>();
       for (let i = 0; i < 100001; i++) {
         const key = [(i % 7) + 1, (i % 5) + 1].join("/");
@@ -232,6 +244,10 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1").each(vendors)(
         row.stars.forEach((n, i) => exported.set([row.id, i + 1].join("/"), n));
       }
       expect(exported).toEqual(expected);
+      const oversizedIndex = await measure(vendor, "index-cap", 5001, () =>
+        core.exportReviewRows(id, { state: "published" }),
+      );
+      expect(oversizedIndex).toBeNull();
       const oversized = await measure(vendor, "bulk-cap", 1001, () =>
         bulkFollowUp(
           pool,

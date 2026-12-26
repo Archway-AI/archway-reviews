@@ -98,10 +98,8 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M02",
-    host: "Shopify Plus",
     tasks: ["Repeat a baseline"],
-    scope:
-      "Duplicate completed file and resumption after a failed slice on a synthetic Shopify tenant.",
+    scope: "Duplicate completed file and resumption after a failed slice on each synthetic host.",
     files: ["test/service/large-migration.test.ts"],
   },
   {
@@ -134,9 +132,8 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M09",
-    host: "Shopify Plus",
     tasks: ["Overlap 100,001 records"],
-    scope: "Opt-in PostgreSQL scale rehearsal for each vendor on a synthetic Shopify tenant.",
+    scope: "Opt-in PostgreSQL scale rehearsal for each vendor on both synthetic hosts.",
     files: ["test/service/large-migration.test.ts"],
   },
   {
