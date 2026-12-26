@@ -6653,6 +6653,8 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   const limit = readLimit(options.limit, 25, 100);
   const offset = readOffset(options.offset);
   const { state: wanted, rating, productId, subject, replied } = options;
+  if (replied !== undefined && typeof replied !== "boolean" && !isReplyScope(replied))
+    fail(400, "invalid_command");
   if (wanted !== undefined && !DECIDED_STATES.includes(wanted)) fail(400, "invalid_command");
   if (rating !== undefined && ![1, 2, 3, 4, 5].includes(rating)) fail(400, "invalid_command");
   const search = options.search?.trim().toLowerCase();
@@ -6745,7 +6747,11 @@ function listQuestions(
 }
 
 import { validTemplateSet, type ReplyTemplates } from "../../../../src/domain/reply-templates.ts";
-import { isSavedView, type ReviewWorkspace } from "../../../../src/domain/review-views.ts";
+import {
+  isReplyScope,
+  isSavedView,
+  type ReviewWorkspace,
+} from "../../../../src/domain/review-views.ts";
 import { streamCsvRecords } from "../../../../src/domain/streaming-import.ts";
 import {
   importRowConflict,

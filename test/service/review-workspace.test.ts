@@ -1,5 +1,4 @@
-import { isReviewExport } from "../../src/domain/review-export.ts";
-import { isRatingSnapshotList } from "../../src/domain/migration-reconciliation.ts";
+import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
@@ -508,34 +507,29 @@ describe("Review migrations and operator views", () => {
       );
       const handler = createAdminModerationHandler({
         core: w.core,
-        requests: {} as never,
+        requests: { healthCard: vi.fn() },
         authenticate: async () => ({ tenantId: id, actor: lead }),
       });
-      async function get(query: string) {
-        const res = await handler(
-          new Request("https://localhost/v1/admin/reviews?state=published&" + query),
-        );
-        expect(res.status).toBe(200);
-        return res.json();
-      }
-      for (const [filter, expected] of [
-        ["false", ["111"]],
+      const client = createReviewsAdminClient({
+        baseUrl: "https://reviews.example.org",
+        fetchImpl: async (input, init) => handler(new Request(String(input), init)),
+      });
+      for (const [replied, expected] of [
+        [false, ["111"]],
         ["private", ["112"]],
         ["site", ["113", "114"]],
-        ["true", ["112", "113", "114"]],
+        [true, ["112", "113", "114"]],
       ] as const) {
-        const query = "replied=" + filter;
-        const page = await get(query + "&limit=1");
+        const options = { state: "published", replied } as const;
+        const page = await client.listDecidedReviews({ ...options, limit: 1 });
         expect(page).toMatchObject({
           total: expected.length,
           items: [{ productId: expect.any(String) }],
         });
-        const rows = await get(query + "&export=rows");
-        if (!isReviewExport(rows)) throw new Error("Expected a review index");
+        const rows = await client.exportReviewRows(options);
         expect(rows.map((r) => r.productId).toSorted()).toEqual(expected);
         expect(JSON.stringify(rows)).not.toContain("Hidden");
-        const ratings = await get(query + "&export=ratings");
-        if (!isRatingSnapshotList(ratings)) throw new Error("Expected rating snapshots");
+        const ratings = await client.exportReviewRatings(options);
         expect(ratings.map((r) => r.id).toSorted()).toEqual(expected);
       }
     },
