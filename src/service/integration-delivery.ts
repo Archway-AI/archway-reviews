@@ -51,6 +51,7 @@ import type {
 } from "./integration-handlers.ts";
 import { klaviyoEventHandler, klaviyoProfileHandler, klaviyoTestCall } from "./klaviyo-sync.ts";
 import {
+  createDispatchLookup,
   createPinnedHttpsTransport,
   defaultResolveHostIps,
   selectPinnedIp,
@@ -131,6 +132,10 @@ type SendResult =
   | { readonly kind: "status"; readonly status: number }
   | { readonly kind: "refused"; readonly error: string }
   | { readonly kind: "failed"; readonly error: "timeout" | "network_error" };
+
+type Destination =
+  | { readonly kind: "pinned"; readonly url: URL; readonly pinnedIp: string }
+  | Exclude<SendResult, { kind: "status" }>;
 
 const DEFAULT_HANDLERS: Partial<Record<IntegrationAction, DeliveryHandler>> = {
   "klaviyo.event": klaviyoEventHandler,
@@ -217,6 +222,27 @@ function statusError(status: number): string {
   return status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`;
 }
 
+async function resolveDestination(
+  call: DeliveryHttpCall,
+  lookup: typeof defaultResolveHostIps,
+): Promise<Destination> {
+  const checked = validateHttpsMediaUrl(call.url);
+  if (!checked.ok) return { kind: "refused", error: `ssrf_rejected:${checked.reason}` };
+  const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
+  let ips: readonly string[];
+  try {
+    ips = await lookup(hostname);
+  } catch (error) {
+    if (error instanceof Error && error.message === "timeout")
+      return { kind: "failed", error: "timeout" };
+    // A DNS failure is usually transient, so it is retried with backoff, not dead-lettered.
+    return { kind: "failed", error: "network_error" };
+  }
+  const pinnedIp = selectPinnedIp(ips);
+  if (!pinnedIp) return { kind: "refused", error: "ssrf_rejected:private_ip" };
+  return { kind: "pinned", url: checked.url, pinnedIp };
+}
+
 export type IntegrationDeliveryService = ReturnType<typeof createIntegrationDeliveryService>;
 
 export function createIntegrationDeliveryService(deps: IntegrationDeliveryServiceDeps) {
@@ -247,24 +273,12 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     return { ok: error === null, statusCode, error, shadow };
   }
 
-  /** One HTTP call through the SSRF guard, a pinned public IP and the transport. */
-  async function send(call: DeliveryHttpCall): Promise<SendResult> {
-    const checked = validateHttpsMediaUrl(call.url);
-    if (!checked.ok) return { kind: "refused", error: `ssrf_rejected:${checked.reason}` };
-    const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
-    let ips: readonly string[];
-    try {
-      ips = await resolveHostIps(hostname);
-    } catch {
-      // A DNS failure is usually transient, so it is retried with backoff, not dead-lettered.
-      return { kind: "failed", error: "network_error" };
-    }
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) return { kind: "refused", error: "ssrf_rejected:private_ip" };
+  async function send(call: DeliveryHttpCall, target: Destination): Promise<SendResult> {
+    if (target.kind !== "pinned") return target;
     try {
       const { status } = await transport({
-        url: checked.url,
-        pinnedIp,
+        url: target.url,
+        pinnedIp: target.pinnedIp,
         method: call.method,
         headers: call.headers,
         body: call.body,
@@ -413,6 +427,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
   async function attempt(
     tenantId: string,
     row: store.ClaimedIntegrationDelivery,
+    lookup: typeof defaultResolveHostIps,
   ): Promise<{ readonly outcome: store.DeliveryOutcome; readonly leaseUntil: Date } | null> {
     const unsent = (outcome: store.DeliveryOutcome) => ({ outcome, leaseUntil: row.leaseUntil });
     if (!row.connectorEnabled) return unsent(skipped("connector_disabled"));
@@ -440,6 +455,8 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     }
     if (prepared.kind === "skip") return unsent(skipped(prepared.reason));
 
+    // Waiting for DNS can outlast a claim or a connector edit. Confirm only after it settles.
+    const target = await resolveDestination(prepared.call, lookup);
     // The last check: the tenant is active at the row's generation, the review or question is
     // not erased, and the connector is unchanged. The lease then covers the send, so a
     // redaction or an erasure waits for it.
@@ -458,7 +475,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
       return null;
     }
 
-    const sent = await send(prepared.call);
+    const sent = await send(prepared.call, target);
     const now = clock.now();
     const outcome = (result: store.DeliveryOutcome) => ({ outcome: result, leaseUntil });
     switch (sent.kind) {
@@ -625,10 +642,15 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     ): Promise<ConnectionTestResult> {
       requireLead(actor);
       const kind = kindOrNotFound(rawKind);
-      // The tenant lifecycle is locked and checked right before the one live request.
+      // Check the same shop generation and connector again after the lookup.
       const loaded = await run(tenantId, async (db) => {
-        await assertTenantActive(db, tenantId);
+        const tenant = await lockTenantStateWithGeneration(db, tenantId);
+        if (!tenant) throw new ReviewError("not_found");
+        if (tenant.state !== "active") {
+          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+        }
         return {
+          generation: tenant.lifecycleGeneration,
           connector: await store.getConnector(db, tenantId, kind),
           sealed: await store.getConnectorCredential(db, tenantId, kind),
         };
@@ -652,7 +674,18 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         credential: string,
         now: Date,
       ) => DeliveryHttpCall;
-      const sent = await send(build(loaded.connector.settings, credential, clock.now()));
+      const call = build(loaded.connector.settings, credential, clock.now());
+      const target = await resolveDestination(
+        call,
+        createDispatchLookup(resolveHostIps, timeoutMs),
+      );
+      if (target.kind !== "pinned") return connectionResult(null, target.error);
+      const { connector, sealed, generation } = loaded;
+      const current = await run(tenantId, (db) =>
+        store.canTestConnector(db, tenantId, generation, connector, sealed),
+      );
+      if (!current) return connectionResult(null, "connector_changed");
+      const sent = await send(call, target);
       if (sent.kind !== "status") return connectionResult(null, sent.error);
       const ok = sent.status >= 200 && sent.status < 300;
       return connectionResult(sent.status, ok ? null : statusError(sent.status));
@@ -718,6 +751,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         if (rows.length === 0) break;
         report.claimed += rows.length;
 
+        const lookup = createDispatchLookup(resolveHostIps, timeoutMs);
         let cursor = 0;
         const workers = Array.from(
           { length: Math.min(DISPATCH_CONCURRENCY, rows.length) },
@@ -727,7 +761,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
               if (!row) break;
               let settled = false;
               try {
-                const attempted = await attempt(tenantId, row);
+                const attempted = await attempt(tenantId, row, lookup);
                 if (attempted !== null) {
                   const { outcome, leaseUntil } = attempted;
                   const recorded = await run(tenantId, (db) =>
