@@ -30,11 +30,11 @@ import {
   findTopPublishedQuote,
   lockStoreRatingSummary,
   quoteKey,
-  readCheckoutAssignment,
+  readCheckoutAssignments,
   readCheckoutCroBundle,
   readExperimentAggregates,
   readShopifyCheckoutCroBundle,
-  recordCheckoutOrderAttribution,
+  recordCheckoutOrderAttributions,
   refreshDailyRollupsSql,
   refreshStoreRatingSummary,
   resolveInstalledShopifyTenant,
@@ -582,44 +582,57 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       if (!experiments.length) return { recorded: 0 };
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
-        const added: Array<[string, string, string]> = [];
-        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return added;
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return [];
+        const exposures = await readCheckoutAssignments(db, tenantId, experiments, candidateTokens);
+        if (exposures.length === 0) return [];
+        const byExperiment = new Map<string, Map<string, string>>();
+        for (const row of exposures) {
+          let byToken = byExperiment.get(row.experimentId);
+          if (!byToken) {
+            byToken = new Map();
+            byExperiment.set(row.experimentId, byToken);
+          }
+          byToken.set(row.cartToken, row.variantKey);
+        }
+        const matched: Array<{
+          readonly experimentId: string;
+          readonly variantKey: string;
+          readonly cartToken: string;
+        }> = [];
         for (const experimentId of experiments) {
-          let matchedToken: string | null = null;
-          let variantKey: string | null = null;
+          const byToken = byExperiment.get(experimentId);
+          if (!byToken) continue;
           for (const token of candidateTokens) {
-            const assigned = await readCheckoutAssignment(db, tenantId, experimentId, token);
-            if (assigned) {
-              matchedToken = token;
-              variantKey = assigned;
+            const variantKey = byToken.get(token);
+            if (variantKey) {
+              matched.push({ experimentId, variantKey, cartToken: token });
               break;
             }
           }
-          if (!variantKey || !matchedToken) continue;
-          const inserted = await recordCheckoutOrderAttribution(db, {
-            tenantId,
-            experimentId,
-            orderId: input.orderId,
-            variantKey,
-            cartToken: matchedToken,
-            currencyCode: input.currencyCode,
-            orderTotalCents: input.totalCents,
-            attributedAt: now,
-          });
-          if (inserted) added.push([experimentId, variantKey, matchedToken]);
         }
-        return added;
+        if (matched.length === 0) return [];
+        const inserted = await recordCheckoutOrderAttributions(db, {
+          tenantId,
+          orderId: input.orderId,
+          currencyCode: input.currencyCode,
+          orderTotalCents: input.totalCents,
+          attributedAt: now,
+          attributions: matched,
+        });
+        if (inserted.length === 0) return [];
+        const insertedIds = new Set(inserted.map((row) => row.experimentId));
+        return matched.filter((entry) => insertedIds.has(entry.experimentId));
       });
 
       if (onEvent) {
-        for (const [experimentId, variantKey, matchedToken] of newlyRecorded) {
+        for (const { experimentId, variantKey, cartToken } of newlyRecorded) {
           await onEvent(
             buildCheckoutExperimentConvertedEvent({
               tenantId,
               experimentId,
               variantKey,
               orderId: input.orderId,
-              cartToken: matchedToken,
+              cartToken,
               currencyCode: input.currencyCode,
               orderTotalCents: Math.round(input.totalCents),
               occurredAt: now,

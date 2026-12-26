@@ -116,6 +116,34 @@ describe("Review migrations and operator views", () => {
       reason: "variant_conflict",
     });
   });
+  it("shares verification within a slice and honors a later private reply before commit", async () => {
+    const { id } = await w.tenant();
+    const svc = importer();
+    verifyOrderMatch.mockClear();
+    const header =
+      "Review ID,Product ID,Review Score,Review Content,Published,Comment Content,Comment Public,Reviewer Email";
+    const csv = [
+      header,
+      "1,42,5,Great,true,,,buyer@example.org",
+      "1,42,5,Great,true,Thanks,true,BUYER@example.org",
+      "1,42,5,Great,true,Thanks,false,buyer@example.org",
+      "2,43,4,Good,true,Hello,true,buyer@example.org",
+    ].join("\n");
+    const result = await svc.importYotpoCsv(id, csv);
+    expect(result.counts).toMatchObject({ created: 2, merged: 2 });
+    expect(verifyOrderMatch).toHaveBeenCalledTimes(2);
+    const replies = await w.pool.query(
+      "select body,shown_on_site from reply where tenant_id=$1 order by body",
+      [id],
+    );
+    expect(replies.rows).toEqual([
+      { body: "Hello", shown_on_site: true },
+      { body: "Thanks", shown_on_site: false },
+    ]);
+    expect(
+      (await w.core.outbox(id, { open: true })).filter((job) => job.cause === "publish_revision"),
+    ).toEqual([]);
+  });
   it.each([
     "source=oops",
     "from=2025-02-29",

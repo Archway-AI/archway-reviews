@@ -1198,28 +1198,32 @@ export function composeReviewsApp(
     ...common,
     ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
-    onModerationAlertInTx: async (db, tenantId, alert) => {
-      await outboundWebhooks.enqueueEventInTx(db, tenantId, {
-        eventId: moderationAlertEventId(alert.id),
-        topic: MODERATION_ALERT_TOPIC_BY_KIND[alert.kind],
-        payload: {
-          alertId: alert.id,
-          kind: alert.kind,
-          reviewId: alert.reviewId,
-          revisionN: alert.revisionN,
-          subjectKind: alert.subjectKind,
-          productId: alert.productId,
-          screening: alert.screening,
-          flagChecks: alert.flagChecks,
-          submittedAt: alert.submittedAt.toISOString(),
-          dueAt: alert.dueAt.toISOString(),
-          deadlineAt: alert.deadlineAt.toISOString(),
-          decisionSlaHours: alert.decisionSlaHours,
-          deadlineDays: alert.deadlineDays,
-          policyVersion: alert.policyVersion,
-          triggeredAt: alert.triggeredAt.toISOString(),
-        },
-      });
+    onModerationAlertsInTx: async (db, tenantId, alerts) => {
+      await outboundWebhooks.enqueueEventsInTx(
+        db,
+        tenantId,
+        alerts.map((alert) => ({
+          eventId: moderationAlertEventId(alert.id),
+          topic: MODERATION_ALERT_TOPIC_BY_KIND[alert.kind],
+          payload: {
+            alertId: alert.id,
+            kind: alert.kind,
+            reviewId: alert.reviewId,
+            revisionN: alert.revisionN,
+            subjectKind: alert.subjectKind,
+            productId: alert.productId,
+            screening: alert.screening,
+            flagChecks: alert.flagChecks,
+            submittedAt: alert.submittedAt.toISOString(),
+            dueAt: alert.dueAt.toISOString(),
+            deadlineAt: alert.deadlineAt.toISOString(),
+            decisionSlaHours: alert.decisionSlaHours,
+            deadlineDays: alert.deadlineDays,
+            policyVersion: alert.policyVersion,
+            triggeredAt: alert.triggeredAt.toISOString(),
+          },
+        })),
+      );
     },
     onReviewEvent: async (event) => {
       const eventId =

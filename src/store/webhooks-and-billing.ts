@@ -120,6 +120,30 @@ export async function lockReviewForEvent(
 }
 
 /**
+ * Batch version of `lockReviewForEvent`: locks every distinct live review in ascending `id` order
+ * (`for share of r`) and returns the set of review IDs eligible to receive events.
+ */
+export async function lockReviewsForEvents(
+  db: Db,
+  tenantId: string,
+  reviewIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueSorted = [...new Set(reviewIds)].toSorted();
+  if (uniqueSorted.length === 0) return new Set();
+  const { rows } = await db.query<{ id: string }>(
+    `select r.id from review r
+     where r.tenant_id = $1 and r.id = any($2::uuid[])
+       and r.state <> 'erased' and r.scrubbed_at is null
+       and not exists (select 1 from erasure_tombstone et
+         where et.tenant_id = r.tenant_id and et.review_id = r.id)
+     order by r.id
+     for share of r`,
+    [tenantId, uniqueSorted],
+  );
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
  * Fans one event out to every enabled endpoint subscribed to `topic`; repeats are no-ops. Each row
  * records the tenant's lifecycle generation and the review its payload is about, if any.
  */
@@ -151,6 +175,48 @@ export async function enqueueDeliveries(
       now,
       event.reviewId,
       event.lifecycleGeneration,
+    ],
+  );
+  return rowCount ?? 0;
+}
+
+/**
+ * Fans a batch of events out to every enabled endpoint subscribed to each event's topic in one
+ * statement, preserving event and endpoint order. Repeats are no-ops.
+ */
+export async function enqueueDeliveriesBatch(
+  db: Db,
+  tenantId: string,
+  events: readonly {
+    readonly eventId: string;
+    readonly topic: OutboundWebhookTopic;
+    readonly payload: Record<string, unknown>;
+    readonly reviewId: string | null;
+  }[],
+  lifecycleGeneration: string,
+  now: Date,
+): Promise<number> {
+  if (events.length === 0) return 0;
+  const { rowCount } = await db.query(
+    `insert into outbound_webhook_delivery
+     (tenant_id, endpoint_id, event_id, topic, payload_json, status, attempts, next_attempt_at,
+      created_at, review_id, lifecycle_generation)
+     select e.tenant_id, e.id, u.event_id, u.topic, u.payload_json, 'pending', 0, $6::timestamptz,
+       $6::timestamptz, u.review_id, $7::bigint
+     from unnest($2::text[], $3::text[], $4::jsonb[], $5::uuid[])
+       with ordinality as u(event_id, topic, payload_json, review_id, ord)
+     join outbound_webhook_endpoint e
+       on e.tenant_id = $1 and e.enabled and u.topic = any(e.topics)
+     order by u.ord, e.id
+     on conflict (tenant_id, endpoint_id, event_id) do nothing`,
+    [
+      tenantId,
+      events.map((e) => e.eventId),
+      events.map((e) => e.topic),
+      events.map((e) => JSON.stringify(e.payload)),
+      events.map((e) => e.reviewId),
+      now,
+      lifecycleGeneration,
     ],
   );
   return rowCount ?? 0;
