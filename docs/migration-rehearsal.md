@@ -86,6 +86,35 @@ the join to matching references and reviews reduced that count to 349. A 500-hit
 visited 706 pages. The metric counts repeated buffer accesses, including cache hits.
 The regression bound allows 20 page visits per requested ID plus one per seeded row.
 
+## Rating reconciliation in Rust and TypeScript
+
+Run `node scripts/benchmark-migration-reconciliation.ts` with Node 24 and a local
+Rust compiler supporting edition 2024. The script compiles the adjacent Rust source
+with `rustc -O` in a temporary directory and uses no network or packages. Each pair
+compares the current TypeScript function and a fresh Rust child using the same
+generated snapshots. The caller encodes tab-separated records, sends them on stdin
+and parses the JSON response. The Rust timer covers parsing, comparison and JSON
+formatting. The end-to-end child timer includes conversion and process startup.
+
+On the same machine with Node 24.22.2 and rustc 1.95.0, all 108 pairs returned
+identical reports, including missing subjects, ordering, reasons and signed counts.
+Both rejected four invalid inputs. Each size used five warmups and 31 measured
+pairs with alternating order. Timings are milliseconds at p50 / p95 / p99. For this
+sample size the last percentile is the maximum. Median child startup alone took
+4.063 ms.
+
+| Subjects per snapshot | Differences |              TypeScript |     Rust inside child |          Rust end to end |
+| --------------------: | ----------: | ----------------------: | --------------------: | -----------------------: |
+|                     7 |           0 |   0.019 / 0.069 / 0.077 | 0.005 / 0.008 / 0.010 |    4.156 / 6.035 / 8.189 |
+|                 1,000 |          61 |   0.714 / 1.529 / 2.285 | 0.388 / 0.624 / 0.701 |   5.000 / 8.297 / 10.664 |
+|                10,000 |         591 | 6.334 / 29.143 / 34.863 | 4.299 / 7.291 / 8.267 | 15.993 / 40.878 / 42.509 |
+
+Keep TypeScript for this call. The large migration above yields just seven product
+records. Even at 10,000 subjects the child process costs more than it saves. This
+experiment excludes database time, file parsing and compilation, and makes no claim
+about a persistent worker, Wasm or other import stages. No production path calls
+the benchmark.
+
 ## Release gates still open
 
 Obtain independently counted licensed exports, including Yotpo Q&A and a final
