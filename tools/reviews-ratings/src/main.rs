@@ -5,7 +5,7 @@ use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -13,7 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Stars = [i64; 5];
-type Snapshot = HashMap<String, Stars>;
+type Observations = HashMap<String, Observation>;
+
+enum Observation {
+    Source(Stars),
+    Candidate,
+    Compared(Stars),
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,71 +144,58 @@ fn read_parts(
     Some(())
 }
 
-fn snapshot(paths: &[PathBuf], digests: Option<&[String]>) -> Option<Snapshot> {
-    let mut subjects = Snapshot::new();
-    read_parts(paths, digests, |row| {
-        Some(
-            subjects.len() < 300_000 && subjects.insert(subject(&row, 3)?, counts(&row)?).is_none(),
-        )
-    })?;
-    Some(subjects)
-}
-
-fn inventory(
-    path: PathBuf,
-    digest: Option<&String>,
-    left: &Snapshot,
-    right: &Snapshot,
-) -> Option<Inventory> {
-    let mut expected = HashSet::new();
-    read_parts(&[path], digest.map(std::slice::from_ref), |row| {
-        Some(expected.len() < 300_000 && expected.insert(subject(&row, 2)?))
-    })?;
-    let subjects = expected.len();
-    let mut unexpected = Vec::new();
-    for key in left
-        .keys()
-        .chain(right.keys().filter(|k| !left.contains_key(*k)))
-    {
-        if !expected.remove(key) {
-            unexpected.push(key.clone());
+fn observe_candidate(rows: &mut Observations, key: String, counts: Stars) -> Option<()> {
+    match rows.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(Observation::Candidate);
+        }
+        Entry::Occupied(mut entry) => {
+            let Observation::Source(original) = entry.get() else {
+                return None;
+            };
+            let delta = std::array::from_fn(|i| counts[i] - original[i]);
+            entry.insert(Observation::Compared(delta));
         }
     }
-    let mut missing_from_both: Vec<_> = expected.into_iter().collect();
-    missing_from_both.sort_unstable();
-    unexpected.sort_unstable();
-    Some(Inventory {
-        subjects,
-        missing_from_both,
-        unexpected,
-    })
+    Some(())
 }
 
-fn compare(left: Snapshot, mut right: Snapshot, inventory: Option<Inventory>) -> Report {
-    let before = left.len();
+fn compare(
+    rows: Observations,
+    mut expected: Option<HashSet<String>>,
+    receipt_sha256: Option<String>,
+) -> Report {
+    let subjects = rows.len();
     let mut differences = Vec::new();
-    for (subject, a) in left {
-        match right.remove(&subject) {
-            Some(b) if a == b => {}
-            Some(b) => differences.push(Difference {
-                subject,
-                reason: "rating_delta",
-                by_star: Some(std::array::from_fn(|i| b[i] - a[i])),
-            }),
-            None => differences.push(Difference {
-                subject,
-                reason: "missing_in_candidate",
-                by_star: None,
-            }),
+    let mut unexpected = Vec::new();
+    let inventory_count = expected.as_ref().map_or(0, HashSet::len);
+    for (subject, state) in rows {
+        if expected.as_mut().is_some_and(|keys| !keys.remove(&subject)) {
+            unexpected.push(subject.clone());
         }
+        let (reason, by_star) = match state {
+            Observation::Source(_) => ("missing_in_candidate", None),
+            Observation::Candidate => ("only_in_candidate", None),
+            Observation::Compared([0, 0, 0, 0, 0]) => continue,
+            Observation::Compared(delta) => ("rating_delta", Some(delta)),
+        };
+        differences.push(Difference {
+            subject,
+            reason,
+            by_star,
+        });
     }
-    let subjects = before + right.len();
-    differences.extend(right.into_keys().map(|subject| Difference {
-        subject,
-        reason: "only_in_candidate",
-        by_star: None,
-    }));
     differences.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
+    let inventory = expected.map(|missing| {
+        let mut missing_from_both: Vec<_> = missing.into_iter().collect();
+        missing_from_both.sort_unstable();
+        unexpected.sort_unstable();
+        Inventory {
+            subjects: inventory_count,
+            missing_from_both,
+            unexpected,
+        }
+    });
     let matched = differences.is_empty()
         && inventory
             .as_ref()
@@ -212,7 +205,7 @@ fn compare(left: Snapshot, mut right: Snapshot, inventory: Option<Inventory>) ->
         subjects,
         differences,
         inventory,
-        receipt_sha256: None,
+        receipt_sha256,
     }
 }
 
@@ -242,22 +235,45 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
-    let left = snapshot(&source, approval.as_ref().map(|r| r.source.as_slice()))?;
-    let right = snapshot(
+    let mut rows = Observations::new();
+    read_parts(
+        &source,
+        approval.as_ref().map(|r| r.source.as_slice()),
+        |row| {
+            Some(
+                rows.len() < 300_000
+                    && rows
+                        .insert(subject(&row, 3)?, Observation::Source(counts(&row)?))
+                        .is_none(),
+            )
+        },
+    )?;
+    let mut candidates = 0;
+    read_parts(
         &candidate,
         approval.as_ref().map(|r| r.candidate.as_slice()),
+        |row| {
+            candidates += 1;
+            Some(
+                candidates <= 300_000
+                    && observe_candidate(&mut rows, subject(&row, 3)?, counts(&row)?).is_some(),
+            )
+        },
     )?;
-    let check = match catalog {
-        Some(path) => Some(inventory(
-            path,
-            approval.as_ref().map(|r| &r.inventory),
-            &left,
-            &right,
-        )?),
-        None => None,
+    let inventory = if let Some(path) = catalog {
+        let mut keys = HashSet::new();
+        read_parts(
+            &[path],
+            approval
+                .as_ref()
+                .map(|r| std::slice::from_ref(&r.inventory)),
+            |row| Some(keys.len() < 300_000 && keys.insert(subject(&row, 2)?)),
+        )?;
+        Some(keys)
+    } else {
+        None
     };
-    let mut report = compare(left, right, check);
-    report.receipt_sha256 = pin;
+    let report = compare(rows, inventory, pin);
     // Unix stdout treats a bad descriptor as a successful write. Use a
     // checked duplicate so a read-only destination fails the comparison.
     #[cfg(unix)]
@@ -334,15 +350,15 @@ mod tests {
 
     #[test]
     fn reports_each_bucket_even_when_totals_and_mean_agree() {
-        let left = Snapshot::from([
-            ("product/one".into(), [0, 2, 0, 2, 0]),
-            ("store/site".into(), [0; 5]),
+        let mut rows = Observations::from([
+            ("product/one".into(), Observation::Source([0, 2, 0, 2, 0])),
+            ("store/site".into(), Observation::Source([0; 5])),
         ]);
-        let right = Snapshot::from([
-            ("product/one".into(), [1, 0, 2, 0, 1]),
-            ("group/one".into(), [0; 5]),
-        ]);
-        let report = serde_json::to_value(compare(left, right, None)).unwrap();
+        observe_candidate(&mut rows, "product/one".into(), [1, 0, 2, 0, 1]).unwrap();
+        observe_candidate(&mut rows, "group/one".into(), [0; 5]).unwrap();
+        assert!(observe_candidate(&mut rows, "group/one".into(), [0; 5]).is_none());
+        assert!(observe_candidate(&mut rows, "product/one".into(), [1, 0, 2, 0, 1]).is_none());
+        let report = serde_json::to_value(compare(rows, None, None)).unwrap();
         assert_eq!(
             report,
             json!({"matched":false,"subjects":3,"differences":[

@@ -313,3 +313,29 @@ it("requires a bounded complete rating receipt even with a matching approval dig
   writeFileSync(manifest, JSON.stringify(receipt).padEnd(16385, " "));
   compare(args.with(6, fingerprint(manifest)), 2);
 });
+
+it("retains every one-sided subject and detects duplicates after a match", () => {
+  const candidateOnly = { ...row, id: "new" };
+  const unchanged = { ...row, id: "kept" };
+  const changed = { ...row, stars: [0, 1, 0, 1, 0] };
+  const left = file("mixed-source", [unchanged, row, group]);
+  const right = file("mixed-target", [candidateOnly, changed, unchanged]);
+  const inventory = file("mixed-inventory", [...list, { scope: "product", id: "absent" }]);
+  expect(compare([left, right, "--inventory", inventory], 1)).toEqual({
+    matched: false,
+    subjects: 4,
+    differences: [
+      { subject: "group/42", reason: "missing_in_candidate", byStar: null },
+      { subject: "product/42", reason: "rating_delta", byStar: [-1, 1, -1, 1, 0] },
+      { subject: "product/new", reason: "only_in_candidate", byStar: null },
+    ],
+    inventory: {
+      subjects: 3,
+      missingFromBoth: ["product/absent"],
+      unexpected: ["product/kept", "product/new"],
+    },
+  });
+  for (const twice of [unchanged, changed, candidateOnly]) {
+    compare([left, right, "--inventory", inventory, "--candidate-part", file("again", [twice])], 2);
+  }
+});
