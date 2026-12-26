@@ -23,8 +23,7 @@ import {
   useStoreTime,
 } from "../ui.tsx";
 import { AttributionCard } from "./AttributionCard.tsx";
-import { changeText, stars } from "./analytics/words.ts";
-import { analyticsKey, REQUESTS_HELD_BACK } from "./AnalyticsView.tsx";
+import { changeText, stars, analyticsKey, REQUESTS_HELD_BACK } from "./analytics/words.ts";
 import { DecidedList } from "./reviews/DecidedTab.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 

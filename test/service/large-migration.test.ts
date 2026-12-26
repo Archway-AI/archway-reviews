@@ -72,6 +72,16 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1")(
         [id],
       );
       expect(new Map(actual.rows.map((x) => [x.key, x.n]))).toEqual(expected);
+
+      // Reconcile the merchant-facing output as well as the raw publication state.
+      const snapshot = await w.core.exportReviewRatings(id, { state: "published" });
+      expect(snapshot).toHaveLength(7);
+      const exported = new Map<string, number>();
+      for (const row of snapshot!) {
+        expect(row.scope).toBe("product");
+        row.stars.forEach((n, i) => exported.set([row.id, i + 1].join("/"), n));
+      }
+      expect(exported).toEqual(expected);
     } finally {
       await w.close();
     }

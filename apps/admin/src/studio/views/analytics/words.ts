@@ -5,6 +5,11 @@ import type {
 } from "../../../../../../src/domain/analytics.ts";
 import type { Column } from "./charts.tsx";
 
+export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
+
+/** In shadow mode a request counts as sent, but no customer gets it. */
+export const REQUESTS_HELD_BACK = "Shadow mode holds requests back";
+
 export const RANGE_OPTIONS = [
   { value: "30d", label: "Last 30 days" },
   { value: "90d", label: "Last 90 days" },

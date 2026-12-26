@@ -32,7 +32,6 @@ import {
 import type { ImportReport } from "../../../../../src/service/importers.ts";
 import type { SyndicationChannelStatus } from "../../../../../src/service/syndication-feed.ts";
 import type {
-  SyndicationDeliveryStatus,
   SyndicationDeliveryView,
   SyndicationTargetView,
 } from "../../../../../src/service/retail-syndication-delivery.ts";
@@ -46,6 +45,7 @@ import {
 } from "../../client.ts";
 import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import { syndicationStatusBadge } from "./syndication-status.ts";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import {
   CopyField,
@@ -137,16 +137,6 @@ function partnerLabel(partner: RetailSyndicationPartner): string {
 
 function scopeLabel(scope: ProductGroupScope): string {
   return SCOPE_OPTIONS.find((option) => option.value === scope)?.label ?? scope;
-}
-
-export function syndicationStatusBadge(status: SyndicationDeliveryStatus): {
-  readonly tone: "ok" | "warn" | "err" | "neutral";
-  readonly label: string;
-} {
-  if (status === "delivered") return { tone: "ok", label: "Delivered" };
-  if (status === "failed") return { tone: "warn", label: "Failed, will retry" };
-  if (status === "dead_letter") return { tone: "err", label: "Failed, gave up" };
-  return { tone: "neutral", label: "Queued" };
 }
 
 export function feedPublicUrl(publicApiUrl: string | null, rotation: FeedTokenRotation): string {

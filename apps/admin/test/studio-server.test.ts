@@ -43,8 +43,13 @@ import {
   allAppsHref,
   type StudioViews,
 } from "../src/studio/StudioApp.tsx";
-import { STUDIO_VIEWS } from "../src/studio/views.ts";
+import { STUDIO_VIEWS as browserViews, viewLoaders } from "../src/studio/views.ts";
+
 import { billingReturnUrl } from "../src/studio/views/settings/BillingPanel.tsx";
+
+// Static markup cannot suspend. Resolve the same modules that the browser loads on demand.
+const STUDIO_VIEWS: Record<StudioRouteId, ComponentType> = { ...browserViews };
+for (const id of STUDIO_ROUTE_IDS) STUDIO_VIEWS[id] = await viewLoaders[id]();
 
 const APP_BRIDGE_HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvZmllbGR3b3Jr";
 const SHOP = "fieldworkgoods.myshopify.com";

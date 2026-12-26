@@ -9,7 +9,7 @@ import type {
 } from "../../client.ts";
 import { describeError, type ErrorCopy, useResource, useStudio } from "../runtime.tsx";
 import { Empty, Mono, Page, PageHeader, TechnicalDetails, useStoreTime } from "../ui.tsx";
-import { syndicationStatusBadge } from "./CatalogView.tsx";
+import { syndicationStatusBadge } from "./syndication-status.ts";
 import { describeImport } from "./importing/ImportResult.tsx";
 import { joinImportParts } from "./importing/parts.ts";
 import { moderationAlertsKey } from "./reviews/QueueTab.tsx";

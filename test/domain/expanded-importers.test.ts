@@ -350,6 +350,25 @@ describe("a status or reply setting that is not clear", () => {
     expect(parse(`${header}\nGood,5,,published\n`)[0]?.sourceStatus).toBe("published");
   });
 
+  it.each([
+    ["Judge.me", parseJudgemeCsv, "body,rating,status,curated"],
+    ["Yotpo", parseYotpoCsv, "review_content,review_score,review_status,status"],
+  ])(
+    "keeps a stronger %s restriction even if a timed status comes first",
+    (_app, parse, header) => {
+      for (const pair of [
+        "pending,hidden",
+        "spam,pending",
+        "not-yet,unknown",
+        "unknown,in_review",
+      ]) {
+        expect(parse(`${header}\nGood,5,${pair}\n`)[0]?.sourceStatus).toBe("hidden");
+      }
+      expect(parse(`${header}\nGood,5,pending,rejected\n`)[0]?.sourceStatus).toBe("rejected");
+      expect(parse(`${header}\nGood,5,pending,\n`)[0]?.sourceStatus).toBe("pending");
+    },
+  );
+
   it("reads Okendo's reply setting with spaces in its name too", () => {
     const csv = "body,rating,reply,Reply Is Public\nGood,5,For the team,false\n";
     expect(parseOkendoCsv(csv)[0]?.replyIsPublic).toBe(false);

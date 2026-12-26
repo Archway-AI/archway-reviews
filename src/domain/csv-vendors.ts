@@ -90,12 +90,22 @@ export function statusValue(
   record: Readonly<Record<string, string | undefined>>,
   ...columns: readonly string[]
 ): string | undefined {
-  const heldBack = columns.find(
-    (column) => record[column] && normalizeStatus(record[column]) !== "published",
-  );
-  return heldBack ? record[heldBack] : columnValue(record, ...columns);
+  // A timed pending state must never outrank a stronger hold in another column.
+  let pending: string | undefined;
+  let unknown: string | undefined;
+  for (const column of columns) {
+    const value = record[column];
+    if (!value) continue;
+    const status = normalizeStatus(value);
+    if (status === "published") continue;
+    if (status !== "pending") return value;
+    if (EXPLICIT_PENDING.test(value)) pending ??= value;
+    else unknown ??= value;
+  }
+  return unknown ?? pending ?? columnValue(record, ...columns);
 }
 
+const EXPLICIT_PENDING = /^(?:pending|not-yet|in_review)$/i;
 const HIDDEN_STATUSES = new Set(["hidden", "spam", "flagged", "unpublished", "deleted", "removed"]);
 
 /**
@@ -276,7 +286,7 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
     const hasPublishedFlag = row.source === "import_yotpo" && !!record.published;
     const visibilityUnconfirmed =
       (!status && !hasPublishedFlag) ||
-      (row.sourceStatus === "pending" && !/^(?:pending|not-yet|in_review)$/i.test(status ?? ""));
+      (row.sourceStatus === "pending" && !EXPLICIT_PENDING.test(status ?? ""));
     const productConflict =
       (row.source === "import_yotpo" &&
         /^product[ _]review$/i.test(record.review_type ?? "") &&

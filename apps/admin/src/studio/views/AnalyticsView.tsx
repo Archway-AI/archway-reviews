@@ -19,6 +19,8 @@ import {
 } from "../ui.tsx";
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
 import {
+  analyticsKey,
+  REQUESTS_HELD_BACK,
   averageText,
   changeText,
   percent,
@@ -28,11 +30,6 @@ import {
 } from "./analytics/words.ts";
 import { productLabel } from "./reviews/product.ts";
 import { SOURCE_LABELS } from "./reviews/sources.ts";
-
-export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
-
-/** In shadow mode a request counts as sent, but no customer gets it. */
-export const REQUESTS_HELD_BACK = "Shadow mode holds requests back";
 
 export function AnalyticsCards(props: {
   readonly data: ReviewAnalytics;
