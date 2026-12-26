@@ -1,6 +1,6 @@
-# Compare successive Yotpo exports before cutover
+# Compare successive review exports before cutover
 
-Use the [local comparison](../scripts/compare-yotpo-exports.ts) on two review CSV exports from the same account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
+Use the [local comparison](../scripts/compare-review-exports.ts) on two review CSV exports from the same vendor, account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
 
 ## Collect evidence
 
@@ -8,6 +8,7 @@ Record the vendor's export bounds in UTC, the independent count of nonblank data
 
 ```json
 {
+  "vendor": "yotpo",
   "store": "synthetic-store",
   "host": "shopify",
   "account": "synthetic-account",
@@ -18,13 +19,25 @@ Record the vendor's export bounds in UTC, the independent count of nonblank data
 }
 ```
 
-Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable Review IDs, a Review Content or body column, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Receipts are limited to 4 KiB each. Compare like-for-like filters. A shorter second window may omit old records by design.
+Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Receipts are limited to 4 KiB each. Compare like-for-like filters. A shorter second window may omit old records by design.
 
 Run with Node 24 from the repository root.
 
 ```sh
-node scripts/compare-yotpo-exports.ts first.json first.csv final.json final.csv
+node scripts/compare-review-exports.ts first.json first.csv final.json final.csv
 ```
+
+Both receipts must declare the same vendor. Choose the export shape that matches the [importer](../src/domain/csv-vendors.ts).
+
+| Vendor field | Review identity | Review text            | Visibility columns                  |
+| ------------ | --------------- | ---------------------- | ----------------------------------- |
+| `yotpo`      | Review ID       | Review Content or body | Review Status, status and Published |
+| `judgeme`    | id              | body                   | status and curated                  |
+| `okendo`     | reviewId or id  | body                   | status                              |
+
+Check conflicting ID columns before running. The old `node scripts/compare-yotpo-exports.ts` accepts Yotpo receipts with or without a vendor field. Keep it for historical Yotpo runs only. A declared vendor selects a parser. Shared columns cannot prove file provenance. Do not infer that missing IDs are deletions, or that detecting a change to an attribute, answer, private reply or video URL imports it. The comparison counts a change in any trimmed field without printing that field or carrying it into Archway.
+
+The first and last files must each fit the limits. For split exports, check segment boundaries separately. A row repeated in one input is ambiguous even when it carries the same text. Resolve it at the source. Check identically named products against the mapping before reconciling star counts.
 
 ## Interpret the report
 
@@ -40,7 +53,7 @@ Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), inclu
 
 ```sh
 unset TEST_DATABASE_URL
-REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts
+REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts test/domain/vendor-overlap.test.ts
 pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts
 ```
 
