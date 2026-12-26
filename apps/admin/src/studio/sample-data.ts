@@ -1192,6 +1192,7 @@ function seedQuestions(state: State, now: Date): void {
       body: "Can the walnut tray be washed in the dishwasher?",
       state: "pending",
       ageHours: 30,
+      answer: "Please wash the tray by hand and dry it right away.",
     },
     {
       id: "qa-3",
@@ -1244,7 +1245,7 @@ function seedQuestions(state: State, now: Date): void {
                 authorKind: "merchant" as const,
                 authorDisplayName: "Fieldwork Goods",
                 body: row.answer,
-                state: "published" as const,
+                state: published ? ("published" as const) : ("hidden" as const),
                 createdAt: new Date(submittedAt.getTime() + 4 * HOUR_MS),
               },
             ]),
@@ -2403,6 +2404,8 @@ function updateAnswer(
     const current = entry.answers[index];
     if (current === undefined) continue;
     if (current.state === "erased") fail(404, "not_found");
+    if (patch.state === "published" && entry.question.state !== "published")
+      fail(409, "illegal_transition", { reason: "question_not_published" });
     let body = current.body;
     if (patch.body !== undefined) {
       if (current.authorKind !== "merchant")

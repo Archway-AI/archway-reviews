@@ -12,17 +12,26 @@ export async function qaImportGeneration(
   host: string,
   shopKey: string,
   apply: boolean,
+  authorHashes: string[],
 ) {
-  const { rows } = await db.query<{ generation: string; available: boolean }>(
-    `select lifecycle_generation as generation,
+  // Standalone Q&A erasure scrubs the identity. Invalidate older previews even
+  // then. Full customer erasure also prevents a fresh preview under a new ID.
+  const { rows } = await db.query<{ generation: string; available: boolean; erased: boolean }>(
+    `select lifecycle_generation::text || ':' || (
+         select count(*) from product_question where tenant_id=$1 and state='erased'
+       )::text as generation,
+       exists(select 1 from suppression where tenant_id=$1 and erasure_locked
+         and email_hmac=any($5::text[])) as erased,
        case when $4 then pg_try_advisory_xact_lock(hashtextextended('reviews.yotpo_qa:' || id::text, 0))
-         else true end as available
+         else pg_try_advisory_xact_lock_shared(hashtextextended('reviews.yotpo_qa:' || id::text, 0))
+       end as available
      from tenant where id=$1 and host=$2 and shop_key=$3`,
-    [tenant, host, shopKey, apply],
+    [tenant, host, shopKey, apply, authorHashes],
   );
   if (!rows[0]) throw new ReviewError("not_found");
   if (!rows[0].available)
     throw new ReviewError("command_conflict", { reason: "import_in_progress" });
+  if (rows[0].erased) throw new ReviewError("command_conflict", { reason: "customer_erased" });
   return rows[0].generation;
 }
 

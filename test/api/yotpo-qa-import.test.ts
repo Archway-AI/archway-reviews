@@ -48,7 +48,10 @@ describe("Yotpo historical Q&A, separate from CSV reviews", () => {
   let qa: ReturnType<typeof createQaAndAiService>;
   let auth: AdminAuthContext | null;
   const events: string[] = [];
-  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const keyring = derivedKeyring(
+    { k1: new Uint8Array(32).fill(7), retired: new Uint8Array(32).fill(5) },
+    "k1",
+  );
   beforeAll(async () => {
     w = await createWorld();
     pool = await reviewsAppPool(w.pool);
@@ -123,12 +126,29 @@ describe("Yotpo historical Q&A, separate from CSV reviews", () => {
         answers: [{ state: "hidden", authorKind: "merchant", body: "Yes, up to 15 inches." }],
       });
       expect(await qa.listPublishedQa(id, batch.productId)).toEqual([]);
+      const answer = question!.answers[0]!;
+      await expect(
+        qa.updateAnswer(id, answer.id, { state: "published" }, moderator),
+      ).rejects.toMatchObject({
+        code: "illegal_transition",
+        detail: { reason: "question_not_published" },
+      });
       expect(events).toEqual([]);
       await qa.moderateQuestion(id, question!.id, "published", lead);
       expect(await qa.listPublishedQa(id, batch.productId)).toMatchObject([{ answers: [] }]);
+      await qa.updateAnswer(id, answer.id, { state: "published" }, moderator);
+      expect(await qa.listPublishedQa(id, batch.productId)).toMatchObject([
+        { answers: [{ body: answer.body }] },
+      ]);
+      expect(events).toEqual(["question.published", "answer.published"]);
       expect((await post(batch, key)).data.unchanged).toBe(1);
       expect((await admin())[0]!.state).toBe("published");
+      const unseen = source(host, batch.shopKey);
+      unseen.questions[0]!.id = "4321";
+      unseen.questions[0]!.answers[0]!.id = "7654";
+      const oldPlan = await previewHash(unseen);
       await qa.eraseQaForEmail(id, "asker@example.org");
+      expect((await post(unseen, oldPlan)).status).toBe(409);
       expect((await post(batch, key)).status).toBe(409);
       expect(await admin()).toHaveLength(0);
       expect(await qa.listPublishedQa(id, batch.productId)).toEqual([]);
@@ -141,6 +161,52 @@ describe("Yotpo historical Q&A, separate from CSV reviews", () => {
       ]);
     },
   );
+
+  it.each(["k1", "retired"])(
+    "refuses a new source ID after customer erasure under %s",
+    async (key) => {
+      const batch = source("shopify", key + "-removed-qa.example.org");
+      const { id } = await w.tenant(batch.shopKey);
+      auth = { tenantId: id, actor: lead };
+      const before = await previewHash(batch);
+      const digest = emailHmac(keyring, id, "ASKER@example.org", key);
+      await w.pool.query(
+        `insert into suppression(tenant_id, email_hmac, email_key_id, reason, at, erasure_locked)
+      values ($1,$2,$3,'host_consent',now(),true)`,
+        [id, digest.hmac, key],
+      );
+      expect((await post(batch, before)).status).toBe(409);
+      expect((await post(batch)).status).toBe(409);
+      expect(await qa.listAdminQuestions(id, { state: "all", limit: 10, offset: 0 }, lead)).toEqual(
+        [],
+      );
+      const other = await w.tenant(key + "-other-qa.example.org");
+      auth = { tenantId: other.id, actor: lead };
+      expect((await post(source("shopify", key + "-other-qa.example.org"))).status).toBe(200);
+    },
+  );
+
+  it("previews a consistent set of questions and answers, or reports a competing writer", async () => {
+    const batch = source("shopify", "writing-qa.example.org");
+    const { id } = await w.tenant(batch.shopKey);
+    auth = { tenantId: id, actor: lead };
+    const writer = await w.pool.connect();
+    try {
+      await writer.query("begin");
+      await writer.query(
+        "select pg_advisory_xact_lock(hashtextextended('reviews.yotpo_qa:' || $1::uuid::text,0))",
+        [id],
+      );
+      expect(await post(batch)).toMatchObject({
+        status: 409,
+        data: { detail: { reason: "import_in_progress" } },
+      });
+    } finally {
+      await writer.query("rollback");
+      writer.release();
+    }
+    expect((await post(batch)).data.wouldCreate).toBe(1);
+  });
 
   it("rejects unauthenticated, non-lead, expired and cross-store transfers", async () => {
     const batch = source("shopify", "lead-qa.example.org");

@@ -439,6 +439,7 @@ export function createQaAndAiService({
       }
       const { before, updated } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
+        if (patch.state === "published") await store.lockPublishedParent(db, tenant, id);
         const current = await store.lockAnswer(db, tenant, id);
         if (current.state === "erased") throw new ReviewError("not_found");
         let body: string | undefined;

@@ -177,6 +177,19 @@ export const MAX_ADMIN_ANSWERS_PER_QUESTION = 5;
 const answerFields = `id, question_id as "questionId", author_kind as "authorKind",
  author_display_name as "authorDisplayName", body, state, created_at as "createdAt"`;
 
+/** Hold the parent's publication state through the answer decision, in erasure lock order. */
+export async function lockPublishedParent(db: Db, tenant: string, id: string) {
+  const { rows } = await db.query<{ state: string }>(
+    `select q.state from product_question q join product_answer a
+       on a.tenant_id=q.tenant_id and a.question_id=q.id
+     where q.tenant_id=$1 and a.id=$2 and a.state <> 'erased' for share of q`,
+    [tenant, id],
+  );
+  if (!rows[0] || rows[0].state === "erased") throw new ReviewError("not_found");
+  if (rows[0].state !== "published")
+    throw new ReviewError("illegal_transition", { reason: "question_not_published" });
+}
+
 export async function lockAnswer(db: Db, tenant: string, id: string) {
   const { rows } = await db.query<AdminAnswer>(
     `select ${answerFields} from product_answer where tenant_id = $1 and id = $2 for update`,

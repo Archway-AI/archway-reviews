@@ -84,6 +84,8 @@ const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_BODY_BYTES = 12 * 1024 * 1024;
 /** These carry a file, or a large part of one. */
 const IMPORT_PATHS = new Set([
+  "/v1/admin/qa/imports/yotpo/preview",
+  "/v1/admin/qa/imports/yotpo/apply",
   "/v1/admin/imports/preview",
   "/v1/admin/imports",
   "/v1/admin/imports/pictures",

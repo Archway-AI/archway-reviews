@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
+import { emailHmac, emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { parseYotpoQa } from "../domain/yotpo-qa.ts";
@@ -40,11 +40,21 @@ export async function importYotpoQa(
     ...question,
     email: emailHmac(keyring, tenant, authorEmail),
   }));
+  const authorHashes = questions.map(({ authorEmail }) =>
+    emailHmacsForAllKeys(keyring, tenant, authorEmail).map((e) => e.hmac),
+  );
   const apply = command.mode === "apply";
   return withTenantTransaction(pool, tenant, async (db) => {
     await assertTenantActive(db, tenant);
     await lockTenantRedactionGateShared(db, tenant);
-    const generation = await qaImportGeneration(db, tenant, host, shopKey, apply);
+    const generation = await qaImportGeneration(
+      db,
+      tenant,
+      host,
+      shopKey,
+      apply,
+      authorHashes.flat(),
+    );
     // Bind the approved input, not the count of new records. A retry after a lost
     // acknowledgement sees the same plan, even though the inserts are now replays.
     const planHash = createHmac(
@@ -81,10 +91,8 @@ export async function importYotpoQa(
         existing.product === productId &&
         existing.mapping === mapping &&
         matches(q, existing) &&
-        (existing.hash === q.email.hmac ||
-          emailHmacsForKeys(keyring, tenant, questions[i]!.authorEmail, keyring.keyIds()).some(
-            (e) => e.hmac === existing.hash,
-          )) &&
+        existing.hash !== null &&
+        authorHashes[i]!.includes(existing.hash) &&
         (saved.answerCounts.get(existing.id) ?? 0) === q.answers.length &&
         q.answers.every((a) => {
           const previous = saved.answers.get(a.id);

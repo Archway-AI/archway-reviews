@@ -8,7 +8,7 @@ import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
-import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, lead, reviewInput } from "../support/world.ts";
 
@@ -57,6 +57,65 @@ function adminHeaders(
 }
 
 describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A wiring", () => {
+  it("accepts a signed multilingual Yotpo Q&A batch over 1 MiB through both HTTP routes", async () => {
+    const w = await createWorld();
+    const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock);
+    const http = createNodeReviewsServer({ ...deps, host: "127.0.0.1", port: 0 });
+    try {
+      const shopKey = "threads.myshopify.com";
+      const tenant = await deps.core.createTenant({ host: "shopify", shopKey });
+      await deps.billing.recordSubscriptionUpdate(tenant.id, {
+        planTier: "enterprise",
+        status: "active",
+      });
+      const { port } = await http.start();
+      const batch = {
+        host: "shopify",
+        shopKey,
+        account: "migration",
+        productId: "bottle",
+        sourceProductId: "sku-bottle",
+        questionCount: 50,
+        answerCount: 250,
+        questions: Array.from({ length: 50 }, (_, i) => ({
+          id: String(i + 1),
+          authorEmail: "buyer@example.org",
+          visibility: "public",
+          createdAt: "2025-03-02T01:00:00.000Z",
+          body: "可以用它来泡茶吗？",
+          answers: Array.from({ length: 5 }, (_, j) => ({
+            id: String(i * 5 + j + 1),
+            visibility: "public",
+            authorKind: "merchant",
+            createdAt: "2025-03-02T02:00:00.000Z",
+            body: "茶".repeat(1560),
+          })),
+        })),
+      };
+      const post = async (mode: string, planHash?: string) => {
+        const path = "/v1/admin/qa/imports/yotpo/" + mode;
+        const body = JSON.stringify({ batch, planHash });
+        expect(Buffer.byteLength(body)).toBeGreaterThan(1024 * 1024);
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: "POST",
+          headers: adminHeaders("POST", path, tenant.id, w.clock.now().getTime(), body),
+          body,
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      const preview = await post("preview");
+      expect(preview).toMatchObject({ wouldCreate: 50, inserted: 0, planHash: expect.any(String) });
+      expect(await post("apply", preview.planHash)).toMatchObject({
+        inserted: 50,
+        answersInserted: 250,
+      });
+    } finally {
+      await http.close();
+      await w.close();
+    }
+  });
+
   it("routes bare-hostname Shopify session tokens, checkout_token orders/create attribution, expanded imports, Q&A, attributes, AI and GDPR Q&A erasure", async () => {
     const w = await createWorld();
     try {
