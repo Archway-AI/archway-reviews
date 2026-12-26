@@ -6,6 +6,7 @@ import { reconcileReviewLedger } from "../../scripts/reconcile-review-ledger.ts"
 import type { LedgerScope } from "../../scripts/review-ledger-source.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
@@ -16,6 +17,11 @@ const headers = {
     "Review ID,Product ID,Review Score,Review Content,Review Status,Review Creation Date,Reviewer Display Name",
   judgeme: "id,product_id,rating,body,curated,review_date,reviewer_name",
   okendo: "reviewId,productId,rating,body,status,dateCreated,name",
+};
+const replyHeaders = {
+  yotpo: ",Comment Content,Comment Public,Comment Date",
+  judgeme: ",reply,reply_is_public,reply_date",
+  okendo: ",reply,replyIsPublic,replyDateCreated",
 };
 const vendors = ["yotpo", "judgeme", "okendo"] as const;
 const cases = vendors.flatMap((vendor) =>
@@ -50,13 +56,16 @@ async function fixture(
   host: LedgerScope["host"],
   first: string[],
   last: string[],
-  bom = false,
+  { bom, replies }: { bom?: boolean; replies?: boolean } = {},
 ) {
   const store = "private-store-" + ++n;
   const { id } = await core.createTenant({ host, shopKey: store });
   const scope = { vendor, host, store, account: "private-vendor-account" };
   function file(rows: string[], later: boolean) {
-    const csv = Buffer.from((bom ? "\uFEFF" : "") + [headers[vendor], ...rows].join("\n"));
+    const csv = Buffer.from(
+      (bom ? "\uFEFF" : "") +
+        [headers[vendor] + (replies ? replyHeaders[vendor] : ""), ...rows].join("\n"),
+    );
     const info = {
       ...scope,
       rows: rows.length,
@@ -169,6 +178,153 @@ it.each(cases)(
       expect(output).not.toContain(value);
   },
 );
+
+const withReply = (id: string, reply: string, shown: string, status = "published") =>
+  [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
+
+it.each(cases)(
+  "checks the imported reply on $vendor / $host without disclosing private text or repairing it",
+  async ({ vendor, host }) => {
+    const rows = [
+      withReply("open", "  Thanks kindly  ", "yes"),
+      withReply("closed", "Private answer", "no"),
+    ];
+    const { a, b, pin, id, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      replies: true,
+    });
+    await receive(a);
+    await receive(b);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    expect((await read()).needsReview).toBe(false);
+    const pages = createPublicReads(pool);
+    const visible = async () =>
+      (await pages.productPage(id, "17", {})).reviews
+        .flatMap((r) => r.replies.map((x) => x.body))
+        .toSorted();
+    expect(await visible()).toEqual(["Thanks kindly"]);
+    await world.pool.query(
+      `update reply set body=case when shown_on_site then 'Replaced answer' else body end,
+         posted_at=posted_at + interval '1 second', shown_on_site=true where tenant_id=$1`,
+      [id],
+    );
+    const report = await read();
+    expect(report.needsReview).toBe(true);
+    expect(report.snapshot).toMatchObject({
+      linked: 2,
+      matchedFields: 0,
+      sourceReplies: 2,
+      importedReplies: 2,
+      replyContentDifferences: 1,
+      replyTimestampDifferences: 2,
+      replyPermissionDifferences: 1,
+      replyExposureDifferences: 2,
+    });
+    expect(await read()).toEqual(report);
+    expect(await visible()).toEqual(["Private answer", "Replaced answer"]);
+    for (const value of [
+      "Private answer",
+      "Thanks kindly",
+      "Replaced answer",
+      sha("Private answer"),
+      id,
+    ])
+      expect(JSON.stringify(report)).not.toContain(value);
+  },
+);
+
+it.each(vendors)(
+  "checks a %s permission withdrawal separately from a held review",
+  async (vendor) => {
+    const first = [withReply("withdraw", "Answer", "yes"), withReply("on-hold", "Other", "yes")];
+    const last = [
+      withReply("withdraw", "Answer", "no"),
+      withReply("on-hold", "Other", "yes", "hidden"),
+    ];
+    const { a, b, pin, id, receive } = await fixture(vendor, "commerce", first, last, {
+      replies: true,
+    });
+    await receive(a);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    expect((await read()).snapshot).toMatchObject({
+      replyPermissionDifferences: 1,
+      replyExposureDifferences: 2,
+    });
+    await receive(b);
+    expect((await read()).snapshot).toMatchObject({
+      replyPermissionDifferences: 0,
+      replyExposureDifferences: 1,
+      visibilityDifferences: 1,
+    });
+    const page = await createPublicReads(pool).productPage(id, "17", {});
+    expect(page.reviews.flatMap((x) => x.replies.map((r) => r.body))).toEqual(["Other"]);
+  },
+);
+
+it("checks stored permission on a held review while excluding erased replies", async () => {
+  const rows = [withReply("held", "Hidden", "?", "hidden"), withReply("erase", "Erased", "yes")];
+  const { a, b, pin, receive, id } = await fixture("okendo", "commerce", rows, rows.toReversed(), {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  const erased = await world.pool.query(
+    "select review_id from review_external_ref where tenant_id=$1 and source_id='erase'",
+    [id],
+  );
+  await core.eraseReview(id, erased.rows[0].review_id);
+  await world.pool.query(
+    "update reply set shown_on_site=true where tenant_id=$1 and body='Hidden'",
+    [id],
+  );
+  const report = await reconcileReviewLedger(pool, pin, a, b);
+  expect(report.snapshot).toMatchObject({
+    linked: 1,
+    erased: 1,
+    sourceReplies: 1,
+    importedReplies: 1,
+    replyPermissionDifferences: 1,
+    replyExposureDifferences: 0,
+  });
+});
+
+it("keeps local, duplicate, removed, and emailed replies separate from intact imports", async () => {
+  const rows = ["staff", "multiple", "gone", "mail", "unknown"].map((k) =>
+    withReply(k, k, k === "unknown" ? "?" : "yes"),
+  );
+  const next = rows
+    .toReversed()
+    .map((r) => (r.startsWith("gone,") ? withReply("gone", "", "") : r));
+  const { a, b, pin, receive, id } = await fixture("yotpo", "shopify", rows, next, {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  await world.pool.query(
+    `update reply set author_id='operator' where tenant_id=$1 and body='staff'`,
+    [id],
+  );
+  await world.pool.query(
+    `insert into reply(tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at)
+      select tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at from reply where tenant_id=$1 and body='multiple'`,
+    [id],
+  );
+  await world.pool.query(`update reply set emailed=true where tenant_id=$1 and body='mail'`, [id]);
+  const result = await reconcileReviewLedger(pool, pin, a, b);
+  expect(result).toMatchObject({
+    needsReview: true,
+    source: { unresolvedRows: 2 },
+    snapshot: {
+      matchedFields: 1,
+      sourceReplies: 4,
+      importedReplies: 4,
+      missingReplies: 1,
+      multipleReplies: 1,
+      unexpectedReplies: 1,
+      emailedReplies: 1,
+      replyExposureDifferences: 3,
+    },
+  });
+});
 
 it("requires independently pinned files, comparison, tenant, account, host, lifecycle and application role", async () => {
   const rows = [text("private-source"), text("another")];
@@ -372,7 +528,9 @@ it("flags distinct references sharing a review, repeated receipts and unrelated 
 
 it.each([2, 2001])("matches Studio's BOM-prefixed upload of %i rows", async (size) => {
   const rows = Array.from({ length: size }, (_, i) => text("item-" + i));
-  const { a, b, id, pin } = await fixture("judgeme", "shopify", rows, rows.toReversed(), true);
+  const { a, b, id, pin } = await fixture("judgeme", "shopify", rows, rows.toReversed(), {
+    bom: true,
+  });
   const source = "judgeme_csv";
   for (const input of [a, b]) {
     const decoded = await new Blob([input.csv]).text();
@@ -395,7 +553,9 @@ it.each([2, 2001])("matches Studio's BOM-prefixed upload of %i rows", async (siz
 
 it("keeps a leading BOM in direct whole-stream import hashes", async () => {
   const rows = [text("first"), text("second")];
-  const { a, b, pin, receive } = await fixture("okendo", "commerce", rows, rows.toReversed(), true);
+  const { a, b, pin, receive } = await fixture("okendo", "commerce", rows, rows.toReversed(), {
+    bom: true,
+  });
   await receive(a);
   await receive(b);
   expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(false);
@@ -406,8 +566,11 @@ it("keeps a leading BOM in direct whole-stream import hashes", async () => {
 it("checks actual Studio part digests and counts, including incomplete uploads", async () => {
   const size =
     process.env.REVIEWS_LEDGER_SCALE === "1" && !process.env.TEST_DATABASE_URL ? 100001 : 2101;
-  const rows = Array.from({ length: size }, (_, i) => text("row-" + i));
-  const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed());
+  const replies = process.env.REVIEWS_LEDGER_REPLIES === "1";
+  const rows = Array.from({ length: size }, (_, i) =>
+    replies ? withReply("row-" + i, "Thanks " + i, i % 2 ? "yes" : "no") : text("row-" + i),
+  );
+  const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed(), { replies });
   const parts = [a, b].flatMap((f) => splitCsv(f.csv.toString()));
   const source = "yotpo_csv";
   const upload = async ({ payload, part }: (typeof parts)[number]) =>
@@ -435,7 +598,12 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
       used = process.cpuUsage(cpu);
     expect(result).toMatchObject({
       needsReview: false,
-      snapshot: { identities: size, matchedFields: size },
+      snapshot: {
+        identities: size,
+        matchedFields: size,
+        sourceReplies: replies ? size : 0,
+        importedReplies: replies ? size : 0,
+      },
     });
     expect(counter.statements[0]).toBe("begin isolation level repeatable read, read only");
     expect(counter.statements.length).toBe(8 + Math.floor(size / 2048));
@@ -443,6 +611,7 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
       console.info(
         JSON.stringify({
           size,
+          replies,
           run,
           ms,
           statements: counter.statements.length,

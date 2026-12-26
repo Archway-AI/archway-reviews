@@ -92,6 +92,7 @@ export type SourceRow = {
   subject: string | null;
   rating: number | null;
   time: number;
+  reply: { digest: string; shown: boolean; time: number | null } | null;
 };
 
 async function index(
@@ -128,6 +129,7 @@ async function index(
       !row?.variantConflict &&
       !row?.productConflict
     );
+    const reply = row?.replyBody?.trim();
     rows.set(key, {
       pair,
       published:
@@ -139,6 +141,10 @@ async function index(
       subject: product == null ? null : sha(product + "\0" + (row?.variantId ?? "")),
       rating: row?.rating ?? null,
       time: row?.submittedAt.getTime() ?? 0,
+      reply:
+        row && reply
+          ? { digest: sha(reply), shown: row.replyIsPublic, time: row.replyDate?.getTime() ?? null }
+          : null,
     });
   }
 }

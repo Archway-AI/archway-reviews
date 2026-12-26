@@ -116,6 +116,11 @@ type Observation = {
   time: Date;
   projection: number | null;
   tombstone: boolean;
+  copies: number;
+  reply: string | null;
+  shown: boolean;
+  emailed: boolean;
+  posted: Date | null;
 };
 
 // Fetch bounded pages from one snapshot. Only hashed identifiers, text and
@@ -135,6 +140,7 @@ async function* observations(db: Db, tenant: string, source: string) {
            count(*) over(partition by f.review_id)>1 as shared,f.tombstone,
            r.state,r.held_back_as as hold,r.source as origin,r.submitted_at as time,
            r.published_rating as projection,v.rating,
+           p.copies,p.reply,p.shown,p.emailed,p.posted,
            encode(sha256(convert_to(v.body,'UTF8') || decode('00','hex') ||
                   convert_to(coalesce(v.title,''),'UTF8')),'hex') as content,
            encode(sha256(convert_to(coalesce(r.product_id,''),'UTF8') || decode('00','hex') ||
@@ -143,7 +149,14 @@ async function* observations(db: Db, tenant: string, source: string) {
     join review r on r.tenant_id=$1 and r.id=f.review_id
     left join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id
       and not f.tombstone and r.state<>'erased'
-      and v.n=case when r.state='published' then r.published_revision else r.current_revision end`,
+      and v.n=case when r.state='published' then r.published_revision else r.current_revision end
+    left join lateral (
+      select count(*)::int as copies,coalesce(bool_or(shown_on_site),false) as shown,
+             coalesce(bool_or(emailed),false) as emailed,min(posted_at) as posted,
+             min(encode(sha256(convert_to(body,'UTF8')),'hex')) as reply
+      from reply where tenant_id=$1 and review_id=r.id and author_id='import'
+        and not f.tombstone and r.state<>'erased'
+    ) p on true`,
     [tenant, source],
   );
   let read = 0;
@@ -181,6 +194,16 @@ async function compareSnapshot(
     timestampDifferences: 0,
     uncomparable: 0,
     unavailableRevisions: 0,
+    sourceReplies: 0,
+    importedReplies: 0,
+    missingReplies: 0,
+    unexpectedReplies: 0,
+    multipleReplies: 0,
+    emailedReplies: 0,
+    replyContentDifferences: 0,
+    replyPermissionDifferences: 0,
+    replyTimestampDifferences: 0,
+    replyExposureDifferences: 0,
     matchedFields: 0,
   };
   type Example = { before: number | null; after: number | null; reason: string };
@@ -211,6 +234,33 @@ async function compareSnapshot(
       if (!mismatch) example(row, key);
       mismatch = true;
     };
+    if (row.reply) status.sourceReplies++;
+    if (actual.copies) status.importedReplies++;
+    const expectedPublic = row.published && !!row.reply?.shown;
+    const observedPublic = published && actual.content !== null && actual.shown;
+    // One source reply cannot establish which of several stored imports should be public.
+    if (
+      expectedPublic !== observedPublic ||
+      (observedPublic && (actual.copies !== 1 || actual.reply !== row.reply?.digest))
+    )
+      flag("replyExposureDifferences");
+    if (actual.emailed) flag("emailedReplies");
+    if (actual.copies > 1) flag("multipleReplies");
+    if (!row.reply && actual.copies) flag("unexpectedReplies");
+    if (row.reply) {
+      if (!actual.copies) flag("missingReplies");
+      else {
+        if (actual.shown !== row.reply.shown) flag("replyPermissionDifferences");
+        if (actual.copies === 1) {
+          if (actual.reply !== row.reply.digest) flag("replyContentDifferences");
+          if (
+            row.reply.time !== null &&
+            (row.reply.time <= 0 || row.reply.time !== actual.posted?.getTime())
+          )
+            flag("replyTimestampDifferences");
+        }
+      }
+    }
     if (actual.shared) flag("sharedTargets");
     if (actual.origin !== source) flag("otherOrigin");
     if (published !== row.published) flag("visibilityDifferences");

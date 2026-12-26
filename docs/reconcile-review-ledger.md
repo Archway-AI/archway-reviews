@@ -98,12 +98,38 @@ without a host installation record is checked against the tenant row alone.
   retained after an explicit pending update counts as a hold difference.
   The verifier never clears that marker. Differences may overlap.
   `matchedFields` counts matching checked fields by identity. It cannot
-  establish parity for replies, author details, media, orders, incentives,
+  establish parity for author details, media, orders, incentives,
   translations, edited drafts or provider delivery.
 - **Examples** contains at most 25 before and after positions with a reason.
   Source identifiers, customer text, file digests, account names and tenant
   identifiers stay out of the result. Compare the aggregate counts even if
   the examples omit a particular category.
+
+### Imported replies
+
+Reply counters cover linked, unerased ledger identities. A review can have
+more than one vendor reference. `sourceReplies` counts identities whose
+latest available source record has reply text. `importedReplies` counts
+identities with at least one stored reply marked `author_id='import'`.
+Merchant replies with other authors stay outside this comparison. The marker
+alone cannot establish who wrote a response or its edit history.
+
+- `missingReplies`, `unexpectedReplies` and `multipleReplies` flag absent,
+  extra and ambiguous imports. A blank final reply field can signal a gap
+  without authorizing removal. `emailedReplies` flags any imported reply
+  marked emailed. That field alone cannot prove delivery.
+- With one stored import, `replyContentDifferences` checks a digest of the
+  trimmed source text against the exact stored text. `replyTimestampDifferences`
+  checks a supplied posting time. When the source omits a date, the importer
+  can supply its clock time, so the verifier skips that check.
+- `replyPermissionDifferences` compares explicit public permission against
+  whether any stored import is marked for display, even on held reviews.
+  Missing or unclear permission never grants display. `replyExposureDifferences`
+  checks whether a published review with a visible revision exposes the
+  expected reply. A hidden review or withdrawn permission requires no public
+  reply. Unexpected public text and multiple imports with any visible reply
+  also trigger investigation. This models visibility in the snapshot.
+  Confirm the actual storefront and any cached responses separately.
 
 The generation check applies to the current tenant. `import_batch` has no
 lifecycle generation column, so a matching batch may predate a reinstall.
@@ -124,7 +150,10 @@ REVIEWS_LEDGER_BENCH=1 repo-run pnpm test --maxWorkers=1 --silent=false test/ser
 
 Set `REVIEWS_LEDGER_SCALE=1` alongside the benchmark flag to increase the
 multipart case from 2,101 to 100,001 records per file on a disposable
-database. Each run measures three reconciliations after the actual imports.
+database. Add `REVIEWS_LEDGER_REPLIES=1` to include a dated reply on every
+record, alternating private and public permission. Both cases check every
+identity and require the same statement count. Each run measures three
+reconciliations after the actual imports.
 Times cover receipt validation, regenerated comparisons, split reconstruction,
 database reads and matching. They exclude import and fixture setup.
 Throughput counts both source files. Statement counts include transaction
