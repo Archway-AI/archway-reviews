@@ -120,6 +120,14 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/migration-cutover.test.ts"],
   },
   {
+    id: "M08",
+    vendor: "Yotpo",
+    tasks: ["Reconcile the final 24 hours", "Compare hides and deletes"],
+    scope:
+      "Declared 24-hour overlap and synthetic visibility changes. No vendor completeness, live edits, automatic deletion or Q&A coverage.",
+    files: ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"],
+  },
+  {
     id: "M09",
     tasks: ["Overlap 100,001 records"],
     scope: "Opt-in PostgreSQL scale rehearsal for each vendor on both synthetic hosts.",

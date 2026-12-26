@@ -118,6 +118,12 @@ it("keeps current fixture pointers separate from build results and host verifica
     );
     expect(files("Label curated picks")).toEqual([]);
     expect(files("Save and resume")).toEqual([]);
+    expect(files("Compare hides and deletes")).toEqual(
+      vendor === "Yotpo"
+        ? ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"]
+        : [],
+    );
+    expect(files("Transfer public Q&A")).toEqual([]);
     expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
     expect(files("Compare independent star counts")).toContain(
       "test/service/migration-cutover.test.ts",
