@@ -170,6 +170,29 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Skip a writing prompt")).toContain("scripts/verify-request-form.mjs");
     expect(files("Retain original opinion")).toContain("test/api/w2a-hosted-form-i18n.test.ts");
     expect(files("Add media later")).toEqual([]);
+    for (const task of [
+      "Award one coupon",
+      "Retry a reward",
+      "Compare across ratings",
+      "Validate structured data",
+    ])
+      expect(files(task)).toContain("test/api/multi-product-journey.test.ts");
+    for (const task of [
+      "Expire an offer",
+      "Verify referral or loyalty handoff",
+      "Google seller ratings",
+      "Switch writers",
+    ])
+      expect(files(task)).toEqual([]);
+    const productFeed = rows.filter((row) => row.task === "Google product feeds");
+    expect(productFeed.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
+      ["Acceptance", []],
+      ["Correction", []],
+      ["Removal", ["test/api/multi-product-journey.test.ts"]],
+    ]);
+    expect(files("Roll back writers")).toEqual(
+      vendor === "Yotpo" && shopify ? ["test/service/migration-switch-recovery.test.ts"] : [],
+    );
     expect(files("Explain trust indicators")).toContain(
       "packages/reviews-widgets/scripts/verify-trust.mjs",
     );
@@ -225,7 +248,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     for (const task of check.tasks) {
       expect(
         matrix.some(
-          (row) => row.id === check.id && row.task === task && row.localScope === check.scope,
+          (row) =>
+            row.id === check.id &&
+            row.task === task &&
+            row.stage === (check.stage ?? "") &&
+            row.localScope === check.scope,
         ),
         task,
       ).toBe(true);
