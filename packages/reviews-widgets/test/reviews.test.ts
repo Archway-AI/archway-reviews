@@ -1412,6 +1412,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
     const body = card.querySelector("[part=review-body]")!;
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
     expect(body.hasAttribute("lang")).toBe(false);
+    expect(body.getAttribute("dir")).toBe("auto");
 
     const toggle = card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!;
     expect(toggle.textContent).toBe("Show original");
@@ -1423,6 +1424,9 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     toggle.click();
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
+    expect(body.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+    expect(body.hasAttribute("lang")).toBe(false);
     expect(toggle.textContent).toBe("Show original");
   });
 

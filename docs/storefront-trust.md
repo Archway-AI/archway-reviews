@@ -35,19 +35,22 @@ Use only one dictionary per page. When embedding JSON in server-generated HTML, 
 
 ## Local evidence
 
-The candidate built from `e704f0e` measured 24,922 gzip bytes at level 9 on Node 24.22.2, down from 24,927. Default gzip measured 24,978 bytes. The separate forms chunk measured 5,910 at level 9, down from 6,199. The first implementation measured 25,195. Reusing the DOM helpers, simplifying SVG paths and removing an unused locale set from the browser bundle kept the interactive core under 25,000 bytes.
+The widget measured 24,938 gzip bytes at level 9 on Node 24.22.2, up from 24,927 at `e704f0e`. Default gzip measured 24,995 bytes. The mobile gallery and text direction fixes added 16 bytes at level 9 and 17 at the default level. The separate forms chunk measured 5,910 at level 9, down from 6,199. The first implementation measured 25,195. Reusing the DOM helpers, simplifying SVG paths and removing an unused locale set from the browser bundle kept the interactive core under 25,000 bytes.
 
 The Chromium 159.0.8154.6 fixture loads the real theme asset with four synthetic reviews. Each product mount makes four local mock API reads for reviews, attributes and topics. Opening and closing the control adds zero requests. The route measurement starts with a fresh element, includes the intercepted API responses and ends at forced layout of the first trust control. The core is already loaded. The toggle measurement includes click and forced layout. Each distribution uses 100 sequential samples after 10 warmups, in milliseconds.
 
-| Host fixture | Width, theme and language               | Route p50 |  p95 |  p99 | Toggle p50 / p95 / p99 | Card height closed / open |
-| ------------ | --------------------------------------- | --------: | ---: | ---: | ---------------------: | ------------------------: |
-| Theme        | 1440 light English                      |       7.4 | 14.4 | 19.0 |        0.1 / 0.2 / 0.2 |              143 / 206 px |
-| Theme        | 390 dark French                         |       5.6 |  8.6 | 10.5 |        0.1 / 0.2 / 0.2 |              216 / 300 px |
-| Theme        | 320 dark Arabic                         |       5.6 |  9.9 | 12.2 |        0.1 / 0.2 / 0.2 |              216 / 279 px |
-| Headless     | 390 light German, verified badge hidden |       6.0 | 10.6 | 11.8 |        0.1 / 0.2 / 0.2 |              235 / 298 px |
-| Headless     | 1440 dark English                       |       5.9 |  8.1 |  9.4 |        0.1 / 0.2 / 0.2 |              143 / 206 px |
+| Host fixture | Width, theme and language               | Route p50 | p95 | p99 | Toggle p50 / p95 / p99 | Card height closed / open |
+| ------------ | --------------------------------------- | --------: | --: | --: | ---------------------: | ------------------------: |
+| Theme        | 320 dark Arabic                         |       3.9 | 5.8 | 6.6 |        0.1 / 0.2 / 0.2 |              216 / 279 px |
+| Headless     | 320 dark Arabic                         |       3.7 | 5.4 | 6.5 |        0.1 / 0.2 / 0.2 |              216 / 279 px |
+| Theme        | 1440 light English                      |       3.3 | 4.3 | 6.7 |        0.1 / 0.2 / 0.2 |              143 / 206 px |
+| Theme        | 390 dark French                         |       3.4 | 3.9 | 5.9 |        0.1 / 0.2 / 0.2 |              216 / 300 px |
+| Headless     | 390 light German, verified badge hidden |       3.3 | 5.1 | 6.0 |        0.1 / 0.1 / 0.2 |              235 / 298 px |
+| Headless     | 1440 dark English                       |       3.3 | 4.9 | 6.1 |        0.1 / 0.2 / 0.2 |              143 / 206 px |
 
-The fixture checks keyboard activation, visible focus, escaped custom text, independent disclosures on a one-star review, RTL and gallery clipping. In a two-photo lightbox, moving from a focused disclosure with either arrow key must keep focus on the corresponding navigation button. The headless runs also exercise the server-rendered HTML. All five recorded zero horizontal overflow. The local Archway UI audit passed light and dark desktop and mobile checks.
+The fixture checks keyboard activation, visible focus, escaped custom text, independent disclosures on a one-star review, RTL and gallery clipping. In a two-photo lightbox, moving from a focused disclosure with either arrow key must keep focus on the corresponding navigation button. The headless runs also exercise the server-rendered HTML. All six recorded zero horizontal overflow. The local Archway UI audit passed light and dark desktop and mobile checks.
+
+The gallery reserves at least 5 rem for the photo above the gradient. Mobile retained 80 px and square desktop tiles retained 198 px in the fixture. The browser measured the placement of trailing punctuation in English and Arabic buyer text. Web Component review cards and lightboxes use `dir="auto"` on each title and body. Showing an original keeps its source language and direction, and switching back restores automatic direction. The headless HTML and Shopify fallback use automatic direction for untranslated titles and bodies in Arabic and Hebrew sections. Existing translated language attributes and left-to-right host HTML remain unchanged.
 
 Reproduce with the repository's Node and pnpm versions, an installed Playwright Core and its Chromium browser. Set `PLAYWRIGHT_CORE_PATH` to the package path if it is outside module resolution. Pass an optional output directory for screenshots.
 

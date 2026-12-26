@@ -255,8 +255,8 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       ),
       disclosureBadges(review, this.#options.showVerified !== false),
       profileLine(review),
-      review.title ? h("h3", { class: "ar-lb-title" }, review.title) : null,
-      h("p", { class: "ar-lb-body" }, review.body),
+      review.title ? h("h3", { class: "ar-lb-title", dir: "auto" }, review.title) : null,
+      h("p", { class: "ar-lb-body", dir: "auto" }, review.body),
       h(
         "time",
         { class: "ar-muted", datetime: review.submittedAt },

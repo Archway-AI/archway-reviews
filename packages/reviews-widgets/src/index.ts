@@ -367,12 +367,13 @@ function renderReviewList(
   if (reviews.length === 0) {
     return `<section class="archway-reviews-list"><p>${esc(s.noPublishedReviews)}</p></section>`;
   }
+  const buyerDirection = widgetDirection(locale) === "rtl" ? ' dir="auto"' : "";
   const items = reviews
     .map((r) => {
       const safeId = escapeHtml(r.id);
       const author = escapeHtml(r.authorName?.trim() || s.anonymous);
       const translated = r.isTranslated === true;
-      const textLang = translated ? langAttrs(r.translatedTo) : "";
+      const textLang = translated ? langAttrs(r.translatedTo) : buyerDirection;
       const title = r.title ? `<h3${textLang}>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p${textLang}>${escapeHtml(r.body)}</p>`;
       const notice = translated ? renderTranslationNotice(r, locale, s) : "";

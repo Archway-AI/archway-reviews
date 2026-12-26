@@ -207,6 +207,15 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(liquid).toContain("review_count > 0 and show_product_jsonld");
   });
 
+  it("isolates untranslated buyer text in RTL theme sections", () => {
+    const liquid = read("blocks", "reviews.liquid");
+    for (const field of ["title", "body"]) {
+      expect(liquid).toContain(
+        `{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.${field} | escape }}`,
+      );
+    }
+  });
+
   it("never lets a toggle hide the insider or incentive disclosures (FTC 16 CFR 465)", () => {
     const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
     const labels = liquid.split("capture review_badges")[1]!.split("endcapture")[0]!;

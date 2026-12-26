@@ -257,8 +257,8 @@
           {%- endif -%}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
-        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
-        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.body | escape }}</p>
+        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
+        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.body | escape }}</p>
         {% if rev.isTranslated %}
           <p class="archway-review-translation" data-translated-from="{{ rev.translatedFrom | escape }}">{{ 'reviews.translation.translated_from' | t: language: tl_from_name }} · {{ 'reviews.translation.machine_translated' | t }}</p>
           {% if rev.originalBody != blank %}

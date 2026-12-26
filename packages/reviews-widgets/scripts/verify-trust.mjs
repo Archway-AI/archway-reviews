@@ -21,7 +21,7 @@ const reviews = [
     insiderLabel: "Employee of this brand",
     incentiveDisclosure: "Received free product in exchange for an honest review",
   },
-  { id: "plain" },
+  { id: "plain", title: "A tall hat.", body: "القبعة مرتفعة قليلاً." },
   { id: "related", insiderLabel: "Affiliated with this brand", incentiveDisclosed: true },
   { id: "custom", incentiveDisclosure: "Voucher <special> & sample" },
 ].map((props, index) => ({
@@ -40,11 +40,28 @@ const reviews = [
 }));
 
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+
+// Measure the actual punctuation position. The widget direction must not pull a trailing
+// full stop to the opposite end of a buyer's sentence.
+async function endsOnRight(locator) {
+  return locator.evaluate((el) => {
+    const text = el.firstChild;
+    const range = document.createRange();
+    const x = (index) => {
+      range.setStart(text, index);
+      range.setEnd(text, index + 1);
+      return range.getBoundingClientRect().x;
+    };
+    return x(text.length - 1) > x(0);
+  });
+}
+
 try {
   for (const [width, theme, locale, host, showVerifiedBadge] of [
+    [320, "dark", "ar", "theme", true],
+    [320, "dark", "ar", "headless", true],
     [1440, "light", "en.default", "theme", true],
     [390, "dark", "fr", "theme", true],
-    [320, "dark", "ar", "theme", true],
     [390, "light", "de", "headless", false],
     [1440, "dark", "en", "headless", true],
   ]) {
@@ -75,6 +92,7 @@ try {
         {
           ...reviews[0],
           productId: "gallery",
+          title: "A tall hat.",
           media: [
             { id: "photo", kind: "image", url: "/photo.svg" },
             { id: "another", kind: "image", url: "/photo.svg?second" },
@@ -131,6 +149,12 @@ try {
       return Math.round(performance.now() * 10) / 10;
     });
     const count = requests.length;
+    if (host === "headless" && language === "ar") {
+      const plain = page.locator(".archway-reviews-list #review-plain");
+      assert.ok(await endsOnRight(plain.locator("h3")));
+      assert.ok(!(await endsOnRight(plain.locator("p"))));
+      assert.ok(await endsOnRight(page.locator(".archway-reviews-list #review-linked > p")));
+    }
     const labels = [
       ...(showVerifiedBadge ? [words.verified_buyer] : []),
       words.employee,
@@ -253,7 +277,22 @@ try {
       );
     }
     assert.deepEqual(await tile.locator(".ar-badge").allTextContents(), labels);
+    await tile.locator("img").evaluate((img) => img.decode());
     if (out) await tile.screenshot({ path: join(out, `${host}-${language}-${width}-tile.png`) });
+    const photoHeight = await tile.evaluate((el) => {
+      const photo = el.querySelector("img").getBoundingClientRect();
+      const overlay = el.querySelector(".ar-ov").getBoundingClientRect();
+      return Math.round(overlay.top - photo.top);
+    });
+    const textDirections = [
+      await endsOnRight(card.locator(".ar-card-body")),
+      await endsOnRight(widget.locator("#review-plain .ar-card-title")),
+      await endsOnRight(widget.locator("#review-plain .ar-card-body")),
+    ];
+    assert.deepEqual(
+      { photoVisible: photoHeight >= 80, textDirections },
+      { photoVisible: true, textDirections: [true, true, false] },
+    );
     assert.ok(
       await tile.evaluate((el) => {
         const { top, bottom, left, right } = el.getBoundingClientRect();
@@ -270,6 +309,8 @@ try {
     await page.keyboard.press("Enter");
     const lightbox = page.locator("archway-media-lightbox");
     await lightbox.locator("summary").waitFor();
+    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-title")));
+    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-body")));
     await page.keyboard.press("Tab");
     assert.ok(await lightbox.locator("summary").evaluate((el) => el.matches(":focus")));
     await page.keyboard.press("Space");
@@ -301,6 +342,7 @@ try {
         firstLayoutMs,
         routeMs,
         requestsPerMount,
+        photoHeight,
         requests: requests.slice(0, count),
         layout,
       }),

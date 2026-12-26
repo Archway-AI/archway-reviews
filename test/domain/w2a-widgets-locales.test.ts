@@ -374,6 +374,25 @@ describe("localized rendering", () => {
     expect(section("he")).toContain(WIDGET_STRINGS.he.incentivizedReview);
   });
 
+  it.each(["ar", "he"])("lets buyer text set its own direction in %s", (locale) => {
+    expect(section(locale)).toContain('<h3 dir="auto">Great</h3><p dir="auto">Works well.</p>');
+    const translated = renderReviewListHtml(
+      [
+        review({
+          isTranslated: true,
+          translatedTo: locale,
+          translatedFrom: "en",
+          originalBody: "Original.",
+        }),
+      ],
+      { locale },
+    );
+    expect(translated).toContain(
+      `<h3 lang="${locale}" dir="rtl">Great</h3><p lang="${locale}" dir="rtl">Works well.</p>`,
+    );
+    expect(translated).not.toContain('dir="auto"');
+  });
+
   it.each(NON_ENGLISH)("%s renders no English chrome in the section", (locale) => {
     const html = section(locale);
     for (const english of [

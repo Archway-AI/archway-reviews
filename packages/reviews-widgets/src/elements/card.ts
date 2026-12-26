@@ -236,8 +236,12 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
  * swaps in the unaltered text (marked with its own `lang` and `dir`).
  */
 function reviewText(review: Review): Node[] {
-  const title = h("h3", { class: "ar-card-title", part: "review-title" }, review.title);
-  const body = h("p", { class: "ar-card-body", part: "review-body" }, review.body);
+  const title = h(
+    "h3",
+    { class: "ar-card-title", dir: "auto", part: "review-title" },
+    review.title,
+  );
+  const body = h("p", { class: "ar-card-body", dir: "auto", part: "review-body" }, review.body);
   title.hidden = !review.title;
   const tr = review.translation;
   if (!tr) return review.title ? [title, body] : [body];
@@ -254,10 +258,9 @@ function reviewText(review: Review): Node[] {
     title.hidden = !text.title;
     body.textContent = text.body;
     for (const el of [title, body]) {
-      for (const [name, value] of Object.entries(langDir(tr.from))) {
-        if (original) el.setAttribute(name, value);
-        else el.removeAttribute(name);
-      }
+      el.dir = original ? langDir(tr.from).dir : "auto";
+      if (original) el.lang = tr.from;
+      else el.removeAttribute("lang");
     }
     toggle.textContent = original
       ? t("translate", "Show translation")
