@@ -116,7 +116,8 @@ export function ReplyHistory(props: {
   readonly reviewId: string;
   readonly replyCount: number;
   readonly reviewPublished: boolean;
-  readonly onShown?: (replyId: string) => void;
+  readonly notices: ReadonlyMap<string, string>;
+  readonly onShown: (replyId: string) => void;
 }) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
@@ -132,11 +133,25 @@ export function ReplyHistory(props: {
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const total = replies.status === "ready" ? replies.data.total : props.replyCount;
+  const noticeFor = (id: string) => {
+    const message = props.notices.get(id);
+    return message ? (
+      <p key={id} role="alert" data-reply-notice={id} className="text-sm text-ds-warning">
+        {message}
+      </p>
+    ) : null;
+  };
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
-        {props.replyCount} {props.replyCount === 1 ? "reply" : "replies"}
+        {total} {total === 1 ? "reply" : "replies"}
       </p>
+      {Array.from(props.notices.keys(), (id) =>
+        replies.status === "ready" && replies.data.items.some((item) => item.id === id)
+          ? null
+          : noticeFor(id),
+      )}
       <ResourceView resource={replies} label="replies">
         {(page) => (
           <>
@@ -160,6 +175,7 @@ export function ReplyHistory(props: {
                   ) : (
                     <>
                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
+                      {reply.shownOnSite ? null : noticeFor(reply.id)}
                       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <p className="text-xs text-ds-muted">
                           {formatTime(reply.createdAt)} ·{" "}
@@ -175,7 +191,7 @@ export function ReplyHistory(props: {
                                 replyId={reply.id}
                                 onShown={() => {
                                   replies.reload();
-                                  props.onShown?.(reply.id);
+                                  props.onShown(reply.id);
                                 }}
                               />
                             )}
@@ -378,7 +394,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiDraft, setAiDraft] = useState(false);
-  const [notice, setNotice] = useState<{ replyId: string; message: string } | null>(null);
+  const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -398,7 +414,6 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
 
   const send = useAction(
     () => {
-      setNotice(null);
       submittedRef.current = body;
       // An email-only attempt stays private even when its response is lost.
       if (emailed && !shownOnSite) setPrivateDraft(true);
@@ -416,7 +431,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       success: (reply) =>
         reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
       onSuccess: (reply) => {
-        setNotice(reply.notice ? { replyId: reply.id, message: reply.notice } : null);
+        const message = reply.notice;
+        if (message) setNotices((current) => new Map(current).set(reply.id, message));
         commandId.current = null;
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
@@ -457,14 +473,20 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
-      {props.item.replyCount > 0 ? (
+      {props.item.replyCount > 0 || notices.size > 0 ? (
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
           reviewPublished={props.item.state === "published"}
-          onShown={(replyId) =>
-            setNotice((current) => (current?.replyId === replyId ? null : current))
-          }
+          notices={notices}
+          onShown={(replyId) => {
+            setNotices((current) => {
+              if (!current.has(replyId)) return current;
+              const next = new Map(current);
+              next.delete(replyId);
+              return next;
+            });
+          }}
         />
       ) : null}
 
@@ -580,12 +602,6 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             />
           )}
         </Field>
-      ) : null}
-
-      {notice ? (
-        <p role="alert" data-reply-notice={notice.replyId} className="text-sm text-ds-warning">
-          {notice.message}
-        </p>
       ) : null}
 
       <p className="text-sm font-medium" role="status">

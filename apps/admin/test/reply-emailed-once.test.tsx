@@ -84,7 +84,7 @@ describe("an emailed reply that is not on the site", () => {
       recipientEmail: "sam@example.com",
       commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
-    expect(container.querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
+    expect(row("mail").querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
     expect(runtime.notify).not.toHaveBeenCalledWith({ tone: "ok", title: "Reply sent" });
     expect(row("site").textContent).not.toContain("Show on site");
 
@@ -104,7 +104,7 @@ describe("an emailed reply that is not on the site", () => {
     await settle();
     expect(showReply).toHaveBeenCalledExactlyOnceWith(item.id, "older");
     expect(row("older").textContent).toContain("Shown on site");
-    expect(container.querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
+    expect(row("mail").querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
 
     click(byText(row("mail"), "button", "Show on site"));
     click(byText(row("mail"), "button", "Yes, show it"));
@@ -116,6 +116,37 @@ describe("an emailed reply that is not on the site", () => {
     expect(row("mail").textContent).toContain("Shown on site · Emailed to buyer");
     expect(row("mail").textContent).not.toContain("Show on site");
     expect(container.querySelector("[data-reply-notice]")).toBeNull();
+  });
+
+  it("keeps each site warning when a later draft succeeds or fails", async () => {
+    const page = await sample.listDecidedReviews({ state: "published", limit: 1 });
+    const item = page.items[0]!;
+    const postReply = vi
+      .fn()
+      .mockResolvedValueOnce({ id: "one", emailed: true, shownOnSite: false, notice: NOTICE })
+      .mockResolvedValueOnce({ id: "two", emailed: true, shownOnSite: false, notice: NOTICE })
+      .mockResolvedValueOnce({ id: "three", emailed: true, shownOnSite: true })
+      .mockRejectedValueOnce(new Error("No response"));
+    const view = mount(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
+    mounted.push(view);
+    await settle();
+    const { container } = view;
+    click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
+    click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
+    for (const draft of ["First", "Second", "Third", "Fourth"]) {
+      setValue(textareaByLabel(container, "Your reply"), draft);
+      setValue(
+        container.querySelector('input[type="email"]') as HTMLInputElement,
+        "sam@example.com",
+      );
+      click(byText(container, "button", "Send reply"));
+      await settle();
+    }
+    expect(postReply).toHaveBeenCalledTimes(4);
+    expect(container.querySelector('[data-reply-notice="one"]')?.textContent).toBe(NOTICE);
+    expect(container.querySelector('[data-reply-notice="two"]')?.textContent).toBe(NOTICE);
+    expect(container.querySelectorAll("[data-reply-notice]")).toHaveLength(2);
+    expect(container.textContent).toContain("The last attempt may have succeeded.");
   });
 });
 
