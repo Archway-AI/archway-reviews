@@ -646,7 +646,8 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
     const { rows: plans } = await db.query<{
       "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
     }>("explain (analyze, timing off, format json) " + cursor, [id, "import_yotpo"]);
-    const plan = plans[0]["QUERY PLAN"][0];
+    const plan = plans[0]?.["QUERY PLAN"][0];
+    if (!plan) throw new Error("Missing ledger execution plan");
     const peakVisits = peakNodeVisits(plan.Plan);
     if (process.env.REVIEWS_LEDGER_BENCH === "1")
       console.info(JSON.stringify({ size, replies, peakVisits, cursorMs: plan["Execution Time"] }));
