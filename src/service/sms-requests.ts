@@ -129,6 +129,20 @@ async function readPolicy(db: Pick<Db, "query">, tenantId: string): Promise<Requ
   );
 }
 
+function quietHours(
+  at: Date,
+  settings: SmsRequestSettings,
+  phone: E164Phone,
+): Exclude<Verdict, { action: "send" }> | null {
+  const quiet = quietHoursDecisionAcross(at, settings, recipientTimeZones(phone));
+  if (!quiet.allowed) {
+    return quiet.resumeAt
+      ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
+      : { action: "exit", reason: "quiet_hours" };
+  }
+  return null;
+}
+
 export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsRequestWorkflow {
   const { pool, clock, keyring, runner, provider, senderHmacSecret } = deps;
   const appBaseUrl = trimTrailingSlashes(deps.appBaseUrl);
@@ -149,20 +163,6 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         order.recipientPhoneEnc,
       ),
     );
-  }
-
-  function quietHours(
-    at: Date,
-    settings: SmsRequestSettings,
-    phone: E164Phone,
-  ): Exclude<Verdict, { action: "send" }> | null {
-    const quiet = quietHoursDecisionAcross(at, settings, recipientTimeZones(phone));
-    if (!quiet.allowed) {
-      return quiet.resumeAt
-        ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
-        : { action: "exit", reason: "quiet_hours" };
-    }
-    return null;
   }
 
   /**

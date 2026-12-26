@@ -601,11 +601,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         const base = { body: "Thank you.", shownOnSite: false, emailed: false };
         for (let i = -5; i < 125; i++) {
           const commandId = randomUUID();
-          const order =
+          const paths =
             i % 2
               ? (["legacy", "claimed", "replay"] as const)
               : (["claimed", "legacy", "replay"] as const);
-          for (const path of order) {
+          for (const path of paths) {
             const start = performance.now();
             const pending = replies.postReply(
               tenantId,
