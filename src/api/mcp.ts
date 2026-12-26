@@ -13,12 +13,16 @@ import {
   parsePlanHashValue,
 } from "../domain/config-v1.ts";
 import { redactModerationItemForAgent, untrusted } from "../domain/agent-views.ts";
+import { parseSummaryDays } from "../domain/attribution.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ModerationItem } from "../domain/views.ts";
+import type { AttributionService } from "../service/attribution.ts";
+import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
+import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
@@ -26,6 +30,7 @@ import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../servic
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import { MAX_QUEUE_ITEMS, MAX_QUEUE_RESPONSE_BYTES } from "../store/reads.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
@@ -82,6 +87,13 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     name: "reviews_moderation_decide",
     description:
       "Record a person moderation decision (publish/reject/unpublish/revert/change_reason).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_moderation_bulk_decide",
+    description:
+      "Publish or reject up to 50 reviews, one decision each (person-only, strictly rating-blind). Reject takes a bulk reason and cites a matching flag per review.",
     readOnly: false,
     personOnly: true,
   },
@@ -208,6 +220,27 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: false,
   },
   {
+    name: "reviews_custom_questions_list",
+    description:
+      "List the merchant's custom questions (neutral buyer attributes; never gated on the star rating).",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "reviews_custom_attribute_summary",
+    description:
+      "Read the custom question rollup (scale histograms and option shares) over a product's published reviews.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["productId"],
+      properties: { productId: { type: "string", minLength: 1, maxLength: 512 } },
+    },
+  },
+  {
     name: "reviews_ai_summary_get",
     description: "Read the current FTC-balanced AI review summary for a product (null if stale).",
     readOnly: true,
@@ -247,6 +280,37 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
       "Idempotently issue a single-use incentive coupon for a review regardless of star rating and stamp FTC material-connection disclosure (person-only).",
     readOnly: false,
     personOnly: true,
+  },
+  {
+    name: "reviews_sampling_campaigns_list",
+    description:
+      "List product sampling (free product) campaigns with funnel metrics. The average rating is display-only and never gates anything (FTC 16 CFR 465.5).",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_sampling_campaign_create",
+    description:
+      "Create a draft sampling campaign for target products (lead-only). Takes name, productIds, optional disclosureText and inviteDelayDays. A rating or sentiment field is refused.",
+    readOnly: false,
+    personOnly: true,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["name", "productIds"],
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        productIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          uniqueItems: true,
+          items: { type: "string", minLength: 1, maxLength: 255 },
+        },
+        disclosureText: { type: "string", minLength: 8, maxLength: 240 },
+        inviteDelayDays: { type: "integer", minimum: 0, maximum: 60, default: 7 },
+      },
+    },
   },
   {
     name: "reviews_outbound_webhooks_list",
@@ -324,9 +388,26 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "reviews_attribution_summary",
+    description:
+      "Read review-influenced revenue for the last `days` UTC days (default 30). An order counts as influenced only when its session interacted with reviews (filter, media, Q&A or review click, not just a view) of a product in the order within 7 days before it, and only those products' line revenue counts. Sessions are counted per day, so the conversion rate reads low, never high. Revenue is null when more than one currency is involved; see influencedRevenueByCurrency. Revenue fields named cents are minor units of the currency code (ISO 4217): 100 per unit for USD, 1 for JPY, 1000 for KWD.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        days: { type: "integer", minimum: 1, maximum: 90, default: 30 },
+      },
+    },
+  },
 ] as const;
 
+const ATTRIBUTION_SUMMARY_ARG_KEYS: ReadonlySet<string> = new Set(["days"]);
+
 const MODERATION_ALERTS_ARG_KEYS: ReadonlySet<string> = new Set(["limit", "activeOnly"]);
+const SAMPLING_LIST_ARG_KEYS: ReadonlySet<string> = new Set([]);
 const CONFIG_V1_EXPORT_ARG_KEYS: ReadonlySet<string> = new Set([]);
 const CONFIG_V1_VALIDATE_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay"]);
 const CONFIG_V1_DIFF_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay", "prune"]);
@@ -375,10 +456,22 @@ const QA_AND_AI_TOOLS: ReadonlySet<string> = new Set([
   "reviews_ai_summary_get",
 ]);
 
+const CUSTOM_QUESTION_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_custom_questions_list",
+  "reviews_custom_attribute_summary",
+]);
+const CUSTOM_QUESTION_LIST_ARG_KEYS: ReadonlySet<string> = new Set();
+const CUSTOM_ATTRIBUTE_SUMMARY_ARG_KEYS: ReadonlySet<string> = new Set(["productId"]);
+
 const INCENTIVE_TOOLS: ReadonlySet<string> = new Set([
   "reviews_incentive_program_get",
   "reviews_incentive_program_set",
   "reviews_incentive_issue",
+]);
+
+const SAMPLING_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_sampling_campaigns_list",
+  "reviews_sampling_campaign_create",
 ]);
 
 const LEAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -388,6 +481,7 @@ const LEAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "reviews_product_group_upsert",
   "reviews_syndication_token_rotate",
   "reviews_incentive_program_set",
+  "reviews_sampling_campaign_create",
 ]);
 
 const TOOL_CAPABILITIES: ReadonlyMap<string, BooleanCapability> = new Map<
@@ -413,10 +507,13 @@ export interface ReviewsMcpServerDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  readonly customQuestions?: CustomQuestionService;
   readonly incentives?: IncentiveService;
+  readonly sampling?: Pick<SamplingService, "listCampaigns" | "createCampaign">;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly configV1?: ReviewsConfigService;
+  readonly attribution?: Pick<AttributionService, "summary">;
   readonly getEntitlements?: GetEntitlements;
 }
 
@@ -452,6 +549,11 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
     return deps.qaAndAi;
   };
 
+  const customQuestions = (): CustomQuestionService => {
+    if (!deps.customQuestions) throw new ReviewError("not_found", { tool: "custom_questions" });
+    return deps.customQuestions;
+  };
+
   const incentives = (): IncentiveService => {
     if (!deps.incentives) throw new ReviewError("not_found", { tool: "incentives" });
     return deps.incentives;
@@ -466,11 +568,14 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         ((deps.qaAndAi && deps.aiSummarizeProvider) ||
           tool.name !== "reviews_ai_summary_generate") &&
         ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
+        (deps.customQuestions || !CUSTOM_QUESTION_TOOLS.has(tool.name)) &&
         (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
+        (deps.sampling || !SAMPLING_TOOLS.has(tool.name)) &&
         (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
         (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
         (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
-        (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
+        (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)) &&
+        (deps.attribution || tool.name !== "reviews_attribution_summary"),
     );
 
   const authorizedForRequest = new WeakMap<
@@ -619,6 +724,10 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               args.commandId,
             );
           }
+
+          case "reviews_moderation_bulk_decide":
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            return bulkDecide(deps.core, auth.tenantId, args, auth.actor);
 
           case "reviews_moderation_media_decide": {
             if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
@@ -838,6 +947,20 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             );
           }
 
+          case "reviews_custom_questions_list": {
+            assertAllowedMcpArgs(args, CUSTOM_QUESTION_LIST_ARG_KEYS);
+            return untrusted({ questions: await customQuestions().list(auth.tenantId) });
+          }
+
+          case "reviews_custom_attribute_summary": {
+            assertAllowedMcpArgs(args, CUSTOM_ATTRIBUTE_SUMMARY_ARG_KEYS);
+            const { productId } = args;
+            if (typeof productId !== "string" || !productId || productId.length > 512) {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            return untrusted(await customQuestions().productRollup(auth.tenantId, productId));
+          }
+
           case "reviews_ai_summary_get": {
             if (typeof args.productId !== "string") {
               throw new ReviewError("invalid_command", { field: "productId" });
@@ -889,6 +1012,18 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               throw new ReviewError("invalid_command", { field: "reviewId" });
             }
             return incentives().issueForReview(auth.tenantId, args.reviewId);
+          }
+
+          case "reviews_sampling_campaigns_list": {
+            if (!deps.sampling) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, SAMPLING_LIST_ARG_KEYS);
+            return { campaigns: await deps.sampling.listCampaigns(auth.tenantId) };
+          }
+
+          case "reviews_sampling_campaign_create": {
+            if (!deps.sampling) throw new ReviewError("not_found", { tool: toolName });
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            return deps.sampling.createCampaign(auth.tenantId, args);
           }
 
           case "reviews_outbound_webhooks_list": {
@@ -1030,6 +1165,12 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               ...(planHash !== undefined ? { planHash } : {}),
               ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
             });
+          }
+
+          case "reviews_attribution_summary": {
+            if (!deps.attribution) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, ATTRIBUTION_SUMMARY_ARG_KEYS);
+            return deps.attribution.summary(auth.tenantId, parseSummaryDays(args.days ?? 30));
           }
 
           default:
@@ -1237,6 +1378,9 @@ async function handleJsonRpc(
             detail: error.detail,
           });
         }
+        if (error instanceof BulkReasonRefusal) {
+          return jsonRpcError(id, JSONRPC_INVALID_PARAMS, error.code, { detail: error.detail });
+        }
         return jsonRpcError(id, JSONRPC_INTERNAL_ERROR, "internal_error");
       }
     }
@@ -1320,6 +1464,9 @@ export function createMcpHttpHandler(deps: {
           message: error.message,
           detail: error.detail,
         });
+      }
+      if (error instanceof BulkReasonRefusal) {
+        return respond(400, { ok: false, error: error.code, detail: error.detail });
       }
       return respond(500, { ok: false, error: "internal_error" });
     }

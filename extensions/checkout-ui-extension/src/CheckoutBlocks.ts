@@ -105,6 +105,7 @@ type ViewNode =
       authorName: string;
       verifiedBuyer: boolean;
       incentiveDisclosed: boolean;
+      incentiveDisclosure?: string;
       insiderLabel: string;
     };
 
@@ -151,6 +152,9 @@ export function buildShopifyCheckoutViewModel(
           authorName: plain(block.authorName),
           verifiedBuyer: block.verifiedBuyer === true,
           incentiveDisclosed: block.incentiveDisclosed,
+          ...(block.incentiveDisclosure
+            ? { incentiveDisclosure: plain(block.incentiveDisclosure) }
+            : {}),
           insiderLabel: plain(block.insiderLabel ?? ""),
         });
         break;
@@ -161,7 +165,34 @@ export function buildShopifyCheckoutViewModel(
   return nodes;
 }
 
+type BlockSlot = CheckoutBlockRenderRequest["slot"];
+
+/**
+ * The three Shopify extension surfaces this one extension registers for, and the slots each one
+ * may request from the render endpoint. A target with several slots lets the merchant choose
+ * (the `slot` setting); a target with one slot always requests it.
+ */
+export const SLOTS_BY_TARGET = {
+  "purchase.checkout.block.render": [
+    "before_express_checkout",
+    "after_order_summary",
+    "before_pay_button",
+  ],
+  "purchase.thank-you.block.render": ["thank_you_after_details"],
+  "customer-account.order-status.block.render": ["order_status_after_details"],
+} as const satisfies Record<string, readonly BlockSlot[]>;
+
+export type CheckoutExtensionTarget = keyof typeof SLOTS_BY_TARGET;
+
+/** The slot a target renders: the merchant's choice if that target offers it, else its first. */
+export function slotForTarget(target: CheckoutExtensionTarget, chosen?: unknown): BlockSlot {
+  const slots: readonly BlockSlot[] = SLOTS_BY_TARGET[target];
+  return slots.find((slot) => slot === chosen) ?? slots[0]!;
+}
+
 // The extension host supplies these globals. Keep its runtime independent of the Node API.
+// Thank-you and order-status pages expose only part of the checkout API, so every member that
+// is not on all three surfaces is optional and read defensively.
 interface Signal<T> {
   value: T;
   subscribe(listener: () => void): () => void;
@@ -176,16 +207,22 @@ declare const document: {
   createElement(tag: string): CheckoutElement;
 };
 declare const shopify: {
-  settings: Signal<{ api_base_url?: string; slot?: CheckoutBlockRenderRequest["slot"] }>;
-  checkoutToken: Signal<string | undefined>;
+  settings: Signal<{ api_base_url?: string; slot?: string }>;
+  checkoutToken?: Signal<string | undefined>;
+  orderConfirmation?: Signal<{ order?: { id?: string } } | undefined>;
+  order?: Signal<{ id?: string } | undefined>;
   sessionToken: { get(): Promise<string> };
-  lines: Signal<
-    readonly { quantity: number; merchandise: { id: string; product: { id: string } } }[]
+  lines?: Signal<
+    readonly {
+      quantity: number;
+      merchandise?: { id?: string; product?: { id?: string } };
+    }[]
   >;
-  cost: { subtotalAmount: Signal<{ amount: number; currencyCode: string }> };
-  attributes: Signal<readonly { key: string; value: string }[]>;
-  instructions: Signal<{ attributes: { canUpdateAttributes: boolean } }>;
-  applyAttributeChange(change: {
+  cost?: { subtotalAmount?: Signal<{ amount: number; currencyCode: string } | undefined> };
+  localization?: { currency?: Signal<{ isoCode?: string } | undefined> };
+  attributes?: Signal<readonly { key: string; value: string }[]>;
+  instructions?: Signal<{ attributes?: { canUpdateAttributes?: boolean } }>;
+  applyAttributeChange?(change: {
     type: "updateAttribute";
     key: string;
     value: string;
@@ -226,7 +263,9 @@ function renderNode(node: ViewNode): CheckoutElement {
     element("s-text", node.authorName),
   );
   if (node.verifiedBuyer) card.append(element("s-badge", "Verified buyer"));
-  if (node.incentiveDisclosed) card.append(element("s-text", "Incentivized review"));
+  if (node.incentiveDisclosed) {
+    card.append(element("s-text", node.incentiveDisclosure || "Incentivized review"));
+  }
   if (node.insiderLabel) card.append(element("s-text", node.insiderLabel));
   return card;
 }
@@ -247,17 +286,33 @@ const CHECKOUT_BUDGET_MS = 800;
 const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
 
 async function applyAssignment(assignment: string) {
-  if (!shopify.instructions.value.attributes.canUpdateAttributes) return;
+  // Thank-you and order-status pages cannot write cart attributes: skip quietly there.
+  const apply = shopify.applyAttributeChange;
+  if (!apply || !shopify.instructions?.value?.attributes?.canUpdateAttributes) return;
   const parsed = parseObjectOrEmpty(assignment);
   for (const [experimentId, variantKey] of Object.entries(parsed)) {
     if (!experimentId || typeof variantKey !== "string" || !variantKey) continue;
     // Write one attribute per experiment so concurrent checkout blocks never overwrite each other.
     const key = EXPERIMENT_ATTR_PREFIX + experimentId;
-    const previous = shopify.attributes.value.find((attr) => attr.key === key)?.value;
+    const previous = shopify.attributes?.value?.find((attr) => attr.key === key)?.value;
     if (variantKey !== previous) {
-      await shopify.applyAttributeChange({ type: "updateAttribute", key, value: variantKey });
+      await apply.call(shopify, { type: "updateAttribute", key, value: variantKey });
     }
   }
+}
+
+const GID_PREFIX = /^gid:\/\/shopify\/[A-Za-z]+\//;
+
+/** The id the server keys exposure on: the checkout token, else the order id on post-purchase pages. */
+function cartTokenFor(target: CheckoutExtensionTarget): string | undefined {
+  const checkoutToken = shopify.checkoutToken?.value;
+  if (checkoutToken) return checkoutToken;
+  if (target === "purchase.checkout.block.render") return undefined;
+  const orderId =
+    target === "purchase.thank-you.block.render"
+      ? shopify.orderConfirmation?.value?.order?.id
+      : shopify.order?.value?.id;
+  return orderId ? orderId.replace(GID_PREFIX, "") : undefined;
 }
 
 async function getSessionTokenBounded(budgetMs: number): Promise<string | null> {
@@ -278,20 +333,26 @@ async function getSessionTokenBounded(budgetMs: number): Promise<string | null> 
 }
 
 export default function checkoutBlocks(options?: {
+  readonly target?: CheckoutExtensionTarget;
   readonly budgetMs?: number;
   readonly allowedOrigins?: readonly string[];
 }) {
+  const target = options?.target ?? "purchase.checkout.block.render";
   const budgetMs = Math.min(options?.budgetMs ?? CHECKOUT_BUDGET_MS, CHECKOUT_BUDGET_MS);
   let revision = 0;
   async function refresh(current: number) {
     const deadline = Date.now() + budgetMs;
-    const { api_base_url: apiBaseUrl, slot = "before_express_checkout" } = shopify.settings.value;
-    const cartToken = shopify.checkoutToken.value;
+    const { api_base_url: apiBaseUrl, slot: chosen } = shopify.settings.value;
+    const slot = slotForTarget(target, chosen);
+    const cartToken = cartTokenFor(target);
     if (!apiBaseUrl || !cartToken) {
       document.body.replaceChildren();
       return;
     }
-    const { amount, currencyCode } = shopify.cost.subtotalAmount.value;
+    const subtotalAmount = shopify.cost?.subtotalAmount?.value;
+    const amount = subtotalAmount?.amount ?? 0;
+    const currencyCode =
+      subtotalAmount?.currencyCode ?? shopify.localization?.currency?.value?.isoCode ?? "USD";
     const sessionToken = await getSessionTokenBounded(deadline - Date.now());
     if (current !== revision) return;
     const remainingMs = deadline - Date.now();
@@ -305,12 +366,19 @@ export default function checkoutBlocks(options?: {
       cartToken,
       currencyCode,
       subtotal: Math.round(amount * 100),
-      cartLines: shopify.lines.value.map(({ merchandise, quantity }) => ({
-        // Match the numeric IDs used by Liquid and orders/create.
-        productId: merchandise.product.id.replace("gid://shopify/Product/", ""),
-        variantId: merchandise.id.replace("gid://shopify/ProductVariant/", ""),
-        quantity,
-      })),
+      cartLines: (shopify.lines?.value ?? []).flatMap(({ merchandise, quantity }) => {
+        // Custom or deleted line items have no product: skip them rather than blank the block.
+        const productId = merchandise?.product?.id;
+        if (typeof productId !== "string" || !productId) return [];
+        return [
+          {
+            // Match the numeric IDs used by Liquid and orders/create.
+            productId: productId.replace("gid://shopify/Product/", ""),
+            variantId: (merchandise?.id ?? "").replace("gid://shopify/ProductVariant/", ""),
+            quantity,
+          },
+        ];
+      }),
       sessionToken,
       timeoutMs: remainingMs,
       ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
@@ -327,8 +395,18 @@ export default function checkoutBlocks(options?: {
       if (current === revision) document.body.replaceChildren();
     });
   };
-  shopify.settings.subscribe(update);
-  shopify.checkoutToken.subscribe(update);
-  shopify.lines.subscribe(update);
+  for (const watched of [
+    shopify.settings,
+    shopify.checkoutToken,
+    shopify.orderConfirmation,
+    shopify.order,
+    shopify.lines,
+  ]) {
+    try {
+      watched?.subscribe(update);
+    } catch {
+      // A surface that cannot be watched still renders once.
+    }
+  }
   update();
 }

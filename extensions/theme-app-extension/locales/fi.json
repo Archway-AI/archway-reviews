@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Asiakasarvostelut",
+    "count": {
+      "one": "{{ count }} arvostelu",
+      "other": "{{ count }} arvostelua"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "Ei vielä arvosteluja.",
+    "stars_label": "{{ rating }} tähteä viidestä",
+    "anonymous": "Nimetön",
+    "verified_buyer": "Vahvistettu ostaja",
+    "incentivized": "Palkkiota vastaan annettu arvostelu",
+    "video": "Video",
+    "photo_alt": "Asiakkaan arvostelukuva",
+    "histogram": {
+      "heading": "Arvosanojen jakauma",
+      "stars": {
+        "one": "{{ count }} tähti",
+        "other": "{{ count }} tähteä"
+      }
+    },
+    "ai_summary": {
+      "heading": "Tekoälyn tekemä yhteenveto arvosteluista",
+      "basis": {
+        "one": "{{ count }} arvostelu · {{ low }}–{{ high }}★",
+        "other": "{{ count }} arvostelua · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Myönteiset teemat",
+      "critical_themes": "Kriittiset teemat",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Ostajien ominaisuudet",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Kysymykset ja vastaukset",
+      "merchant": "Myyjä"
+    },
+    "translation": {
+      "translated_from": "Käännetty (alkuperäinen kieli: {{ language }})",
+      "view_original": "Näytä alkuperäinen",
+      "machine_translated": "Tekoälyn konekääntämä"
+    }
+  },
+  "design_mode": {
+    "reviews": "Archway-arvostelujen esikatselu. Tällä tuotteella ei ole vielä arvosteluja. Arvostelut näkyvät tässä julkaistussa kaupassasi.",
+    "star_rating": "Archway-tähtiarvosanan esikatselu. Se näkyy julkaistussa kaupassasi, kun tällä tuotteella on arvosteluja.",
+    "reviews_carousel": "Archway-arvostelukarusellin esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu ja arvosteluja on.",
+    "ugc_gallery": "Archway-kuvagallerian esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu ja arvosteluissa on kuvia.",
+    "all_reviews": "Archwayn kaikki arvostelut -osion esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu.",
+    "floating_tab": "Archwayn kelluvan arvostelulehtisen esikatselu. Välilehti kiinnittyy sivun reunaan julkaistussa kaupassasi, kun julkinen avaimesi on asetettu."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} / {{ scale }} tähteä",
+    "no_reviews": "Ei vielä arvosteluja"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Arvostelut",
+      "questions": "Kysymykset ja vastaukset",
+      "write_review": "Kirjoita arvostelu",
+      "ask_question": "Esitä kysymys",
+      "verified_buyer": "Vahvistettu ostaja",
+      "helpful": "Oliko hyödyllinen?",
+      "report": "Ilmoita",
+      "show_original": "Näytä alkuperäinen",
+      "translate": "Näytä käännös",
+      "ai_topics": "Tekoälyn ehdottamat aiheet:",
+      "ai_summary": "Tekoälyn tekemä yhteenveto arvosteluista",
+      "show_more": "Näytä lisää arvosteluja",
+      "search_placeholder": "Hae arvosteluista",
+      "with_media": "Kuvien ja videoiden kanssa",
+      "verified_only": "Vahvistetut ostajat",
+      "free_product": "Palkkiota vastaan annettu arvostelu",
+      "store_response": "Kaupan vastaus",
+      "no_reviews": "Ei vielä arvosteluja"
+    }
+  }
+}

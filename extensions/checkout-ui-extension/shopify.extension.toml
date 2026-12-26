@@ -9,6 +9,14 @@ handle = "archway-checkout-social-proof"
 target = "purchase.checkout.block.render"
 module = "./src/CheckoutBlocks.ts"
 
+[[extensions.targeting]]
+target = "purchase.thank-you.block.render"
+module = "./src/ThankYouBlocks.ts"
+
+[[extensions.targeting]]
+target = "customer-account.order-status.block.render"
+module = "./src/OrderStatusBlocks.ts"
+
 [extensions.capabilities]
 network_access = true
 block_progress = false

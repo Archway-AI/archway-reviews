@@ -227,9 +227,9 @@ describe("R7 P2-09 a drawer refresh never silently retargets a nested decision",
     (item: Item) => Record<string, unknown>,
   ][] = [
     [
-      "Unpublish",
+      "Hide",
       "published",
-      "Unpublish review",
+      "Hide review",
       (item) => ({ ...item, revisionN: item.revisionN + 1 }),
       (item) => ({ action: "unpublish", revision: item.revisionN }),
     ],
@@ -436,11 +436,11 @@ describe("R8 P2-05 Refresh never adopts a target the open action no longer appli
     });
     await settle();
     const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Unpublish review");
+      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Hide review");
 
     openDrawer(view, original.id);
     await settle();
-    click(byText(drawer() as HTMLElement, "button", "Unpublish"));
+    click(byText(drawer() as HTMLElement, "button", "Hide"));
     fillNestedNote(NOTE);
     live = {
       ...original,

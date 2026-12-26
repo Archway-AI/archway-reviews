@@ -14,6 +14,7 @@ import {
   type SharedRateLimit,
 } from "../../src/api/rate-limit.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
+import { DEFAULT_WIDGET_THEME, publicWidgetTheme } from "../../src/domain/widget-theme.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
 import { HostAdapterError, postAdminGraphql } from "../../src/service/host-rating-adapters.ts";
@@ -226,8 +227,26 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
             average: null,
             histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 },
           },
+          filteredCount: 0,
           nextCursor: null,
+          config: {
+            pageSize: 10,
+            showVerifiedBadge: true,
+            showPhotos: true,
+            richSnippetsProductJsonLd: true,
+            theme: publicWidgetTheme(DEFAULT_WIDGET_THEME),
+          },
         }),
+        productWidgetBundle: async () => {
+          throw new Error("not used by the media route");
+        },
+        feed: async () => {
+          throw new Error("not used by the media route");
+        },
+        productRatings: async () => ({}),
+        widgets: async () => {
+          throw new Error("not used by the media route");
+        },
         publishedMediaBlobRef: async () => ({
           id: randomUUID(),
           reviewId: randomUUID(),

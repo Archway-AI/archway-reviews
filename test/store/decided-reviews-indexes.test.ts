@@ -120,6 +120,21 @@ describe("decided review list indexes over PostgreSQL (migration 0033)", () => {
     ]);
   });
 
+  it("indexes decision reverts once, and keeps 0037's two filtered decided-review indexes", async () => {
+    const { rows } = await w.pool.query<{ indexname: string }>(
+      `select indexname from pg_indexes
+       where schemaname = 'public'
+         and ((tablename = 'decision' and indexdef like '%reverts_decision_id%')
+           or indexname like 'review_decided_%')
+       order by indexname`,
+    );
+    expect(rows.map((row) => row.indexname)).toEqual([
+      "decision_reverts_decision",
+      "review_decided_product_submitted",
+      "review_decided_state_submitted",
+    ]);
+  });
+
   it("avoids sequential scans of decision and returns page 1 quickly under RLS", async () => {
     const plans: Array<{ sql: string; root: PlanNode | undefined; execMs: number }> = [];
 

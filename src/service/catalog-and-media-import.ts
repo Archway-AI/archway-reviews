@@ -34,8 +34,10 @@ export interface CatalogProductMeta {
 
 /** Admin GraphQL `nodes(ids:)` accepts at most 250 IDs; stay well under it. */
 export const CATALOG_BATCH_SIZE = 100;
-export const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
-export const MAX_CATALOG_CACHE_ENTRIES = 2_000;
+export const DEFAULT_CATALOG_CACHE_TTL_MS = 15 * 60 * 1000;
+export const MAX_CATALOG_CACHE_ENTRIES = 5_000;
+/** How long a feed waits for the catalog before it falls back to the product ID. */
+export const DEFAULT_CATALOG_FEED_TIMEOUT_MS = 5_000;
 
 export const CATALOG_NODES_QUERY = `query ReviewsCatalogProducts($ids: [ID!]!, $mpnNamespace: String!, $mpnKey: String!) {
   nodes(ids: $ids) {
@@ -76,10 +78,14 @@ export interface GraphqlCatalogResolverDeps {
 }
 
 export interface CatalogResolver {
-  /** Resolves products by ID; unknown or non-product IDs are absent from the result. */
+  /**
+   * Resolves products by ID; unknown, invalid or non-product IDs are absent from the result.
+   * `signal` aborts the lookup: in-flight requests are cancelled and no further batch starts.
+   */
   resolveProducts(
     tenantId: string,
     productIds: readonly string[],
+    options?: { readonly signal?: AbortSignal },
   ): Promise<ReadonlyMap<string, CatalogProductMeta>>;
   resolveProduct(tenantId: string, productId: string): Promise<CatalogProductMeta | null>;
   clearCache(tenantId?: string): void;
@@ -147,13 +153,19 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
   async function resolveProducts(
     tenantId: string,
     productIds: readonly string[],
+    options: { readonly signal?: AbortSignal } = {},
   ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+    const { signal } = options;
     const result = new Map<string, CatalogProductMeta>();
     const at = now();
     const missing: string[] = [];
     for (const id of new Set(productIds)) {
-      const hit = cache.get(cacheKey(tenantId, id));
+      const key = cacheKey(tenantId, id);
+      const hit = cache.get(key);
       if (hit && hit.expiresAt > at) {
+        // A hit is the most recently used entry, so eviction drops the coldest product first.
+        cache.delete(key);
+        cache.set(key, hit);
         if (hit.value) result.set(id, hit.value);
       } else {
         missing.push(id);
@@ -166,14 +178,22 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
     const baseUrl = await baseUrlFor(tenantId);
 
     for (let i = 0; i < missing.length; i += CATALOG_BATCH_SIZE) {
+      signal?.throwIfAborted();
       const batch = missing.slice(i, i + CATALOG_BATCH_SIZE);
       const gidToIds = new Map<string, string[]>();
       for (const id of batch) {
-        const gid = toProductGid(id, session.productGidPrefix);
+        let gid: string;
+        try {
+          gid = toProductGid(id, session.productGidPrefix);
+        } catch {
+          // An ID that cannot be a product (not numeric, say) is absent; the rest still resolve.
+          continue;
+        }
         const list = gidToIds.get(gid);
         if (list) list.push(id);
         else gidToIds.set(gid, [id]);
       }
+      if (gidToIds.size === 0) continue;
       const data = await postAdminGraphql<{ nodes?: readonly (ProductNode | null)[] }>(
         fetchImpl,
         session,
@@ -184,6 +204,8 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
           mpnNamespace: mpnMetafield.namespace,
           mpnKey: mpnMetafield.key,
         },
+        undefined,
+        signal,
       );
       const found = new Set<string>();
       for (const node of data.nodes ?? []) {
@@ -223,6 +245,85 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
   };
 }
 
+export interface ResolveCatalogOrEmptyOptions {
+  /** Default `DEFAULT_CATALOG_FEED_TIMEOUT_MS`. */
+  readonly timeoutMs?: number;
+  /** Told why the lookup failed. Callers must log a fixed message, never the error itself. */
+  readonly onError?: (error: unknown) => void;
+}
+
+/**
+ * Looks products up for a feed and never throws. A missing session, a GraphQL error or a timeout
+ * gives an empty map, so the feed falls back to the product ID instead of failing.
+ */
+export async function resolveCatalogOrEmpty(
+  catalog: Pick<CatalogResolver, "resolveProducts"> | undefined,
+  tenantId: string,
+  productIds: Iterable<string>,
+  options: ResolveCatalogOrEmptyOptions = {},
+): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+  const ids = [...new Set(productIds)];
+  if (!catalog || ids.length === 0) return new Map();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CATALOG_FEED_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lookup = Promise.resolve().then(() =>
+      catalog.resolveProducts(tenantId, ids, { signal: controller.signal }),
+    );
+    // A lookup that fails after the timeout already won must not become an unhandled rejection.
+    lookup.catch(() => {});
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error("Catalog lookup timed out");
+        controller.abort(error);
+        reject(error);
+      }, timeoutMs);
+    });
+    return await Promise.race([lookup, timeout]);
+  } catch (error) {
+    try {
+      options.onError?.(error);
+    } catch {
+      // A failing logger must not break the feed either.
+    }
+    return new Map();
+  } finally {
+    clearTimeout(timer);
+    // Whatever settled first, nothing of the lookup may keep running.
+    controller.abort();
+  }
+}
+
+export interface CatalogFeedFields {
+  readonly productName: string;
+  readonly productUrl: string;
+  readonly sku: string;
+  readonly brand: string;
+  readonly gtin?: string;
+  readonly mpn?: string;
+}
+
+/**
+ * The product fields of one feed record. Without catalog data this is exactly the product-ID
+ * fallback, so a catalog failure leaves the feed as it was before enrichment.
+ */
+export function catalogFeedFields(
+  productId: string,
+  meta: CatalogProductMeta | undefined,
+  context: { readonly storefrontBase: string; readonly publisherName: string },
+): CatalogFeedFields {
+  const slug = meta?.handle ?? productId;
+  return {
+    productName: nonEmpty(meta?.title) ?? productId,
+    productUrl: `${context.storefrontBase}/products/${encodeURIComponent(slug)}`,
+    sku: meta?.sku ?? productId,
+    brand: meta?.brand ?? context.publisherName,
+    ...(meta?.gtin ? { gtin: meta.gtin } : {}),
+    ...(meta?.mpn ? { mpn: meta.mpn } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // SSRF-guarded remote media importer
 // ---------------------------------------------------------------------------------------------
@@ -233,6 +334,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export type MediaImportErrorCode =
   | "invalid_tenant"
+  | "tenant_inactive"
   | "ssrf_rejected"
   | "too_many_redirects"
   | "redirect_without_location"
@@ -292,6 +394,10 @@ export interface RemoteMediaImporter {
   importFromUrl(input: {
     readonly tenantId: string;
     readonly rawUrl: string;
+    /** Runs after validation and before `putMediaBlob`; returning `false` aborts without writing bytes. */
+    readonly beforeUpload?: (storageKey: string) => Promise<boolean>;
+    /** Runs if `putMediaBlob` throws, so a pre-recorded upload intent can be discarded. */
+    readonly onPutError?: (storageKey: string) => Promise<void>;
   }): Promise<ImportedMedia>;
 }
 
@@ -475,7 +581,7 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
   }
 
   return {
-    async importFromUrl({ tenantId, rawUrl }) {
+    async importFromUrl({ tenantId, rawUrl, beforeUpload, onPutError }) {
       if (!isUuid(tenantId)) throw new MediaImportError("invalid_tenant", "Invalid tenant ID");
       const response = await fetchFollowingSafeRedirects(rawUrl);
       if (!response.ok) {
@@ -490,12 +596,20 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       const checked = inspectAndSanitizeImage(raw);
       if (!checked.ok) throw new MediaImportError(checked.error, "Remote media was refused");
       const storageKey = `media/${tenantId}/${randomUUID()}.${checked.extension}`;
-      await deps.putMediaBlob({
-        tenantId,
-        storageKey,
-        mimeType: checked.mimeType,
-        bytes: checked.sanitizedBytes,
-      });
+      if (beforeUpload && !(await beforeUpload(storageKey))) {
+        throw new MediaImportError("tenant_inactive", "Tenant is no longer active");
+      }
+      try {
+        await deps.putMediaBlob({
+          tenantId,
+          storageKey,
+          mimeType: checked.mimeType,
+          bytes: checked.sanitizedBytes,
+        });
+      } catch (error) {
+        await onPutError?.(storageKey).catch(() => {});
+        throw error;
+      }
       return {
         storageKey,
         mimeType: checked.mimeType,

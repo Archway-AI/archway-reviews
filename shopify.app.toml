@@ -8,11 +8,13 @@ handle = "archway-reviews"
 application_url = "https://reviews.example.com"
 embedded = true
 
-# Theme App Extension, Shopify Plus Checkout UI, Flow Triggers, and Customer Accounts UI.
+# Theme App Extension, Shopify Plus Checkout UI, Flow Triggers, Flow Actions, and Customer
+# Accounts UI.
 extension_directories = [
   "extensions/theme-app-extension",
   "extensions/checkout-ui-extension",
   "extensions/flow-triggers",
+  "extensions/flow-actions",
   "extensions/customer-account-ui",
 ]
 
@@ -40,7 +42,7 @@ topics = ["fulfillments/update", "fulfillment_events/create"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
-topics = ["customers_email_marketing_consent/update"]
+topics = ["customers_email_marketing_consent/update", "customers_marketing_consent/update"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]

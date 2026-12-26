@@ -98,28 +98,60 @@ type ItemRow = Omit<
 
 export const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (c) => `\\${c}`);
 
+const DECIDED_REVIEW = `r.tenant_id = $1 and r.state in ('published', 'rejected', 'unpublished')`;
+
+/** A decision `d` that can be effective: review scope, not a revert, and not undone by one. */
+const CANDIDATE_DECISION = `d.scope = 'review' and d.action <> 'revert'
+  and not exists (select 1 from decision x where x.tenant_id = d.tenant_id
+    and x.review_id = d.review_id and x.reverts_decision_id = d.id)`;
+
 /**
- * Only decided states, and only the decided revision's rating (16 CFR 465): the published revision
- * for published and unpublished reviews, the rejected one for rejected reviews. A pending edit's
- * rating is never selected, matched or filtered on.
+ * Only the decided revision (16 CFR 465): the published revision for published and unpublished
+ * reviews, the rejected one for rejected reviews. A pending edit is never selected, matched or
+ * filtered on.
  */
-const DECIDED_FROM = `
-  from review r
-  join lateral (
+const DECIDED_REVISION = `join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
+  and v.n = case when r.state = 'rejected' then eff.revision_n
+                 else coalesce(r.published_revision, eff.revision_n) end`;
+
+const EFFECTIVE_DECISION = `join lateral (
     select d.id, d.action, d.reason_code, d.at, d.actor_role, d.revision_n
     from decision d
-    where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review'
-      and d.action <> 'revert'
-      and not exists (select 1 from decision x where x.reverts_decision_id = d.id)
+    where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
     order by d.seq desc limit 1
-  ) eff on true
-  join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
-    and v.n = case when r.state = 'rejected' then eff.revision_n
-                   else coalesce(r.published_revision, eff.revision_n) end
-  where r.tenant_id = $1 and r.state in ('published', 'rejected', 'unpublished')`;
+  ) eff on true`;
 
-function filterSql(filter: DecidedReviewFilter, params: unknown[]): string {
+/** Every decided review with its effective decision `eff` and decided revision `v`. */
+const DECIDED_FROM_REVISIONS = `from review r
+  join (
+    select distinct on (d.review_id) d.review_id, d.revision_n
+    from decision d
+    where d.tenant_id = $1 and ${CANDIDATE_DECISION}
+    order by d.review_id, d.seq desc
+  ) eff on eff.review_id = r.id
+  ${DECIDED_REVISION}
+  where ${DECIDED_REVIEW}`;
+
+/**
+ * Every decided review, reading only `review` and an index probe of `decision`. Revisions are
+ * append-only and every decision and published_revision names one that exists, so a decided
+ * review has a decided revision exactly when it has an effective decision. The probe is a lateral
+ * `limit 1`: an `exists` becomes a semi-join, which the planner may hash over a full scan of
+ * `decision`.
+ */
+const DECIDED_FROM_REVIEWS = `from review r
+  join lateral (select 1 from decision d
+    where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
+    limit 1) decided on true
+  where ${DECIDED_REVIEW}`;
+
+/** A published review's rating is `r.published_rating`, so only other ratings and search read `v`. */
+function filterSql(
+  filter: DecidedReviewFilter,
+  params: unknown[],
+): { readonly sql: string; readonly readsRevision: boolean } {
   const clauses: string[] = [];
+  let readsRevision = false;
   const param = (value: unknown) => {
     params.push(value);
     return `$${params.length}`;
@@ -127,7 +159,12 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]): string {
   if (filter.state !== undefined)
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
-  if (filter.rating !== undefined) clauses.push(`v.rating = ${param(filter.rating)}`);
+  if (filter.rating !== undefined && filter.state === "published") {
+    clauses.push(`r.published_rating = ${param(filter.rating)}`);
+  } else if (filter.rating !== undefined) {
+    clauses.push(`v.rating = ${param(filter.rating)}`);
+    readsRevision = true;
+  }
   if (filter.subject !== undefined)
     clauses.push(`r.subject_kind = ${param(filter.subject)}::subject_kind`);
   if (filter.replied !== undefined)
@@ -139,8 +176,9 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]): string {
     clauses.push(
       `(v.title ilike ${p} escape '\\' or v.body ilike ${p} escape '\\' or r.author_display_name ilike ${p} escape '\\')`,
     );
+    readsRevision = true;
   }
-  return clauses.map((clause) => ` and ${clause}`).join("");
+  return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision };
 }
 
 export async function decidedReviewPage(
@@ -149,9 +187,11 @@ export async function decidedReviewPage(
   filter: DecidedReviewFilter,
 ): Promise<DecidedReviewPage> {
   const params: unknown[] = [tenantId];
-  const where = DECIDED_FROM + filterSql(filter, params);
+  const filters = filterSql(filter, params);
+  const matched =
+    (filters.readsRevision ? DECIDED_FROM_REVISIONS : DECIDED_FROM_REVIEWS) + filters.sql;
   const { rows: counted } = await db.query<{ total: number }>(
-    `select count(*)::int as total ${where}`,
+    `select count(*)::int as total ${matched}`,
     params,
   );
   const { rows } = await db.query<ItemRow>(
@@ -159,7 +199,8 @@ export async function decidedReviewPage(
        r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        r.affiliation::text as affiliation,
-       coalesce((r.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+       (coalesce(r.incentive ->> 'kind' = 'free_product', false)
+         or coalesce((r.incentive ->> 'disclosed')::boolean, false)) as "incentiveDisclosed",
        r.submitted_at as "submittedAt",
        v.n as "revisionN", v.rating, v.title, v.body,
        eff.id as "decisionId", eff.action as "decisionKind", eff.reason_code as "decisionReason",
@@ -168,9 +209,15 @@ export async function decidedReviewPage(
          where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
        (select count(*)::int from review_media m
          where m.tenant_id = r.tenant_id and m.review_id = r.id) as "mediaCount"
-     ${where}
-     order by r.submitted_at desc, r.id desc
-     limit $${params.length + 1} offset $${params.length + 2}`,
+     from (
+       select r.id ${matched}
+       order by r.submitted_at desc, r.id desc
+       limit $${params.length + 1} offset $${params.length + 2}
+     ) page
+     join review r on r.tenant_id = $1 and r.id = page.id
+     ${EFFECTIVE_DECISION}
+     ${DECIDED_REVISION}
+     order by r.submitted_at desc, r.id desc`,
     [...params, filter.limit, filter.offset],
   );
   const ids = rows.map((row) => row.id);

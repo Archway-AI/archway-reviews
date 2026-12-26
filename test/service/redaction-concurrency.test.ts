@@ -112,10 +112,15 @@ describe("redaction and signed-link submits under concurrency", () => {
   });
   afterAll(() => w.close());
 
-  function linkFor(tenantId: string, orderId: string): string {
+  function linkFor(tenantId: string, orderId: string, customerId = `cust-${orderId}`): string {
     return mintCollectionLinkToken(
       keyring,
-      { tenantId, requestId: randomUUID(), orderId },
+      {
+        tenantId,
+        requestId: randomUUID(),
+        orderId,
+        boundIdentity: { customerId, emailHmac: null },
+      },
       Math.floor(w.clock.now().getTime() / 1000),
     );
   }
@@ -125,8 +130,9 @@ describe("redaction and signed-link submits under concurrency", () => {
     orderId: string,
     overrides: Partial<OrderCreatedInput> = {},
   ): Promise<string> {
-    await requests.recordOrderCreated(tenantId, orderInput(orderId, overrides));
-    return linkFor(tenantId, orderId);
+    const input = orderInput(orderId, overrides);
+    await requests.recordOrderCreated(tenantId, input);
+    return linkFor(tenantId, orderId, input.customerId ?? `cust-${orderId}`);
   }
 
   const liveOrderReviews = (tenantId: string, orderId: string) =>
@@ -238,6 +244,46 @@ describe("redaction and signed-link submits under concurrency", () => {
   }
 
   describe("customers/redact", () => {
+    it("handleCustomerRedact locks the tenant row before any request or order row", async () => {
+      const { id } = await w.tenant("redact-lock-order.myshopify.com");
+      const email = "lock-order@example.com";
+      await requests.recordOrderCreated(id, orderInput("ord-lock", { customerId: "901", email }));
+      expect(
+        await count(
+          w.pool,
+          "select count(*)::int as n from review_request_order where tenant_id = $1",
+          [id],
+        ),
+      ).toBe(1);
+
+      // An uninstall or shop/redact holds the tenant row, then takes the request and order rows.
+      const holder = await w.pool.connect();
+      let redacting: Promise<unknown> | undefined;
+      try {
+        await holder.query("begin");
+        await holder.query("select 1 from tenant where id = $1 for update", [id]);
+        redacting = requests.handleCustomerRedact(id, "901", email, ["ord-lock"]);
+        await waitForLockWaiter(w.pool);
+        // The waiting redaction holds none of them yet, so the holder takes them all: no deadlock.
+        for (const table of ["request", "review_request_order", "mail_send_idempotency"]) {
+          await holder.query(`select 1 from ${table} where tenant_id = $1 for update nowait`, [id]);
+        }
+        await holder.query("rollback");
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      await redacting;
+      expect(
+        await count(
+          w.pool,
+          `select count(*)::int as n from review_request_order
+           where tenant_id = $1 and order_id = 'ord-lock' and recipient_email_enc is not null`,
+          [id],
+        ),
+      ).toBe(0);
+    });
+
     it("revokes a guest order matched by email before it erases, so a late signed-link submit is refused", async () => {
       const shop = "redact-order-first.myshopify.com";
       const { id } = await w.tenant(shop);

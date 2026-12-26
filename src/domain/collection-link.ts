@@ -7,11 +7,22 @@ const MAX_COLLECTION_TOKEN_CHARS = 2048;
 /** Signed collection magic links remain reusable for 60 days after send (§5.6). */
 export const COLLECTION_LINK_TTL_SEC = 60 * 86_400;
 
+export interface CollectionLinkIdentityBinding {
+  readonly customerId: string | null;
+  readonly emailHmac: string | null;
+}
+
 export interface MintCollectionLinkParams {
   readonly tenantId: string;
   readonly requestId: string;
   readonly orderId: string;
   readonly ttlSec?: number;
+  /**
+   * Optional order-owner identity bound into the signed token at mint time (`FINAL18-P1-02`) so
+   * previously issued collection authority is rejected if the order is later reassigned to a
+   * different customer/email.
+   */
+  readonly boundIdentity?: CollectionLinkIdentityBinding;
 }
 
 export type VerifyCollectionLinkResult =
@@ -21,6 +32,7 @@ export type VerifyCollectionLinkResult =
       readonly requestId: string;
       readonly orderId: string;
       readonly keyId: string;
+      readonly boundIdentity?: CollectionLinkIdentityBinding;
     }
   | {
       readonly ok: false;
@@ -40,6 +52,7 @@ export function mintCollectionLinkToken(
   const keyId = keyring.currentKeyId(params.tenantId);
   const key = keyring.tenantKey(params.tenantId, keyId, "collection_link");
   const exp = nowSec + (params.ttlSec ?? COLLECTION_LINK_TTL_SEC);
+  const bound = params.boundIdentity;
   const body = Buffer.from(
     JSON.stringify({
       t: params.tenantId,
@@ -48,6 +61,13 @@ export function mintCollectionLinkToken(
       k: keyId,
       iat: nowSec,
       exp,
+      ...(bound
+        ? {
+            b: 1,
+            ...(bound.customerId !== null ? { c: bound.customerId } : {}),
+            ...(bound.emailHmac !== null ? { eh: bound.emailHmac } : {}),
+          }
+        : {}),
     }),
     "utf8",
   ).toString("base64url");
@@ -74,6 +94,9 @@ export function verifyCollectionLinkToken(
     o?: unknown;
     k?: unknown;
     exp?: unknown;
+    b?: unknown;
+    c?: unknown;
+    eh?: unknown;
   };
   try {
     parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as typeof parsed;
@@ -101,6 +124,29 @@ export function verifyCollectionLinkToken(
     return { ok: false, error: "invalid_claims" };
   }
 
+  let boundIdentity: CollectionLinkIdentityBinding | undefined;
+  if (parsed.b !== undefined) {
+    if (parsed.b !== 1) return { ok: false, error: "invalid_claims" };
+    if (
+      parsed.c !== undefined &&
+      (typeof parsed.c !== "string" || parsed.c.length === 0 || parsed.c.length > 128)
+    ) {
+      return { ok: false, error: "invalid_claims" };
+    }
+    if (
+      parsed.eh !== undefined &&
+      (typeof parsed.eh !== "string" || parsed.eh.length === 0 || parsed.eh.length > 128)
+    ) {
+      return { ok: false, error: "invalid_claims" };
+    }
+    boundIdentity = {
+      customerId: typeof parsed.c === "string" ? parsed.c : null,
+      emailHmac: typeof parsed.eh === "string" ? parsed.eh : null,
+    };
+  } else if (parsed.c !== undefined || parsed.eh !== undefined) {
+    return { ok: false, error: "invalid_claims" };
+  }
+
   if (parsed.exp <= nowSec) return { ok: false, error: "expired_token" };
 
   let key: Uint8Array;
@@ -123,5 +169,6 @@ export function verifyCollectionLinkToken(
     requestId: parsed.r,
     orderId: parsed.o,
     keyId: parsed.k,
+    ...(boundIdentity ? { boundIdentity } : {}),
   };
 }

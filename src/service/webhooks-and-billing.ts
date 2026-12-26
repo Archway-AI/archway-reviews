@@ -40,7 +40,11 @@ import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  lockTenantState,
+  lockTenantStateWithGeneration,
+} from "../store/tenants.ts";
 import * as store from "../store/webhooks-and-billing.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
@@ -687,6 +691,10 @@ export function createBillingService(deps: {
       if (!parsed.ok) throw new ReviewError("invalid_content", { reason: parsed.error });
       const update = parsed.value;
       const row = await run(tenantId, async (db) => {
+        // Tenant row first. An uninstalled shop still takes its late cancel or freeze; a redacting
+        // or redacted one takes nothing, so a webhook cannot recreate a row that redaction removed.
+        const state = await lockTenantState(db, tenantId);
+        if (!state || state === "redacting") return undefined;
         const current = await store.lockSubscription(db, tenantId);
         if (update.status === "pending") {
           return current;
@@ -706,7 +714,7 @@ export function createBillingService(deps: {
           clock.now(),
         );
       });
-      return view(row);
+      return row === undefined ? null : view(row);
     },
 
     /**
@@ -726,7 +734,7 @@ export function createBillingService(deps: {
       actor: Actor,
     ) {
       requireLead(actor);
-      if (!provider) {
+      if (!provider && input.planTier !== "free") {
         throw new ReviewError("invalid_command", { reason: "billing_provider_unavailable" });
       }
       if (!isPlanTier(input.planTier)) {
@@ -747,6 +755,52 @@ export function createBillingService(deps: {
         throw new ReviewError("invalid_content", { reason: "invalid_return_url" });
       const trialDays = boundedInt(input.trialDays, 0, MAX_TRIAL_DAYS, 0);
 
+      // A $0 plan never reaches the host: there is nothing to approve and no charge to create.
+      if (priceUsd === 0) {
+        const row = await run(tenantId, async (db) => {
+          await assertTenantActive(db, tenantId);
+          const current = await store.lockSubscription(db, tenantId);
+          // The provider has no cancel call, so a live paid charge would keep billing the
+          // merchant after the switch. Refuse until the host subscription is cancelled.
+          if (
+            current?.externalSubscriptionId &&
+            (current.status === "active" ||
+              current.status === "past_due" ||
+              current.status === "trial" ||
+              current.status === "frozen")
+          ) {
+            throw new ReviewError("invalid_content", {
+              reason: "cancel_paid_subscription_first",
+            });
+          }
+          return store.upsertSubscription(
+            db,
+            tenantId,
+            {
+              planTier,
+              billingInterval: "monthly",
+              status: "active",
+              externalSubscriptionId: null,
+              pendingExternalSubscriptionId: null,
+              monthlyOrderLimit: PLAN_CATALOG[planTier].monthlyOrderLimit,
+              currentPeriodEnd: null,
+            },
+            clock.now(),
+          );
+        });
+        if (!row) throw new ReviewError("not_found");
+        return {
+          confirmationUrl: returnUrl.url.href,
+          requested: { planTier, billingInterval, priceUsd, test: testMode, trialDays: 0 },
+          ...view(row),
+        };
+      }
+
+      if (!provider) {
+        throw new ReviewError("invalid_command", { reason: "billing_provider_unavailable" });
+      }
+      // No live charge for a shop that has already ended. The check after the call still decides.
+      await run(tenantId, (db) => assertTenantActive(db, tenantId));
       const result = await provider.createSubscription({
         tenantId,
         planTier,
@@ -759,6 +813,7 @@ export function createBillingService(deps: {
       });
 
       const row = await run(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const current = await store.lockSubscription(db, tenantId);
         // Never overwrite an active, past-due, or already-identified trial subscription ID:
         // store the unapproved checkout ID in `pending_external_subscription_id` instead so an

@@ -1,0 +1,92 @@
+{%- comment -%}
+  Archway Reviews: Product and FAQPage JSON-LD, rendered by blocks/reviews.liquid.
+  Takes payload, review_count, summary_average, show_product_jsonld, published_questions, show_qa and product.
+  `shop` is a global object. Every user-written field passes `| json` and the `<` / `>` guard.
+  Whitespace control is exact: the output has no text outside the script elements.
+{%- endcomment -%}
+  {%- comment -%}json_lt and json_gt are the JSON escapes for "<" and ">", written as a backslash, "u", then the hex digits.{%- endcomment -%}
+  {%- capture json_lt %}\u{{ '003c' }}{% endcapture -%}
+  {%- capture json_gt %}\u{{ '003e' }}{% endcapture -%}
+
+  {%- if review_count > 0 and show_product_jsonld -%}
+    {%- assign ld_count = 0 -%}
+    {%- capture ld_reviews -%}
+      {%- for rev in payload.reviews -%}
+        {%- if ld_count >= 10 -%}{%- break -%}{%- endif -%}
+        {%- if rev.subjectKind == 'store' -%}{%- continue -%}{%- endif -%}
+        {%- comment -%}Never publish machine text as the reviewer's words: translated reviews use the original, or are skipped.{%- endcomment -%}
+        {%- if rev.isTranslated and rev.originalBody == blank -%}{%- continue -%}{%- endif -%}
+        {%- assign ld_rating = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
+        {%- assign ld_title = rev.title -%}
+        {%- capture disclosed_prefix -%}
+          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosure != blank %}[{{ rev.incentiveDisclosure }}] {% elsif rev.incentiveDisclosed %}[Incentivized review] {% endif %}
+        {%- endcapture -%}
+        {%- capture ld_body -%}
+          {{ rev.body }}
+        {%- endcapture -%}
+        {%- if rev.isTranslated -%}
+          {%- assign ld_title = rev.originalTitle -%}
+          {%- assign ld_body = rev.originalBody -%}
+        {%- endif -%}
+        {%- assign disclosed_body = disclosed_prefix | append: ld_body -%}
+        {%- if ld_count > 0 -%},{%- endif -%}
+        {
+          "@type": "Review",
+          "author": { "@type": "Person", "name": {{ rev.authorName | strip | default: 'Anonymous' | json | replace: '<', json_lt | replace: '>', json_gt }} },
+          "datePublished": {{ rev.submittedAt | slice: 0, 10 | json | replace: '<', json_lt | replace: '>', json_gt }},
+          {% if ld_title != blank %}"name": {{ ld_title | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
+          "reviewBody": {{ disclosed_body | json | replace: '<', json_lt | replace: '>', json_gt }},
+          "reviewRating": {
+            "@type": "Rating",
+            "ratingValue": {{ ld_rating | json | replace: '<', json_lt | replace: '>', json_gt }},
+            "bestRating": 5,
+            "worstRating": 1
+          }
+        }
+        {%- assign ld_count = ld_count | plus: 1 -%}
+      {%- endfor -%}
+    {%- endcapture -%}
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": {{ product.title | json | replace: '<', json_lt | replace: '>', json_gt }},
+        "url": {{ shop.url | append: product.url | json | replace: '<', json_lt | replace: '>', json_gt }}
+        {%- if summary_average >= 1 -%},
+        "aggregateRating": {
+          "@type": "AggregateRating",
+          "ratingValue": {{ summary_average | round: 1 | json | replace: '<', json_lt | replace: '>', json_gt }},
+          "ratingCount": {{ review_count | json | replace: '<', json_lt | replace: '>', json_gt }},
+          "bestRating": 5,
+          "worstRating": 1
+        }
+        {%- endif -%}
+        {%- if ld_count > 0 -%},
+        "review": [{{ ld_reviews }}]
+        {%- endif %}
+      }
+    </script>
+  {%- endif -%}
+
+  {%- if show_qa != false and published_questions != blank -%}
+    {%- assign faq_count = 0 -%}
+    {%- capture faq_entities -%}
+      {%- for question in published_questions -%}
+        {%- if question.answers.size > 0 -%}
+          {%- if faq_count > 0 -%},{%- endif -%}
+          { "@type": "Question", "name": {{ question.body | json | replace: '<', json_lt | replace: '>', json_gt }}, "acceptedAnswer": [
+            {%- for answer in question.answers -%}
+              {%- unless forloop.first -%},{%- endunless -%}
+              { "@type": "Answer", "text": {{ answer.body | json | replace: '<', json_lt | replace: '>', json_gt }} }
+            {%- endfor -%}
+          ] }
+          {%- assign faq_count = faq_count | plus: 1 -%}
+        {%- endif -%}
+      {%- endfor -%}
+    {%- endcapture -%}
+    {%- if faq_count > 0 -%}
+      <script type="application/ld+json">
+        { "@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{{ faq_entities }}] }
+      </script>
+    {%- endif -%}
+  {%- endif -%}

@@ -1,0 +1,48 @@
+{%- comment -%}
+  Archway Reviews: the photos and videos of one review, rendered by blocks/reviews.liquid.
+  Takes rev, media_fields and show_photos. A URL is used only when it is https:// or a single-slash path.
+{%- endcomment -%}
+{% if show_photos %}
+        {% for media in rev.media %}
+          {% assign media_src = '' %}
+          {% assign playback = '' %}
+          {% assign poster = '' %}
+          {% for field in media_fields %}
+            {% assign candidate = media[field] %}
+            {% if candidate == blank %}{% continue %}{% endif %}
+            {% assign encoded = candidate | url_encode %}
+            {% if encoded contains '%5C' or encoded contains '%09' or encoded contains '%0A' or encoded contains '%0D' %}
+              {% continue %}
+            {% endif %}
+            {% assign scheme = candidate | slice: 0, 8 | downcase %}
+            {% assign first = candidate | slice: 0 %}
+            {% assign prefix = candidate | slice: 0, 2 %}
+            {% if scheme == 'https://' or first == '/' and prefix != '//' %}
+              {% if field == 'posterUrl' %}
+                {% assign poster = candidate %}
+              {% elsif field == 'playbackUrl' %}
+                {% assign playback = candidate %}
+              {% else %}
+                {% assign media_src = candidate %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {% if media.kind == 'video' %}
+            <span class="archway-badge-video">{{ 'reviews.video' | t }}</span>
+            {% if playback != blank or media_src != blank %}
+              <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
+                {% if playback != blank %}
+                  <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
+                {% endif %}
+                {% if media_src != blank and media_src != playback %}
+                  <source src="{{ media_src | escape }}">
+                {% endif %}
+              </video>
+            {% endif %}
+          {% elsif media.kind == 'image' and media_src != blank %}
+            {% assign img_width = media.width | default: 640 | at_least: 1 %}
+            {% assign img_height = media.height | default: 480 | at_least: 1 %}
+            <img loading="lazy" src="{{ media_src | escape }}" width="{{ img_width | escape }}" height="{{ img_height | escape }}" alt="{{ 'reviews.photo_alt' | t | escape }}">
+          {% endif %}
+        {% endfor %}
+        {% endif -%}

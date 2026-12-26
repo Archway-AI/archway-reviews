@@ -80,7 +80,7 @@ export function EvidenceDialog(props: EvidenceDialogProps) {
             className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
           >
             <p className="min-w-0 text-ds-foreground">
-              We couldn't reload this review. It may have been decided or changed.
+              We couldn't reload this review. It may have been reviewed or changed.
             </p>
             <Button
               size="sm"

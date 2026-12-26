@@ -4,9 +4,14 @@ import {
   type ReviewAnalytics,
 } from "../../../../src/domain/analytics.ts";
 import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts";
+import type { SmsSettingsConfigV1, WidgetThemeConfigV1 } from "../../../../src/domain/config-v1.ts";
+import { parseSmsSettings } from "../../../../src/domain/sms-settings.ts";
+import { parseWidgetTheme } from "../../../../src/domain/widget-theme.ts";
 import type {
   ConfigDiffOperation,
   ConfigDiffRisk,
+  EcosystemIntegrationConfigV1,
+  EmailTemplateConfigV1,
   IncentiveProgramConfigV1,
   OutboundWebhookConfigV1,
   ProductReviewGroupConfigV1,
@@ -43,6 +48,13 @@ import { ReviewError } from "../../../../src/domain/errors.ts";
 import type { ExperimentLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
+  type EmailTemplateConfig,
+  PREVIEW_COLLECT_PATH,
+  parseEmailTemplate,
+  renderReviewRequestEmail,
+  SAMPLE_EMAIL_ITEMS,
+} from "../../../../src/domain/email-template.ts";
+import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   validateIncentiveProgramInput,
 } from "../../../../src/domain/incentive-program.ts";
@@ -61,6 +73,15 @@ import {
   findForbiddenSignals,
   type PublishPolicyConfig,
 } from "../../../../src/domain/policy.ts";
+import { renderQrSvg } from "../../../../src/domain/qr.ts";
+import {
+  isStorefrontPath,
+  QR_TITLE,
+  qrFilename,
+  qrTargetUrl,
+  type QrSubject,
+  storefrontRoot,
+} from "../../../../src/domain/qr-link.ts";
 import { validateSyndicationTargetInput } from "../../../../src/domain/retail-syndication-input.ts";
 import { validateReviewAttributes } from "../../../../src/domain/review-attributes.ts";
 import { isSafeKey } from "../../../../src/domain/safe-key.ts";
@@ -79,6 +100,8 @@ import {
   checkEvidence,
   type Evidence,
   MIN_NOTE_CHARS,
+  REASON_INFO,
+  REJECTION_REASONS,
   type RejectionReason,
 } from "../../../../src/domain/reasons.ts";
 import { lintMerchantReply } from "../../../../src/domain/reply-lint.ts";
@@ -108,14 +131,27 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
+import type { Locale } from "../../../../src/domain/locales.ts";
+import {
+  campaignMetrics,
+  campaignTransition,
+  isCampaignAction,
+  validateCampaignInput,
+  validateRecipientBatch,
+  type SamplingValidationError,
+} from "../../../../src/domain/sampling.ts";
 import type { ImportHistoryEntry, ImportReport } from "../../../../src/service/importers.ts";
+import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
 import {
   ADMIN_IMPORT_FORMATS,
   type AdminAffiliation,
   type AdminAiReplyDraft,
   type AdminAiSummary,
+  type AdminAttributionSummary,
   type AdminAuditEntry,
   type AdminBillingSnapshot,
+  type AdminBulkDecideInput,
+  type AdminBulkDecideResult,
   type AdminBillingSubscription,
   type AdminConfigApplyInput,
   type AdminConfigApplyReceipt,
@@ -128,32 +164,54 @@ import {
   type AdminProduct,
   type AdminDecidedState,
   type AdminFeedChannelStatus,
+  type AdminFlowActionRun,
   type AdminGsrEligibility,
+  type AdminSyndicationAnalytics,
   type AdminImportFormat,
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
   type AdminIncentiveProgramInput,
+  type AdminIntegrationConnector,
+  type AdminIntegrationDelivery,
   type AdminMcpManifest,
   type AdminModerationAlert,
   type AdminOutboundWebhookDelivery,
   type AdminOutboundWebhookEndpoint,
   type AdminProductGroupShare,
+  type AdminQrCode,
   type AdminQaAnswer,
+  type AdminQaListedAnswer,
   type AdminQaQuestion,
+  type AdminReply,
   type AdminReviewAttribute,
   type AdminReviewReplyPage,
   type AdminSetupStatus,
   type AdminSyndicationDelivery,
   type AdminSyndicationTarget,
   type AdminSyndicationTargetInput,
+  type CustomQuestion,
+  type CustomQuestionInput,
+  type CustomQuestionKind,
+  type CustomQuestionPatch,
+  type AdminTranslateReviewResult,
   type FeedTokenRotation,
   type ProfileApplyResult,
   type ReplyResult,
+  type RequestEmailPreview,
+  type RequestEmailPreviewInput,
+  type RequestEmailTestSendInput,
+  type RequestEmailTestSendResult,
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
   ReviewsAdminApiError,
   type UpsertProductGroupInput,
 } from "../client.ts";
+import {
+  INTEGRATION_KINDS,
+  INTEGRATION_SETTINGS_V1_KEYS,
+  validateIntegrationSettings,
+  type IntegrationKind,
+} from "../integrations.ts";
 
 export const SAMPLE_TENANT_ID = "5a3f0c1e-7b2d-4c8a-9e61-0f1e1d5a4b77";
 export const SAMPLE_PRODUCTS: readonly { readonly id: string; readonly title: string }[] = [
@@ -167,6 +225,7 @@ const MUG = "sku-ceramic-mug-12oz";
 const TRAY = "sku-walnut-tray";
 const SHOP_DOMAIN = "fieldworkgoods.myshopify.com";
 const STOREFRONT_URL = "https://fieldworkgoods.example.com";
+const SAMPLE_PUBLIC_KEY = "pk_sample_fieldwork";
 const SAMPLE_MAIL_PROVIDER = "resend";
 const NORTHWIND_TENANT_ID = "9d2b6e14-3a58-4f07-b1c9-6e0a7d3c2f18";
 const HOUR_MS = 3_600_000;
@@ -312,7 +371,7 @@ interface ProductGroupRecord {
 
 interface QuestionRecord {
   question: AdminQaQuestion;
-  answers: AdminQaAnswer[];
+  answers: AdminQaListedAnswer[];
 }
 
 type SampleAlert = Omit<AdminModerationAlert, "active">;
@@ -334,6 +393,13 @@ interface State {
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
   webhookDeliveries: AdminOutboundWebhookDelivery[];
+  customQuestions: CustomQuestion[];
+  /** The credential is kept as a flag only: the demo never holds a secret. */
+  integrations: AdminIntegrationConnector[];
+  integrationDeliveries: AdminIntegrationDelivery[];
+  flowActionRuns: AdminFlowActionRun[];
+  samplingCampaigns: AdminSamplingCampaign[];
+  samplingRecipients: AdminSamplingRecipient[];
   imports: ImportHistoryEntry[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
@@ -673,6 +739,12 @@ function emptyState(now: Date): State {
     issuances: [],
     webhooks: [],
     webhookDeliveries: [],
+    customQuestions: [],
+    integrations: [],
+    integrationDeliveries: [],
+    flowActionRuns: [],
+    samplingCampaigns: [],
+    samplingRecipients: [],
     imports: [],
     billing: seedBilling(now),
     groups: new Map(),
@@ -845,6 +917,7 @@ function seedBilling(now: Date): AdminBillingSnapshot {
 }
 
 const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], number | null>> = {
+  free: 100,
   starter: 250,
   growth: 2000,
   scale: 10_000,
@@ -854,6 +927,16 @@ const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], n
 const PLAN_CAPABILITIES: Readonly<
   Record<AdminBillingSubscription["planTier"], AdminBillingSnapshot["entitlements"]["capabilities"]>
 > = {
+  free: {
+    checkoutCro: false,
+    productGroups: false,
+    qaAndAi: false,
+    outboundWebhooks: false,
+    mcpAccess: false,
+    videoReviews: false,
+    incentiveCoupons: false,
+    syndicationChannels: ["google_v2_4"],
+  },
   starter: {
     checkoutCro: false,
     productGroups: false,
@@ -1084,6 +1167,7 @@ function seedQuestions(state: State, now: Date): void {
     readonly state: AdminQaQuestion["state"];
     readonly ageHours: number;
     readonly answer?: string;
+    readonly buyerAnswer?: string;
   }[] = [
     {
       id: "qa-1",
@@ -1109,6 +1193,7 @@ function seedQuestions(state: State, now: Date): void {
       state: "published",
       ageHours: 200,
       answer: "Yes. The glaze is microwave and dishwasher safe.",
+      buyerAnswer: "I heat mine in the microwave every morning. No cracks after a year.",
     },
     {
       id: "qa-4",
@@ -1141,18 +1226,34 @@ function seedQuestions(state: State, now: Date): void {
         submittedAt,
         publishedAt: published ? new Date(submittedAt.getTime() + 2 * HOUR_MS) : null,
       },
-      answers:
-        row.answer === undefined
+      answers: [
+        ...(row.answer === undefined
           ? []
           : [
               {
                 id: `ans-${row.id}`,
-                authorKind: "merchant",
+                questionId: row.id,
+                authorKind: "merchant" as const,
                 authorDisplayName: "Fieldwork Goods",
                 body: row.answer,
+                state: "published" as const,
                 createdAt: new Date(submittedAt.getTime() + 4 * HOUR_MS),
               },
-            ],
+            ]),
+        ...(row.buyerAnswer === undefined
+          ? []
+          : [
+              {
+                id: `ans-${row.id}-buyer`,
+                questionId: row.id,
+                authorKind: "verified_buyer" as const,
+                authorDisplayName: "Morgan K.",
+                body: row.buyerAnswer,
+                state: "published" as const,
+                createdAt: new Date(submittedAt.getTime() + 30 * HOUR_MS),
+              },
+            ]),
+      ],
     });
   }
 }
@@ -1245,6 +1346,121 @@ function seedCommerce(state: State, now: Date): void {
     delivery("wd-3", "review.published", "pending", 2, 2, 503, "Endpoint returned 503"),
     delivery("wd-4", "review.submitted", "dead_letter", 6, 240, 500, "Endpoint returned 500"),
   ];
+  state.integrations = [
+    {
+      id: "int-klaviyo",
+      kind: "klaviyo",
+      enabled: true,
+      settings: { syncProfileAttributes: true },
+      credentialSet: true,
+      credentialSecretRef: null,
+      updatedAt: ago(24 * 12),
+    },
+  ];
+  const integrationDelivery = (
+    id: string,
+    connectorKind: IntegrationKind,
+    action: AdminIntegrationDelivery["action"],
+    status: AdminIntegrationDelivery["status"],
+    attempts: number,
+    ageHours: number,
+    lastStatusCode: number | null,
+    lastError: string | null,
+    reviewId: string | null,
+  ): AdminIntegrationDelivery => ({
+    id,
+    connectorKind,
+    action,
+    eventId: `event-${id}`,
+    status,
+    attempts,
+    lastStatusCode,
+    lastError,
+    reviewId,
+    questionId: null,
+    createdAt: ago(ageHours + 1),
+    deliveredAt: status === "delivered" ? ago(ageHours) : null,
+  });
+  state.integrationDeliveries = [
+    integrationDelivery(
+      "idl-1",
+      "klaviyo",
+      "klaviyo.event",
+      "delivered",
+      1,
+      3,
+      202,
+      null,
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-2",
+      "klaviyo",
+      "klaviyo.profile",
+      "delivered",
+      1,
+      3,
+      202,
+      null,
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-3",
+      "klaviyo",
+      "klaviyo.event",
+      "pending",
+      2,
+      1,
+      429,
+      "Klaviyo asked us to slow down",
+      null,
+    ),
+    integrationDelivery(
+      "idl-4",
+      "klaviyo",
+      "klaviyo.profile",
+      "skipped",
+      0,
+      30,
+      null,
+      "Reviewer has no email on file",
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-5",
+      "klaviyo",
+      "klaviyo.event",
+      "dead_letter",
+      6,
+      200,
+      401,
+      "Klaviyo refused the key",
+      null,
+    ),
+  ];
+  state.flowActionRuns = [
+    {
+      actionRunId: "far-1",
+      handle: "send-review-request",
+      status: "completed",
+      result: { scheduled: true },
+      createdAt: ago(5),
+    },
+    {
+      actionRunId: "far-2",
+      handle: "issue-review-incentive",
+      status: "rejected",
+      result: { reason: "review_not_published" },
+      createdAt: ago(26),
+    },
+    {
+      actionRunId: "far-3",
+      handle: "refresh-ai-summary",
+      status: "accepted",
+      result: {},
+      createdAt: ago(50),
+    },
+  ];
   state.targets = [
     {
       id: "tgt-1",
@@ -1255,6 +1471,7 @@ function seedCommerce(state: State, now: Date): void {
       partnerAccountId: "fieldwork-goods",
       authHeaderName: "authorization",
       hasCredential: true,
+      sftp: null,
       enabled: true,
       createdAt: ago(24 * 18),
       updatedAt: ago(24 * 18),
@@ -1288,6 +1505,55 @@ function seedCommerce(state: State, now: Date): void {
   ];
 }
 
+function seedCustomQuestions(state: State, now: Date): void {
+  const at = new Date(now.getTime() - 9 * DAY_MS);
+  const common = {
+    helpText: null,
+    required: false,
+    enabled: true,
+    scope: "store",
+    productIds: [],
+    createdAt: at,
+    updatedAt: at,
+  } as const;
+  state.customQuestions = [
+    {
+      ...common,
+      id: "cq-1",
+      kind: "scale_1_5",
+      attributeKey: "apparel-fit",
+      label: "Fit",
+      helpText: "How did it fit?",
+      sortOrder: 0,
+      lowLabel: "Runs Small",
+      midLabel: "True to Size",
+      highLabel: "Runs Large",
+    },
+    {
+      ...common,
+      id: "cq-2",
+      kind: "profile_attribute",
+      attributeKey: "skin-type",
+      label: "Skin type",
+      helpText: "What is your skin type?",
+      sortOrder: 1,
+      options: ["Oily", "Dry", "Combination", "Sensitive", "Normal"],
+      displayOnReviewCard: true,
+    },
+    {
+      ...common,
+      id: "cq-3",
+      kind: "multi_choice",
+      attributeKey: "usage",
+      label: "Usage",
+      helpText: "How do you use it?",
+      sortOrder: 2,
+      options: ["Daily", "Travel", "Gifting", "Work"],
+      maxSelections: 2,
+    },
+  ];
+}
+
 function createState(now: Date): State {
   const state = emptyState(now);
   for (const spec of REVIEW_SPECS) state.reviews.set(spec.id, seedReview(state, now, spec));
@@ -1300,6 +1566,7 @@ function createState(now: Date): State {
   ].toSorted((a, b) => b.triggeredAt.getTime() - a.triggeredAt.getTime());
   seedQuestions(state, now);
   seedCommerce(state, now);
+  seedCustomQuestions(state, now);
   const issue = (reviewId: string, ageHours: number): AdminIncentiveIssuance => ({
     id: nextId(state, "iss"),
     tenantId: SAMPLE_TENANT_ID,
@@ -1454,7 +1721,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
   const synced = widgets.metafieldSyncEnabled ? state.syncedProducts : 0;
   return out({
     tenantId: SAMPLE_TENANT_ID,
-    publicKey: "pk_sample_fieldwork",
+    publicKey: SAMPLE_PUBLIC_KEY,
     host: {
       kind: host.kind,
       shopDomain: host.shopDomain,
@@ -1788,6 +2055,114 @@ function decideReview(
   return out(record);
 }
 
+const MAX_BULK_ITEMS = 50;
+const BULK_FAILURE_COPY: Readonly<Record<string, string>> = {
+  not_found: "The review was not found.",
+  stale_revision: "The review changed after it was read. Read it again before deciding.",
+  illegal_transition: "The review is not in a state this action applies to.",
+  evidence_required: "No open or upheld flag of a check this reason accepts is on the review.",
+};
+
+/** The pending revision's flag of a check the reason accepts: an upheld one first, then an open one. */
+function bulkFlagId(
+  state: State,
+  item: AdminBulkDecideInput["items"][number],
+  reason: RejectionReason,
+): string {
+  const pending = moderationItem(requireReview(state, item.reviewId))?.review.pending;
+  if (pending?.n !== item.expectedRevision) return fail(409, "stale_revision");
+  const usable = pending.flags.filter(
+    (flag) => REASON_INFO[reason].flagChecks.includes(flag.check) && flag.status !== "cleared",
+  );
+  return (
+    (usable.find((flag) => flag.status === "upheld") ?? usable[0])?.id ??
+    fail(422, "evidence_required")
+  );
+}
+
+function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResult {
+  const ids = new Set(input.items.map((item) => item.reviewId));
+  if (
+    input.items.length < 1 ||
+    input.items.length > MAX_BULK_ITEMS ||
+    ids.size !== input.items.length
+  )
+    fail(400, "invalid_command", { field: "items", min: 1, max: MAX_BULK_ITEMS });
+  if (input.action === "reject" && !REASON_INFO[input.reason].bulk) {
+    fail(400, "reason_not_bulk_allowed", {
+      reason: input.reason,
+      bulkReasons: REJECTION_REASONS.filter((reason) => REASON_INFO[reason].bulk),
+    });
+  }
+  const succeeded: AdminBulkDecideResult["succeeded"][number][] = [];
+  const failed: AdminBulkDecideResult["failed"][number][] = [];
+  for (const item of input.items) {
+    try {
+      const revision = item.expectedRevision;
+      const decision =
+        input.action === "publish"
+          ? { action: "publish", revision }
+          : {
+              action: "reject",
+              revision,
+              reason: input.reason,
+              evidence: {
+                kind: "flag",
+                flagId:
+                  ("evidence" in item ? item.evidence?.flagId : undefined) ??
+                  bulkFlagId(ctx.state, item, input.reason),
+              },
+            };
+      const commandId = `${input.commandId}:${item.reviewId}`;
+      succeeded.push({
+        reviewId: item.reviewId,
+        decision: decideReview(ctx, item.reviewId, { decision, commandId }),
+      });
+    } catch (error) {
+      const code = error instanceof ReviewsAdminApiError ? error.code : "internal_error";
+      failed.push({
+        reviewId: item.reviewId,
+        code,
+        message: BULK_FAILURE_COPY[code] ?? "The decision could not be recorded.",
+      });
+    }
+  }
+  return { succeeded, failed };
+}
+
+/** Refuses text the reply rules block, with the live server's error shape. */
+function refuseLintHits(body: string, leadOverride: boolean | undefined): void {
+  const lint = lintMerchantReply(body);
+  if (!lint.clean && leadOverride !== true) {
+    fail(422, "invalid_content", { reason: "reply_lint_blocked", hits: lint.hits });
+  }
+}
+
+function editReply(
+  ctx: Ctx,
+  reviewId: string,
+  replyId: string,
+  input: Parameters<ReviewsAdminClient["editReply"]>[2],
+): AdminReply {
+  const review = requireDecided(ctx.state, reviewId);
+  const index = review.replies.findIndex((reply) => reply.id === replyId);
+  const current = review.replies[index] ?? fail(404, "not_found");
+  if (current.emailed) fail(409, "command_conflict", { reason: "reply_emailed_immutable" });
+  const body = cleanBody(input.body, 2000);
+  refuseLintHits(body, input.leadOverride);
+  review.replies[index] = { ...current, body };
+  return {
+    id: current.id,
+    reviewId,
+    shownOnSite: current.shownOnSite,
+    emailed: current.emailed,
+    body,
+    authorId: "person-sample-owner",
+    postedAt: current.createdAt,
+    editedAt: ctx.now(),
+  };
+}
+
 const PREVIEW_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">' +
   '<rect width="240" height="180" fill="#e7e2d9"/><circle cx="120" cy="78" r="34" fill="#b8a98f"/>' +
@@ -1941,6 +2316,33 @@ function draftReply(state: State, reviewId: string): AdminAiReplyDraft {
   return { draftBody, lint: lintMerchantReply(draftBody), requiresHumanApproval: true };
 }
 
+/** Sample reviews are written in English, so "English" answers `same_language` and the rest get a labelled stand-in. */
+function translateReview(
+  ctx: Ctx,
+  reviewId: string,
+  targetLang: Locale,
+): AdminTranslateReviewResult {
+  const review = requireDecided(ctx.state, reviewId);
+  if (targetLang === "en")
+    return { reviewId, targetLang, status: "same_language", sourceLang: "en" };
+  return {
+    reviewId,
+    targetLang,
+    status: "translated",
+    cached: false,
+    translation: {
+      revision: review.decided.n,
+      isTranslated: true,
+      translatedFrom: "en",
+      translatedTo: targetLang,
+      title: review.decided.title === null ? null : `[${targetLang}] ${review.decided.title}`,
+      body: `[${targetLang}] ${review.decided.body}`,
+      provider: "sample-translation-model",
+      createdAt: ctx.now(),
+    },
+  };
+}
+
 function moderateQuestion(
   ctx: Ctx,
   questionId: string,
@@ -1966,15 +2368,45 @@ function answerQuestion(
   if (entry.question.state === "hidden") fail(409, "illegal_transition");
   const body = cleanBody(input.body, 2000);
   assertReplyAllowed(body, input.leadOverride);
-  const answer: AdminQaAnswer = {
+  const answer: AdminQaListedAnswer = {
     id: nextId(ctx.state, "ans"),
+    questionId,
     authorKind: "merchant",
     authorDisplayName: input.authorDisplayName?.trim() || "Fieldwork Goods",
     body,
+    state: "published",
     createdAt: ctx.now(),
   };
   entry.answers.push(answer);
-  return out(answer);
+  const { id, authorKind, authorDisplayName, createdAt } = answer;
+  return out({ id, authorKind, authorDisplayName, body, createdAt } satisfies AdminQaAnswer);
+}
+
+function updateAnswer(
+  ctx: Ctx,
+  answerId: string,
+  patch: Parameters<ReviewsAdminClient["updateQaAnswer"]>[1],
+): AdminQaListedAnswer {
+  if (patch.body === undefined && patch.state === undefined) fail(400, "invalid_command");
+  if (patch.state !== undefined && patch.state !== "published" && patch.state !== "hidden")
+    fail(400, "invalid_command");
+  for (const entry of ctx.state.questions.values()) {
+    const index = entry.answers.findIndex((answer) => answer.id === answerId);
+    const current = entry.answers[index];
+    if (current === undefined) continue;
+    if (current.state === "erased") fail(404, "not_found");
+    let body = current.body;
+    if (patch.body !== undefined) {
+      if (current.authorKind !== "merchant")
+        fail(409, "illegal_transition", { reason: "answer_body_not_editable" });
+      body = cleanBody(patch.body, 2000);
+      refuseLintHits(body, undefined);
+    }
+    const updated: AdminQaListedAnswer = { ...current, body, state: patch.state ?? current.state };
+    entry.answers[index] = updated;
+    return out(updated);
+  }
+  return fail(404, "not_found");
 }
 
 function updateProgram(ctx: Ctx, input: AdminIncentiveProgramInput): AdminIncentiveProgram {
@@ -2060,6 +2492,33 @@ function parseHttpsUrl(raw: unknown, field: string): URL {
   return url;
 }
 
+function samplingFailure(error: SamplingValidationError): Rec {
+  return { field: error.field, ...(error.reason ? { reason: error.reason } : {}) };
+}
+
+function findCampaign(state: State, campaignId: string): AdminSamplingCampaign {
+  return state.samplingCampaigns.find((c) => c.id === campaignId) ?? fail(404, "not_found");
+}
+
+function withMetrics(state: State, campaign: AdminSamplingCampaign): AdminSamplingCampaign {
+  const rows = state.samplingRecipients.filter((r) => r.campaignId === campaign.id);
+  const count = (pick: (r: AdminSamplingRecipient) => boolean): number => rows.filter(pick).length;
+  return {
+    ...campaign,
+    metrics: campaignMetrics(
+      {
+        enrolled: rows.length,
+        shipped: count((r) => r.shippedAt !== null),
+        invited: count((r) => r.invitedAt !== null),
+        submitted: count((r) => r.submittedAt !== null),
+        optedOut: count((r) => r.optedOutAt !== null),
+      },
+      0,
+      0,
+    ),
+  };
+}
+
 function createWebhook(
   ctx: Ctx,
   input: Parameters<ReviewsAdminClient["createOutboundWebhook"]>[0],
@@ -2094,6 +2553,268 @@ function createWebhook(
   );
   ctx.state.webhooks.push(endpoint);
   return { endpoint: out(endpoint), signingSecret: `whsec_sample_${randomHex(16)}` };
+}
+
+const QUESTION_KEY = /^[a-z0-9][a-z0-9_-]{0,48}$/;
+const MAX_ENABLED_QUESTIONS = 25;
+const MAX_QUESTIONS = 100;
+const QUESTION_COMMON_FIELDS = [
+  "label",
+  "helpText",
+  "required",
+  "enabled",
+  "sortOrder",
+  "scope",
+  "productIds",
+] as const;
+const QUESTION_KIND_FIELDS: Readonly<Record<CustomQuestionKind, readonly string[]>> = {
+  scale_1_5: ["lowLabel", "midLabel", "highLabel"],
+  single_choice: ["options"],
+  multi_choice: ["options", "maxSelections"],
+  profile_attribute: ["options", "displayOnReviewCard"],
+};
+
+interface QuestionIssue {
+  readonly field: string;
+  readonly code: string;
+}
+
+function textIssue(value: unknown, field: string, min: number, max: number): QuestionIssue[] {
+  if (value === undefined) return [{ field, code: "required" }];
+  if (typeof value !== "string") return [{ field, code: "invalid_type" }];
+  if (value.trim().length < min) return [{ field, code: "too_short" }];
+  return value.length > max ? [{ field, code: "too_long" }] : [];
+}
+
+function optionIssues(options: unknown): QuestionIssue[] {
+  if (!Array.isArray(options)) return [{ field: "options", code: "invalid_type" }];
+  const issues: QuestionIssue[] = [];
+  if (options.length < 2) issues.push({ field: "options", code: "too_few_options" });
+  if (options.length > 12) issues.push({ field: "options", code: "too_many_options" });
+  const seen = new Set<string>();
+  options.forEach((option: unknown, index) => {
+    const field = `options[${index}]`;
+    const bad = textIssue(option, field, 1, 40);
+    issues.push(...bad);
+    if (bad.length > 0) return;
+    const key = (option as string).trim().toLowerCase();
+    if (seen.has(key)) issues.push({ field, code: "duplicate_option" });
+    seen.add(key);
+  });
+  return issues;
+}
+
+function scopeIssues(scope: unknown, productIds: unknown): QuestionIssue[] {
+  if (scope !== "store" && scope !== "products") return [{ field: "scope", code: "invalid_type" }];
+  if (!Array.isArray(productIds)) return [{ field: "productIds", code: "invalid_type" }];
+  if (scope === "store")
+    return productIds.length > 0 ? [{ field: "productIds", code: "out_of_range" }] : [];
+  const issues: QuestionIssue[] = [];
+  if (productIds.length === 0) issues.push({ field: "productIds", code: "required" });
+  if (productIds.length > 500) issues.push({ field: "productIds", code: "too_many_product_ids" });
+  if (new Set(productIds).size !== productIds.length)
+    issues.push({ field: "productIds", code: "duplicate_product_id" });
+  return issues;
+}
+
+function maxSelectionsIssues(maxSelections: unknown, options: unknown): QuestionIssue[] {
+  const field = "maxSelections";
+  if (typeof maxSelections !== "number" || !Number.isInteger(maxSelections))
+    return [{ field, code: "invalid_type" }];
+  const tooMany = Array.isArray(options) && maxSelections > options.length;
+  return maxSelections < 1 || maxSelections > 5 || tooMany ? [{ field, code: "out_of_range" }] : [];
+}
+
+/** Mirrors the API's definition rules closely enough for the sample panel to show real refusals. */
+function questionIssues(candidate: Rec): QuestionIssue[] {
+  const issues: QuestionIssue[] = [
+    ...textIssue(candidate.attributeKey, "attributeKey", 1, 49),
+    ...textIssue(candidate.label, "label", 1, 60),
+    ...scopeIssues(candidate.scope, candidate.productIds),
+  ];
+  if (typeof candidate.attributeKey === "string" && !QUESTION_KEY.test(candidate.attributeKey))
+    issues.push({ field: "attributeKey", code: "invalid_pattern" });
+  if (candidate.helpText !== null)
+    issues.push(...textIssue(candidate.helpText, "helpText", 0, 200));
+  for (const field of ["required", "enabled"])
+    if (typeof candidate[field] !== "boolean") issues.push({ field, code: "invalid_type" });
+  const { sortOrder } = candidate;
+  if (typeof sortOrder !== "number" || !Number.isInteger(sortOrder))
+    issues.push({ field: "sortOrder", code: "invalid_type" });
+  else if (sortOrder < 0 || sortOrder > 10_000)
+    issues.push({ field: "sortOrder", code: "out_of_range" });
+  if (candidate.kind === "scale_1_5") {
+    for (const field of ["lowLabel", "midLabel", "highLabel"])
+      issues.push(...textIssue(candidate[field], field, 1, 36));
+  } else {
+    issues.push(...optionIssues(candidate.options));
+  }
+  if (candidate.kind === "multi_choice")
+    issues.push(...maxSelectionsIssues(candidate.maxSelections, candidate.options));
+  if (candidate.kind === "profile_attribute" && typeof candidate.displayOnReviewCard !== "boolean")
+    issues.push({ field: "displayOnReviewCard", code: "invalid_type" });
+  const wording = {
+    attributeKey: candidate.attributeKey,
+    label: candidate.label,
+    helpText: candidate.helpText,
+    options: candidate.options,
+    lowLabel: candidate.lowLabel,
+    midLabel: candidate.midLabel,
+    highLabel: candidate.highLabel,
+  };
+  for (const field of findForbiddenSignals(JSON.parse(JSON.stringify(wording)) as unknown))
+    issues.push({ field, code: "forbidden_signal" });
+  return issues;
+}
+
+function refuseQuestion(issues: readonly QuestionIssue[]): void {
+  if (issues.length > 0) fail(400, "invalid_command", { reason: "invalid_question", issues });
+}
+
+function unknownFields(body: Rec, allowed: ReadonlySet<string>): QuestionIssue[] {
+  return Object.keys(body)
+    .filter((field) => !allowed.has(field))
+    .map((field) => ({
+      field,
+      code: ["kind", "attributeKey", "id"].includes(field) ? "immutable_field" : "unknown_field",
+    }));
+}
+
+function createCustomQuestion(ctx: Ctx, input: CustomQuestionInput): CustomQuestion {
+  const body: Rec = isRecord(input) ? input : {};
+  const kind = body.kind as CustomQuestionKind;
+  if (!Object.hasOwn(QUESTION_KIND_FIELDS, kind))
+    return fail(400, "invalid_command", {
+      reason: "invalid_question",
+      issues: [{ field: "kind", code: "invalid_type" }],
+    });
+  const allowed = new Set<string>([
+    "kind",
+    "attributeKey",
+    ...QUESTION_COMMON_FIELDS,
+    ...QUESTION_KIND_FIELDS[kind],
+  ]);
+  refuseQuestion(
+    unknownFields(body, allowed).map((issue) => ({ ...issue, code: "unknown_field" })),
+  );
+  const optionCount = Array.isArray(body.options) ? body.options.length : 0;
+  const candidate: Rec = {
+    helpText: null,
+    required: false,
+    enabled: true,
+    sortOrder: 0,
+    scope: "store",
+    productIds: [],
+    ...(kind === "multi_choice" ? { maxSelections: Math.min(5, optionCount) } : {}),
+    ...(kind === "profile_attribute" ? { displayOnReviewCard: false } : {}),
+    ...body,
+  };
+  refuseQuestion(questionIssues(candidate));
+  const questions = ctx.state.customQuestions;
+  if (questions.some((question) => question.attributeKey === candidate.attributeKey))
+    fail(409, "command_conflict", { reason: "attribute_key_taken" });
+  if (questions.length >= MAX_QUESTIONS)
+    fail(400, "invalid_command", { reason: "too_many_questions" });
+  if (
+    candidate.enabled === true &&
+    questions.filter((q) => q.enabled).length >= MAX_ENABLED_QUESTIONS
+  )
+    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  const at = ctx.now();
+  const question = {
+    ...candidate,
+    id: nextId(ctx.state, "cq"),
+    createdAt: at,
+    updatedAt: at,
+  } as unknown as CustomQuestion;
+  questions.push(question);
+  return out(question);
+}
+
+function updateCustomQuestion(
+  ctx: Ctx,
+  questionId: string,
+  patch: CustomQuestionPatch,
+): CustomQuestion {
+  const questions = ctx.state.customQuestions;
+  const index = questions.findIndex((question) => question.id === questionId);
+  const current = questions[index];
+  if (current === undefined) return fail(404, "not_found");
+  const body: Rec = isRecord(patch) ? patch : {};
+  refuseQuestion(
+    unknownFields(
+      body,
+      new Set<string>([...QUESTION_COMMON_FIELDS, ...QUESTION_KIND_FIELDS[current.kind]]),
+    ),
+  );
+  const next = { ...current, ...body, updatedAt: ctx.now() } as unknown as CustomQuestion;
+  refuseQuestion(questionIssues(next as unknown as Rec));
+  if (
+    next.enabled &&
+    !current.enabled &&
+    questions.filter((question) => question.enabled).length >= MAX_ENABLED_QUESTIONS
+  )
+    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  questions[index] = next;
+  return out(next);
+}
+
+function listCustomQuestions(state: State): readonly CustomQuestion[] {
+  return out(
+    state.customQuestions.toSorted(
+      (a, b) => a.sortOrder - b.sortOrder || a.createdAt.getTime() - b.createdAt.getTime(),
+    ),
+  );
+}
+
+function requireIntegrationKind(raw: string): IntegrationKind {
+  const kind = INTEGRATION_KINDS.find((known) => known === raw);
+  return kind ?? fail(404, "not_found");
+}
+
+function saveIntegration(
+  ctx: Ctx,
+  rawKind: string,
+  input: Parameters<ReviewsAdminClient["saveIntegration"]>[1],
+): AdminIntegrationConnector {
+  const kind = requireIntegrationKind(rawKind);
+  if (typeof input.enabled !== "boolean") fail(422, "invalid_content", { field: "enabled" });
+  const checked = validateIntegrationSettings(
+    kind,
+    input.settings as unknown as Record<string, unknown>,
+  );
+  if (!checked.ok) {
+    fail(422, "invalid_content", { field: `settings.${Object.keys(checked.errors)[0]}` });
+  }
+  const { credential } = input;
+  if (credential !== undefined && credential !== null) {
+    if (typeof credential !== "string" || credential.trim() === "" || credential.length > 4096) {
+      fail(422, "invalid_content", { field: "credential" });
+    }
+  }
+  const existing = ctx.state.integrations.find((connector) => connector.kind === kind);
+  const connector = {
+    id: existing?.id ?? nextId(ctx.state, "int"),
+    kind,
+    enabled: input.enabled,
+    settings: checked.settings,
+    credentialSet:
+      credential === undefined ? (existing?.credentialSet ?? false) : credential !== null,
+    credentialSecretRef: credential === undefined ? (existing?.credentialSecretRef ?? null) : null,
+    updatedAt: ctx.now(),
+  } as AdminIntegrationConnector;
+  const next = [...ctx.state.integrations.filter((item) => item.kind !== kind), connector];
+  assertSampleConfigWithinLimits(
+    configDocument(
+      configResources(
+        ctx.state.profile,
+        ctx.state.program,
+        stateReadOnlyResources({ ...ctx.state, integrations: next }),
+      ),
+    ),
+  );
+  ctx.state.integrations = next;
+  return out(connector);
 }
 
 function createSubscription(
@@ -2182,6 +2903,32 @@ function liftMetrics(control: VariantTotals, variant: VariantTotals): VariantLif
       bayesianProbToBeatControl: 1 - pValue / 2,
       isStatisticallySignificant: pValue < 0.05,
     },
+  };
+}
+
+/** A plausible 30-day shape for a small store; the counts do not scale with `days`. */
+function attributionSummary(now: Date, days: number): AdminAttributionSummary {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 365) fail(400, "invalid_command");
+  const viewingSessions = 3110;
+  const interactingSessions = 742;
+  const influencedOrders = 64;
+  return {
+    days,
+    from: new Date(now.getTime() - (days - 1) * DAY_MS).toISOString().slice(0, 10),
+    to: now.toISOString().slice(0, 10),
+    widgetViews: 4820,
+    viewingSessions,
+    interactingSessions,
+    interactions: { filterUses: 318, mediaOpens: 402, qaViews: 190, reviewClicks: 655 },
+    interactionRate: interactingSessions / viewingSessions,
+    influencedOrders,
+    viewOnlyOrders: 38,
+    influencedRevenueCents: 523_400,
+    currencyCode: "USD",
+    influencedRevenueByCurrency: [{ currencyCode: "USD", cents: 523_400 }],
+    influencedConversionRate: influencedOrders / interactingSessions,
+    attributionWindowDays: 7,
+    method: "interaction_within_7_days_engaged_line_items",
   };
 }
 
@@ -2429,6 +3176,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     ...(input.partnerAccountId !== undefined ? { partnerAccountId: input.partnerAccountId } : {}),
     ...(input.authHeaderName !== undefined ? { authHeaderName: input.authHeaderName } : {}),
     ...(input.credential !== undefined ? { credential: input.credential } : {}),
+    ...(input.sftpHost !== undefined ? { sftpHost: input.sftpHost } : {}),
+    ...(input.sftpPort !== undefined ? { sftpPort: input.sftpPort } : {}),
+    ...(input.sftpUsername !== undefined ? { sftpUsername: input.sftpUsername } : {}),
+    ...(input.sftpRemotePath !== undefined ? { sftpRemotePath: input.sftpRemotePath } : {}),
+    ...(input.sftpHostKeySha256 !== undefined
+      ? { sftpHostKeySha256: input.sftpHostKeySha256 }
+      : {}),
+    ...(input.sftpHostPublicKey !== undefined
+      ? { sftpHostPublicKey: input.sftpHostPublicKey }
+      : {}),
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     ...(input.expectedUpdatedAt !== undefined
       ? { expectedUpdatedAt: input.expectedUpdatedAt }
@@ -2449,10 +3206,17 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
       fail(409, "stale_revision");
     }
   }
+  const sftp = parsed.sftp;
+  if (sftp !== null && parsed.credential === undefined && current?.sftp == null) {
+    fail(422, "invalid_content", { reason: "sftp_private_key_required" });
+  }
   const endpointUrl =
-    parsed.endpointUrl === null
-      ? (current?.endpointUrl ?? fail(422, "invalid_content", { field: "endpointUrl" }))
-      : redactQuery(new URL(parsed.endpointUrl));
+    sftp !== null
+      ? `sftp://${sftp.host.includes(":") ? `[${sftp.host}]` : sftp.host}:${sftp.port}${sftp.remotePath}`
+      : parsed.endpointUrl === null
+        ? ((current?.sftp == null ? current?.endpointUrl : undefined) ??
+          fail(422, "invalid_content", { field: "endpointUrl" }))
+        : redactQuery(new URL(parsed.endpointUrl));
   const hasCredential =
     parsed.credential === undefined
       ? (current?.hasCredential ?? false)
@@ -2466,6 +3230,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     partnerAccountId: parsed.partnerAccountId,
     authHeaderName: parsed.authHeaderName,
     hasCredential,
+    sftp:
+      sftp === null
+        ? null
+        : {
+            host: sftp.host,
+            port: sftp.port,
+            username: sftp.username,
+            remotePath: sftp.remotePath,
+            hostKeySha256: sftp.hostKeySha256,
+          },
     enabled: parsed.enabled,
     createdAt: current?.createdAt ?? at,
     updatedAt: current === undefined ? at : advancedUpdatedAt(at, current.updatedAt),
@@ -2554,7 +3328,7 @@ function dispatchDeliveries(
       ...delivery,
       status: ok ? "delivered" : "failed",
       attempts: delivery.attempts + 1,
-      lastHttpStatus: ok ? 202 : null,
+      lastHttpStatus: ok && target?.transport !== "sftp_direct" ? 202 : null,
       lastError: ok ? null : "target_disabled",
       deliveredAt: ok ? at : null,
     };
@@ -2577,6 +3351,55 @@ function gsrEligibility(state: State): AdminGsrEligibility {
     averageRating: average,
     issues,
   };
+}
+
+function syndicationAnalytics(state: State, now: Date, days = 30): AdminSyndicationAnalytics {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 365) {
+    fail(400, "invalid_command", { field: "days" });
+  }
+  const since = now.getTime() - days * DAY_MS;
+  const inWindow = (delivery: AdminSyndicationDelivery) => delivery.createdAt.getTime() >= since;
+  return out({
+    windowDays: days,
+    generatedAt: now,
+    partners: state.targets.map((target) => {
+      const own = state.deliveries.filter((delivery) => delivery.targetId === target.id);
+      const windowed = own.filter(inWindow);
+      const count = (status: AdminSyndicationDelivery["status"]) =>
+        windowed.filter((delivery) => delivery.status === status).length;
+      const deliveries = {
+        delivered: count("delivered"),
+        failed: count("failed"),
+        deadLetter: count("dead_letter"),
+        pending: count("pending"),
+      };
+      const attempted = deliveries.delivered + deliveries.failed + deliveries.deadLetter;
+      const delivered = own
+        .filter((delivery) => delivery.status === "delivered" && delivery.deliveredAt !== null)
+        .toSorted((a, b) => (b.deliveredAt?.getTime() ?? 0) - (a.deliveredAt?.getTime() ?? 0));
+      return {
+        targetId: target.id,
+        partner: target.partner,
+        channel: target.channel,
+        transport: target.transport,
+        enabled: target.enabled,
+        deliveries,
+        successRate: attempted === 0 ? null : deliveries.delivered / attempted,
+        reviewsSyndicated: delivered[0]?.reviewCount ?? null,
+        removalBatchesDelivered: 0,
+        lastSuccessfulSyncAt: delivered[0]?.deliveredAt ?? null,
+      };
+    }),
+    feeds: FEED_CHANNELS.map((channel) => {
+      const rotated = state.feedRotatedAt.get(channel) ?? null;
+      return {
+        channel,
+        pullCount: rotated === null ? 0 : 4,
+        reviewsLastPull: rotated === null ? null : publishedFor(state).length,
+        lastPulledAt: rotated === null ? null : new Date(now.getTime() - 3 * HOUR_MS),
+      };
+    }),
+  });
 }
 
 function feedStatus(state: State): Readonly<Record<SyndicationChannel, AdminFeedChannelStatus>> {
@@ -2696,12 +3519,16 @@ const REQUEST_POLICY_SAFE_PROFILE_KEYS = new Set([
   "senderDomain",
   "postalAddress",
   "excludedProductIds",
+  "emailTemplate",
+  "sms",
 ]);
 const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "sender_name",
   "sender_domain",
   "postal_address",
   "excluded_product_ids",
+  "email_template",
+  "sms",
 ]);
 
 const HOST_PROFILE_KEYS = [
@@ -2737,6 +3564,8 @@ const REQUEST_POLICY_PROFILE_KEYS = [
   "senderDomain",
   "postalAddress",
   "senderAdapter",
+  "emailTemplate",
+  "sms",
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
@@ -2746,6 +3575,7 @@ const WIDGETS_PROFILE_KEYS = [
   "richSnippetsProductJsonLd",
   "richSnippetsStoreReviewsJsonLd",
   "metafieldSyncEnabled",
+  "theme",
 ] as const;
 const INCENTIVE_PROFILE_KEYS = [
   "enabled",
@@ -3063,6 +3893,22 @@ function parseRequestPolicy(
     }
   }
 
+  const templateIssues: string[] = [];
+  const emailTemplate = parseEmailTemplate(
+    raw.emailTemplate,
+    base.emailTemplate,
+    "requestPolicy.emailTemplate",
+    templateIssues,
+  );
+  for (const message of templateIssues) {
+    issues.push({ path: "requestPolicy.emailTemplate", code: "invalid_value", message });
+  }
+  const smsIssues: string[] = [];
+  const sms = parseSmsSettings(raw.sms, base.sms, "requestPolicy.sms", smsIssues);
+  for (const message of smsIssues) {
+    issues.push({ path: "requestPolicy.sms", code: "invalid_value", message });
+  }
+
   return {
     enabled,
     delayBasis: read.choice(raw, "delayBasis", base.delayBasis, ["delivered", "fulfilled"]),
@@ -3087,6 +3933,8 @@ function parseRequestPolicy(
       "klaviyo_event",
       "campaigns",
     ]),
+    ...(emailTemplate ? { emailTemplate } : {}),
+    ...(sms ? { sms } : {}),
   };
 }
 
@@ -3107,6 +3955,11 @@ function parseWidgets(
       message: "Store review snippets are not supported.",
     });
   }
+  const themeIssues: string[] = [];
+  const theme = parseWidgetTheme(raw.theme, base.theme, "widgets.theme", themeIssues);
+  for (const message of themeIssues) {
+    issues.push({ path: "widgets.theme", code: "invalid_value", message });
+  }
   return {
     defaultSort: read.choice(raw, "defaultSort", base.defaultSort, ["most_recent"]),
     pageSize: read.int(raw, "pageSize", base.pageSize, 1, 50),
@@ -3119,6 +3972,7 @@ function parseWidgets(
     ),
     richSnippetsStoreReviewsJsonLd: false,
     metafieldSyncEnabled: read.bool(raw, "metafieldSyncEnabled", base.metafieldSyncEnabled),
+    ...(theme ? { theme } : {}),
   };
 }
 
@@ -3922,6 +4776,63 @@ function parseProfileInput(
   return { profile, issues };
 }
 
+const SAMPLE_API_URL = "https://reviews.fieldworkgoods.example.com";
+const SAMPLE_EMAIL_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Mirrors POST /v1/admin/requests/email-preview: the draft, or the saved template, on sample items. */
+function renderRequestEmail(state: State, input: RequestEmailPreviewInput): RequestEmailPreview {
+  const policy = state.profile.requestPolicy;
+  const issues: string[] = [];
+  const template = parseEmailTemplate(
+    input.emailTemplate,
+    policy.emailTemplate,
+    "emailTemplate",
+    issues,
+  );
+  const step = input.step ?? "first";
+  if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+  if (issues.length > 0) fail(400, "invalid_content", { issues });
+  return renderReviewRequestEmail({
+    template,
+    step,
+    storeName: policy.senderName ?? "Your store",
+    collectUrl: `${SAMPLE_API_URL}${PREVIEW_COLLECT_PATH}`,
+    items: SAMPLE_EMAIL_ITEMS,
+    incentiveDisclosure: state.program.enabled ? state.program.disclosureText : null,
+    postalAddress: policy.postalAddress,
+    unsubscribeUrl: null,
+  });
+}
+
+/** Sample mode never delivers mail: every test send is captured, as Test mode does. */
+function captureTestRequestEmail(
+  state: State,
+  input: RequestEmailTestSendInput,
+): RequestEmailTestSendResult {
+  if (typeof input.to !== "string" || !SAMPLE_EMAIL_ADDRESS.test(input.to)) {
+    fail(400, "invalid_content", { issues: ["to must be one email address"] });
+  }
+  const email = renderRequestEmail(state, input);
+  return { sent: true, status: "sent", provider: "capture", subject: `[Test] ${email.subject}` };
+}
+
+/** Mirrors GET /v1/admin/qr/store and /v1/admin/qr/products/:productId. */
+function sampleQrCode(state: State, subject: QrSubject, path?: string): AdminQrCode {
+  if (subject.kind === "product" && !isSafeKey(subject.productId)) {
+    fail(400, "invalid_command", { field: "productId" });
+  }
+  if (path !== undefined && (subject.kind !== "product" || !isStorefrontPath(path))) {
+    fail(400, "invalid_command", { field: "path" });
+  }
+  if (!storefrontRoot(state.profile.host)) fail(409, "storefront_not_configured");
+  const targetUrl = qrTargetUrl(SAMPLE_API_URL, SAMPLE_PUBLIC_KEY, subject, path ?? null);
+  return {
+    targetUrl,
+    svg: renderQrSvg(targetUrl, { title: QR_TITLE }),
+    filename: qrFilename(subject),
+  };
+}
+
 function profileExport(state: State): ProfileExport {
   return out({ tenantId: SAMPLE_TENANT_ID, version: state.profileVersion, profile: state.profile });
 }
@@ -4019,6 +4930,7 @@ const READ_ONLY_SECTIONS = [
   "product_review_groups",
   "outbound_webhooks",
   "retail_syndication_targets",
+  "ecosystem_integrations",
 ] as const satisfies readonly ReviewsConfigResourceSection[];
 
 function slotToRef(slot: string | null): { readonly $secretRef: string } | null {
@@ -4052,7 +4964,50 @@ const REQUEST_POLICY_CONFIG_KEYS = [
   "sender_domain",
   "postal_address",
   "sender_adapter",
+  "email_template",
+  "sms",
 ] as const;
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.email_template`. */
+const EMAIL_TEMPLATE_CONFIG_KEYS: Readonly<Record<keyof EmailTemplateConfig, string>> = {
+  subjectTemplate: "subject_template",
+  reminderSubjectTemplate: "reminder_subject_template",
+  heading: "heading",
+  introBody: "intro_body",
+  ctaLabel: "cta_label",
+  logoUrl: "logo_url",
+  accentColor: "accent_color",
+  showProductThumbnails: "show_product_thumbnails",
+  showQuickStarLinks: "show_quick_star_links",
+};
+
+function emailTemplateToConfig(t: EmailTemplateConfig): EmailTemplateConfigV1 {
+  return {
+    subject_template: t.subjectTemplate,
+    reminder_subject_template: t.reminderSubjectTemplate,
+    heading: t.heading,
+    intro_body: t.introBody,
+    cta_label: t.ctaLabel,
+    logo_url: t.logoUrl,
+    accent_color: t.accentColor,
+    show_product_thumbnails: t.showProductThumbnails,
+    show_quick_star_links: t.showQuickStarLinks,
+  };
+}
+
+/** Mirrors the backend: report keys that are not Config v1 snake_case keys, rename only known ones. */
+function emailTemplateFromConfig(raw: unknown, issues: ConfigValidationIssue[]): unknown {
+  if (!isRecord(raw)) return raw;
+  const toProfile = new Map(
+    Object.entries(EMAIL_TEMPLATE_CONFIG_KEYS).map(([camel, snake]) => [snake, camel]),
+  );
+  rejectUnknownKeys(raw, [...toProfile.keys()], "resources.request_policy.email_template", issues);
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([key, value]) => {
+      const camel = toProfile.get(key);
+      return camel ? [[camel, value]] : [];
+    }),
+  );
+}
 const WIDGETS_CONFIG_KEYS = [
   "default_sort",
   "page_size",
@@ -4061,6 +5016,7 @@ const WIDGETS_CONFIG_KEYS = [
   "rich_snippets_product_json_ld",
   "rich_snippets_store_reviews_json_ld",
   "metafield_sync_enabled",
+  "theme",
 ] as const;
 const INCENTIVE_CONFIG_KEYS = [
   "enabled",
@@ -4220,12 +5176,14 @@ interface ReadOnlyResources {
   readonly product_review_groups: readonly ProductReviewGroupConfigV1[];
   readonly outbound_webhooks: readonly OutboundWebhookConfigV1[];
   readonly retail_syndication_targets: readonly RetailSyndicationTargetConfigV1[];
+  readonly ecosystem_integrations: readonly EcosystemIntegrationConfigV1[];
 }
 
 const EMPTY_READ_ONLY_RESOURCES: ReadOnlyResources = {
   product_review_groups: [],
   outbound_webhooks: [],
   retail_syndication_targets: [],
+  ecosystem_integrations: [],
 };
 
 const DEFAULT_STANDALONE_PROFILE: ReviewsProfileV1 = {
@@ -4331,7 +5289,9 @@ function stateReadOnlyResources(state: State): ReadOnlyResources {
         signing_secret_ref: { $secretRef: "env:SAMPLE_WEBHOOK_SIGNING" },
       }))
       .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
+    // `sftp_direct` targets are admin-API-only: config never carries them.
     retail_syndication_targets: state.targets
+      .filter((target) => target.transport !== "sftp_direct")
       .map((target) => ({
         partner: target.partner,
         channel: target.channel,
@@ -4345,7 +5305,32 @@ function stateReadOnlyResources(state: State): ReadOnlyResources {
         enabled: target.enabled,
       }))
       .toSorted((a, b) => compareCodeUnits(a.partner, b.partner)),
+    ecosystem_integrations: state.integrations
+      .map((connector) => ({
+        kind: connector.kind,
+        enabled: connector.enabled,
+        settings: integrationSettingsToV1(connector.kind, connector.settings),
+        credential_ref: connector.credentialSecretRef
+          ? { $secretRef: connector.credentialSecretRef }
+          : connector.credentialSet
+            ? { $secretRef: `custody:integrations/${connector.kind}` }
+            : null,
+      }))
+      .toSorted((a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind)),
   };
+}
+
+function integrationSettingsToV1(
+  kind: IntegrationKind,
+  settings: object,
+): Readonly<Record<string, unknown>> {
+  const values = settings as Readonly<Record<string, unknown>>;
+  return Object.fromEntries(
+    Object.entries<string>(INTEGRATION_SETTINGS_V1_KEYS[kind]).map(([camel, snake]) => [
+      snake,
+      values[camel],
+    ]),
+  );
 }
 
 function configResources(
@@ -4393,6 +5378,8 @@ function configResources(
       sender_domain: rp.senderDomain,
       postal_address: rp.postalAddress,
       sender_adapter: rp.senderAdapter,
+      ...(rp.emailTemplate ? { email_template: emailTemplateToConfig(rp.emailTemplate) } : {}),
+      ...(rp.sms ? { sms: snakeKeys(rp.sms) as unknown as SmsSettingsConfigV1 } : {}),
     },
     widgets: {
       default_sort: w.defaultSort,
@@ -4402,12 +5389,14 @@ function configResources(
       rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
       rich_snippets_store_reviews_json_ld: false,
       metafield_sync_enabled: w.metafieldSyncEnabled,
+      ...(w.theme ? { theme: snakeKeys(w.theme) as unknown as WidgetThemeConfigV1 } : {}),
     },
     checkout_cro: profile.checkoutCro,
     incentive_program: incentive,
     product_review_groups: readOnly.product_review_groups,
     outbound_webhooks: readOnly.outbound_webhooks,
     retail_syndication_targets: readOnly.retail_syndication_targets,
+    ecosystem_integrations: readOnly.ecosystem_integrations,
   };
 }
 
@@ -4443,6 +5432,16 @@ function camelKeys(raw: Rec): Rec {
   return Object.fromEntries(
     Object.entries(raw).map(([key, value]) => [
       key.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+      value,
+    ]),
+  );
+}
+
+/** Shallow camelCase to snake_case rename for the flat `theme` and `sms` objects. */
+function snakeKeys(raw: object): Rec {
+  return Object.fromEntries(
+    Object.entries(raw).map(([key, value]) => [
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
       value,
     ]),
   );
@@ -4902,7 +5901,118 @@ function parseReadOnlySections(
       );
     }
   }
-  return { product_review_groups, outbound_webhooks, retail_syndication_targets };
+  return {
+    product_review_groups,
+    outbound_webhooks,
+    retail_syndication_targets,
+    ecosystem_integrations: parseEcosystemIntegrations(resources, base, issues),
+  };
+}
+
+const INTEGRATION_CONFIG_KEYS = ["kind", "enabled", "settings", "credential_ref"] as const;
+
+function parseEcosystemIntegrations(
+  resources: Rec,
+  base: ReadOnlyResources,
+  issues: ConfigValidationIssue[],
+): readonly EcosystemIntegrationConfigV1[] {
+  const section = "resources.ecosystem_integrations";
+  const raw = resources.ecosystem_integrations;
+  if (raw === undefined) return base.ecosystem_integrations;
+  if (!Array.isArray(raw)) {
+    issues.push({ path: section, code: "INVALID_TYPE", message: `${section} must be an array.` });
+    return base.ecosystem_integrations;
+  }
+  if (raw.length > INTEGRATION_KINDS.length) {
+    issues.push({
+      path: section,
+      code: "CONNECTOR_LIMIT_EXCEEDED",
+      message: `At most ${INTEGRATION_KINDS.length} ecosystem integrations are allowed, one per kind.`,
+    });
+    return base.ecosystem_integrations;
+  }
+  const seen = new Set<IntegrationKind>();
+  const parsed: EcosystemIntegrationConfigV1[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item: unknown = raw[i];
+    const p = `${section}[${i}]`;
+    if (!isRecord(item)) {
+      issues.push({ path: p, code: "INVALID_TYPE", message: `${p} must be an object.` });
+      continue;
+    }
+    const before = issues.length;
+    rejectUnknownKeys(item, INTEGRATION_CONFIG_KEYS, p, issues);
+    if (issues.length > before) continue;
+    const kind = INTEGRATION_KINDS.find((known) => known === item.kind);
+    if (kind === undefined) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "INVALID_INTEGRATION_KIND",
+        message: `${p}.kind must be one of ${INTEGRATION_KINDS.join(", ")}.`,
+      });
+      continue;
+    }
+    if (seen.has(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "DUPLICATE_KEY",
+        message: `Duplicate ecosystem_integrations kind "${kind}".`,
+      });
+      continue;
+    }
+    seen.add(kind);
+    if (typeof item.enabled !== "boolean") {
+      issues.push({
+        path: `${p}.enabled`,
+        code: "INVALID_TYPE",
+        message: `${p}.enabled must be a boolean.`,
+      });
+      continue;
+    }
+    const keys: Readonly<Record<string, string>> = INTEGRATION_SETTINGS_V1_KEYS[kind];
+    const settingsRaw = isRecord(item.settings) ? item.settings : null;
+    const unknownKey =
+      settingsRaw === null
+        ? "settings"
+        : Object.keys(settingsRaw).find((key) => !Object.values(keys).includes(key));
+    const camel = Object.fromEntries(
+      Object.entries(keys).map(([camelKey, snake]) => [camelKey, settingsRaw?.[snake]]),
+    );
+    const checked = validateIntegrationSettings(kind, camel);
+    if (unknownKey !== undefined || !checked.ok) {
+      const field = unknownKey ?? Object.keys((checked as { errors: object }).errors)[0] ?? "";
+      const path = `${p}.settings${unknownKey === "settings" ? "" : `.${keys[field] ?? field}`}`;
+      issues.push({
+        path,
+        code: "INVALID_INTEGRATION_SETTINGS",
+        message: `${path} is missing or invalid for the ${kind} integration.`,
+      });
+      continue;
+    }
+    let credentialRef: { readonly $secretRef: string } | null = null;
+    if (item.credential_ref !== undefined && item.credential_ref !== null) {
+      if (!isValidSecretRefValue(item.credential_ref)) {
+        issues.push({
+          path: `${p}.credential_ref`,
+          code: "INVALID_SECRET_REF",
+          message: `${p}.credential_ref must be null or a single-field { "$secretRef": "..." } reference.`,
+        });
+        continue;
+      }
+      credentialRef = {
+        $secretRef: (item.credential_ref as { readonly $secretRef: string }).$secretRef,
+      };
+    }
+    parsed.push({
+      kind,
+      enabled: item.enabled,
+      settings: integrationSettingsToV1(kind, checked.settings),
+      credential_ref: credentialRef,
+    });
+  }
+  return parsed.toSorted(
+    (a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind),
+  );
 }
 
 function parseConfig(
@@ -5019,7 +6129,20 @@ function parseConfig(
         "resources.request_policy",
         issues,
       );
-      requestPolicyShape = camelKeys(resources.request_policy);
+      const camelPolicy = camelKeys(resources.request_policy);
+      const sms = resources.request_policy.sms;
+      requestPolicyShape = {
+        ...camelPolicy,
+        ...(resources.request_policy.email_template === undefined
+          ? {}
+          : {
+              emailTemplate: emailTemplateFromConfig(
+                resources.request_policy.email_template,
+                issues,
+              ),
+            }),
+        ...(isRecord(sms) ? { sms: camelKeys(sms) } : {}),
+      };
     }
   }
 
@@ -5033,7 +6156,11 @@ function parseConfig(
       });
     } else {
       rejectUnknownKeys(resources.widgets, WIDGETS_CONFIG_KEYS, "resources.widgets", issues);
-      widgetsShape = camelKeys(resources.widgets);
+      const theme = resources.widgets.theme;
+      widgetsShape = {
+        ...camelKeys(resources.widgets),
+        ...(isRecord(theme) ? { theme: camelKeys(theme) } : {}),
+      };
     }
   }
 
@@ -5232,6 +6359,9 @@ function diffConfig(
     ...current.resources.retail_syndication_targets.map(
       (target) => `retail_syndication_targets/${target.partner}:${target.channel}`,
     ),
+    ...current.resources.ecosystem_integrations.map(
+      (integration) => `ecosystem_integrations/${integration.kind}`,
+    ),
   ];
   const plan: ReviewsConfigDiffPlan = {
     schema: CONFIG_SCHEMA,
@@ -5394,6 +6524,7 @@ const CONFIG_JSON_SCHEMA: AdminConfigJsonSchema = {
         product_review_groups: { type: "array" },
         outbound_webhooks: { type: "array" },
         retail_syndication_targets: { type: "array" },
+        ecosystem_integrations: { type: "array" },
       },
     },
   },
@@ -5627,6 +6758,9 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }
 
+/** Mirrors MAX_ADMIN_ANSWERS_PER_QUESTION in src/store/qa-and-ai.ts. */
+const MAX_LISTED_ANSWERS = 5;
+
 function listQuestions(
   state: State,
   options: Parameters<ReviewsAdminClient["listQaQueue"]>[0],
@@ -5635,7 +6769,11 @@ function listQuestions(
   const offset = readOffset(options?.offset);
   return out(
     [...state.questions.values()]
-      .map((entry) => entry.question)
+      .map(({ question, answers }) => ({
+        ...question,
+        answers: answers.slice(0, MAX_LISTED_ANSWERS),
+        answerCount: answers.length,
+      }))
       .filter((question) =>
         options?.state === "all" ? true : question.state === (options?.state ?? "pending"),
       )
@@ -5834,6 +6972,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async getGsrEligibility() {
       return gsrEligibility(state);
     },
+    async getSyndicationAnalytics(days) {
+      return syndicationAnalytics(state, ctx.now(), days);
+    },
     async syncShopApp(input) {
       if (!SAMPLE_PRODUCTS.some((product) => product.id === input.productId))
         fail(404, "not_found");
@@ -5890,6 +7031,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async decideReview(reviewId, input) {
       return decideReview(ctx, reviewId, input);
     },
+    async bulkDecide(input) {
+      return bulkDecide(ctx, input);
+    },
     async moderateReviewMedia(reviewId, mediaId, action) {
       return moderateMedia(state, reviewId, mediaId, action);
     },
@@ -5903,6 +7047,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async postReply(reviewId, input) {
       return postReply(ctx, reviewId, input);
     },
+    async editReply(reviewId, replyId, input) {
+      return editReply(ctx, reviewId, replyId, input);
+    },
     async listQaQueue(options) {
       return listQuestions(state, options);
     },
@@ -5912,6 +7059,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async answerQuestion(questionId, input) {
       return answerQuestion(ctx, questionId, input);
     },
+    async updateQaAnswer(answerId, patch) {
+      return updateAnswer(ctx, answerId, patch);
+    },
     async setReviewAttributes(reviewId, attributes) {
       return out(setAttributes(state, reviewId, attributes));
     },
@@ -5920,6 +7070,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async draftAiReply(reviewId) {
       return draftReply(state, reviewId);
+    },
+    async translateReview(reviewId, targetLang) {
+      return translateReview(ctx, reviewId, targetLang);
     },
     async getIncentiveProgram() {
       return out(state.program);
@@ -5936,6 +7089,136 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           .slice(offset, offset + limit),
       );
     },
+    async listSamplingCampaigns() {
+      return out(state.samplingCampaigns.map((c) => withMetrics(state, c)));
+    },
+    async getSamplingCampaign(campaignId) {
+      return out(withMetrics(state, findCampaign(state, campaignId)));
+    },
+    async createSamplingCampaign(input) {
+      const validated = validateCampaignInput(input);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      const campaign: AdminSamplingCampaign = {
+        id: nextId(state, "smp"),
+        name: validated.value.name,
+        productIds: [...validated.value.productIds],
+        disclosureText: validated.value.disclosureText,
+        inviteDelayDays: validated.value.inviteDelayDays,
+        status: "draft",
+        createdAt: at,
+        updatedAt: at,
+        activatedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        metrics: campaignMetrics(
+          { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+          0,
+          0,
+        ),
+      };
+      state.samplingCampaigns.push(campaign);
+      return out(campaign);
+    },
+    async transitionSamplingCampaign(campaignId, action) {
+      const campaign = findCampaign(state, campaignId);
+      if (!isCampaignAction(action)) return fail(400, "invalid_command", { field: "action" });
+      const next = campaignTransition(campaign.status, action);
+      if (next === null) return fail(409, "illegal_transition");
+      const at = ctx.now();
+      const updated: AdminSamplingCampaign = {
+        ...campaign,
+        status: next,
+        updatedAt: at,
+        activatedAt: next === "active" ? at : campaign.activatedAt,
+        completedAt: next === "completed" ? at : campaign.completedAt,
+        cancelledAt: next === "cancelled" ? at : campaign.cancelledAt,
+      };
+      state.samplingCampaigns[state.samplingCampaigns.indexOf(campaign)] = updated;
+      return out(withMetrics(state, updated));
+    },
+    async listSamplingRecipients(campaignId, options = {}) {
+      findCampaign(state, campaignId);
+      const limit = readLimit(options.limit, 100, 500);
+      const offset = readOffset(options.offset);
+      return out(
+        state.samplingRecipients
+          .filter((r) => r.campaignId === campaignId)
+          .slice(offset, offset + limit),
+      );
+    },
+    async enrollSamplingRecipients(campaignId, recipients) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "draft" && campaign.status !== "active") {
+        return fail(409, "illegal_transition");
+      }
+      const validated = validateRecipientBatch(recipients, campaign.productIds);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      let enrolled = 0;
+      for (const row of validated.value.rows) {
+        state.samplingRecipients.push({
+          id: nextId(state, "smr"),
+          campaignId,
+          productId: row.productId,
+          orderReference: row.orderReference,
+          shipmentReference: row.shipmentReference,
+          status: "enrolled",
+          enrolledAt: at,
+          shippedAt: null,
+          inviteDueAt: null,
+          invitedAt: null,
+          submittedAt: null,
+          optedOutAt: null,
+          reviewId: null,
+          inviteAttempts: 0,
+          lastInviteError: null,
+          emailScrubbed: false,
+        });
+        enrolled++;
+      }
+      return { enrolled, duplicates: 0, duplicatesInBatch: validated.value.duplicatesInBatch };
+    },
+    async markSamplingShipped(campaignId, input) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "active") return fail(409, "illegal_transition");
+      const at = ctx.now();
+      let shipped = 0;
+      let skipped = 0;
+      for (const id of input.recipientIds) {
+        const index = state.samplingRecipients.findIndex(
+          (r) => r.id === id && r.campaignId === campaignId,
+        );
+        const recipient = state.samplingRecipients[index];
+        if (!recipient || recipient.status !== "enrolled") {
+          skipped++;
+          continue;
+        }
+        state.samplingRecipients[index] = {
+          ...recipient,
+          status: "shipped",
+          shippedAt: at,
+          inviteDueAt: new Date(at.getTime() + campaign.inviteDelayDays * DAY_MS),
+          shipmentReference: input.shipmentReference ?? recipient.shipmentReference,
+        };
+        shipped++;
+      }
+      return { shipped, skipped };
+    },
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      findCampaign(state, campaignId);
+      const index = state.samplingRecipients.findIndex(
+        (r) => r.id === recipientId && r.campaignId === campaignId,
+      );
+      const recipient = state.samplingRecipients[index];
+      if (!recipient) return fail(404, "not_found");
+      state.samplingRecipients[index] = {
+        ...recipient,
+        status: "opted_out",
+        optedOutAt: ctx.now(),
+        inviteDueAt: null,
+      };
+    },
     async listOutboundWebhooks() {
       return out(state.webhooks);
     },
@@ -5949,6 +7232,62 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       state.webhookDeliveries = state.webhookDeliveries.filter((d) => d.endpointId !== endpointId);
       return { deleted: true };
     },
+    async listCustomQuestions() {
+      return listCustomQuestions(state);
+    },
+    async createCustomQuestion(input) {
+      return createCustomQuestion(ctx, input);
+    },
+    async updateCustomQuestion(questionId, patch) {
+      return updateCustomQuestion(ctx, questionId, patch);
+    },
+    async deleteCustomQuestion(questionId) {
+      const index = state.customQuestions.findIndex((question) => question.id === questionId);
+      if (index === -1) fail(404, "not_found");
+      state.customQuestions.splice(index, 1);
+      return { deleted: true, id: questionId };
+    },
+    async listIntegrations() {
+      return out(
+        state.integrations.toSorted(
+          (a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind),
+        ),
+      );
+    },
+    async saveIntegration(kind, input) {
+      return saveIntegration(ctx, kind, input);
+    },
+    async deleteIntegration(kind) {
+      const index = state.integrations.findIndex((connector) => connector.kind === kind);
+      if (index === -1) fail(404, "not_found");
+      state.integrations.splice(index, 1);
+      return { deleted: true };
+    },
+    async testIntegration(kind) {
+      const connector = state.integrations.find((item) => item.kind === kind);
+      if (connector === undefined) fail(404, "not_found");
+      // Sample data never calls out, so the check always passes in shadow mode.
+      return { ok: true, statusCode: null, error: null, shadow: true };
+    },
+    async listIntegrationDeliveries(options = {}) {
+      const limit = readLimit(options.limit, 50, 200);
+      return out(
+        state.integrationDeliveries
+          .filter(
+            (delivery) => options.kind === undefined || delivery.connectorKind === options.kind,
+          )
+          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, limit),
+      );
+    },
+    async listFlowActionRuns(options = {}) {
+      const limit = readLimit(options.limit, 50, 200);
+      return out(
+        state.flowActionRuns
+          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, limit),
+      );
+    },
     async getBillingSubscription() {
       return out(state.billing);
     },
@@ -5960,6 +7299,18 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getRequestHealth() {
       return out(REQUEST_HEALTH);
+    },
+    async previewRequestEmail(input) {
+      return renderRequestEmail(state, input);
+    },
+    async sendTestRequestEmail(input) {
+      return captureTestRequestEmail(state, input);
+    },
+    async getStoreQrCode() {
+      return sampleQrCode(state, { kind: "store" });
+    },
+    async getProductQrCode(productId, path) {
+      return sampleQrCode(state, { kind: "product", productId }, path);
     },
     async listExperiments() {
       return out(state.profile.checkoutCro.experiments);
@@ -5976,6 +7327,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         0,
       );
       return { upsertedRows };
+    },
+    async getAttributionSummary(options = {}) {
+      return attributionSummary(ctx.now(), options.days ?? 30);
     },
     async runImport(input) {
       const report = runImport(input);

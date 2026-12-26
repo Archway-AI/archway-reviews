@@ -1148,7 +1148,11 @@ describe("Console Tier 2 S2S", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as Exported;
       expect(body.redacted_sections).toEqual(
-        expect.arrayContaining(["outbound_webhooks", "retail_syndication_targets"]),
+        expect.arrayContaining([
+          "outbound_webhooks",
+          "retail_syndication_targets",
+          "ecosystem_integrations",
+        ]),
       );
       expect(res.headers.get("cache-control")).toBe("private, no-store");
       const groups = (body.config.resources as { product_review_groups: { group_key: string }[] })
@@ -1161,6 +1165,7 @@ describe("Console Tier 2 S2S", () => {
       const config = structuredClone(exported.config) as { resources: Record<string, unknown> };
       delete config.resources.outbound_webhooks;
       delete config.resources.retail_syndication_targets;
+      delete config.resources.ecosystem_integrations;
       const res = await handlerOf()(
         signed({
           method: "POST",
@@ -1179,6 +1184,7 @@ describe("Console Tier 2 S2S", () => {
       const config = structuredClone(exported.config) as { resources: Record<string, unknown> };
       delete config.resources.outbound_webhooks;
       delete config.resources.retail_syndication_targets;
+      delete config.resources.ecosystem_integrations;
       for (const [path, body] of [
         ["/v1/config/validate", { config }],
         ["/v1/config/diff", { config }],

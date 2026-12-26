@@ -1,0 +1,258 @@
+import { describe, expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import {
+  CAMPAIGN_ACTIONS,
+  CAMPAIGN_STATUSES,
+  FREE_PRODUCT_DISCLOSURE_TEXT,
+  MAX_RECIPIENTS_PER_BATCH,
+  campaignAcceptsRecipients,
+  campaignAcceptsSubmissions,
+  campaignMetrics,
+  campaignTransition,
+  parseRecipientCsv,
+  samplingDisclosureProblem,
+  validateCampaignInput,
+  validateCampaignPatch,
+  validateRecipientBatch,
+} from "../../src/domain/sampling.ts";
+import {
+  SAMPLING_LINK_TTL_SEC,
+  mintSamplingToken,
+  verifySamplingToken,
+} from "../../src/domain/sampling-link.ts";
+
+const T = "5b0f6a2e-0d7e-4f0e-9a43-3a1d6b1f5c11";
+const C = "7c1d9b3a-2e4f-4a50-8b64-4b2e7c2a6d22";
+const R = "9d2e0c4b-3f50-4b61-9c75-5c3f8d3b7e33";
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const NOW = 1_800_000_000;
+
+describe("campaign transitions", () => {
+  it("allows only the documented moves", () => {
+    expect(campaignTransition("draft", "activate")).toBe("active");
+    expect(campaignTransition("draft", "cancel")).toBe("cancelled");
+    expect(campaignTransition("draft", "complete")).toBeNull();
+    expect(campaignTransition("active", "complete")).toBe("completed");
+    expect(campaignTransition("active", "cancel")).toBe("cancelled");
+    expect(campaignTransition("active", "activate")).toBeNull();
+    for (const action of CAMPAIGN_ACTIONS) {
+      expect(campaignTransition("completed", action)).toBeNull();
+      expect(campaignTransition("cancelled", action)).toBeNull();
+    }
+  });
+
+  it("accepts recipients only while open and submissions until the campaign is cancelled", () => {
+    expect(CAMPAIGN_STATUSES.filter(campaignAcceptsRecipients)).toEqual(["draft", "active"]);
+    expect(CAMPAIGN_STATUSES.filter(campaignAcceptsSubmissions)).toEqual(["active", "completed"]);
+  });
+});
+
+describe("campaign input", () => {
+  const good = {
+    name: "Spring seeding",
+    productIds: ["p1", "p2"],
+    disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+    inviteDelayDays: 7,
+  };
+
+  it("accepts a complete campaign", () => {
+    const result = validateCampaignInput(good);
+    expect(result.ok).toBe(true);
+  });
+
+  it("refuses any field that could gate a review by rating", () => {
+    for (const key of ["minRating", "requirePositive", "onlyPositive", "ratingFloor"]) {
+      const result = validateCampaignInput({ ...good, [key]: 4 });
+      expect(result).toMatchObject({ ok: false, error: { code: "unknown_field", field: key } });
+    }
+    expect(validateCampaignPatch({ minRating: 4 })).toMatchObject({
+      ok: false,
+      error: { code: "unknown_field" },
+    });
+  });
+
+  it("refuses an empty patch, a bad delay and duplicate products", () => {
+    expect(validateCampaignPatch({})).toMatchObject({ ok: false });
+    expect(validateCampaignInput({ ...good, inviteDelayDays: 61 })).toMatchObject({
+      ok: false,
+      error: { field: "inviteDelayDays" },
+    });
+    expect(validateCampaignInput({ ...good, inviteDelayDays: 1.5 })).toMatchObject({ ok: false });
+    expect(validateCampaignInput({ ...good, productIds: ["a", "a"] })).toMatchObject({
+      ok: false,
+      error: { field: "productIds", reason: "duplicate" },
+    });
+    expect(validateCampaignInput({ ...good, productIds: [] })).toMatchObject({ ok: false });
+  });
+});
+
+describe("disclosure neutrality lint", () => {
+  it("accepts the standard text", () => {
+    expect(samplingDisclosureProblem(FREE_PRODUCT_DISCLOSURE_TEXT)).toBeNull();
+  });
+
+  it("refuses text that asks for or rewards a positive review", () => {
+    expect(
+      samplingDisclosureProblem(
+        "Received free product. Please leave a 5 star review to keep getting samples.",
+      ),
+    ).not.toBeNull();
+    expect(
+      samplingDisclosureProblem("Received free product in exchange for a positive review"),
+    ).not.toBeNull();
+  });
+
+  it("still checks the copy that follows a neutral lead-in", () => {
+    for (const text of [
+      "Received a free sample regardless of price please leave a five star review",
+      "Free sample, regardless of your opinion we expect glowing feedback",
+      "Free sample no matter what you think five star reviews earn more samples",
+      "Free product whatever happens give us a great review",
+      "Free sample for you whatever you think glowing reviews are appreciated",
+      "Free sample no matter what best reviews win prizes",
+    ]) {
+      expect(samplingDisclosureProblem(text), text).toBe("not_neutral");
+    }
+  });
+
+  it("accepts a neutral lead-in that ends the sentence", () => {
+    for (const text of [
+      "Received a free sample. We welcome your honest review whether it is good or bad.",
+      "Received free product regardless of the rating you give",
+      "Received a free sample. Share your view, whether you love it or not.",
+    ]) {
+      expect(samplingDisclosureProblem(text), text).toBeNull();
+    }
+  });
+
+  it("refuses text that does not say the product was free", () => {
+    expect(samplingDisclosureProblem("Thanks for sharing your thoughts with us")).not.toBeNull();
+  });
+});
+
+describe("recipient batches", () => {
+  const row = (n: number) => ({ email: `u${n}@example.com`, productId: "p1" });
+
+  it("accepts 500 rows and refuses 501", () => {
+    const rows = Array.from({ length: MAX_RECIPIENTS_PER_BATCH }, (_, n) => row(n));
+    expect(validateRecipientBatch(rows, ["p1"])).toMatchObject({ ok: true });
+    expect(validateRecipientBatch([...rows, row(500)], ["p1"])).toMatchObject({
+      ok: false,
+      error: { field: "recipients", reason: "too_many" },
+    });
+  });
+
+  it("keeps the first row for an address and counts the repeats", () => {
+    const result = validateRecipientBatch(
+      [
+        { email: "A@Example.com ", productId: "p1" },
+        { email: "a@example.com", productId: "p1" },
+      ],
+      ["p1"],
+    );
+    expect(result).toMatchObject({ ok: true, value: { duplicatesInBatch: 1 } });
+    if (result.ok) expect(result.value.rows.map((r) => r.email)).toEqual(["a@example.com"]);
+  });
+
+  it("refuses a bad address, a product outside the campaign and an unknown key", () => {
+    expect(validateRecipientBatch([{ email: "nope", productId: "p1" }], ["p1"])).toMatchObject({
+      ok: false,
+      error: { field: "email", index: 0 },
+    });
+    expect(
+      validateRecipientBatch([{ email: "a@example.com", productId: "other" }], ["p1"]),
+    ).toMatchObject({ ok: false, error: { field: "productId", reason: "not_in_campaign" } });
+    expect(
+      validateRecipientBatch([{ email: "a@example.com", productId: "p1", rating: 5 }], ["p1"]),
+    ).toMatchObject({ ok: false, error: { code: "unknown_field" } });
+    expect(validateRecipientBatch([], ["p1"])).toMatchObject({ ok: false });
+  });
+
+  it("parses pasted CSV and skips a header line", () => {
+    expect(
+      parseRecipientCsv("email,productId,orderReference\na@x.com,p1,o-1\n\nb@x.com,p2\n"),
+    ).toEqual([
+      { email: "a@x.com", productId: "p1", orderReference: "o-1" },
+      { email: "b@x.com", productId: "p2" },
+    ]);
+  });
+});
+
+describe("campaign metrics", () => {
+  it("computes completion and a display-only average", () => {
+    const m = campaignMetrics(
+      { enrolled: 10, shipped: 8, invited: 4, submitted: 2, optedOut: 1 },
+      6,
+      2,
+    );
+    expect(m).toMatchObject({
+      completionRate: 0.5,
+      averageRating: 3,
+      averageRatingUse: "display_only",
+    });
+  });
+
+  it("returns null rates before anything is invited or submitted", () => {
+    const m = campaignMetrics(
+      { enrolled: 3, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+      0,
+      0,
+    );
+    expect(m.completionRate).toBeNull();
+    expect(m.averageRating).toBeNull();
+  });
+});
+
+describe("sampling link", () => {
+  const params = { tenantId: T, campaignId: C, recipientId: R, productId: "p1" };
+
+  it("round-trips the claims", () => {
+    const token = mintSamplingToken(keyring, params, NOW);
+    expect(verifySamplingToken(keyring, token, NOW + 10)).toMatchObject({
+      ok: true,
+      tenantId: T,
+      campaignId: C,
+      recipientId: R,
+      productId: "p1",
+    });
+  });
+
+  it("expires after the TTL", () => {
+    const token = mintSamplingToken(keyring, params, NOW);
+    expect(verifySamplingToken(keyring, token, NOW + SAMPLING_LINK_TTL_SEC + 1)).toEqual({
+      ok: false,
+      error: "expired_token",
+    });
+  });
+
+  it("refuses a forged claim, a forged signature and garbage", () => {
+    const token = mintSamplingToken(keyring, params, NOW);
+    const [body, sig] = token.split(".") as [string, string];
+    const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    const forgedBody = Buffer.from(JSON.stringify({ ...claims, p: "other" })).toString("base64url");
+    expect(verifySamplingToken(keyring, `${forgedBody}.${sig}`, NOW)).toEqual({
+      ok: false,
+      error: "invalid_signature",
+    });
+    expect(verifySamplingToken(keyring, `${body}.${sig.slice(0, -2)}AA`, NOW)).toMatchObject({
+      ok: false,
+    });
+    expect(verifySamplingToken(keyring, "garbage", NOW)).toEqual({
+      ok: false,
+      error: "malformed_token",
+    });
+    expect(verifySamplingToken(keyring, "", NOW)).toMatchObject({ ok: false });
+  });
+
+  it("is not valid for another purpose key", () => {
+    const other = derivedKeyring({ k1: new Uint8Array(32).fill(9) }, "k1");
+    const token = mintSamplingToken(keyring, params, NOW);
+    expect(verifySamplingToken(other, token, NOW)).toEqual({
+      ok: false,
+      error: "invalid_signature",
+    });
+  });
+});

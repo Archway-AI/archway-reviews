@@ -659,6 +659,60 @@ describe("sample data: config v1", () => {
     expect(replay.idempotent_replay).toBe(true);
   });
 
+  it("exports, validates and applies request_policy.email_template like the backend", async () => {
+    const client = fresh();
+    const exported = await client.exportConfigV1();
+    expect(exported.config.resources.request_policy).not.toHaveProperty("email_template");
+    const emailTemplate = {
+      subject_template: "How was {{productTitle}}?",
+      reminder_subject_template: "Still thinking about {{productTitle}}?",
+      heading: "Tell {{storeName}} what you think",
+      intro_body: "Every honest review helps.",
+      cta_label: "Write a review",
+      logo_url: null,
+      accent_color: "#112233",
+      show_product_thumbnails: true,
+      show_quick_star_links: false,
+    };
+    const withTemplate = {
+      ...exported.config,
+      resources: {
+        ...exported.config.resources,
+        request_policy: {
+          ...exported.config.resources.request_policy,
+          email_template: emailTemplate,
+        },
+      },
+    };
+    expect((await client.validateConfigV1(withTemplate)).valid).toBe(true);
+    const plan = await client.diffConfigV1(withTemplate);
+    await client.applyConfigV1({
+      config: withTemplate,
+      dryRun: false,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+      idempotencyKey: "email-template-1",
+    });
+    expect((await client.exportConfigV1()).config.resources.request_policy.email_template).toEqual(
+      emailTemplate,
+    );
+
+    const camelCase = await client.validateConfigV1({
+      ...withTemplate,
+      resources: {
+        ...withTemplate.resources,
+        request_policy: {
+          ...withTemplate.resources.request_policy,
+          email_template: { subjectTemplate: "x" },
+        },
+      },
+    });
+    expect(camelCase.valid).toBe(false);
+    expect(camelCase.issues.map((issue) => issue.path)).toContain(
+      "resources.request_policy.email_template.subjectTemplate",
+    );
+  });
+
   it("reports validation issues for a bad document", async () => {
     const result = await fresh().validateConfigV1({
       schema: "archway.reviews.config.v1",
@@ -1024,6 +1078,7 @@ describe("sample data: every client method", () => {
       c.enqueueSyndicationDelivery({ targetId: "tgt-1", batchKey: "k1" }),
     dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries({ limit: 5 }),
     getGsrEligibility: (c) => c.getGsrEligibility(),
+    getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(30),
     syncShopApp: (c) => c.syncShopApp({ productId: "sku-pour-over-kettle" }),
     ingestShopApp: (c) =>
       c.ingestShopApp({ reviews: [{ rating: 5, body: "Good" }, { rating: 9 }, "bad"] }),
@@ -1039,6 +1094,12 @@ describe("sample data: every client method", () => {
         decision: { action: "publish", revision: 1 },
         commandId: "table-1",
       }),
+    bulkDecide: (c) =>
+      c.bulkDecide({
+        action: "publish",
+        commandId: "table-bulk",
+        items: [{ reviewId: "rev-q-103", expectedRevision: 1 }],
+      }),
     moderateReviewMedia: (c) => c.moderateReviewMedia("rev-d-202", "media-202-1", "reject"),
     getModerationMediaPreviewUrl: async (c) =>
       c.getModerationMediaPreviewUrl("rev-q-104", "media-104-1"),
@@ -1049,21 +1110,104 @@ describe("sample data: every client method", () => {
         shownOnSite: true,
         emailed: false,
       }),
+    editReply: async (c) => {
+      const { id } = await c.postReply("rev-d-201", {
+        body: "Thanks for the review.",
+        shownOnSite: true,
+        emailed: false,
+      });
+      return c.editReply("rev-d-201", id, { body: "Thanks so much for the review." });
+    },
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>
       c.answerQuestion("qa-3", { body: "Glad to help.", authorDisplayName: "Team" }),
+    updateQaAnswer: (c) => c.updateQaAnswer("ans-qa-3-buyer", { state: "hidden" }),
     setReviewAttributes: (c) => c.setReviewAttributes("rev-d-201", []),
     generateAiSummary: (c) => c.generateAiSummary("sku-walnut-tray"),
     draftAiReply: (c) => c.draftAiReply("rev-d-207"),
+    translateReview: (c) => c.translateReview("rev-d-207", "de"),
     getIncentiveProgram: (c) => c.getIncentiveProgram(),
     updateIncentiveProgram: async (c) =>
       c.updateIncentiveProgram({ ...(await c.getIncentiveProgram()), rewardValue: 15 }),
     listIncentiveIssuances: (c) => c.listIncentiveIssuances({ limit: 1, offset: 1 }),
+    listSamplingCampaigns: (c) => c.listSamplingCampaigns(),
+    getSamplingCampaign: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.getSamplingCampaign(created.id);
+    },
+    createSamplingCampaign: (c) =>
+      c.createSamplingCampaign({ name: "Seed", productIds: ["sku-walnut-tray"] }),
+    transitionSamplingCampaign: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.transitionSamplingCampaign(created.id, "activate");
+    },
+    listSamplingRecipients: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.listSamplingRecipients(created.id);
+    },
+    enrollSamplingRecipients: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+    },
+    markSamplingShipped: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      await c.transitionSamplingCampaign(created.id, "activate");
+      await c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+      const [row] = await c.listSamplingRecipients(created.id);
+      return c.markSamplingShipped(created.id, { recipientIds: [row!.id] });
+    },
+    optOutSamplingRecipient: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      await c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+      const [row] = await c.listSamplingRecipients(created.id);
+      return c.optOutSamplingRecipient(created.id, row!.id);
+    },
     listOutboundWebhooks: (c) => c.listOutboundWebhooks(),
     createOutboundWebhook: (c) =>
       c.createOutboundWebhook({ url: "https://hooks.example.com/x", topics: ["review.rejected"] }),
     deleteOutboundWebhook: (c) => c.deleteOutboundWebhook("whe-1"),
+    listCustomQuestions: (c) => c.listCustomQuestions(),
+    createCustomQuestion: (c) =>
+      c.createCustomQuestion({
+        kind: "single_choice",
+        attributeKey: "colour",
+        label: "Colour",
+        options: ["Warm", "Cool"],
+      }),
+    updateCustomQuestion: (c) => c.updateCustomQuestion("cq-1", { enabled: false }),
+    deleteCustomQuestion: (c) => c.deleteCustomQuestion("cq-1"),
+    listIntegrations: (c) => c.listIntegrations(),
+    saveIntegration: (c) =>
+      c.saveIntegration("klaviyo", { enabled: true, settings: { syncProfileAttributes: false } }),
+    deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
+    testIntegration: (c) => c.testIntegration("klaviyo"),
+    listIntegrationDeliveries: (c) => c.listIntegrationDeliveries({ kind: "klaviyo", limit: 2 }),
+    listFlowActionRuns: (c) => c.listFlowActionRuns({ limit: 2 }),
     getBillingSubscription: (c) => c.getBillingSubscription(),
     createBillingSubscription: (c) =>
       c.createBillingSubscription({
@@ -1074,9 +1218,14 @@ describe("sample data: every client method", () => {
       }),
     getAnalytics: (c) => c.getAnalytics("30d"),
     getRequestHealth: (c) => c.getRequestHealth(),
+    previewRequestEmail: (c) => c.previewRequestEmail({ step: "reminder" }),
+    sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "owner@fieldworkgoods.example.com" }),
+    getStoreQrCode: (c) => c.getStoreQrCode(),
+    getProductQrCode: (c) => c.getProductQrCode("sku-ceramic-mug-12oz"),
     listExperiments: (c) => c.listExperiments(),
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
+    getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
     copyImportPictures: (c) =>
       c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),
@@ -2156,7 +2305,7 @@ describe("sample data: checkout configuration", () => {
 
   it("R16 P2-07 refuses alternate sample writes that would push the exported config over 10,000 nodes", async () => {
     const client = fresh();
-    const excluded = Array.from({ length: 9_817 }, (_, i) => `sku-item-${i}`);
+    const excluded = Array.from({ length: 9_807 }, (_, i) => `sku-item-${i}`);
     const partial = {
       schema: "archway.reviews.config.v1",
       schema_version: "1",

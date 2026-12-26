@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Recensioni dei clienti",
+    "count": {
+      "one": "{{ count }} recensione",
+      "other": "{{ count }} recensioni"
+    },
+    "average": "{{ average }} su 5",
+    "empty": "Ancora nessuna recensione.",
+    "stars_label": "{{ rating }} stelle su 5",
+    "anonymous": "Anonimo",
+    "verified_buyer": "Acquirente verificato",
+    "incentivized": "Recensione incentivata",
+    "video": "Video",
+    "photo_alt": "Foto della recensione del cliente",
+    "histogram": {
+      "heading": "Distribuzione delle valutazioni",
+      "stars": {
+        "one": "{{ count }} stella",
+        "other": "{{ count }} stelle"
+      }
+    },
+    "ai_summary": {
+      "heading": "Riepilogo delle recensioni generato dall’IA",
+      "basis": {
+        "one": "{{ count }} recensione · {{ low }}–{{ high }}★",
+        "other": "{{ count }} recensioni · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Temi positivi",
+      "critical_themes": "Temi critici",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Caratteristiche degli acquirenti",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Domande e risposte",
+      "merchant": "Venditore"
+    },
+    "translation": {
+      "translated_from": "Tradotto dalla lingua originale: {{ language }}",
+      "view_original": "Mostra originale",
+      "machine_translated": "Tradotto automaticamente dall’IA"
+    }
+  },
+  "design_mode": {
+    "reviews": "Anteprima delle recensioni Archway. Questo prodotto non ha ancora recensioni. Le recensioni verranno mostrate qui nel tuo negozio live.",
+    "star_rating": "Anteprima della valutazione a stelle Archway. Verrà mostrata nel tuo negozio live non appena questo prodotto avrà recensioni.",
+    "reviews_carousel": "Anteprima del carosello di recensioni Archway. Verrà mostrato nel tuo negozio live dopo aver impostato la chiave pubblica e quando ci saranno recensioni.",
+    "ugc_gallery": "Anteprima della galleria foto Archway. Verrà mostrata nel tuo negozio live dopo aver impostato la chiave pubblica e quando le recensioni avranno foto.",
+    "all_reviews": "Anteprima di tutte le recensioni Archway. Verrà mostrata nel tuo negozio live dopo aver impostato la chiave pubblica.",
+    "floating_tab": "Anteprima della scheda recensioni mobile Archway. Nel tuo negozio live la scheda si aggancia al bordo della pagina dopo aver impostato la chiave pubblica."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} stelle su {{ scale }}",
+    "no_reviews": "Ancora nessuna recensione"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Recensioni",
+      "questions": "Domande e risposte",
+      "write_review": "Scrivi una recensione",
+      "ask_question": "Fai una domanda",
+      "verified_buyer": "Acquirente verificato",
+      "helpful": "Utile?",
+      "report": "Segnala",
+      "show_original": "Mostra originale",
+      "translate": "Mostra traduzione",
+      "ai_topics": "Argomenti suggeriti dall’IA:",
+      "ai_summary": "Riepilogo delle recensioni generato dall’IA",
+      "show_more": "Mostra altre recensioni",
+      "search_placeholder": "Cerca nelle recensioni",
+      "with_media": "Con foto e video",
+      "verified_only": "Acquirenti verificati",
+      "free_product": "Recensione incentivata",
+      "store_response": "Risposta del negozio",
+      "no_reviews": "Ancora nessuna recensione"
+    }
+  }
+}

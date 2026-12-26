@@ -4,6 +4,7 @@ import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billin
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { feedTransition } from "../domain/feed.ts";
+import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
 import {
   DEFAULT_SYNDICATION_EXPORTERS,
   insiderLabel,
@@ -16,7 +17,14 @@ import {
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import {
+  catalogFeedFields,
+  resolveCatalogOrEmpty,
+  type CatalogProductMeta,
+  type CatalogResolver,
+} from "./catalog-and-media-import.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
@@ -27,6 +35,12 @@ export interface SyndicationFeedServiceDeps {
   /** Replaces the built-in exporters; one exporter per channel. */
   readonly exporters?: readonly SyndicationFeedExporter[];
   readonly getEntitlements?: GetEntitlements;
+  /** Real product title, handle URL, SKU, GTIN, MPN and brand. Without it feeds use the product ID. */
+  readonly catalog?: Pick<CatalogResolver, "resolveProducts">;
+  /** How long a feed or page waits for the catalog. Default 5 s. */
+  readonly catalogTimeoutMs?: number;
+  /** Told when a catalog lookup fails; the feed still renders with product IDs. */
+  readonly onCatalogError?: (error: unknown) => void;
 }
 
 export interface SyndicationFeedService {
@@ -70,7 +84,7 @@ interface ReviewRow {
   verified: boolean;
   collectionMethod: "post_fulfillment" | "unsolicited";
   orderId: string | null;
-  incentive: { disclosed?: boolean } | null;
+  incentive: { kind?: string; disclosed?: boolean } | null;
   affiliation: "none" | "employee" | "affiliated";
   submittedAt: Date;
   feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn" | null;
@@ -170,23 +184,25 @@ async function loadReviewRows(
   return rows;
 }
 
-function toRecord(r: ReviewRow, ctx: FeedContext): SyndicationReviewRecord {
+function toRecord(
+  r: ReviewRow,
+  ctx: FeedContext,
+  meta: CatalogProductMeta | undefined,
+): SyndicationReviewRecord {
   return {
     reviewId: r.reviewId,
     reviewerName: r.authorName,
     timestampIso: r.submittedAt.toISOString(),
     title: r.title,
     content: r.body,
-    productUrl: `${ctx.storefrontBase}/products/${encodeURIComponent(r.productId)}`,
-    productName: r.productId,
+    ...catalogFeedFields(r.productId, meta, ctx),
     rating: r.rating,
-    sku: r.productId,
     upc: null,
-    brand: ctx.publisherName,
     isVerifiedPurchase: r.verified,
     collectionMethod: r.collectionMethod,
     transactionId: r.orderId,
-    isIncentivized: r.incentive?.disclosed === true,
+    isIncentivized: isIncentivizedReview(r.incentive),
+    incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
     isSpam: r.feedState === "sent_as_spam",
     insiderLabel: insiderLabel(r.affiliation),
     merchantReply:
@@ -203,6 +219,21 @@ export function createSyndicationFeedService(
     exporters.set(exporter.channel, exporter);
   }
 
+  function lookupCatalog(
+    tenantId: string,
+    rows: readonly ReviewRow[],
+  ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+    return resolveCatalogOrEmpty(
+      deps.catalog,
+      tenantId,
+      rows.map((r) => r.productId),
+      {
+        ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
+        ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
+      },
+    );
+  }
+
   return {
     async rotateChannelToken(tenantId, channel) {
       requireChannel(channel);
@@ -211,6 +242,7 @@ export function createSyndicationFeedService(
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         // Serialize rotations per (tenant, channel); GoogleFeedService uses the same key.
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':feed_token:' || $2, 0))`,
@@ -248,7 +280,9 @@ export function createSyndicationFeedService(
       const entitlements = await deps.getEntitlements?.(tenantId);
       if (entitlements && !allowsSyndicationChannel(entitlements, channel)) return null;
 
-      return withTenantTransaction(pool, tenantId, async (db) => {
+      const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
+        // The token lookup ran before this transaction: the shop may have ended since.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
         const ctx = await feedContext(db, tenantId);
         const rows = await loadReviewRows(db, tenantId, channel);
         if (channel === "google_v2_4") {
@@ -261,15 +295,20 @@ export function createSyndicationFeedService(
             }
           }
         }
-        const reviews = rows.map((r) => toRecord(r, ctx));
-        const body = exporter.render({ publisherName: ctx.publisherName, reviews });
         await db.query(
           `insert into syndication_export_log (tenant_id, channel, review_count, exported_at)
            values ($1, $2, $3, $4)`,
-          [tenantId, channel, reviews.length, now],
+          [tenantId, channel, rows.length, now],
         );
-        return { channel, contentType: exporter.contentType, body };
+        return { ctx, rows };
       });
+
+      if (!loaded) return null;
+      // Shopify I/O runs after the transaction commits, so no pooled connection waits on it.
+      const catalog = await lookupCatalog(tenantId, loaded.rows);
+      const reviews = loaded.rows.map((r) => toRecord(r, loaded.ctx, catalog.get(r.productId)));
+      const body = exporter.render({ publisherName: loaded.ctx.publisherName, reviews });
+      return { channel, contentType: exporter.contentType, body };
     },
 
     async listChannelStatus(tenantId) {
@@ -328,7 +367,10 @@ export function createSyndicationFeedService(
           }),
         );
         ctx = page.ctx;
-        for (const r of page.rows) yield toRecord(r, ctx);
+        // Resolved after the page's transaction and before yielding; the resolver cache dedupes
+        // products that repeat across pages.
+        const catalog = await lookupCatalog(tenantId, page.rows);
+        for (const r of page.rows) yield toRecord(r, ctx, catalog.get(r.productId));
         const last = page.rows.at(-1);
         if (!last || page.rows.length < limit) return;
         afterReviewId = last.reviewId;

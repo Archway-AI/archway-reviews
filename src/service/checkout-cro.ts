@@ -43,7 +43,11 @@ import {
 } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
-import { lockTenantStateWithGeneration, readTenantStateWithGeneration } from "../store/tenants.ts";
+import {
+  lockTenantLifecycle,
+  lockTenantStateWithGeneration,
+  readTenantStateWithGeneration,
+} from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export interface OrderAttributionInput {
@@ -579,6 +583,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
         const added: Array<[string, string, string]> = [];
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return added;
         for (const experimentId of experiments) {
           let matchedToken: string | null = null;
           let variantKey: string | null = null;
@@ -628,8 +633,10 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
     async refreshDailyRollups(tenantId, options) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      const upsertedRows = await withTenantTransaction(pool, tenantId, (db) =>
-        refreshDailyRollupsSql(db, tenantId, clock.now(), options),
+      const upsertedRows = await withTenantTransaction(pool, tenantId, async (db) =>
+        (await lockTenantLifecycle(db, tenantId)) === "active"
+          ? refreshDailyRollupsSql(db, tenantId, clock.now(), options)
+          : 0,
       );
       return { upsertedRows };
     },
@@ -665,6 +672,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async refreshStoreSummary(tenantId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: an ended shop's summary is not rewritten.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return;
         await refreshStoreRatingSummary(db, tenantId, clock.now());
       });
     },

@@ -21,8 +21,9 @@
     "test": "vitest run",
     "test:admin": "pnpm --filter @archway-ai/reviews-admin test",
     "build:admin": "pnpm --filter @archway-ai/reviews-admin build",
+    "build:widgets": "pnpm --filter @archwayai/reviews-widgets build",
     "start:admin": "pnpm --filter @archway-ai/reviews-admin start",
-    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck",
+    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck && pnpm --filter @archwayai/reviews-widgets typecheck",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
     "boundaries:check": "node scripts/check-boundaries.ts"

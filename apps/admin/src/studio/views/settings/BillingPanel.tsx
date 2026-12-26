@@ -6,6 +6,7 @@ import type {
   AdminBillingSubscription,
   ReviewsAdminClient,
 } from "../../../client.ts";
+import { PLAN_CATALOG } from "../../../../../../src/domain/billing.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import { safeHttpsUrl, type StudioSession } from "../../session.ts";
 import { Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
@@ -14,7 +15,7 @@ type Tier = AdminBillingSubscription["planTier"];
 type Interval = AdminBillingSubscription["billingInterval"];
 type Status = AdminBillingSubscription["status"];
 
-const TIERS: readonly Tier[] = ["starter", "growth", "scale", "enterprise"];
+const TIERS: readonly Tier[] = ["free", "starter", "growth", "scale", "enterprise"];
 const INTERVALS: readonly Interval[] = ["monthly", "annual"];
 
 const STATUS: Readonly<Record<Status, { readonly label: string; readonly tone: BadgeTone }>> = {
@@ -57,6 +58,77 @@ export function billingReturnUrl(
 
 function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+const COMPARISON_CAPABILITIES = [
+  ["checkoutCro", "Checkout experiments"],
+  ["qaAndAi", "Q&A and AI"],
+  ["videoReviews", "Video reviews"],
+  ["incentiveCoupons", "Incentive coupons"],
+] as const;
+
+function formatPrice(monthlyPriceUsd: number | null): string {
+  if (monthlyPriceUsd === null) return "Custom";
+  return monthlyPriceUsd === 0 ? "$0" : `$${monthlyPriceUsd.toLocaleString("en-US")}`;
+}
+
+/** A $0 plan never opens a host charge, so it skips the confirm-in-Shopify step. */
+export function isFreeTier(tier: Tier): boolean {
+  return PLAN_CATALOG[tier].monthlyPriceUsd === 0;
+}
+
+export function PlanComparison() {
+  return (
+    <SectionCard title="Compare plans" description="Prices are per month, billed monthly.">
+      <div className="min-w-0 overflow-x-auto">
+        <table data-billing-comparison="" className="w-full min-w-0 text-left text-sm">
+          <thead>
+            <tr className="text-xs text-ds-muted">
+              <th scope="col" className="py-1 pr-3 font-normal">
+                Plan
+              </th>
+              <th scope="col" className="py-1 pr-3 font-normal">
+                Price per month
+              </th>
+              <th scope="col" className="py-1 pr-3 font-normal">
+                Orders per month
+              </th>
+              <th scope="col" className="py-1 font-normal">
+                Key features
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {TIERS.map((tier) => {
+              const plan = PLAN_CATALOG[tier];
+              const included = COMPARISON_CAPABILITIES.filter(
+                ([key]) => plan.capabilities[key],
+              ).map(([, label]) => label);
+              return (
+                <tr key={tier} data-billing-tier={tier} className="border-t border-ds-line">
+                  <th scope="row" className="py-2 pr-3 font-medium text-ds-foreground">
+                    {plan.name}
+                  </th>
+                  <td className="py-2 pr-3 tabular-nums">{formatPrice(plan.monthlyPriceUsd)}</td>
+                  <td className="py-2 pr-3 tabular-nums">
+                    {plan.monthlyOrderLimit === null
+                      ? "No limit"
+                      : plan.monthlyOrderLimit.toLocaleString("en-US")}
+                  </td>
+                  <td className="py-2 text-ds-muted">
+                    {included.length > 0 ? included.join(", ") : "Core reviews and widgets"}
+                    {plan.capabilities.syndicationChannels.length > 1
+                      ? `, ${plan.capabilities.syndicationChannels.length} feeds`
+                      : ""}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </SectionCard>
+  );
 }
 
 export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot }) {
@@ -209,7 +281,11 @@ export async function runSubscribe(
   }
 }
 
-export function PlanForm(props: { readonly current: AdminBillingSubscription }) {
+export function PlanForm(props: {
+  readonly current: AdminBillingSubscription;
+  /** Called after a switch to Free, which takes effect at once with no Shopify confirmation. */
+  readonly onPlanChanged?: () => void;
+}) {
   const { client, session } = useStudio();
   const [tier, setTier] = useState<Tier>(props.current.planTier);
   const [period, setPeriod] = useState<Interval>(props.current.billingInterval);
@@ -236,26 +312,31 @@ export function PlanForm(props: { readonly current: AdminBillingSubscription }) 
       ),
   );
   const salesOnly = SALES_ONLY_TIERS.includes(tier);
+  const free = isFreeTier(tier);
   const changing = props.current.status === "active" || props.current.status === "trial";
   return (
     <SectionCard
       title={changing ? "Change plan" : "Upgrade"}
-      description="Pick a plan and billing period. Shopify asks you to confirm the charge."
+      description="Pick a plan and billing period. Paid plans ask you to confirm the charge in Shopify."
     >
       <form
         className="min-w-0 space-y-4"
         onSubmit={(event) => {
           event.preventDefault();
           if (!trialValid || salesOnly) return;
-          void subscribe.run(
-            {
-              planTier: tier,
-              billingInterval: period,
-              returnUrl: billingReturnUrl(session, globalThis.location.origin),
-              ...(trial === "" ? {} : { trialDays: Number(trial) }),
-            },
-            selection,
-          );
+          void subscribe
+            .run(
+              {
+                planTier: tier,
+                billingInterval: period,
+                returnUrl: billingReturnUrl(session, globalThis.location.origin),
+                ...(trial === "" || free ? {} : { trialDays: Number(trial) }),
+              },
+              free ? { ...selection, trialDays: null } : selection,
+            )
+            .then((result) => {
+              if (free && result) props.onPlanChanged?.();
+            });
         }}
       >
         <div className="grid min-w-0 gap-4 sm:grid-cols-3">
@@ -297,27 +378,29 @@ export function PlanForm(props: { readonly current: AdminBillingSubscription }) 
               </select>
             )}
           </Field>
-          <Field
-            label="Free trial days (optional)"
-            hint="0 to 30."
-            error={trialValid ? null : "Enter a whole number from 0 to 30."}
-          >
-            {(id) => (
-              <input
-                id={id}
-                type="number"
-                inputMode="numeric"
-                min={0}
-                max={30}
-                className={`${inputClass} tabular-nums`}
-                value={trial}
-                onChange={(e) => {
-                  setTrial(e.target.value);
-                  discardConfirmation();
-                }}
-              />
-            )}
-          </Field>
+          {free ? null : (
+            <Field
+              label="Free trial days (optional)"
+              hint="0 to 30."
+              error={trialValid ? null : "Enter a whole number from 0 to 30."}
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={30}
+                  className={`${inputClass} tabular-nums`}
+                  value={trial}
+                  onChange={(e) => {
+                    setTrial(e.target.value);
+                    discardConfirmation();
+                  }}
+                />
+              )}
+            </Field>
+          )}
         </div>
         {salesOnly ? (
           <div data-billing-contact-sales="" className="min-w-0 space-y-2 text-sm">
@@ -338,11 +421,21 @@ export function PlanForm(props: { readonly current: AdminBillingSubscription }) 
             size="sm"
             disabled={subscribe.disabled || !trialValid}
           >
-            {subscribe.pending ? "Starting…" : changing ? "Change plan" : "Upgrade"}
+            {subscribe.pending
+              ? "Starting…"
+              : free
+                ? "Switch to Free"
+                : changing
+                  ? "Change plan"
+                  : "Upgrade"}
           </Button>
         )}
       </form>
-      {confirmationUrl ? (
+      {confirmationUrl && free ? (
+        <p role="status" data-billing-free-done="" className="text-sm text-ds-muted">
+          You are on the Free plan. Nothing is charged.
+        </p>
+      ) : confirmationUrl ? (
         <ConfirmationLink url={confirmationUrl} topLevel={session.shopifyEmbedded} />
       ) : null}
     </SectionCard>
@@ -357,7 +450,8 @@ export function BillingPanel() {
       {(snapshot) => (
         <>
           <BillingSummary snapshot={snapshot} />
-          <PlanForm current={snapshot.subscription} />
+          <PlanComparison />
+          <PlanForm current={snapshot.subscription} onPlanChanged={resource.reload} />
         </>
       )}
     </ResourceView>

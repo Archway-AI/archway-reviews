@@ -1,6 +1,11 @@
+import type { CollectionLinkIdentityBinding } from "../domain/collection-link.ts";
+import { emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import type { RequestExitReason, RequestState } from "../domain/request.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import type { RequestExitReason, RequestState, RequestStep } from "../domain/request.ts";
+import { isUuid } from "../domain/uuid.ts";
 import type { Db } from "./db.ts";
+import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
   readonly lineItemId: string;
@@ -15,10 +20,15 @@ export interface ReviewRequestOrderRow {
   readonly customerId: string | null;
   readonly emailHmac: string | null;
   readonly emailKeyId: string | null;
+  readonly retainedEmailHmacs: readonly string[];
   readonly recipientEmailEnc: string | null;
   readonly recipientEmailEncKeyId: string | null;
   readonly authorDisplayName: string | null;
   readonly hasMarketingConsent: boolean;
+  /** Encrypted like the email, and cleared when the SMS flow ends (migration 0040). */
+  readonly recipientPhoneEnc: string | null;
+  readonly recipientPhoneEncKeyId: string | null;
+  readonly hasSmsConsent: boolean;
   readonly isTestOrder: boolean;
   readonly cancelledAt: Date | null;
   readonly fulfilledAt: Date | null;
@@ -34,7 +44,7 @@ export interface RequestRow {
   readonly orderId: string;
   readonly lineItemIds: readonly string[];
   readonly policyVersion: number | null;
-  readonly step: "first" | "reminder";
+  readonly step: RequestStep;
   readonly state: RequestState;
   readonly exitReason: RequestExitReason | null;
   readonly scheduledAt: Date | null;
@@ -51,12 +61,80 @@ export interface RequestRow {
 
 // Before a first order exists there is no row to lock. Serialize its creation
 // with consent and erasure for this customer, always before taking order locks.
-async function lockCustomerConsent(db: Pick<Db, "query">, tenantId: string, customerId: string) {
+export async function lockCustomerConsent(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+) {
   await db.query(
     "select pg_advisory_xact_lock(hashtextextended('reviews.consent:' || $1::uuid::text || ':' || $2::text, 0))",
     [tenantId, customerId],
   );
 }
+
+/**
+ * Locks customer consent (Level 1, when `customerId` is provided), serializes same-order writers
+ * via a per-order advisory lock (Level 1.5, covering absent rows before `INSERT ... ON CONFLICT`),
+ * and locks any existing `review_request_order` row `FOR UPDATE` (Level 2) before
+ * `upsertRequestOrder`, following the global lock order
+ * `tenant -> tenant_redaction_gate -> lockCustomerConsent -> reviews.order -> review_request_order`.
+ */
+export async function lockExistingRequestOrderForUpsert(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  customerId: string | null,
+): Promise<
+  | {
+      readonly orderId: string;
+      readonly customerId: string | null;
+      readonly emailHmac: string | null;
+      readonly emailKeyId: string | null;
+      readonly retainedEmailHmacs: readonly string[];
+      readonly recipientEmailEnc: string | null;
+      readonly recipientEmailEncKeyId: string | null;
+      readonly revokedAt: Date | null;
+    }
+  | undefined
+> {
+  if (customerId) await lockCustomerConsent(db, tenantId, customerId);
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended('reviews.order:' || $1::uuid::text || ':' || $2::text, 0))",
+    [tenantId, orderId],
+  );
+  const { rows } = await db.query<{
+    orderId: string;
+    customerId: string | null;
+    emailHmac: string | null;
+    emailKeyId: string | null;
+    retainedEmailHmacs: string[];
+    recipientEmailEnc: string | null;
+    recipientEmailEncKeyId: string | null;
+    revokedAt: Date | null;
+  }>(
+    `select
+       order_id as "orderId",
+       customer_id as "customerId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId",
+       revoked_at as "revokedAt"
+     from review_request_order
+     where tenant_id = $1 and order_id = $2
+     for update`,
+    [tenantId, orderId],
+  );
+  return rows[0];
+}
+
+/**
+ * Only the insert stores a phone. A replay keeps the stored phone while it still carries SMS
+ * consent and clears it otherwise, so a phone the SMS flow or a withdrawal cleared never returns.
+ */
+export type OrderIdentityUpdateMode =
+  "merge" | "preserve_identity" | "preserve_and_revoke" | "update_same_customer_email" | "replace";
 
 export async function upsertRequestOrder(
   db: Pick<Db, "query">,
@@ -66,30 +144,188 @@ export async function upsertRequestOrder(
     readonly customerId: string | null;
     readonly emailHmac: string | null;
     readonly emailKeyId: string | null;
+    readonly retainedEmailHmacs?: readonly string[];
     readonly recipientEmailEnc: string | null;
     readonly recipientEmailEncKeyId: string | null;
     readonly authorDisplayName: string | null;
     readonly hasMarketingConsent: boolean;
+    readonly recipientPhoneEnc?: string | null;
+    readonly recipientPhoneEncKeyId?: string | null;
+    readonly hasSmsConsent?: boolean;
     readonly isTestOrder: boolean;
     readonly items: readonly OrderLineItemMeta[];
     readonly now: Date;
+    /**
+     * When true (customer/email is already erasure-locked under GDPR redaction), do not overwrite
+     * an existing unrevoked order's stored email identity so an overlapping `orders/paid` update
+     * cannot destroy prior linkage before redaction scrubs the order.
+     */
+    readonly preserveExistingEmail?: boolean;
+    /**
+     * Explicit identity-transition mode on conflict (`FINAL16-P1-01`):
+     * - `"merge"`: positively linked update (same customer or same email, zero conflict) — safe to
+     *   fill missing complementary fields and union `retained_email_hmacs`.
+     * - `"preserve_identity"`: disjoint partial replay (e.g. guest order + ID-only replay, or
+     *   ID-only order + email-only replay) with no active erasure lock/job — keep all existing
+     *   identity & consent columns strictly untouched without revoking the order.
+     * - `"preserve_and_revoke"`: erasure-locked or open-job conflict — keep all existing identity
+     *   columns strictly untouched, fail closed on consent, and set `revoked_at`.
+     * - `"update_same_customer_email"`: confirmed same-customer email change (`sameCustomerId &&
+     *   emailsDiffer`, neither side locked/redacting, `FINAL18-P1-01`) — switch primary email and
+     *   ciphertext to the customer's new address while UNIONing `retained_email_hmacs` so prior
+     *   email erasure linkage is preserved and keeping SMS withdrawal monotonic.
+     * - `"replace"`: non-preserved different-customer explicit identity conflict (neither side
+     *   locked/redacting) — atomically replace all identity columns with `EXCLUDED.*` (zero
+     *   cross-identity `COALESCE`).
+     */
+    readonly identityUpdateMode?: OrderIdentityUpdateMode;
   },
 ): Promise<void> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
+  const identityMode: OrderIdentityUpdateMode =
+    input.identityUpdateMode ?? (input.preserveExistingEmail ? "preserve_and_revoke" : "merge");
+  const retainedHmacs = [
+    ...new Set(
+      [...(input.retainedEmailHmacs ?? []), ...(input.emailHmac ? [input.emailHmac] : [])].filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    ),
+  ];
   await db.query(
     `insert into review_request_order (
-       tenant_id, order_id, customer_id, email_hmac, email_key_id,
+       tenant_id, order_id, customer_id, email_hmac, email_key_id, retained_email_hmacs,
        recipient_email_enc, recipient_email_enc_key_id, author_display_name,
-       has_marketing_consent, is_test_order, items, created_at, updated_at
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12)
+       has_marketing_consent, is_test_order, items, created_at, updated_at,
+       recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
+     ) values ($1, $2, $3, $4, $5, $17::text[], $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
-       customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
-       email_hmac = coalesce(excluded.email_hmac, review_request_order.email_hmac),
-       email_key_id = coalesce(excluded.email_key_id, review_request_order.email_key_id),
-       recipient_email_enc = coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc),
-       recipient_email_enc_key_id = coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id),
-       author_display_name = coalesce(excluded.author_display_name, review_request_order.author_display_name),
-       has_marketing_consent = excluded.has_marketing_consent,
+       -- Only the initial INSERT stores a phone (FINAL17-P1-02): a replay never re-stores an
+       -- incoming phone after SMS consent withdrawal or flow completion, and a different-customer
+       -- replace never leaks the previous customer's stored phone to the new customer.
+       recipient_phone_enc = case
+         when $16 = 'preserve_and_revoke' then null
+         when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then null
+         when review_request_order.has_sms_consent and excluded.has_sms_consent
+           then review_request_order.recipient_phone_enc
+       end,
+       recipient_phone_enc_key_id = case
+         when $16 = 'preserve_and_revoke' then null
+         when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc_key_id
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then null
+         when review_request_order.has_sms_consent and excluded.has_sms_consent
+           then review_request_order.recipient_phone_enc_key_id
+       end,
+       has_sms_consent = case
+         when $16 = 'preserve_and_revoke' then false
+         when $16 = 'preserve_identity' then review_request_order.has_sms_consent
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then false
+         else review_request_order.has_sms_consent and excluded.has_sms_consent
+       end,
+       -- FINAL12-P1-04 / FINAL16-P1-01:
+       -- - preserve_* modes keep ALL existing identity columns strictly untouched.
+       -- - replace mode atomically replaces ALL identity columns with EXCLUDED.* (zero COALESCE).
+       -- - merge mode (positively linked) fills missing complementary fields safely.
+       customer_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.customer_id
+         when $16 = 'replace'
+           then excluded.customer_id
+         else coalesce(excluded.customer_id, review_request_order.customer_id)
+       end,
+       email_hmac = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.email_hmac
+         when $16 in ('replace', 'update_same_customer_email')
+           then excluded.email_hmac
+         else coalesce(excluded.email_hmac, review_request_order.email_hmac)
+       end,
+       email_key_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.email_key_id
+         when $16 in ('replace', 'update_same_customer_email')
+           then excluded.email_key_id
+         when excluded.email_hmac is not null then excluded.email_key_id
+         else review_request_order.email_key_id
+       end,
+       -- FINAL12-P1-01 / FINAL16-P1-01 / FINAL18-P1-01 / FINAL19-P1-01:
+       -- - preserve_* modes keep existing retained_email_hmacs untouched.
+       -- - different-customer replace ALWAYS replaces retained_email_hmacs unconditionally with
+       --   excluded.retained_email_hmacs (never unions a previous customer's historical hashes
+       --   even when incoming email overlaps one of the previous customer's addresses).
+       -- - same-email overlap OR confirmed same-customer email change (update_same_customer_email)
+       --   UNIONs retained_email_hmacs so prior-email & retired-key erasure linkage is never lost.
+       retained_email_hmacs = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.retained_email_hmacs
+         when $16 = 'replace'
+           then excluded.retained_email_hmacs
+         when excluded.email_hmac is null
+           then review_request_order.retained_email_hmacs
+         when $16 = 'update_same_customer_email'
+           or review_request_order.email_hmac = excluded.email_hmac
+           or review_request_order.email_hmac = any(excluded.retained_email_hmacs)
+           or excluded.email_hmac = any(review_request_order.retained_email_hmacs)
+           or review_request_order.retained_email_hmacs && excluded.retained_email_hmacs
+           then array(
+             select distinct elem
+             from unnest(
+               review_request_order.retained_email_hmacs
+               || excluded.retained_email_hmacs
+               || case
+                    when review_request_order.email_hmac is not null
+                      then array[review_request_order.email_hmac]
+                    else '{}'::text[]
+                  end
+               || array[excluded.email_hmac]
+             ) as elem
+             where elem is not null and elem <> ''
+             order by elem
+           )
+         else excluded.retained_email_hmacs
+       end,
+       recipient_email_enc = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.recipient_email_enc
+         when $16 in ('replace', 'update_same_customer_email')
+           then excluded.recipient_email_enc
+         when excluded.email_hmac is not null then excluded.recipient_email_enc
+         else review_request_order.recipient_email_enc
+       end,
+       recipient_email_enc_key_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.recipient_email_enc_key_id
+         when $16 in ('replace', 'update_same_customer_email')
+           then excluded.recipient_email_enc_key_id
+         when excluded.email_hmac is not null then excluded.recipient_email_enc_key_id
+         else review_request_order.recipient_email_enc_key_id
+       end,
+       author_display_name = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.author_display_name
+         when $16 = 'replace'
+           then excluded.author_display_name
+         else coalesce(excluded.author_display_name, review_request_order.author_display_name)
+       end,
+       has_marketing_consent = case
+         when $16 = 'preserve_and_revoke' then false
+         when $16 = 'preserve_identity' then review_request_order.has_marketing_consent
+         else excluded.has_marketing_consent
+       end,
+       revoked_at = case
+         when $16 = 'preserve_and_revoke'
+           then coalesce(review_request_order.revoked_at, excluded.updated_at)
+         else review_request_order.revoked_at
+       end,
        is_test_order = excluded.is_test_order,
        items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
        updated_at = excluded.updated_at
@@ -107,6 +343,11 @@ export async function upsertRequestOrder(
       input.isTestOrder,
       JSON.stringify(input.items),
       input.now,
+      input.hasSmsConsent ? (input.recipientPhoneEnc ?? null) : null,
+      input.hasSmsConsent ? (input.recipientPhoneEncKeyId ?? null) : null,
+      input.hasSmsConsent ?? false,
+      identityMode,
+      retainedHmacs,
     ],
   );
 }
@@ -115,8 +356,9 @@ export async function readRequestOrder(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  lock?: "share",
+  lock?: "share" | "update",
 ): Promise<ReviewRequestOrderRow | undefined> {
+  const lockClause = lock === "update" ? " for update" : lock === "share" ? " for share" : "";
   const { rows } = await db.query<ReviewRequestOrderRow>(
     `select
        tenant_id as "tenantId",
@@ -124,10 +366,14 @@ export async function readRequestOrder(
        customer_id as "customerId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
        author_display_name as "authorDisplayName",
        has_marketing_consent as "hasMarketingConsent",
+       recipient_phone_enc as "recipientPhoneEnc",
+       recipient_phone_enc_key_id as "recipientPhoneEncKeyId",
+       has_sms_consent as "hasSmsConsent",
        is_test_order as "isTestOrder",
        cancelled_at as "cancelledAt",
        fulfilled_at as "fulfilledAt",
@@ -135,10 +381,83 @@ export async function readRequestOrder(
        revoked_at as "revokedAt",
        items
      from review_request_order
-     where tenant_id = $1 and order_id = $2${lock ? " for share" : ""}`,
+     where tenant_id = $1 and order_id = $2${lockClause}`,
     [tenantId, orderId],
   );
   return rows[0];
+}
+
+function orderHasEmailHmac(order: ReviewRequestOrderRow, hmac: string): boolean {
+  return order.emailHmac === hmac || order.retainedEmailHmacs.includes(hmac);
+}
+
+/**
+ * Loads the live order for a verified collection-link token and enforces that previously issued
+ * collection authority has not been invalidated by order ownership replacement (`FINAL18-P1-02`,
+ * `FINAL19-P1-02`, `FINAL19-P1-03`):
+ * 1. If the signed token carries a cryptographic `boundIdentity` (`customerId` / `emailHmac` at
+ *    mint time), the live order must still belong to that customer and/or retain that email HMAC
+ *    (and an empty `{ customerId: null, emailHmac: null }` binding requires a persisted `request`).
+ * 2. Legacy unbound tokens (no `boundIdentity`) fail closed unless backed by a persisted,
+ *    non-invalidated `request` row matching `(tenant_id, requestId, orderId)` with a non-null
+ *    `email_hmac` that still belongs to the live order.
+ * 3. Whenever a persisted `request` row exists for `claims.requestId`, it must belong to
+ *    `claims.orderId`, must not have been invalidated (`not_requested` + `suppressed`, or
+ *    `sent`/`submitted`/`bounced`/`complained` with detached `email_hmac = null`), and any stored
+ *    `request.email_hmac` must still belong to the live order.
+ */
+export async function readAuthorizedOrderForToken(
+  db: Pick<Db, "query">,
+  claims: {
+    readonly tenantId: string;
+    readonly requestId: string;
+    readonly orderId: string;
+    readonly boundIdentity?: CollectionLinkIdentityBinding;
+  },
+  lock?: "share",
+): Promise<ReviewRequestOrderRow> {
+  const order = await readRequestOrder(db, claims.tenantId, claims.orderId, lock);
+  if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
+    throw new ReviewError("not_found");
+  }
+  const req = isUuid(claims.requestId)
+    ? await findRequestById(db, claims.tenantId, claims.requestId)
+    : undefined;
+  if (claims.boundIdentity) {
+    const { customerId, emailHmac } = claims.boundIdentity;
+    if (customerId === null && emailHmac === null && !req) {
+      throw new ReviewError("not_found");
+    }
+    if (customerId !== null && order.customerId !== customerId) {
+      throw new ReviewError("not_found");
+    }
+    if (emailHmac !== null && !orderHasEmailHmac(order, emailHmac)) {
+      throw new ReviewError("not_found");
+    }
+  } else if (!req || req.emailHmac === null) {
+    throw new ReviewError("not_found");
+  }
+  if (req) {
+    if (req.orderId !== claims.orderId) {
+      throw new ReviewError("not_found");
+    }
+    if (req.state === "not_requested" && req.exitReason === "suppressed") {
+      throw new ReviewError("not_found");
+    }
+    if (
+      (req.state === "sent" ||
+        req.state === "submitted" ||
+        req.state === "bounced" ||
+        req.state === "complained") &&
+      req.emailHmac === null
+    ) {
+      throw new ReviewError("not_found");
+    }
+    if (req.emailHmac !== null && !orderHasEmailHmac(order, req.emailHmac)) {
+      throw new ReviewError("not_found");
+    }
+  }
+  return order;
 }
 
 export async function markOrderTimestamp(
@@ -238,6 +557,26 @@ export async function applyCustomerConsentUpdate(
   await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
 }
 
+/**
+ * A customer withdrew SMS consent: no order of theirs may be texted, so every one loses its SMS
+ * consent and its stored phone. Takes the customer consent lock that order intake takes.
+ */
+export async function withdrawCustomerSmsConsent(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  now: Date,
+): Promise<void> {
+  await lockCustomerConsent(db, tenantId, customerId);
+  await db.query(
+    `update review_request_order
+     set has_sms_consent = false, recipient_phone_enc = null, recipient_phone_enc_key_id = null,
+         updated_at = $3
+     where tenant_id = $1 and customer_id = $2`,
+    [tenantId, customerId, now],
+  );
+}
+
 async function updateCustomerConsentOnOrders(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -256,6 +595,7 @@ export interface RedactionTargetRow {
   readonly orderId: string;
   readonly emailHmac: string | null;
   readonly emailKeyId: string | null;
+  readonly retainedEmailHmacs: readonly string[];
   readonly recipientEmailEnc: string | null;
   readonly recipientEmailEncKeyId: string | null;
 }
@@ -281,6 +621,7 @@ export async function revokeRequestOrdersForRedaction(
        order_id as "orderId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId"`,
     [tenantId, customerId, [...orderIds], now],
@@ -294,42 +635,156 @@ const RECIPIENT_EMAIL_KEEP_DAYS = 90;
 const RECIPIENT_EMAIL_MAX_DAYS = 365;
 
 /**
- * Deletes stored buyer addresses that no review email needs any more, and returns how many. An address goes 90 days
- * after the order's last email (or after the order, when none was sent) once no email is due, and always after 365
- * days. The keyed hash stays: suppression and the repeat-request check use it.
+ * Deletes stored buyer addresses and phones that no review request needs any more, and returns how many orders it
+ * cleared. They go 90 days after the order's last email (or after the order, when none was sent) once no email is
+ * due, and always after 365 days. The keyed hash stays: suppression and the repeat-request check use it.
  */
 export async function clearExpiredRecipientEmails(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   now: Date,
   limit: number,
+  keyring?: Keyring,
 ): Promise<number> {
+  // Strict global lock DAG (matching `scrubExpiredRecipients`):
+  // Level 0:   tenant (FOR SHARE via lockTenantState)
+  // Level 0.5: tenant_redaction_gate (SHARED — serializes cleanly against L0.5 EXCLUSIVE redaction)
+  // Level 2:   review_request_order (ORDER BY order_id ASC LIMIT $4 FOR UPDATE SKIP LOCKED)
+  const state = await lockTenantState(db, tenantId);
+  if (!state || state === "redacting") return 0;
+  await lockTenantRedactionGateShared(db, tenantId);
+
   const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
-  const { rowCount } = await db.query(
-    `update review_request_order
-     set recipient_email_enc = null, recipient_email_enc_key_id = null
-     where tenant_id = $1 and order_id in (
-       select o.order_id from review_request_order o
-       where o.tenant_id = $1 and o.recipient_email_enc is not null
-         and (
-           o.created_at < $3
-           or (
-             o.created_at < $2
-             and (
-               o.fulfilled_at is not null or o.delivered_at is not null
-               or o.cancelled_at is not null or o.revoked_at is not null
-             )
-             and not exists (
-               select 1 from request r
-               where r.tenant_id = o.tenant_id and r.order_id = o.order_id
-                 and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+  const keepBefore = daysAgo(RECIPIENT_EMAIL_KEEP_DAYS);
+  const maxBefore = daysAgo(RECIPIENT_EMAIL_MAX_DAYS);
+  const heldKeyIds = keyring
+    ? [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])]
+    : [];
+
+  if (!keyring || heldKeyIds.length <= 1) {
+    const { rowCount } = await db.query(
+      `with candidates as materialized (
+         select o.order_id
+         from review_request_order o
+         where o.tenant_id = $1
+           and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
+           and (
+             o.created_at < $3
+             or (
+               o.created_at < $2
+               and (
+                 o.fulfilled_at is not null or o.delivered_at is not null
+                 or o.cancelled_at is not null or o.revoked_at is not null
+               )
+               and not exists (
+                 select 1 from request r
+                 where r.tenant_id = o.tenant_id and r.order_id = o.order_id
+                   and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+               )
              )
            )
+         order by o.order_id asc
+         limit $4
+         for update skip locked
+       )
+       update review_request_order as o
+       set recipient_email_enc = null, recipient_email_enc_key_id = null,
+           recipient_phone_enc = null, recipient_phone_enc_key_id = null,
+           retained_email_hmacs = case
+             when o.email_hmac is not null and not (o.email_hmac = any(o.retained_email_hmacs))
+               then array_append(o.retained_email_hmacs, o.email_hmac)
+             else o.retained_email_hmacs
+           end
+       from candidates c
+       where o.tenant_id = $1 and o.order_id = c.order_id`,
+      [tenantId, keepBefore, maxBefore, limit],
+    );
+    return rowCount ?? 0;
+  }
+
+  const { rows: candidates } = await db.query<{
+    orderId: string;
+    emailHmac: string | null;
+    retainedEmailHmacs: string[];
+    recipientEmailEnc: string | null;
+    recipientEmailEncKeyId: string | null;
+  }>(
+    `select
+       o.order_id as "orderId",
+       o.email_hmac as "emailHmac",
+       o.retained_email_hmacs as "retainedEmailHmacs",
+       o.recipient_email_enc as "recipientEmailEnc",
+       o.recipient_email_enc_key_id as "recipientEmailEncKeyId"
+     from review_request_order o
+     where o.tenant_id = $1
+       and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
+       and (
+         o.created_at < $3
+         or (
+           o.created_at < $2
+           and (
+             o.fulfilled_at is not null or o.delivered_at is not null
+             or o.cancelled_at is not null or o.revoked_at is not null
+           )
+           and not exists (
+             select 1 from request r
+             where r.tenant_id = o.tenant_id and r.order_id = o.order_id
+               and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+           )
          )
-       limit $4
-       for update skip locked
-     )`,
-    [tenantId, daysAgo(RECIPIENT_EMAIL_KEEP_DAYS), daysAgo(RECIPIENT_EMAIL_MAX_DAYS), limit],
+       )
+     order by o.order_id asc
+     limit $4
+     for update skip locked`,
+    [tenantId, keepBefore, maxBefore, limit],
+  );
+  if (candidates.length === 0) return 0;
+
+  const orderIds: string[] = [];
+  const hmacsJson: string[] = [];
+  for (const row of candidates) {
+    const merged = new Set<string>(
+      (row.retainedEmailHmacs ?? []).filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    );
+    if (row.emailHmac) merged.add(row.emailHmac);
+    if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
+      try {
+        const plain = decryptTenantText(
+          keyring,
+          tenantId,
+          "order_pii",
+          row.recipientEmailEncKeyId,
+          row.recipientEmailEnc,
+        )
+          .trim()
+          .toLowerCase();
+        if (plain) {
+          for (const derived of emailHmacsForAllKeys(keyring, tenantId, plain)) {
+            merged.add(derived.hmac);
+          }
+        }
+      } catch {
+        // Ciphertext unreadable under current keyring: retain existing HMACs.
+      }
+    }
+    orderIds.push(row.orderId);
+    hmacsJson.push(JSON.stringify([...merged]));
+  }
+  const { rowCount } = await db.query(
+    `update review_request_order as o
+     set recipient_email_enc = null,
+         recipient_email_enc_key_id = null,
+         recipient_phone_enc = null,
+         recipient_phone_enc_key_id = null,
+         retained_email_hmacs = coalesce(
+           (select array_agg(elem) from jsonb_array_elements_text(u.hmacs_json) as elem),
+           '{}'::text[]
+         )
+     from unnest($2::text[], $3::jsonb[]) as u(order_id, hmacs_json)
+     where o.tenant_id = $1 and o.order_id = u.order_id`,
+    [tenantId, orderIds, hmacsJson],
   );
   return rowCount ?? 0;
 }
@@ -349,21 +804,110 @@ export async function distinctEmailKeyIdsForRequests(
   return rows.map((r) => r.keyId);
 }
 
+export async function captureRedactionTargetsInTx(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  input: { readonly orderIds: readonly string[]; readonly emailHmacs: readonly string[] },
+): Promise<{
+  readonly orders: readonly RedactionTargetRow[];
+  readonly requestHmacs: readonly {
+    readonly emailHmac: string;
+    readonly emailKeyId: string | null;
+  }[];
+}> {
+  await lockCustomerConsent(db, tenantId, customerId);
+  const { rows: orders } = await db.query<RedactionTargetRow>(
+    `select
+       order_id as "orderId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId"
+     from review_request_order
+     where tenant_id = $1
+       and (
+         customer_id = $2
+         or order_id = any($3::text[])
+         or email_hmac = any($4::text[])
+         or retained_email_hmacs && $4::text[]
+       )
+     order by order_id asc
+     for update`,
+    [tenantId, customerId, [...input.orderIds], [...input.emailHmacs]],
+  );
+  const allOrderIds = [...new Set([...input.orderIds, ...orders.map((row) => row.orderId)])];
+  const { rows: requestHmacs } =
+    allOrderIds.length > 0 || input.emailHmacs.length > 0
+      ? await db.query<{ emailHmac: string; emailKeyId: string | null }>(
+          `select email_hmac as "emailHmac", email_key_id as "emailKeyId"
+           from request
+           where tenant_id = $1
+             and email_hmac is not null
+             and (
+               order_id = any($2::text[])
+               or email_hmac = any($3::text[])
+             )
+           order by id asc
+           for update`,
+          [tenantId, allOrderIds, [...input.emailHmacs]],
+        )
+      : { rows: [] };
+  return { orders, requestHmacs };
+}
+
 export async function scrubRequestOrdersForCustomer(
   db: Pick<Db, "query">,
   tenantId: string,
   customerId: string,
   now: Date,
-  extra: { readonly orderIds?: readonly string[]; readonly emailHmacs?: readonly string[] } = {},
+  extra: {
+    readonly orderIds?: readonly string[];
+    readonly emailHmacs?: readonly string[];
+    /**
+     * When provided, restricts the scrub UPDATE strictly to rows already locked `FOR UPDATE` in
+     * deterministic `order_id ASC` order by `captureRedactionTargetsInTx`, guaranteeing we never
+     * scrub an uncaptured late order or acquire an out-of-order row lock.
+     */
+    readonly onlyOrderIds?: readonly string[];
+  } = {},
 ): Promise<string[]> {
   await lockCustomerConsent(db, tenantId, customerId);
+  if (extra.onlyOrderIds !== undefined) {
+    if (extra.onlyOrderIds.length === 0) return [];
+    const { rows } = await db.query<{ orderId: string }>(
+      `update review_request_order
+       set customer_id = null,
+           email_hmac = null,
+           email_key_id = null,
+           retained_email_hmacs = '{}'::text[],
+           recipient_email_enc = null,
+           recipient_email_enc_key_id = null,
+           recipient_phone_enc = null,
+           recipient_phone_enc_key_id = null,
+           has_sms_consent = false,
+           author_display_name = null,
+           has_marketing_consent = false,
+           revoked_at = coalesce(revoked_at, $2),
+           updated_at = $2
+       where tenant_id = $1 and order_id = any($3::text[])
+       returning order_id as "orderId"`,
+      [tenantId, now, [...extra.onlyOrderIds]],
+    );
+    return rows.map((r) => r.orderId);
+  }
   const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
     `update review_request_order
      set customer_id = null,
          email_hmac = null,
          email_key_id = null,
+         retained_email_hmacs = '{}'::text[],
          recipient_email_enc = null,
          recipient_email_enc_key_id = null,
+         recipient_phone_enc = null,
+         recipient_phone_enc_key_id = null,
+         has_sms_consent = false,
          author_display_name = null,
          has_marketing_consent = false,
          revoked_at = coalesce(revoked_at, $3),
@@ -373,6 +917,7 @@ export async function scrubRequestOrdersForCustomer(
          customer_id = $2
          or order_id = any($4::text[])
          or email_hmac = any($5::text[])
+         or retained_email_hmacs && $5::text[]
        )
      returning order_id as "orderId", email_hmac as "emailHmac"`,
     [tenantId, customerId, now, [...(extra.orderIds ?? [])], [...(extra.emailHmacs ?? [])]],
@@ -446,17 +991,6 @@ export async function markTenantUninstalled(
   );
 }
 
-export async function isTenantUninstalled(
-  db: Pick<Db, "query">,
-  tenantId: string,
-): Promise<boolean> {
-  const { rows } = await db.query<{ uninstalled: boolean }>(
-    "select uninstalled_at is not null as uninstalled from tenant where id = $1",
-    [tenantId],
-  );
-  return rows[0]?.uninstalled ?? false;
-}
-
 export async function cancelOpenRequestsForTenant(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -472,7 +1006,8 @@ export async function cancelOpenRequestsForTenant(
 
 /**
  * Claims the per-buyer dedup window for a first request by stamping `sent_at` while the caller
- * holds the buyer advisory lock; a concurrent worker for another order then sees it.
+ * holds the buyer advisory lock; a concurrent worker for another order then sees it. A request
+ * that already left the open states is never stamped.
  */
 export async function claimRequestSend(
   db: Pick<Db, "query">,
@@ -481,7 +1016,8 @@ export async function claimRequestSend(
   at: Date,
 ): Promise<void> {
   await db.query(
-    "update request set sent_at = coalesce(sent_at, $3) where tenant_id = $1 and id = $2",
+    `update request set sent_at = coalesce(sent_at, $3)
+     where tenant_id = $1 and id = $2 and state in ('scheduled', 'waiting_for_trigger')`,
     [tenantId, requestId, at],
   );
 }
@@ -502,7 +1038,7 @@ export async function findRequestByOrderStep(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  step: "first" | "reminder",
+  step: RequestStep,
 ): Promise<RequestRow | undefined> {
   const { rows } = await db.query<RequestRow>(
     `select
@@ -546,7 +1082,7 @@ export async function insertRequestRow(
     readonly orderId: string;
     readonly lineItemIds: readonly string[];
     readonly policyVersion: number | null;
-    readonly step: "first" | "reminder";
+    readonly step: RequestStep;
     readonly state: RequestState;
     readonly exitReason: RequestExitReason | null;
     readonly scheduledAt: Date | null;
@@ -622,36 +1158,69 @@ export async function updateRequestState(
   );
 }
 
+export type RequestEngagement = "delivered" | "opened" | "clicked";
+
+const ENGAGEMENT_COLUMN: Readonly<Record<RequestEngagement, string>> = {
+  delivered: "delivered_at",
+  opened: "opened_at",
+  clicked: "clicked_at",
+};
+
+/** Stamps the first request of an order. The first stamp wins; repeats change nothing. */
 export async function markRequestEngagement(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  kind: "delivered" | "opened" | "clicked",
+  kind: RequestEngagement,
   at: Date,
 ): Promise<void> {
-  switch (kind) {
-    case "delivered":
-      await db.query(
-        `update request set delivered_at = coalesce(delivered_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
-        [tenantId, orderId, at],
-      );
-      return;
-    case "opened":
-      await db.query(
-        `update request set opened_at = coalesce(opened_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
-        [tenantId, orderId, at],
-      );
-      return;
-    case "clicked":
-      await db.query(
-        `update request set clicked_at = $3
-         where tenant_id = $1 and order_id = $2 and step = 'first' and clicked_at is null`,
-        [tenantId, orderId, at],
-      );
-      return;
-  }
+  const column = ENGAGEMENT_COLUMN[kind];
+  await db.query(
+    `update request set ${column} = $3
+     where tenant_id = $1 and order_id = $2 and step = 'first' and ${column} is null`,
+    [tenantId, orderId, at],
+  );
+}
+
+/**
+ * Stamps the request whose email the provider reported on, at any step, and returns whether one
+ * matched. Analytics only: no step waits for an open or a click.
+ */
+export async function markRequestEngagementByMessageId(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  providerMessageId: string,
+  kind: RequestEngagement,
+  at: Date,
+): Promise<boolean> {
+  const column = ENGAGEMENT_COLUMN[kind];
+  const { rowCount } = await db.query(
+    `update request set ${column} = coalesce(${column}, $3)
+     where tenant_id = $1 and provider_message_id = $2`,
+    [tenantId, providerMessageId, at],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function listRequestsForOrder(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+): Promise<RequestRow[]> {
+  const { rows } = await db.query<RequestRow>(
+    `select
+       id, tenant_id as "tenantId", order_id as "orderId", line_item_ids as "lineItemIds",
+       policy_version as "policyVersion", step, state, exit_reason as "exitReason",
+       scheduled_at as "scheduledAt", sent_at as "sentAt", delivered_at as "deliveredAt",
+       opened_at as "openedAt", clicked_at as "clickedAt", submitted_at as "submittedAt",
+       bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
+       provider_message_id as "providerMessageId"
+     from request
+     where tenant_id = $1 and order_id = $2
+     order by step`,
+    [tenantId, orderId],
+  );
+  return rows;
 }
 
 export async function hasRecentSentRequest(
@@ -741,23 +1310,30 @@ export async function lockInvitationAddress(db: Db, tenantId: string, senderHash
 export async function isSuppressedInDb(
   db: Pick<Db, "query">,
   tenantId: string,
-  emailHmac: string | null,
+  emailHmac: string | readonly string[] | null,
   customerId: string | null,
   senderEmailHmac?: string | null,
 ): Promise<boolean> {
-  if (!emailHmac && !customerId && !senderEmailHmac) return false;
+  const emailHmacs = [
+    ...new Set(
+      (Array.isArray(emailHmac) ? emailHmac : emailHmac ? [emailHmac] : []).filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    ),
+  ];
+  if (emailHmacs.length === 0 && !customerId && !senderEmailHmac) return false;
   const legacy = await db.query(
     `select 1 from suppression
      where tenant_id = $1
        and (
-         ($2::text is not null and email_hmac = $2)
+         (cardinality($2::text[]) > 0 and email_hmac = any($2::text[]))
          or ($3::text is not null and customer_id = $3)
        )
      limit 1`,
-    [tenantId, emailHmac, customerId],
+    [tenantId, emailHmacs, customerId],
   );
   if ((legacy.rowCount ?? 0) > 0) return true;
-  const hashes = [emailHmac, senderEmailHmac ?? null].filter((h): h is string => !!h);
+  const hashes = [...new Set([...emailHmacs, ...(senderEmailHmac ? [senderEmailHmac] : [])])];
   if (hashes.length === 0) return false;
   const v2 = await db.query(
     `select 1 from mail_suppression_v2 where tenant_id = $1 and email_hmac = any($2::text[]) limit 1`,

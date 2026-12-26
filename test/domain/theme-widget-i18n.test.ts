@@ -1,0 +1,129 @@
+// Storefront chrome strings for the Web Components come from the theme locale files. Every element
+// tag passes the storefront locale, and the `reviews-core` app embed writes the strings once per
+// page as `<script type="application/json" data-archway-i18n>`, which `t()` in the widgets reads.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { I18N_KEYS } from "../../packages/reviews-widgets/src/locales.ts";
+
+const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
+const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
+const LOCALE_ATTR = `locale="{{ request.locale.iso_code | escape }}"`;
+
+/** Each opening `<archway-*>` tag in a Liquid file, Liquid tags and outputs included. */
+function openingTags(source: string): { tag: string; text: string }[] {
+  const liquid = source.replace(/\{%-?\s*comment\s*-?%\}[\s\S]*?\{%-?\s*endcomment\s*-?%\}/g, "");
+  const tags: { tag: string; text: string }[] = [];
+  const start = /<(archway-[a-z-]+)[\s>]/g;
+  for (let match = start.exec(liquid); match; match = start.exec(liquid)) {
+    let i = match.index + 1;
+    while (i < liquid.length && liquid[i] !== ">") {
+      if (liquid.startsWith("{{", i)) i = liquid.indexOf("}}", i) + 2;
+      else if (liquid.startsWith("{%", i)) i = liquid.indexOf("%}", i) + 2;
+      else i++;
+    }
+    tags.push({ tag: match[1]!, text: liquid.slice(match.index, i + 1) });
+  }
+  return tags;
+}
+
+/** `archway_reviews.widget` in one theme locale file. */
+const widget = (file: string) =>
+  (JSON.parse(read("locales", file)) as { archway_reviews?: { widget?: Record<string, unknown> } })
+    .archway_reviews?.widget;
+
+/** Expands `{{ name }}` for a `{% capture name %}` in the same file. */
+function expandCaptures(liquid: string, text: string): string {
+  return text.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (whole, name: string) => {
+    const capture = new RegExp(
+      `\\{%-?\\s*capture ${name}\\s*-?%\\}([\\s\\S]*?)\\{%-?\\s*endcapture\\s*-?%\\}`,
+    ).exec(liquid);
+    return capture ? capture[1]! : whole;
+  });
+}
+
+describe("theme widget strings", () => {
+  const ELEMENT_BLOCKS: [string, string, number][] = [
+    ["reviews.liquid", "archway-reviews", 1],
+    ["star-rating.liquid", "archway-star-badge", 2],
+    ["all-reviews.liquid", "archway-all-reviews", 1],
+    ["floating-tab.liquid", "archway-floating-tab", 1],
+    ["reviews-carousel.liquid", "archway-reviews-carousel", 1],
+    ["ugc-gallery.liquid", "archway-ugc-gallery", 1],
+  ];
+
+  it.each(ELEMENT_BLOCKS)("%s passes the storefront locale to <%s>", (file, tag, count) => {
+    const liquid = read("blocks", file);
+    const tags = openingTags(liquid).filter((t) => t.tag === tag);
+    expect(tags).toHaveLength(count);
+    for (const { text } of tags) expect(expandCaptures(liquid, text)).toContain(LOCALE_ATTR);
+  });
+
+  it("writes every widget string once, JSON-escaped, before the widget script loads", () => {
+    const liquid = read("blocks", "reviews-core.liquid");
+    const open = `<script type="application/json" data-archway-i18n>`;
+    expect(liquid.split(open)).toHaveLength(2);
+    const body = liquid.slice(
+      liquid.indexOf(open) + open.length,
+      liquid.indexOf("</script>", liquid.indexOf(open)),
+    );
+    const keys = [...body.matchAll(/"([a-z_]+)":/g)].map((m) => m[1]);
+    expect(keys).toEqual([...I18N_KEYS]);
+    for (const key of I18N_KEYS) {
+      expect(body).toContain(
+        `"${key}": {{ 'archway_reviews.widget.${key}' | t | json | replace: '<', json_lt | replace: '>', json_gt }}`,
+      );
+    }
+    // Nothing else is interpolated into the script.
+    expect(body.match(/\{\{/g)).toHaveLength(I18N_KEYS.length);
+    expect(liquid.indexOf(open)).toBeLessThan(liquid.indexOf("'archway-reviews.js' | asset_url"));
+    expect(liquid.indexOf(open)).toBeGreaterThan(liquid.indexOf("capture json_gt"));
+  });
+
+  const locales = readdirSync(join(EXT, "locales")).filter(
+    (f) => f.endsWith(".json") && !f.endsWith(".schema.json"),
+  );
+
+  it("has all 20 storefront locale files", () => {
+    expect(locales).toHaveLength(20);
+  });
+
+  it("gives English the widget fallbacks for every key", () => {
+    expect(widget("en.default.json")).toEqual({
+      reviews: "Reviews",
+      questions: "Questions & Answers",
+      write_review: "Write a review",
+      ask_question: "Ask a question",
+      verified_buyer: "Verified Buyer",
+      helpful: "Helpful?",
+      report: "Report",
+      show_original: "Show original",
+      translate: "Show translation",
+      ai_topics: "AI-suggested topics:",
+      ai_summary: "AI review summary",
+      show_more: "Show more reviews",
+      search_placeholder: "Search reviews",
+      with_media: "With photos & video",
+      verified_only: "Verified buyers",
+      free_product: "Incentivized Review",
+      store_response: "Response from the store",
+      no_reviews: "No reviews yet",
+    });
+  });
+
+  it.each(locales.filter((f) => f !== "en.default.json"))(
+    "%s translates every widget string",
+    (file) => {
+      const english = widget("en.default.json")!;
+      const strings = widget(file);
+      expect(Object.keys(strings ?? {}).toSorted()).toEqual(I18N_KEYS.toSorted());
+      for (const key of I18N_KEYS) {
+        const value = strings![key];
+        expect(typeof value, `${file} ${key}`).toBe("string");
+        expect((value as string).trim(), `${file} ${key}`).not.toBe("");
+        expect(value, `${file} ${key}`).not.toBe(english[key]);
+        expect(value as string, `${file} ${key}`).not.toMatch(/[<>]/);
+      }
+    },
+  );
+});

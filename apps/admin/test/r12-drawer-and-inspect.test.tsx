@@ -12,8 +12,8 @@ import {
   type DecidedItem,
 } from "../src/studio/views/reviews/DrawerSections.tsx";
 import {
-  decidedReviewsKey,
   DecidedTab,
+  decidedReviewsKey,
   INITIAL_DECIDED_FILTERS,
 } from "../src/studio/views/reviews/DecidedTab.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
@@ -284,7 +284,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     expect(openDrawer().querySelector("[data-affiliation-unavailable]")).toBeNull();
 
     pageItems = [];
-    click(view.container.querySelector('[data-decided-state="rejected"]') as HTMLElement);
+    click(view.container.querySelector('[data-status-chip="rejected"]') as HTMLElement);
     await settle();
     await settle();
     expect(openDrawer().querySelector("[data-attributes-unavailable]")).not.toBeNull();

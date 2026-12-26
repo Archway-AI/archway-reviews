@@ -362,7 +362,12 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
       });
       const token = mintCollectionLinkToken(
         config.keyring,
-        { tenantId: t.id, orderId: "qa-order-1", requestId: randomUUID() },
+        {
+          tenantId: t.id,
+          orderId: "qa-order-1",
+          requestId: randomUUID(),
+          boundIdentity: { customerId: "qa-buyer-1", emailHmac: null },
+        },
         Math.floor(h.w.clock.now().getTime() / 1000),
       );
       const answer = () =>

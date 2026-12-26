@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { clearExpiredRecipientEmails } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
-import type { IncentiveService } from "./incentives.ts";
+import type { IncentiveAutomation, IncentiveService } from "./incentives.ts";
+import type { IntegrationDeliveryService } from "./integration-delivery.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { RetailSyndicationDeliveryService } from "./retail-syndication-delivery.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { SamplingService } from "./sampling.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 import type { OutboundWebhookService } from "./webhooks-and-billing.ts";
 
@@ -17,11 +20,16 @@ export interface WorkerTickSummary {
   deadlinesPublished: number;
   moderationAlertsTriggered?: number;
   requestsProcessed: number;
+  incentivesProcessed?: number;
   croRollupRows: number;
   outboundWebhooksAttempted?: number;
+  integrationDeliveriesClaimed?: number;
   retailSyndicationClaimed?: number;
   videoCleanupsProcessed?: number;
   recipientEmailsCleared?: number;
+  aiInsightsRefreshed?: number;
+  aiModelCalls?: number;
+  samplingInvitesSent?: number;
   errors: number;
 }
 
@@ -31,21 +39,30 @@ type Stage =
   | "deadlines"
   | "moderationAlerts"
   | "requests"
+  | "incentiveIssuance"
   | "cro"
   | "ratingSync"
   | "erasure"
   | "mediaDeletion"
   | "tenantRedaction"
   | "outboundWebhooks"
+  | "integrationDeliveries"
   | "retailSyndication"
   | "videoCleanup"
   | "videoReconcile"
   | "incentiveRevocations"
-  | "requestRetention";
+  | "requestRetention"
+  | "aiInsights"
+  | "attributionRollup"
+  | "attributionRetention"
+  | "samplingInvites"
+  | "samplingRetention";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
+  /** Optional keyring so request-email retention preserves rotated-key HMAC linkage before scrubbing. */
+  readonly keyring?: Keyring;
   readonly core: Pick<ReviewCore, "sweepDeadlines"> &
     Partial<
       Pick<
@@ -58,6 +75,8 @@ export interface ReviewsWorkerDeps {
     >;
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
+  /** Issues incentive coupons. Drained every tick, so coupons issue even with no mail provider. */
+  readonly incentiveAutomation?: Pick<IncentiveAutomation, "processDueJobs">;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   /**
    * Deletes the host grant of a tenant waiting for `shop/redact`. True once no pre-redaction
@@ -65,8 +84,17 @@ export interface ReviewsWorkerDeps {
    */
   readonly deleteHostGrant?: (tenantId: string) => Promise<boolean>;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
+  /** Klaviyo, helpdesk and loyalty deliveries, sent for active tenants only. */
+  readonly integrationDeliveries?: Pick<IntegrationDeliveryService, "dispatchDue">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
+  /** Sends due sampling invites, for active tenants. Needs a mail provider. */
+  readonly sampling?: Pick<SamplingService, "dispatchDueInvites">;
+  /**
+   * Scrubs sampling addresses after 90 days and deletes roster rows after 365 days, for every
+   * tenant. It needs no mail provider, so it runs even when invites are off.
+   */
+  readonly samplingRetention?: Pick<SamplingService, "scrubExpiredRecipients">;
   readonly retailSyndicationDelivery?: Pick<
     RetailSyndicationDeliveryService,
     "dispatchDueDeliveries"
@@ -76,6 +104,22 @@ export interface ReviewsWorkerDeps {
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
   > &
     Partial<Pick<VideoProcessingService, "reconcileQueuedUploads">>;
+  /**
+   * Refreshes AI topics and summaries of products whose reviews changed. It checks the plan and
+   * the AI budget itself. `maxModelCalls` is what is left of the tick's model call budget.
+   */
+  readonly aiInsights?: {
+    refreshDue(
+      tenantId: string,
+      options: { readonly maxModelCalls: number },
+    ): Promise<{ readonly refreshed: number; readonly modelCalls: number }>;
+  };
+  /** Model calls across all tenants in one tick. Default 4. */
+  readonly aiModelCallsPerTick?: number;
+  readonly attribution?: {
+    refreshDailyRollups(tenantId: string): Promise<unknown>;
+    purgeExpired(tenantId: string): Promise<unknown>;
+  };
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
   /** Wall-clock budget per tick in milliseconds. Remaining tenants resume on the next tick. Default 45000. */
   readonly tickBudgetMs?: number;
@@ -95,6 +139,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
   let cursor: string | null = null;
   /** The UTC day each tenant's expired buyer addresses were last fully cleared. */
   const emailsClearedOn = new Map<string, string>();
+  /** The UTC day each tenant's expired engagement rows were last purged. */
+  const attributionPurgedOn = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
   let pending: Promise<WorkerTickSummary> | undefined;
 
@@ -139,6 +185,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
              or exists (select 1 from outbox where tenant_id = $1 and done_at is null)
              or exists (select 1 from media_deletion_outbox
                         where tenant_id = $1 and done_at is null)
+             or exists (select 1 from media_upload_intent
+                        where tenant_id = $1)
              or exists (select 1 from review_media_video_cleanup
                         where tenant_id = $1 and completed_at is null)
              or exists (select 1 from review_media_video_asset
@@ -159,6 +207,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       summary.requestsProcessed =
         (await attempt("requests", () => requests.processDueJobs(workerId, REQUESTS_PER_TICK))) ??
         0;
+    const { incentiveAutomation } = deps;
+    if (incentiveAutomation) {
+      const issued = await attempt("incentiveIssuance", () =>
+        incentiveAutomation.processDueJobs(workerId, REQUESTS_PER_TICK),
+      );
+      if (issued) summary.incentivesProcessed = issued;
+    }
 
     const page = await attempt("tenants", () =>
       deps.pool.query<{
@@ -183,6 +238,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     const hasMorePages = page.rows.length > TENANTS_PER_TICK;
     let lastProcessedId: string | null = cursor;
     let exitedEarly = false;
+    let modelCallsLeft = deps.aiModelCallsPerTick ?? 4;
 
     for (const { id, tenantUninstalled, redactPending, redacted } of tenants) {
       if (budgetExceeded()) {
@@ -204,7 +260,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       const {
         ratingSync,
         outboundWebhooks,
+        integrationDeliveries,
         incentives,
+        sampling,
         retailSyndicationDelivery,
         videoProcessing,
         deleteHostGrant,
@@ -234,8 +292,49 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
               (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
           }
         }
+        if (integrationDeliveries) {
+          const res = await attempt("integrationDeliveries", () =>
+            integrationDeliveries.dispatchDue(id),
+          );
+          if (res && res.claimed > 0) {
+            summary.integrationDeliveriesClaimed =
+              (summary.integrationDeliveriesClaimed ?? 0) + res.claimed;
+          }
+        }
         if (videoProcessing?.reconcileQueuedUploads) {
           await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
+        }
+        const { aiInsights, attribution } = deps;
+        if (aiInsights) {
+          const res = await attempt("aiInsights", () =>
+            aiInsights.refreshDue(id, { maxModelCalls: modelCallsLeft }),
+          );
+          if (res) {
+            modelCallsLeft = Math.max(0, modelCallsLeft - res.modelCalls);
+            if (res.refreshed > 0) {
+              summary.aiInsightsRefreshed = (summary.aiInsightsRefreshed ?? 0) + res.refreshed;
+            }
+            if (res.modelCalls > 0) {
+              summary.aiModelCalls = (summary.aiModelCalls ?? 0) + res.modelCalls;
+            }
+          }
+        }
+        if (attribution) {
+          await attempt("attributionRollup", () => attribution.refreshDailyRollups(id));
+          const day = deps.clock.now().toISOString().slice(0, 10);
+          if (attributionPurgedOn.get(id) !== day) {
+            const purged = await attempt("attributionRetention", async () => {
+              await attribution.purgeExpired(id);
+              return true;
+            });
+            if (purged) attributionPurgedOn.set(id, day);
+          }
+        }
+        if (sampling) {
+          const sent = await attempt("samplingInvites", () => sampling.dispatchDueInvites(id));
+          if (sent && sent.invited > 0) {
+            summary.samplingInvitesSent = (summary.samplingInvitesSent ?? 0) + sent.invited;
+          }
         }
       } else {
         if (redactPending && deps.core.processTenantRedaction) {
@@ -324,12 +423,18 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
       }
+      // Retention runs for every tenant, like request emails: an uninstalled tenant waiting for
+      // shop/redact must not keep sampling addresses past 90 days.
+      const { samplingRetention } = deps;
+      if (samplingRetention) {
+        await attempt("samplingRetention", () => samplingRetention.scrubExpiredRecipients(id));
+      }
       const now = deps.clock.now();
       const today = now.toISOString().slice(0, 10);
       if (emailsClearedOn.get(id) !== today) {
         const cleared = await attempt("requestRetention", () =>
           withTenantTransaction(deps.pool, id, (db) =>
-            clearExpiredRecipientEmails(db, id, now, EMAILS_CLEARED_PER_TICK),
+            clearExpiredRecipientEmails(db, id, now, EMAILS_CLEARED_PER_TICK, deps.keyring),
           ),
         );
         if (cleared) {

@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "お客様のレビュー",
+    "count": {
+      "one": "{{ count }}件のレビュー",
+      "other": "{{ count }}件のレビュー"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "レビューはまだありません。",
+    "stars_label": "5つ星中{{ rating }}",
+    "anonymous": "匿名",
+    "verified_buyer": "購入確認済み",
+    "incentivized": "インセンティブを受けたレビュー",
+    "video": "動画",
+    "photo_alt": "お客様のレビュー写真",
+    "histogram": {
+      "heading": "評価の内訳",
+      "stars": {
+        "one": "{{ count }}つ星",
+        "other": "{{ count }}つ星"
+      }
+    },
+    "ai_summary": {
+      "heading": "AIによるレビューの要約",
+      "basis": {
+        "one": "{{ count }}件のレビュー · {{ low }}–{{ high }}★",
+        "other": "{{ count }}件のレビュー · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "好意的なテーマ",
+      "critical_themes": "批判的なテーマ",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "購入者の属性",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "質問と回答",
+      "merchant": "販売者"
+    },
+    "translation": {
+      "translated_from": "{{ language }}から翻訳",
+      "view_original": "原文を表示",
+      "machine_translated": "AIによる機械翻訳"
+    }
+  },
+  "design_mode": {
+    "reviews": "Archway レビューのプレビューです。この商品にはまだレビューがありません。レビューは公開中のストアでここに表示されます。",
+    "star_rating": "Archway 星評価のプレビューです。この商品にレビューが付くと、公開中のストアに表示されます。",
+    "reviews_carousel": "Archway レビューカルーセルのプレビューです。公開キーを設定し、レビューが投稿されると、公開中のストアに表示されます。",
+    "ugc_gallery": "Archway フォトギャラリーのプレビューです。公開キーを設定し、写真付きのレビューが投稿されると、公開中のストアに表示されます。",
+    "all_reviews": "Archway すべてのレビューのプレビューです。公開キーを設定すると、公開中のストアに表示されます。",
+    "floating_tab": "Archway フローティングレビュータブのプレビューです。公開キーを設定すると、公開中のストアでタブがページの端に固定表示されます。"
+  },
+  "star_rating": {
+    "stars_label": "{{ scale }}つ星中{{ rating }}",
+    "no_reviews": "レビューはまだありません"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "レビュー",
+      "questions": "質問と回答",
+      "write_review": "レビューを書く",
+      "ask_question": "質問する",
+      "verified_buyer": "購入確認済み",
+      "helpful": "参考になりましたか？",
+      "report": "報告する",
+      "show_original": "原文を表示",
+      "translate": "翻訳を表示",
+      "ai_topics": "AIが提案したトピック：",
+      "ai_summary": "AIによるレビューの要約",
+      "show_more": "さらにレビューを表示",
+      "search_placeholder": "レビューを検索",
+      "with_media": "写真・動画あり",
+      "verified_only": "購入確認済みのみ",
+      "free_product": "インセンティブを受けたレビュー",
+      "store_response": "ストアからの返信",
+      "no_reviews": "レビューはまだありません"
+    }
+  }
+}

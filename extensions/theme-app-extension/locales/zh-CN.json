@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "顾客评价",
+    "count": {
+      "one": "{{ count }} 条评价",
+      "other": "{{ count }} 条评价"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "暂无评价。",
+    "stars_label": "满分 5 星，{{ rating }} 星",
+    "anonymous": "匿名",
+    "verified_buyer": "已验证买家",
+    "incentivized": "获得激励的评价",
+    "video": "视频",
+    "photo_alt": "买家评价图片",
+    "histogram": {
+      "heading": "评分分布",
+      "stars": {
+        "one": "{{ count }} 星",
+        "other": "{{ count }} 星"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI 评价摘要",
+      "basis": {
+        "one": "{{ count }} 条评价 · {{ low }}–{{ high }}★",
+        "other": "{{ count }} 条评价 · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "正面主题",
+      "critical_themes": "负面主题",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "买家属性",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "问答",
+      "merchant": "商家"
+    },
+    "translation": {
+      "translated_from": "译自{{ language }}",
+      "view_original": "查看原文",
+      "machine_translated": "由 AI 机器翻译"
+    }
+  },
+  "design_mode": {
+    "reviews": "Archway 评价预览。该商品暂无评价。评价将显示在您的正式店铺中此位置。",
+    "star_rating": "Archway 星级评分预览。该商品有评价后，将显示在您的正式店铺中。",
+    "reviews_carousel": "Archway 评价轮播预览。设置公开密钥且有评价后，将显示在您的正式店铺中。",
+    "ugc_gallery": "Archway 照片墙预览。设置公开密钥且评价中包含照片后，将显示在您的正式店铺中。",
+    "all_reviews": "Archway 全部评价预览。设置公开密钥后，将显示在您的正式店铺中。",
+    "floating_tab": "Archway 悬浮评价标签预览。设置公开密钥后，该标签将停靠在您正式店铺的页面边缘。"
+  },
+  "star_rating": {
+    "stars_label": "满分 {{ scale }} 星，{{ rating }} 星",
+    "no_reviews": "暂无评价"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "评价",
+      "questions": "问答",
+      "write_review": "写评价",
+      "ask_question": "提问",
+      "verified_buyer": "已验证买家",
+      "helpful": "有帮助吗？",
+      "report": "举报",
+      "show_original": "查看原文",
+      "translate": "查看译文",
+      "ai_topics": "AI 推荐话题：",
+      "ai_summary": "AI 评价摘要",
+      "show_more": "查看更多评价",
+      "search_placeholder": "搜索评价",
+      "with_media": "含照片和视频",
+      "verified_only": "仅看已验证买家",
+      "free_product": "获得激励的评价",
+      "store_response": "商家回复",
+      "no_reviews": "暂无评价"
+    }
+  }
+}

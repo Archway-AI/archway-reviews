@@ -1,0 +1,529 @@
+/**
+ * Branded review request emails. Pure and browser-safe, so Studio previews with the exact code the
+ * mailer sends and validates copy with the exact rule the API enforces.
+ *
+ * FTC 16 CFR 465: every star links to the same hosted form. Nothing here branches on a rating.
+ */
+import { CONDITIONAL_DISCLOSURE } from "./incentive-disclosure.ts";
+import {
+  DEFAULT_LOCALE,
+  EMAIL_STRINGS,
+  formatMessage,
+  localeDirection,
+  type EmailStrings,
+  type Locale,
+  type TextDirection,
+} from "./locales.ts";
+import type { RequestStep } from "./request.ts";
+
+export type EmailAccentColor = `#${string}`;
+
+export interface EmailTemplateConfig {
+  readonly subjectTemplate: string;
+  readonly reminderSubjectTemplate: string;
+  readonly heading: string;
+  readonly introBody: string;
+  readonly ctaLabel: string;
+  readonly logoUrl: string | null;
+  readonly accentColor: EmailAccentColor;
+  readonly showProductThumbnails: boolean;
+  readonly showQuickStarLinks: boolean;
+}
+
+const DEFAULT_REMINDER_SUBJECT = "Quick reminder: share your review with {{storeName}}";
+
+export const DEFAULT_EMAIL_TEMPLATE: EmailTemplateConfig = {
+  subjectTemplate: "How was your order from {{storeName}}?",
+  reminderSubjectTemplate: DEFAULT_REMINDER_SUBJECT,
+  heading: "How did we do?",
+  introBody: "Share your honest feedback on your recent order.",
+  ctaLabel: "Write a review",
+  logoUrl: null,
+  accentColor: "#111827",
+  showProductThumbnails: true,
+  showQuickStarLinks: true,
+};
+
+export type EmailTextField =
+  "subjectTemplate" | "reminderSubjectTemplate" | "heading" | "introBody" | "ctaLabel";
+
+/** Every copy field and its limits. `multiline` fields keep line breaks. */
+export const EMAIL_TEXT_FIELDS: Readonly<
+  Record<EmailTextField, { readonly max: number; readonly multiline: boolean }>
+> = {
+  subjectTemplate: { max: 150, multiline: false },
+  reminderSubjectTemplate: { max: 150, multiline: false },
+  heading: { max: 120, multiline: false },
+  introBody: { max: 600, multiline: true },
+  ctaLabel: { max: 40, multiline: false },
+};
+
+export const EMAIL_TEMPLATE_KEYS: readonly (keyof EmailTemplateConfig)[] = [
+  "subjectTemplate",
+  "reminderSubjectTemplate",
+  "heading",
+  "introBody",
+  "ctaLabel",
+  "logoUrl",
+  "accentColor",
+  "showProductThumbnails",
+  "showQuickStarLinks",
+];
+
+export const EMAIL_PLACEHOLDERS = ["storeName", "productTitle"] as const;
+type Placeholder = (typeof EMAIL_PLACEHOLDERS)[number];
+
+const PLACEHOLDER = /\{\{\s*(\w+)\s*\}\}/g;
+const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
+const MAX_LOGO_URL = 2048;
+
+/** Asks for a high rating or ties a reward to one. Copy may invite honest reviews only. */
+const SOLICITS_POSITIVE =
+  /(?<!\d\s*(?:[-–—]|to)\s*)\b(?:four|five|[45])\s*\+?\s*[-–—]?\s*stars?\b|\b(?:good|great|positive|glowing|favou?rable|happy)\s+reviews?\b|\bonly\s+(?:if|when)\s+you\s+(?:love|loved|like|liked|enjoy|enjoyed)\b/i;
+
+export type EmailCopyProblem = "length" | "control" | "markup" | "placeholder" | "rating_gated";
+
+export function emailCopyProblem(field: EmailTextField, text: string): EmailCopyProblem | null {
+  const { max, multiline } = EMAIL_TEXT_FIELDS[field];
+  if (text.trim().length < 1 || text.length > max) return "length";
+  const control = multiline ? text.replaceAll("\n", "") : text;
+  if (/\p{Cc}/u.test(control)) return "control";
+  if (/<\/?[a-z!]/i.test(text)) return "markup";
+  for (const match of text.matchAll(PLACEHOLDER)) {
+    if (!(EMAIL_PLACEHOLDERS as readonly string[]).includes(match[1]!)) return "placeholder";
+  }
+  if (isRatingGatedCopy(text)) return "rating_gated";
+  return null;
+}
+
+/**
+ * True when copy asks for a particular rating or ties a reward to one (FTC 16 CFR 465). Format
+ * characters (zero-width spaces and joiners, soft hyphens, bidi marks) are dropped first, so
+ * "five stars" with a zero-width space inside a word is still caught.
+ */
+export function isRatingGatedCopy(text: string): boolean {
+  const folded = text.replace(/\p{Cf}/gu, "").normalize("NFKC");
+  return CONDITIONAL_DISCLOSURE.test(folded) || SOLICITS_POSITIVE.test(folded);
+}
+
+export const EMAIL_COPY_PROBLEM_MESSAGES: Readonly<Record<EmailCopyProblem, string>> = {
+  length: "is empty or too long",
+  control: "contains control characters",
+  markup: "must be plain text without HTML",
+  placeholder: "may use only {{storeName}} and {{productTitle}}",
+  rating_gated: "must invite honest reviews and never ask for or reward a particular rating",
+};
+
+/** A normalized `https:` URL, or null. Refuses other schemes, userinfo, fragments and controls. */
+export function safeHttpsUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_LOGO_URL || /[\p{Cc}\s]/u.test(value)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function isEmailAccentColor(value: unknown): value is EmailAccentColor {
+  return typeof value === "string" && HEX_COLOR.test(value);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strict parse for the profile and config boundaries. `undefined` keeps `base`, `null` clears the
+ * template (the mailer then uses the defaults), and a partial object merges onto `base`.
+ */
+export function parseEmailTemplate(
+  raw: unknown,
+  base: EmailTemplateConfig | undefined,
+  label: string,
+  issues: string[],
+): EmailTemplateConfig | undefined {
+  if (raw === undefined) return base;
+  if (raw === null) return undefined;
+  if (!isRecord(raw)) {
+    issues.push(`${label} must be an object or null`);
+    return base;
+  }
+  for (const key of Object.keys(raw)) {
+    if (!(EMAIL_TEMPLATE_KEYS as readonly string[]).includes(key)) {
+      issues.push(`${label}.unknown key: ${key}`);
+    }
+  }
+  const from = base ?? DEFAULT_EMAIL_TEMPLATE;
+  const pick = <K extends keyof EmailTemplateConfig>(key: K): unknown =>
+    raw[key] === undefined ? from[key] : raw[key];
+
+  const text = (field: EmailTextField): string => {
+    const value = pick(field);
+    if (typeof value !== "string") {
+      issues.push(`${label}.${field} must be a string`);
+      return from[field];
+    }
+    const problem = emailCopyProblem(field, value);
+    if (problem) issues.push(`${label}.${field} ${EMAIL_COPY_PROBLEM_MESSAGES[problem]}`);
+    return value.trim();
+  };
+  const flag = (field: "showProductThumbnails" | "showQuickStarLinks"): boolean => {
+    const value = pick(field);
+    if (typeof value === "boolean") return value;
+    issues.push(`${label}.${field} must be boolean`);
+    return from[field];
+  };
+
+  const rawLogo = pick("logoUrl");
+  let logoUrl: string | null = null;
+  if (rawLogo !== null) {
+    logoUrl = safeHttpsUrl(rawLogo);
+    if (logoUrl === null) {
+      issues.push(
+        `${label}.logoUrl must be null or an https:// URL without credentials or fragment`,
+      );
+    }
+  }
+  const rawAccent = pick("accentColor");
+  let accentColor = from.accentColor;
+  if (isEmailAccentColor(rawAccent)) accentColor = rawAccent.toUpperCase() as EmailAccentColor;
+  else issues.push(`${label}.accentColor must be a #RRGGBB hex color`);
+
+  return {
+    subjectTemplate: text("subjectTemplate"),
+    reminderSubjectTemplate: text("reminderSubjectTemplate"),
+    heading: text("heading"),
+    introBody: text("introBody"),
+    ctaLabel: text("ctaLabel"),
+    logoUrl,
+    accentColor,
+    showProductThumbnails: flag("showProductThumbnails"),
+    showQuickStarLinks: flag("showQuickStarLinks"),
+  };
+}
+
+/**
+ * Lenient read for stored JSON that skipped the strict parse: each invalid or missing field falls
+ * back to its default, so rendering never fails and never trusts an unchecked value.
+ */
+export function resolveEmailTemplate(raw: unknown): EmailTemplateConfig {
+  if (!isRecord(raw)) return DEFAULT_EMAIL_TEMPLATE;
+  const text = (field: EmailTextField): string => {
+    const value = raw[field];
+    return typeof value === "string" && emailCopyProblem(field, value) === null
+      ? value.trim()
+      : DEFAULT_EMAIL_TEMPLATE[field];
+  };
+  const flag = (field: "showProductThumbnails" | "showQuickStarLinks"): boolean =>
+    typeof raw[field] === "boolean" ? (raw[field] as boolean) : DEFAULT_EMAIL_TEMPLATE[field];
+  return {
+    subjectTemplate: text("subjectTemplate"),
+    reminderSubjectTemplate: text("reminderSubjectTemplate"),
+    heading: text("heading"),
+    introBody: text("introBody"),
+    ctaLabel: text("ctaLabel"),
+    logoUrl: safeHttpsUrl(raw.logoUrl),
+    accentColor: isEmailAccentColor(raw.accentColor)
+      ? (raw.accentColor.toUpperCase() as EmailAccentColor)
+      : DEFAULT_EMAIL_TEMPLATE.accentColor,
+    showProductThumbnails: flag("showProductThumbnails"),
+    showQuickStarLinks: flag("showQuickStarLinks"),
+  };
+}
+
+const HTML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+}
+
+/** Replaces known placeholders with plain values. Unknown ones stay as typed. Never evaluates. */
+export function fillPlaceholders(
+  template: string,
+  values: Readonly<Record<Placeholder, string>>,
+): string {
+  return template.replace(PLACEHOLDER, (whole, name: string) =>
+    Object.hasOwn(values, name) ? values[name as Placeholder] : whole,
+  );
+}
+
+/** Black or white text, whichever reads better on `accent` (WCAG relative luminance). */
+export function contrastText(accent: EmailAccentColor): "#FFFFFF" | "#111827" {
+  const channel = (offset: number) => {
+    const c = Number.parseInt(accent.slice(offset, offset + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  return luminance > 0.4 ? "#111827" : "#FFFFFF";
+}
+
+/**
+ * The hosted form address for one product, optionally with a rating pre-selected. Every rating
+ * 1..5 builds the same address with a different `rating`, so no star is routed anywhere else.
+ */
+export function itemReviewUrl(collectUrl: string, productId: string, rating?: number): string {
+  const sep = collectUrl.includes("?") ? "&" : "?";
+  const base = `${collectUrl}${sep}productId=${encodeURIComponent(productId)}`;
+  return rating === undefined ? base : `${base}&rating=${rating}`;
+}
+
+export const QUICK_RATINGS = [1, 2, 3, 4, 5] as const;
+
+export interface EmailItem {
+  readonly productId: string;
+  readonly title: string;
+  readonly imageUrl: string | null;
+}
+
+/** The token-free hosted form page that previews and test sends link to. Submissions are off. */
+export const PREVIEW_COLLECT_PATH = "/v1/collect/preview";
+
+/** The order shown in previews and test sends. No real order, token or customer is involved. */
+export const SAMPLE_EMAIL_ITEMS: readonly EmailItem[] = [
+  { productId: "sample-1", title: "Sample product", imageUrl: null },
+  { productId: "sample-2", title: "Another sample product", imageUrl: null },
+];
+
+export interface ReviewRequestEmailInput {
+  /** Absent means the defaults. Stored values are re-checked before use. */
+  readonly template: EmailTemplateConfig | undefined;
+  /** The second reminder says "Last reminder" unless the merchant set a custom reminder subject. */
+  readonly step: RequestStep;
+  readonly storeName: string;
+  /** The hosted form for the order: `/v1/collect/:token`, or a preview address. */
+  readonly collectUrl: string;
+  readonly items: readonly EmailItem[];
+  /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
+  readonly incentiveDisclosure: string | null;
+  readonly postalAddress: string | null;
+  /** A page where the recipient can unsubscribe. Null renders an inert link (previews). */
+  readonly unsubscribeUrl: string | null;
+  /**
+   * The email's language. Absent means English. Copy the merchant left at the English default is
+   * shown in this language; copy the merchant wrote is sent as written.
+   */
+  readonly locale?: Locale;
+}
+
+export interface RenderedEmail {
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+}
+
+const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
+const INK = "#1C1917";
+const BODY_INK = "#44403C";
+const MUTED = "#78716C";
+const LINE = "#E7E5E4";
+const CANVAS = "#F5F5F4";
+
+function oneLine(text: string): string {
+  return text.replace(/[\p{Cc}\s]+/gu, " ").trim();
+}
+
+/** Only http(s) links reach an `href`; anything else becomes an inert `#`. */
+function safeHref(url: string | null): string {
+  if (url === null) return "#";
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? url : "#";
+  } catch {
+    return "#";
+  }
+}
+
+function paragraphsHtml(text: string): string {
+  return text
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map(
+      (block) =>
+        `<p style="margin:0 0 12px;">${block.split("\n").map(escapeHtml).join("<br>")}</p>`,
+    )
+    .join("");
+}
+
+function headerRow(t: EmailTemplateConfig, storeName: string): string {
+  const inner = t.logoUrl
+    ? `<img src="${escapeHtml(t.logoUrl)}" alt="${escapeHtml(storeName)}" height="40" style="display:block;height:40px;max-width:200px;border:0;outline:none;">`
+    : `<span style="font-family:${FONT};font-size:18px;line-height:24px;font-weight:600;color:${INK};">${escapeHtml(storeName)}</span>`;
+  return `<tr><td style="padding:28px 32px 0;">${inner}</td></tr>`;
+}
+
+function ctaRow(t: EmailTemplateConfig, href: string): string {
+  const color = contrastText(t.accentColor);
+  return `<tr><td style="padding:8px 32px 28px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${t.accentColor}" style="border-radius:8px;background:${t.accentColor};">
+<a href="${escapeHtml(href)}" style="display:inline-block;padding:14px 28px;font-family:${FONT};font-size:16px;line-height:20px;font-weight:600;color:${color};text-decoration:none;border-radius:8px;">${escapeHtml(t.ctaLabel)}</a>
+</td></tr></table>
+</td></tr>`;
+}
+
+/** Table cell padding with the "start" edge on the reading side: left in LTR, right in RTL. */
+function px(n: number): string {
+  return n === 0 ? "0" : `${n}px`;
+}
+
+function edgePadding(dir: TextDirection, vertical: number, start: number, end: number): string {
+  return dir === "rtl"
+    ? `${px(vertical)} ${px(start)} ${px(vertical)} ${px(end)}`
+    : `${px(vertical)} ${px(end)} ${px(vertical)} ${px(start)}`;
+}
+
+function starsHtml(
+  t: EmailTemplateConfig,
+  s: EmailStrings,
+  dir: TextDirection,
+  collectUrl: string,
+  productId: string,
+): string {
+  const gap = dir === "rtl" ? "0 0 0 4px" : "0 4px 0 0";
+  const stars = QUICK_RATINGS.map((rating) => {
+    const label = escapeHtml(formatMessage(s.starTitle, { rating }));
+    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9733;</a>`;
+  }).join("");
+  return `<div style="margin:6px 0 0;">${stars}</div><p style="margin:2px 0 0;font-size:12px;line-height:16px;color:${MUTED};">${escapeHtml(s.tapStar)}</p>`;
+}
+
+function itemRow(
+  t: EmailTemplateConfig,
+  s: EmailStrings,
+  dir: TextDirection,
+  collectUrl: string,
+  item: EmailItem,
+): string {
+  const image = t.showProductThumbnails ? safeHttpsUrl(item.imageUrl) : null;
+  const thumb = image
+    ? `<td width="64" valign="top" style="padding:${edgePadding(dir, 14, 14, 0)};width:64px;"><img src="${escapeHtml(image)}" alt="" width="64" height="64" style="display:block;width:64px;height:64px;border-radius:8px;border:0;object-fit:cover;"></td>`
+    : "";
+  const action = t.showQuickStarLinks
+    ? starsHtml(t, s, dir, collectUrl, item.productId)
+    : `<p style="margin:6px 0 0;font-size:14px;line-height:20px;"><a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, item.productId)))}" style="color:${t.accentColor};font-weight:600;">${escapeHtml(s.reviewItem)}</a></p>`;
+  return `<tr><td style="padding:0 32px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid ${LINE};border-radius:10px;border-collapse:separate;">
+<tr>${thumb}<td valign="top" style="padding:14px 16px;font-family:${FONT};">
+<p style="margin:0;font-size:15px;line-height:20px;font-weight:600;color:${INK};">${escapeHtml(item.title)}</p>${action}
+</td></tr></table>
+</td></tr>`;
+}
+
+function disclosureRow(title: string, disclosure: string): string {
+  return `<tr><td style="padding:12px 32px 4px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#FAFAF9;border:1px solid ${LINE};border-radius:8px;border-collapse:separate;">
+<tr><td style="padding:12px 16px;font-family:${FONT};font-size:13px;line-height:18px;color:${BODY_INK};">
+<strong style="color:${INK};">${escapeHtml(title)}</strong><br>${escapeHtml(disclosure)}
+</td></tr></table>
+</td></tr>`;
+}
+
+function footerRow(
+  s: EmailStrings,
+  storeName: string,
+  unsubscribeHref: string,
+  postal: string,
+): string {
+  return `<tr><td style="padding:20px 32px 28px;border-top:1px solid ${LINE};font-family:${FONT};font-size:12px;line-height:18px;color:${MUTED};">
+${escapeHtml(formatMessage(s.receivingBecause, { store: storeName }))} <a href="${escapeHtml(unsubscribeHref)}" style="color:${MUTED};text-decoration:underline;">${escapeHtml(s.unsubscribe)}</a><br>${escapeHtml(postal)}
+</td></tr>`;
+}
+
+/** The localized default while the merchant's copy is still the English default. */
+function copy(value: string, english: string, localized: string): string {
+  return value === english ? localized : value;
+}
+
+export function renderReviewRequestEmail(input: ReviewRequestEmailInput): RenderedEmail {
+  const t = resolveEmailTemplate(input.template);
+  const locale = input.locale ?? DEFAULT_LOCALE;
+  const dir = localeDirection(locale);
+  const s = EMAIL_STRINGS[locale];
+  const storeName = oneLine(input.storeName) || s.fallbackStore;
+  const values = {
+    storeName,
+    productTitle: oneLine(input.items[0]?.title ?? "") || s.fallbackProduct,
+  };
+  // The second reminder says "Last reminder" while the merchant keeps the default reminder subject.
+  const subjectTemplate =
+    input.step === "first"
+      ? copy(t.subjectTemplate, DEFAULT_EMAIL_TEMPLATE.subjectTemplate, s.subject)
+      : copy(
+          t.reminderSubjectTemplate,
+          DEFAULT_REMINDER_SUBJECT,
+          input.step === "reminder_2" ? s.lastReminderSubject : s.reminderSubject,
+        );
+  const subject = oneLine(fillPlaceholders(subjectTemplate, values)).slice(0, 200);
+  const heading = fillPlaceholders(
+    copy(t.heading, DEFAULT_EMAIL_TEMPLATE.heading, s.heading),
+    values,
+  );
+  const intro = fillPlaceholders(
+    copy(t.introBody, DEFAULT_EMAIL_TEMPLATE.introBody, s.intro),
+    values,
+  );
+  const cta = fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values);
+  const filled: EmailTemplateConfig = { ...t, ctaLabel: cta };
+  const collectHref = safeHref(input.collectUrl);
+  const unsubscribeHref = safeHref(input.unsubscribeUrl);
+  const postal = input.postalAddress?.trim() || s.postalMissing;
+  const disclosure = input.incentiveDisclosure?.trim() || null;
+
+  const html = `<!doctype html>
+<html lang="${locale}" dir="${dir}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x-apple-disable-message-reformatting">
+<title>${escapeHtml(subject)}</title>
+</head>
+<body style="margin:0;padding:0;background:${CANVAS};">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${escapeHtml(oneLine(intro))}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${CANVAS};">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;background:#FFFFFF;border:1px solid ${LINE};border-radius:12px;border-collapse:separate;">
+${headerRow(t, storeName)}
+<tr><td style="padding:20px 32px 8px;font-family:${FONT};"><h1 style="margin:0;font-size:24px;line-height:32px;font-weight:700;color:${INK};">${escapeHtml(heading)}</h1></td></tr>
+<tr><td style="padding:0 32px 8px;font-family:${FONT};font-size:16px;line-height:24px;color:${BODY_INK};">${paragraphsHtml(intro)}</td></tr>
+${ctaRow(filled, collectHref)}
+${input.items.map((item) => itemRow(t, s, dir, input.collectUrl, item)).join("\n")}
+${disclosure ? disclosureRow(s.rewardTitle, disclosure) : ""}
+<tr><td style="padding:16px 0 0;"></td></tr>
+${footerRow(s, storeName, unsubscribeHref, postal)}
+</table>
+</td></tr>
+</table>
+</body>
+</html>`;
+
+  const lines = [
+    heading.trim(),
+    "",
+    intro.trim(),
+    "",
+    `${cta.trim()}: ${collectHref}`,
+    ...input.items.flatMap((item) => [
+      "",
+      `${oneLine(item.title)}: ${safeHref(itemReviewUrl(input.collectUrl, item.productId))}`,
+    ]),
+    ...(disclosure ? ["", `${s.rewardTitle}: ${disclosure}`] : []),
+    "",
+    "--",
+    formatMessage(s.receivingBecause, { store: storeName }),
+    `${s.unsubscribe}: ${unsubscribeHref}`,
+    postal,
+  ];
+  return { subject, html, text: `${lines.join("\n")}\n` };
+}

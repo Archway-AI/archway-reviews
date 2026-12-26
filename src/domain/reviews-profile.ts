@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
+import { parseEmailTemplate, type EmailTemplateConfig } from "./email-template.ts";
+import { parseSmsSettings, type SmsRequestSettings } from "./sms-settings.ts";
+import { parseWidgetTheme, type WidgetThemeConfig } from "./widget-theme.ts";
 import { ReviewError } from "./errors.ts";
 import { assertSafeJsonStructure, MAX_JSON_DEPTH } from "./json-structure.ts";
+import { isLocale, SUPPORTED_LOCALES, type Locale } from "./locales.ts";
 import {
   DEFAULT_PUBLISH_POLICY,
   findForbiddenSignals,
@@ -68,6 +72,10 @@ export interface RequestPolicyConfig {
   readonly senderDomain: string | null;
   readonly postalAddress: string | null;
   readonly senderAdapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event" | "campaigns";
+  /** Branded request email. Absent means `DEFAULT_EMAIL_TEMPLATE`, so older profiles are unchanged. */
+  readonly emailTemplate?: EmailTemplateConfig;
+  /** SMS requests. Absent means off (`DEFAULT_SMS_SETTINGS`), so older profiles are unchanged. */
+  readonly sms?: SmsRequestSettings;
 }
 
 export interface WidgetsConfig {
@@ -78,6 +86,15 @@ export interface WidgetsConfig {
   readonly richSnippetsProductJsonLd: boolean;
   readonly richSnippetsStoreReviewsJsonLd: false;
   readonly metafieldSyncEnabled: boolean;
+  /** Storefront widget look. Absent means `DEFAULT_WIDGET_THEME`, so older profiles are unchanged. */
+  readonly theme?: WidgetThemeConfig;
+  /**
+   * Show shoppers cached AI translations of reviews in their language, and translate missing ones
+   * in the background. Absent means off, so older profiles are unchanged.
+   */
+  readonly autoTranslate?: boolean;
+  /** Storefront, hosted-form and email locale when the shopper's language is unknown. Absent means "en". */
+  readonly defaultLocale?: Locale;
 }
 
 export interface RatingBannerBlockSpec {
@@ -585,9 +602,18 @@ export function parseRequestPolicy(
 ): RequestPolicyConfig {
   if (raw === undefined) return base;
   if (!isRecord(raw)) failInvalid(["requestPolicy must be an object"]);
-  // Merchant contact details and product identifiers are literals, never eligibility rules.
+  // Merchant contact details, product identifiers and email copy are literals, never eligibility
+  // rules. Email copy has its own lint against rating-gated wording (`emailCopyProblem`).
   const forbidden = findForbiddenSignals(
-    { ...raw, senderName: null, senderDomain: null, postalAddress: null, excludedProductIds: null },
+    {
+      ...raw,
+      senderName: null,
+      senderDomain: null,
+      postalAddress: null,
+      excludedProductIds: null,
+      emailTemplate: null,
+      sms: null,
+    },
     "requestPolicy",
   );
   if (forbidden.length > 0) {
@@ -611,6 +637,8 @@ export function parseRequestPolicy(
       "senderDomain",
       "postalAddress",
       "senderAdapter",
+      "emailTemplate",
+      "sms",
     ],
     "requestPolicy.",
     issues,
@@ -720,6 +748,14 @@ export function parseRequestPolicy(
     );
   }
 
+  const emailTemplate = parseEmailTemplate(
+    raw.emailTemplate,
+    base.emailTemplate,
+    "requestPolicy.emailTemplate",
+    issues,
+  );
+  const sms = parseSmsSettings(raw.sms, base.sms, "requestPolicy.sms", issues);
+
   if (enabled === true) {
     if (!postalAddress || postalAddress.trim().length < 5) {
       issues.push("requestPolicy.postalAddress is required before enabling review requests");
@@ -746,6 +782,8 @@ export function parseRequestPolicy(
     senderDomain,
     postalAddress,
     senderAdapter: senderAdapter as RequestPolicyConfig["senderAdapter"],
+    ...(emailTemplate ? { emailTemplate } : {}),
+    ...(sms ? { sms } : {}),
   };
 }
 
@@ -765,6 +803,9 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
       "richSnippetsProductJsonLd",
       "richSnippetsStoreReviewsJsonLd",
       "metafieldSyncEnabled",
+      "theme",
+      "autoTranslate",
+      "defaultLocale",
     ],
     "widgets.",
     issues,
@@ -805,6 +846,15 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
   if (typeof metafieldSyncEnabled !== "boolean") {
     issues.push("widgets.metafieldSyncEnabled must be boolean");
   }
+  const theme = parseWidgetTheme(raw.theme, base.theme, "widgets.theme", issues);
+  const autoTranslate = raw.autoTranslate === undefined ? base.autoTranslate : raw.autoTranslate;
+  if (autoTranslate !== undefined && typeof autoTranslate !== "boolean") {
+    issues.push("widgets.autoTranslate must be boolean");
+  }
+  const defaultLocale = raw.defaultLocale === undefined ? base.defaultLocale : raw.defaultLocale;
+  if (defaultLocale !== undefined && !isLocale(defaultLocale)) {
+    issues.push(`widgets.defaultLocale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
+  }
   return {
     defaultSort: "most_recent",
     pageSize,
@@ -813,6 +863,9 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
     richSnippetsProductJsonLd: Boolean(richSnippetsProductJsonLd),
     richSnippetsStoreReviewsJsonLd: false,
     metafieldSyncEnabled: Boolean(metafieldSyncEnabled),
+    ...(theme ? { theme } : {}),
+    ...(typeof autoTranslate === "boolean" ? { autoTranslate } : {}),
+    ...(isLocale(defaultLocale) ? { defaultLocale } : {}),
   };
 }
 

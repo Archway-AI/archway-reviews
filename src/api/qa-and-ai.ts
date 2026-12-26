@@ -5,6 +5,13 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
+import {
+  isTranslationBusy,
+  TRANSLATION_BUSY_RETRY_AFTER_SEC,
+  type TranslationOutcome,
+  type TranslationService,
+} from "../service/translation.ts";
+import { localeFromTag } from "../domain/locales.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   decodePathSegment,
@@ -48,6 +55,8 @@ interface AdminQaAndAiHandlerDeps {
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly summarizeProvider?: SummarizeProvider;
   readonly draftProvider?: DraftProvider;
+  /** Present only when an AI provider is configured; the translate route is a 404 otherwise. */
+  readonly translations?: Pick<TranslationService, "translateReview">;
   readonly getEntitlements?: GetEntitlements;
 }
 
@@ -100,7 +109,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const match =
-      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai)\/?$/.exec(
+      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics)\/?$/.exec(
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
@@ -184,6 +193,15 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
           return summary ? publicCacheJson(summary, productId) : notFound();
         }
+        case "topics": {
+          if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
+            return notFound();
+          }
+          return publicCacheJson(
+            { topics: await qaAndAi.getProductTopics(tenant.id, productId) },
+            productId,
+          );
+        }
         default:
           return notFound();
       }
@@ -262,6 +280,45 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       }
     }
 
+    const answerMatch = /^\/v1\/admin\/qa\/answers\/([^/]+)$/.exec(pathname);
+    if (answerMatch) {
+      if (request.method !== "PATCH") return notFound();
+      const answerId = decodePathSegment(answerMatch[1] ?? "");
+      if (!answerId || !isUuid(answerId)) return notFound();
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        const { tenantId, actor } = auth;
+        if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+        const input = await readJsonBody(request);
+        if (!input) throw new ReviewError("invalid_command");
+        if (Object.keys(input).some((key) => key !== "body" && key !== "state")) {
+          throw new ReviewError("unknown_field");
+        }
+        if (
+          (input.body !== undefined && typeof input.body !== "string") ||
+          (input.state !== undefined && input.state !== "published" && input.state !== "hidden")
+        ) {
+          throw new ReviewError("invalid_command");
+        }
+        return jsonResponse(
+          200,
+          await qaAndAi.updateAnswer(
+            tenantId,
+            answerId,
+            {
+              ...(input.body !== undefined ? { body: input.body } : {}),
+              ...(input.state !== undefined ? { state: input.state } : {}),
+            },
+            actor,
+          ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
     const match =
       /^\/v1\/admin\/(qa\/questions|reviews|ai\/products|ai\/reviews)\/([^/]+)\/([^/]+)$/.exec(
         pathname,
@@ -333,6 +390,46 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             200,
             await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor),
           );
+        case "POST ai/reviews/translate": {
+          if (!deps.translations) return notFound();
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const targetLang = localeFromTag((await readJsonBody(request))?.targetLang);
+          if (!targetLang) throw new ReviewError("invalid_command", { field: "targetLang" });
+          let outcome: TranslationOutcome;
+          try {
+            outcome = await deps.translations.translateReview(tenantId, id, targetLang, actor);
+          } catch (error) {
+            if (!isTranslationBusy(error)) throw error;
+            const busy = jsonResponse(503, { error: "ai_unavailable" });
+            busy.headers.set("retry-after", String(TRANSLATION_BUSY_RETRY_AFTER_SEC));
+            return busy;
+          }
+          if (outcome.status === "same_language") {
+            return jsonResponse(200, {
+              reviewId: id,
+              targetLang,
+              status: "same_language",
+              sourceLang: outcome.sourceLang,
+            });
+          }
+          const t = outcome.translation;
+          return jsonResponse(200, {
+            reviewId: id,
+            targetLang,
+            status: "translated",
+            cached: outcome.cached,
+            translation: {
+              revision: t.revision,
+              isTranslated: true,
+              translatedFrom: t.sourceLang,
+              translatedTo: t.targetLang,
+              title: t.title,
+              body: t.body,
+              provider: t.provider,
+              createdAt: t.createdAt.toISOString(),
+            },
+          });
+        }
         default:
           return notFound();
       }

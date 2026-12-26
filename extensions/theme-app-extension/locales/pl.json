@@ -1,0 +1,87 @@
+{
+  "reviews": {
+    "heading": "Opinie klientów",
+    "count": {
+      "one": "{{ count }} opinia",
+      "few": "{{ count }} opinie",
+      "many": "{{ count }} opinii",
+      "other": "{{ count }} opinii"
+    },
+    "average": "{{ average }} na 5",
+    "empty": "Brak opinii.",
+    "stars_label": "{{ rating }} na 5 gwiazdek",
+    "anonymous": "Anonim",
+    "verified_buyer": "Zweryfikowany kupujący",
+    "incentivized": "Opinia w zamian za korzyść",
+    "video": "Wideo",
+    "photo_alt": "Zdjęcie z opinii klienta",
+    "histogram": {
+      "heading": "Rozkład ocen",
+      "stars": {
+        "one": "{{ count }} gwiazdka",
+        "few": "{{ count }} gwiazdki",
+        "many": "{{ count }} gwiazdek",
+        "other": "{{ count }} gwiazdki"
+      }
+    },
+    "ai_summary": {
+      "heading": "Podsumowanie opinii wygenerowane przez AI",
+      "basis": {
+        "one": "{{ count }} opinia · {{ low }}–{{ high }}★",
+        "few": "{{ count }} opinie · {{ low }}–{{ high }}★",
+        "many": "{{ count }} opinii · {{ low }}–{{ high }}★",
+        "other": "{{ count }} opinii · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Pozytywne motywy",
+      "critical_themes": "Krytyczne motywy",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Cechy kupujących",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Pytania i odpowiedzi",
+      "merchant": "Sprzedawca"
+    },
+    "translation": {
+      "translated_from": "Przetłumaczono (język oryginału: {{ language }})",
+      "view_original": "Pokaż oryginał",
+      "machine_translated": "Przetłumaczone automatycznie przez AI"
+    }
+  },
+  "design_mode": {
+    "reviews": "Podgląd opinii Archway. Ten produkt nie ma jeszcze opinii. Opinie będą wyświetlane tutaj w Twoim działającym sklepie.",
+    "star_rating": "Podgląd oceny gwiazdkowej Archway. Pojawi się w Twoim działającym sklepie, gdy ten produkt otrzyma opinie.",
+    "reviews_carousel": "Podgląd karuzeli opinii Archway. Pojawi się w Twoim działającym sklepie, gdy ustawisz klucz publiczny i pojawią się opinie.",
+    "ugc_gallery": "Podgląd galerii zdjęć Archway. Pojawi się w Twoim działającym sklepie, gdy ustawisz klucz publiczny, a opinie będą zawierać zdjęcia.",
+    "all_reviews": "Podgląd sekcji wszystkich opinii Archway. Pojawi się w Twoim działającym sklepie, gdy ustawisz klucz publiczny.",
+    "floating_tab": "Podgląd pływającej zakładki opinii Archway. W Twoim działającym sklepie zakładka zadokuje się przy krawędzi strony, gdy ustawisz klucz publiczny."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} na {{ scale }} gwiazdek",
+    "no_reviews": "Brak opinii"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Opinie",
+      "questions": "Pytania i odpowiedzi",
+      "write_review": "Napisz opinię",
+      "ask_question": "Zadaj pytanie",
+      "verified_buyer": "Zweryfikowany kupujący",
+      "helpful": "Pomocne?",
+      "report": "Zgłoś",
+      "show_original": "Pokaż oryginał",
+      "translate": "Pokaż tłumaczenie",
+      "ai_topics": "Tematy zaproponowane przez AI:",
+      "ai_summary": "Podsumowanie opinii wygenerowane przez AI",
+      "show_more": "Pokaż więcej opinii",
+      "search_placeholder": "Szukaj w opiniach",
+      "with_media": "Ze zdjęciami i wideo",
+      "verified_only": "Zweryfikowani kupujący",
+      "free_product": "Opinia w zamian za korzyść",
+      "store_response": "Odpowiedź sklepu",
+      "no_reviews": "Brak opinii"
+    }
+  }
+}

@@ -14,6 +14,7 @@ export interface ReviewRow {
   readonly currentRevision: number;
   readonly publishedRevision: number | null;
   readonly publishedRating?: number | null;
+  readonly heldBackAs?: HeldBackAs | null;
   readonly submittedAt: Date;
   readonly verified?: boolean;
 }
@@ -21,6 +22,7 @@ export interface ReviewRow {
 const REVIEW_COLUMNS = `id, tenant_id as "tenantId", subject_kind as "subjectKind",
   product_id as "productId", state, current_revision as "currentRevision",
   published_revision as "publishedRevision", published_rating as "publishedRating",
+  held_back_as as "heldBackAs",
   submitted_at as "submittedAt",
   (app_verification_status = 'verified_buyer') as verified`;
 
@@ -285,7 +287,8 @@ export async function flagIsCited(
   const { rowCount } = await db.query(
     `select 1 from decision d where d.review_id = $1 and d.evidence->>'kind' = 'flag'
        and d.evidence->>'flagId' = $2
-       and not exists (select 1 from decision r where r.reverts_decision_id = d.id)`,
+       and not exists (select 1 from decision r where r.tenant_id = d.tenant_id
+         and r.review_id = d.review_id and r.reverts_decision_id = d.id)`,
     [reviewId, flagId],
   );
   return (rowCount ?? 0) > 0;

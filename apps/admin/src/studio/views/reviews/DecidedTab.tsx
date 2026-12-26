@@ -1,5 +1,4 @@
 import { Badge, Button, SelectField } from "@archwayai/ui";
-import { BadgeCheck, CornerDownRight } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type AdminDecidedReview,
@@ -9,20 +8,21 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
-import { useMetaWrites, useResource, useStudio } from "../../runtime.tsx";
+import { useMetaWrites, useResource, useSetupCounts, useStudio } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
   Field,
   inputClass,
+  Kpi,
   RatingStars,
   ResourceView,
   SectionCard,
   useStoreTime,
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
-import { SOURCE_LABELS } from "./sources.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
+import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
@@ -44,7 +44,7 @@ export interface DecidedFilters {
 }
 
 export const INITIAL_DECIDED_FILTERS: DecidedFilters = {
-  state: "published",
+  state: "all",
   rating: "all",
   subject: "all",
   reply: "all",
@@ -72,29 +72,18 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
 export const decidedReviewsKey = (filters: DecidedFilters): string =>
   `listDecidedReviews:${JSON.stringify(decidedOptions(filters))}`;
 
-const STATE_LABELS: Readonly<Record<AdminDecidedState, string>> = {
-  published: "Published",
-  rejected: "Rejected",
-  unpublished: "Unpublished",
-};
-const STATE_TONES = { published: "ok", rejected: "err", unpublished: "warn" } as const;
+export type DecidedView = "cards" | "table";
 
-const STATE_FILTERS = [
-  { id: "published", label: "Published" },
-  { id: "rejected", label: "Rejected" },
-  { id: "unpublished", label: "Unpublished" },
-  { id: "all", label: "All" },
-] as const satisfies readonly { id: DecidedFilters["state"]; label: string }[];
-
-const STATE_TITLES: Readonly<Record<DecidedFilters["state"], string>> = {
-  published: "Published reviews",
-  rejected: "Rejected reviews",
-  unpublished: "Reviews taken offline",
-  all: "Every review with a decision",
-};
+const STATUS_CHIPS: readonly { readonly value: DecidedFilters["state"]; readonly label: string }[] =
+  [
+    { value: "all", label: "All" },
+    { value: "published", label: "Published" },
+    { value: "unpublished", label: REVIEW_STATE_LABELS.unpublished },
+    { value: "rejected", label: "Rejected" },
+  ];
 
 const RATING_OPTIONS = [
-  { value: "all", label: "All" },
+  { value: "all", label: "All ratings" },
   ...[5, 4, 3, 2, 1].map((n) => ({ value: String(n), label: n === 1 ? "1 star" : `${n} stars` })),
 ];
 const SUBJECT_OPTIONS = [
@@ -108,99 +97,145 @@ const REPLY_OPTIONS = [
   { value: "with", label: "Replied" },
 ];
 
-const opensToReply = (item: AdminDecidedReviewPage["items"][number]): boolean =>
-  item.state === "published" && item.replyCount === 0;
+const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}…` : text);
+
+/** How many filters narrow the list. An unsubmitted search draft does not count. */
+export function activeFilterCount(filters: DecidedFilters): number {
+  return [
+    filters.state !== "all",
+    filters.rating !== "all",
+    filters.subject !== "all",
+    filters.reply !== "all",
+    filters.productId.trim() !== "",
+    filters.search.trim() !== "",
+  ].filter(Boolean).length;
+}
 
 export function DecidedList(props: {
   readonly items: readonly DecidedItem[];
   readonly formatTime: (at: Date | string | null | undefined) => string;
   readonly onOpen?: (item: DecidedItem) => void;
+  readonly onReply?: (item: DecidedItem) => void;
+  readonly view?: DecidedView;
 }) {
   if (props.items.length === 0)
     return <Empty title="No reviews match" description="Try a different filter or search." />;
+  if ((props.view ?? "cards") === "cards")
+    return (
+      <ul className="min-w-0 space-y-3" data-review-feed="">
+        {props.items.map((item) => (
+          <li key={canonicalId(item.id)} className="min-w-0">
+            <ReviewCard
+              item={item}
+              formatTime={props.formatTime}
+              onOpen={props.onOpen}
+              onReply={props.onReply}
+              interactive={Boolean(props.onOpen || props.onReply)}
+            />
+          </li>
+        ))}
+      </ul>
+    );
   return (
-    <ul className="@container min-w-0 divide-y divide-ds-line border-y border-ds-line">
-      {props.items.map((item) => (
-        <li
-          key={canonicalId(item.id)}
-          data-decided-row={item.id}
-          className={`grid min-w-0 gap-x-6 gap-y-3 py-4 text-sm @3xl:grid-cols-[14rem_minmax(0,1fr)_auto] @3xl:px-2 ${props.onOpen ? "cursor-pointer hover:bg-ds-subtle" : ""}`}
-          onClick={() => props.onOpen?.(item)}
-        >
-          <div className="min-w-0 space-y-0.5 text-xs text-ds-muted [overflow-wrap:anywhere]">
-            <p className="flex items-center gap-1 text-sm font-medium text-ds-foreground">
-              {item.authorDisplayName ?? "Anonymous"}
-              {item.verifiedBuyer ? (
-                <BadgeCheck
-                  role="img"
-                  aria-label="Verified buyer"
-                  className="size-4 shrink-0 text-ds-accent"
-                />
-              ) : null}
-            </p>
-            <p className="text-ds-foreground">
-              {item.productId ? productLabel(item.productId, item.productName) : "Whole store"}
-            </p>
-            {item.source && SOURCE_LABELS[item.source] ? <p>{SOURCE_LABELS[item.source]}</p> : null}
-          </div>
-          <div className="max-w-[70ch] min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
-            <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <RatingStars rating={item.rating} />
-              <span className="text-xs text-ds-muted tabular-nums">
-                {props.formatTime(item.submittedAt)}
-              </span>
-              {item.mediaCount > 0 ? (
-                <span className="text-xs text-ds-muted">
-                  {item.mediaCount} {item.mediaCount === 1 ? "picture" : "pictures"}
-                </span>
-              ) : null}
-            </p>
-            {visibleTitle(item.title, item.rating) ? (
-              <p className="font-medium text-ds-foreground">{item.title}</p>
-            ) : null}
-            <p className="line-clamp-6 whitespace-pre-line text-ds-foreground">{item.body}</p>
-            {item.latestReply ? (
-              <div className="flex gap-2 rounded-ds-md bg-ds-accent-soft px-3 py-2">
-                <CornerDownRight
-                  aria-hidden="true"
-                  className="mt-0.5 size-4 shrink-0 text-ds-accent"
-                />
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-medium text-ds-foreground">
-                    {item.latestReply.shownOnSite ? "Your reply" : "Your reply, not on your site"}
-                    <span className="font-normal text-ds-muted">
-                      {" · "}
-                      {props.formatTime(item.latestReply.createdAt)}
+    <>
+      <div className="hidden min-w-0 overflow-x-auto md:block">
+        <table className="w-full min-w-[40rem] text-left text-sm">
+          <thead className="text-xs text-ds-muted">
+            <tr>
+              <th className="py-2 pr-3 font-medium">Rating</th>
+              <th className="py-2 pr-3 font-medium">Review</th>
+              <th className="py-2 pr-3 font-medium">Author</th>
+              <th className="py-2 pr-3 font-medium">Product</th>
+              <th className="py-2 pr-3 font-medium">Status</th>
+              <th className="py-2 font-medium">Reviewed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.items.map((item) => {
+              const title = visibleTitle(item.title, item.rating);
+              return (
+                <tr
+                  key={canonicalId(item.id)}
+                  data-decided-row={item.id}
+                  className="cursor-pointer border-t border-ds-line align-top hover:bg-ds-subtle"
+                  onClick={() => props.onOpen?.(item)}
+                >
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <RatingStars rating={item.rating} />
+                      <span aria-hidden="true" className="text-xs font-semibold tabular-nums">
+                        {item.rating.toFixed(1)}
+                      </span>
                     </span>
-                  </p>
-                  <p className="line-clamp-4 whitespace-pre-line text-ds-foreground">
-                    {item.latestReply.body}
-                  </p>
-                </div>
-              </div>
-            ) : null}
-          </div>
-          <div className="flex items-start justify-between gap-3 @3xl:justify-end">
-            <Badge className="whitespace-nowrap" tone={STATE_TONES[item.state]}>
-              {STATE_LABELS[item.state]}
-            </Badge>
-            {props.onOpen ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  props.onOpen?.(item);
-                }}
+                  </td>
+                  <td className="min-w-0 py-2 pr-3 [overflow-wrap:anywhere]">
+                    <button
+                      type="button"
+                      className="text-left font-medium text-ds-foreground hover:underline"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onOpen?.(item);
+                      }}
+                    >
+                      {title ?? excerpt(item.body)}
+                    </button>
+                    {title ? <p className="text-xs text-ds-muted">{excerpt(item.body)}</p> : null}
+                  </td>
+                  <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
+                    {item.authorDisplayName ?? "Anonymous"}
+                  </td>
+                  <td
+                    title={item.productId ?? undefined}
+                    className="max-w-[13rem] py-2 pr-3 text-xs text-ds-muted [overflow-wrap:anywhere]"
+                  >
+                    {productLabel(item.productId, item.productName)}
+                  </td>
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
+                      {REVIEW_STATE_LABELS[item.state]}
+                    </Badge>
+                  </td>
+                  <td className="py-2 whitespace-nowrap text-xs text-ds-muted tabular-nums">
+                    {props.formatTime(item.submittedAt)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <ul className="min-w-0 space-y-3 md:hidden">
+        {props.items.map((item) => {
+          const title = visibleTitle(item.title, item.rating);
+          return (
+            <li key={canonicalId(item.id)} data-decided-card={item.id} className="min-w-0">
+              <button
+                type="button"
+                className="block w-full min-w-0 space-y-1.5 rounded-ds-md border border-ds-line bg-ds-card p-3 text-left"
+                onClick={() => props.onOpen?.(item)}
               >
-                {opensToReply(item) ? "Reply" : "Open"}
-              </Button>
-            ) : null}
-          </div>
-        </li>
-      ))}
-    </ul>
+                <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <RatingStars rating={item.rating} />
+                  <Badge tone={REVIEW_STATE_TONES[item.state]}>
+                    {REVIEW_STATE_LABELS[item.state]}
+                  </Badge>
+                </span>
+                <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                  {title ?? excerpt(item.body)}
+                </span>
+                <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
+                  {item.authorDisplayName ?? "Anonymous"} ·{" "}
+                  {productLabel(item.productId, item.productName)}
+                </span>
+                <span className="block text-xs text-ds-muted tabular-nums">
+                  {props.formatTime(item.submittedAt)}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }
 
@@ -241,6 +276,8 @@ export function PaginationBar(props: {
 interface DrawerSession {
   readonly item: DecidedItem;
   readonly session: number;
+  /** Opened from a card's Reply button: the drawer starts in the reply box. */
+  readonly toReply: boolean;
 }
 
 /** The outcome of reloading a drawer's review after it left the list page, for one refresh cycle. */
@@ -255,7 +292,7 @@ interface Revalidation {
 type StillDecided = AdminDecidedReview & { readonly state: AdminDecidedState };
 
 const isStillDecided = (review: AdminDecidedReview): review is StillDecided =>
-  Object.hasOwn(STATE_LABELS, review.state);
+  Object.hasOwn(REVIEW_STATE_LABELS, review.state);
 
 const isGone = (error: unknown): boolean =>
   error instanceof ReviewsAdminApiError &&
@@ -279,11 +316,63 @@ const fromReview = (item: DecidedItem, review: StillDecided): DecidedItem => ({
   replyCount: review.replyCount,
 });
 
+/** Store-wide numbers above the feed. Each shows "-" until its source loads. */
+function ReviewsSummary(props: {
+  readonly matching: number | null;
+  readonly filtered: boolean;
+  readonly matchingFailed: boolean;
+}) {
+  const { setTab } = useStudio();
+  const counts = useSetupCounts();
+  const pending = counts?.pendingModeration ?? null;
+  const questions = counts?.pendingQuestions ?? null;
+  return (
+    <div data-reviews-summary="" className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
+      <Kpi
+        label="Matching reviews"
+        value={props.matching}
+        caption={props.filtered ? "With your filters" : "Published, hidden, and rejected"}
+        unavailableLabel={props.matchingFailed ? "Couldn't load" : "Loading"}
+      />
+      <Kpi
+        label="Needs review"
+        value={pending}
+        caption={pending === 0 ? "All caught up" : "Waiting for your decision"}
+        action={
+          pending !== null && pending > 0 ? (
+            <Button size="sm" variant="secondary" onClick={() => setTab("queue")}>
+              Review now
+            </Button>
+          ) : null
+        }
+      />
+      <Kpi
+        label="Published"
+        value={counts?.publishedReviews ?? null}
+        caption="Live on your store"
+      />
+      <Kpi
+        label="Questions waiting"
+        value={questions}
+        caption="Customer Q&A"
+        action={
+          questions !== null && questions > 0 ? (
+            <Button size="sm" variant="secondary" onClick={() => setTab("qa")}>
+              Answer
+            </Button>
+          ) : null
+        }
+      />
+    </div>
+  );
+}
+
 export function DecidedTab() {
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [filters, setFilters] = useState<DecidedFilters>(INITIAL_DECIDED_FILTERS);
   const [searchDraft, setSearchDraft] = useState("");
+  const [view, setView] = useState<DecidedView>("cards");
   const [history, setHistory] = useState<readonly number[]>([]);
   const [selected, setSelected] = useState<DrawerSession | null>(null);
   const metaWrites = useMetaWrites();
@@ -308,8 +397,15 @@ export function DecidedTab() {
     setHistory([]);
     setFilters((all) => ({ ...all, ...patch, offset: 0 }));
   };
+  const clearFilters = () => {
+    setHistory([]);
+    setSearchDraft("");
+    setFilters(INITIAL_DECIDED_FILTERS);
+  };
+  const activeFilters = activeFilterCount(filters);
   const previousPage = () => goTo(history.at(-1) ?? 0, history.slice(0, -1));
-  const open = (item: DecidedItem) => setSelected({ item, session: ++drawerSessionRef.current });
+  const open = (item: DecidedItem, toReply = false) =>
+    setSelected({ item, session: ++drawerSessionRef.current, toReply });
   const listPage = resource.status === "ready" ? resource.data : null;
   const listed = selected && listPage?.items.find((item) => sameId(item.id, selected.item.id));
   const unlisted = selected !== null && listPage !== null && listed === undefined ? selected : null;
@@ -324,7 +420,7 @@ export function DecidedTab() {
       setRevalidation({ page: listPage, session: unlistedSession, attempt, review });
     const gone = () => {
       setSelected((cur) => (cur?.session === unlistedSession ? null : cur));
-      notify({ tone: "warn", title: "This review is no longer in this list." });
+      notify({ tone: "warn", title: "This review is no longer in All reviews." });
     };
     client.getDecidedReview(unlistedId).then(
       (review) => {
@@ -364,151 +460,195 @@ export function DecidedTab() {
   const session = selected?.session;
 
   return (
-    <SectionCard
-      title={STATE_TITLES[filters.state]}
-      badge={
-        resource.status === "ready" ? (
-          <Badge className="whitespace-nowrap tabular-nums">
-            {resource.data.total.toLocaleString("en-US")}{" "}
-            {resource.data.total === 1 ? "review" : "reviews"}
-          </Badge>
-        ) : null
-      }
-      description="Newest first. Open a review to answer it or to change your decision."
-    >
-      <div role="group" aria-label="Status" className="flex min-w-0 flex-wrap gap-2">
-        {STATE_FILTERS.map((option) => (
-          <Button
-            key={option.id}
-            size="sm"
-            variant={filters.state === option.id ? "primary" : "secondary"}
-            aria-pressed={filters.state === option.id}
-            data-decided-state={option.id}
-            onClick={() => change({ state: option.id })}
-          >
-            {option.label}
-          </Button>
-        ))}
-      </div>
-      <form
-        className="@container min-w-0"
-        onSubmit={(event) => {
-          event.preventDefault();
-          change({ search: searchDraft });
-        }}
+    <>
+      <ReviewsSummary
+        matching={listPage?.total ?? null}
+        filtered={activeFilters > 0}
+        matchingFailed={resource.status === "error"}
+      />
+      <SectionCard
+        title="All reviews"
+        description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
-        <div className="grid min-w-0 grid-cols-2 gap-3 @lg:grid-cols-3 @4xl:grid-cols-[7rem_8rem_9rem_minmax(0,1fr)_minmax(0,1fr)] @7xl:grid-cols-[7rem_8rem_9rem_minmax(0,32rem)_minmax(0,32rem)]">
-          <Field label="Rating">
-            {(id) => (
-              <SelectField
-                id={id}
-                options={RATING_OPTIONS}
-                value={String(filters.rating)}
-                onValueChange={(value) =>
-                  change({ rating: value === "all" ? "all" : (Number(value) as 1 | 2 | 3 | 4 | 5) })
-                }
-              />
-            )}
-          </Field>
-          <Field label="About">
-            {(id) => (
-              <SelectField
-                id={id}
-                options={SUBJECT_OPTIONS}
-                value={filters.subject}
-                onValueChange={(value) => change({ subject: value as DecidedFilters["subject"] })}
-              />
-            )}
-          </Field>
-          <Field label="Reply">
-            {(id) => (
-              <SelectField
-                id={id}
-                options={REPLY_OPTIONS}
-                value={filters.reply}
-                onValueChange={(value) => change({ reply: value as DecidedFilters["reply"] })}
-              />
-            )}
-          </Field>
-          <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
-            <Field label="Product">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="Status" className="flex min-w-0 flex-wrap gap-1.5">
+            {STATUS_CHIPS.map((chip) => (
+              <Button
+                key={chip.value}
+                size="sm"
+                variant={filters.state === chip.value ? "primary" : "secondary"}
+                aria-pressed={filters.state === chip.value}
+                data-status-chip={chip.value}
+                onClick={() => change({ state: chip.value })}
+              >
+                {chip.label}
+              </Button>
+            ))}
+          </div>
+          <div role="group" aria-label="Layout" className="flex gap-1.5">
+            {(
+              [
+                { value: "cards", label: "Cards" },
+                { value: "table", label: "Compact table" },
+              ] as const
+            ).map((option) => (
+              <Button
+                key={option.value}
+                size="sm"
+                variant={view === option.value ? "primary" : "ghost"}
+                aria-pressed={view === option.value}
+                data-view-toggle={option.value}
+                onClick={() => setView(option.value)}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <form
+          className="@container min-w-0"
+          onSubmit={(event) => {
+            event.preventDefault();
+            change({ search: searchDraft });
+          }}
+        >
+          <div className="grid min-w-0 grid-cols-2 gap-3 @lg:grid-cols-3 @4xl:grid-cols-[8rem_8rem_9rem_minmax(0,1fr)_minmax(0,1.25fr)] @7xl:grid-cols-[8rem_8rem_9rem_minmax(0,28rem)_minmax(0,32rem)]">
+            <Field label="Rating">
               {(id) => (
-                <ProductPicker
+                <SelectField
                   id={id}
-                  value={
-                    filters.productId === ""
-                      ? null
-                      : { id: filters.productId, name: filters.productName }
-                  }
-                  pageReviews={listPage?.items ?? []}
-                  onChange={(product) =>
-                    change({ productId: product?.id ?? "", productName: product?.name ?? null })
+                  options={RATING_OPTIONS}
+                  value={String(filters.rating)}
+                  onValueChange={(value) =>
+                    change({
+                      rating: value === "all" ? "all" : (Number(value) as 1 | 2 | 3 | 4 | 5),
+                    })
                   }
                 />
               )}
             </Field>
-          </div>
-          <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
-            <Field label="Search">
+            <Field label="About">
               {(id) => (
-                <div className="flex min-w-0 gap-2">
-                  <input
-                    id={id}
-                    className={inputClass}
-                    maxLength={120}
-                    placeholder="Words in the review"
-                    value={searchDraft}
-                    onChange={(event) => setSearchDraft(event.target.value)}
-                  />
-                  <Button type="submit" size="md" variant="secondary">
-                    Search
-                  </Button>
-                </div>
+                <SelectField
+                  id={id}
+                  options={SUBJECT_OPTIONS}
+                  value={filters.subject}
+                  onValueChange={(value) => change({ subject: value as DecidedFilters["subject"] })}
+                />
               )}
             </Field>
+            <Field label="Reply">
+              {(id) => (
+                <SelectField
+                  id={id}
+                  options={REPLY_OPTIONS}
+                  value={filters.reply}
+                  onValueChange={(value) => change({ reply: value as DecidedFilters["reply"] })}
+                />
+              )}
+            </Field>
+            <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
+              <Field label="Product">
+                {(id) => (
+                  <ProductPicker
+                    id={id}
+                    value={
+                      filters.productId === ""
+                        ? null
+                        : { id: filters.productId, name: filters.productName }
+                    }
+                    pageReviews={listPage?.items ?? []}
+                    onChange={(product) =>
+                      change({ productId: product?.id ?? "", productName: product?.name ?? null })
+                    }
+                  />
+                )}
+              </Field>
+            </div>
+            <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
+              <Field label="Search">
+                {(id) => (
+                  <div className="flex min-w-0 gap-2">
+                    <input
+                      id={id}
+                      className={inputClass}
+                      maxLength={120}
+                      placeholder="Search reviews, titles, or authors..."
+                      value={searchDraft}
+                      onChange={(event) => setSearchDraft(event.target.value)}
+                    />
+                    <Button type="submit" size="md" variant="secondary">
+                      Search
+                    </Button>
+                  </div>
+                )}
+              </Field>
+            </div>
           </div>
-        </div>
-      </form>
+        </form>
+        {activeFilters > 0 ? (
+          <div
+            data-active-filters={activeFilters}
+            className="flex min-w-0 flex-wrap items-center gap-2"
+          >
+            <span className="text-sm text-ds-muted tabular-nums">
+              {activeFilters} {activeFilters === 1 ? "filter" : "filters"} on
+            </span>
+            <Button size="sm" variant="ghost" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          </div>
+        ) : null}
 
-      <ResourceView resource={resource} label="reviews">
-        {(page) => (
-          <div className="min-w-0 space-y-3">
-            <DecidedList items={page.items} formatTime={formatTime} onOpen={open} />
-            <PaginationBar
-              page={{
-                total: page.total,
-                offset: page.offset,
-                limit: page.limit,
-                count: page.items.length,
-              }}
-              onPrevious={previousPage}
-              onNext={() => goTo(page.offset + Math.max(1, page.limit), [...history, page.offset])}
-            />
-          </div>
-        )}
-      </ResourceView>
-      {resource.status === "error" ? (
-        <OffsetRecovery
-          offset={filters.offset}
-          onPrevious={previousPage}
-          onFirstPage={() => goTo(0, [])}
+        <ResourceView resource={resource} label="reviews">
+          {(page) => (
+            <div className="min-w-0 space-y-3">
+              <DecidedList
+                items={page.items}
+                formatTime={formatTime}
+                view={view}
+                onOpen={(item) => open(item)}
+                onReply={(item) => open(item, true)}
+              />
+              <PaginationBar
+                page={{
+                  total: page.total,
+                  offset: page.offset,
+                  limit: page.limit,
+                  count: page.items.length,
+                }}
+                onPrevious={previousPage}
+                onNext={() =>
+                  goTo(page.offset + Math.max(1, page.limit), [...history, page.offset])
+                }
+              />
+            </div>
+          )}
+        </ResourceView>
+        {resource.status === "error" ? (
+          <OffsetRecovery
+            offset={filters.offset}
+            onPrevious={previousPage}
+            onFirstPage={() => goTo(0, [])}
+          />
+        ) : null}
+        <ReviewDrawer
+          item={current}
+          hold={hold}
+          metadataHold={
+            unlisted !== null || resource.status !== "ready" || resource.stale
+              ? "unavailable"
+              : resource.refreshing || metaBusy
+                ? "refreshing"
+                : null
+          }
+          listFetchGen={listFetchGen}
+          onMetaWriteStart={metaWrites.start}
+          onMetaWriteEnd={metaWrites.end}
+          startInReply={selected?.toReply === true}
+          onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />
-      ) : null}
-      <ReviewDrawer
-        item={current}
-        hold={hold}
-        metadataHold={
-          unlisted !== null || resource.status !== "ready" || resource.stale
-            ? "unavailable"
-            : resource.refreshing || metaBusy
-              ? "refreshing"
-              : null
-        }
-        listFetchGen={listFetchGen}
-        onMetaWriteStart={metaWrites.start}
-        onMetaWriteEnd={metaWrites.end}
-        onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
-      />
-    </SectionCard>
+      </SectionCard>
+    </>
   );
 }

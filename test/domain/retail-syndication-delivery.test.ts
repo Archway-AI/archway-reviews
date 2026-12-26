@@ -67,13 +67,15 @@ describe("validateSyndicationTargetInput", () => {
         credential: "tok_abc",
         enabled: true,
         expectedUpdatedAt: null,
+        sftp: null,
       },
     });
   });
 
-  it("covers every partner and transport", () => {
+  // sftp_direct takes host fields instead of an endpoint URL: test/domain/w2d-sftp-target-input.test.ts.
+  it("covers every partner and URL transport", () => {
     for (const partner of RETAIL_SYNDICATION_PARTNERS) {
-      for (const transport of SYNDICATION_TRANSPORTS) {
+      for (const transport of SYNDICATION_TRANSPORTS.filter((t) => t !== "sftp_direct")) {
         expect(validateSyndicationTargetInput(target({ partner, transport })).ok).toBe(true);
       }
     }

@@ -38,6 +38,7 @@ import type {
 } from "../../../../../src/service/retail-syndication-delivery.ts";
 import {
   type AdminImportFormat,
+  type AdminSyndicationAnalytics,
   type AdminSyndicationTargetInput,
   type AdminProductGroupShare,
   type FeedTokenRotation,
@@ -45,6 +46,7 @@ import {
 } from "../../client.ts";
 import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import {
   CopyField,
   Empty,
@@ -77,6 +79,7 @@ export const CATALOG_RESOURCE_KEYS = {
   syndicationTargets: "listSyndicationTargets",
   syndicationDeliveries: "listSyndicationDeliveries",
   gsrEligibility: "getGsrEligibility",
+  syndicationAnalytics: "getSyndicationAnalytics",
 } as const;
 
 /** XML goes up in one piece, a CSV in parts. */
@@ -110,6 +113,7 @@ const TRANSPORT_OPTIONS = [
   { value: "https_push", label: "Secure web push (HTTPS)" },
   { value: "signed_put", label: "Signed upload" },
   { value: "sftp_manifest", label: "File drop (SFTP manifest)" },
+  { value: "sftp_direct", label: "SFTP direct (pinned host key)" },
 ] as const satisfies readonly { value: SyndicationTransport; label: string }[];
 
 const SCOPE_OPTIONS = [
@@ -1460,7 +1464,16 @@ export type TargetFormState = {
   enabled: boolean;
   authHeaderName: string;
   partnerAccountId: string;
+  /** A header credential, or for `sftp_direct` the private key text. */
   credential: string;
+  /** `sftp_direct` only. The port is text so a half-typed number is not lost. */
+  sftpHost?: string;
+  sftpPort?: string;
+  sftpUsername?: string;
+  sftpRemotePath?: string;
+  /** One OpenSSH line: `<type> <base64>`. The saved key is never shown, so an edit asks again. */
+  sftpHostPublicKey?: string;
+  sftpHostKeySha256?: string;
   /** ISO `updatedAt` of the target being edited. Sent back so a concurrent change answers 409. */
   expectedUpdatedAt?: string;
 };
@@ -1479,21 +1492,58 @@ const EMPTY_TARGET_FORM: TargetFormState = {
 
 /** The saved endpoint is shown redacted, so it is never part of the request. */
 export function buildTargetInput(form: TargetFormState): AdminSyndicationTargetInput {
+  const isSftp = form.transport === "sftp_direct";
   const endpointUrl = form.endpointUrl.trim();
+  const port = (form.sftpPort ?? "").trim();
+  const host = (form.sftpHost ?? "").trim();
+  const username = (form.sftpUsername ?? "").trim();
+  const remotePath = (form.sftpRemotePath ?? "").trim();
+  const hostKeySha256 = (form.sftpHostKeySha256 ?? "").trim();
+  const hostPublicKey = (form.sftpHostPublicKey ?? "").trim();
   return {
     partner: form.partner,
     channel: form.channel,
     transport: form.transport,
-    ...(endpointUrl ? { endpointUrl } : {}),
+    // An SFTP target has no URL or header; the server builds its display URL.
+    ...(!isSftp && endpointUrl ? { endpointUrl } : {}),
     enabled: form.enabled,
-    ...(form.authHeaderName.trim() ? { authHeaderName: form.authHeaderName.trim() } : {}),
+    ...(!isSftp && form.authHeaderName.trim()
+      ? { authHeaderName: form.authHeaderName.trim() }
+      : {}),
     ...(form.partnerAccountId.trim() ? { partnerAccountId: form.partnerAccountId.trim() } : {}),
     ...(form.credential ? { credential: form.credential } : {}),
+    ...(isSftp
+      ? {
+          ...(host ? { sftpHost: host } : {}),
+          ...(port ? { sftpPort: Number(port) } : {}),
+          ...(username ? { sftpUsername: username } : {}),
+          ...(remotePath ? { sftpRemotePath: remotePath } : {}),
+          ...(hostKeySha256 ? { sftpHostKeySha256: hostKeySha256 } : {}),
+          ...(hostPublicKey ? { sftpHostPublicKey: hostPublicKey } : {}),
+        }
+      : {}),
     // An edit is versioned. A new target must never overwrite a partner that already has one.
     ...(form.expectedUpdatedAt
       ? { expectedUpdatedAt: form.expectedUpdatedAt }
       : { createOnly: true }),
   };
+}
+
+const isBlank = (value: string | undefined) => !value || value.trim() === "";
+
+/** The first thing missing from an SFTP form, or `null`. Everything but the port is required. */
+export function validateSftpForm(form: TargetFormState, editing: boolean): string | null {
+  if (form.transport !== "sftp_direct") return null;
+  const missing = isBlank;
+  if (missing(form.sftpHost)) return "Enter the SFTP host.";
+  if (missing(form.sftpUsername)) return "Enter the SFTP username.";
+  if (missing(form.sftpRemotePath)) return "Enter the remote folder, starting with /.";
+  if (missing(form.sftpHostPublicKey)) return "Paste the host's public key line.";
+  if (missing(form.sftpHostKeySha256)) return "Enter the host key fingerprint (SHA256:…).";
+  const port = (form.sftpPort ?? "").trim();
+  if (port && !/^\d{1,5}$/.test(port)) return "The port must be a number from 1 to 65535.";
+  if (!editing && form.credential.trim() === "") return "Paste the private key.";
+  return null;
 }
 
 /** The Add form offers only partners with no target yet; existing ones go through Edit. */
@@ -1515,6 +1565,16 @@ export function targetFormFor(target: SyndicationTargetView): TargetFormState {
     authHeaderName: target.authHeaderName,
     partnerAccountId: target.partnerAccountId ?? "",
     credential: "",
+    ...(target.sftp
+      ? {
+          sftpHost: target.sftp.host,
+          sftpPort: String(target.sftp.port),
+          sftpUsername: target.sftp.username,
+          sftpRemotePath: target.sftp.remotePath,
+          sftpHostKeySha256: target.sftp.hostKeySha256,
+          sftpHostPublicKey: "",
+        }
+      : {}),
     expectedUpdatedAt: new Date(target.updatedAt).toISOString(),
   };
 }
@@ -1687,10 +1747,23 @@ export function TargetForm(props: {
   );
   const set = <K extends keyof TargetFormState>(key: K, value: TargetFormState[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
+  const isSftp = form.transport === "sftp_direct";
   const keepsSavedEndpoint = props.editing && form.endpointUrl.trim() === "";
   const validateEndpoint = () =>
-    keepsSavedEndpoint ? null : validateEndpointUrl(form.endpointUrl);
+    isSftp
+      ? validateSftpForm(form, props.editing)
+      : keepsSavedEndpoint
+        ? null
+        : validateEndpointUrl(form.endpointUrl);
   const endpointError = touched ? validateEndpoint() : null;
+  const sftpText = (
+    key: "sftpHost" | "sftpPort" | "sftpUsername" | "sftpRemotePath" | "sftpHostKeySha256",
+  ) => ({
+    value: form[key] ?? "",
+    onChange: (event: { currentTarget: { value: string } }) => set(key, event.currentTarget.value),
+    disabled: pending,
+    className: inputClass,
+  });
   const blocked = props.blockedPartner === form.partner;
   const pending = save.pending || props.locked === true;
   return (
@@ -1738,27 +1811,77 @@ export function TargetForm(props: {
           />
         )}
       </Field>
-      <Field
-        label={props.editing ? "New endpoint URL" : "Endpoint URL"}
-        hint={
-          props.editing
-            ? `Leave blank to keep the saved endpoint${form.savedEndpointUrl ? ` (${form.savedEndpointUrl})` : ""}. Must start with https://.`
-            : "Must start with https://."
-        }
-        error={endpointError}
-      >
-        {(id) => (
-          <input
-            id={id}
-            type="url"
-            inputMode="url"
-            value={form.endpointUrl}
-            onChange={(event) => set("endpointUrl", event.currentTarget.value)}
-            disabled={pending}
-            className={inputClass}
-          />
-        )}
-      </Field>
+      {isSftp ? (
+        <>
+          <Field label="SFTP host" hint="A public host name or address." error={endpointError}>
+            {(id) => <input id={id} {...sftpText("sftpHost")} />}
+          </Field>
+          <Field label="SFTP port" hint="Optional. Defaults to 22.">
+            {(id) => <input id={id} inputMode="numeric" {...sftpText("sftpPort")} />}
+          </Field>
+          <Field label="SFTP username">
+            {(id) => <input id={id} autoComplete="off" {...sftpText("sftpUsername")} />}
+          </Field>
+          <Field
+            label="Remote folder"
+            hint={
+              props.editing && form.savedEndpointUrl
+                ? `Saved: ${form.savedEndpointUrl}`
+                : "The folder the file is written into, such as /inbound/reviews."
+            }
+          >
+            {(id) => <input id={id} {...sftpText("sftpRemotePath")} />}
+          </Field>
+          <Field
+            label="Host public key"
+            hint={
+              props.editing
+                ? "Paste the host's key line again to save. Archway only trusts this key."
+                : "One line, such as ssh-ed25519 AAAA… Archway only trusts this key."
+            }
+          >
+            {(id) => (
+              <textarea
+                id={id}
+                rows={3}
+                spellCheck={false}
+                value={form.sftpHostPublicKey ?? ""}
+                onChange={(event) => set("sftpHostPublicKey", event.currentTarget.value)}
+                disabled={pending}
+                className={inputClass}
+              />
+            )}
+          </Field>
+          <Field
+            label="Host key fingerprint"
+            hint="SHA256:… from your partner. It must match the key."
+          >
+            {(id) => <input id={id} spellCheck={false} {...sftpText("sftpHostKeySha256")} />}
+          </Field>
+        </>
+      ) : (
+        <Field
+          label={props.editing ? "New endpoint URL" : "Endpoint URL"}
+          hint={
+            props.editing
+              ? `Leave blank to keep the saved endpoint${form.savedEndpointUrl ? ` (${form.savedEndpointUrl})` : ""}. Must start with https://.`
+              : "Must start with https://."
+          }
+          error={endpointError}
+        >
+          {(id) => (
+            <input
+              id={id}
+              type="url"
+              inputMode="url"
+              value={form.endpointUrl}
+              onChange={(event) => set("endpointUrl", event.currentTarget.value)}
+              disabled={pending}
+              className={inputClass}
+            />
+          )}
+        </Field>
+      )}
       <label className="flex min-w-0 items-center gap-2 text-sm sm:col-span-2">
         <input
           type="checkbox"
@@ -1779,40 +1902,66 @@ export function TargetForm(props: {
           />
         )}
       </Field>
-      <Field
-        label="Credential header name"
-        hint="Optional. Leave blank to use the standard Authorization header."
-      >
-        {(id) => (
-          <input
-            id={id}
-            value={form.authHeaderName}
-            onChange={(event) => set("authHeaderName", event.currentTarget.value)}
-            disabled={pending}
-            className={inputClass}
-          />
-        )}
-      </Field>
-      <Field
-        label="Credential"
-        hint={
-          props.editing
-            ? "Leave blank to keep the saved credential. It is never shown again."
-            : "Stored encrypted. It is never shown again."
-        }
-      >
-        {(id) => (
-          <input
-            id={id}
-            type="password"
-            autoComplete="off"
-            value={form.credential}
-            onChange={(event) => set("credential", event.currentTarget.value)}
-            disabled={pending}
-            className={inputClass}
-          />
-        )}
-      </Field>
+      {isSftp ? (
+        <Field
+          label="Private key"
+          hint={
+            props.editing
+              ? "Leave blank to keep the saved key while the host, port, username and host key stay the same. It is never shown again."
+              : "Paste the OpenSSH or PEM private key. Stored encrypted. It is never shown again. Passwords are not supported."
+          }
+        >
+          {(id) => (
+            <textarea
+              id={id}
+              rows={5}
+              autoComplete="off"
+              spellCheck={false}
+              value={form.credential}
+              onChange={(event) => set("credential", event.currentTarget.value)}
+              disabled={pending}
+              className={inputClass}
+            />
+          )}
+        </Field>
+      ) : (
+        <>
+          <Field
+            label="Credential header name"
+            hint="Optional. Leave blank to use the standard Authorization header."
+          >
+            {(id) => (
+              <input
+                id={id}
+                value={form.authHeaderName}
+                onChange={(event) => set("authHeaderName", event.currentTarget.value)}
+                disabled={pending}
+                className={inputClass}
+              />
+            )}
+          </Field>
+          <Field
+            label="Credential"
+            hint={
+              props.editing
+                ? "Leave blank to keep the saved credential. It is never shown again."
+                : "Stored encrypted. It is never shown again."
+            }
+          >
+            {(id) => (
+              <input
+                id={id}
+                type="password"
+                autoComplete="off"
+                value={form.credential}
+                onChange={(event) => set("credential", event.currentTarget.value)}
+                disabled={pending}
+                className={inputClass}
+              />
+            )}
+          </Field>
+        </>
+      )}
       <div className="sm:col-span-2">
         <ButtonRow>
           <Button type="submit" variant="primary" disabled={save.disabled || blocked || pending}>
@@ -2176,9 +2325,96 @@ function ShopAppCard() {
   );
 }
 
+/** "92%" for a rate, or a dash when nothing was attempted. */
+export function formatSuccessRate(rate: number | null): string {
+  return rate === null ? "-" : `${Math.round(rate * 100)}%`;
+}
+
+export function SyndicationAnalyticsTables(props: {
+  readonly analytics: AdminSyndicationAnalytics;
+}) {
+  const formatTime = useStoreTime();
+  const { partners, feeds } = props.analytics;
+  return (
+    <div className="grid min-w-0 gap-4">
+      {partners.length === 0 ? (
+        <Empty
+          title="No retail partners yet."
+          description="Connect a partner below to see how its deliveries are doing."
+        />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[36rem] text-left text-sm tabular-nums">
+            <thead className="text-xs text-ds-muted">
+              <tr>
+                <th className="py-1 pr-3 font-medium">Partner</th>
+                <th className="py-1 pr-3 font-medium">Delivered</th>
+                <th className="py-1 pr-3 font-medium">Failed</th>
+                <th className="py-1 pr-3 font-medium">Dead-lettered</th>
+                <th className="py-1 pr-3 font-medium">Pending</th>
+                <th className="py-1 pr-3 font-medium">Success rate</th>
+                <th className="py-1 pr-3 font-medium">Reviews syndicated</th>
+                <th className="py-1 pr-3 font-medium">Last successful sync</th>
+              </tr>
+            </thead>
+            <tbody>
+              {partners.map((row) => (
+                <tr key={row.targetId} className="border-t border-ds-line align-top">
+                  <td className="py-2 pr-3">
+                    {partnerLabel(row.partner)}
+                    {row.enabled ? null : (
+                      <span className="text-xs text-ds-muted"> (disabled)</span>
+                    )}
+                  </td>
+                  <td className="py-2 pr-3">{row.deliveries.delivered}</td>
+                  <td className="py-2 pr-3">{row.deliveries.failed}</td>
+                  <td className="py-2 pr-3">{row.deliveries.deadLetter}</td>
+                  <td className="py-2 pr-3">{row.deliveries.pending}</td>
+                  <td className="py-2 pr-3">{formatSuccessRate(row.successRate)}</td>
+                  <td className="py-2 pr-3">{row.reviewsSyndicated ?? "-"}</td>
+                  <td className="py-2 pr-3">
+                    {row.lastSuccessfulSyncAt ? formatTime(row.lastSuccessfulSyncAt) : "Never"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[24rem] text-left text-sm tabular-nums">
+          <thead className="text-xs text-ds-muted">
+            <tr>
+              <th className="py-1 pr-3 font-medium">Feed</th>
+              <th className="py-1 pr-3 font-medium">Pulls</th>
+              <th className="py-1 pr-3 font-medium">Reviews in last pull</th>
+              <th className="py-1 pr-3 font-medium">Last pulled</th>
+            </tr>
+          </thead>
+          <tbody>
+            {feeds.map((feed) => (
+              <tr key={feed.channel} className="border-t border-ds-line align-top">
+                <td className="py-2 pr-3">{CHANNEL_LABELS[feed.channel]}</td>
+                <td className="py-2 pr-3">{feed.pullCount}</td>
+                <td className="py-2 pr-3">{feed.reviewsLastPull ?? "-"}</td>
+                <td className="py-2 pr-3">
+                  {feed.lastPulledAt ? formatTime(feed.lastPulledAt) : "Never"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 function SyndicationTab() {
   const { client, session } = useStudio();
   const feeds = useResource(CATALOG_RESOURCE_KEYS.feedStatus, () => client.listFeedStatus());
+  const analytics = useResource(CATALOG_RESOURCE_KEYS.syndicationAnalytics, () =>
+    client.getSyndicationAnalytics(),
+  );
   const gsr = useResource(CATALOG_RESOURCE_KEYS.gsrEligibility, () => client.getGsrEligibility());
   const [reveal, setReveal] = useState<{ channel: SyndicationChannel; url: string } | null>(null);
   const [rotatingChannel, setRotatingChannel] = useState<SyndicationChannel | null>(null);
@@ -2220,6 +2456,14 @@ function SyndicationTab() {
       </SectionCard>
       <FeedTokenRevealDialog reveal={reveal} onClose={() => setReveal(null)} />
       <RetailTargets />
+      <SectionCard
+        title="Reach & health"
+        description="How each partner's deliveries and each feed's pulls went over the last 30 days."
+      >
+        <ResourceView resource={analytics} label="reach and health">
+          {(data) => <SyndicationAnalyticsTables analytics={data} />}
+        </ResourceView>
+      </SectionCard>
       <ResourceView resource={gsr} label="Google Seller Ratings">
         {(eligibility) => <GsrEligibilityCard eligibility={eligibility} />}
       </ResourceView>
@@ -2232,7 +2476,7 @@ export function CatalogView() {
   return (
     <Page>
       <PageHeader
-        title="Syndication"
+        title="Catalog & feeds"
         description="Import reviews, group related products, and publish feeds to retail channels."
       />
       <RouteTabs
@@ -2240,6 +2484,7 @@ export function CatalogView() {
           importers: <ImportersTab />,
           groups: <GroupsTab />,
           syndication: <SyndicationTab />,
+          sampling: <SamplingTab />,
         }}
       />
     </Page>

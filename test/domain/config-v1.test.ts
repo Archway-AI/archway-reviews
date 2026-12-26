@@ -430,13 +430,14 @@ describe("archway.reviews.config.v1 pure domain engine", () => {
     expect(samePlan.summary).toMatchObject({ create: 0, update: 0, delete: 0 });
   });
 
-  it("emits a Draft 2020-12 JSON Schema covering all 9 domains and $secretRef", () => {
+  it("emits a Draft 2020-12 JSON Schema covering all 10 domains and $secretRef", () => {
     const schema = getReviewsConfigJsonSchema();
     expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
     expect(schema.properties.schema.const).toBe(REVIEWS_CONFIG_SCHEMA_ID);
     expect(schema.properties.schema_version.const).toBe("1");
     expect(Object.keys(schema.properties.resources.properties).toSorted()).toEqual([
       "checkout_cro",
+      "ecosystem_integrations",
       "host",
       "incentive_program",
       "outbound_webhooks",

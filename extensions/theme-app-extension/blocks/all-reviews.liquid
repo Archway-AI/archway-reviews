@@ -1,0 +1,81 @@
+{% comment %}
+  Archway Reviews — All Reviews Section Block
+  Mounts <archway-all-reviews>, a filterable list of shop reviews, or shop and product reviews together.
+  The public key and API origin come from the app embed's #archway-reviews-config script. Every setting is escaped.
+  The element mounts nothing without a public key. In the Theme Editor (request.design_mode) a labelled
+  wrapper keeps the block visible, and `block.shopify_attributes` moves onto that wrapper. On the live
+  storefront the attributes sit on the element.
+{% endcomment %}
+{%- if request.design_mode -%}
+  {%- assign design_note = 'design_mode.all_reviews' | t -%}
+  <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
+    <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
+{%- endif %}
+<archway-all-reviews
+  scope="{{ block.settings.scope | default: 'all' | escape }}"
+  page-size="{{ block.settings.page_size | default: 10 | escape }}"
+  {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
+  theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
+  star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  locale="{{ request.locale.iso_code | escape }}"
+  {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
+></archway-all-reviews>
+{%- if request.design_mode -%}
+  </div>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "t:names.all_reviews",
+  "target": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "heading",
+      "label": "t:settings.heading.label",
+      "info": "t:settings.heading.info"
+    },
+    {
+      "type": "select",
+      "id": "scope",
+      "label": "t:settings.scope.label",
+      "options": [
+        { "value": "store", "label": "t:settings.scope.options__2.label" },
+        { "value": "all", "label": "t:settings.scope.options__3.label" }
+      ],
+      "default": "all"
+    },
+    {
+      "type": "range",
+      "id": "page_size",
+      "label": "t:settings.page_size.label",
+      "min": 3,
+      "max": 30,
+      "step": 1,
+      "default": 10
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
+    }
+  ]
+}
+{% endschema %}

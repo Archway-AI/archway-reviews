@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Avis clients",
+    "count": {
+      "one": "{{ count }} avis",
+      "other": "{{ count }} avis"
+    },
+    "average": "{{ average }} sur 5",
+    "empty": "Aucun avis pour le moment.",
+    "stars_label": "{{ rating }} sur 5 étoiles",
+    "anonymous": "Anonyme",
+    "verified_buyer": "Acheteur vérifié",
+    "incentivized": "Avis avec contrepartie",
+    "video": "Vidéo",
+    "photo_alt": "Photo jointe à l’avis client",
+    "histogram": {
+      "heading": "Répartition des notes",
+      "stars": {
+        "one": "{{ count }} étoile",
+        "other": "{{ count }} étoiles"
+      }
+    },
+    "ai_summary": {
+      "heading": "Synthèse des avis par IA",
+      "basis": {
+        "one": "{{ count }} avis · {{ low }}–{{ high }}★",
+        "other": "{{ count }} avis · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Thèmes positifs",
+      "critical_themes": "Thèmes critiques",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Attributs des acheteurs",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Questions et réponses",
+      "merchant": "Vendeur"
+    },
+    "translation": {
+      "translated_from": "Traduit (langue d’origine : {{ language }})",
+      "view_original": "Voir l’original",
+      "machine_translated": "Traduit automatiquement par IA"
+    }
+  },
+  "design_mode": {
+    "reviews": "Aperçu des avis Archway. Ce produit n'a pas encore d'avis. Les avis s'afficheront ici sur votre boutique en ligne.",
+    "star_rating": "Aperçu de la note en étoiles Archway. Elle s'affichera sur votre boutique en ligne dès que ce produit aura des avis.",
+    "reviews_carousel": "Aperçu du carrousel d'avis Archway. Il s'affichera sur votre boutique en ligne une fois votre clé publique définie et des avis disponibles.",
+    "ugc_gallery": "Aperçu de la galerie photo Archway. Elle s'affichera sur votre boutique en ligne une fois votre clé publique définie et des avis avec photos disponibles.",
+    "all_reviews": "Aperçu de la page de tous les avis Archway. Elle s'affichera sur votre boutique en ligne une fois votre clé publique définie.",
+    "floating_tab": "Aperçu de l'onglet d'avis flottant Archway. L'onglet se fixe au bord de la page sur votre boutique en ligne une fois votre clé publique définie."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} sur {{ scale }} étoiles",
+    "no_reviews": "Aucun avis pour le moment"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Avis",
+      "questions": "Questions et réponses",
+      "write_review": "Rédiger un avis",
+      "ask_question": "Poser une question",
+      "verified_buyer": "Acheteur vérifié",
+      "helpful": "Utile ?",
+      "report": "Signaler",
+      "show_original": "Voir l’original",
+      "translate": "Voir la traduction",
+      "ai_topics": "Sujets suggérés par l’IA :",
+      "ai_summary": "Synthèse des avis par IA",
+      "show_more": "Voir plus d’avis",
+      "search_placeholder": "Rechercher dans les avis",
+      "with_media": "Avec photos et vidéos",
+      "verified_only": "Acheteurs vérifiés",
+      "free_product": "Avis avec contrepartie",
+      "store_response": "Réponse de la boutique",
+      "no_reviews": "Aucun avis pour le moment"
+    }
+  }
+}

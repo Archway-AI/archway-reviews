@@ -1,4 +1,4 @@
-import { Badge, Button } from "@archwayai/ui";
+import { Badge, Button, Checkbox, EmptyState } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
@@ -16,14 +16,16 @@ import {
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
+import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
+import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import {
-  Empty,
-  Mono,
-  ResourceView,
-  SectionCard,
-  TechnicalDetails,
-  useStoreTime,
-} from "../../ui.tsx";
+  BulkBar,
+  type BulkOutcome,
+  BulkOutcomeNotice,
+  BulkRejectDialog,
+  MAX_BULK_SELECTION,
+  reviewLabel,
+} from "./BulkModeration.tsx";
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
 import { FLAG_CHECK_LABELS } from "./evidence.ts";
 
@@ -62,6 +64,13 @@ export interface MediaPreview {
 }
 
 export const QUEUE_EMPTY_COPY = "All caught up. New reviews appear here without star ratings.";
+export const MEDIA_ONLY_COPY =
+  "Review text is already published. Approve or reject the pending media above.";
+
+/** The review text is live and the item waits only for a decision on its media. */
+export function awaitsOnlyMedia(item: ModerationItem): boolean {
+  return item.published !== null && item.review.pending.n === item.published.n;
+}
 
 /** Presentational and strictly rating-blind: `ModerationItem` has no rating, so none can render. */
 export function BlindQueueList(props: {
@@ -74,8 +83,22 @@ export function BlindQueueList(props: {
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
   readonly onMediaDecision?:
     ((reviewId: string, mediaId: string, action: "reject" | "restore") => void) | undefined;
+  /** Canonical ids of the rows picked for a bulk decision. Rows get a checkbox only with `onToggleSelected`. */
+  readonly selected?: ReadonlySet<string>;
+  readonly onToggleSelected?: ((item: ModerationItem) => void) | undefined;
+  /** Offered on the empty state so an empty queue is never a dead end. */
+  readonly onViewAll?: () => void;
 }) {
-  if (props.items.length === 0) return <Empty title={QUEUE_EMPTY_COPY} />;
+  if (props.items.length === 0)
+    return (
+      <EmptyState
+        className="min-w-0"
+        title={QUEUE_EMPTY_COPY}
+        {...(props.onViewAll
+          ? { primaryLabel: "View all reviews", onPrimary: props.onViewAll }
+          : {})}
+      />
+    );
   return (
     <ul className="min-w-0 space-y-4">
       {props.items.map((item) => {
@@ -83,6 +106,7 @@ export function BlindQueueList(props: {
         const { pending } = review;
         const reviewKey = canonicalId(review.id);
         const highlighted = props.highlightId != null && sameId(props.highlightId, review.id);
+        const mediaOnly = awaitsOnlyMedia(item);
         return (
           <li
             key={reviewKey}
@@ -92,7 +116,15 @@ export function BlindQueueList(props: {
             className={`min-w-0 space-y-3 rounded-ds-md border bg-ds-card p-4 ${highlighted ? "border-ds-accent ring-2 ring-ds-accent" : "border-ds-line"}`}
           >
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <span className="min-w-0 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+              <span className="flex min-w-0 items-center gap-2 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                {props.onToggleSelected && !mediaOnly ? (
+                  <Checkbox
+                    checked={props.selected?.has(reviewKey) === true}
+                    disabled={props.busyIds?.has(reviewKey) === true}
+                    onCheckedChange={() => props.onToggleSelected?.(item)}
+                    aria-label={`Select review by ${review.authorDisplayName ?? "Anonymous"}`}
+                  />
+                ) : null}
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
               <div className="flex flex-wrap gap-1.5">
@@ -112,7 +144,13 @@ export function BlindQueueList(props: {
               </p>
             ) : null}
 
-            {published ? (
+            {published && mediaOnly ? (
+              <ReviewText
+                label={`Published (revision ${published.n})`}
+                title={published.title}
+                body={published.body}
+              />
+            ) : published ? (
               <div data-compare="" className="grid min-w-0 gap-3 sm:grid-cols-2">
                 <ReviewText
                   label={`Currently published (revision ${published.n})`}
@@ -179,6 +217,16 @@ export function BlindQueueList(props: {
                         >
                           Preview media
                         </Button>
+                        {media.status === "pending" && review.state === "published" ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={!props.onMediaDecision}
+                            onClick={() => props.onMediaDecision?.(review.id, media.id, "restore")}
+                          >
+                            Approve media
+                          </Button>
+                        ) : null}
                         {media.status === "rejected" ? (
                           <Button
                             size="sm"
@@ -205,24 +253,30 @@ export function BlindQueueList(props: {
               </div>
             ) : null}
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={!props.onPublish || props.busyIds?.has(reviewKey) === true}
-                onClick={() => props.onPublish?.(item)}
-              >
-                Publish
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={!props.onReject || props.busyIds?.has(reviewKey) === true}
-                onClick={() => props.onReject?.(item)}
-              >
-                Reject…
-              </Button>
-            </div>
+            {mediaOnly ? (
+              <p className="pt-1 text-sm text-ds-muted" data-media-only="">
+                {MEDIA_ONLY_COPY}
+              </p>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!props.onPublish || props.busyIds?.has(reviewKey) === true}
+                  onClick={() => props.onPublish?.(item)}
+                >
+                  Publish
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!props.onReject || props.busyIds?.has(reviewKey) === true}
+                  onClick={() => props.onReject?.(item)}
+                >
+                  Reject…
+                </Button>
+              </div>
+            )}
           </li>
         );
       })}
@@ -733,7 +787,14 @@ export function QueueTab() {
       client
         .moderateReviewMedia(reviewId, mediaId, action)
         .catch(revalidateAfterConflict(reviewId, null)),
-    { success: (media) => (media.status === "rejected" ? "Media rejected" : "Media restored") },
+    {
+      success: (media) =>
+        media.status === "rejected"
+          ? "Media rejected"
+          : media.status === "published"
+            ? "Media published"
+            : "Media restored",
+    },
   );
 
   const queueData = queue.status === "ready" ? queue.data : null;
@@ -770,7 +831,7 @@ export function QueueTab() {
         notify({
           tone: "warn",
           title: "That review is no longer in the queue",
-          description: "It has been decided. Look under Published, or choose All there.",
+          description: "That review was already reviewed. Find it under All reviews.",
         });
         setTab("published");
       } else {
@@ -779,14 +840,95 @@ export function QueueTab() {
     });
   };
 
-  const shown = queue.status === "ready" ? queue.data.length : 0;
-  const cut = shown >= QUEUE_LIMIT;
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [capped, setCapped] = useState(false);
+  const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
+  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
+  const [bulkIds, setBulkIds] = useState<ReadonlySet<string>>(new Set());
+  const shown = queueData === null ? [] : withPinned(queueData, pinned);
+  // Only rows with text to decide can join a bulk decision.
+  const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
+  // Rows that left the queue drop out of the selection; each keeps the revision its row shows.
+  const selectedItems = decidable.filter((item) => selected.has(canonicalId(item.review.id)));
+  const selectedIds = selectedItems.map((item) => canonicalId(item.review.id));
+  const toggleSelected = (item: ModerationItem) => {
+    const id = canonicalId(item.review.id);
+    if (selected.has(id)) {
+      setSelected(new Set(selectedIds.filter((other) => other !== id)));
+      setCapped(false);
+    } else if (selectedIds.length >= MAX_BULK_SELECTION) {
+      setCapped(true);
+    } else {
+      setSelected(new Set([...selectedIds, id]));
+    }
+  };
+  const selectAll = (all: boolean) => {
+    const ids = all
+      ? decidable.slice(0, MAX_BULK_SELECTION).map((i) => canonicalId(i.review.id))
+      : [];
+    setSelected(new Set(ids));
+    setCapped(all && decidable.length > MAX_BULK_SELECTION);
+  };
+  const bulk = useAction(
+    async (
+      input:
+        | { readonly action: "publish" }
+        | { readonly action: "reject"; readonly reason: RejectionReason },
+    ) => {
+      const items = selectedItems;
+      setBulkIds(new Set(selectedIds));
+      try {
+        const result = await client.bulkDecide({
+          ...input,
+          commandId: crypto.randomUUID(),
+          items: items.map((item) => ({
+            reviewId: item.review.id,
+            expectedRevision: item.review.pending.n,
+          })),
+        });
+        return { action: input.action, items, result };
+      } finally {
+        setBulkIds(new Set());
+      }
+    },
+    {
+      onSuccess: ({ action, items, result }) => {
+        const labels = new Map(items.map((item) => [canonicalId(item.review.id), item]));
+        setBulkOutcome({
+          action,
+          succeeded: result.succeeded.length,
+          failed: result.failed.map((failure) => {
+            const item = labels.get(canonicalId(failure.reviewId));
+            return {
+              reviewId: failure.reviewId,
+              label: item ? reviewLabel(item) : "A review",
+              message: failure.message,
+            };
+          }),
+        });
+        setSelected(new Set(result.failed.map((failure) => canonicalId(failure.reviewId))));
+        setCapped(false);
+        setBulkRejectOpen(false);
+        setPinnedReviewId((current) =>
+          current !== null && result.succeeded.some(({ reviewId }) => sameId(reviewId, current))
+            ? null
+            : current,
+        );
+      },
+    },
+  );
+
+  const loadedCount = queueData === null ? 0 : queueData.length;
+  const cut = loadedCount >= QUEUE_LIMIT;
   const counted = setup.status === "ready" ? setup.data.counts.pendingModeration : null;
-  const waiting = cut && counted !== null ? Math.max(shown, counted) : shown;
-  const hasMore = waiting > shown || (cut && counted === null);
+  const waiting = cut && counted !== null ? Math.max(loadedCount, counted) : loadedCount;
+  const hasMore = waiting > loadedCount || (cut && counted === null);
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
-  const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
+  const busyIds = new Set([
+    ...pending.map((decision) => canonicalId(decision.reviewId)),
+    ...bulkIds,
+  ]);
   const rejectPending =
     rejecting !== null &&
     pending.some((decision) => decision.evidenceSession === rejecting.session);
@@ -794,15 +936,17 @@ export function QueueTab() {
   return (
     <>
       <SectionCard
-        title="Review queue"
+        title="Needs review"
         description={
           hasMore
-            ? `Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(shown)}. The rest follow as you decide.`
-            : "Star ratings stay hidden until you publish or reject a review."
+            ? `FTC compliant · Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(loadedCount)}. The rest follow as you decide.`
+            : "FTC compliant · Star ratings stay hidden until you publish or reject a review."
         }
         badge={
           waiting > 0 ? (
-            <Badge tone="accent">{`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}</Badge>
+            <Badge tone="accent" className="tabular-nums">
+              {`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}
+            </Badge>
           ) : null
         }
       >
@@ -813,7 +957,7 @@ export function QueueTab() {
             className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
           >
             <p className="min-w-0 text-ds-foreground">
-              We couldn't reload the review you opened. It may have been decided or changed.
+              We couldn't reload the review you opened. It may have been reviewed or changed.
             </p>
             <Button
               size="sm"
@@ -824,30 +968,52 @@ export function QueueTab() {
             </Button>
           </div>
         ) : null}
+        {bulkOutcome ? (
+          <BulkOutcomeNotice outcome={bulkOutcome} onDismiss={() => setBulkOutcome(null)} />
+        ) : null}
         <ResourceView resource={queue} label="the review queue">
-          {(items) => (
-            <BlindQueueList
-              items={withPinned(items, pinned)}
-              highlightId={highlightId}
-              busyIds={busyIds}
-              previews={previews}
-              onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
-              onReject={reject.blocked ? undefined : openRejecting}
-              onPreviewMedia={(reviewId, media) => {
-                const signal = fetches.begin(media.id);
-                void preview.run(reviewId, media.id, signal).then((result) => {
-                  fetches.finish(media.id, signal);
-                  if (result === undefined || signal.aborted) return;
-                  if (!show(media.id, result.bytes, result.contentType))
-                    notify({ tone: "warn", title: "This file type can't be previewed" });
-                });
-              }}
-              onMediaDecision={
-                mediaDecision.blocked
-                  ? undefined
-                  : (reviewId, mediaId, action) => void mediaDecision.run(reviewId, mediaId, action)
-              }
-            />
+          {() => (
+            <>
+              {decidable.length > 0 ? (
+                <BulkBar
+                  selected={selectedItems.length}
+                  onPage={decidable.length}
+                  capped={capped}
+                  pending={bulk.pending}
+                  disabled={bulk.blocked}
+                  onSelectAll={selectAll}
+                  onPublish={() => void bulk.run({ action: "publish" })}
+                  onReject={() => setBulkRejectOpen(true)}
+                  onClear={() => selectAll(false)}
+                />
+              ) : null}
+              <BlindQueueList
+                items={shown}
+                highlightId={highlightId}
+                busyIds={busyIds}
+                selected={selected}
+                onToggleSelected={toggleSelected}
+                onViewAll={() => setTab("published")}
+                previews={previews}
+                onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
+                onReject={reject.blocked ? undefined : openRejecting}
+                onPreviewMedia={(reviewId, media) => {
+                  const signal = fetches.begin(media.id);
+                  void preview.run(reviewId, media.id, signal).then((result) => {
+                    fetches.finish(media.id, signal);
+                    if (result === undefined || signal.aborted) return;
+                    if (!show(media.id, result.bytes, result.contentType))
+                      notify({ tone: "warn", title: "This file type can't be previewed" });
+                  });
+                }}
+                onMediaDecision={
+                  mediaDecision.blocked
+                    ? undefined
+                    : (reviewId, mediaId, action) =>
+                        void mediaDecision.run(reviewId, mediaId, action)
+                }
+              />
+            </>
           )}
         </ResourceView>
       </SectionCard>
@@ -884,6 +1050,15 @@ export function QueueTab() {
         onSubmit={({ reason, evidence }) => {
           if (rejecting) void reject.run(rejecting, { reason, evidence });
         }}
+      />
+
+      <BulkRejectDialog
+        open={bulkRejectOpen && selectedItems.length > 0}
+        onOpenChange={setBulkRejectOpen}
+        items={selectedItems}
+        pending={bulk.pending}
+        disabled={bulk.blocked}
+        onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
       />
     </>
   );

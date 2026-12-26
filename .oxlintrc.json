@@ -1,5 +1,12 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "categories": { "correctness": "error", "suspicious": "warn" },
-  "ignorePatterns": ["**/dist/**", "**/node_modules/**", "pnpm-lock.yaml"]
+  "ignorePatterns": [
+    "**/dist/**",
+    "**/node_modules/**",
+    "pnpm-lock.yaml",
+    "extensions/theme-app-extension/assets/archway-reviews.js",
+    "extensions/theme-app-extension/assets/archway-reviews-forms.js",
+    "examples/widgets-showcase.html"
+  ]
 }

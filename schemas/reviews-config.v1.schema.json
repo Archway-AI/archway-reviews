@@ -163,6 +163,90 @@
             "sender_adapter": {
               "type": "string",
               "enum": ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"]
+            },
+            "email_template": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "Branded review request email. Omit or set null for the defaults. Copy may use {{storeName}} and {{productTitle}} and must never ask for or reward a particular rating.",
+              "properties": {
+                "subject_template": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 150
+                },
+                "reminder_subject_template": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 150
+                },
+                "heading": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "intro_body": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 600
+                },
+                "cta_label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40
+                },
+                "logo_url": {
+                  "type": ["string", "null"],
+                  "format": "uri",
+                  "pattern": "^https://"
+                },
+                "accent_color": {
+                  "type": "string",
+                  "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "show_product_thumbnails": {
+                  "type": "boolean"
+                },
+                "show_quick_star_links": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "sms": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "SMS review requests. Omit or set null for the defaults (off). Quiet hours must cover 21:00 through 08:00. The opt-out line is added automatically. Provider credentials come from environment variables, never from this config.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string",
+                  "enum": ["capture", "twilio", "campaigns", "shadow_sink"]
+                },
+                "sender_number": {
+                  "type": ["string", "null"],
+                  "pattern": "^\\+[1-9][0-9]{6,14}$"
+                },
+                "quiet_hours_start": {
+                  "type": "string",
+                  "pattern": "^(1[89]|20):[0-5][0-9]$|^21:00$"
+                },
+                "quiet_hours_end": {
+                  "type": "string",
+                  "pattern": "^0[89]:[0-5][0-9]$|^10:00$"
+                },
+                "time_zone": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "message_template": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 320,
+                  "description": "May use {{storeName}} and {{link}}. {{link}} is required."
+                }
+              }
             }
           }
         },
@@ -192,6 +276,89 @@
             },
             "metafield_sync_enabled": {
               "type": "boolean"
+            },
+            "theme": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "Storefront widget look. Omit or set null for the defaults. Colors are #RRGGBB.",
+              "properties": {
+                "accent_color": {
+                  "type": "string",
+                  "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "star_color": {
+                  "type": "string",
+                  "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "star_style": {
+                  "type": "string",
+                  "enum": ["stars", "rounded", "trustpilot"]
+                },
+                "layout": {
+                  "type": "string",
+                  "enum": ["list", "grid", "cards"]
+                },
+                "color_scheme": {
+                  "type": "string",
+                  "enum": ["light", "dark", "auto"]
+                },
+                "font_family": {
+                  "type": "string",
+                  "enum": ["inherit", "system", "serif"]
+                },
+                "border_radius_px": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 24
+                },
+                "show_histogram": {
+                  "type": "boolean"
+                },
+                "show_ai_summary": {
+                  "type": "boolean"
+                },
+                "show_attributes": {
+                  "type": "boolean"
+                },
+                "show_qa": {
+                  "type": "boolean"
+                },
+                "show_media_strip": {
+                  "type": "boolean"
+                },
+                "floating_tab_enabled": {
+                  "type": "boolean"
+                },
+                "floating_tab_position": {
+                  "type": "string",
+                  "enum": ["left", "right"]
+                }
+              }
+            },
+            "auto_translate": {
+              "type": "boolean"
+            },
+            "default_locale": {
+              "enum": [
+                "en",
+                "es",
+                "fr",
+                "de",
+                "it",
+                "pt",
+                "nl",
+                "sv",
+                "da",
+                "no",
+                "fi",
+                "pl",
+                "ja",
+                "ko",
+                "zh",
+                "ar",
+                "he",
+                "tr"
+              ]
             }
           }
         },
@@ -330,12 +497,12 @@
             },
             "reward_type": {
               "type": "string",
-              "enum": ["percentage_off", "fixed_amount_off", "free_shipping"]
+              "enum": ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"]
             },
             "reward_value": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 100000
+              "maximum": 1000000
             },
             "currency_code": {
               "type": ["string", "null"],
@@ -363,21 +530,66 @@
               "maxLength": 240
             }
           },
-          "if": {
-            "required": ["reward_type"],
-            "properties": {
-              "reward_type": {
-                "const": "percentage_off"
+          "allOf": [
+            {
+              "if": {
+                "required": ["reward_type"],
+                "properties": {
+                  "reward_type": {
+                    "const": "percentage_off"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reward_value": {
+                    "maximum": 95
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": ["reward_type"],
+                "properties": {
+                  "reward_type": {
+                    "const": "fixed_amount_off"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "reward_value": {
+                    "maximum": 100000
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": ["reward_type"],
+                "properties": {
+                  "reward_type": {
+                    "const": "loyalty_points"
+                  }
+                }
+              },
+              "then": {
+                "description": "Points awarded through the loyalty integration. A partial incentive_program keeps the current currency_code and min_order_cents, so send both as null when switching to loyalty_points.",
+                "properties": {
+                  "reward_value": {
+                    "minimum": 1
+                  },
+                  "currency_code": {
+                    "type": "null"
+                  },
+                  "min_order_cents": {
+                    "type": "null"
+                  }
+                }
               }
             }
-          },
-          "then": {
-            "properties": {
-              "reward_value": {
-                "maximum": 95
-              }
-            }
-          }
+          ]
         },
         "product_review_groups": {
           "type": "array",
@@ -456,7 +668,8 @@
                     "incentive.issued",
                     "moderation.sla_breached",
                     "moderation.flagged_day_3",
-                    "moderation.flagged_day_10"
+                    "moderation.flagged_day_10",
+                    "moderation.abuse_reported"
                   ]
                 }
               },
@@ -515,6 +728,192 @@
                 "type": "boolean"
               }
             }
+          }
+        },
+        "ecosystem_integrations": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "enabled", "settings"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["klaviyo", "archway_helpdesk", "gorgias", "zendesk", "loyalty"]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "settings": {
+                "type": "object"
+              },
+              "credential_ref": {
+                "$ref": "#/$defs/NullableSecretRef"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": {
+                      "const": "klaviyo"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["sync_profile_attributes"],
+                      "properties": {
+                        "sync_profile_attributes": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": {
+                      "const": "archway_helpdesk"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["trigger_on", "endpoint_url"],
+                      "properties": {
+                        "trigger_on": {
+                          "type": "string",
+                          "enum": ["all_published", "low_rating_published", "new_question"]
+                        },
+                        "endpoint_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "pattern": "^https://",
+                          "maxLength": 2048
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": {
+                      "const": "gorgias"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["trigger_on", "account", "api_user_email"],
+                      "properties": {
+                        "trigger_on": {
+                          "type": "string",
+                          "enum": ["all_published", "low_rating_published", "new_question"]
+                        },
+                        "account": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+                        },
+                        "api_user_email": {
+                          "type": "string",
+                          "format": "email",
+                          "maxLength": 254
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": {
+                      "const": "zendesk"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["trigger_on", "subdomain", "api_user_email"],
+                      "properties": {
+                        "trigger_on": {
+                          "type": "string",
+                          "enum": ["all_published", "low_rating_published", "new_question"]
+                        },
+                        "subdomain": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+                        },
+                        "api_user_email": {
+                          "type": "string",
+                          "format": "email",
+                          "maxLength": 254
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": {
+                      "const": "loyalty"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["provider", "endpoint_url"],
+                      "properties": {
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "loyaltylion",
+                            "smile",
+                            "yotpo_loyalty",
+                            "archway_loyalty",
+                            "custom"
+                          ]
+                        },
+                        "endpoint_url": {
+                          "type": "string",
+                          "format": "uri",
+                          "pattern": "^https://",
+                          "maxLength": 2048
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           }
         }
       }

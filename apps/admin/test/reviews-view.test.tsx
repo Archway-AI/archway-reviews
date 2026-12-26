@@ -296,28 +296,34 @@ describe("decided reviews", () => {
     expect(replied).toContain("Imported from Judge.me");
     expect(replied).toContain("Your reply, not on your site");
     expect(replied).toContain("Thank you!");
-    expect(replied).toMatch(/>Open<\/button>/);
+    expect(replied).toMatch(/>Details<\/button>/);
     expect(row({ replyCount: 0, latestReply: null })).toMatch(/>Reply<\/button>/);
     expect(row({ replyCount: 0, latestReply: null })).toContain(
       'aria-label="Reply to the review by ',
     );
   });
 
-  it("asks for published reviews first and passes every filter on", () => {
+  it("asks for all decided reviews first and passes every filter on", () => {
     expect(decidedOptions(INITIAL_DECIDED_FILTERS)).toEqual({
-      state: "published",
       limit: 25,
       offset: 0,
     });
     expect(
       decidedOptions({
         ...INITIAL_DECIDED_FILTERS,
-        state: "all",
+        state: "published",
         rating: 1,
         subject: "store",
         reply: "without",
       }),
-    ).toEqual({ rating: 1, subject: "store", replied: false, limit: 25, offset: 0 });
+    ).toEqual({
+      state: "published",
+      rating: 1,
+      subject: "store",
+      replied: false,
+      limit: 25,
+      offset: 0,
+    });
   });
 
   it("renders the blind queue tab with no stars even beside decided data", () => {
@@ -396,6 +402,10 @@ describe("questions and AI", () => {
   });
 });
 
-it("uses the route's tab ids", () => {
-  expect(STUDIO_ROUTES.reviews.tabs.map((tab) => tab.id)).toEqual(["queue", "published", "qa"]);
+it("keeps the route's tab ids, with All reviews first", () => {
+  expect(STUDIO_ROUTES.reviews.tabs).toEqual([
+    { id: "published", label: "All reviews" },
+    { id: "queue", label: "Needs review" },
+    { id: "qa", label: "Q&A" },
+  ]);
 });

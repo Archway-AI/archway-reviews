@@ -1129,6 +1129,8 @@ function rewardLabel(
       return `${reward.currencyCode} ${(reward.rewardValue / 100).toFixed(2)} off`;
     case "free_shipping":
       return "Free shipping";
+    case "loyalty_points":
+      return `${reward.rewardValue.toLocaleString("en-US")} ${reward.rewardValue === 1 ? "point" : "points"}`;
   }
 }
 

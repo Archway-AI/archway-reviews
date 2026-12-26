@@ -4,12 +4,14 @@ import type {
   SendIdempotencyStore,
 } from "@archwayai/sender-port";
 import type pg from "pg";
+import { isTenantInactiveError } from "../domain/errors.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import {
   isSuppressedInDb,
   lockInvitationAddress,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
+import { lockTenantLifecycle } from "../store/tenants.ts";
 
 /** One invitation attempt. Support replies and other simultaneous sends never share this decision. */
 export function invitationDispatch(
@@ -19,9 +21,12 @@ export function invitationDispatch(
   senderHash: string,
   provider: MailProviderDispatch,
   store: SendIdempotencyStore,
+  suppressionEmailHmacs?: readonly string[],
 ): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
   const { tenantId, orderId, customerId, emailHmac } = order;
-  let blocked: "missing_consent" | "unsubscribe" | undefined;
+  const suppressionHmacs =
+    suppressionEmailHmacs && suppressionEmailHmacs.length > 0 ? suppressionEmailHmacs : emailHmac;
+  let blocked: "missing_consent" | "unsubscribe" | "paused" | undefined;
   const withheld = new Error("Invitation withheld before provider dispatch");
 
   return {
@@ -29,6 +34,10 @@ export function invitationDispatch(
       provider: provider.provider,
       async sendRaw(payload) {
         const started = await withTenantTransaction(pool, tenantId, async (db) => {
+          // Tenant row first: an uninstall or shop/redact locks it before this order row.
+          if ((await lockTenantLifecycle(db, tenantId)) !== "active") {
+            return { reason: "paused" } as const;
+          }
           // A consent change updates this order before the receiver acknowledges it.
           // Read suppressions in a fresh statement after waiting for any earlier writer.
           const { rows } = await db.query<{ consent: boolean }>(
@@ -41,7 +50,7 @@ export function invitationDispatch(
           if (!rows[0]) return { reason: "unsubscribe" } as const;
           if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
-          if (await isSuppressedInDb(db, tenantId, emailHmac, customerId, senderHash)) {
+          if (await isSuppressedInDb(db, tenantId, suppressionHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }
           // Start delivery while holding the row, but release it before waiting for the network.
@@ -74,14 +83,34 @@ export function invitationDispatch(
               },
             });
           } catch (error) {
+            // The store refused the claim: shop/redact has begun. Nothing was sent and nothing is
+            // recorded, since shop/redact erases these rows.
+            if (!deliveryId && isTenantInactiveError(error)) {
+              return {
+                ok: false,
+                deliveryId: "tenant_inactive",
+                provider: provider.provider,
+                status: "paused_deliverability",
+              };
+            }
             if (error !== withheld || !blocked || !deliveryId) throw error;
-            const result: SendEmailResult = {
-              ok: false,
-              deliveryId,
-              provider: provider.provider,
-              status: "suppressed",
-              suppressReason: blocked,
-            };
+            // sender-port has no suppress reason for an ended shop. Its paused status is the
+            // request's "paused" exit.
+            const result: SendEmailResult =
+              blocked === "paused"
+                ? {
+                    ok: false,
+                    deliveryId,
+                    provider: provider.provider,
+                    status: "paused_deliverability",
+                  }
+                : {
+                    ok: false,
+                    deliveryId,
+                    provider: provider.provider,
+                    status: "suppressed",
+                    suppressReason: blocked,
+                  };
             await ctx.recordResult(result, {
               countsForDeliverability: false,
               sentRecorded: true,

@@ -16,8 +16,9 @@ import {
   parseDecisionCommand,
   type DecisionCommand,
 } from "../domain/decision.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { reconcileExpiredMediaUploadIntentsInTx } from "./media-storage.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
@@ -49,6 +50,7 @@ import {
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { detectLanguage, normalizeLanguageTag } from "../domain/locales.ts";
 import {
   DECIDED_STATES,
   publicationTransition,
@@ -78,6 +80,7 @@ import {
   type PublishedContextView,
 } from "../domain/views.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
+import { deleteCustomQuestionsForTenant } from "../store/custom-questions.ts";
 import {
   isPgError,
   withRepeatableReadTenantTransaction,
@@ -104,8 +107,10 @@ import {
   insertDecision,
   revisionWasRejected,
 } from "../store/decisions.ts";
+import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import {
   enqueue,
+  enqueueWidgetThemeRefresh,
   listOutbox,
   markDone,
   ERASURE_BLOCKING_JOB_SQL,
@@ -121,6 +126,13 @@ import {
   scrubDeliveriesForErasure,
   stopTenantDeliveries,
 } from "../store/webhooks-and-billing.ts";
+import {
+  deleteTenantIntegrations,
+  hasLeasedIntegrationDelivery,
+  hasLeasedIntegrationDeliveryForReview,
+  scrubDeliveriesForErasure as scrubIntegrationDeliveriesForErasure,
+  stopTenantIntegrationDeliveries,
+} from "../store/ecosystem-integrations.ts";
 import {
   adminMediaBlobRef,
   queueRow,
@@ -179,10 +191,14 @@ import {
 import {
   activePolicy,
   assertTenantActive,
+  bumpMatchingOpenRedactionJobsInTx,
   insertPolicy,
   insertTenant,
   lockTenant,
   lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+  lockTenantState,
   readPolicyVersion,
   tenantExists,
   type TenantRow,
@@ -264,7 +280,7 @@ export interface SubmitReviewInput {
   };
   readonly order?: { readonly orderId?: string; readonly lineItemId?: string };
   readonly language?: string;
-  readonly source?: "request_email" | "onsite" | "api";
+  readonly source?: "request_email" | "onsite" | "api" | "sampling";
   readonly collectionMethod?: "post_fulfillment" | "unsolicited";
   readonly verification?: {
     readonly status: "verified_buyer" | "verified_reviewer" | "unverified";
@@ -273,9 +289,14 @@ export interface SubmitReviewInput {
   };
   readonly affiliation?: ReviewAffiliation;
   readonly incentive?: {
-    readonly kind: "none" | "coupon" | "points" | "product";
+    readonly kind: "none" | "coupon" | "points" | "product" | "free_product";
     readonly disclosed: boolean;
   };
+}
+
+export interface SubmitHooks {
+  readonly assertInTx?: (db: Db) => Promise<void>;
+  readonly writeInTx?: (db: Db, reviewId: string) => Promise<void>;
 }
 
 export const REVIEW_AFFILIATIONS = ["none", "employee", "affiliated"] as const;
@@ -371,6 +392,25 @@ export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
 
 type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }>;
 
+export interface FinalizePendingErasuresOptions {
+  /** Optional allowlist of review IDs to finalize so customer redaction only scrubs its own set. */
+  readonly reviewIds?: readonly string[];
+}
+
+export interface CapturedReviewIdentity {
+  readonly id: string;
+  readonly orderId: string | null;
+  readonly emailHmac: string | null;
+  readonly emailKeyId: string | null;
+}
+
+export interface EraseReviewsForRedactionOptions {
+  /** Runs inside the erasure transaction after locking tenant + review and BEFORE `erase`. */
+  readonly onCapturedInTx?: (db: Db, captured: CapturedReviewIdentity) => Promise<void>;
+  /** Runs after the erasure transaction commits with the captured review identity. */
+  readonly onCaptured?: (captured: CapturedReviewIdentity) => void;
+}
+
 export interface ReviewCore {
   createTenant(input: { host: "shopify" | "commerce"; shopKey: string }): Promise<TenantRow>;
   activePolicy(tenantId: string): Promise<{ version: number; config: PublishPolicyConfig }>;
@@ -396,18 +436,19 @@ export interface ReviewCore {
   /**
    * `assertInTx` runs inside the write transaction of `submitReview` and `submitRevision`, after
    * the tenant is share-locked and before anything is written, so a caller's precondition cannot
-   * go stale before the write.
+   * go stale before the write. `writeInTx` runs in the same transaction once the review row and
+   * its new revision exist, so a caller's child rows commit or roll back with the review.
    */
   submitReview(
     tenantId: string,
     input: SubmitReviewInput,
-    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
-  ): Promise<{ reviewId: string }>;
+    options?: SubmitHooks,
+  ): Promise<{ reviewId: string; state: "pending" | "published" }>;
   submitRevision(
     tenantId: string,
     reviewId: string,
     content: SubmitReviewInput["content"],
-    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
+    options?: SubmitHooks,
   ): Promise<{ revision: number }>;
 
   decide(
@@ -441,11 +482,19 @@ export interface ReviewCore {
     options?: { readonly limit?: number; readonly activeOnly?: boolean },
   ): Promise<ModerationAlertRecord[]>;
 
-  eraseReview(tenantId: string, reviewId: string): Promise<void>;
+  eraseReview(
+    tenantId: string,
+    reviewId: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<void>;
   /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
   finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
   /** Finalizes erased reviews for `tenantId` that have zero remaining open outbox jobs. */
-  finalizePendingErasures(tenantId: string, limit?: number): Promise<string[]>;
+  finalizePendingErasures(
+    tenantId: string,
+    limit?: number,
+    options?: FinalizePendingErasuresOptions,
+  ): Promise<string[]>;
   /** Drains durable `media_deletion_outbox` rows via `deleteMediaBlob` with retry backoff. */
   drainPendingMediaDeletions(tenantId: string, limit?: number): Promise<number>;
   /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
@@ -477,18 +526,52 @@ export interface ReviewCore {
     readonly remainingVideoCleanups: number;
     readonly remainingSyndicationRemovals: number;
   }>;
-  eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
-  eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
-  eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
+  eraseReviewsForCustomer(
+    tenantId: string,
+    customerId: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
+  eraseReviewsForEmail(
+    tenantId: string,
+    email: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
+  /** Erases non-erased reviews whose stored `author_email_hmac` matches any recovered hash. */
+  eraseReviewsForEmailHmacs(
+    tenantId: string,
+    emailHmacs: readonly string[],
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
+  eraseReviewsForOrders(
+    tenantId: string,
+    orderIds: readonly string[],
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
   /**
-   * The order ids on every review by this customer or these emails that is not yet scrubbed, an
-   * erased one included, so a retried `customers/redact` still finds the orders to clean.
+   * The order ids on every review by this customer or these emails/HMACs that is not yet scrubbed,
+   * an erased one included, so a retried `customers/redact` still finds the orders to clean.
    */
   redactionOrderIds(
     tenantId: string,
     customerId: string,
     emails: readonly string[],
+    extraEmailHmacs?: readonly string[],
   ): Promise<string[]>;
+  /**
+   * Recovers order ids, review ids, and stored key-versioned `author_email_hmac` values from
+   * unscrubbed reviews matching this customer, order ids, emails, or recovered HMACs.
+   */
+  recoverReviewRedactionTargets(
+    tenantId: string,
+    customerId: string,
+    emails: readonly string[],
+    extraEmailHmacs?: readonly string[],
+    orderIds?: readonly string[],
+  ): Promise<{
+    readonly orderIds: readonly string[];
+    readonly reviewIds: readonly string[];
+    readonly emailHmacs: readonly { readonly hmac: string; readonly keyId: string | null }[];
+  }>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string, limit?: number): Promise<ModerationItem[]>;
@@ -544,6 +627,13 @@ function parseContent(input: SubmitReviewInput["content"]): ReviewContent {
   return parsed.value;
 }
 
+/** The language the client sent (normalized), else a guess from the text, else unknown. */
+function reviewLanguage(sent: string | undefined, content: ReviewContent): string | null {
+  return (
+    normalizeLanguageTag(sent) ?? detectLanguage(`${content.title ?? ""}\n${content.body}`) ?? null
+  );
+}
+
 function parseAuthorName(input: string | null | undefined): string | null {
   const parsed = parseAuthorDisplayName(input);
   if (!parsed.ok) throw new ReviewError("invalid_content", parsed.error);
@@ -574,6 +664,12 @@ async function lockOrThrow(db: Db, tenantId: string, reviewId: string): Promise<
   return review;
 }
 
+/** What auto-publish may read of a screening run: whether it flagged, and under which policy. */
+interface ScreeningOutcome {
+  readonly flagged: boolean;
+  readonly policy: Awaited<ReturnType<typeof activePolicy>>;
+}
+
 async function screenRevision(
   db: Db,
   review: ReviewRow,
@@ -581,7 +677,7 @@ async function screenRevision(
   content: ReviewContent,
   now: Date,
   authorName: string | null,
-): Promise<void> {
+): Promise<ScreeningOutcome> {
   const policy = await activePolicy(db, review.tenantId);
   const duplicate = await duplicateExists(db, {
     tenantId: review.tenantId,
@@ -610,6 +706,79 @@ async function screenRevision(
     findings,
     now,
   });
+  return { flagged: findings.length > 0, policy };
+}
+
+interface PublishedEventDetail {
+  readonly decision: DecisionRecord;
+  readonly productId: string | null;
+  readonly customerId: string | null;
+  readonly verifiedBuyer: boolean;
+  readonly incentiveDisclosed: boolean;
+  readonly hasMedia: boolean;
+}
+
+async function decisionEventDetail(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  action: DecisionRecord["action"],
+): Promise<Omit<PublishedEventDetail, "decision" | "productId"> | undefined> {
+  const detail = await db.query<{
+    customerId: string | null;
+    verifiedBuyer: boolean;
+    incentiveDisclosed: boolean;
+    hasMedia: boolean;
+  }>(
+    `select r.author_customer_id as "customerId",
+       (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
+       exists (
+         select 1 from review_media m
+         where m.tenant_id = r.tenant_id
+           and m.review_id = r.id
+           and ($3::text <> 'publish' or m.status = 'published')
+       ) as "hasMedia"
+     from review r where r.tenant_id = $1 and r.id = $2`,
+    [tenantId, reviewId, action],
+  );
+  return detail.rows[0];
+}
+
+/**
+ * The `auto_publish` rule (16 CFR 465.7): a revision whose screening raised no flag publishes at
+ * once when the active policy turns `auto_publish_clean` on. It reads only that screening outcome,
+ * never the rating, sentiment or anything standing in for them. A flagged revision, or any revision
+ * under a policy with the rule off, waits for a person or the deadline rule as before.
+ */
+async function autoPublishIfClean(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  revision: number,
+  screening: ScreeningOutcome,
+  now: Date,
+): Promise<PublishedEventDetail | null> {
+  if (screening.flagged || !screening.policy.config.auto_publish_clean) return null;
+  const review = await lockOrThrow(db, tenantId, reviewId);
+  if (review.currentRevision !== revision || review.heldBackAs != null) return null;
+  const { record } = await applyDecision(
+    db,
+    review,
+    { action: "publish", revision },
+    { kind: "rule", name: "auto_publish", policyVersion: screening.policy.version },
+    `auto_publish:${reviewId}:${revision}`,
+    now,
+  );
+  const detail = await decisionEventDetail(db, tenantId, reviewId, "publish");
+  return {
+    decision: record,
+    productId: review.productId,
+    customerId: detail?.customerId ?? null,
+    verifiedBuyer: detail?.verifiedBuyer ?? false,
+    incentiveDisclosed: detail?.incentiveDisclosed ?? false,
+    hasMedia: detail?.hasMedia ?? false,
+  };
 }
 
 async function syncStoreSummaryIncremental(
@@ -938,19 +1107,28 @@ async function lockRedactionCycle(
   return rows[0]?.cycle ?? "stale";
 }
 
-async function erase(
+/**
+ * Locks the tenant row, then the review, as shop/redact does. A redaction erasure also checks that
+ * its cycle is still open. Every `erase` takes its review from here.
+ */
+async function lockForErasure(
   db: Db,
-  review: ReviewRow,
-  now: Date,
-  options: { readonly redactionGeneration?: string } = {},
-): Promise<void> {
-  if (
-    options.redactionGeneration !== undefined &&
-    (await lockRedactionCycle(db, review.tenantId, options.redactionGeneration, "share")) !==
-      "current"
+  tenantId: string,
+  reviewId: string,
+  options: { readonly redactionGeneration?: string },
+): Promise<ReviewRow> {
+  if (options.redactionGeneration === undefined) {
+    await lockTenantState(db, tenantId);
+  } else if (
+    (await lockRedactionCycle(db, tenantId, options.redactionGeneration, "share")) !== "current"
   ) {
     throw new TenantNotRedactingError();
   }
+  await lockTenantRedactionGateExclusive(db, tenantId);
+  return lockOrThrow(db, tenantId, reviewId);
+}
+
+async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
   await setReviewState(db, {
@@ -1000,7 +1178,39 @@ async function erase(
     review.tenantId,
     review.id,
   ]);
+  await deleteShopperSignals(db, review.tenantId, [review.id]);
+  await db.query("delete from review_translation where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
+  await db.query("delete from review_translation_lease where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
   await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
+  // Stop queued Klaviyo and helpdesk sends now, not only at finalize.
+  await scrubIntegrationDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
+}
+
+const SHOPPER_SIGNAL_TABLES = [
+  "review_helpfulness_vote",
+  "review_helpfulness_summary",
+  "review_abuse_report",
+  "review_abuse_alert",
+] as const;
+
+/** Deletes the votes, reports and alerts of `reviewIds`, or of every review when null. */
+async function deleteShopperSignals(
+  db: Db,
+  tenantId: string,
+  reviewIds: readonly string[] | null,
+): Promise<void> {
+  for (const table of SHOPPER_SIGNAL_TABLES) {
+    await db.query(
+      `delete from ${table} where tenant_id = $1 and ($2::uuid[] is null or review_id = any($2::uuid[]))`,
+      [tenantId, reviewIds],
+    );
+  }
 }
 
 function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): BlindRevisionView {
@@ -1075,16 +1285,67 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
   };
 
+  async function emitPublished(
+    tenantId: string,
+    reviewId: string,
+    published: PublishedEventDetail,
+  ): Promise<void> {
+    if (!deps.onReviewEvent) return;
+    await Promise.resolve(
+      deps.onReviewEvent({
+        kind: "review.published",
+        tenantId,
+        reviewId,
+        decisionId: published.decision.id,
+        productId: published.productId,
+        customerId: published.customerId,
+        verifiedBuyer: published.verifiedBuyer,
+        incentiveDisclosed: published.incentiveDisclosed,
+        hasMedia: published.hasMedia,
+      }),
+    ).catch(() => {});
+  }
+
+  async function readUnscrubbedReviewIdentityInTx(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+  ): Promise<CapturedReviewIdentity | undefined> {
+    const { rows } = await db.query<{
+      id: string;
+      orderId: string | null;
+      emailHmac: string | null;
+      emailKeyId: string | null;
+    }>(
+      `select id, order_id as "orderId", author_email_hmac as "emailHmac",
+         author_email_key_id as "emailKeyId"
+       from review
+       where tenant_id = $1 and id = $2 and scrubbed_at is null`,
+      [tenantId, reviewId],
+    );
+    return rows[0];
+  }
+
   /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
   async function eraseUnlessErased(
     tenantId: string,
     reviewId: string,
-    options: { readonly redactionGeneration?: string } = {},
+    options: EraseReviewsForRedactionOptions & { readonly redactionGeneration?: string } = {},
   ): Promise<void> {
+    let captured: CapturedReviewIdentity | undefined;
     await ttx(tenantId, async (db) => {
-      const review = await lockOrThrow(db, tenantId, reviewId);
-      if (review.state !== "erased") await erase(db, review, clock.now(), options);
+      const review = await lockForErasure(db, tenantId, reviewId, options);
+      if (options.onCapturedInTx || options.onCaptured) {
+        captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
+      }
+      if (review.state !== "erased") await erase(db, review, clock.now());
+      // Terminal leaf (Level 4-5): persist captured review identity into customer_redaction_job
+      // atomically inside this same transaction AFTER all review/outbox writes.
+      if (captured && options.onCapturedInTx) {
+        await options.onCapturedInTx(db, captured);
+      }
     });
+    if (captured) options.onCaptured?.(captured);
   }
 
   async function savePolicy(
@@ -1097,6 +1358,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
     return ttx(tenantId, async (db) => {
       if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
+      await assertTenantActive(db, tenantId);
       if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
       let config: PublishPolicyConfig;
       if ("proposal" in change) {
@@ -1243,6 +1505,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         tenantId,
         async (db) => {
           if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
+          await assertTenantActive(db, tenantId);
           const { host, current, needsBackfill } = await profileState(db, tenantId, true);
           if (expected?.tenantId !== tenantId) throw new ReviewError("command_conflict");
           const plan = diffProfile(current, proposal);
@@ -1313,6 +1576,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             approvedByRole: actor.role,
             now,
           });
+          if (!sameWidgetTheme(current.profile.widgets.theme, plan.desired.widgets.theme)) {
+            await enqueueWidgetThemeRefresh(db, tenantId, now);
+          }
           await assertTenantConfigWithinLimitsInTx(db, tenantId, {
             profileOverride: plan.desired,
             errorCode: "profile_invalid",
@@ -1339,6 +1605,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
       return ttx(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await options.assertInTx?.(db);
         const now = clock.now();
         const email = input.author?.email
@@ -1357,7 +1624,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           authorEmailKeyId: email?.keyId ?? null,
           orderId: input.order?.orderId ?? null,
           lineItemId: input.order?.lineItemId ?? null,
-          language: input.language ?? null,
+          language: reviewLanguage(input.language, content),
           source: input.source ?? "onsite",
           collectionMethod: input.collectionMethod ?? "unsolicited",
           verificationStatus: input.verification?.status ?? "unverified",
@@ -1378,9 +1645,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         });
         if (input.subject.kind === "product")
           await insertFeedEntry(db, { tenantId, reviewId, now });
+        await options.writeInTx?.(db, reviewId);
 
         const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
-        await screenRevision(db, review, 1, content, now, authorDisplayName);
+        const screening = await screenRevision(db, review, 1, content, now, authorDisplayName);
         const screened = publicationTransition(review.state, "finish_screening", "system");
         if (!screened.ok) throw new Error("the finish_screening row must be legal");
         await setReviewState(db, {
@@ -1390,14 +1658,33 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           publishedAt: false,
           now,
         });
-        return { reviewId };
-      }).then(async (res) => {
+        const published = await autoPublishIfClean(db, tenantId, reviewId, 1, screening, now);
+        // Terminal leaf (Level 4-5): coordinate matching review submissions (sampling, onsite,
+        // request link, or API) with any open `customer_redaction_job` by appending `reviewId`
+        // and incrementing `revision` so in-flight redactions loop and erase it before completing.
+        const authorEmail = input.author?.email?.trim();
+        await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
+          customerId: input.author?.customerId ?? null,
+          orderId: input.order?.orderId ?? null,
+          reviewId,
+          emailHmacs: email ? [{ hmac: email.hmac, keyId: email.keyId }] : [],
+          ...(authorEmail
+            ? {
+                hmacForKeyId: (keyId: string) =>
+                  emailHmac(keyring, tenantId, authorEmail, keyId).hmac,
+                fallbackKeyIds: keyring.keyIds(),
+              }
+            : {}),
+          now,
+        });
+        return { reviewId, published };
+      }).then(async ({ reviewId, published }) => {
         if (deps.onReviewEvent) {
           await Promise.resolve(
             deps.onReviewEvent({
               kind: "review.submitted",
               tenantId,
-              reviewId: res.reviewId,
+              reviewId,
               productId: input.subject.kind === "product" ? input.subject.productId : null,
               customerId: input.author?.customerId ?? null,
               verifiedBuyer: input.verification?.status === "verified_buyer",
@@ -1405,7 +1692,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             }),
           ).catch(() => {});
         }
-        return res;
+        if (published) await emitPublished(tenantId, reviewId, published);
+        return { reviewId, state: published ? ("published" as const) : ("pending" as const) };
       });
     },
 
@@ -1413,6 +1701,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const content = parseContent(rawContent);
       return ttx(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await options.assertInTx?.(db);
         const review = await lockOrThrow(db, tenantId, reviewId);
         const step = publicationTransition(review.state, "submit_revision", "reviewer");
@@ -1427,11 +1716,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           hash: bodyHash(content.body),
           now,
         });
+        await options.writeInTx?.(db, reviewId);
         const names = await db.query<{ name: string | null }>(
           "select author_display_name as name from review where id = $1",
           [reviewId],
         );
-        await screenRevision(
+        const screening = await screenRevision(
           db,
           { ...review, currentRevision: n },
           n,
@@ -1439,7 +1729,34 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           now,
           names.rows[0]?.name ?? null,
         );
-        return { revision: n };
+        const published = await autoPublishIfClean(db, tenantId, reviewId, n, screening, now);
+        // Terminal leaf (Level 4-5): if an open redaction job targets this review's identity,
+        // bump its revision so in-flight redaction loops to erase the newly submitted revision.
+        const meta = await db.query<{
+          customerId: string | null;
+          orderId: string | null;
+          emailHmac: string | null;
+          emailKeyId: string | null;
+        }>(
+          `select author_customer_id as "customerId", order_id as "orderId",
+             author_email_hmac as "emailHmac", author_email_key_id as "emailKeyId"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewId],
+        );
+        const revMeta = meta.rows[0];
+        await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
+          customerId: revMeta?.customerId ?? null,
+          orderId: revMeta?.orderId ?? null,
+          reviewId,
+          emailHmacs: revMeta?.emailHmac
+            ? [{ hmac: revMeta.emailHmac, keyId: revMeta.emailKeyId }]
+            : [],
+          now,
+        });
+        return { revision: n, published };
+      }).then(async ({ revision, published }) => {
+        if (published) await emitPublished(tenantId, reviewId, published);
+        return { revision };
       });
     },
 
@@ -1451,6 +1768,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("invalid_command_id");
       try {
         const outcome = await ttx(tenantId, async (db) => {
+          await assertTenantActive(db, tenantId);
           const review = await lockOrThrow(db, tenantId, reviewId);
           const command = parsed.value;
           const { record: decision, replayed } =
@@ -1470,25 +1788,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             deps.onReviewEvent &&
             (decision.action === "publish" || decision.action === "reject")
           ) {
-            const detail = await db.query<{
-              customerId: string | null;
-              verifiedBuyer: boolean;
-              incentiveDisclosed: boolean;
-              hasMedia: boolean;
-            }>(
-              `select r.author_customer_id as "customerId",
-                 (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
-                 coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
-                 exists (
-                   select 1 from review_media m
-                   where m.tenant_id = r.tenant_id
-                     and m.review_id = r.id
-                     and ($3::text <> 'publish' or m.status = 'published')
-                 ) as "hasMedia"
-               from review r where r.tenant_id = $1 and r.id = $2`,
-              [tenantId, review.id, decision.action],
-            );
-            meta = detail.rows[0];
+            meta = await decisionEventDetail(db, tenantId, review.id, decision.action);
           }
           return { decision, replayed, productId: review.productId, meta };
         });
@@ -1524,6 +1824,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       await ttx(tenantId, async (db) => {
         const owner = await flagOwner(db, tenantId, flagId);
         if (!owner) throw new ReviewError("not_found");
+        await assertTenantActive(db, tenantId);
         await lockOrThrow(db, tenantId, owner);
         const flag = await lockFlag(db, tenantId, flagId);
         if (!flag) throw new ReviewError("not_found");
@@ -1558,7 +1859,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           if ((await lockTenantLifecycle(db, tenantId)) !== "active") return undefined;
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
-          const row = await queueRow(db, tenantId, id);
+          // A moderator may have published the text since the candidates were read. Pending media
+          // can still hold the review in the queue, but the deadline never decides media, and a
+          // review held back by the old app waits for a person.
+          const row = await queueRow(db, tenantId, id, { textOnly: true });
           if (!row || row.heldBackAs !== null) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
           return (
@@ -1614,14 +1918,26 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       );
     },
 
-    async eraseReview(tenantId, reviewId) {
-      await ttx(tenantId, async (db) =>
-        erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()),
-      );
+    async eraseReview(tenantId, reviewId, options) {
+      let captured: CapturedReviewIdentity | undefined;
+      await ttx(tenantId, async (db) => {
+        const review = await lockForErasure(db, tenantId, reviewId, {});
+        if (review.state !== "erased" && (options?.onCapturedInTx || options?.onCaptured)) {
+          captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
+        }
+        await erase(db, review, clock.now());
+        if (captured && options?.onCapturedInTx) {
+          await options.onCapturedInTx(db, captured);
+        }
+      });
+      if (captured) options?.onCaptured?.(captured);
     },
 
     async finalizeErasure(tenantId, reviewId) {
       await ttx(tenantId, async (db) => {
+        // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
+        // redaction itself finalizes erasures.
+        await lockTenantState(db, tenantId);
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -1629,7 +1945,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const uncarried = await uncarriedKinds(db, tenantId);
         if (
           (await openJobsForReview(db, tenantId, reviewId, uncarried)) > 0 ||
-          (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now))
+          (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now)) ||
+          (await hasLeasedIntegrationDeliveryForReview(db, tenantId, reviewId, now))
         ) {
           throw new ReviewError("erasure_jobs_pending");
         }
@@ -1677,6 +1994,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await deleteShopperSignals(db, tenantId, [reviewId]);
+        await db.query("delete from review_translation where tenant_id = $1 and review_id = $2", [
+          tenantId,
+          reviewId,
+        ]);
+        await db.query(
+          "delete from review_translation_lease where tenant_id = $1 and review_id = $2",
+          [tenantId, reviewId],
+        );
         await db.query(
           `update incentive_issuance
            set state = 'erased',
@@ -1691,8 +2017,22 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             "delete from product_ai_summary where tenant_id = $1 and product_id = $2",
             [tenantId, review.productId],
           );
+          // An unpublished review leaves the input hash unchanged. Clearing the stored hash makes
+          // the next pass rebuild the chips instead of reading them as settled. The refresh state
+          // row is locked before the topics, the same order as `saveTopics`.
+          await db.query(
+            `update product_ai_refresh_state set topics_input_hash = null, attempted_at = '-infinity'
+             where tenant_id = $1 and product_id = $2`,
+            [tenantId, review.productId],
+          );
+          // Topic labels and samples may come from the erased text. The refresh pass rebuilds them.
+          await db.query("delete from product_ai_topic where tenant_id = $1 and product_id = $2", [
+            tenantId,
+            review.productId,
+          ]);
         }
         await scrubDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
+        await scrubIntegrationDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
         await writeTombstones(db, reviewId, now);
         const tenant = await db.query<{ redacting: boolean }>(
           "select redact_requested_at is not null as redacting from tenant where id = $1",
@@ -1719,6 +2059,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (!isUuid(tenantId) || !deps.deleteMediaBlob) return 0;
       const now = clock.now();
       const pending = await ttx(tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, now);
         const { rows } = await db.query<{ id: string; storageKey: string; attempts: number }>(
           `select id::text as id, storage_key as "storageKey", attempts
            from media_deletion_outbox
@@ -1798,6 +2140,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (!rows[0]) return idle;
         if (rows[0].redacted) return { ...idle, completed: true };
         await stopTenantDeliveries(db, tenantId, clock.now());
+        await stopTenantIntegrationDeliveries(db, tenantId, clock.now(), "tenant_redacted");
         return rows[0].generation;
       });
       if (typeof started !== "string") return started;
@@ -1874,8 +2217,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
+        // Summary, refresh state, then topics: the order `finalizeErasure` and `saveTopics` use.
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_refresh_state where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_topic where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_engagement_event where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_attributed_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_attribution_daily_rollup where tenant_id = $1", [
+          tenantId,
+        ]);
+        await db.query("delete from attribution_rollup_state where tenant_id = $1", [tenantId]);
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
+        await deleteShopperSignals(db, tenantId, null);
+        await db.query("delete from review_translation where tenant_id = $1", [tenantId]);
+        // A holder that outlives this delete saves nothing: it no longer owns the lease.
+        await db.query("delete from review_translation_lease where tenant_id = $1", [tenantId]);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,
         ]);
@@ -1886,15 +2242,22 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from mail_feedback_dedupe where tenant_id = $1", [tenantId]);
         await db.query("delete from mail_suppression_v2 where tenant_id = $1", [tenantId]);
         await db.query("delete from suppression where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_send_idempotency where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_suppression where tenant_id = $1", [tenantId]);
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
+        await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
         await db.query(
           "delete from incentive_issuance where tenant_id = $1 and (not revocation_pending or $2)",
           [tenantId, hostGrantEnded],
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
+        await db.query("delete from sampling_recipient where tenant_id = $1", [tenantId]);
+        await db.query("delete from sampling_campaign where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
+        await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(
@@ -1936,6 +2299,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: number;
           remainingCacheJobs: number;
           remainingMediaDeletes: number;
+          remainingMediaUploads: number;
           remainingVideoCleanups: number;
         }>(
           `select
@@ -1946,6 +2310,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
                 and kind <> all($2::outbox_kind[])) as "remainingCacheJobs",
              (select count(*)::int from media_deletion_outbox
               where tenant_id = $1 and done_at is null) as "remainingMediaDeletes",
+             (select count(*)::int from media_upload_intent
+              where tenant_id = $1) as "remainingMediaUploads",
              (select count(*)::int from review_media_video_cleanup
               where tenant_id = $1 and completed_at is null)
              + (select count(*)::int from review_media_video_asset
@@ -1956,6 +2322,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingMediaUploads: 0,
           remainingVideoCleanups: 0,
         };
         await enqueueShopRedactionRemovals(db, {
@@ -1969,16 +2336,24 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
           await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
         }
+        // Claims skip a redacting tenant, but a send confirmed before the redaction may still be
+        // in flight. Its lease holds the integration rows, and the redaction, until it settles.
+        const integrationLeased = await hasLeasedIntegrationDelivery(db, tenantId, clock.now());
+        if (remaining.remainingReviews === 0 && !integrationLeased) {
+          await deleteTenantIntegrations(db, tenantId);
+        }
         if (remaining.remainingReviews === 0 && remainingSyndicationRemovals === 0) {
           await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
             tenantId,
           ]);
           await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
         }
-        const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
+        const pendingMediaCount = remaining.remainingMediaDeletes + remaining.remainingMediaUploads;
+        const mediaDone = !deps.deleteMediaBlob || pendingMediaCount === 0;
         const completed =
           hostGrantDeleted &&
           !deliveryLeased &&
+          !integrationLeased &&
           !shopAppLeased &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
@@ -1996,31 +2371,53 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingHostGrants: hostGrantDeleted ? 0 : 1,
           remainingReviews: remaining.remainingReviews,
           remainingCacheJobs: remaining.remainingCacheJobs,
-          remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,
+          remainingMediaDeletes: deps.deleteMediaBlob ? pendingMediaCount : 0,
           remainingVideoCleanups: remaining.remainingVideoCleanups,
           remainingSyndicationRemovals,
         };
       });
     },
 
-    async finalizePendingErasures(tenantId, limit = 100) {
+    async finalizePendingErasures(tenantId, limit = 100, options = {}) {
       if (!isUuid(tenantId)) return [];
+      const allowedReviewIds = options.reviewIds
+        ? [...new Set(options.reviewIds.filter((id) => isUuid(id)))]
+        : undefined;
+      if (allowedReviewIds !== undefined && allowedReviewIds.length === 0) return [];
       const ids = await ttx(tenantId, async (db) => {
-        const { rows } = await db.query<{ id: string }>(
-          `select r.id
-           from review r
-           where r.tenant_id = $1
-             and r.state = 'erased'
-             and r.scrubbed_at is null
-             and not exists (
-               select 1 from outbox o
-               where o.tenant_id = r.tenant_id and o.review_id = r.id
-                 and ${ERASURE_BLOCKING_JOB_SQL}
-             )
-           order by r.updated_at asc
-           limit $2`,
-          [tenantId, limit, await uncarriedKinds(db, tenantId)],
-        );
+        const uncarried = await uncarriedKinds(db, tenantId);
+        const { rows } = allowedReviewIds
+          ? await db.query<{ id: string }>(
+              `select r.id
+               from review r
+               where r.tenant_id = $1
+                 and r.id = any($4::uuid[])
+                 and r.state = 'erased'
+                 and r.scrubbed_at is null
+                 and not exists (
+                   select 1 from outbox o
+                   where o.tenant_id = r.tenant_id and o.review_id = r.id
+                     and ${ERASURE_BLOCKING_JOB_SQL}
+                 )
+               order by r.updated_at asc
+               limit $2`,
+              [tenantId, limit, uncarried, allowedReviewIds],
+            )
+          : await db.query<{ id: string }>(
+              `select r.id
+               from review r
+               where r.tenant_id = $1
+                 and r.state = 'erased'
+                 and r.scrubbed_at is null
+                 and not exists (
+                   select 1 from outbox o
+                   where o.tenant_id = r.tenant_id and o.review_id = r.id
+                     and ${ERASURE_BLOCKING_JOB_SQL}
+                 )
+               order by r.updated_at asc
+               limit $2`,
+              [tenantId, limit, uncarried],
+            );
         return rows.map((row) => row.id);
       });
       const finalized: string[] = [];
@@ -2036,7 +2433,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return finalized;
     },
 
-    async eraseReviewsForCustomer(tenantId, customerId) {
+    async eraseReviewsForCustomer(tenantId, customerId, options) {
       if (!isUuid(tenantId)) return [];
       const rows = await ttx(tenantId, async (db) => {
         const res = await db.query<{ id: string }>(
@@ -2045,11 +2442,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id, options);
       return rows.map((row) => row.id);
     },
 
-    async eraseReviewsForEmail(tenantId, email) {
+    async eraseReviewsForEmail(tenantId, email, options) {
       if (!isUuid(tenantId)) return [];
       const matched = await ttx(tenantId, async (db) => {
         const { rows: keys } = await db.query<{ keyId: string }>(
@@ -2058,8 +2455,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId],
         );
         const ids: string[] = [];
-        for (const { keyId } of keys) {
-          const { hmac } = emailHmac(keyring, tenantId, email, keyId);
+        for (const { hmac, keyId } of emailHmacsForKeys(
+          keyring,
+          tenantId,
+          email,
+          keys.map((row) => row.keyId),
+        )) {
           const { rows } = await db.query<{ id: string }>(
             `select id from review where tenant_id = $1 and author_email_hmac = $2
                and author_email_key_id = $3 and state <> 'erased'`,
@@ -2069,11 +2470,26 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
         return ids;
       });
-      for (const id of matched) await eraseUnlessErased(tenantId, id);
+      for (const id of matched) await eraseUnlessErased(tenantId, id, options);
       return matched;
     },
 
-    async eraseReviewsForOrders(tenantId, orderIds) {
+    async eraseReviewsForEmailHmacs(tenantId, emailHmacs, options) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (!isUuid(tenantId) || hashes.length === 0) return [];
+      const matched = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ id: string }>(
+          `select id from review
+           where tenant_id = $1 and author_email_hmac = any($2::text[]) and state <> 'erased'`,
+          [tenantId, hashes],
+        );
+        return rows.map((row) => row.id);
+      });
+      for (const id of matched) await eraseUnlessErased(tenantId, id, options);
+      return matched;
+    },
+
+    async eraseReviewsForOrders(tenantId, orderIds, options) {
       if (!isUuid(tenantId) || orderIds.length === 0) return [];
       const rows = await ttx(tenantId, async (db) => {
         const res = await db.query<{ id: string }>(
@@ -2083,11 +2499,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id, options);
       return rows.map((row) => row.id);
     },
 
-    async redactionOrderIds(tenantId, customerId, emails) {
+    async redactionOrderIds(tenantId, customerId, emails, extraEmailHmacs = []) {
       if (!isUuid(tenantId)) return [];
       return ttx(tenantId, async (db) => {
         const { rows: keys } = await db.query<{ keyId: string }>(
@@ -2095,9 +2511,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where tenant_id = $1 and author_email_key_id is not null`,
           [tenantId],
         );
-        const hmacs = emails.flatMap((email) =>
-          keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
-        );
+        const keyIds = keys.map((row) => row.keyId);
+        const hmacs = [
+          ...new Set([
+            ...emails.flatMap((email) =>
+              emailHmacsForKeys(keyring, tenantId, email, keyIds).map((h) => h.hmac),
+            ),
+            ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
+          ]),
+        ];
         const { rows } = await db.query<{ orderId: string }>(
           `select distinct order_id as "orderId" from review
            where tenant_id = $1 and order_id is not null
@@ -2105,6 +2527,68 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId, customerId, hmacs],
         );
         return rows.map((row) => row.orderId);
+      });
+    },
+
+    async recoverReviewRedactionTargets(
+      tenantId,
+      customerId,
+      emails,
+      extraEmailHmacs = [],
+      orderIds = [],
+    ) {
+      if (!isUuid(tenantId)) return { orderIds: [], reviewIds: [], emailHmacs: [] };
+      return ttx(tenantId, async (db) => {
+        const { rows: keys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
+        );
+        const keyIds = keys.map((row) => row.keyId);
+        const hmacs = [
+          ...new Set([
+            ...emails.flatMap((email) =>
+              emailHmacsForKeys(keyring, tenantId, email, keyIds).map((h) => h.hmac),
+            ),
+            ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
+          ]),
+        ];
+        const { rows } = await db.query<{
+          id: string;
+          orderId: string | null;
+          emailHmac: string | null;
+          emailKeyId: string | null;
+        }>(
+          `select id, order_id as "orderId", author_email_hmac as "emailHmac",
+             author_email_key_id as "emailKeyId"
+           from review
+           where tenant_id = $1
+             and scrubbed_at is null
+             and (
+               author_customer_id = $2
+               or order_id = any($3::text[])
+               or author_email_hmac = any($4::text[])
+             )`,
+          [tenantId, customerId, [...orderIds], hmacs],
+        );
+        const seenHmacs = new Map<string, string | null>();
+        const foundOrders = new Set<string>();
+        const foundReviews = new Set<string>();
+        for (const row of rows) {
+          foundReviews.add(row.id);
+          if (row.orderId) foundOrders.add(row.orderId);
+          if (row.emailHmac) {
+            const existing = seenHmacs.get(row.emailHmac);
+            if (existing === undefined || (existing === null && row.emailKeyId !== null)) {
+              seenHmacs.set(row.emailHmac, row.emailKeyId);
+            }
+          }
+        }
+        return {
+          orderIds: [...foundOrders],
+          reviewIds: [...foundReviews],
+          emailHmacs: [...seenHmacs.entries()].map(([hmac, keyId]) => ({ hmac, keyId })),
+        };
       });
     },
 
@@ -2136,6 +2620,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("not_found");
       }
       return ttx(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const { rows } = await db.query<ModerationMediaView>(
@@ -2199,6 +2684,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("invalid_command_id");
       }
       return ttx(rawTenantId, async (db) => {
+        await assertTenantActive(db, rawTenantId);
         const review = await lockOrThrow(db, rawTenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const { tenantId } = review;

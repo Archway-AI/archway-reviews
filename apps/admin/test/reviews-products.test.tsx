@@ -146,10 +146,10 @@ describe("the product on a published review", () => {
     const view = mount(<DecidedTab />, { client: createSampleReviewsAdminClient() });
     unmount = view.unmount;
     await pass();
-    click(byText(document.body, "button", /^(Open|Reply)$/));
+    click(byText(document.body, "button", /^(Open|Reply|Details)$/));
     await pass();
-    expect(picker()?.textContent).toContain("Walnut serving tray");
-    expect(picker()?.textContent).not.toContain("sku-walnut-tray");
+    expect(picker()?.textContent).toContain("Pour-over kettle");
+    expect(picker()?.textContent).not.toContain("sku-pour-over-kettle");
   });
 });
 

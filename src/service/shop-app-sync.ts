@@ -4,6 +4,11 @@ import { MAX_BODY_CHARS, MAX_TITLE_CHARS } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { ImportSource, NormalizedImportRow } from "../domain/import-key.ts";
+import {
+  incentiveDisclosureLabel,
+  isIncentivizedReview,
+  specificIncentiveDisclosure,
+} from "../domain/incentive-disclosure.ts";
 import { isRecord } from "../domain/policy.ts";
 import { insiderLabel } from "../domain/syndication-feed.ts";
 import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
@@ -18,6 +23,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { ImportService } from "./importers.ts";
+import { recordShadowAction } from "./shadow-fence.ts";
 
 export const SHOP_APP_SYNC_NAMESPACE = WIDGET_NAMESPACE;
 export const SHOP_APP_SYNC_KEY = "shop_app_sync";
@@ -74,6 +80,11 @@ export interface ShopAppSyncServiceDeps {
   readonly leaseWaitMs?: number;
   readonly leaseMs?: number;
   readonly hostDeadlineMs?: number;
+  /** Records each sync and never resolves a shop session or calls Shopify. */
+  readonly shadowMode?: boolean;
+  readonly shadowSinkUrl?: string;
+  readonly shadowFetch?: typeof fetch;
+  readonly shadowLog?: (line: string) => void;
 }
 
 export interface ShopAppIngestSummary {
@@ -90,7 +101,7 @@ interface PublishedReviewRow {
   body: string;
   authorName: string | null;
   verified: boolean;
-  incentive: { disclosed?: boolean } | null;
+  incentive: { kind?: string; disclosed?: boolean } | null;
   affiliation: "none" | "employee" | "affiliated";
   submittedAt: Date;
 }
@@ -193,6 +204,13 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   const leaseMs = deps.leaseMs ?? SHOP_APP_SYNC_LEASE_MS;
   const hostDeadlineMs = deps.hostDeadlineMs ?? SHOP_APP_SYNC_HOST_DEADLINE_MS;
   const leaseWaitMs = deps.leaseWaitMs ?? leaseMs;
+  const shadow = deps.shadowMode
+    ? {
+        ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+        ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+        ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+      }
+    : null;
 
   async function claimLease(tenantId: string, productId: string, key: string): Promise<string> {
     const token = randomUUID();
@@ -264,8 +282,10 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
       const key = `${tenantId}\0${canonicalId}`;
       const token = await claimLease(tenantId, canonicalId, key);
       try {
-        const session = await deps.resolveShopSession(tenantId);
-        if (!session) throw new HostAdapterError("no_session", "No host session for tenant");
+        const session = shadow ? null : await deps.resolveShopSession(tenantId);
+        if (!shadow && !session) {
+          throw new HostAdapterError("no_session", "No host session for tenant");
+        }
         const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
           await assertTenantActive(db, tenantId);
           const summary = await db.query<{
@@ -316,20 +336,27 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
                   : Math.round((Number(ratingSum) / reviewCount) * 100) / 100,
               ratingHistogram: { "1": r1, "2": r2, "3": r3, "4": r4, "5": r5 },
             },
-            reviews: newest.rows.map((r) => ({
-              id: r.reviewId,
-              rating: r.rating,
-              title: r.title,
-              body: r.body,
-              author: r.authorName?.trim() || "Anonymous",
-              verifiedPurchase: r.verified,
-              submittedAt: r.submittedAt.toISOString(),
-              disclosures: {
-                incentivized: r.incentive?.disclosed === true,
-                incentiveDisclosed: r.incentive?.disclosed === true,
-                insiderLabel: insiderLabel(r.affiliation),
-              },
-            })),
+            reviews: newest.rows.map((r) => {
+              // Only a specific text (free product) is added, so a coupon review is unchanged.
+              const disclosureText = specificIncentiveDisclosure(
+                incentiveDisclosureLabel(r.incentive),
+              );
+              return {
+                id: r.reviewId,
+                rating: r.rating,
+                title: r.title,
+                body: r.body,
+                author: r.authorName?.trim() || "Anonymous",
+                verifiedPurchase: r.verified,
+                submittedAt: r.submittedAt.toISOString(),
+                disclosures: {
+                  incentivized: isIncentivizedReview(r.incentive),
+                  incentiveDisclosed: isIncentivizedReview(r.incentive),
+                  ...(disclosureText ? { disclosureText } : {}),
+                  insiderLabel: insiderLabel(r.affiliation),
+                },
+              };
+            }),
           });
 
           if (options.confirmSend && !(await options.confirmSend(db))) {
@@ -357,6 +384,20 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
             "payload_too_large",
             `Shop App sync payload exceeds ${maxPayloadBytes} bytes`,
           );
+        }
+        // Only shadow mode gets here without a session: record the write instead of making it.
+        if (!session) {
+          await recordShadowAction({
+            ...shadow,
+            action: "shop_app_sync",
+            payload: {
+              tenantId,
+              productId: canonicalId,
+              reviewCount: prepared.reviewCount,
+              payloadBytes: Buffer.byteLength(prepared.value, "utf8"),
+            },
+          });
+          return { productId: canonicalId, reviewCount: prepared.reviewCount };
         }
         const hostTimeoutMs = Math.min(
           hostDeadlineMs,

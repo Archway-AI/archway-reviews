@@ -1,9 +1,23 @@
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
+import {
+  decideInsightRefresh,
+  INSIGHT_REFRESH,
+  KEYWORD_TOPICS,
+  parseModelTopics,
+  publicTopic,
+  rankTopics,
+  refreshBackoffMs,
+  topicPattern,
+  withCriticalKeywordTopics,
+  type PublicProductTopic,
+  type TopicCandidate,
+} from "../domain/ai-topics.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { isRecord } from "../domain/policy.ts";
 import {
   redactPiiForAi,
   safeText,
@@ -12,20 +26,73 @@ import {
   validateBalancedAiSummary,
   validateQuestionBody,
   validateReviewAttributes,
-  type SummaryOutput,
+  type SummaryModelOutput,
   type SummaryReview,
 } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  bumpMatchingOpenRedactionJobsInTx,
+  lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+} from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
 import type { StoredSummary } from "../store/qa-and-ai.ts";
 
-export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryOutput>;
+export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryModelOutput>;
+
+/** How far back the refresh pass looks for review changes. Older products wait for a new change. */
+const REFRESH_CHANGE_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
+
+export interface InsightRefreshResult {
+  /** Products whose topics, and maybe summary, were saved. Their widget metafields need a rewrite. */
+  readonly refreshed: readonly string[];
+  readonly modelCalls: number;
+  readonly failed: number;
+  /** The tenant's AI budget refused a model call. No more model calls ran for it this pass. */
+  readonly rateLimited: boolean;
+}
+
+/**
+ * Recounts `candidates` (or the keyword lexicon when the model offered none, or none of its
+ * topics is mentioned) over the published corpus and saves the set under `generationSeq`.
+ */
+async function saveTopicSet(
+  db: Db,
+  tenant: string,
+  product: string,
+  modelCandidates: readonly TopicCandidate[] | null,
+  inputHash: string,
+  generationSeq: string,
+  now: Date,
+): Promise<void> {
+  const rank = async (candidates: readonly TopicCandidate[]) =>
+    rankTopics(
+      candidates,
+      await store.topicStats(
+        db,
+        tenant,
+        product,
+        candidates.map((c) => ({ slug: c.slug, pattern: topicPattern(c.keywords) })),
+      ),
+    );
+  const modelTopics = modelCandidates ? await rank(modelCandidates) : [];
+  const keywordTopics = await rank(KEYWORD_TOPICS);
+  const topics =
+    modelTopics.length === 0
+      ? keywordTopics
+      : withCriticalKeywordTopics(modelTopics, keywordTopics);
+  await store.saveTopics(db, tenant, product, topics, inputHash, generationSeq, now);
+}
 export type DraftProvider = (review: SummaryReview) => Promise<string>;
-/** Counts one model call against the actor key and the tenant key together, or against neither. */
+/**
+ * Counts one model call against the actor key and the tenant key together, or against neither.
+ * A system call has no actor, so it passes only the tenant key.
+ */
 export type AiGenerationLimiter = (
-  keys: readonly [actor: string, tenant: string],
+  keys: readonly [actor: string, tenant: string] | readonly [tenant: string],
 ) =>
   | { readonly allowed: boolean; readonly retryAfterSec: number }
   | Promise<{ readonly allowed: boolean; readonly retryAfterSec: number }>;
@@ -59,6 +126,17 @@ function checkId(id: string) {
   if (!isUuid(id)) throw new ReviewError("not_found");
 }
 
+/** What `assertTenantActive` throws for a missing, uninstalled or redacting tenant. */
+function isTenantInactive(error: unknown): boolean {
+  return (
+    error instanceof ReviewError &&
+    (error.code === "not_found" ||
+      (error.code === "illegal_transition" &&
+        isRecord(error.detail) &&
+        error.detail.reason === "tenant_inactive"))
+  );
+}
+
 function displayName(input: AuthoredText) {
   return input.authorDisplayName === undefined ? null : safeText(input.authorDisplayName, 1, 100);
 }
@@ -70,6 +148,11 @@ export type QaLifecycleEvent =
       readonly questionId: string;
       readonly productId: string;
       readonly body: string;
+      /**
+       * The asker's address, in memory only: the question stores just its HMAC. Integrations
+       * seal it on the pending delivery and drop it once that delivery finishes.
+       */
+      readonly email?: string;
     }
   | {
       readonly kind: "question.published";
@@ -102,12 +185,16 @@ export function createQaAndAiService({
   function run<T>(tenant: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenant, fn);
   }
-  async function spendAiBudget(tenant: string, actor: Extract<Actor, { kind: "person" }>) {
+  async function spendAiBudget(
+    tenant: string,
+    actor: Extract<Actor, { kind: "person" | "system" }>,
+  ) {
     if (!limitAiGeneration) return;
-    const result = await limitAiGeneration([
-      `ai:actor:${tenant}:${actor.id}`,
-      `ai:tenant:${tenant}`,
-    ]);
+    const result = await limitAiGeneration(
+      actor.kind === "person"
+        ? [`ai:actor:${tenant}:${actor.id}`, `ai:tenant:${tenant}`]
+        : [`ai:tenant:${tenant}`],
+    );
     if (!result.allowed)
       throw new ReviewError("rate_limited", { retryAfterSec: result.retryAfterSec });
   }
@@ -142,16 +229,39 @@ export function createQaAndAiService({
   ): Promise<StoredSummary> {
     return withSummaryActivity(tenant, product, async (activity) => {
       const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
-      const summary = await summarize(tenant, product, provider, reviews, inputHash);
+      const { summary, topics } = await summarize(tenant, product, provider, reviews, inputHash);
       await run(tenant, async (db) => {
+        // The tenant row first (FOR SHARE), then the summary, refresh state and topic rows.
+        await assertTenantActive(db, tenant);
         if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
           throw new ReviewError("stale_revision");
         await store.saveSummary(db, tenant, summary, generationSeq);
+        await saveTopicSet(db, tenant, product, topics, inputHash, generationSeq, clock.now());
         if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
           throw new ReviewError("stale_revision");
       });
       activity.saves += 1;
       return summary;
+    });
+  }
+
+  /** Topics without a model call: the stored model topics recounted, or the keyword lexicon. */
+  async function refreshTopics(tenant: string, product: string, inputHash: string) {
+    const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
+    await run(tenant, async (db) => {
+      await assertTenantActive(db, tenant);
+      if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
+        throw new ReviewError("stale_revision");
+      const model = await store.modelTopicDefinitions(db, tenant, product);
+      await saveTopicSet(
+        db,
+        tenant,
+        product,
+        model.length > 0 ? model : null,
+        inputHash,
+        generationSeq,
+        clock.now(),
+      );
     });
   }
 
@@ -161,7 +271,7 @@ export function createQaAndAiService({
     provider: SummarizeProvider,
     reviews: readonly SummaryReview[],
     inputHash: string,
-  ): Promise<StoredSummary> {
+  ): Promise<{ summary: StoredSummary; topics: TopicCandidate[] | null }> {
     const sourceReviewCount = reviews.length;
     let minRatingSeen = 5,
       maxRatingSeen = 1,
@@ -176,19 +286,23 @@ export function createQaAndAiService({
       title: review.title === null ? null : redactPiiForAi(review.title),
       body: review.body === null ? null : redactPiiForAi(review.body),
     }));
-    const output = validateBalancedAiSummary(await provider(scrubbedReviews), {
+    const raw = await provider(scrubbedReviews);
+    const output = validateBalancedAiSummary(raw, {
       sourceReviewCount,
       criticalCount,
       positiveCount: sourceReviewCount - criticalCount,
     });
     return {
-      ...output,
-      productId: product,
-      sourceReviewCount,
-      minRatingSeen,
-      maxRatingSeen,
-      inputHash,
-      generatedAt: clock.now(),
+      summary: {
+        ...output,
+        productId: product,
+        sourceReviewCount,
+        minRatingSeen,
+        maxRatingSeen,
+        inputHash,
+        generatedAt: clock.now(),
+      },
+      topics: parseModelTopics(raw.topics),
     };
   }
 
@@ -203,7 +317,19 @@ export function createQaAndAiService({
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
       const created = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
-        return store.insertQuestion(db, tenant, product, name, email, body, clock.now());
+        await lockTenantRedactionGateShared(db, tenant);
+        const now = clock.now();
+        const row = await store.insertQuestion(db, tenant, product, name, email, body, now);
+        if (email && input.email !== undefined) {
+          const rawEmail = input.email;
+          await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
+            emailHmacs: [{ hmac: email.hmac, keyId: email.keyId }],
+            hmacForKeyId: (keyId: string) => emailHmac(keyring, tenant, rawEmail, keyId).hmac,
+            fallbackKeyIds: keyring.keyIds(),
+            now,
+          });
+        }
+        return row;
       });
       if (onQaEvent) {
         await Promise.resolve(
@@ -213,6 +339,7 @@ export function createQaAndAiService({
             questionId: created.id,
             productId: created.productId,
             body: created.body,
+            ...(input.email !== undefined ? { email: input.email } : {}),
           }),
         ).catch(() => {});
       }
@@ -227,7 +354,10 @@ export function createQaAndAiService({
       person(actor);
       checkId(id);
       if (state !== "published" && state !== "hidden") throw new ReviewError("invalid_command");
-      const updated = await run(tenant, (db) => store.moderate(db, tenant, id, state, clock.now()));
+      const updated = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.moderate(db, tenant, id, state, clock.now());
+      });
       if (onQaEvent && updated.state === "published") {
         await Promise.resolve(
           onQaEvent({
@@ -255,7 +385,9 @@ export function createQaAndAiService({
       const author = safeText(actor.id, 1, 512);
       const created = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
-        return store.insertAnswer(
+        await lockTenantRedactionGateShared(db, tenant);
+        const now = clock.now();
+        const row = await store.insertAnswer(
           db,
           tenant,
           id,
@@ -263,8 +395,15 @@ export function createQaAndAiService({
           author,
           name,
           body,
-          clock.now(),
+          now,
         );
+        if (input.authorKind === "verified_buyer") {
+          await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
+            customerId: author,
+            now,
+          });
+        }
+        return row;
       });
       if (onQaEvent) {
         await Promise.resolve(
@@ -278,6 +417,52 @@ export function createQaAndAiService({
         ).catch(() => {});
       }
       return created;
+    },
+    async updateAnswer(
+      tenant: string,
+      id: string,
+      patch: { body?: string; state?: "published" | "hidden" },
+      actor: Actor,
+    ) {
+      person(actor);
+      checkId(id);
+      if (patch.body === undefined && patch.state === undefined) {
+        throw new ReviewError("invalid_command");
+      }
+      if (patch.state !== undefined && patch.state !== "published" && patch.state !== "hidden") {
+        throw new ReviewError("invalid_command");
+      }
+      const { before, updated } = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        const current = await store.lockAnswer(db, tenant, id);
+        if (current.state === "erased") throw new ReviewError("not_found");
+        let body: string | undefined;
+        if (patch.body !== undefined) {
+          if (current.authorKind !== "merchant") {
+            throw new ReviewError("illegal_transition", { reason: "answer_body_not_editable" });
+          }
+          body = validateAnswerBody(patch.body, "merchant", actor);
+        }
+        return {
+          before: current.state,
+          updated: await store.updateAnswer(db, tenant, id, {
+            ...(body !== undefined ? { body } : {}),
+            ...(patch.state !== undefined ? { state: patch.state } : {}),
+          }),
+        };
+      });
+      if (onQaEvent && before !== "published" && updated.state === "published") {
+        await Promise.resolve(
+          onQaEvent({
+            kind: "answer.published",
+            tenantId: tenant,
+            questionId: updated.questionId,
+            answerId: updated.id,
+            authorKind: updated.authorKind,
+          }),
+        ).catch(() => {});
+      }
+      return updated;
     },
     async listPublishedQa(
       tenant: string,
@@ -319,23 +504,48 @@ export function createQaAndAiService({
     },
     async eraseQaForEmail(tenant: string, email: string) {
       return run(tenant, async (db) => {
+        // Tenant row first, without asserting active: erasure runs for an uninstalled tenant.
+        await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
         const keys = await store.emailKeys(db, tenant);
         return store.eraseQuestions(
           db,
           tenant,
-          keys.map(({ key }) => emailHmac(keyring, tenant, email, key).hmac),
+          emailHmacsForKeys(
+            keyring,
+            tenant,
+            email,
+            keys.map(({ key }) => key),
+          ).map((h) => h.hmac),
+          clock.now(),
         );
+      });
+    },
+    async eraseQaForEmailHmacs(tenant: string, emailHmacs: readonly string[]) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (hashes.length === 0) return 0;
+      return run(tenant, async (db) => {
+        await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
+        return store.eraseQuestions(db, tenant, hashes, clock.now());
       });
     },
     async eraseQaForCustomer(tenant: string, customerId: string) {
       const normalized = customerId.trim();
       if (!normalized) return 0;
-      return run(tenant, (db) => store.eraseAnswersByAuthor(db, tenant, normalized));
+      return run(tenant, async (db) => {
+        await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
+        return store.eraseAnswersByAuthor(db, tenant, normalized);
+      });
     },
     async setReviewAttributes(tenant: string, id: string, attributes: unknown) {
       checkId(id);
       const attrs = validateReviewAttributes(attributes);
-      return run(tenant, (db) => store.replaceAttributes(db, tenant, id, attrs, clock.now()));
+      return run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.replaceAttributes(db, tenant, id, attrs, clock.now());
+      });
     },
     getProductAttributeSummary(tenant: string, product: string) {
       return run(tenant, (db) => store.attributeSummary(db, tenant, product));
@@ -347,13 +557,15 @@ export function createQaAndAiService({
       actor: Actor,
       { force = false }: { force?: boolean } = {},
     ): Promise<StoredSummary> {
-      person(actor);
+      if (actor.kind !== "system") person(actor);
       if (force) requireLead(actor);
       return withSummaryActivity(tenant, product, async (activity) => {
         let savesBeforeRead = activity.saves;
-        const { reviews, inputHash } = await run(tenant, (db) =>
-          store.publishedReviews(db, tenant, product),
-        );
+        // No model call for an uninstalled or redacting tenant.
+        const { reviews, inputHash } = await run(tenant, async (db) => {
+          await assertTenantActive(db, tenant);
+          return store.publishedReviews(db, tenant, product);
+        });
         if (!force) {
           const existing = await run(tenant, (db) => store.findSummary(db, tenant, product));
           if (existing?.inputHash === inputHash) return existing;
@@ -415,12 +627,149 @@ export function createQaAndAiService({
         return current === summary.inputHash ? summary : null;
       });
     },
+    /** The stored topics, only while they describe the reviews now published. Else empty. */
+    getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {
+      return run(tenant, async (db) => {
+        const topics = await store.findTopics(db, tenant, product);
+        if (topics.length === 0) return [];
+        const current = await store.publishedInputHash(db, tenant, product);
+        return topics.every((t) => t.inputHash === current) ? topics.map(publicTopic) : [];
+      });
+    },
+    /**
+     * One bounded background pass for a tenant: products with 3+ published reviews whose
+     * reviews changed get their topics recounted and, with a `provider`, a new summary. Pacing
+     * is `decideInsightRefresh`. Each model call spends the tenant's AI budget. A refused call
+     * stops model calls for the tenant until the next pass, and that product keeps its change
+     * unseen so a later pass makes the call.
+     */
+    async refreshDueInsights(
+      tenant: string,
+      {
+        provider,
+        maxProducts = 20,
+        maxModelCalls = 2,
+      }: {
+        readonly provider: SummarizeProvider | null;
+        readonly maxProducts?: number;
+        readonly maxModelCalls?: number;
+      },
+    ): Promise<InsightRefreshResult> {
+      const now = clock.now();
+      const candidates = await run(tenant, async (db) =>
+        (await lockTenantLifecycle(db, tenant)) === "active"
+          ? store.refreshCandidates(
+              db,
+              tenant,
+              now,
+              new Date(now.getTime() - REFRESH_CHANGE_LOOKBACK_MS),
+              maxProducts,
+            )
+          : [],
+      );
+      const refreshed: string[] = [];
+      let modelCalls = 0;
+      let failed = 0;
+      let rateLimited = false;
+      for (const candidate of candidates) {
+        const product = candidate.productId;
+        const seen = () =>
+          run(tenant, async (db) => {
+            if ((await lockTenantLifecycle(db, tenant)) !== "active") return;
+            await store.markRefreshSeen(db, tenant, product, candidate.lastChangeAt, clock.now());
+          });
+        try {
+          const { inputHash, summaryInputHash } = await run(tenant, async (db) => ({
+            inputHash: await store.publishedInputHash(db, tenant, product),
+            summaryInputHash: (await store.findSummary(db, tenant, product))?.inputHash ?? null,
+          }));
+          const decision = decideInsightRefresh({
+            now,
+            publishedCount: candidate.publishedCount,
+            inputHash,
+            lastChangeAt: candidate.lastChangeAt,
+            state: candidate.state,
+            summaryInputHash,
+            summaryAvailable: provider !== null,
+          });
+          if (decision.kind === "wait") continue;
+          if (decision.kind === "settled") {
+            await seen();
+            continue;
+          }
+          let summaryDone = !decision.summary;
+          let summaryError: unknown;
+          if (decision.summary && provider && !rateLimited && modelCalls < maxModelCalls) {
+            // The model reads only the reviews the decision was made on, and only enough of them.
+            // Checked again here: an uninstall during the pass must stop review text reaching the
+            // model, not only the save after it.
+            const { reviews, inputHash: reviewsHash } = await run(tenant, async (db) => {
+              await assertTenantActive(db, tenant);
+              return store.publishedReviews(db, tenant, product);
+            });
+            if (reviewsHash !== inputHash) throw new ReviewError("stale_revision");
+            if (reviews.length < INSIGHT_REFRESH.minPublishedReviews) {
+              summaryError = new ReviewError("invalid_content", { reason: "insufficient_reviews" });
+            } else {
+              const budget = limitAiGeneration
+                ? await limitAiGeneration([`ai:worker:${tenant}`, `ai:tenant:${tenant}`])
+                : { allowed: true };
+              if (budget.allowed) {
+                modelCalls += 1;
+                try {
+                  await generate(tenant, product, provider, reviews, inputHash);
+                  summaryDone = true;
+                } catch (error) {
+                  if (error instanceof ReviewError && error.code === "stale_revision") throw error;
+                  if (isTenantInactive(error)) throw error;
+                  summaryError = error;
+                }
+              } else {
+                rateLimited = true;
+              }
+            }
+          }
+          if (!summaryDone) {
+            // Keep the chips current while the summary waits for budget or after a failed model
+            // call. The save counts as a refresh, so the cooldown paces the retry.
+            if (candidate.state?.topicsInputHash !== inputHash) {
+              await refreshTopics(tenant, product, inputHash);
+              refreshed.push(product);
+            }
+            if (summaryError !== undefined) throw summaryError;
+            continue;
+          }
+          if (!decision.summary) await refreshTopics(tenant, product, inputHash);
+          await seen();
+          refreshed.push(product);
+        } catch (error) {
+          // Reviews changed during the pass: the next pass sees the new change.
+          if (error instanceof ReviewError && error.code === "stale_revision") continue;
+          // The tenant was uninstalled or asked to redact during the pass: write nothing more.
+          if (isTenantInactive(error)) break;
+          failed += 1;
+          const failures = (candidate.state?.failureCount ?? 0) + 1;
+          await run(tenant, async (db) => {
+            if ((await lockTenantLifecycle(db, tenant)) !== "active") return;
+            await store.markRefreshFailed(
+              db,
+              tenant,
+              product,
+              new Date(clock.now().getTime() + refreshBackoffMs(failures)),
+            );
+          }).catch(() => {});
+        }
+      }
+      return { refreshed, modelCalls, failed, rateLimited };
+    },
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
       person(actor);
       checkId(id);
-      const { effectiveReason, ...review } = await run(tenant, (db) =>
-        store.decidedReview(db, tenant, id),
-      );
+      // No model call for an uninstalled or redacting tenant.
+      const { effectiveReason, ...review } = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.decidedReview(db, tenant, id);
+      });
       if (effectiveReason === "personal_info") {
         throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
       }
