@@ -45,6 +45,7 @@ import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
@@ -9642,6 +9643,422 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         ),
       );
       expect(upg2.rows[0]).toEqual({ customerId: "cA", emailHmac: hashA });
+    });
+
+    it.each([
+      "idOnlyB_scheduled_k1Active",
+      "idOnlyB_scheduled_k1Retired",
+      "emailOnlyB_scheduled_k1Active",
+      "emailOnlyB_scheduled_k1Retired",
+      "idOnlyB_sent_k1Active",
+      "emailOnlyB_sent_k1Active",
+      "idOnlyB_reviewed_k1Active",
+      "emailOnlyB_reviewed_k1Active",
+    ] as const)(
+      "FINAL17-P1-01 (%s): replacing an order's identity isolates scheduled and already-sent historical request rows so subsequent redaction of B never absorbs A's email HMAC via reused order_id (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final17-01-${modeSlug.slice(0, 28)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const key1Bytes = new Uint8Array(32).fill(105);
+        const key2Bytes = new Uint8Array(32).fill(106);
+        const keyringK1K2 = derivedKeyring({ k1: key1Bytes, k2: key2Bytes }, "k2");
+        const keyringK2Only = derivedKeyring({ k2: key2Bytes }, "k2");
+
+        const isIdOnlyB = mode.startsWith("idOnlyB_");
+        const isAlreadySent = mode.includes("_sent_");
+        const isAlreadyReviewed = mode.includes("_reviewed_");
+        const isK1Retired = mode.endsWith("_k1Retired");
+
+        const customerAId = "87211";
+        const customerBId = "87212";
+        const emailA = `f17-a-${modeSlug}@example.com`;
+        const emailB = `f17-b-${modeSlug}@example.com`;
+        const hashAK1 = emailHmac(keyringK1K2, tenantId!, emailA, "k1").hmac;
+        const hashAK2 = emailHmac(keyringK1K2, tenantId!, emailA, "k2").hmac;
+        const hashBK1 = emailHmac(keyringK1K2, tenantId!, emailB, "k1").hmac;
+        const hashBK2 = emailHmac(keyringK1K2, tenantId!, emailB, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const setupSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed A's independent review, sampling recipient, and order `oa` `{A, A}`.
+        const { reviewId: reviewAId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA },
+          content: { title: "A review", body: "Must survive B's deletion.", rating: 5 },
+        });
+        const camp = await setupSampling.transition(
+          tenantId!,
+          (
+            await setupSampling.createCampaign(tenantId!, {
+              name: `FINAL17-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await setupSampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA, productId: "prod-r1" },
+        ]);
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          customerId: customerAId,
+          email: emailA,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 2. Fulfill `oa` so a `request` row carrying A's email_hmac is scheduled (or already sent!).
+        await setupRequests.handleOrderFulfilled(tenantId!, "oa");
+        if (isAlreadySent) {
+          w.clock.advance(20 * DAY);
+          await setupRequests.processDueJobs(`f17-send-${mode}`);
+          const sentCheck = await withTenantTransaction(appPool, tenantId!, (db) =>
+            db.query<{ state: string }>(
+              `select state from request where tenant_id = $1 and order_id = 'oa' and step = 'first'`,
+              [tenantId],
+            ),
+          );
+          expect(sentCheck.rows[0]?.state).toBe("sent");
+        }
+        if (isAlreadyReviewed) {
+          await setupCore.submitReview(tenantId!, {
+            subject: { kind: "product", productId: "prod-r2" },
+            author: { customerId: customerAId, displayName: "Customer A", email: emailA },
+            order: { orderId: "oa", lineItemId: "li-oa" },
+            content: { title: "A order review", body: "Verified purchase on oa.", rating: 5 },
+          });
+        }
+
+        // 3. Replay `oa` with `{B, undefined}` or `{undefined, B}` (triggers `replace`).
+        const activeKeyring = isK1Retired ? keyringK2Only : keyringK1K2;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const activeCro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const activeQa = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          sender: activeRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isIdOnlyB ? { customerId: customerBId } : { email: emailB }),
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 4. Execute customer redaction for B (without explicit order IDs; with B's email ONLY for
+        // the email-only replacement where B has no customerId on `oa`, or omitted email for ID-only B).
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          requests: activeRequests,
+          cro: activeCro,
+          qaAndAi: activeQa,
+          sampling: activeSampling,
+        });
+        const redactBRes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerBId}`,
+              ...(isIdOnlyB ? {} : { email: emailB }),
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactBRes.status).toBe(200);
+
+        // 5. Verify ZERO A records were erased or suppressed!
+        const afterB = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const revA = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewAId],
+          );
+          const recA = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2 and email_hmac = $3`,
+            [tenantId, camp.id, hashAK2],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            revA: revA.rows[0],
+            recA: recA.rows[0]!.n,
+            suppressions: suppressions.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(afterB.openJobs).toBe(0);
+        expect(afterB.revA?.state).not.toBe("erased");
+        expect(afterB.revA?.scrubbedAt).toBeNull();
+        expect(afterB.revA?.emailHmac).toBe(hashAK2);
+        expect(afterB.recA).toBe(1);
+        expect(afterB.suppressions).not.toContain(hashAK1);
+        expect(afterB.suppressions).not.toContain(hashAK2);
+        if (!isIdOnlyB) {
+          expect(afterB.suppressions).toContain(hashBK2);
+          if (!isK1Retired) expect(afterB.suppressions).toContain(hashBK1);
+        }
+
+        // 6. Verify A's own subsequent redaction still erases A cleanly!
+        const redactARes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerAId}`,
+              email: emailA,
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactARes.status).toBe(200);
+        const afterA = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const revA = await db.query<{ state: string; scrubbedAt: Date | null }>(
+            `select state, scrubbed_at as "scrubbedAt" from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewAId],
+          );
+          const recA = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2`,
+            [tenantId, camp.id],
+          );
+          return { revA: revA.rows[0], recA: recA.rows[0]!.n };
+        });
+        expect(afterA.revA?.state).toBe("erased");
+        expect(afterA.revA?.scrubbedAt).not.toBeNull();
+        expect(afterA.recA).toBe(0);
+      },
+    );
+
+    it("FINAL17-P1-02: identity replacement (changed email for same customer OR different customer) never restores withdrawn SMS consent or encrypted phone number (reviews_app)", async () => {
+      const shopDomain = `final17-02-sms-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+
+      const smsProfile = {
+        schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+        requestPolicy: {
+          enabled: true,
+          delayBasis: "delivered",
+          delayDays: 7,
+          fallbackDays: 14,
+          reminders: 0,
+          reminderDelayDays: 3,
+          dedupWindowDays: 7,
+          consentMode: "subscribed_only",
+          senderName: "SMS Test Store",
+          senderDomain: "mail.sms-test.example.com",
+          postalAddress: "100 Main St, Austin, TX 78701",
+          senderAdapter: "capture",
+          sms: {
+            enabled: true,
+            provider: "capture",
+            senderNumber: "+15550001111",
+            quietHoursStart: "21:00",
+            quietHoursEnd: "09:00",
+            timeZone: "America/New_York",
+            messageTemplate: "{{storeName}}: share your review: {{link}}",
+          },
+        },
+      };
+      await w.core.applyProfile(
+        tenantId!,
+        smsProfile,
+        await w.core.planProfile(tenantId!, smsProfile),
+        lead,
+      );
+
+      // Keep clock in open SMS hours (15:00 New York).
+      const savedNow = w.clock.now().toISOString();
+      w.clock.set("2027-01-04T20:00:00.000Z");
+      try {
+        const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+        const mail = new CaptureMailProvider();
+        const sms = new CaptureSmsProvider();
+        const requests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core,
+          mailProvider: mail,
+          smsProvider: sms,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        const phone = "+1 (555) 010-0099";
+        // 1. Create SMS-enabled order for customer A.
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "ord-sms-f17",
+          customerId: "cust-sms-a",
+          email: "sms-a-old@example.com",
+          phone,
+          hasSmsConsent: true,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-sms", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 2. Withdraw SMS consent and confirm phone & consent cleared.
+        await requests.handleCustomerSmsConsentWithdrawn(tenantId!, "cust-sms-a");
+        const afterWithdraw = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ phoneEnc: string | null; hasSmsConsent: boolean }>(
+            `select recipient_phone_enc as "phoneEnc", has_sms_consent as "hasSmsConsent"
+             from review_request_order where tenant_id = $1 and order_id = 'ord-sms-f17'`,
+            [tenantId],
+          ),
+        );
+        expect(afterWithdraw.rows[0]).toEqual({ phoneEnc: null, hasSmsConsent: false });
+
+        // 3. Replay SAME customerId with CHANGED email + original phone + stale hasSmsConsent: true!
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "ord-sms-f17",
+          customerId: "cust-sms-a",
+          email: "sms-a-new@example.com",
+          phone,
+          hasSmsConsent: true,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-sms", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+        const afterReplace = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ phoneEnc: string | null; hasSmsConsent: boolean }>(
+            `select recipient_phone_enc as "phoneEnc", has_sms_consent as "hasSmsConsent"
+             from review_request_order where tenant_id = $1 and order_id = 'ord-sms-f17'`,
+            [tenantId],
+          ),
+        );
+        expect(afterReplace.rows[0]).toEqual({ phoneEnc: null, hasSmsConsent: false });
+
+        // 4. Fulfill order and advance clock beyond scheduled send -> ZERO SMS sent!
+        await requests.handleOrderFulfilled(tenantId!, "ord-sms-f17");
+        w.clock.advance(20 * DAY);
+        await requests.processDueJobs("f17-sms-w1");
+        await requests.processDueJobs("f17-sms-w2");
+        expect(sms.sent.filter((m) => m.tenantId === tenantId)).toHaveLength(0);
+      } finally {
+        w.clock.set(savedNow);
+      }
+    });
+
+    it("FINAL17-P2-LIMIT: single-key clearExpiredRecipientEmails respects limit = 1 strictly across 3 eligible orders (reviews_app)", async () => {
+      const shopDomain = `final17-p2-limit-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const singleKeyring = derivedKeyring({ k1: new Uint8Array(32).fill(107) }, "k1");
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring: singleKeyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: singleKeyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+
+      for (const id of ["ord-lim-1", "ord-lim-2", "ord-lim-3"]) {
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: id,
+          email: `${id}@example.com`,
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: `li-${id}`, productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+        await requests.handleOrderCancelled(tenantId!, id);
+      }
+
+      w.clock.advance(95 * DAY);
+      const clearedCounts: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        clearedCounts.push(
+          await withTenantTransaction(appPool, tenantId!, (db) =>
+            clearExpiredRecipientEmails(db, tenantId!, w.clock.now(), 1, singleKeyring),
+          ),
+        );
+      }
+      expect(clearedCounts).toEqual([1, 1, 1, 0]);
     });
   });
 

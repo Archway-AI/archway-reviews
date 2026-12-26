@@ -191,22 +191,37 @@ export async function upsertRequestOrder(
        recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
      ) values ($1, $2, $3, $4, $5, $17::text[], $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
+       -- Only the initial INSERT stores a phone (FINAL17-P1-02): a replay never re-stores an
+       -- incoming phone after SMS consent withdrawal or flow completion, and a different-customer
+       -- replace never leaks the previous customer's stored phone to the new customer.
        recipient_phone_enc = case
          when $16 = 'preserve_and_revoke' then null
          when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc
-         when $16 = 'replace' then case when excluded.has_sms_consent then excluded.recipient_phone_enc end
-         when excluded.has_sms_consent then review_request_order.recipient_phone_enc
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then null
+         when review_request_order.has_sms_consent and excluded.has_sms_consent
+           then review_request_order.recipient_phone_enc
        end,
        recipient_phone_enc_key_id = case
          when $16 = 'preserve_and_revoke' then null
          when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc_key_id
-         when $16 = 'replace' then case when excluded.has_sms_consent then excluded.recipient_phone_enc_key_id end
-         when excluded.has_sms_consent then review_request_order.recipient_phone_enc_key_id
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then null
+         when review_request_order.has_sms_consent and excluded.has_sms_consent
+           then review_request_order.recipient_phone_enc_key_id
        end,
        has_sms_consent = case
          when $16 = 'preserve_and_revoke' then false
          when $16 = 'preserve_identity' then review_request_order.has_sms_consent
-         else excluded.has_sms_consent
+         when $16 = 'replace' and (
+           review_request_order.customer_id is null
+           or review_request_order.customer_id is distinct from excluded.customer_id
+         ) then false
+         else review_request_order.has_sms_consent and excluded.has_sms_consent
        end,
        -- FINAL12-P1-04 / FINAL16-P1-01:
        -- - preserve_* modes keep ALL existing identity columns strictly untouched.
@@ -560,16 +575,9 @@ export async function clearExpiredRecipientEmails(
 
   if (!keyring || heldKeyIds.length <= 1) {
     const { rowCount } = await db.query(
-      `update review_request_order
-       set recipient_email_enc = null, recipient_email_enc_key_id = null,
-           recipient_phone_enc = null, recipient_phone_enc_key_id = null,
-           retained_email_hmacs = case
-             when email_hmac is not null and not (email_hmac = any(retained_email_hmacs))
-               then array_append(retained_email_hmacs, email_hmac)
-             else retained_email_hmacs
-           end
-       where tenant_id = $1 and order_id in (
-         select o.order_id from review_request_order o
+      `with candidates as materialized (
+         select o.order_id
+         from review_request_order o
          where o.tenant_id = $1
            and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
            and (
@@ -590,7 +598,17 @@ export async function clearExpiredRecipientEmails(
          order by o.order_id asc
          limit $4
          for update skip locked
-       )`,
+       )
+       update review_request_order as o
+       set recipient_email_enc = null, recipient_email_enc_key_id = null,
+           recipient_phone_enc = null, recipient_phone_enc_key_id = null,
+           retained_email_hmacs = case
+             when o.email_hmac is not null and not (o.email_hmac = any(o.retained_email_hmacs))
+               then array_append(o.retained_email_hmacs, o.email_hmac)
+             else o.retained_email_hmacs
+           end
+       from candidates c
+       where o.tenant_id = $1 and o.order_id = c.order_id`,
       [tenantId, keepBefore, maxBefore, limit],
     );
     return rowCount ?? 0;

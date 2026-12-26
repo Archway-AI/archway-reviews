@@ -631,6 +631,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       };
       const assertInTx = async (db: Db) => {
         const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        if (
+          order.customerId !== context.order.customerId ||
+          order.emailHmac !== context.order.emailHmac
+        ) {
+          throw new ReviewError("not_found");
+        }
         const bound = order.items.some(
           (item) =>
             item.productId === input.productId &&

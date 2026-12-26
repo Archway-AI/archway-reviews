@@ -1695,7 +1695,35 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         // - `merge`: positively linked update (same customerId or same email, zero conflict) or
         //   single-sided identity -> safely fill missing complementary fields and union retained hashes.
         const isExplicitConflict = customerIdsConflict || emailsDiffer;
-        const isDisjointPartialReplay = identitiesUnlinkedOrDiffer && !isExplicitConflict;
+        let existingOrderHasDifferentAuthorReview = false;
+        if (isExplicitConflict && !preserveExistingEmail && existing?.revokedAt === null) {
+          // If an un-erased review is already attached to this `order_id` for a different author,
+          // never reassign the order to the incoming identity (otherwise a later redaction of the
+          // incoming identity would erase that review via `order_id` and absorb the original author's
+          // email HMAC into the incoming customer's redaction job).
+          const incomingHmacList = [...incomingHmacSet];
+          const reviewCheck = await db.query<{ exists: boolean }>(
+            `select exists(
+               select 1 from review
+               where tenant_id = $1
+                 and order_id = $2
+                 and scrubbed_at is null
+                 and (
+                   (author_customer_id is not null and ($3::text is null or author_customer_id <> $3::text))
+                   or (
+                     author_customer_id is null
+                     and author_email_hmac is not null
+                     and (cardinality($4::text[]) = 0 or not (author_email_hmac = any($4::text[])))
+                   )
+                 )
+             ) as "exists"`,
+            [tenantId, input.orderId, input.customerId ?? null, incomingHmacList],
+          );
+          existingOrderHasDifferentAuthorReview = reviewCheck.rows[0]?.exists === true;
+        }
+        const isDisjointPartialReplay =
+          (identitiesUnlinkedOrDiffer && !isExplicitConflict) ||
+          existingOrderHasDifferentAuthorReview;
         const identityUpdateMode = preserveExistingEmail
           ? "preserve_and_revoke"
           : isDisjointPartialReplay
@@ -1735,6 +1763,39 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
              where tenant_id = $1 and order_id = $2
                and state in ('waiting_for_trigger', 'scheduled')`,
             [tenantId, input.orderId],
+          );
+        } else if (identityUpdateMode === "replace" && existing?.revokedAt === null) {
+          // FINAL17-P1-01: when an explicit non-preserved replacement switches an order's identity,
+          // detach stale former-identity `email_hmac` from historical `request` rows on this
+          // `order_id` (and cancel any still-open unsent requests) at Level 3 so a subsequent
+          // redaction of the new order owner can NEVER absorb the replaced customer's HMAC via the
+          // reused `order_id`.
+          const replacementHmacs = [...incomingHmacSet];
+          await db.query(
+            `update request
+             set
+               state = case
+                 when state in ('waiting_for_trigger', 'scheduled') then 'not_requested'::request_state
+                 else state
+               end,
+               exit_reason = case
+                 when state in ('waiting_for_trigger', 'scheduled') then 'suppressed'::request_exit_reason
+                 else exit_reason
+               end,
+               scheduled_at = case
+                 when state in ('waiting_for_trigger', 'scheduled') then null
+                 else scheduled_at
+               end,
+               email_hmac = null,
+               email_key_id = null
+             where tenant_id = $1
+               and order_id = $2
+               and (
+                 cardinality($3::text[]) = 0
+                 or email_hmac is null
+                 or not (email_hmac = any($3::text[]))
+               )`,
+            [tenantId, input.orderId, replacementHmacs],
           );
         }
 
