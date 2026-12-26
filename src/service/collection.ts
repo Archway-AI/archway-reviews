@@ -44,14 +44,12 @@ import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   countMediaForReview,
-  findRequestById,
   findReviewByOrderAndProduct,
   findReviewsByOrderAndProducts,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
   markRequestEngagement,
   readAuthorizedOrderForToken,
-  updateRequestState,
   type OrderLineItemMeta,
 } from "../store/requests.ts";
 import { findActiveTenantByPublicKey, lockTenantLifecycle } from "../store/tenants.ts";
@@ -744,6 +742,16 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
               throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
           }
           await answers.writeInTx?.(db, savedReviewId);
+          // Commit attribution with acceptance. Recheck the source state under the
+          // update lock, so a delivery event or another submission cannot be overwritten.
+          const next = requestTransition("sent", "review_submitted");
+          if (next.ok && isUuid(claims.requestId)) {
+            await db.query(
+              `update request set state=$4, exit_reason=null, submitted_at=$5
+               where tenant_id=$1 and id=$2 and order_id=$3 and state='sent' and email_hmac is not null`,
+              [claims.tenantId, claims.requestId, claims.orderId, next.to, now],
+            );
+          }
         },
       };
       const reviseExisting = async (existingId: string, variantId: string | null) => {
@@ -809,22 +817,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           created = true;
         }
       }
-
-      await withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const req = await findRequestById(db, claims.tenantId, claims.requestId);
-        if (req && req.state === "sent") {
-          const next = requestTransition(req.state, "review_submitted");
-          if (next.ok) {
-            await updateRequestState(db, {
-              tenantId: claims.tenantId,
-              requestId: req.id,
-              state: next.to,
-              exitReason: null,
-              submittedAt: now,
-            });
-          }
-        }
-      });
 
       return { reviewId: reviewId!, revision: revision!, created: created! };
     },

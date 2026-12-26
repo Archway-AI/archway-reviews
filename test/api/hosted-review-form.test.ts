@@ -609,6 +609,52 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     }
   });
 
+  it("rolls back acceptance if the sent invitation cannot transition to submitted", async () => {
+    const { id } = await w.tenant();
+    await applyPolicy(id);
+    const orderId = "refuse-attribution";
+    const { requests, collection } = await sendEmail(id, orderId);
+    const token = requests.mintLinkForOrder(id, orderId)!;
+    const command = randomUUID();
+    await w.pool.query(`
+      create function refuse_attribution() returns trigger language plpgsql as $$
+      begin
+        raise exception 'synthetic attribution failure';
+      end $$;
+      create trigger refuse_attribution before update of state on request
+      for each row when (old.order_id = 'refuse-attribution' and new.state = 'submitted')
+      execute function refuse_attribution();
+    `);
+    await expect(
+      collection.submitByToken(token, { productId: "prod-mug", rating: 5, body: "Good." }, command),
+    ).rejects.toThrow("synthetic attribution failure");
+    expect(await collection.hasSubmissionReceipt(token, "prod-mug", command)).toBe(false);
+    expect((await w.pool.query("select 1 from review where tenant_id=$1", [id])).rowCount).toBe(0);
+    expect(
+      (await w.pool.query("select state,submitted_at from request where tenant_id=$1", [id])).rows,
+    ).toEqual([{ state: "sent", submitted_at: null }]);
+  });
+
+  it("marks only sent invitations submitted and preserves a terminal delivery state", async () => {
+    const { id } = await w.tenant();
+    await applyPolicy(id);
+    const orderId = "protect-complaint";
+    const { requests, collection } = await sendEmail(id, orderId);
+    const token = requests.mintLinkForOrder(id, orderId)!;
+    const input = { productId: "prod-mug", rating: 3, body: "Holds tea." };
+    const state = async () =>
+      (await w.pool.query("select state,submitted_at from request where tenant_id=$1", [id])).rows;
+    await collection.submitByToken(token, input, randomUUID());
+    const submittedAt = w.clock.now();
+    expect(await state()).toEqual([{ state: "submitted", submitted_at: submittedAt }]);
+    w.clock.advance(1000);
+    await collection.submitByToken(token, input, randomUUID());
+    expect(await state()).toEqual([{ state: "submitted", submitted_at: submittedAt }]);
+    await w.pool.query("update request set state='complained' where tenant_id=$1", [id]);
+    await collection.submitByToken(token, input, randomUUID());
+    expect(await state()).toEqual([{ state: "complained", submitted_at: submittedAt }]);
+  });
+
   it.each(["shopify", "commerce"] as const)(
     "uses the same query budget for present and missing signed-link receipts on %s",
     async (host) => {
