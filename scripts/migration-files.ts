@@ -23,15 +23,35 @@ export function readBounded(path: string, limit: number, expected?: string) {
   }
 }
 
-// The receipt and page rows have fixed, flat fields. Count unquoted colons
-// before accepting the parsed shape so a repeated name cannot hide a value.
+// JSON.parse can turn 1e-400 into zero. An exact integer must have enough
+// trailing zeroes to absorb every place to the right of the decimal point.
+function requireIntegralToken(token: string) {
+  const [mantissa, power = "0"] = token.split(/[eE]/);
+  const [whole, fraction = ""] = mantissa!.split(".");
+  const digits = whole!.replace("-", "") + fraction;
+  let end = digits.length;
+  while (end && digits[end - 1] === "0") end--;
+  if (end && Number(power) < fraction.length - (digits.length - end))
+    throw new Error("Fractional count");
+}
+
+// These flat schemas only allow integer numbers. Scan the original fields
+// alongside the parsed shape, since JSON.parse hides repeated names.
 export function fieldCount(json: string) {
-  let quoted = false;
   let count = 0;
   for (let i = 0; i < json.length; i++) {
-    if (json[i] === "\\") i++;
-    else if (json[i] === '"') quoted = !quoted;
-    else if (!quoted && json[i] === ":") count++;
+    const c = json[i];
+    if (c === '"') {
+      // No key or value in these formats allows an embedded double quote.
+      i = json.indexOf('"', i + 1);
+      if (i < 0 || json[i - 1] === "\\") throw new Error("Invalid field");
+    } else if (c === ":") count++;
+    else if (c === "." || c === "e" || c === "E") {
+      let start = i;
+      while (start > 0 && /[0-9]/.test(json[start - 1]!)) start--;
+      while (i + 1 < json.length && /[0-9eE+-]/.test(json[i + 1]!)) i++;
+      requireIntegralToken(json.slice(start, i + 1));
+    }
   }
   return count;
 }

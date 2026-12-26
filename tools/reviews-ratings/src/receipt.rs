@@ -1,4 +1,4 @@
-use crate::{read_file, safe_key};
+use crate::{integer::Count, read_file, safe_key};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -12,7 +12,7 @@ pub struct Receipt {
     account: String,
     tenant_id: String,
     lifecycle_generation: String,
-    cutoff_unix_ms: f64,
+    cutoff_unix_ms: Count,
     pub source: Vec<String>,
     pub candidate: Vec<String>,
     inventory: Catalog,
@@ -66,8 +66,7 @@ impl Receipt {
             && (1..=19).contains(&generation.len())
             && !generation.starts_with('0')
             && generation.bytes().all(|c| c.is_ascii_digit())
-            && (1.0..=9_007_199_254_740_991.0).contains(&r.cutoff_unix_ms)
-            && r.cutoff_unix_ms.fract() == 0.0)
+            && r.cutoff_unix_ms.0 > 0)
             .then_some(r)
     }
 }

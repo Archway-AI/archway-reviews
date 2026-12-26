@@ -1,4 +1,4 @@
-use crate::{Stars, safe_key};
+use crate::{Stars, integer::Count, safe_key};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
@@ -20,15 +20,6 @@ enum Field {
 #[derive(Deserialize)]
 struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
-fn counts(values: [f64; 5]) -> Option<Stars> {
-    for n in values {
-        if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
-            return None;
-        }
-    }
-    Some(values.map(|n| n as i64))
-}
-
 struct Object;
 
 impl<'de> Visitor<'de> for Object {
@@ -46,7 +37,7 @@ impl<'de> Visitor<'de> for Object {
                 Field::Scope if scope.is_none() => scope = Some(map.next_value::<Text>()?.0),
                 Field::Id if id.is_none() => id = Some(map.next_value::<Text>()?.0),
                 Field::Stars if stars.is_none() => {
-                    stars = Some(counts(map.next_value()?).ok_or_else(invalid)?);
+                    stars = Some(map.next_value::<[Count; 5]>()?.map(|count| count.0));
                 }
                 _ => return Err(A::Error::custom("duplicate field")),
             }
