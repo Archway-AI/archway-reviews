@@ -5,6 +5,7 @@ import type {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import { isTenantInactiveError } from "../domain/errors.ts";
+import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import {
   isSuppressedInDb,
@@ -20,6 +21,7 @@ export function invitationDispatch(
   order: ReviewRequestOrderRow,
   invitation: {
     requiresConsent: boolean;
+    senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
     policyVersion: number | null;
     items: readonly OrderLineItemMeta[];
   },
@@ -119,6 +121,15 @@ export function invitationDispatch(
               async markDispatchStarted(params) {
                 await ctx.markDispatchStarted(params);
                 deliveryId = params.deliveryId;
+              },
+              recordResult(result, options) {
+                // Resend, Campaigns and Klaviyo share the transport label. The
+                // scheduled policy can differ from the one checked at dispatch.
+                if (result.ok && result.status === "sent" && result.provider === "resend") {
+                  const receipt = { ...result, invitationAdapter: invitation.senderAdapter };
+                  return ctx.recordResult(receipt, options);
+                }
+                return ctx.recordResult(result, options);
               },
               async markDispatchUnknown() {
                 // sender-port treats every provider exception as ambiguous. Only this local

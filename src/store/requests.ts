@@ -1207,8 +1207,8 @@ export async function markRequestEngagementByMessageId(
 
 /**
  * Message IDs have a non-unique tenant index. Refuse ambiguity before filtering
- * on the recipient or prior bounces. Campaigns and Klaviyo share the sender's
- * Resend transport label, so require the invitation's original adapter too.
+ * on the recipient or prior bounces. Only SES has a unique transport label.
+ * A legacy Resend receipt cannot distinguish direct sends from other adapters.
  */
 export async function markRequestBounceByMessageId(
   db: Pick<Db, "query">,
@@ -1223,18 +1223,18 @@ export async function markRequestBounceByMessageId(
        select id from request where tenant_id=$1 and provider_message_id=$2 limit 2
      )
      update request r set bounced_at=$5
-     from matches m, request_policy p, mail_send_idempotency s
+     from matches m, mail_send_idempotency s
      where (select count(*) from matches)=1 and r.id=m.id
        and r.tenant_id=$1 and r.provider_message_id=$2 and r.bounced_at is null
        and r.sent_at is not null and r.email_hmac is not null
-       and p.tenant_id=r.tenant_id and p.version=r.policy_version and p.config->>'senderAdapter'=$3
        and s.tenant_id=r.tenant_id
        and s.scoped_key=r.tenant_id::text || ':reviews:' || r.id::text || ':' || r.step::text
        and s.record @> '{"state":"completed","result":{"ok":true,"status":"sent"}}'
        and s.record->>'workspaceId'=r.tenant_id::text
        and s.record->>'recipientEmailHmac'=$4
        and s.record->>'provider'=$3 and s.record#>>'{result,provider}'=$3
-       and s.record#>>'{result,providerMessageId}'=$2`,
+       and s.record#>>'{result,providerMessageId}'=$2
+       and ($3='ses_tenant' or s.record#>>'{result,invitationAdapter}'=$3)`,
     [tenantId, providerMessageId, provider, recipientHash, at],
   );
   return rowCount === 1;

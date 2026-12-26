@@ -24,7 +24,11 @@ describe("authenticated bounce attribution", () => {
     await w.close();
   });
 
-  async function setup(provider: "resend" | "ses_tenant", adapter?: "campaigns" | "klaviyo_event") {
+  async function setup(
+    provider: "resend" | "ses_tenant",
+    adapter?: "campaigns" | "klaviyo_event",
+    scheduledAs?: "campaigns" | "resend",
+  ) {
     const messageId = randomUUID();
     const events: string[] = [];
     const requests = createRequestService({
@@ -58,7 +62,10 @@ describe("authenticated bounce attribution", () => {
           senderAdapter: adapter ?? provider,
         },
       };
-      await w.core.applyProfile(id, proposal, await w.core.planProfile(id, proposal), lead);
+      const initial = scheduledAs
+        ? { ...proposal, requestPolicy: { ...proposal.requestPolicy, senderAdapter: scheduledAs } }
+        : proposal;
+      await w.core.applyProfile(id, initial, await w.core.planProfile(id, initial), lead);
       await requests.recordOrderCreated(id, {
         orderId: "order",
         customerId: "buyer",
@@ -68,6 +75,8 @@ describe("authenticated bounce attribution", () => {
         items: [{ lineItemId: "line", productId: "product", title: "Cup", imageUrl: null }],
       });
       await requests.handleFulfillmentDelivered(id, "order");
+      if (scheduledAs)
+        await w.core.applyProfile(id, proposal, await w.core.planProfile(id, proposal), lead);
       return id;
     }
     const first = await shop("shopify");
@@ -249,6 +258,35 @@ describe("authenticated bounce attribution", () => {
       expect((await state(first)).bounced_at).toBeNull();
     },
   );
+
+  it.each(["campaigns", "resend"] as const)(
+    "uses the dispatch adapter after scheduling under %s",
+    async (scheduledAs) => {
+      const direct = scheduledAs === "campaigns";
+      const { first, requests, report, state } = await setup(
+        "resend",
+        direct ? undefined : "campaigns",
+        scheduledAs,
+      );
+      await requests.processDueJobs("bounce-policy-change");
+      expect((await state(first)).state).toBe("sent");
+      expect((await report(first)).status).toBe(200);
+      expect((await state(first)).bounced_at).toEqual(direct ? w.clock.now() : null);
+    },
+  );
+
+  it("requires direct adapter evidence when a legacy receipt only identifies the Resend transport", async () => {
+    const { first, requests, report, state } = await setup("resend");
+    await requests.processDueJobs("bounce-legacy");
+    expect((await state(first)).state).toBe("sent");
+    await w.pool.query(
+      `update mail_send_idempotency set record=jsonb_set(record,'{result,invitationAdapter}','null')
+       where tenant_id=$1`,
+      [first],
+    );
+    expect((await report(first)).status).toBe(200);
+    expect((await state(first)).bounced_at).toBeNull();
+  });
 
   it("does not guess from another transport, recipient, duplicate message or erased send", async () => {
     const { first, second, requests, report, state } = await setup("resend");

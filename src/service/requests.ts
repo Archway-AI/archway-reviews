@@ -889,7 +889,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ...invitationDispatch(
             pool,
             order,
-            { requiresConsent: policy.consentMode === "subscribed_only", policyVersion, items },
+            {
+              requiresConsent: policy.consentMode === "subscribed_only",
+              policyVersion,
+              items,
+              senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,
+            },
             senderEmailHash,
             mailProvider,
             senderOptions.idempotencyStore,
