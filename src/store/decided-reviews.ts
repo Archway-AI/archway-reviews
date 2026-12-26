@@ -112,7 +112,8 @@ export const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (c
 const DECIDED_REVIEW = `r.tenant_id = $1 and r.state in ('published', 'rejected', 'unpublished')`;
 
 /** A decision `d` that can be effective: review scope, not a revert, and not undone by one. */
-const CANDIDATE_DECISION = `d.scope = 'review' and d.action <> 'revert'
+const REVIEW_DECISION = `d.scope = 'review' and d.action <> 'revert'`;
+const CANDIDATE_DECISION = `${REVIEW_DECISION}
   and not exists (select 1 from decision x where x.tenant_id = d.tenant_id
     and x.review_id = d.review_id and x.reverts_decision_id = d.id)`;
 
@@ -163,6 +164,26 @@ const DECIDED_FROM_REVIEWS = `from review r
     where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
     limit 1) decided on true
   where ${DECIDED_REVIEW}`;
+
+/**
+ * For the whole inbox, find reviews with a reversal once. Only those need to
+ * compare decision IDs against revert targets. Ordinary histories can use
+ * the smaller review-scope index. Each probe returns at most one row, even
+ * when an operator has changed a decision several times.
+ */
+const COUNT_INBOX = `select count(*)::int as total from review r
+  left join (
+    select distinct review_id from decision
+    where tenant_id = $1 and reverts_decision_id is not null
+  ) undone on undone.review_id = r.id
+  where ${DECIDED_REVIEW}
+    and case when undone.review_id is null then
+      (select true from decision d where d.tenant_id = r.tenant_id
+        and d.review_id = r.id and ${REVIEW_DECISION} limit 1)
+    else
+      (select true from decision d where d.tenant_id = r.tenant_id
+        and d.review_id = r.id and ${CANDIDATE_DECISION} limit 1)
+    end`;
 
 /** Match rating and text against the same decided revision the operator sees. */
 function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
@@ -315,12 +336,13 @@ export async function decidedReviewPage(
   const pageParams = [...params, filter.limit, filter.offset];
   // Search and rating already read every matching revision to count the result.
   // Retain only IDs and timestamps in PostgreSQL, then hydrate the selected IDs.
+  const count = filters.sql ? `select count(*)::int as total ${matched}` : COUNT_INBOX;
   const { rows: counted } = await db.query<{ total: number; ids?: string[] }>(
     filters.readsRevision
       ? `with matches as materialized (select r.id, r.submitted_at ${matched})
           select count(*)::int as total, array(select r.id from matches r ${pageOrder}) as ids
           from matches`
-      : `select count(*)::int as total ${matched}`,
+      : count,
     filters.readsRevision ? pageParams : params,
   );
   const ids = counted[0]?.ids;
