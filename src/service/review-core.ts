@@ -15,6 +15,7 @@ import {
   type DecisionRecord,
   parseDecisionCommand,
   type DecisionCommand,
+  type DecisionLookup,
 } from "../domain/decision.ts";
 import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -49,7 +50,7 @@ import {
   type ProfilePlan,
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
-import { isUuid, sameId } from "../domain/uuid.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { detectLanguage, normalizeLanguageTag } from "../domain/locales.ts";
 import {
   DECIDED_STATES,
@@ -634,7 +635,11 @@ export interface ReviewCore {
     reviewId: string,
     options?: ReviewReplyListOptions,
   ): Promise<DecidedReviewReplyPage>;
-  auditTimeline(tenantId: string, reviewId: string, decisionId?: string): Promise<AuditEntry[]>;
+  auditTimeline(
+    tenantId: string,
+    reviewId: string,
+    filter?: string | { readonly batchId: string },
+  ): Promise<AuditEntry[]>;
   integrityReport(
     tenantId: string,
     window: { from: Date; to: Date },
@@ -2929,14 +2934,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }));
     },
 
-    async auditTimeline(tenantId, reviewId, decisionId) {
+    async auditTimeline(tenantId, reviewId, filter) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      if (decisionId !== undefined) {
-        if (!isUuid(decisionId)) throw new ReviewError("invalid_command");
+      if (filter !== undefined) {
+        const lookup: DecisionLookup = typeof filter === "string" ? { decisionId: filter } : filter;
+        if (!isUuid(lookup.batchId === undefined ? lookup.decisionId : lookup.batchId))
+          throw new ReviewError("invalid_command");
         const records = await ttx(tenantId, (db) =>
-          decisionHistory(db, tenantId, reviewId, decisionId),
+          decisionHistory(db, tenantId, reviewId, lookup),
         );
-        if (!records[0] || !sameId(records[0].id, decisionId)) throw new ReviewError("not_found");
+        if (!records.length) throw new ReviewError("not_found");
         return records.map((decision): AuditEntry => ({
           kind: "decision",
           at: decision.at,

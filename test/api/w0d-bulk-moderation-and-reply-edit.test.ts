@@ -132,7 +132,7 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
       );
       const command = {
         action: "reject",
-        commandId: "http-bulk-audit",
+        commandId: crypto.randomUUID(),
         reason: "personal_info",
         items: items(ids),
       };
@@ -150,9 +150,12 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
       for (const { reviewId, decision } of result.succeeded) {
         const path = `/v1/admin/reviews/${reviewId}/timeline?decisionId=${decision.id}`;
         const read = (actor: Actor) => send(actor, "GET", path, undefined);
+        const batch = `/v1/admin/reviews/${reviewId}/timeline?batchId=${command.commandId}`;
+        const byBatch = (actor: Actor) => send(actor, "GET", batch, undefined);
         const first = await read(moderator);
         expect(first.status).toBe(200);
         const receipt = await first.json();
+        expect(await (await byBatch(moderator)).json()).toEqual(receipt);
         expect(receipt).toMatchObject({
           reviewId,
           entries: [
@@ -175,14 +178,30 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
         expect(JSON.stringify(receipt)).not.toMatch(/rating|shopper@|person-mod|flagId/);
         for (const actor of [agent, { ...moderator, role: "observer" }]) {
           expect((await read(actor)).status).toBe(403);
+          expect((await byBatch(actor)).status).toBe(403);
         }
         expect((await foreign(new Request(APP + path))).status).toBe(404);
+        expect((await foreign(new Request(APP + batch))).status).toBe(404);
+        expect(
+          (
+            await send(
+              lead,
+              "GET",
+              batch.replace(command.commandId, crypto.randomUUID()),
+              undefined,
+            )
+          ).status,
+        ).toBe(404);
         const wrong = ids.find((id) => id !== reviewId)!;
         expect((await send(lead, "GET", path.replace(reviewId, wrong), undefined)).status).toBe(
           404,
         );
         for (const invalid of [
           path + "&decisionId=" + decision.id,
+          batch + "&decisionId=" + decision.id,
+          batch + "&batchId=" + command.commandId,
+          batch.replace(command.commandId, "invalid"),
+          batch.replace(command.commandId, ""),
           path.replace(decision.id, ""),
         ]) {
           expect((await send(lead, "GET", invalid, undefined)).status).toBe(400);
@@ -201,7 +220,9 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
           lead,
           "later-" + decision.id,
         );
-        expect(await (await read(lead)).json()).toMatchObject({
+        const history = await (await read(lead)).json();
+        expect(await (await byBatch(lead)).json()).toEqual(history);
+        expect(history).toMatchObject({
           reviewId,
           entries: [
             { decision: { id: decision.id } },

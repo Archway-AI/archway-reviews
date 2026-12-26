@@ -45,7 +45,11 @@ import type {
   VariantLiftComparison,
   VariantLiftMetrics,
 } from "../../../src/domain/cro-stats.ts";
-import type { DecisionAction, DecisionRecord } from "../../../src/domain/decision.ts";
+import type {
+  DecisionAction,
+  DecisionLookup,
+  DecisionRecord,
+} from "../../../src/domain/decision.ts";
 import type {
   IncentiveIssuance,
   IssuedCouponResult,
@@ -845,7 +849,7 @@ export interface ReviewsAdminClient {
   ): Promise<AdminReviewReplyPage>;
   getReviewTimeline(
     reviewId: string,
-    options?: { readonly decisionId: string; readonly signal?: AbortSignal },
+    options?: DecisionLookup & { readonly signal?: AbortSignal },
   ): Promise<AdminReviewTimeline>;
   setReviewAffiliation(
     reviewId: string,
@@ -2755,7 +2759,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         reviewId,
         await call<AdminReviewTimeline>(
           "GET",
-          `/v1/admin/reviews/${seg(reviewId)}/timeline${query({ decisionId: options?.decisionId })}`,
+          `/v1/admin/reviews/${seg(reviewId)}/timeline${query({ decisionId: options?.decisionId, batchId: options?.batchId })}`,
           isTimeline,
           undefined,
           options,
