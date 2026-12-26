@@ -73,6 +73,7 @@ export const SUMMARY_CSS = `
 export const ALL_REVIEWS_CSS = `
 .ar-all{display:grid;gap:1rem}
 .ar-h{margin:0;font-size:1.5rem}
+.ar-filters,.ar-sort{min-width:0}
 .ar-filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}
 .ar-chip{min-height:36px;padding:.3rem .9rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg)}
 .ar-chip[aria-pressed=true]{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
