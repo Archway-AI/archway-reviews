@@ -258,6 +258,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(stored.decision.evidence).toEqual(decision.evidence);
   });
 
+  it("round-trips saved views, fit evidence, store preview and aggregate ratings", async () => {
+    const initial = await same(client.getReviewViews());
+    await same(client.setReviewViews({ version: initial.version, views: [] }));
+    await same(client.getFitEvidence("mug"));
+    const preview = await same(client.previewImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    expect(preview.rows).toHaveLength(1);
+    const options = { state: "published", productId: "mug", media: "without" } as const;
+    expect(await same(client.exportReviewRatings(options))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 3, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings(options))).toEqual([]);
+  });
+
   it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {
     const page = await same(client.listDecidedReviews({ limit: 100 }));
     expect(page.items.map((item) => item.decision.kind)).toContain("reject");

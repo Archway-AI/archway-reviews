@@ -527,7 +527,15 @@ function awaitingScrub(
 }
 
 function mappingConflict(item: PreparedRow, match: MatchedReview) {
-  if (match.productId !== item.resolvedProductId) return "product_conflict";
+  // Match the same narrowly scoped legacy aliases as the import-key lookup.
+  // Keep the existing product assignment so erasure still follows that record.
+  if (
+    match.productId !== item.resolvedProductId &&
+    (!match.productId ||
+      !item.resolvedProductId ||
+      !productMatchKeys(item.row.source, item.resolvedProductId).includes(match.productId))
+  )
+    return "product_conflict";
   if (item.row.variantId && match.variantId && item.row.variantId !== match.variantId)
     return "variant_conflict";
   return null;
