@@ -158,3 +158,7 @@ python3 tools/reviews-ratings/benchmark.py --receipts --pairs 21 --baseline-nati
 python3 tools/reviews-ratings/benchmark.py --full-pages --pairs 21 --baseline-native "$PREVIOUS"
 python3 tools/reviews-ratings/benchmark.py --paged --pairs 21 --baseline-native "$PREVIOUS"
 ```
+
+### Exact integer follow-up
+
+The measurements at `7fb33b62` predate exact decimal validation. At `619d5242`, both file readers reject nonintegral JSON numbers before a floating-point conversion can hide a fraction. This includes underflow to zero, a rounded large star count and a fractional cutoff timestamp. Integer equivalents such as `1.0`, `10e-1` and negative zero still work for counts. The cutoff must be positive. Rust borrows each numeric token for this check. Use the checked reader for all new comparisons and rerun earlier results if a file contains unusual number forms. Work from the approved bytes before any conversion to JavaScript values.

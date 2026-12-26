@@ -43,3 +43,18 @@ On 2026-12-26 Chromium passed all 24 combinations of the standalone and embedded
 | Embedded   |       50 |           12 | 32 ms | 43 ms | 43 ms |
 
 Times measure Playwright focus and Enter through the visible retry button. Each row pools two opens per viewport and theme using nearest-rank percentiles. Both tail estimates are the maximum of 12 observations. An earlier run before the attachment guard recorded maxima of 200 to 273 ms across the same groups. The shared machine and small samples make these timings unsuitable as release thresholds. Live host latency, concurrent production decisions and licensed competitor parity remain unverified.
+
+## Separate unanswered reviews from private threads
+
+In **All reviews**, **Published without a reply** shows published items with zero stored replies. The **Reply** menu also works with the other decided states and saved views.
+
+| Selection    | API value for replied | Rule                                                                |
+| ------------ | --------------------- | ------------------------------------------------------------------- |
+| No reply yet | false                 | No reply exists.                                                    |
+| Replied      | true                  | At least one reply exists.                                          |
+| Site reply   | site                  | At least one is marked for the site, even if the latest is private. |
+| Private only | private               | There is at least one reply and none is marked for the site.        |
+
+An imported or withheld response can count as private. Check the delivery record separately. A hidden review can still have a reply marked for display. These controls never send or publish anything. List totals, the lead-only index and ratings exports, and the follow-up selection use the same SQL conditions. The index and rating downloads omit reply text.
+
+Upgrade the API and Studio readers together before saving either new value. Older clients can reject an entire workspace containing a new value in a personal or shared view. For rollback, keep compatible readers until the owners have reviewed and edited affected views. Never silently widen their filters. Reproduce with the review-workspace and review-migration suites and the [Studio keyboard check](../scripts/check-studio-inbox.mjs).

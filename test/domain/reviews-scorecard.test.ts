@@ -150,6 +150,7 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
     const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
     const shopify = host === "Shopify Plus";
+    expect(files("Find unanswered reviews")).toContain("scripts/check-studio-inbox.mjs");
     expect(files("Search and sort")).toContain(
       "packages/reviews-widgets/scripts/verify-filters.mjs",
     );

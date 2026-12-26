@@ -379,6 +379,17 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "R02",
+    tasks: ["Find unanswered reviews"],
+    scope:
+      "Both host fixtures distinguish unanswered reviews, private threads and mixed replies in list and exports. Studio sample covers keyboard navigation and saved filters. A stored reply cannot confirm email delivery.",
+    files: [
+      "test/service/review-workspace.test.ts",
+      "apps/admin/test/review-migration.test.tsx",
+      "scripts/check-studio-inbox.mjs",
+    ],
+  },
+  {
+    id: "R02",
     tasks: [
       "Combine date and source",
       "Filter media types",
@@ -496,8 +507,10 @@ export const localChecks: LocalCheck[] = [
     id: "C02",
     host: "Shopify Plus",
     tasks: ["Change a reminder", "Stop on completion"],
-    scope: "Reduced caps on queued SMS and email, submission before dispatch.",
+    scope:
+      "Reduced caps, inactive plans and changed coupon terms on queued invitations. Synthetic submission before dispatch.",
     files: [
+      "test/service/r4-c-request-fencing.test.ts",
       "test/service/w0a-reminders.test.ts",
       "test/service/sms-requests.test.ts",
       "test/service/request-early-receipt.test.ts",
@@ -508,8 +521,8 @@ export const localChecks: LocalCheck[] = [
     host: "Archway Commerce",
     tasks: ["Stop on completion"],
     scope:
-      "Delayed acknowledgement of the first email after signed-link acceptance. Synthetic capture only.",
-    files: ["test/service/request-early-receipt.test.ts"],
+      "Delayed acknowledgement of the first email after signed-link acceptance. Plan eligibility rechecked for queued reminders. Synthetic capture only.",
+    files: ["test/service/request-early-receipt.test.ts", "test/service/sms-requests.test.ts"],
   },
   {
     id: "C03",
@@ -771,7 +784,8 @@ export const localChecks: LocalCheck[] = [
   {
     id: "A05",
     tasks: ["Replay webhooks"],
-    scope: "Synthetic webhook retry, dead letters and concurrent dispatch. No partner receipts.",
+    scope:
+      "Synthetic webhook retry, bounded Retry-After delays, dead letters and store rotation under a short worker budget. No partner receipts.",
     files: [
       "test/service/webhooks-and-billing.test.ts",
       "test/service/webhook-dispatch-scale.test.ts",
