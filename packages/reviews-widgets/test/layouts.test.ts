@@ -320,8 +320,9 @@ describe("<archway-reviews-carousel>", () => {
     await settle();
     const prev = one<HTMLButtonElement>(el, "[part=prev]");
     const next = one<HTMLButtonElement>(el, "[part=next]");
-    expect(prev.getAttribute("aria-label")).toBeTruthy();
-    expect(next.getAttribute("aria-label")).toBeTruthy();
+    expect(one(el, "[role=region]").getAttribute("aria-label")).toBe("Customer reviews");
+    expect(prev.getAttribute("aria-label")).toBe("Previous reviews");
+    expect(next.getAttribute("aria-label")).toBe("Next reviews");
     expect(el.visible).toBe(2);
     expect(one<HTMLElement>(el, "[part=track]").style.getPropertyValue("--pv")).toBe("2");
     expect(el.index).toBe(0);

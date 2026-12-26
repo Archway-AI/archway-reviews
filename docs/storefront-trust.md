@@ -18,7 +18,9 @@ The [public projection](../src/service/public-reads.ts) supplies the flags and l
 
 The carousel shows the first page of published reviews in most recent order. The element defaults to 12 and accepts a limit from 1 through 50. The Shopify theme editor offers 4 through 24. A page with a next cursor says “Recent reviews only”. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
 
-The Shopify embed supplies `recent_reviews` and `recent_media` in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction before rendering and reload the element after a direction change. Navigation labels for assistive technology are still in English. Previous and Next follow review order, while the left and right arrows follow the visual direction.
+The Shopify embed supplies `recent_reviews`, `recent_media` and the carousel navigation labels in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction before rendering and reload the element after a direction change. Previous and Next follow review order, while the left and right arrows follow the visual direction.
+
+The merchant heading names the carousel when present. Otherwise the localized equivalent of “Customer reviews” names it. The buttons, carousel and slide role descriptions, and slide positions also use the page dictionary. Keep both `{index}` and `{total}` in any custom `carousel_position` translation. The total counts the slides in the carousel. An older dictionary without the new keys retains the English fallbacks.
 
 ## Host setup
 
@@ -41,9 +43,18 @@ Use only one dictionary per page. When embedding JSON in server-generated HTML, 
 
 ## Carousel evidence
 
-The follow-up to `68ed2af` measured 24,942 bytes at gzip level 9 and 24,999 at the default level, three extra bytes each. The initial implementation used 25,069 bytes at default compression. Sharing the resize handler, simplifying carousel sizing and clamping both scroll directions in one place brought the core back within budget. Default compression has only one byte left.
+The build and bundle test require fewer than 25,000 bytes at both Node's default gzip level and level 9. Grouping the shadow styles at the beginning of the bundle lets gzip reuse more repeated declarations. Each element mounts the same rules in the same order. The initial reviews page and its media are now reused without copying. The lazy forms script still loads only on demand.
 
-Chromium 159.0.8154.6 measured adjacent slide offsets of −316 px on the 320 px Arabic theme fixture and −386 px on the 390 px Hebrew headless fixture. The French theme and English headless fixtures both measured +479 px on desktop. All four opened with a one-star review, preserved disclosures, handled horizontal wheel scrolling, keyboard arrows and focus at both ends, and made one mock API read each. There was no extra selection request.
+| Core script on Node 24.22.2                      | Default gzip bytes | Level 9 bytes |
+| ------------------------------------------------ | -----------------: | ------------: |
+| Before changes at `3a1896f`                      |             24,999 |        24,942 |
+| Styles grouped, original page handling           |             24,426 |        24,367 |
+| Styles grouped and page data reused at `2d331ee` |             24,366 |        24,307 |
+| With localized carousel controls                 |             24,442 |        24,384 |
+
+The final build leaves 558 bytes at default compression and 616 at level 9. The separate forms script measures 5,916 and 5,910 bytes respectively. A local Chromium comparison mounted all seven elements from both assets and found byte-identical style text against `3a1896f`.
+
+Chromium 159.0.8154.6 measured adjacent slide offsets of −316 px on the 320 px Arabic theme fixture and −386 px on the 390 px Hebrew headless fixture. The French theme and English headless fixtures both measured +479 px on desktop. All four opened with a one-star review, resolved localized accessible names and role descriptions, handled horizontal wheel scrolling, keyboard arrows and focus at both ends, and made one mock API read each. The Japanese regression checks a position template with the total first.
 
 After a real wheel scroll, the fixture alternated the first two slides. It timed a dispatched scroll event through forced layout for 100 samples after 10 warmups. Across the four fixtures p50 fell below timer resolution, p95 was 0.1 ms and p99 ranged from 0.1 to 0.2 ms. These figures exclude browser painting, network and gesture animation. Physical touch devices and connected stores remain unverified.
 

@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { I18N_KEYS } from "../../packages/reviews-widgets/src/locales.ts";
+import { widgetTrustLabels } from "../../packages/reviews-widgets/src/index.ts";
 
 const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
 const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
@@ -98,11 +99,33 @@ describe("theme widget strings", () => {
     expect(locales).toHaveLength(20);
   });
 
+  it.each(locales)("%s names the controls and preserves the slide position", (file) => {
+    const strings = widget(file)!;
+    expect((strings.carousel_position as string).match(/\{[^}]+\}/g)?.toSorted()).toEqual([
+      "{index}",
+      "{total}",
+    ]);
+    // The Shopify theme has a separate Traditional Chinese file.
+    if (file === "zh-TW.json") return;
+    const headless = widgetTrustLabels(file.split(".")[0]);
+    for (const key of I18N_KEYS) {
+      if (key.startsWith("carousel_")) {
+        expect(headless, key).toHaveProperty(key, strings[key]);
+      }
+    }
+  });
+
   it("gives English the widget fallbacks for every key", () => {
     expect(widget("en.default.json")).toEqual({
       reviews: "Reviews",
       recent_reviews: "Recent reviews only",
       recent_media: "Recent reviews with media only",
+      carousel_previous: "Previous reviews",
+      carousel_next: "Next reviews",
+      carousel_label: "Customer reviews",
+      carousel_role: "carousel",
+      carousel_slide: "slide",
+      carousel_position: "{index} of {total}",
       questions: "Questions & Answers",
       write_review: "Write a review",
       ask_question: "Ask a question",

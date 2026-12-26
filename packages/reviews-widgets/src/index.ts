@@ -3,6 +3,7 @@
 // SSR helpers below mirror the core rich-snippets module exactly; a parity test keeps them in step.
 
 import {
+  CAROUSEL_LABELS,
   WIDGET_STRINGS,
   fillWidgetTemplate,
   formatWidgetDecimal,
@@ -167,7 +168,7 @@ function uiFor(tag: string | undefined): { locale: WidgetLocale; s: WidgetString
 
 /** Merge these entries into the headless host's data-archway-i18n dictionary. */
 export function widgetTrustLabels(tag?: string) {
-  const { s } = uiFor(tag);
+  const { locale, s } = uiFor(tag);
   return {
     verified_buyer: s.verifiedBuyer,
     free_product: s.incentivizedReview,
@@ -177,6 +178,7 @@ export function widgetTrustLabels(tag?: string) {
     note_verified: s.noteVerifiedBuyer,
     recent_reviews: s.recentReviews,
     recent_media: s.recentMedia,
+    ...CAROUSEL_LABELS[locale],
     note_insider: s.noteInsider,
     note_incentive: s.noteIncentivized,
   };

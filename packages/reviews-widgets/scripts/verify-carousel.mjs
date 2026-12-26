@@ -23,6 +23,7 @@ try {
     ["en", 1440, "dark", false, true],
   ]) {
     const rtl = locale === "ar" || locale === "he";
+    const heading = media ? "Fieldwork Goods" : "";
     const labels = headless
       ? widgetTrustLabels(locale)
       : JSON.parse(readFileSync(join(root, "locales", locale + ".json"), "utf8")).archway_reviews
@@ -31,7 +32,7 @@ try {
     <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="${theme}">
     <body style="font-family:sans-serif"><script type="application/json" data-archway-i18n>${JSON.stringify(labels).replaceAll("<", "\\u003c")}</script>
     <${tag} api-origin="${origin}" public-key="demo" product-id="hat" locale="${locale}" theme="${theme}"
-     media-only="${media}" heading="Fieldwork Goods" limit="5" telemetry="false"></${tag}>
+     media-only="${media}" heading="${heading}" limit="5" telemetry="false"></${tag}>
     <script src="/archway-reviews.js"></script>`;
     const api = createMockApi({
       publicKey: "demo",
@@ -93,7 +94,23 @@ try {
     await track.waitFor();
     assert.equal(await host.locator(".ar-card").first().getAttribute("data-rating"), "1");
     assert.equal(await host.locator("[part=slide]").count(), 5);
-    assert.equal(await host.locator("h2").textContent(), "Fieldwork Goods");
+    if (heading) assert.equal(await host.locator("h2").textContent(), heading);
+    else assert.equal(await host.locator("h2").count(), 0);
+    const region = host.getByRole("region", {
+      name: heading || labels.carousel_label,
+      exact: true,
+    });
+    assert.equal(await region.getAttribute("aria-roledescription"), labels.carousel_role);
+    for (const key of ["carousel_previous", "carousel_next"]) {
+      assert.equal(await region.getByRole("button", { name: labels[key], exact: true }).count(), 1);
+    }
+    assert.equal(await prev.getAttribute("aria-label"), labels.carousel_previous);
+    assert.equal(await next.getAttribute("aria-label"), labels.carousel_next);
+    for (let i = 1; i <= 5; i++) {
+      const name = labels.carousel_position.replace("{index}", String(i)).replace("{total}", "5");
+      const slide = region.getByRole("group", { name, exact: true });
+      assert.equal(await slide.getAttribute("aria-roledescription"), labels.carousel_slide);
+    }
     const step = await track.evaluate(
       (el) => el.children[1].offsetLeft - el.children[0].offsetLeft,
     );
