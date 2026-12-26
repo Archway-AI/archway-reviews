@@ -145,10 +145,13 @@ async function expectedPage(
      from review_attribute where tenant_id = $1 order by attribute_key`,
   );
 
-  const reverted = new Set(decisions.flatMap((d) => (d.reverts ? [d.reverts] : [])));
+  const reverted = new Set(
+    decisions.flatMap((d) => (d.reverts ? [`${d.reviewId}:${d.reverts}`] : [])),
+  );
   const effective = new Map<string, (typeof decisions)[number]>();
   for (const d of decisions) {
-    if (d.scope !== "review" || d.kind === "revert" || reverted.has(d.id)) continue;
+    if (d.scope !== "review" || d.kind === "revert" || reverted.has(`${d.reviewId}:${d.id}`))
+      continue;
     const best = effective.get(d.reviewId);
     if (!best || BigInt(d.seq) > BigInt(best.seq)) effective.set(d.reviewId, d);
   }
@@ -431,6 +434,28 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
         JSON.stringify({ smallStore: 20, neighbors: REVIEWS * 5, blocks, ms: count!.executionMs }),
       );
     expect(blocks).toBeLessThan(REVIEWS / 10);
+  });
+
+  it("pairs historical reversals with the decision on the same review only", async () => {
+    const { id } = await w.tenant();
+    const read = () =>
+      withRepeatableReadTenantTransaction(appPool, id, (db) => decidedReviewPage(db, id, page));
+    expect(await read()).toEqual({ ...page, total: 0, items: [] });
+    await seedDecidedReviews(w.pool, id, w.clock.now(), 20);
+    const table = seedTable(id);
+    // A historical import could name a valid decision on the wrong review.
+    await w.pool.query(
+      `insert into decision (
+         tenant_id, review_id, revision_n, scope, action, actor_kind, state_before, state_after,
+         reverts_decision_id, command_id, at)
+       select $1, a.id, 1, 'review', 'revert', 'import', 'published', 'pending',
+         b.d1, 'wrong-review', a.at
+       from ${table} a cross join ${table} b where a.g=1 and b.g=2`,
+      [id],
+    );
+    const expected = await expectedPage(w.pool, id, page);
+    expect(expected.total).toBe(17);
+    expect(await read()).toEqual(expected);
   });
 
   it("reads revisions only of the listed reviews for the default first page", async () => {
