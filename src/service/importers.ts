@@ -1770,15 +1770,20 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const blocked = erased.hasReplyRestrictions
             ? await restrictedReplies(db, tenantId, candidates)
             : new Map<string, Set<string>>();
-          for (const { id, digest, variantId, index } of candidates) {
+          // The review has one imported reply. If the same text has conflicting
+          // permissions on that review, withhold all copies of the text.
+          for (const { id, digest, variantId } of candidates) {
             if (!digest) continue;
             const variants = pending.get(id + ":" + digest);
-            if (
-              blocked.get(id)?.has(digest) ||
-              (variants && (!variantId || variants.has(null) || variants.has(variantId)))
-            ) {
-              rows[index] = { ...rows[index]!, privateReply: true };
+            if (variants && (!variantId || variants.has(null) || variants.has(variantId))) {
+              const bodies = blocked.get(id) ?? new Set<string>();
+              bodies.add(digest);
+              blocked.set(id, bodies);
             }
+          }
+          for (const { id, digest, index } of candidates) {
+            if (digest && blocked.get(id)?.has(digest))
+              rows[index] = { ...rows[index]!, privateReply: true };
           }
           await setImmediate();
         }

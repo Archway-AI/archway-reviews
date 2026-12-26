@@ -351,3 +351,50 @@ it("forecasts an uncommitted private copy in either order without persisting the
     await close();
   }
 });
+
+it.each(["shopify", "commerce"] as const)(
+  "does not borrow a blank sibling's variant to withhold an unrelated %s reply",
+  async (host) => {
+    const { core, upload, reads, service, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "sibling.example.org" });
+      const incoming = [
+        row("one", "41", "Thanks", "false", "22"),
+        row("one", "41", ""),
+        row("one", "41", "Thanks", "true", "23"),
+        row("two", "42", "Thanks", "false", "22"),
+        row("two", "42", ""),
+        row("two", "42", "Thanks", "true", "22"),
+        row("three", "43", "Thanks", "false", "22"),
+        row("three", "43", ""),
+        row("three", "43", "Thanks", "true", "23"),
+        row("three", "43", "Thanks", "true", "22"),
+      ];
+      const preview = await service().previewCsv!(
+        id,
+        "yotpo_csv",
+        [header, ...incoming].join("\n"),
+      );
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+      ]);
+      await upload(id, ...incoming);
+      const page = await reads.productPage(id, "41", {});
+      expect(page.reviews[0]?.replies.map((r) => r.body)).toEqual(["Thanks"]);
+      for (const product of ["42", "43"]) {
+        expect((await reads.productPage(id, product, {})).reviews[0]?.replies).toEqual([]);
+      }
+    } finally {
+      await close();
+    }
+  },
+);

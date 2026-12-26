@@ -59,20 +59,18 @@ export async function restrictedReplies(db: Db, tenantId: string, rows: readonly
        select review_id as id,sha256(convert_to(body,'UTF8')) as digest from reply
        where tenant_id=$1 and review_id=any($2::uuid[]) and author_id='import'
          and shown_on_site and not emailed and edited_at is null
-     ), replies as materialized (
-       select id,decode(body,'hex') as digest from incoming where body is not null
+     ), replies as (
+       select id,product,variant,decode(body,'hex') as digest from incoming where body is not null
        union
-       select id,digest from published
-     ), targets as (
-       select distinct id,product,variant from incoming
+       select p.id,i.product,i.variant,p.digest from published p join incoming i using(id)
      )
      select distinct r.id,encode(r.digest,'hex') as digest
-     from replies r join refs f using(id) join targets t using(id)
+     from replies r join refs f using(id)
      join import_reply_restriction p on p.tenant_id=$1 and p.reference_digest=f.ref
-       and p.product_digest=import_reply_permission(f.ref,t.product,null,r.digest)
+       and p.product_digest=import_reply_permission(f.ref,r.product,null,r.digest)
        and (p.product_digest=p.permission_digest
-            or p.permission_digest=import_reply_permission(f.ref,t.product,t.variant,r.digest)
-            or (t.variant is null and not exists (
+            or p.permission_digest=import_reply_permission(f.ref,r.product,r.variant,r.digest)
+            or (r.variant is null and not exists (
               select 1 from published v where v.id=r.id and v.digest=r.digest
             )))`,
     [

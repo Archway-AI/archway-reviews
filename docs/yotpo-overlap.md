@@ -90,7 +90,10 @@ to the mapped product and trimmed reply. The third also includes the variant.
 A known variant on the review takes precedence. Otherwise the importer
 checks the incoming variant. If either side lacks variant information, a
 new reply stays private for that reference and product. Different explicit
-variants do not match. Withdrawing an existing public reply requires a
+variants do not match. An empty reply can link a reference but cannot
+supply a missing variant for a different row's incoming text. If multiple
+copies of that text converge on a single review in one group and any
+copy matches a restriction, the review keeps the text private. Withdrawing an existing public reply requires a
 matching variant if the restriction specifies one. Check previously
 published replies without a variant separately. This table
 contains no source IDs, author fields or reply text. Treat these fingerprints
