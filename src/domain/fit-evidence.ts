@@ -1,4 +1,4 @@
-import { redactPiiForAi } from "./qa-and-ai.ts";
+import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 
 export const FIT_LIMIT = 500;
 export const FIT_PERIOD = 28 * 86400000;
@@ -8,30 +8,80 @@ export interface FitReview {
   body: string;
 }
 export type FitSignal = "narrow" | "wide" | "standard";
-const rules: Record<FitSignal, RegExp> = {
-  narrow:
-    /\b(?:(?:runs?|fits?|felt|feel[s]?|is|was|very|too|quite|slightly|bit) (?:a bit |too |very )?narrow|narrow (?:fit|toe ?box|width)|tight (?:across|around|in) (?:the |my )?(?:toes|toe ?box|forefoot))\b/i,
-  wide: /\b(?:(?:runs?|fits?|felt|feels?|is|was|very|too|quite|slightly|bit) (?:a bit |too |very )?wide|roomy (?:fit|toe ?box)|plenty of toe room)\b/i,
-  standard:
-    /\b(?:normal width|regular width|standard width|true to width|width (?:is|was) (?:perfect|just right))\b/i,
-};
+// Match the start of a clause so an unrelated subject ("the packaging was narrow")
+// cannot leave behind a free-floating "was narrow" match.
+const product =
+  /^(?:(?:(?:the|these|this|my) )?(?:boots?|shoes?|sneakers?|fit|toe[ -]?box|forefoot|width)|it|these|they|this) /;
+const predicate = /^(?:runs?|fits?|felt|feels?|is|are|was|were) /;
+const degree = /^(?:(?:a bit|a little|quite|slightly|very) (?:too )?|too )/;
+const uncertain =
+  /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|my feet|narrow feet|wide feet|other shoes|used to|said|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
+
+function clauseSignal(clause: string): FitSignal | null {
+  if (
+    /^(?:the )?width (?:is|was|feels?|felt) (?:perfect|just right|normal|standard)\b/.test(clause)
+  )
+    return "standard";
+  if (/^(?:my )?toes (?:feel|felt|are|were) (?:squished|squeezed|cramped|pinched)\b/.test(clause))
+    return "narrow";
+  if (
+    /^(?:(?:my )?toes have plenty of room|(?:lots|plenty) of (?:toe room|room for (?:my |the )?toes))\b/.test(
+      clause,
+    )
+  )
+    return "wide";
+
+  const subjectless = clause.replace(/^i (?:found|find) (?:that )?/, "").replace(product, "");
+  const description = subjectless.replace(predicate, "").replace(degree, "");
+  if (/^(?:has|have) a narrow (?:fit|toe[ -]?box)\b/.test(subjectless)) return "narrow";
+  if (/^(?:has|have) a roomy (?:fit|toe[ -]?box)\b/.test(subjectless)) return "wide";
+  if (/^(?:(?:regular|normal|standard) width|true to width)\b/.test(description)) return "standard";
+  if (
+    /^(?:narrow (?:fit|toe[ -]?box|width)|(?:tight|snug) (?:across|around|in|through) (?:the |my )?(?:toes|toe[ -]?box|forefoot)|(?:pinch(?:es)?|squeezes?) (?:my |the )?(?:toes|forefoot))\b/.test(
+      description,
+    )
+  )
+    return "narrow";
+  if (/^roomy (?:fit|toe[ -]?box)\b/.test(description)) return "wide";
+  if (description !== subjectless) {
+    if (/^narrow\b/.test(description)) return "narrow";
+    if (/^wide\b/.test(description)) return "wide";
+    if (/^(?:the |my )?toe[ -]?box /.test(clause)) {
+      if (/^cramped\b/.test(description)) return "narrow";
+      if (/^roomy\b/.test(description)) return "wide";
+    }
+  }
+  return null;
+}
+
 // Exact excerpts only. A weak, negated or hypothetical phrase should not count as a complaint.
 export function fitExcerpts(body: string) {
   const found = new Map<FitSignal, string>();
-  for (const sentence of body.split(/(?<=[.!?])\s+|[\r\n]+/u)) {
+  // Most reviews have no relevant terms. Avoid splitting or normalizing those bodies.
+  if (!/\b(?:narrow|wide|width|roomy|toes|toe[ -]?box|forefoot|room)\b/i.test(body)) return found;
+  // A sentence about a previous pair can look conclusive when detached from its correction.
+  if (
+    /\b(?:wrong (?:item|product|pair)|(?:a |the )?(?:other|different) (?:item|product|pair)|i take (?:that|it) back)\b/i.test(
+      body,
+    )
+  )
+    return found;
+  for (const sentence of body.split(/(?<=[.!?])\s+/u)) {
     const quote = sentence.trim();
     if (
       !quote ||
       quote.length > 240 ||
-      /[?@<>]|https?:|www\./i.test(quote) ||
-      /\b(?:not|never|no|if|might|wish|would|expected|thought|usually|normally|my feet|narrow feet|wide feet|other shoes|used to)\b|n['’]t\b/i.test(
-        quote,
-      ) ||
-      redactPiiForAi(quote) !== quote
+      /[?#]|\b(?:order|invoice|contact|receipt|tracking)\b/i.test(quote) ||
+      uncertain.test(quote)
     )
       continue;
-    for (const signal of Object.keys(rules) as FitSignal[]) {
-      if (!found.has(signal) && rules[signal].test(quote)) found.set(signal, quote);
+    let checked = false;
+    for (const clause of quote.toLowerCase().split(/[,;:]\s*|\b(?:but|and|yet)\s+/)) {
+      const signal = clauseSignal(clause.trim());
+      if (!signal || found.has(signal)) continue;
+      if (!checked && !isSafeAiExcerpt(quote)) break;
+      checked = true;
+      found.set(signal, quote);
     }
   }
   return found;

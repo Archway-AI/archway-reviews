@@ -25,7 +25,7 @@ export async function productFit(
   from review r
   join review_revision rv on rv.tenant_id=r.tenant_id and rv.review_id=r.id and rv.n=r.published_revision
   join tenant t on t.id=r.tenant_id and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
-  where r.tenant_id=$1 and r.product_id=$2 and r.state='published'
+  where r.tenant_id=$1 and r.product_id=$2 and r.state='published' and rv.erased_at is null
     and ($3::text is null or r.variant_id=$3)
     and (r.language is null or r.language='en')
     and r.submitted_at>=p.lo and r.submitted_at<p.hi

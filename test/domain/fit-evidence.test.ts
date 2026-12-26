@@ -1,0 +1,87 @@
+import { expect, it } from "vitest";
+import {
+  compareFit,
+  FIT_LIMIT,
+  FIT_PERIOD,
+  fitExcerpts,
+  fitWindow,
+} from "../../src/domain/fit-evidence.ts";
+import { widthLabels } from "../support/fit-labels.ts";
+
+it.each(widthLabels)("returns only the labeled fit evidence for %s", (body, signal) => {
+  expect([...fitExcerpts(body)]).toEqual(signal ? [[signal, body]] : []);
+});
+
+it.each([
+  "Runs narrow, call ５５５ １１１ ２２２２.",
+  "Runs narrow, call 555\u200b1112222.",
+  "Runs narrow, call ５５５ — １１１ — ２２２２.",
+  "Runs narrow, see [photo](/somewhere).",
+  "Runs narrow, see www.example.org.",
+  "Runs narrow, tracking 123A.",
+  "Runs narrow, Ava＠example.org.",
+  "Runs narrow, " + "x".repeat(228),
+])("skips a risky or oversized quotation and still cites the next sentence", (risky) => {
+  const quote = "The toe box is roomy.";
+  expect([...fitExcerpts(risky + ". " + quote)]).toEqual([["wide", quote]]);
+});
+
+it("keeps buyer observations when preceded by a first-person introduction", () => {
+  expect([...fitExcerpts("I found that these boots have a narrow toe box.")]).toEqual([
+    ["narrow", "I found that these boots have a narrow toe box."],
+  ]);
+  expect([...fitExcerpts("The sneakers have a roomy fit.")]).toEqual([
+    ["wide", "The sneakers have a roomy fit."],
+  ]);
+});
+
+it.each([
+  "Runs narrow. Sorry, I meant a different product.",
+  "The other pair was the one I bought. It is very wide.",
+  "The toe box is narrow. I take that back.",
+])("abstains when the surrounding review withdraws or redirects the observation", (body) => {
+  expect([...fitExcerpts(body)]).toEqual([]);
+});
+
+it("keeps the original wording and one citation per direction per review", () => {
+  const body = "Too tight across my toes. The toe box is narrow. My toes have plenty of room.";
+  const evidence = fitWindow([{ id: "r", revision: 2, body }], FIT_PERIOD);
+  expect(evidence).toMatchObject({
+    matched: 1,
+    mentions: { narrow: 1, wide: 1, standard: 0 },
+    citations: [
+      { reviewId: "r", revision: 2, signal: "narrow", quote: "Too tight across my toes." },
+      { reviewId: "r", revision: 2, signal: "wide", quote: "My toes have plenty of room." },
+    ],
+  });
+});
+
+const sampleWindow = (body: string, count: number, period = 2) =>
+  fitWindow(
+    Array.from({ length: count }, (_, i) => ({
+      id: String(i),
+      revision: 1,
+      body: i < 3 ? body : "Nice.",
+    })),
+    period * FIT_PERIOD,
+  );
+
+it("does not infer recurrence from unrelated mentions, short windows or truncated samples", () => {
+  const current = sampleWindow("The boots pinch my toes.", 10);
+  const previous = sampleWindow("Runs narrow.", 10, 1);
+  expect(compareFit(current, previous)).toMatchObject({
+    recurringNarrowFit: true,
+    narrowShareChangePoints: 0,
+  });
+  for (const count of [9, FIT_LIMIT + 1]) {
+    expect(compareFit(current, sampleWindow("Runs narrow.", count, 1))).toMatchObject({
+      recurringNarrowFit: false,
+      narrowShareChangePoints: null,
+    });
+  }
+  expect(compareFit(sampleWindow("The packaging was too narrow.", 10), previous)).toMatchObject({
+    recurringNarrowFit: false,
+    status: "insufficient",
+    fallback: "read_reviews",
+  });
+});

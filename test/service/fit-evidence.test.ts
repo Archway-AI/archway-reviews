@@ -1,17 +1,114 @@
 import { describe, it, expect } from "vitest";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
+import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { compareFit, fitExcerpts, fitWindow, FIT_PERIOD } from "../../src/domain/fit-evidence.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createWorld, lead, reviewInput } from "../support/world.ts";
+import { reviewsAppPool } from "../support/db.ts";
+
+const sample = (n: number) =>
+  Array.from({ length: 60 }, (_, i) => ({
+    id: String(i),
+    revision: 1,
+    body: i < n ? "Runs narrow. The toe box is narrow." : "Love the color.",
+  }));
+
 describe("Width evidence", () => {
+  it.each(["shopify", "commerce"] as const)(
+    "cites only the accessible published revision through edits, removal and uninstall on %s",
+    async (host) => {
+      const w = await createWorld();
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const { id, publicKey } = await w.core.createTenant({ host, shopKey: "fit.example.com" });
+        const qa = createQaAndAiService({
+          pool,
+          clock: w.clock,
+          keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+        });
+        const evidence = createPublicQaAndAiHandler({ pool, qaAndAi: qa });
+        const read = createPublicReadHandler({ pool });
+        const origin = "https://reviews.example";
+        const ask = () =>
+          evidence(
+            new Request(
+              origin + "/v1/public/" + publicKey + "/products/boots/fit-evidence?variantId=blue",
+            ),
+          );
+        const publish = async (tenantId: string, body: string, language = "en") => {
+          const { reviewId } = await w.core.submitReview(
+            tenantId,
+            reviewInput({
+              subject: { kind: "product", productId: "boots", variantId: "blue" },
+              content: { rating: 5, body },
+              language,
+            }),
+          );
+          await w.decide(tenantId, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
+          return reviewId;
+        };
+        await publish((await w.tenant()).id, "These run narrow in another shop.");
+        await publish(id, "Runs narrow, foreign locale.", "fr");
+        const original = "The boots pinch my toes.";
+        const idToEdit = await publish(id, original);
+        const link = "/v1/" + publicKey + "/reviews/" + idToEdit;
+        const check = async (revision: number, quote: string, signal: string) => {
+          const response = await ask();
+          expect(response.status).toBe(200);
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          expect(await response.json()).toMatchObject({
+            current: {
+              sampled: 1,
+              matched: 1,
+              citations: [{ reviewId: idToEdit, revision, quote, signal, href: link }],
+            },
+          });
+          const review = await read(new Request(origin + link));
+          expect(review.status).toBe(200);
+          expect(await review.json()).toMatchObject({
+            review: { id: idToEdit, body: expect.stringContaining(quote) },
+          });
+        };
+        await check(1, original, "narrow");
+        const edited = "My toes have plenty of room.";
+        await w.core.submitRevision(id, idToEdit, {
+          body: edited + " My order reference is XYZ-100.",
+          rating: 1,
+        });
+        await check(1, original, "narrow");
+        await w.decide(id, idToEdit, { action: "publish" }, lead, "publish-edit");
+        await check(2, edited, "wide");
+        await w.decide(
+          id,
+          idToEdit,
+          {
+            action: "unpublish",
+            reason: "personal_info",
+            evidence: { kind: "span", quote: "My order reference is XYZ-100" },
+          },
+          lead,
+          "remove",
+        );
+        expect(await (await ask()).json()).toMatchObject({
+          current: { sampled: 0, citations: [] },
+        });
+        expect((await read(new Request(origin + link))).status).toBe(404);
+        await publish(id, "Runs narrow in the front.");
+        expect((await qa.getFitEvidence(id, "boots")).current.sampled).toBe(1);
+        await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+          id,
+          w.clock.now(),
+        ]);
+        expect((await ask()).status).toBe(404);
+        expect((await qa.getFitEvidence(id, "boots")).current.citations).toEqual([]);
+      } finally {
+        await pool.end();
+        await w.close();
+      }
+    },
+  );
   it("compares equal periods with distinct reviews and no assumptions from star ratings", () => {
-    const sample = (n: number) =>
-      Array.from({ length: 60 }, (_, i) => ({
-        id: String(i),
-        revision: 1,
-        body: i < n ? "Runs narrow. The toe box is narrow." : "Love the color.",
-      }));
     const end = Date.UTC(2026, 10, 11);
     const result = compareFit(fitWindow(sample(12), end), fitWindow(sample(3), end - FIT_PERIOD));
     expect(result).toMatchObject({
