@@ -20,17 +20,21 @@ const config = parseRuntimeConfig({
   ADMIN_HMAC_SECRET: adminSecret,
 });
 
+const stopsOnALock = () =>
+  Promise.reject(Object.assign(new Error("lock timeout"), { code: "55P03" }));
+
 describe("a decision while another change holds the review", () => {
   let w: World;
   let impatient: pg.Pool;
   let app: (request: Request) => Promise<Response>;
+  let deps: ReturnType<typeof composeReviewsApp>;
   let tenantId: string;
   let reviewId: string;
 
   beforeAll(async () => {
     w = await createWorld();
     impatient = new pg.Pool({ ...w.pool.options, lock_timeout: 200, max: 2 });
-    const deps = composeReviewsApp(impatient, config, w.clock);
+    deps = composeReviewsApp(impatient, config, w.clock);
     app = createReviewsAppHandler(deps);
     tenantId = (await w.tenant()).id;
     reviewId = (await deps.core.submitReview(tenantId, reviewInput())).reviewId;
@@ -40,12 +44,15 @@ describe("a decision while another change holds the review", () => {
     await w.close();
   });
 
-  function publish(): Promise<Response> {
-    const path = `/v1/admin/moderation/items/${reviewId}/decide`;
-    const rawBody = JSON.stringify({
+  const publish = () =>
+    send(app, `moderation/items/${reviewId}/decide`, {
       decision: { action: "publish", revision: 1 },
       commandId: "cmd-busy",
     });
+
+  function send(to: typeof app, route: string, body: unknown): Promise<Response> {
+    const path = `/v1/admin/${route}`;
+    const rawBody = JSON.stringify(body);
     const timestamp = Math.floor(w.clock.now().getTime() / 1000);
     const who = { tenantId, actorId: "person-lead", actorKind: "person", role: "lead" } as const;
     const signature = signAdminS2SRequest({
@@ -56,7 +63,7 @@ describe("a decision while another change holds the review", () => {
       rawBody,
       ...who,
     });
-    return app(
+    return to(
       new Request(APP + path, {
         method: "POST",
         body: rawBody,
@@ -92,5 +99,18 @@ describe("a decision while another change holds the review", () => {
     }
     expect((await publish()).status).toBe(200);
     expect(await state()).toBe("published");
+  });
+
+  it("does not say that nothing was saved when an import had to stop", async () => {
+    const stopped = createReviewsAppHandler({
+      ...deps,
+      importer: { ...deps.importer, importCsvStream: stopsOnALock },
+    } as typeof deps);
+    const response = await send(stopped, "imports", {
+      format: "okendo",
+      payload: "reviewId,rating\n1,5\n",
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "internal_error" });
   });
 });
