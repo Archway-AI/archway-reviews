@@ -1,6 +1,7 @@
 import type pg from "pg";
 import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { reviewFollowUp } from "../service/review-follow-up.ts";
 import { validExtraFilters, type ExtraReviewFilters } from "../domain/review-views.ts";
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
@@ -97,6 +98,9 @@ const DECIDED_REVIEW_PARAMS = [
   "source",
   "media",
   "buyer",
+  "tag",
+  "assignment",
+  "escalation",
   "export",
   "products",
   "state",
@@ -114,9 +118,17 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   if (DECIDED_REVIEW_PARAMS.some((name) => params.getAll(name).length > 1))
     throw new ReviewError("invalid_command");
   const additional = Object.fromEntries(
-    ["from", "through", "source", "media", "buyer", "products"].flatMap((k) =>
-      params.has(k) ? [[k, params.get(k)]] : [],
-    ),
+    [
+      "from",
+      "through",
+      "source",
+      "media",
+      "buyer",
+      "products",
+      "tag",
+      "assignment",
+      "escalation",
+    ].flatMap((k) => (params.has(k) ? [[k, params.get(k)]] : [])),
   ) as ExtraReviewFilters;
   if (!validExtraFilters(additional) || (additional.products && params.has("productId")))
     throw new ReviewError("invalid_command");
@@ -330,6 +342,8 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/moderation/bulk-decide        { action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
  *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
+ *   GET  /v1/admin/reviews/:reviewId/follow-up
+ *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
  *   GET  /v1/admin/products?search=&limit=
@@ -521,11 +535,35 @@ export function createAdminModerationHandler(
           return jsonResponse(200, await bulkDecide(deps.core, auth.tenantId, body, auth.actor));
         }
 
+        case "GET reviews/:id/follow-up":
+        case "POST reviews/:id/follow-up": {
+          if (!deps.pool) break;
+          const edit = request.method === "POST" ? await readJsonBody(request) : undefined;
+          return jsonResponse(
+            200,
+            await reviewFollowUp(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              id,
+              (deps.clock ?? systemClock).now(),
+              edit,
+            ),
+          );
+        }
         case "GET reviews": {
+          if (
+            auth.actor.kind !== "person" ||
+            (auth.actor.role !== "lead" && auth.actor.role !== "moderator")
+          )
+            throw new ReviewError("actor_not_allowed");
+          const options = parseDecidedReviewQuery(url.searchParams);
+          const selection =
+            options.assignment === "mine" ? { ...options, operatorId: auth.actor.id } : options;
           if (url.searchParams.has("export")) {
             requireLead(auth.actor);
             if (!deps.core.exportReviewRatings) break;
-            const options = parseDecidedReviewQuery(url.searchParams);
+
             if (
               url.searchParams.get("export") !== "ratings" ||
               url.searchParams.has("limit") ||
@@ -533,19 +571,12 @@ export function createAdminModerationHandler(
               [...url.searchParams.keys()].some((key) => !DECIDED_REVIEW_PARAMS.includes(key))
             )
               throw new ReviewError("invalid_command");
-            const rows = await deps.core.exportReviewRatings(auth.tenantId, options);
+            const rows = await deps.core.exportReviewRatings(auth.tenantId, selection);
             if (rows === null) return jsonResponse(413, { error: "export_too_large" });
             return jsonResponse(200, rows);
           }
           if (!deps.core.listDecidedReviews) break;
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          return jsonResponse(
-            200,
-            await deps.core.listDecidedReviews(
-              auth.tenantId,
-              parseDecidedReviewQuery(url.searchParams),
-            ),
-          );
+          return jsonResponse(200, await deps.core.listDecidedReviews(auth.tenantId, selection));
         }
 
         case "GET products": {

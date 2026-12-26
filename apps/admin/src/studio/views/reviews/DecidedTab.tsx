@@ -1,5 +1,5 @@
 import { Badge, Button, SelectField } from "@archwayai/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type AdminDecidedReview,
   type AdminDecidedReviewListOptions,
@@ -22,7 +22,12 @@ import {
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
-import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
+import {
+  REVIEW_STATE_LABELS,
+  REVIEW_STATE_TONES,
+  ReviewCard,
+  FollowUpBadges,
+} from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
 import { RatingsExport } from "./RatingsExport.tsx";
@@ -33,7 +38,11 @@ export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
 
-import type { ExtraReviewFilters } from "../../../../../../src/domain/review-views.ts";
+import type {
+  ExtraReviewFilters,
+  SavedReviewView,
+} from "../../../../../../src/domain/review-views.ts";
+import { validTag } from "../../../../../../src/domain/review-follow-up.ts";
 import { SOURCE_LABELS } from "./sources.ts";
 export interface DecidedFilters extends ExtraReviewFilters {
   readonly state: AdminDecidedState | "all";
@@ -63,6 +72,9 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
   const search = filters.search.trim();
   return {
     ...(filters.source ? { source: filters.source } : {}),
+    ...(filters.tag ? { tag: filters.tag } : {}),
+    ...(filters.assignment ? { assignment: filters.assignment } : {}),
+    ...(filters.escalation ? { escalation: filters.escalation } : {}),
     ...(filters.buyer ? { buyer: filters.buyer } : {}),
     ...(filters.media ? { media: filters.media } : {}),
     ...(filters.from ? { from: filters.from } : {}),
@@ -116,6 +128,9 @@ export function activeFilterCount(filters: DecidedFilters): number {
     filters.from,
     filters.through,
     filters.media,
+    filters.tag,
+    filters.assignment,
+    filters.escalation,
     filters.buyer,
     filters.products,
     filters.state !== "all",
@@ -196,6 +211,7 @@ export function DecidedList(props: {
                       {title ?? excerpt(item.body)}
                     </button>
                     {title ? <p className="text-xs text-ds-muted">{excerpt(item.body)}</p> : null}
+                    <FollowUpBadges item={item} />
                   </td>
                   <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
                     {item.authorDisplayName ?? "Anonymous"}
@@ -383,6 +399,47 @@ function ReviewsSummary(props: {
   );
 }
 
+function TagFilter({ tag, onApply }: { tag: string; onApply: (value: string) => void }) {
+  const [text, setText] = useState(tag);
+  const value = text.trim().normalize("NFC").toLowerCase();
+  const invalid = !!value && !validTag(value);
+  return (
+    <Field label="Tag" error={invalid ? "Enter one tag, using hyphens for spaces." : null}>
+      {(id) => (
+        <div className="flex gap-1">
+          <input
+            id={id}
+            maxLength={32}
+            className={inputClass}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!invalid) onApply(value);
+              }
+            }}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={invalid}
+            onClick={() => {
+              if (value === tag && tag) {
+                setText("");
+                onApply("");
+              } else onApply(value);
+            }}
+          >
+            {tag && value === tag ? "Remove tag filter" : "Apply tag"}
+          </Button>
+        </div>
+      )}
+    </Field>
+  );
+}
+
 export function DecidedTab() {
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
@@ -392,6 +449,13 @@ export function DecidedTab() {
   const [history, setHistory] = useState<readonly number[]>([]);
   const [selected, setSelected] = useState<DrawerSession | null>(null);
   const metaWrites = useMetaWrites();
+  // Never replace a selection or draft after the operator starts working.
+  const interacted = useRef(false);
+  const applyDefault = useCallback((v: SavedReviewView) => {
+    if (interacted.current) return;
+    setView(v.layout);
+    setFilters({ ...INITIAL_DECIDED_FILTERS, ...v.filters });
+  }, []);
   const drawerSessionRef = useRef(0);
   const resource = useResource(decidedReviewsKey(filters), () =>
     client.listDecidedReviews(decidedOptions(filters)),
@@ -476,7 +540,18 @@ export function DecidedTab() {
   const session = selected?.session;
 
   return (
-    <>
+    <div
+      className="contents"
+      onClickCapture={() => {
+        interacted.current = true;
+      }}
+      onInputCapture={() => {
+        interacted.current = true;
+      }}
+      onKeyDownCapture={() => {
+        interacted.current = true;
+      }}
+    >
       <ReviewsSummary
         matching={listPage?.total ?? null}
         filtered={activeFilters > 0}
@@ -491,6 +566,7 @@ export function DecidedTab() {
         )}
         <SavedViews
           client={client}
+          onDefault={applyDefault}
           initial={INITIAL_DECIDED_FILTERS}
           filters={filters}
           draft={searchDraft}
@@ -624,6 +700,60 @@ export function DecidedTab() {
           <details className="mt-2 text-sm">
             <summary className="cursor-pointer">More filters</summary>
             <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
+              <Field label="Assignment">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.assignment ?? "all"}
+                    options={[
+                      { value: "all", label: "Any assignment" },
+                      { value: "mine", label: "Assigned to me" },
+                      { value: "assigned", label: "Assigned" },
+                      { value: "unassigned", label: "Unassigned" },
+                    ]}
+                    onValueChange={(value) => {
+                      const { assignment: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(value === "mine" || value === "assigned" || value === "unassigned"
+                          ? { assignment: value }
+                          : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <Field label="Escalation">
+                {(id) => (
+                  <SelectField
+                    id={id}
+                    value={filters.escalation ?? "all"}
+                    options={[
+                      { value: "all", label: "Any escalation" },
+                      { value: "open", label: "Escalated" },
+                      { value: "none", label: "No escalation" },
+                    ]}
+                    onValueChange={(value) => {
+                      const { escalation: old, ...rest } = filters;
+                      void old;
+                      setHistory([]);
+                      setFilters({
+                        ...rest,
+                        offset: 0,
+                        ...(value === "open" || value === "none" ? { escalation: value } : {}),
+                      });
+                    }}
+                  />
+                )}
+              </Field>
+              <TagFilter
+                key={filters.tag ?? ""}
+                tag={filters.tag ?? ""}
+                onApply={(tag) => change({ tag })}
+              />
               <Field label="Source">
                 {(id) => (
                   <SelectField
@@ -830,6 +960,6 @@ export function DecidedTab() {
           onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />
       </SectionCard>
-    </>
+    </div>
   );
 }

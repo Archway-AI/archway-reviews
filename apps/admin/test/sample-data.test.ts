@@ -1027,6 +1027,15 @@ describe("sample data: every client method", () => {
   > = {
     getModerationQueue: (c) => c.getModerationQueue(),
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
+    getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+    saveReviewFollowUp: (c) =>
+      c.saveReviewFollowUp("rev-d-201", {
+        version: 0,
+        tags: ["fit"],
+        note: "Review with team",
+        escalated: false,
+        assignment: "claim",
+      }),
     exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),

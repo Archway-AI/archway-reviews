@@ -271,6 +271,32 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(await same(other.exportReviewRatings(options))).toEqual([]);
   });
 
+  it("round-trips a team note without adding a public response", async () => {
+    const item = await same(client.getReviewFollowUp(ids.published));
+    const changed = await same(
+      client.saveReviewFollowUp(ids.published, {
+        version: item.version,
+        assignment: "claim",
+        tags: ["fit"],
+        note: "Ask product team",
+        escalated: true,
+      }),
+    );
+    expect(changed).toMatchObject({ mine: true, tags: ["fit"], escalated: true, version: 1 });
+    expect(
+      (
+        await same(
+          client.listDecidedReviews({ tag: "fit", assignment: "mine", escalation: "open" }),
+        )
+      ).total,
+    ).toBe(1);
+    expect(lastBody).not.toContain("Ask product team");
+    expect(await same(client.exportReviewRatings({ assignment: "mine", tag: "fit" }))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 1, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings({ escalation: "open" }))).toEqual([]);
+  });
+
   it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {
     const page = await same(client.listDecidedReviews({ limit: 100 }));
     expect(page.items.map((item) => item.decision.kind)).toContain("reject");

@@ -15,6 +15,7 @@ export function SavedViews(props: {
   draft: string;
   apply: (filters: DecidedFilters, layout: DecidedView) => void;
   initial: DecidedFilters;
+  onDefault?: (view: SavedReviewView) => void;
 }) {
   const { apply: start, layout, initial } = props;
   return (
@@ -44,7 +45,14 @@ export function SavedViews(props: {
   );
 }
 
-function StoreViews({ client, filters, layout, apply, initial }: Parameters<typeof SavedViews>[0]) {
+function StoreViews({
+  client,
+  filters,
+  layout,
+  apply,
+  initial,
+  onDefault,
+}: Parameters<typeof SavedViews>[0]) {
   const [state, setState] = useState<{
     client: ReviewsAdminClient;
     workspace?: ReviewWorkspace;
@@ -66,7 +74,10 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
     setState({ client, busy: true });
     void client.getReviewViews().then(
       (workspace) => {
-        if (epoch.current === token) setState({ client, workspace });
+        if (epoch.current !== token) return;
+        setState({ client, workspace });
+        const preferred = workspace.views.find((v) => v.defaultView);
+        if (!reload && preferred) onDefault?.(preferred);
       },
       () => {
         if (epoch.current === token) setState({ client, error: "Could not load saved views." });
@@ -75,7 +86,7 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
     return () => {
       epoch.current++;
     };
-  }, [client, reload]);
+  }, [client, reload, onDefault]);
   if (state?.client !== client) return null;
   if (state.error)
     return (
@@ -148,6 +159,17 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
               <Button size="sm" variant="secondary" onClick={() => open(v)}>
                 {v.name}
               </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={state.busy || !!edit}
+                aria-pressed={!!v.defaultView}
+                onClick={() =>
+                  save(views.map((x, j) => ({ ...x, defaultView: j === i && !v.defaultView })))
+                }
+              >
+                {v.defaultView ? "Clear default" : "Make default"}
+              </Button>
               {v.shared && <span className="text-xs text-ds-muted">Shared</span>}
               <Button size="sm" variant="ghost" disabled={state.busy} onClick={() => start(i)}>
                 Edit
@@ -205,6 +227,9 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
               productId,
               source,
               media,
+              tag,
+              assignment,
+              escalation,
               buyer,
               from,
               through,
@@ -213,6 +238,7 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
             const next = views.slice();
             next[edit.index] = {
               name,
+              ...(views[edit.index]?.defaultView ? { defaultView: true } : {}),
               pinned: edit.pinned,
               shared: edit.shared,
               layout: edit.replace ? layout : views[edit.index]!.layout,
@@ -225,6 +251,9 @@ function StoreViews({ client, filters, layout, apply, initial }: Parameters<type
                     productId,
                     ...(source ? { source } : {}),
                     ...(media ? { media } : {}),
+                    ...(tag ? { tag } : {}),
+                    ...(assignment ? { assignment } : {}),
+                    ...(escalation ? { escalation } : {}),
                     ...(buyer ? { buyer } : {}),
                     ...(from ? { from } : {}),
                     ...(through ? { through } : {}),

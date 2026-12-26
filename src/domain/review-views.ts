@@ -1,3 +1,4 @@
+import { validTag } from "./review-follow-up.ts";
 import { isSafeKey } from "./safe-key.ts";
 
 export const REVIEW_SOURCES = [
@@ -17,6 +18,9 @@ export const REVIEW_SOURCES = [
   "import_reviewsio",
 ] as const;
 export interface ExtraReviewFilters {
+  readonly tag?: string;
+  readonly assignment?: "mine" | "assigned" | "unassigned";
+  readonly escalation?: "open" | "none";
   readonly source?: string;
   readonly media?: "with" | "without" | "image" | "video";
   readonly buyer?: "verified" | "other";
@@ -34,6 +38,12 @@ function validDay(value: string) {
 }
 export function validExtraFilters(f: ExtraReviewFilters) {
   return (
+    (f.tag === undefined || validTag(f.tag)) &&
+    (f.assignment === undefined ||
+      f.assignment === "mine" ||
+      f.assignment === "assigned" ||
+      f.assignment === "unassigned") &&
+    (f.escalation === undefined || f.escalation === "open" || f.escalation === "none") &&
     (f.source === undefined || (REVIEW_SOURCES as readonly string[]).includes(f.source)) &&
     (f.media === undefined ||
       f.media === "with" ||
@@ -54,6 +64,7 @@ export interface SavedReviewView {
   name: string;
   shared: boolean;
   pinned: boolean;
+  defaultView?: boolean;
   layout: "cards" | "table";
   filters: ExtraReviewFilters & {
     state: "all" | "published" | "unpublished" | "rejected";
@@ -78,6 +89,9 @@ const fields = new Set([
   "productId",
   "media",
   "buyer",
+  "tag",
+  "assignment",
+  "escalation",
   "source",
   "from",
   "through",
@@ -86,7 +100,9 @@ const fields = new Set([
 export function isSavedView(v: unknown): v is SavedReviewView {
   if (
     !object(v) ||
-    Object.keys(v).some((k) => !["name", "layout", "shared", "pinned", "filters"].includes(k)) ||
+    Object.keys(v).some(
+      (k) => !["name", "layout", "shared", "pinned", "filters", "defaultView"].includes(k),
+    ) ||
     typeof v.name !== "string" ||
     !v.name ||
     v.name.trim() !== v.name ||
@@ -94,6 +110,7 @@ export function isSavedView(v: unknown): v is SavedReviewView {
     /[\p{Cc}@]/u.test(v.name) ||
     typeof v.shared !== "boolean" ||
     typeof v.pinned !== "boolean" ||
+    (v.defaultView !== undefined && typeof v.defaultView !== "boolean") ||
     (v.layout !== "cards" && v.layout !== "table") ||
     !object(v.filters)
   )
@@ -119,6 +136,7 @@ export function isReviewWorkspace(v: unknown): v is ReviewWorkspace {
     Array.isArray(v.views) &&
     v.views.length <= 12 &&
     v.views.every(isSavedView) &&
+    v.views.filter((v) => v.defaultView).length <= 1 &&
     Array.isArray(v.shared) &&
     v.shared.every((x) => isSavedView(x) && x.shared)
   );

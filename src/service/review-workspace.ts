@@ -21,6 +21,7 @@ export async function reviewWorkspace(
         !Array.isArray(views) ||
         views.length > 12 ||
         !views.every(isSavedView) ||
+        views.filter((v) => v.defaultView).length > 1 ||
         new Set(views.map((v) => v.name.toLowerCase())).size !== views.length ||
         typeof version !== "number" ||
         !Number.isSafeInteger(version) ||
@@ -46,7 +47,7 @@ export async function reviewWorkspace(
       [tenantId, actor.id],
     );
     const team = await db.query<{ item: SavedReviewView }>(
-      `select item from review_workspace cross join lateral jsonb_array_elements(views) item
+      `select item - 'defaultView' as item from review_workspace cross join lateral jsonb_array_elements(views) item
  where tenant_id=$1 and owner_id<>$2 and item->>'shared'='true' order by owner_id,item->>'name'`,
       [tenantId, actor.id],
     );

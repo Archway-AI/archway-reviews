@@ -37,6 +37,22 @@ const plural = (n: number, one: string, many: string) =>
  * One reviewed review in the All reviews feed. Clicking the card opens the drawer; the buttons are
  * the keyboard path. Ratings are allowed here because every item has already been reviewed.
  */
+export function FollowUpBadges({ item }: { item: DecidedItem }) {
+  const team = item.followUp;
+  if (!team || (!team.escalated && !team.assigned && !team.tags.length)) return null;
+  return (
+    <div className="flex flex-wrap gap-1 text-xs" aria-label="Team status">
+      {team.escalated && <Badge tone="warn">Escalated</Badge>}
+      {team.assigned && <Badge tone="neutral">Assigned</Badge>}
+      {team.tags.map((tag) => (
+        <Badge key={tag} tone="neutral">
+          {tag}
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
 export function ReviewCard(props: {
   readonly item: DecidedItem;
   readonly formatTime: (at: Date | string | null | undefined) => string;
@@ -110,6 +126,7 @@ export function ReviewCard(props: {
         ) : null}
       </div>
 
+      <FollowUpBadges item={item} />
       {item.latestReply ? (
         <div className="flex gap-2 rounded-ds-md bg-ds-accent-soft px-3 py-2 text-sm">
           <CornerDownRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-accent" />

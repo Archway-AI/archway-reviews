@@ -14,6 +14,8 @@ const PAGE_ENVELOPE_BYTES = 256;
 const REPLY_PREVIEW_CHARS = 2_000;
 
 export interface DecidedReviewFilter extends ExtraReviewFilters {
+  /** From the signed actor only. Never deserialize this value from query parameters. */
+  readonly operatorId?: string;
   readonly state?: DecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
@@ -66,6 +68,7 @@ export interface DecidedReviewListItem {
   readonly latestReply?: Pick<DecidedReviewReply, "body" | "shownOnSite" | "createdAt"> | null;
   /** Where the review came from, as in `review_source`. Absent from an API older than the Studio. */
   readonly source?: string;
+  readonly followUp?: { tags: readonly string[]; assigned: boolean; escalated: boolean } | null;
   readonly mediaCount: number;
   readonly attributes: readonly DecidedReviewAttribute[];
   /** Screening flags of the decided revision only, never of a pending edit. */
@@ -158,6 +161,20 @@ function filterSql(
     params.push(value);
     return `$${params.length}`;
   };
+  if (filter.assignment || filter.escalation || filter.tag) {
+    const follow =
+      "select 1 from review_follow_up f where f.tenant_id=r.tenant_id and f.review_id=r.id";
+    const present: string[] = [];
+    if (filter.tag) present.push(`f.tags @> array[${param(filter.tag)}]::text[]`);
+    if (filter.assignment === "mine") present.push(`f.owner_id=${param(filter.operatorId)}`);
+    if (filter.assignment === "assigned") present.push("f.owner_id is not null");
+    if (filter.escalation === "open") present.push("f.escalated");
+    if (present.length) clauses.push(`exists(${follow} and ${present.join(" and ")})`);
+    // Untouched reviews have no follow-up row and are unassigned with no escalation.
+    if (filter.assignment === "unassigned")
+      clauses.push(`not exists(${follow} and f.owner_id is not null)`);
+    if (filter.escalation === "none") clauses.push(`not exists(${follow} and f.escalated)`);
+  }
   if (filter.source) clauses.push(`r.source = ${param(filter.source)}::review_source`);
   if (filter.products)
     clauses.push(`r.product_id = any(${param(filter.products.split(","))}::text[])`);
@@ -247,6 +264,7 @@ export async function decidedReviewPage(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
        r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       case when f.review_id is not null then jsonb_build_object('tags',f.tags,'assigned',f.owner_id is not null,'escalated',f.escalated) end as "followUp",
        r.affiliation::text as affiliation,
        (coalesce(r.incentive ->> 'kind' = 'free_product', false)
          or coalesce((r.incentive ->> 'disclosed')::boolean, false)) as "incentiveDisclosed",
@@ -264,6 +282,7 @@ export async function decidedReviewPage(
        limit $${params.length + 1} offset $${params.length + 2}
      ) page
      join review r on r.tenant_id = $1 and r.id = page.id
+     left join review_follow_up f on f.tenant_id=r.tenant_id and f.review_id=r.id
      ${EFFECTIVE_DECISION}
      ${DECIDED_REVISION}
      order by r.submitted_at desc, r.id desc`,

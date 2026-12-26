@@ -376,7 +376,14 @@ interface QuestionRecord {
 
 type SampleAlert = Omit<AdminModerationAlert, "active">;
 
+import {
+  emptyFollowUp,
+  updateFollowUp,
+  visibleFollowUp,
+  type FollowUpRecord,
+} from "../../../../src/domain/review-follow-up.ts";
 interface State {
+  followUps: Map<string, FollowUpRecord>;
   seq: number;
   reviews: Map<string, ReviewRecord>;
   /** FTC 16 CFR 465: a waiting review's rating stays here, out of every queue view, until a decision. */
@@ -713,6 +720,7 @@ function emptyState(now: Date): State {
   return {
     seq: 1000,
     reviews: new Map(),
+    followUps: new Map(),
     pendingRatings: new Map(),
     commands: new Map(),
     alerts: [],
@@ -6743,6 +6751,17 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
     .filter(() => !options.source || options.source === "request_email")
+    .filter((review) => {
+      const item = state.followUps.get(review.id);
+      return (
+        (!options.tag || !!item?.tags.includes(options.tag)) &&
+        (!options.escalation || !!item?.escalated === (options.escalation === "open")) &&
+        (!options.assignment ||
+          (options.assignment === "mine"
+            ? item?.owner === "demo"
+            : !!item?.owner === (options.assignment === "assigned")))
+      );
+    })
     .filter((review) => !options.buyer || review.verifiedBuyer === (options.buyer === "verified"))
     .filter((review) =>
       options.media === "image" || options.media === "video"
@@ -6771,7 +6790,16 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
         ),
     )
     .toSorted((a, b) => b.submittedAt.getTime() - a.submittedAt.getTime())
-    .map(decidedItem);
+    .map((review) => {
+      const item = decidedItem(review);
+      const team = state.followUps.get(review.id);
+      return team
+        ? {
+            ...item,
+            followUp: { tags: [...team.tags], escalated: team.escalated, assigned: !!team.owner },
+          }
+        : item;
+    });
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }
 
@@ -6818,6 +6846,24 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getModerationItem(reviewId) {
       return moderationItem(requireReview(state, reviewId)) ?? fail(404, "not_found");
+    },
+    async getReviewFollowUp(id) {
+      requireDecided(state, id);
+      return structuredClone(
+        visibleFollowUp(state.followUps.get(id) ?? emptyFollowUp(), id, "demo", true),
+      );
+    },
+    async saveReviewFollowUp(id, edit) {
+      requireDecided(state, id);
+      const record = updateFollowUp(
+        state.followUps.get(id) ?? emptyFollowUp(),
+        edit,
+        "demo",
+        true,
+        ctx.now().getTime(),
+      );
+      state.followUps.set(id, record);
+      return structuredClone(visibleFollowUp(record, id, "demo", true));
     },
     async exportReviewRatings(options = {}) {
       const products = new Map<string, number[]>();
@@ -7398,7 +7444,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async setReviewViews(input) {
       if (input.version !== workspace.version) fail(409, "command_conflict");
-      if (input.views.length > 12 || !input.views.every(isSavedView)) fail(400, "invalid_command");
+      if (
+        input.views.length > 12 ||
+        !input.views.every(isSavedView) ||
+        input.views.filter((v) => v.defaultView).length > 1
+      )
+        fail(400, "invalid_command");
       workspace = {
         version: workspace.version + 1,
         views: structuredClone(input.views),

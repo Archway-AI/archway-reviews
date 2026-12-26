@@ -285,8 +285,19 @@ describe("Review migrations and operator views", () => {
         source: "import_yotpo",
       },
     };
-    const two = { ...one, name: "Team", shared: true };
-    const change = { version: 0, views: [one, two] };
+    const two = {
+      ...one,
+      name: "Team",
+      shared: true,
+      filters: { ...one.filters, assignment: "mine", tag: "fit", escalation: "open" },
+    };
+    await expect(
+      reviewWorkspace(w.pool, id, lead, {
+        version: 0,
+        views: [one, two].map((v) => ({ ...v, defaultView: true })),
+      }),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+    const change = { version: 0, views: [one, { ...two, defaultView: true }] };
     const saved = await reviewWorkspace(w.pool, id, lead, change);
     expect(saved).toEqual({ version: 1, views: change.views, shared: [] });
     expect(await reviewWorkspace(w.pool, id, lead)).toEqual(saved);

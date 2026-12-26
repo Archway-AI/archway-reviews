@@ -374,6 +374,7 @@ function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedR
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
     !validExtraFilters(filters) ||
+    (filters.assignment === "mine" && !filters.operatorId) ||
     !!(filters.products && filters.productId) ||
     limit > DECIDED_REVIEW_LIMITS.maxLimit ||
     !Number.isSafeInteger(offset) ||
@@ -2293,6 +2294,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);
         await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(

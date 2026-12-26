@@ -1307,6 +1307,15 @@ describe("R7 P2-05 nested elements Studio reads", () => {
 const EVERY_JSON_CALL = {
   getModerationQueue: (c) => c.getModerationQueue(),
   getModerationItem: (c) => c.getModerationItem("r"),
+  getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+  saveReviewFollowUp: (c) =>
+    c.saveReviewFollowUp("rev-d-201", {
+      version: 0,
+      tags: ["fit"],
+      note: "Review with team",
+      escalated: false,
+      assignment: "claim",
+    }),
   exportReviewRatings: (c) => c.exportReviewRatings(),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),

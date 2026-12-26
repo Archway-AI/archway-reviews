@@ -614,6 +614,12 @@ import {
   isRatingSnapshotList,
   type RatingSnapshot,
 } from "../../../src/domain/migration-reconciliation.ts";
+import {
+  validTag,
+  isFollowUp,
+  type FollowUp,
+  type FollowUpEdit,
+} from "../../../src/domain/review-follow-up.ts";
 export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
@@ -798,6 +804,8 @@ export class ReviewsAdminApiError extends Error {
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
   getModerationItem(reviewId: string): Promise<ModerationItem>;
+  getReviewFollowUp(reviewId: string): Promise<FollowUp>;
+  saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
   exportReviewRatings(
     options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
   ): Promise<RatingSnapshot[]>;
@@ -1320,6 +1328,15 @@ const isProduct = shape<AdminProduct>({
 });
 type DecidedListItem = AdminDecidedReviewPage["items"][number];
 const isDecidedListItem = shape<DecidedListItem>({
+  followUp: optional(
+    nullable(
+      shape<NonNullable<DecidedListItem["followUp"]>>({
+        tags: arrayOf(validTag),
+        assigned: isBoolean,
+        escalated: isBoolean,
+      }),
+    ),
+  ),
   id: isId,
   subjectKind: isSubjectKind,
   productId: isNullableString,
@@ -2424,6 +2441,9 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     through: options.through,
     media: options.media,
     buyer: options.buyer,
+    tag: options.tag,
+    assignment: options.assignment,
+    escalation: options.escalation,
     products: options.products,
     state: options.state,
     productId: options.productId,
@@ -2463,6 +2483,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           isModerationItem,
         ),
         (item) => [item.review.id],
+      ),
+    getReviewFollowUp: (reviewId) =>
+      call(
+        "GET",
+        `/v1/admin/reviews/${seg(reviewId)}/follow-up`,
+        (v) => isFollowUp(v) && sameId(v.reviewId, reviewId),
+      ),
+    saveReviewFollowUp: (reviewId, edit) =>
+      call(
+        "POST",
+        `/v1/admin/reviews/${seg(reviewId)}/follow-up`,
+        (v) => isFollowUp(v) && sameId(v.reviewId, reviewId),
+        edit,
       ),
     exportReviewRatings: (options = {}) =>
       call(
