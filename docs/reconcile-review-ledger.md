@@ -28,7 +28,10 @@ tenant-scoped, read-only, repeatable-read transaction.
    independently of the files under verification. Recomputing an approval
    from candidate files defeats the check.
 3. Set `delivery` to `whole` for complete CSV streams or `studio` for Studio's
-   default multipart requests. The same choice applies to both files.
+   default uploads, including small files sent as one request. The same
+   choice applies to both files. Studio reads files with `File.text()`,
+   which strips a leading UTF-8 byte order mark before splitting. The
+   source digests and direct whole-stream imports retain the original bytes.
    Verify the snapshot source, collection time and database target separately.
    Never pass a live database pool. The verifier cannot distinguish two
    copies of the same tenant and installation.
@@ -67,8 +70,9 @@ allows 150,000 data records per file, 256 distinct batch digests, 1,024
 matching attempts and 300,000 vendor references including erasure markers.
 It fetches at most 2,048 current records per round trip. Invalid evidence,
 duplicates within one source CSV, unsupported sizes, inactive tenants,
-scope mismatches and malformed completed counts raise a generic error
-without returning a partial report.
+inactive host installations, scope mismatches and malformed completed
+counts raise a generic error without returning a partial report. A tenant
+without a host installation record is checked against the tenant row alone.
 
 ## Read the result
 
@@ -90,7 +94,9 @@ without returning a partial report.
   difference. The verifier compares the visible revision for published
   reviews and current revision otherwise. It checks normalized title, body,
   rating, published rating projection, product and variant IDs, original
-  timestamp, public visibility and pending holds. Differences may overlap.
+  timestamp, public visibility and pending holds. An earlier hidden marker
+  retained after an explicit pending update counts as a hold difference.
+  The verifier never clears that marker. Differences may overlap.
   `matchedFields` counts matching checked fields by identity. It cannot
   establish parity for replies, author details, media, orders, incentives,
   translations, edited drafts or provider delivery.
@@ -99,6 +105,8 @@ without returning a partial report.
   identifiers stay out of the result. Compare the aggregate counts even if
   the examples omit a particular category.
 
+The generation check applies to the current tenant. `import_batch` has no
+lifecycle generation column, so a matching batch may predate a reinstall.
 The database does not retain the vendor account or a complete immutable
 row-to-batch decision history. Batch hashes and matching current references
 cannot prove which attempt created a row or who approved it. Consequently
