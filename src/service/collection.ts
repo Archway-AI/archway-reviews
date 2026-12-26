@@ -321,7 +321,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         issues: parsed.error,
       });
     }
-    await replaceQuestionAttributes(db, tenantId, reviewId, keys, parsed.value, clock.now());
+    await replaceQuestionAttributes(db, tenantId, reviewId, questions, parsed.value, clock.now());
   }
 
   function answerHooks(tenantId: string, input: CollectionSubmitInput, variantId?: string) {

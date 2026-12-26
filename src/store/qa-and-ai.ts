@@ -326,13 +326,27 @@ export async function replaceAttributes(
     [tenant, id],
   );
   if (!review.rowCount) throw new ReviewError("not_found");
-  await db.query("delete from review_attribute where tenant_id=$1 and review_id=$2", [tenant, id]);
+  // A merchant round trip must not convert an existing restricted answer to a public one.
+  const prior = await db.query<{ key: string; visibility: string }>(
+    "delete from review_attribute where tenant_id=$1 and review_id=$2 returning attribute_key as key, visibility",
+    [tenant, id],
+  );
   await db.query(
     `insert into review_attribute
-     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at)
-     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4
-     from jsonb_to_recordset($3::jsonb) as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)`,
-    [tenant, id, JSON.stringify(attrs), now],
+     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at, visibility)
+     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4,
+       case when q.scope='variants' or $5::jsonb->>"attributeKey"='variant' then 'variant'
+         when q.display_on_review_card=false or $5::jsonb->>"attributeKey"='aggregate' then 'aggregate'
+         else 'public' end
+     from jsonb_to_recordset($3::jsonb) as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)
+     left join custom_question_definition q on q.tenant_id=$1 and q.attribute_key="attributeKey"`,
+    [
+      tenant,
+      id,
+      JSON.stringify(attrs),
+      now,
+      JSON.stringify(Object.fromEntries(prior.rows.map((r) => [r.key, r.visibility]))),
+    ],
   );
   return attrs;
 }
@@ -359,6 +373,7 @@ export async function attributeSummary(db: Db, tenant: string, product: string) 
        sum(a.numeric_scale) as points, count(a.numeric_scale) as scales
        from review_attribute a join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
        where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' and ${activeTenant}
+         and a.visibility <> 'variant'
        group by a.attribute_key, a.value_text)
        select attribute_key as "attributeKey", min(label) as label, sum(n)::int as "totalResponses",
        (sum(points)/nullif(sum(scales), 0))::float8 as "averageScale",

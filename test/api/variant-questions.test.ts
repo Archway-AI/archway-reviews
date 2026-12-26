@@ -6,6 +6,8 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createCustomQuestionService } from "../../src/service/custom-questions.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead } from "../support/world.ts";
@@ -139,6 +141,30 @@ it.each(["shopify", "commerce"] as const)(
       await expect(
         questions.submitAnswersByToken(token, reviewId, { width: "Wide" }),
       ).resolves.toMatchObject({ attributes: [{ attributeKey: "width", valueText: "Wide" }] });
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-boots");
+      const reads = createPublicReads(pool);
+      const qa = createQaAndAiService(deps);
+      async function expectNoProductDisclosure() {
+        expect(await qa.getProductAttributeSummary(id, "boots")).toEqual([]);
+        expect(await reads.review(id, reviewId)).toMatchObject({ attributes: [] });
+        const bundle = await reads.productWidgetBundle(id, "boots", {});
+        expect(bundle.attributes).toEqual([]);
+        const legacy = await pool.query(
+          "select reviews from public.fetch_product_page_bundle($1,'boots',null,null,10)",
+          [id],
+        );
+        expect(legacy.rows[0].reviews).toMatchObject([{ id: reviewId, attributes: [] }]);
+        expect(bundle.reviews).toEqual([expect.objectContaining({ id: reviewId, attributes: [] })]);
+        const page = await reads.productPage(id, "boots", {
+          filters: {
+            verifiedOnly: false,
+            withMedia: false,
+            attribute: { key: "width", value: "Wide" },
+          },
+        });
+        expect(page.reviews).toHaveLength(0);
+      }
+      await expectNoProductDisclosure();
       await questions.update(id, created.id, { variantIds: ["medium"] }, lead);
       await questions.submitAnswersByToken(token, reviewId, {});
       expect(
@@ -245,11 +271,38 @@ it.each(["shopify", "commerce"] as const)(
         { scope: "products", productIds: ["boots"] },
         lead,
       );
+      await expectNoProductDisclosure();
+      expect((await questions.productRollup(id, "boots")).questions).toMatchObject([
+        { attributeKey: "width", totalResponses: 0 },
+      ]);
+      await qa.setReviewAttributes(id, reviewId, [
+        { attributeKey: "width", attributeLabel: "Width", valueText: "Wide" },
+      ]);
+      await expectNoProductDisclosure();
       expect(edited).not.toHaveProperty("variantIds");
       expect(edited).not.toHaveProperty("variantProductId");
       expect((await questions.publicQuestions(id, "boots")).questions).toMatchObject([
         { attributeKey: "width" },
       ]);
+      const profile = await questions.create(
+        id,
+        {
+          attributeKey: "experience",
+          label: "Experience",
+          kind: "profile_attribute",
+          displayOnReviewCard: false,
+          options: ["New", "Regular"],
+        },
+        lead,
+      );
+      await qa.setReviewAttributes(id, reviewId, [
+        { attributeKey: "experience", attributeLabel: "Experience", valueText: "New" },
+        { attributeKey: "material", attributeLabel: "Material", valueText: "Canvas" },
+      ]);
+      await questions.update(id, profile.id, { displayOnReviewCard: true }, lead);
+      const bundle = await reads.productWidgetBundle(id, "boots", {});
+      expect(bundle.attributes.map((a) => a.attributeKey)).toEqual(["experience", "material"]);
+      expect(bundle.reviews[0]?.attributes.map((a) => a.key)).toEqual(["material"]);
       expect(mailProvider.sent).toEqual([]);
     } finally {
       await pool.end();

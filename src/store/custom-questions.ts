@@ -269,27 +269,42 @@ export async function countOtherAttributes(
   return rows[0]?.n ?? 0;
 }
 
-/** Replaces the review's rows under `questionKeys` with `rows`; other keys stay. */
+/** Write the scope validated for this submission, even if a definition changes concurrently. */
 export async function replaceQuestionAttributes(
   db: Db,
   tenantId: string,
   reviewId: string,
-  questionKeys: readonly string[],
+  questions: readonly CustomQuestion[],
   rows: readonly ReviewAttribute[],
   now: Date,
 ): Promise<void> {
+  const visibility = new Map(
+    questions.map((q) => [
+      q.attributeKey,
+      q.scope === "variants"
+        ? "variant"
+        : q.kind === "profile_attribute" && !q.displayOnReviewCard
+          ? "aggregate"
+          : "public",
+    ]),
+  );
   await db.query(
     `delete from review_attribute
      where tenant_id = $1 and review_id = $2 and attribute_key = any($3::text[])`,
-    [tenantId, reviewId, questionKeys],
+    [tenantId, reviewId, [...visibility.keys()]],
   );
   await db.query(
     `insert into review_attribute
-     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at)
-     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4
+     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at, visibility)
+     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4, visibility
      from jsonb_to_recordset($3::jsonb)
-       as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)`,
-    [tenantId, reviewId, JSON.stringify(rows), now],
+       as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint, visibility text)`,
+    [
+      tenantId,
+      reviewId,
+      JSON.stringify(rows.map((r) => ({ ...r, visibility: visibility.get(r.attributeKey) }))),
+      now,
+    ],
   );
 }
 
@@ -309,7 +324,7 @@ export async function attributeValueCounts(
      from review_attribute a
      join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
      where a.tenant_id = $1 and r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'
-       and a.attribute_key = any($3::text[])
+       and a.visibility <> 'variant' and a.attribute_key = any($3::text[])
        and ${TENANT_ACTIVE}
      group by a.attribute_key, a.value_text, a.numeric_scale`,
     [tenantId, productId, keys],

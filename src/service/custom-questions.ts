@@ -220,7 +220,7 @@ export function createCustomQuestionService({
           db,
           tenantId,
           reviewId,
-          keys,
+          questions,
           parsed.value,
           clock.now(),
         );

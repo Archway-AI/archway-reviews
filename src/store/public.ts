@@ -98,7 +98,7 @@ const LATERAL_EXTRAS = `
       ),
       '[]'::jsonb
     ) as attributes
-    from review_attribute a
+    from review_card_attribute a
     where a.tenant_id = r.tenant_id and a.review_id = r.id
   ) attr on true`;
 
@@ -218,7 +218,7 @@ function wherePublished(
     ...(filters.attribute ? [filters.attribute] : []),
     ...(filters.attributes ?? []),
   ]) {
-    where.push(`exists (select 1 from review_attribute a
+    where.push(`exists (select 1 from review_card_attribute a
       where a.tenant_id = r.tenant_id and a.review_id = r.id
         and a.attribute_key = ${params.add(attribute.key)}
         and a.value_text = ${params.add(attribute.value)})`);
