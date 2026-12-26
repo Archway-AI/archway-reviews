@@ -109,6 +109,39 @@ it("does not infer recurrence from unrelated mentions, short windows or truncate
   });
 });
 
+it.each([
+  ["en", "Runs narrow.", "The width is perfect."],
+  ["es", "La horma es estrecha.", "El ancho es normal."],
+] as const)(
+  "withholds the %s trend when either period lacks distinct width evidence",
+  (language, narrow, standard) => {
+    const rows = (matches: number, claim: string = standard) =>
+      Array.from({ length: 10 }, (_, i) => ({
+        id: String(i),
+        revision: 1,
+        body: i < matches ? claim : "—",
+      }));
+    const report = (recent: number, earlier: number, claim: string = narrow) =>
+      merchantFitReport(rows(recent, claim), rows(earlier), 2 * FIT_PERIOD, language);
+    for (const matches of [0, 1, 2]) {
+      expect(report(matches, matches)).toMatchObject({
+        status: "insufficient",
+        narrowShareChangePoints: null,
+        fallback: "read_reviews",
+      });
+      expect(report(3, matches)).toMatchObject({
+        status: "mentions",
+        current: { sampled: 10, matched: 3 },
+        narrowShareChangePoints: null,
+        recurringNarrowFit: false,
+      });
+      expect(report(matches, 3).narrowShareChangePoints).toBeNull();
+    }
+    expect(report(3, 3).narrowShareChangePoints).toBe(30);
+    expect(report(3, 3, standard).narrowShareChangePoints).toBe(0);
+  },
+);
+
 function variantSample(
   variantId: string | null,
   count: number,

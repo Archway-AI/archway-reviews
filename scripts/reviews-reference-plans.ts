@@ -654,8 +654,13 @@ export const localChecks: LocalCheck[] = [
   {
     id: "S06",
     tasks: ["Surface counterexamples", "Abstain with sparse evidence", "Refresh after erasure"],
-    scope: "English width evidence only, on local published revisions.",
-    files: ["test/service/fit-evidence.test.ts"],
+    scope:
+      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Spanish mixed-content reviews are excluded. No general product advice.",
+    files: [
+      "test/domain/fit-evidence.test.ts",
+      "test/service/fit-evidence.test.ts",
+      "test/service/fit-spanish.test.ts",
+    ],
   },
   {
     id: "S07",

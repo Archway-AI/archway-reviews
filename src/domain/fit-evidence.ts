@@ -157,10 +157,13 @@ export function compareFit(
   previous: ReturnType<typeof fitWindow>,
   language: FitLanguage = "en",
 ) {
-  const insufficient = current.matched < 3;
+  const minimumMatches = 3;
+  const insufficient = current.matched < minimumMatches;
   const mixed =
     current.mentions.narrow > 0 && current.mentions.standard + current.mentions.wide > 0;
   const comparable =
+    !insufficient &&
+    previous.matched >= minimumMatches &&
     !current.truncated &&
     !previous.truncated &&
     current.sampled >= FIT_MIN_REVIEWS &&

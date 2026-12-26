@@ -78,6 +78,7 @@ it.each(["shopify", "commerce"] as const)(
         expect(result).toMatchObject({
           language: "es",
           status: "mixed",
+          narrowShareChangePoints: 0,
           recurringNarrowFit: true,
           current: {
             sampled: 10,
@@ -126,6 +127,22 @@ it.each(["shopify", "commerce"] as const)(
           current: { sampled: 9, mentions: { wide: 0 } },
         });
         expect(JSON.stringify(after)).not.toContain(removed);
+      }
+      // Replace the erased review and let the earlier evidence age out.
+      await add(standard);
+      w.clock.advance(FIT_PERIOD);
+      for (let i = 0; i < 10; i++) await add("La horma es estrecha. Era otro modelo.");
+      for (const merchant of [false, true]) {
+        const sparse = await (await get(merchant, query)).json();
+        expect(sparse).toMatchObject({
+          language: "es",
+          status: "insufficient",
+          current: { sampled: 10, matched: 0, citations: [] },
+          previous: { sampled: 10, matched: 5 },
+          narrowShareChangePoints: null,
+          recurringNarrowFit: false,
+          fallback: "read_reviews",
+        });
       }
     } finally {
       await pool.end();
