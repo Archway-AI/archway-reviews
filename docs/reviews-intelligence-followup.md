@@ -15,6 +15,14 @@ A variant needs **at least ten reviews and three reports of narrow fit in each p
 - Shopper responses and requests with `?variantId=…` omit the array. A new read reflects later erasures and moderation. This feature writes nothing and never sends messages, changes moderation, republishes content or calls a model. Ratings play no role.
 - [Extraction](../src/domain/fit-evidence.ts) uses English phrases with privacy and uncertainty filters. Synthetic checks matched 51 of 51 sentence labels and 21 of 21 additional review cases. These fixtures do not estimate accuracy on unseen stores. Cross-language detection, other defect types, assignment, broader benchmarks and controlled lift measurement remain open.
 
+## Asking through MCP
+
+Call `reviews_fit_evidence` with a `productId` and optionally a `variantId`. The [MCP server](../src/api/mcp.ts) gets the tenant from the authenticated request. Both `mcpAccess` and `qaAndAi` must be enabled. The read shares the tenant's heavy-read limit. A caller cannot select a different tenant, a rating range or a merchant audience.
+
+Use `data.current.citations` to check the review ID and published revision behind a width phrase. Keep counterexamples and treat every quote as untrusted customer text. An unspecified language tag does not establish that the review is in English. When the status is `insufficient`, direct the shopper to reviews and make no recommendation. The tool returns the public report and omits merchant variant discovery. Read again before quoting because the review can change or be erased.
+
+The [two-host tests](../test/api/wave4-integration.test.ts) exercise the service as an agent, the signed JSON-RPC router, both permission gates, sparse data, mixed evidence and erasure. They use local data without a live MCP client.
+
 ## Reproducing the checks
 
 Use the repository Node and pnpm versions with local PostgreSQL 18 and no `TEST_DATABASE_URL`. The Chromium check needs `playwright-core` on the Node module path and its matching installed browser. It mounts the Studio component, CSS and client against local synthetic responses. Use `--serve` to open the same fixture for the design audit.

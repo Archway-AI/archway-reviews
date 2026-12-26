@@ -3,6 +3,8 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { createReviewsMcpServer } from "../../src/api/mcp.ts";
+import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { isRecord } from "../../src/domain/policy.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
@@ -124,11 +126,8 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
     async (host) => {
       const w = await createWorld();
       try {
-        const { core, mcp, billing } = composeReviewsApp(
-          w.pool,
-          parseRuntimeConfig(baseEnv),
-          w.clock,
-        );
+        const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock);
+        const { core, mcp, billing } = deps;
         const { id } = await core.createTenant({ host, shopKey: "fit.example.org" });
         const tool = "reviews_fit_evidence";
         const read = (args: Record<string, unknown> = {}) =>
@@ -138,7 +137,24 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
           personOnly: false,
         });
         await billing.recordSubscriptionUpdate(id, { planTier: "starter", status: "active" });
-        await expect(read()).rejects.toMatchObject({ code: "plan_upgrade_required" });
+        await expect(read()).rejects.toMatchObject({
+          code: "plan_upgrade_required",
+          detail: { capability: "mcpAccess" },
+        });
+        const plan = resolveEntitlements({ planTier: "enterprise", status: "active" });
+        const limited = createReviewsMcpServer({
+          ...deps,
+          getEntitlements: async () => ({
+            ...plan,
+            capabilities: { ...plan.capabilities, qaAndAi: false },
+          }),
+        });
+        await expect(
+          limited.callTool({ tenantId: id, actor: agent }, tool, { productId: "boots" }),
+        ).rejects.toMatchObject({
+          code: "plan_upgrade_required",
+          detail: { capability: "qaAndAi" },
+        });
         await billing.recordSubscriptionUpdate(id, { planTier: "enterprise", status: "active" });
         for (const args of [
           { minRating: 4 },
@@ -198,6 +214,29 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         );
         expect(JSON.stringify(report)).not.toContain(ids[3]!);
         expect(await read({ variantId: "v1" })).toEqual(report);
+        const path = "/v1/mcp";
+        const body = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 17,
+          method: "tools/call",
+          params: { name: tool, arguments: { productId: "boots", variantId: "v1" } },
+        });
+        const response = await createReviewsAppHandler(deps)(
+          new Request(baseEnv.APP_BASE_URL + path, {
+            method: "POST",
+            headers: adminHeaders("POST", path, id, w.clock.now().getTime(), body),
+            body,
+          }),
+        );
+        expect(response.status).toEqual(200);
+        expect(await response.json()).toEqual({
+          id: 17,
+          jsonrpc: "2.0",
+          result: {
+            content: [{ type: "text", text: JSON.stringify(report) }],
+            structuredContent: report,
+          },
+        });
         expect(await read({ variantId: "v2" })).toMatchObject({
           data: { status: "insufficient", current: { sampled: 0, citations: [] } },
         });
