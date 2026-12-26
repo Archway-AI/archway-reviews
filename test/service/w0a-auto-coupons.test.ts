@@ -601,6 +601,48 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     },
   );
 
+  it.each([true, false])(
+    "rechecks the original offer on a later attachment and replay (changed=%s)",
+    async (changed) => {
+      const { app, tenantId, token, capture, coupons } = await emailedBuyer("e2e-later-" + changed);
+      const { reviewId } = await app.collection.submitByToken(
+        token,
+        {
+          productId: "prod-e2e",
+          rating: 1,
+          body: "The glaze cracked.",
+        },
+        randomUUID(),
+      );
+      await app.incentiveAutomation.processDueJobs("submit");
+      expect(coupons.issued).toHaveLength(0);
+      clock.advance(DAY);
+      if (changed)
+        await app.incentives.upsertProgram(
+          tenantId,
+          { ...PROGRAM, requireMedia: true, rewardValue: 25 },
+          lead,
+        );
+      const [item] = (await app.collection.loadFormByToken(token, true)).items;
+      if (!item?.mediaBinding) throw new Error("Missing later media option");
+      const attach = () =>
+        app.collection.uploadMediaByToken(
+          token,
+          { productId: item.productId, binding: item.mediaBinding! },
+          minimalPng(),
+        );
+      const first = await attach();
+      expect(first.reviewId).toBe(reviewId);
+      await app.incentiveAutomation.processDueJobs("first");
+      expect((await attach()).mediaId).toBe(first.mediaId);
+      await app.incentiveAutomation.processDueJobs("replay");
+      expect(coupons.issued).toHaveLength(changed ? 0 : 1);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(
+        changed ? 0 : 1,
+      );
+    },
+  );
+
   it("auto_publish_clean publishes first, then takes the photo, issues and emails", async () => {
     const { app, capture, coupons, tenantId, token } = await emailedBuyer("e2e-auto", {
       autoPublishClean: true,

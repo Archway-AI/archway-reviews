@@ -933,7 +933,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const scope = createHash("sha256")
         .update(JSON.stringify([endpoints?.submit, item.productId]))
         .digest("base64url");
-      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
     })
     .join("\n");
 
@@ -1313,6 +1313,7 @@ async function receiveMedia(
  *   GET  /v1/collect/:token/receipt?productId=...  (Idempotency-Key, acceptance only)
  *   POST /v1/collect/:token/submit   (verified-buyer submit / revision, max 3/day per product)
  *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
+ *   POST /v1/collect/:token/media?productId=...      (returning buyer, requires x-review-binding)
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
  *   POST /v1/:publicKey/reviews/:reviewId/media  (on-site upload; `x-upload-token` from the submit)
@@ -1377,7 +1378,7 @@ export function createCollectionHandler(
           );
         }
         const token = pathSegment(parts[2]);
-        const view = await deps.collection.loadFormByToken(token);
+        const view = await deps.collection.loadFormByToken(token, wantsHtml(request));
         if (wantsHtml(request)) {
           const base = `/v1/collect/${encodeURIComponent(token)}`;
           return htmlResponse(
@@ -1534,12 +1535,42 @@ export function createCollectionHandler(
           const rate = await allowMediaUpload([clientIpFromRequest(request), linkKey]);
           if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSec);
         }
+        const binding = request.headers.get("x-review-binding");
+        const products = url.searchParams.getAll("productId");
+        if (binding !== null || products.length) {
+          if (
+            !isLegacyMedia ||
+            url.searchParams.has("reviewId") ||
+            products.length !== 1 ||
+            !isProductId(products[0]) ||
+            !binding ||
+            !/^[A-Za-z0-9_-]{43}$/.test(binding)
+          )
+            return respond(400, { error: "invalid_content" });
+          const target = { productId: products[0], binding };
+          return await receiveMedia(
+            request,
+            deps.canUploadVideo,
+            (kind) => deps.collection.preflightMediaUpload(token, target, kind),
+            async (bytes) => {
+              await deps.collection.uploadMediaByToken(token, target, bytes);
+              return { attached: true };
+            },
+          );
+        }
         if (!isUuid(reviewId)) return respond(400, { error: "invalid_content" });
         return await receiveMedia(
           request,
           deps.canUploadVideo,
           (kind) => deps.collection.preflightMediaUpload(token, reviewId, kind),
-          (bytes) => deps.collection.uploadMediaByToken(token, reviewId, bytes),
+          async (bytes) => {
+            const { reviewId: _target, ...saved } = await deps.collection.uploadMediaByToken(
+              token,
+              reviewId,
+              bytes,
+            );
+            return saved;
+          },
         );
       }
 
