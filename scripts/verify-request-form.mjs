@@ -208,7 +208,12 @@ async function verify(width, scheme) {
       XMLHttpRequest.prototype.send = function(file){
         if (file.name !== "stalled.png") return send.call(this,file);
         window.stalledTimeout=this.timeout;
-        this.abort=()=>{window.stalledAborted=true; this.onabort();};
+        this.abort=()=>{
+          window.setTimeout=timer;
+          XMLHttpRequest.prototype.send=send;
+          window.stalledAborted=true;
+          this.onabort();
+        };
       };
     })()`);
     const kettle = await state();
@@ -265,12 +270,13 @@ async function verify(width, scheme) {
       JSON.stringify({ width, scheme, submissions: submissions.length, uploads: uploads.length }),
     );
     const locale = width === 390 ? "es" : "en";
-    for (const mode of width === 390 ? ["headers", "server-error"] : ["body", "invalid-receipt"]) {
+    const modes = width === 390 ? ["headers", "server-error"] : ["body", "invalid-receipt"];
+    for (const mode of [...modes, "valid-edit"]) {
       const before = submissions.length;
       const filesBefore = uploads.length;
       const resume = Promise.withResolvers();
       try {
-        const editing = mode === "invalid-receipt";
+        const editing = mode === "invalid-receipt" || mode === "valid-edit";
         const target = editing ? origin + "/v1/collect/revision" : url;
         await browser("open", target + "?productId=p0&lang=" + locale);
         await browser("click", "#submit-btn");
@@ -286,11 +292,28 @@ async function verify(width, scheme) {
           const input = document.querySelector("#media-input");
           input.files = data.files;
           input.dispatchEvent(new Event("change"));
-          const timer = window.setTimeout;
-          window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 30000 ? 500 : ms, ...args);
+          if (${mode === "headers" || mode === "body"}) {
+            const timer = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => {
+              if (ms !== 30000) return timer(fn,ms,...args);
+              window.setTimeout = timer;
+              return timer(fn,500,...args);
+            };
+          }
         })()`);
         const draft = await state();
         assert.equal(draft.photos, 1);
+        if (mode === "valid-edit") {
+          await browser("click", "#submit-btn");
+          await browser("wait", "#uploads [data-tone=ok]");
+          assert.equal(submissions.length, before + 1);
+          assert.equal(uploads.length, filesBefore + 1);
+          assert.equal(uploads.at(-1).reviewId, submissions.at(-1).reviewId);
+          assert.equal(submissions.at(-1).input.productId, "p0");
+          assert.equal(await inspect("document.querySelector('#next-btn').hidden"), false);
+          console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 1, uploads: 1 }));
+          continue;
+        }
         interruption = { mode, resume };
         await browser("click", "#submit-btn");
         await browser("wait", "#status[data-tone=error]");
@@ -345,8 +368,8 @@ try {
   } else {
     await verify(390, "light");
     await verify(1440, "dark");
-    assert.equal(submissions.length, 12);
-    assert.equal(uploads.length, 2);
+    assert.equal(submissions.length, 14);
+    assert.equal(uploads.length, 4);
   }
 } finally {
   server.close();
