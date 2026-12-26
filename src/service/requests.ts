@@ -858,12 +858,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
             ? program
             : null;
+        const offer = offered ? invitationOffer(offered) : null;
         const linkToken = mintCollectionLinkToken(
           keyring,
           {
             tenantId,
             requestId: firstRequestId,
-            offer: offered ? invitationOffer(offered) : null,
+            offer,
             orderId,
             boundIdentity: {
               customerId: order.customerId,
@@ -903,7 +904,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             order,
             {
               requiresConsent: policy.consentMode === "subscribed_only",
-              offersCoupon: offered !== null,
+              offer,
               billing,
               policyVersion,
               items,

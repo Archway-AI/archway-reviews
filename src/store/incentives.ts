@@ -20,9 +20,13 @@ const ISSUANCE_COLUMNS = `
   expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
   revocation_pending as "revocationPending"`;
 
-export async function getProgram(db: Db, tenantId: string): Promise<IncentiveProgram | null> {
+export async function getProgram(
+  db: Db,
+  tenantId: string,
+  lock?: "share",
+): Promise<IncentiveProgram | null> {
   const { rows } = await db.query<IncentiveProgram>(
-    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1`,
+    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1${lock === "share" ? " for share" : ""}`,
     [tenantId],
   );
   return rows[0] ?? null;

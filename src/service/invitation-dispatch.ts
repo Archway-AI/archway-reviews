@@ -9,6 +9,8 @@ import {
   type GetEntitlements,
   type TenantEntitlements,
 } from "../domain/billing.ts";
+import { invitationOffer, type InvitationOffer } from "../domain/incentives.ts";
+import { getProgram } from "../store/incentives.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
 import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
@@ -42,7 +44,7 @@ export function invitationDispatch(
   order: ReviewRequestOrderRow,
   invitation: {
     requiresConsent: boolean;
-    offersCoupon: boolean;
+    offer: InvitationOffer | null;
     billing: InvitationBilling;
     senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
     policyVersion: number | null;
@@ -102,12 +104,12 @@ export function invitationDispatch(
           await lockInvitationAddress(db, tenantId, senderHash);
           // Both invitation channels lock the order and recipient before the plan.
           const plan = await readPlan(db);
-          if (
-            plan &&
-            (!plan.active ||
-              (invitation.offersCoupon && !allowsCapability(plan, "incentiveCoupons")))
-          ) {
-            return { reason: "paused" } as const;
+          if (plan && !plan.active) return { reason: "paused" } as const;
+          if (invitation.offer) {
+            if (!allowsCapability(plan, "incentiveCoupons")) return { reason: "paused" } as const;
+            const current = await getProgram(db, tenantId, "share");
+            if (!current?.enabled || invitationOffer(current).ref !== invitation.offer.ref)
+              return { reason: "paused" } as const;
           }
           if (await isSuppressedInDb(db, tenantId, recipientEmailHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;

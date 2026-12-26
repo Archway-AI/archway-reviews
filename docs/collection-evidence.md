@@ -18,11 +18,13 @@ The dispatch check covers changes visible to its database statement. It cannot r
 
 ### Recheck the plan for queued requests
 
-The runtime checks the current subscription on the dispatch transaction for both email and SMS, including reminders and resumed workflow steps. A cancelled or frozen plan pauses delivery. A plan in its grace period remains eligible. An email that advertises a coupon also requires that capability at dispatch. These checks do not change submitted reviews, the quota calculation for a first email, or buyer preferences.
+The runtime checks the current subscription on the dispatch transaction for both email and SMS, including reminders and resumed workflow steps. A cancelled or frozen plan pauses delivery. A plan in its grace period remains eligible. For an advertised reward, dispatch checks the incentive capability and locks the current program for a shared read. A missing or disabled program or a change in any signed offer term, including disclosure text, pauses the email. Re-saving identical terms still permits delivery. Emails without an advertised reward do not acquire a program lock. These checks do not change submitted reviews, the quota calculation for a first email, or buyer preferences.
 
 The plan read follows the order and recipient locks, before the provider starts. An existing subscription row stays locked through invocation. The network response is awaited outside the transaction. A tenant without a subscription row uses the default plan, with no existing row to lock. A custom standalone resolver runs outside the transaction to avoid a second checkout from a single-connection pool. That resolver cannot hold a plan lock. Keep the runtime transaction resolver wired when deploying or rolling back workers. A paused request is terminal. Never replay an uncertain send as a new command.
 
 Run `pnpm test --maxWorkers=1 test/service/sms-requests.test.ts -t 'checks the current plan'` with isolated PostgreSQL 18. The capture fixture uses each host, a single application connection and both resolver modes. Two initial orders and three subsequent steps on two channels require ten final plan reads in transaction mode. Check that the resumed cancelled order releases its email claim, paused phones are cleared and only the grace-period reminder reaches the captures.
+
+Run `pnpm test --maxWorkers=1 test/service/r4-c-request-fencing.test.ts -t 'checks the rendered offer'` for five changes during the sender claim. Only the identical program reaches the capture. Reviving an earlier program cannot replay a paused email. This check covers the offer at provider invocation. A merchant can still change terms after acceptance, so the existing hosted form and award checks remain necessary.
 
 ### SMS decisions at dispatch
 

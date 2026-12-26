@@ -288,52 +288,76 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
-    it("withholds an advertised coupon when a downgrade wins during the sender claim", async () => {
-      const billing = createBillingService({ pool: w.pool, clock: w.clock });
-      const t = await shop({
-        billing,
-        onDispatchStarted: async () => {
-          await billing.recordSubscriptionUpdate(t.id, { planTier: "free", status: "active" });
-        },
-      });
-      await billing.recordSubscriptionUpdate(t.id, { planTier: "growth", status: "active" });
-      await withTenantTransaction(w.pool, t.id, (db) =>
-        upsertProgram(
-          db,
-          t.id,
-          {
-            enabled: true,
-            rewardType: "percentage_off",
-            rewardValue: 10,
-            currencyCode: null,
-            minOrderCents: null,
-            codePrefix: "THANKS",
-            expiresInDays: 30,
-            requireMedia: false,
-            disclosureText: "A coupon for any honest review regardless of rating.",
+    it.each(["downgrade", "disable", "edit", "same terms", "disclosure"] as const)(
+      "checks the rendered offer after the sender claim (%s)",
+      async (change) => {
+        const billing = createBillingService({ pool: w.pool, clock: w.clock });
+        const updatedAt = w.clock.now();
+        const save = (tenantId: string, changed: boolean) =>
+          withTenantTransaction(w.pool, tenantId, (db) =>
+            upsertProgram(
+              db,
+              tenantId,
+              {
+                enabled: !(changed && change === "disable"),
+                rewardType: "percentage_off",
+                rewardValue: changed && change === "edit" ? 20 : 10,
+                currencyCode: null,
+                minOrderCents: null,
+                codePrefix: "THANKS",
+                expiresInDays: 30,
+                requireMedia: false,
+                disclosureText:
+                  changed && change === "disclosure"
+                    ? "The same reward for every honest review."
+                    : "A coupon for any honest review regardless of rating.",
+              },
+              updatedAt,
+            ),
+          );
+        let claimed = false;
+        const t = await shop({
+          billing,
+          onDispatchStarted: async () => {
+            if (change === "downgrade") {
+              await billing.recordSubscriptionUpdate(t.id, { planTier: "free", status: "active" });
+            } else {
+              await save(t.id, true);
+            }
+            claimed = true;
           },
-          w.clock.now(),
-        ),
-      );
-      await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
-      w.clock.advance(7 * DAY);
-      await t.requests.processDueJobs("dispatch");
-      expect((await billing.getSubscription(t.id)).entitlements).toMatchObject({
-        active: true,
-        capabilities: { incentiveCoupons: false },
-      });
-      expect(t.sentTo()).toHaveLength(0);
-      expect(await t.requestRows()).toEqual([
-        { step: "first", state: "not_requested", exitReason: "paused" },
-      ]);
-      expect(await suppressionsOf(t.id)).toEqual({ legacy: 0, sender: 0 });
-      expect(
-        await count(
-          "select count(*)::int as n from request where tenant_id=$1 and sent_at is not null",
-          [t.id],
-        ),
-      ).toBe(0);
-    });
+        });
+        await billing.recordSubscriptionUpdate(t.id, { planTier: "growth", status: "active" });
+        await save(t.id, false);
+        await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("dispatch");
+        expect(claimed).toBe(true);
+        expect((await billing.getSubscription(t.id)).entitlements).toMatchObject({
+          active: true,
+          capabilities: { incentiveCoupons: change !== "downgrade" },
+        });
+        expect(await suppressionsOf(t.id)).toEqual({ legacy: 0, sender: 0 });
+        if (change === "same terms") {
+          expect(t.sentTo()).toHaveLength(1);
+          return;
+        }
+        expect(t.sentTo()).toHaveLength(0);
+        expect(await t.requestRows()).toEqual([
+          { step: "first", state: "not_requested", exitReason: "paused" },
+        ]);
+        expect(
+          await count(
+            "select count(*)::int as n from request where tenant_id=$1 and sent_at is not null",
+            [t.id],
+          ),
+        ).toBe(0);
+        await save(t.id, false);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("restored");
+        expect(t.sentTo()).toHaveLength(0);
+      },
+    );
     it("withholds a claimed email when the same customer reviews the product before transport", async () => {
       let reviewed = false;
       const t = await shop({
