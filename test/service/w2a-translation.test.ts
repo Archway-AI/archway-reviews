@@ -921,7 +921,13 @@ describe("cached AI review translation", () => {
       });
       try {
         // Three calls wait in the provider; the other seventeen are refused at once.
-        await vi.waitFor(() => expect(settled).toHaveLength(17), { timeout: 10_000 });
+        await vi.waitFor(
+          () => {
+            expect(settled).toHaveLength(17);
+            expect(running).toBe(3);
+          },
+          { timeout: 10_000 },
+        );
       } finally {
         release();
       }
