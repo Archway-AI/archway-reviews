@@ -116,6 +116,110 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
       expect(await decisionCount()).toBe(before + 2);
     });
 
+    it("reads only the named decision and its linked reversal after a replay", async () => {
+      const ids = await Promise.all(
+        ([1, 5] as const).map(
+          async (rating) =>
+            (
+              await w.core.submitReview(
+                tenantId,
+                reviewInput({
+                  content: { body: "Please reply to shopper@example.com.", rating },
+                }),
+              )
+            ).reviewId,
+        ),
+      );
+      const command = {
+        action: "reject",
+        commandId: "http-bulk-audit",
+        reason: "personal_info",
+        items: items(ids),
+      };
+      const before = await decisionCount();
+      const result = (await (await bulk(moderator, command)).json()) as {
+        succeeded: { reviewId: string; decision: { id: string } }[];
+      };
+      expect(result.succeeded).toHaveLength(2);
+      const other = (await w.tenant()).id;
+      const foreign = createAdminModerationHandler({
+        core: w.core,
+        requests: {} as never,
+        authenticate: async () => ({ tenantId: other, actor: lead }),
+      });
+      for (const { reviewId, decision } of result.succeeded) {
+        const path = `/v1/admin/reviews/${reviewId}/timeline?decisionId=${decision.id}`;
+        const read = (actor: Actor) => send(actor, "GET", path, undefined);
+        const first = await read(moderator);
+        expect(first.status).toBe(200);
+        const receipt = await first.json();
+        expect(receipt).toMatchObject({
+          reviewId,
+          entries: [
+            {
+              kind: "decision",
+              decision: {
+                id: decision.id,
+                reviewId,
+                revisionN: 1,
+                action: "reject",
+                reason: "personal_info",
+                actor: { kind: "person", role: "moderator", id: null },
+                evidence: null,
+                stateBefore: "pending",
+                stateAfter: "rejected",
+              },
+            },
+          ],
+        });
+        expect(JSON.stringify(receipt)).not.toMatch(/rating|shopper@|person-mod|flagId/);
+        for (const actor of [agent, { ...moderator, role: "observer" }]) {
+          expect((await read(actor)).status).toBe(403);
+        }
+        expect((await foreign(new Request(APP + path))).status).toBe(404);
+        const wrong = ids.find((id) => id !== reviewId)!;
+        expect((await send(lead, "GET", path.replace(reviewId, wrong), undefined)).status).toBe(
+          404,
+        );
+        for (const invalid of [
+          path + "&decisionId=" + decision.id,
+          path.replace(decision.id, ""),
+        ]) {
+          expect((await send(lead, "GET", invalid, undefined)).status).toBe(400);
+        }
+        const undo = await w.core.decide(
+          tenantId,
+          reviewId,
+          { action: "revert", decisionId: decision.id },
+          lead,
+          "undo-" + decision.id,
+        );
+        await w.core.decide(
+          tenantId,
+          reviewId,
+          { action: "publish", revision: 1 },
+          lead,
+          "later-" + decision.id,
+        );
+        expect(await (await read(lead)).json()).toMatchObject({
+          reviewId,
+          entries: [
+            { decision: { id: decision.id } },
+            {
+              decision: {
+                id: undo.id,
+                action: "revert",
+                revertsDecisionId: decision.id,
+                actor: { id: null, role: "lead" },
+              },
+            },
+          ],
+        });
+      }
+      expect(await (await bulk(moderator, command)).json()).toEqual(result);
+      expect(await decisionCount()).toBe(before + 6);
+    });
+
     it("accepts the no-pending-media precondition only on a single publish", async () => {
       const id = await submit();
       const request = {

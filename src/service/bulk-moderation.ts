@@ -18,7 +18,12 @@ export const MAX_BULK_COMMAND_ID_CHARS = 163;
 export const BULK_REASONS: readonly RejectionReason[] = REJECTION_REASONS.filter(
   (reason) => REASON_INFO[reason].bulk,
 );
-const BULK_ROLES: ReadonlySet<string> = new Set(["lead", "moderator"]);
+export function requireBulkModerator(
+  actor: Actor,
+): asserts actor is Extract<Actor, { kind: "person" }> {
+  if (actor.kind !== "person" || (actor.role !== "lead" && actor.role !== "moderator"))
+    throw new ReviewError("actor_not_allowed");
+}
 
 /** `resolve` finds a flag on the server; `refused` is evidence of a kind bulk reject never takes. */
 type BulkEvidence =
@@ -256,9 +261,7 @@ export async function bulkDecide(
   raw: unknown,
   actor: Actor,
 ): Promise<BulkDecideResult> {
-  if (actor.kind !== "person" || !BULK_ROLES.has(actor.role)) {
-    throw new ReviewError("actor_not_allowed");
-  }
+  requireBulkModerator(actor);
   const command = parseBulkDecide(raw);
   const succeeded: BulkDecideResult["succeeded"][number][] = [];
   const failed: BulkDecideResult["failed"][number][] = [];

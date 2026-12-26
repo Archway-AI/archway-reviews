@@ -49,7 +49,7 @@ import {
   type ProfilePlan,
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { isUuid, sameId } from "../domain/uuid.ts";
 import { detectLanguage, normalizeLanguageTag } from "../domain/locales.ts";
 import {
   DECIDED_STATES,
@@ -104,6 +104,7 @@ import {
 import {
   decisionByCommandId,
   decisionById,
+  decisionHistory,
   decisionsForReview,
   effectiveReviewDecisionId,
   insertDecision,
@@ -633,7 +634,7 @@ export interface ReviewCore {
     reviewId: string,
     options?: ReviewReplyListOptions,
   ): Promise<DecidedReviewReplyPage>;
-  auditTimeline(tenantId: string, reviewId: string): Promise<AuditEntry[]>;
+  auditTimeline(tenantId: string, reviewId: string, decisionId?: string): Promise<AuditEntry[]>;
   integrityReport(
     tenantId: string,
     window: { from: Date; to: Date },
@@ -2928,8 +2929,20 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }));
     },
 
-    async auditTimeline(tenantId, reviewId) {
+    async auditTimeline(tenantId, reviewId, decisionId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      if (decisionId !== undefined) {
+        if (!isUuid(decisionId)) throw new ReviewError("invalid_command");
+        const records = await ttx(tenantId, (db) =>
+          decisionHistory(db, tenantId, reviewId, decisionId),
+        );
+        if (!records[0] || !sameId(records[0].id, decisionId)) throw new ReviewError("not_found");
+        return records.map((decision): AuditEntry => ({
+          kind: "decision",
+          at: decision.at,
+          decision,
+        }));
+      }
       const { revisions, decisions, erased } = await ttx(tenantId, async (db) => {
         const revs = await timelineRevisions(db, tenantId, reviewId);
         const decs = await decisionsForReview(db, tenantId, reviewId);

@@ -24,7 +24,7 @@ import {
   type ImportService,
 } from "../service/importers.ts";
 import type { AnalyticsService } from "../service/analytics.ts";
-import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
+import { BulkReasonRefusal, bulkDecide, requireBulkModerator } from "../service/bulk-moderation.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -371,7 +371,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/follow-up
  *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
- *   GET  /v1/admin/reviews/:reviewId/timeline
+ *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId=
  *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
@@ -667,10 +667,15 @@ export function createAdminModerationHandler(
         case "GET reviews/:id/timeline": {
           if (!deps.core.auditTimeline) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          return jsonResponse(200, {
-            reviewId: id,
-            entries: await deps.core.auditTimeline(auth.tenantId, id),
-          });
+          const decisions = url.searchParams.getAll("decisionId");
+          if (decisions.length > 1) throw new ReviewError("invalid_command");
+          const decisionId = decisions[0];
+          if (decisionId !== undefined) requireBulkModerator(auth.actor);
+          const entries =
+            decisionId === undefined
+              ? await deps.core.auditTimeline(auth.tenantId, id)
+              : await deps.core.auditTimeline(auth.tenantId, id, decisionId);
+          return jsonResponse(200, { reviewId: id, entries });
         }
 
         case "GET setup": {
