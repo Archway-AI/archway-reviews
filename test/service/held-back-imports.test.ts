@@ -4,13 +4,67 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CanonicalReviewRecord } from "../../src/domain/canonical-migration.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { bulkDecide } from "../../src/service/bulk-moderation.ts";
 import { createCanonicalImportService } from "../../src/service/canonical-import.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const LEAKS = "The lid leaks when it boils.";
 const RATTLES = "The lid leaks and rattles.";
+
+// Hold the row until PostgreSQL confirms both real operations are waiting in order.
+async function raceOnReview(
+  w: World,
+  id: string,
+  first: () => Promise<void>,
+  second: () => Promise<void>,
+) {
+  const lock = await w.pool.connect();
+  const pending: Promise<void>[] = [];
+  const failures: unknown[] = [];
+  const enqueue = async (run: () => Promise<void>, blocker: number) => {
+    let completed = false;
+    pending.push(
+      run()
+        .catch((error: unknown) => {
+          failures.push(error);
+        })
+        .finally(() => {
+          completed = true;
+        }),
+    );
+    return vi.waitUntil(
+      async () => {
+        if (completed)
+          throw failures[0] ?? new Error("Operation finished before the review lock was released");
+        const { rows } = await w.pool.query<{ pid: number }>(
+          `select pid from pg_stat_activity
+           where datname=current_database() and $1=any(pg_blocking_pids(pid))`,
+          [blocker],
+        );
+        return rows[0]?.pid;
+      },
+      { timeout: 3000, interval: 10 },
+    );
+  };
+  try {
+    await lock.query("begin");
+    const { rows } = await lock.query<{ pid: number }>(
+      "select pg_backend_pid() as pid from review where id=$1 for update",
+      [id],
+    );
+    const waiting = await enqueue(first, rows[0]!.pid);
+    await enqueue(second, waiting);
+  } finally {
+    lock.release(true);
+    await Promise.all(pending);
+  }
+  if (failures.length) throw failures[0];
+}
 
 describe("a review that the old app held back", () => {
   let w: World;
@@ -412,6 +466,96 @@ describe("a review that the old app held back", () => {
     expect(await review(rejectedHere)).toMatchObject({ state: "rejected", waiting: [] });
     expect(await review(publishedHere)).toMatchObject({ state: "published", live: LEAKS });
   });
+
+  for (const host of ["shopify", "commerce"] as const) {
+    for (const first of ["import", "publish"] as const) {
+      it.each([1, 5] as const)(
+        `${host} queues ${first} first when bulk publish races a changed %i-star import`,
+        async (rating) => {
+          const pool = await reviewsAppPool(w.pool);
+          try {
+            const deps = { pool, clock: w.clock, keyring };
+            const core = createReviewCore(deps);
+            const canonical = createCanonicalImportService(deps);
+            const { id: tenantId } = await core.createTenant({
+              host,
+              shopKey: `race-${host}-${first}-${rating}.example.org`,
+            });
+            const load = (row: CanonicalReviewRecord) =>
+              canonical.importCanonicalNdjson(tenantId, { ndjson: JSON.stringify(row) });
+            expect(await load(record({ status: "pending", rating }))).toMatchObject({
+              created: 1,
+              rejected: 0,
+            });
+            const { id: reviewId } = await review(tenantId);
+            const update = record({ body: RATTLES, rating, status: "rejected" });
+            const publish = () =>
+              bulkDecide(
+                core,
+                tenantId,
+                {
+                  action: "publish",
+                  commandId: "concurrent-publish",
+                  items: [{ reviewId, expectedRevision: 1 }],
+                },
+                lead,
+              );
+            const apply = async () => {
+              expect(await load(update)).toMatchObject({ updated: 1 });
+            };
+            const checkPublish = async () => {
+              const result = await publish();
+              if (first === "import") {
+                expect(result.succeeded).toEqual([]);
+                expect(result.failed).toMatchObject([{ reviewId, code: "stale_revision" }]);
+              } else {
+                expect(result.failed).toEqual([]);
+                expect(result.succeeded).toMatchObject([{ reviewId, decision: { revisionN: 1 } }]);
+              }
+            };
+            const [start, follow] =
+              first === "import" ? [apply, checkPublish] : [checkPublish, apply];
+            await raceOnReview(w, reviewId, start, follow);
+
+            const live = first === "publish" ? LEAKS : null;
+            const expected = {
+              id: reviewId,
+              live,
+              state: live ? "published" : "pending",
+              waiting: [{ body: RATTLES, heldBackAs: "rejected", published: live }],
+            };
+            const storefront = createPublicReads(pool);
+            const checkVisibility = async () => {
+              expect(await review(tenantId)).toEqual(expected);
+              const visible = await storefront.review(tenantId, reviewId);
+              const page = await storefront.productPage(tenantId, "101", {});
+              if (live) expect(visible).toMatchObject({ id: reviewId, body: LEAKS, rating });
+              else expect(visible).toBeNull();
+              expect(page.reviews).toEqual(visible ? [visible] : []);
+              expect(page.summary.count).toBe(visible ? 1 : 0);
+            };
+            await checkVisibility();
+            expect(await load(update)).toMatchObject({
+              accepted: 1,
+              updated: 0,
+              skippedStale: 1,
+              rejected: 0,
+            });
+            await checkPublish();
+            expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+            await checkVisibility();
+            const { rows } = await w.pool.query(
+              `select revision_n as n,action from decision where tenant_id=$1 and review_id=$2`,
+              [tenantId, reviewId],
+            );
+            expect(rows).toEqual(live ? [{ n: 1, action: "publish" }] : []);
+          } finally {
+            await pool.end();
+          }
+        },
+      );
+    }
+  }
 
   it("sees a decision that is being saved while the import starts", async () => {
     const { id: tenantId } = await w.tenant();
