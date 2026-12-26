@@ -53,7 +53,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 :focus-visible{outline:2px solid var(--_accent);outline-offset:2px}
 .ar-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-.ar-stars{position:relative;display:inline-flex;vertical-align:middle;line-height:0}
+.ar-stars{position:relative;display:inline-flex;vertical-align:middle;line-height:0;direction:ltr;width:max-content}
 .ar-stars-empty{display:inline-flex;color:var(--_star-empty)}
 .ar-stars-fill{position:absolute;inset:0 auto 0 0;display:inline-flex;overflow:hidden;color:var(--_star);white-space:nowrap}
 .ar-stars svg{flex:none}

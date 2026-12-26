@@ -1,4 +1,4 @@
-// Entry for `archway-reviews-forms.js`: the Write-a-Review modal and the Ask-a-Question form,
+// Entry for `archway-reviews-forms.js`: the review, question and report forms,
 // loaded by the storefront script on the first click that needs one (see
 // src/elements/lazy-forms-remote.ts).
 

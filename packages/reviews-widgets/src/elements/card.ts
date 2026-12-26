@@ -2,7 +2,7 @@
 // FTC 16 CFR 465: the insider and incentive badges render on every card and no option hides them.
 // `showVerified` (the merchant's verified-badge toggle) is the only badge switch.
 
-import { REPORT_REASONS } from "./api.ts";
+import { withForms } from "./lazy-forms.ts";
 import { formatDate, h, icon, ICONS, langDir, languageName, safeUrl, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./types.ts";
@@ -188,43 +188,29 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
 
 function reportControl(review: Review, report: NonNullable<CardActions["report"]>): HTMLElement {
   const wrap = h("span");
-  const open = () => {
-    const select = h(
-      "select",
-      { "aria-label": "Why are you reporting this review?" },
-      REPORT_REASONS.map(([value, label]) => h("option", { value }, label)),
-    );
-    const send = h(
-      "button",
-      { type: "button", class: "ar-link", part: "report-submit" },
-      "Send report",
-    );
-    const form = h(
-      "span",
-      { class: "ar-report", role: "group", "aria-label": "Report review" },
-      select,
-      send,
-    );
-    send.addEventListener("click", async () => {
-      send.disabled = true;
-      try {
-        await report(review, select.value);
-        wrap.replaceChildren(h("span", { role: "status" }, "Thanks. We will look at this review."));
-      } catch {
-        send.disabled = false;
-        wrap.replaceChildren(form, h("span", { role: "alert" }, "Could not send. Try again."));
-      }
-    });
-    wrap.replaceChildren(form);
-    select.focus();
-  };
-  wrap.append(
-    h(
-      "button",
-      { type: "button", class: "ar-link", part: "report", onClick: open },
-      t("report", "Report"),
-    ),
+  const note = h("span", { role: "alert" });
+  const button = h(
+    "button",
+    { type: "button", class: "ar-link", part: "report" },
+    t("report", "Report"),
   );
+  button.addEventListener("click", () => {
+    if (button.hasAttribute("aria-busy")) return;
+    note.remove();
+    button.setAttribute("aria-busy", "true");
+    withForms(
+      "openReport",
+      (open) => {
+        if (button.isConnected) open(wrap, (reason) => report(review, reason));
+      },
+      () => {
+        button.removeAttribute("aria-busy");
+        note.textContent = t("report_load_error", "The report form could not load. Try again.");
+        wrap.append(note);
+      },
+    );
+  });
+  wrap.append(button);
   return wrap;
 }
 

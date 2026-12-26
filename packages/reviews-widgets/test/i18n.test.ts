@@ -18,6 +18,7 @@ const FR = {
   verified_buyer: "Acheteur vérifié",
   helpful: "Utile ?",
   report: "Signaler",
+  report_load_error: "Impossible de charger le formulaire de signalement. Réessayez.",
   show_original: "Voir l'original",
   translate: "Voir la traduction",
   ai_topics: "Sujets suggérés par l'IA :",
@@ -26,6 +27,13 @@ const FR = {
   search_placeholder: "Rechercher dans les avis",
   with_media: "Avec photos et vidéos",
   verified_only: "Acheteurs vérifiés",
+  all_variants: "Toutes les variantes",
+  all: "Tous",
+  clear_filters: "Effacer les filtres",
+  no_matches: "Aucun avis ne correspond à ces filtres.",
+  attribute_limit: "Sélectionnez jusqu’à six caractéristiques.",
+  remove_filter: "Supprimer le filtre {name}",
+  filter_by: "Filtrer par {name}",
   free_product: "Avis incité",
   store_response: "Réponse de la boutique",
   no_reviews: "Aucun avis pour le moment",
@@ -144,7 +152,7 @@ describe("t()", () => {
     expect(({} as Record<string, unknown>).reviews).toBeUndefined();
   });
 
-  it("has exactly the 18 keys the theme app embed writes", () => {
+  it("has exactly the keys the theme app embed writes", () => {
     expect(I18N_KEYS.toSorted()).toEqual(Object.keys(FR).toSorted());
   });
 });
@@ -167,6 +175,7 @@ describe("translated storefront chrome", () => {
       "Réponse de la boutique",
       "Avec photos et vidéos",
       "Acheteurs vérifiés",
+      "Tous",
     ]) {
       expect(text).toContain(s);
     }

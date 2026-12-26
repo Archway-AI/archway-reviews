@@ -93,6 +93,13 @@
     page-size="{{ block.settings.page_size | default: 10 | escape }}"
     {{ block.shopify_attributes }}
   >
+  {% if product.variants_count > 1 and product.variants_count <= 50 %}
+    <template data-review-variants="{{ product.id | escape }}">
+      {% for variant in product.variants %}
+        <option value="{{ variant.id | escape }}">{{ variant.title | escape }}</option>
+      {% endfor %}
+    </template>
+  {% endif %}
   <section
     class="archway-reviews-section"
     id="archway-reviews"
