@@ -16,7 +16,7 @@ import {
   parseDecisionCommand,
   type DecisionCommand,
 } from "../domain/decision.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { reconcileExpiredMediaUploadIntentsInTx } from "./media-storage.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
@@ -2455,8 +2455,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId],
         );
         const ids: string[] = [];
-        for (const { keyId } of keys) {
-          const { hmac } = emailHmac(keyring, tenantId, email, keyId);
+        for (const { hmac, keyId } of emailHmacsForKeys(
+          keyring,
+          tenantId,
+          email,
+          keys.map((row) => row.keyId),
+        )) {
           const { rows } = await db.query<{ id: string }>(
             `select id from review where tenant_id = $1 and author_email_hmac = $2
                and author_email_key_id = $3 and state <> 'erased'`,
@@ -2507,10 +2511,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where tenant_id = $1 and author_email_key_id is not null`,
           [tenantId],
         );
+        const keyIds = keys.map((row) => row.keyId);
         const hmacs = [
           ...new Set([
             ...emails.flatMap((email) =>
-              keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+              emailHmacsForKeys(keyring, tenantId, email, keyIds).map((h) => h.hmac),
             ),
             ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
           ]),
@@ -2539,10 +2544,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where tenant_id = $1 and author_email_key_id is not null`,
           [tenantId],
         );
+        const keyIds = keys.map((row) => row.keyId);
         const hmacs = [
           ...new Set([
             ...emails.flatMap((email) =>
-              keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+              emailHmacsForKeys(keyring, tenantId, email, keyIds).map((h) => h.hmac),
             ),
             ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
           ]),

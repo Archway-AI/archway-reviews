@@ -47,7 +47,7 @@ import {
   MODERATION_ALERT_TOPIC_BY_KIND,
   moderationAlertEventId,
 } from "../domain/moderation-alerts.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmacsForKeys } from "../domain/email.ts";
 import { DEFAULT_REQUEST_POLICY, DEFAULT_WIDGETS_CONFIG } from "../domain/reviews-profile.ts";
 import {
   ADMIN_SIGNATURE_PATTERN,
@@ -1613,9 +1613,12 @@ export function composeReviewsApp(
     async eraseQaForEmail(tenant, email) {
       // Read before the erase: afterwards nothing links the questions to the address.
       const products = await withTenantTransaction(pool, tenant, async (db) => {
-        const hashes = (await emailKeys(db, tenant)).map(
-          ({ key }) => emailHmac(keyring, tenant, email, key).hmac,
-        );
+        const hashes = emailHmacsForKeys(
+          keyring,
+          tenant,
+          email,
+          (await emailKeys(db, tenant)).map(({ key }) => key),
+        ).map((h) => h.hmac);
         const { rows } = await db.query<{ productId: string }>(
           `select distinct product_id as "productId" from product_question
            where tenant_id = $1 and state = 'published' and author_email_hmac = any($2::text[])`,

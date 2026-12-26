@@ -14,7 +14,7 @@ import {
   type TopicCandidate,
 } from "../domain/ai-topics.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -511,7 +511,12 @@ export function createQaAndAiService({
         return store.eraseQuestions(
           db,
           tenant,
-          keys.map(({ key }) => emailHmac(keyring, tenant, email, key).hmac),
+          emailHmacsForKeys(
+            keyring,
+            tenant,
+            email,
+            keys.map(({ key }) => key),
+          ).map((h) => h.hmac),
           clock.now(),
         );
       });

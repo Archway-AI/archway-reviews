@@ -3,6 +3,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { RequestExitReason, RequestState, RequestStep } from "../domain/request.ts";
 import type { Db } from "./db.ts";
+import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
   readonly lineItemId: string;
@@ -86,6 +87,7 @@ export async function lockExistingRequestOrderForUpsert(
       readonly customerId: string | null;
       readonly emailHmac: string | null;
       readonly emailKeyId: string | null;
+      readonly retainedEmailHmacs: readonly string[];
       readonly recipientEmailEnc: string | null;
       readonly recipientEmailEncKeyId: string | null;
       readonly revokedAt: Date | null;
@@ -102,6 +104,7 @@ export async function lockExistingRequestOrderForUpsert(
     customerId: string | null;
     emailHmac: string | null;
     emailKeyId: string | null;
+    retainedEmailHmacs: string[];
     recipientEmailEnc: string | null;
     recipientEmailEncKeyId: string | null;
     revokedAt: Date | null;
@@ -111,6 +114,7 @@ export async function lockExistingRequestOrderForUpsert(
        customer_id as "customerId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
        revoked_at as "revokedAt"
@@ -174,31 +178,57 @@ export async function upsertRequestOrder(
        recipient_phone_enc_key_id = case when not $16 and excluded.has_sms_consent
          then review_request_order.recipient_phone_enc_key_id end,
        has_sms_consent = case when $16 then false else excluded.has_sms_consent end,
-       customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
+       -- FINAL12-P1-04: when preserving an existing order's identity ($16), keep ALL identity
+       -- columns untouched (never graft a different address's customer_id, ciphertext, display
+       -- name, or hashes onto an expired-ciphertext preserved row!).
+       customer_id = case when $16
+         then review_request_order.customer_id
+         else coalesce(excluded.customer_id, review_request_order.customer_id) end,
        email_hmac = case when $16
-         then coalesce(review_request_order.email_hmac, excluded.email_hmac)
+         then review_request_order.email_hmac
          else coalesce(excluded.email_hmac, review_request_order.email_hmac) end,
-       email_key_id = case when $16 and review_request_order.email_hmac is not null
+       email_key_id = case when $16
          then review_request_order.email_key_id
-         else coalesce(excluded.email_key_id, review_request_order.email_key_id) end,
+         when excluded.email_hmac is not null then excluded.email_key_id
+         else review_request_order.email_key_id end,
+       -- FINAL12-P1-01: on same-email replay, UNION retained_email_hmacs so retired-key hashes
+       -- are never dropped; on a non-preserved different-email update, replace cleanly with the
+       -- new address's hashes so unrelated addresses never mix.
        retained_email_hmacs = case when $16
-         then case
-           when review_request_order.email_hmac is not null
-             or cardinality(review_request_order.retained_email_hmacs) > 0
-             then review_request_order.retained_email_hmacs
-           else excluded.retained_email_hmacs
-         end
-         else case
-           when excluded.email_hmac is not null then excluded.retained_email_hmacs
-           else review_request_order.retained_email_hmacs
-         end end,
+         then review_request_order.retained_email_hmacs
+         when excluded.email_hmac is null
+           then review_request_order.retained_email_hmacs
+         when review_request_order.email_hmac = excluded.email_hmac
+           or review_request_order.email_hmac = any(excluded.retained_email_hmacs)
+           or excluded.email_hmac = any(review_request_order.retained_email_hmacs)
+           or review_request_order.retained_email_hmacs && excluded.retained_email_hmacs
+           then array(
+             select distinct elem
+             from unnest(
+               review_request_order.retained_email_hmacs
+               || excluded.retained_email_hmacs
+               || case
+                    when review_request_order.email_hmac is not null
+                      then array[review_request_order.email_hmac]
+                    else '{}'::text[]
+                  end
+               || array[excluded.email_hmac]
+             ) as elem
+             where elem is not null and elem <> ''
+             order by elem
+           )
+         else excluded.retained_email_hmacs end,
        recipient_email_enc = case when $16
-         then coalesce(review_request_order.recipient_email_enc, excluded.recipient_email_enc)
-         else coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc) end,
-       recipient_email_enc_key_id = case when $16 and review_request_order.recipient_email_enc is not null
+         then review_request_order.recipient_email_enc
+         when excluded.email_hmac is not null then excluded.recipient_email_enc
+         else review_request_order.recipient_email_enc end,
+       recipient_email_enc_key_id = case when $16
          then review_request_order.recipient_email_enc_key_id
-         else coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id) end,
-       author_display_name = coalesce(excluded.author_display_name, review_request_order.author_display_name),
+         when excluded.email_hmac is not null then excluded.recipient_email_enc_key_id
+         else review_request_order.recipient_email_enc_key_id end,
+       author_display_name = case when $16
+         then review_request_order.author_display_name
+         else coalesce(excluded.author_display_name, review_request_order.author_display_name) end,
        has_marketing_consent = case when $16 then false else excluded.has_marketing_consent end,
        revoked_at = case when $16
          then coalesce(review_request_order.revoked_at, excluded.updated_at)
@@ -441,12 +471,20 @@ const RECIPIENT_EMAIL_MAX_DAYS = 365;
  * due, and always after 365 days. The keyed hash stays: suppression and the repeat-request check use it.
  */
 export async function clearExpiredRecipientEmails(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   now: Date,
   limit: number,
   keyring?: Keyring,
 ): Promise<number> {
+  // Strict global lock DAG (matching `scrubExpiredRecipients`):
+  // Level 0:   tenant (FOR SHARE via lockTenantState)
+  // Level 0.5: tenant_redaction_gate (SHARED — serializes cleanly against L0.5 EXCLUSIVE redaction)
+  // Level 2:   review_request_order (ORDER BY order_id ASC LIMIT $4 FOR UPDATE SKIP LOCKED)
+  const state = await lockTenantState(db, tenantId);
+  if (!state || state === "redacting") return 0;
+  await lockTenantRedactionGateShared(db, tenantId);
+
   const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
   const keepBefore = daysAgo(RECIPIENT_EMAIL_KEEP_DAYS);
   const maxBefore = daysAgo(RECIPIENT_EMAIL_MAX_DAYS);
@@ -483,6 +521,7 @@ export async function clearExpiredRecipientEmails(
                )
              )
            )
+         order by o.order_id asc
          limit $4
          for update skip locked
        )`,

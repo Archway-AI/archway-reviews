@@ -45,3 +45,29 @@ export function emailHmacsForAllKeys(
   }
   return out;
 }
+
+/**
+ * Computes HMAC-SHA256 of the normalized address for each key id in `keyIds` currently held by
+ * `keyring`, silently skipping retired/unknown key ids so GDPR redaction and retention never
+ * abort after an older key is retired (FINAL12-P1-03).
+ */
+export function emailHmacsForKeys(
+  keyring: Keyring,
+  tenantId: string,
+  email: string,
+  keyIds: readonly string[],
+): readonly EmailHmac[] {
+  const held = new Set<string>([keyring.currentKeyId(tenantId), ...keyring.keyIds()]);
+  const seen = new Set<string>();
+  const out: EmailHmac[] = [];
+  for (const keyId of keyIds) {
+    if (!keyId || seen.has(keyId) || !held.has(keyId)) continue;
+    seen.add(keyId);
+    try {
+      out.push(emailHmac(keyring, tenantId, email, keyId));
+    } catch {
+      // Defensive: skip any retired or unheld key id.
+    }
+  }
+  return out;
+}

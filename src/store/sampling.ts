@@ -241,6 +241,65 @@ export async function insertRecipients(
   return res.rows.map((r) => r.id);
 }
 
+/**
+ * Unions newly computed retained cross-key HMAC digests onto any existing recipient rows in the
+ * same campaign that match a duplicate or cross-key re-enrollment (`FINAL12-P1-02`). Never drops
+ * retired-key hashes, never alters recipient status/schedule/ciphertext, and returns the ids of
+ * rows whose `retained_email_hmacs` expanded.
+ */
+export async function backfillRetainedEmailHmacsForCampaign(
+  db: Q,
+  tenantId: string,
+  campaignId: string,
+  hmacGroups: readonly (readonly string[])[],
+): Promise<string[]> {
+  const nonEmpty = hmacGroups
+    .map((group) => [
+      ...new Set(group.filter((h): h is string => typeof h === "string" && h.length > 0)),
+    ])
+    .filter((group) => group.length > 0);
+  if (nonEmpty.length === 0) return [];
+  const { rows } = await db.query<{ id: string }>(
+    `with incoming(hmacs) as (
+       select coalesce(
+         (select array_agg(elem) from jsonb_array_elements_text(u.hmacs_json) as elem),
+         '{}'::text[]
+       )
+       from unnest($3::jsonb[]) as u(hmacs_json)
+     ),
+     matched as (
+       select r.id, elem
+       from sampling_recipient r
+       join incoming i
+         on r.email_hmac = any(i.hmacs)
+         or r.retained_email_hmacs && i.hmacs
+       cross join lateral unnest(
+         r.retained_email_hmacs
+         || i.hmacs
+         || case when r.email_hmac is not null then array[r.email_hmac] else '{}'::text[] end
+       ) as elem
+       where r.tenant_id = $1
+         and r.campaign_id = $2
+         and elem is not null
+         and elem <> ''
+     ),
+     targets as (
+       select id, array_agg(distinct elem order by elem) as merged_hmacs
+       from matched
+       group by id
+     )
+     update sampling_recipient as r
+     set retained_email_hmacs = t.merged_hmacs
+     from targets t
+     where r.tenant_id = $1
+       and r.id = t.id
+       and not (r.retained_email_hmacs @> t.merged_hmacs)
+     returning r.id`,
+    [tenantId, campaignId, nonEmpty.map((group) => JSON.stringify(group))],
+  );
+  return rows.map((r) => r.id);
+}
+
 export async function listRecipients(
   db: Q,
   tenantId: string,

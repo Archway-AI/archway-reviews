@@ -23,7 +23,12 @@ import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.t
 import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac, emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
+import {
+  emailHmac,
+  emailHmacsForAllKeys,
+  emailHmacsForKeys,
+  isSingleEmailAddress,
+} from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
@@ -1537,31 +1542,33 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const existingAllKeyedHmacs = priorEmail
           ? emailHmacsForAllKeys(keyring, tenantId, priorEmail)
           : [];
+        const existingHmacSet = new Set<string>(
+          [
+            existing?.emailHmac,
+            ...(existing?.retainedEmailHmacs ?? []),
+            ...existingAllKeyedHmacs.map((entry) => entry.hmac),
+          ].filter((h): h is string => typeof h === "string" && h.length > 0),
+        );
+        const incomingHmacSet = new Set<string>(
+          [hashed?.hmac, ...incomingAllKeyedHmacs.map((entry) => entry.hmac)].filter(
+            (h): h is string => typeof h === "string" && h.length > 0,
+          ),
+        );
         const effectiveCustomerId = input.customerId ?? existing?.customerId ?? null;
         const incomingMatchesExisting =
-          existing !== undefined &&
-          existing.emailHmac !== null &&
-          (existing.emailHmac === hashed?.hmac ||
-            incomingAllKeyedHmacs.some((entry) => entry.hmac === existing.emailHmac));
+          existing !== undefined && [...incomingHmacSet].some((h) => existingHmacSet.has(h));
         let preserveExistingEmail = false;
         if (
           existing &&
           existing.revokedAt === null &&
-          existing.emailHmac !== null &&
+          existingHmacSet.size > 0 &&
           hashed &&
           !incomingMatchesExisting
         ) {
-          // If this customer or either email (under any retained keyring version) already carries
-          // an `erasure_locked` GDPR tombstone, preserve the existing order's prior email identity
-          // AND fail closed for delivery (never transfer incoming consent to the retained identity!).
-          const suppressionCheckHmacs = [
-            ...new Set([
-              existing.emailHmac,
-              ...existingAllKeyedHmacs.map((entry) => entry.hmac),
-              hashed.hmac,
-              ...incomingAllKeyedHmacs.map((entry) => entry.hmac),
-            ]),
-          ];
+          // If this customer or either email (under any stored/retained keyring version) already
+          // carries an `erasure_locked` GDPR tombstone, preserve ALL of the existing order's
+          // identity columns untouched AND fail closed for delivery (FINAL4-P1-01 / FINAL12-P1-04).
+          const suppressionCheckHmacs = [...new Set([...existingHmacSet, ...incomingHmacSet])];
           const locked = await db.query(
             `select 1 from suppression
              where tenant_id = $1
@@ -1611,16 +1618,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         // Match against ALL retained keyring versions (`existing` + `incoming`) so rotated-key
         // guest orders still match pre-rotation open redaction jobs (FINAL10-P1-01), durably
         // merging all prior + incoming emails and keyed HMACs and bumping `revision`.
-        const matchHmacs = [
-          ...new Set(
-            [
-              existing?.emailHmac,
-              ...existingAllKeyedHmacs.map((entry) => entry.hmac),
-              hashed?.hmac,
-              ...incomingAllKeyedHmacs.map((entry) => entry.hmac),
-            ].filter((hmac): hmac is string => typeof hmac === "string" && hmac.length > 0),
-          ),
-        ];
+        const matchHmacs = [...new Set([...existingHmacSet, ...incomingHmacSet])];
         const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
           `select id, customer_id as "customerId"
            from customer_redaction_job
@@ -1648,6 +1646,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           const jobHmacs: KeyedEmailHmac[] = [];
           if (existing?.emailHmac) {
             jobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
+          }
+          for (const retained of existing?.retainedEmailHmacs ?? []) {
+            if (retained) jobHmacs.push({ hmac: retained, keyId: null });
           }
           for (const entry of existingAllKeyedHmacs) {
             jobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
@@ -1779,9 +1780,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       };
       for (const row of rows) {
         addHmac(row.emailHmac, row.emailKeyId);
+        for (const retained of row.retainedEmailHmacs ?? []) {
+          addHmac(retained, null);
+        }
         if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
-          emails.add(
-            decryptTenantText(
+          try {
+            const decrypted = decryptTenantText(
               keyring,
               tenantId,
               "order_pii",
@@ -1789,8 +1793,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               row.recipientEmailEnc,
             )
               .trim()
-              .toLowerCase(),
-          );
+              .toLowerCase();
+            if (decrypted) emails.add(decrypted);
+          } catch {
+            // Retired/unreadable key: keyed + retained HMACs are still preserved (FINAL12-P1-03).
+          }
         }
       }
       for (const req of requestHmacs) {
@@ -1827,6 +1834,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
            where tenant_id = $1 and author_email_key_id is not null`,
           [tenantId],
         );
+        const reviewKeyIds = reviewKeys.map(({ keyId }) => keyId);
         const queryUnscrubbedReviews = async (
           emailsToMatch: readonly string[],
           hmacsToMatch: readonly KeyedEmailHmac[],
@@ -1835,7 +1843,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           const searchHmacs = [
             ...new Set([
               ...emailsToMatch.flatMap((addr) =>
-                reviewKeys.map(({ keyId }) => emailHmac(keyring, tenantId, addr, keyId).hmac),
+                emailHmacsForKeys(keyring, tenantId, addr, reviewKeyIds).map((h) => h.hmac),
               ),
               ...hmacsToMatch.map((entry) => entry.hmac),
             ]),

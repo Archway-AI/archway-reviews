@@ -606,16 +606,31 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         const inserts = prepared.map((item) => item.insert);
         const now = clock.now();
         const inserted = await store.insertRecipients(db, tenantId, campaignId, inserts, now);
-        if (inserted.length > 0) {
-          const insertedIds = new Set(inserted);
-          const newlyInserted = prepared.filter((item) => insertedIds.has(item.insert.id));
-          // Match each newly inserted recipient independently (with rotated-key derivation while
-          // plaintext is in hand) so an unrelated batch recipient's hash is never merged into
-          // another customer's open redaction job.
+        const insertedIds = new Set(inserted);
+        const skippedDuplicates = prepared.filter((item) => !insertedIds.has(item.insert.id));
+        const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
+        // FINAL12-P1-02: backfill/union `retained_email_hmacs` on existing duplicate or
+        // earlier-key recipients in this campaign without altering duplicate return counts or
+        // recipient status/schedule.
+        const backfilledIds =
+          skippedDuplicates.length > 0 || heldKeyIds.length > 1
+            ? await store.backfillRetainedEmailHmacsForCampaign(
+                db,
+                tenantId,
+                campaignId,
+                prepared.map((item) => item.insert.retainedEmailHmacs ?? [item.insert.emailHmac]),
+              )
+            : [];
+        const newlyInserted = prepared.filter((item) => insertedIds.has(item.insert.id));
+        const toCoordinate = backfilledIds.length > 0 ? prepared : newlyInserted;
+        if (toCoordinate.length > 0) {
+          // Match each recipient independently (with rotated-key derivation while plaintext is in
+          // hand) so an unrelated batch recipient's hash is never merged into another customer's
+          // open redaction job (FINAL9-P1-01 / FINAL9-P1-02).
           await bumpMatchingOpenRedactionJobsBatchInTx(
             db,
             tenantId,
-            newlyInserted.map((item) => ({
+            toCoordinate.map((item) => ({
               emailHmacs: [{ hmac: item.insert.emailHmac, keyId: item.insert.emailHmacKeyId }],
               hmacForKeyId: (keyId: string) => emailHmac(keyring, tenantId, item.email, keyId).hmac,
               fallbackKeyIds: keyring.keyIds(),
