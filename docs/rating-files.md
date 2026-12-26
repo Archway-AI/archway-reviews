@@ -59,3 +59,29 @@ On 26 December 2026 the shared 12-core Apple M6 ran Node 24.24.0 and Rust 1.95.0
 | 100,001 inventory | 315.3 / 205.0 | 400.6 / 267.9 | 465.7 / 306.1 | 490.5 / 322.3 | 395.3 / 189.5 | 268.5 / 49.8 |
 
 All 1,236 invocations including warm-ups matched the expected results. Rust finished first in 598 of 606 measured pairs. One sparse run took 914 ms. Sampled one-minute host load ranged from 17 to 40. With only 101 observations p99 is the second-slowest observation. Recheck on the target machine before setting a deadline. These measurements cover standalone commands only. The [earlier child process experiment](migration-rehearsal.md) found an extra encoding and process startup cost for data already in Node.
+
+## Bind the files to an approved migration
+
+Two stores can have the same rating buckets. The original two-file check cannot detect a subject absent from both sides. An inventory adds coverage. A receipt additionally checks the exact ordered bytes for the approved migration, including the inventory. Use both checks for a switch.
+
+The operator who collects the exports records the approved host, tenant, installation generation, shop key, vendor account, cutoff and ordered list of SHA-256 digests. Retain that JSON inside the tenant boundary. Use a separately supplied SHA-256 digest of the exact receipt bytes from the approved migration record. Include the final newline if present. The operator running the comparison must not derive the approval digest from the candidate files. A digest commits to the reviewed inputs. It cannot prove origin, entitlement, cutoff or approval on its own.
+
+| Field                             | Required value                                                                                           |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `schema`                          | `archway.reviews.rating-files.v1`                                                                        |
+| `tenantId`, `lifecycleGeneration` | Tenant UUID and installation generation as positive decimal text, up to 19 digits without leading zeroes |
+| `host`, `vendor`                  | `shopify` or `commerce` and `yotpo`, `judgeme` or `okendo`                                               |
+| `store`, `account`                | Exact shop key and vendor account key using the same characters and length as subject IDs                |
+| `cutoffUnixMs`                    | Shared cutoff in milliseconds since the Unix epoch, a positive safe integer                              |
+| `inventory`                       | One lowercase SHA-256 hex digest                                                                         |
+| `source`, `candidate`             | Arrays of lowercase SHA-256 hex digests, one per file in command order on each side                      |
+
+Keep the receipt at or below 16 KiB of UTF-8 without a byte order mark. Include exactly these fields. The receipt contains no paths. Supply the initial file of each side first, then the inventory and receipt, then additional parts. This example uses two candidate parts.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --candidate-part second.json
+```
+
+The same arguments work after `node scripts/reconcile-ratings.ts`. Require the exact approved digest in `receiptSha256` on the completed report. A mismatched or incomplete receipt, a changed file, or a different part order exits 2 without comparison output. A correctly bound report with rating differences exits 1. Treat both outcomes as a hold. Never remove the receipt flag to obtain a pass. The report includes subject keys, so retain it privately.
+
+Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for the three synthetic bound comparisons. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.

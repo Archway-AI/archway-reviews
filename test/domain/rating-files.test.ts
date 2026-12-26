@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  readFileSync,
+  appendFileSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
@@ -205,3 +214,102 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
   },
   120_000,
 );
+
+const fingerprint = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+function approvedFiles() {
+  const all = file("complete", [row, group]);
+  const receipt = {
+    schema: "archway.reviews.rating-files.v1",
+    vendor: "judgeme",
+    account: "private-account",
+    tenantId: "019b65a7-a1d9-74a1-b33d-aa81f04e4200",
+    lifecycleGeneration: "4",
+    store: "approved-store.example",
+    host: "shopify",
+    cutoffUnixMs: 1798300000000,
+    inventory: fingerprint(catalog),
+    source: [fingerprint(a), fingerprint(b)],
+    candidate: [fingerprint(all)],
+  };
+  const manifest = file("approved", receipt);
+  const pin = fingerprint(manifest);
+  const args = [a, all, "--inventory", catalog, "--receipt", manifest, pin, "--source-part", b];
+  return { manifest, pin, receipt, args };
+}
+
+it("binds the ordered files and inventory to the independently reviewed rating receipt", () => {
+  const { pin, args, receipt, manifest } = approvedFiles();
+  expect(compare(args, 0)).toEqual({
+    matched: true,
+    subjects: 2,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
+    receiptSha256: pin,
+  });
+  for (const scope of [
+    { vendor: "okendo", host: "commerce" },
+    { vendor: "yotpo", host: "shopify" },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...scope, candidate: [fingerprint(a)] }));
+    const replacement = fingerprint(manifest);
+    const delta = compare(args.with(1, a).with(6, replacement), 1);
+    expect(delta).toMatchObject({
+      matched: false,
+      receiptSha256: replacement,
+      differences: [{ subject: "group/42", reason: "missing_in_candidate", byStar: null }],
+    });
+    expect(JSON.stringify(delta)).not.toContain(receipt.account);
+  }
+});
+
+it("rejects moved scope, reserialized counts, swapped parts and unapproved inventory", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  const alternate = join(dir, "same-values");
+  writeFileSync(alternate, JSON.stringify([row], null, 2));
+  for (const altered of [
+    args.with(0, alternate),
+    args.with(0, b).with(8, a),
+    args.with(1, file("reverse", [group, row])),
+    args.with(3, file("other-inventory", list.toReversed())),
+    args.slice(0, 7),
+    args.slice(0, 6),
+    args.with(6, "bad"),
+    [...args, "--candidate-part", b],
+    [...args, "--receipt", manifest, fingerprint(manifest)],
+  ])
+    compare(altered, 2);
+  for (const changed of [
+    { account: "other" },
+    { store: "second.example" },
+    { lifecycleGeneration: "5" },
+    { cutoffUnixMs: receipt.cutoffUnixMs + 1 },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...changed }));
+    compare(args, 2);
+  }
+});
+
+it("requires a bounded complete rating receipt even with a matching approval digest", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  for (const bad of [
+    { vendor: "other" },
+    { host: "staging" },
+    { tenantId: "missing" },
+    { lifecycleGeneration: "0" },
+    { account: "" },
+    { store: "invalid store" },
+    { schema: "old" },
+    { cutoffUnixMs: 0 },
+    { cutoffUnixMs: 1.25 },
+    { source: receipt.source[0] },
+    { candidate: [] },
+    { extra: true },
+    { inventory: null },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(args.with(6, fingerprint(manifest)), 2);
+  }
+  writeFileSync(manifest, JSON.stringify(receipt).padEnd(16385, " "));
+  compare(args.with(6, fingerprint(manifest)), 2);
+});

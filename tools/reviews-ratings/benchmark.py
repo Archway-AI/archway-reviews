@@ -42,15 +42,26 @@ def fixture(directory, count, case):
         path.write_text(json.dumps(records, separators=(",", ":")), encoding="utf8")
         return str(path)
 
-    if case == "inventory":
+    if case in ("inventory","approved"):
         catalog = [dict(scope=r["scope"], id=r["id"]) for r in rows]
         args = [write("source", rows), write("candidate", candidate[:10000]),
                 "--inventory", write("catalog", catalog)]
         for i in range(10000, count, 10000):
             args.extend(["--candidate-part", write(str(i), candidate[i:i+10000])])
         expected["inventory"] = dict(subjects=count, missingFromBoth=[], unexpected=[])
+        if case == "approved":
+            def sha(path):
+                return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            receipt = write("receipt", dict(schema="archway.reviews.rating-files.v1",
+                vendor="yotpo", account="reference", store="fixture.example", host="shopify",
+                tenantId="019b65a7-a1d9-74a1-b33d-aa81f04e4200", lifecycleGeneration="4",
+                cutoffUnixMs=1798300000000, inventory=sha(args[3]), source=[sha(args[0])],
+                candidate=[sha(args[1]), *map(sha, args[5::2])]))
+            expected["receiptSha256"] = sha(receipt)
+            args[4:4] = ["--receipt", receipt, sha(receipt)]
     else:
         args = [write("source", rows), write("candidate", candidate)]
+    assert (case == "approved") == ("--receipt" in args and "receiptSha256" in expected)
     return args, int(bool(changes)), (json.dumps(expected, indent=2) + "\n").encode()
 
 
@@ -79,19 +90,30 @@ def stats(values):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=21)
+    parser.add_argument("--baseline-native", type=Path, help="Compare a trusted prior release binary instead of Node")
+    parser.add_argument("--receipts", action="store_true", help="Time independently pinned exports at three sizes")
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
     engines = {"node": ["node", str(ROOT / "scripts/reconcile-ratings.ts")],
                "rust": [str(NATIVE)]}
-    print(json.dumps(dict(host=platform.platform(), cores=os.cpu_count(), load=os.getloadavg(),
+    reference = "node"
+    previous = None
+    if options.baseline_native:
+        reference = "baseline"
+        previous = hashlib.sha256(options.baseline_native.read_bytes()).hexdigest()
+        engines = {reference: [str(options.baseline_native.resolve())], "rust": [str(NATIVE)]}
+    print(json.dumps(dict(previousSha256=previous,host=platform.platform(), cores=os.cpu_count(), load=os.getloadavg(),
                           node=subprocess.check_output(["node", "-v"], text=True).strip(),
                           binarySha256=hashlib.sha256(NATIVE.read_bytes()).hexdigest(),
                           columns=["elapsedMs", "cpuMs", "peakKiB"],
                           summary=["min", "max", "p50", "p95", "p99"],
                           warmups=2, pairs=options.pairs)), flush=True)
-    for count, case in [(7,"match"), (10000,"sparse"), (10000,"dense"),
-                        (100001,"match"), (100001,"sparse"), (100001,"inventory")]:
+    cases = [(7,"match"), (10000,"sparse"), (10000,"dense"),
+             (100001,"match"), (100001,"sparse"), (100001,"inventory")]
+    if options.receipts:
+        cases = [(size, "approved") for size in (7, 10000, 100001)]
+    for count, case in cases:
         with tempfile.TemporaryDirectory() as directory:
             args, code, expected = fixture(Path(directory), count, case)
             samples = {name: [] for name in engines}
@@ -103,7 +125,7 @@ def main():
             print(json.dumps(dict(subjects=count, case=case, expectedExit=code,
                                   inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir()),
                                   outputBytes=len(expected), matchedRuns=2*(options.pairs+2),
-                                  rustFaster=sum(b[0]<a[0] for a,b in zip(samples["node"],samples["rust"])),
+                                  rustFaster=sum(b[0]<a[0] for a,b in zip(samples[reference],samples["rust"])),
                                   summary={k:list(map(stats,zip(*v))) for k,v in samples.items()},
                                   samples=samples, load=os.getloadavg())), flush=True)
 

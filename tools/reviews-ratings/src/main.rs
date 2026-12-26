@@ -1,11 +1,15 @@
+mod receipt;
+
+use receipt::Receipt;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Stars = [i64; 5];
@@ -34,6 +38,15 @@ struct Report {
     differences: Vec<Difference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inventory: Option<Inventory>,
+    #[serde(rename = "receiptSha256", skip_serializing_if = "Option::is_none")]
+    receipt_sha256: Option<String>,
+}
+
+fn safe_key(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_:./-".contains(&c))
 }
 
 fn subject(row: &Value, fields: usize) -> Option<String> {
@@ -41,10 +54,7 @@ fn subject(row: &Value, fields: usize) -> Option<String> {
     let id = row.get("id")?.as_str()?;
     if row.as_object()?.len() != fields
         || !matches!(scope, "product" | "store" | "group")
-        || !(1..=128).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_:./-".contains(&c))
+        || !safe_key(id)
     {
         return None;
     }
@@ -89,26 +99,38 @@ impl<'de, F: FnMut(Value) -> Option<bool>> Visitor<'de> for Rows<F> {
     }
 }
 
-fn read_parts(paths: &[PathBuf], mut add: impl FnMut(Value) -> Option<bool>) -> Option<()> {
-    if paths.is_empty() || paths.len() > 64 {
+fn read_file(path: &Path, remaining: u64, pin: Option<&str>) -> Option<Vec<u8>> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > remaining {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len()
+        || pin.is_some_and(|x| format!("{:x}", Sha256::digest(&bytes)) != x)
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_parts(
+    paths: &[PathBuf],
+    digests: Option<&[String]>,
+    mut add: impl FnMut(Value) -> Option<bool>,
+) -> Option<()> {
+    if paths.is_empty() || paths.len() > 64 || digests.is_some_and(|list| list.len() != paths.len())
+    {
         return None;
     }
     let mut remaining = 64 * 1024 * 1024;
-    for path in paths {
-        if !std::fs::metadata(path).ok()?.is_file() {
-            return None;
-        }
-        let file = File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > remaining {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 != meta.len() {
-            return None;
-        }
-        remaining -= meta.len();
+    for (index, path) in paths.iter().enumerate() {
+        let bytes = read_file(path, remaining, digests.map(|list| list[index].as_str()))?;
+        remaining -= bytes.len() as u64;
         let mut input = serde_json::Deserializer::from_slice(&bytes);
         input.deserialize_seq(Rows(&mut add)).ok()?;
         input.end().ok()?;
@@ -116,9 +138,9 @@ fn read_parts(paths: &[PathBuf], mut add: impl FnMut(Value) -> Option<bool>) -> 
     Some(())
 }
 
-fn snapshot(paths: &[PathBuf]) -> Option<Snapshot> {
+fn snapshot(paths: &[PathBuf], digests: Option<&[String]>) -> Option<Snapshot> {
     let mut subjects = Snapshot::new();
-    read_parts(paths, |row| {
+    read_parts(paths, digests, |row| {
         Some(
             subjects.len() < 300_000 && subjects.insert(subject(&row, 3)?, counts(&row)?).is_none(),
         )
@@ -126,9 +148,14 @@ fn snapshot(paths: &[PathBuf]) -> Option<Snapshot> {
     Some(subjects)
 }
 
-fn inventory(path: PathBuf, left: &Snapshot, right: &Snapshot) -> Option<Inventory> {
+fn inventory(
+    path: PathBuf,
+    digest: Option<&String>,
+    left: &Snapshot,
+    right: &Snapshot,
+) -> Option<Inventory> {
     let mut expected = HashSet::new();
-    read_parts(&[path], |row| {
+    read_parts(&[path], digest.map(std::slice::from_ref), |row| {
         Some(expected.len() < 300_000 && expected.insert(subject(&row, 2)?))
     })?;
     let subjects = expected.len();
@@ -185,11 +212,12 @@ fn compare(left: Snapshot, mut right: Snapshot, inventory: Option<Inventory>) ->
         subjects,
         differences,
         inventory,
+        receipt_sha256: None,
     }
 }
 
 fn run() -> Option<bool> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let mut source = vec![PathBuf::from(args.next()?)];
     let mut candidate = vec![PathBuf::from(args.next()?)];
     let catalog = match args.next() {
@@ -197,6 +225,15 @@ fn run() -> Option<bool> {
         Some(flag) if flag == "--inventory" => Some(PathBuf::from(args.next()?)),
         _ => return None,
     };
+    let mut approval = None;
+    let mut pin = None;
+    if args.peek().is_some_and(|arg| arg == "--receipt") {
+        args.next();
+        let path = PathBuf::from(args.next()?);
+        let digest = args.next()?.into_string().ok()?;
+        approval = Some(Receipt::read(&path, &digest)?);
+        pin = Some(digest);
+    }
     while let Some(flag) = args.next() {
         let path = PathBuf::from(args.next()?);
         match flag.to_str()? {
@@ -205,13 +242,22 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
-    let left = snapshot(&source)?;
-    let right = snapshot(&candidate)?;
+    let left = snapshot(&source, approval.as_ref().map(|r| r.source.as_slice()))?;
+    let right = snapshot(
+        &candidate,
+        approval.as_ref().map(|r| r.candidate.as_slice()),
+    )?;
     let check = match catalog {
-        Some(path) => Some(inventory(path, &left, &right)?),
+        Some(path) => Some(inventory(
+            path,
+            approval.as_ref().map(|r| &r.inventory),
+            &left,
+            &right,
+        )?),
         None => None,
     };
-    let report = compare(left, right, check);
+    let mut report = compare(left, right, check);
+    report.receipt_sha256 = pin;
     // Unix stdout treats a bad descriptor as a successful write. Use a
     // checked duplicate so a read-only destination fails the comparison.
     #[cfg(unix)]
@@ -234,7 +280,7 @@ fn main() -> ExitCode {
         Some(false) => ExitCode::from(1),
         None => {
             eprintln!(
-                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--source-part file | --candidate-part file]...]. Check file bounds and unique subjects."
+                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file]...]. Check file bounds and unique subjects."
             );
             ExitCode::from(2)
         }
