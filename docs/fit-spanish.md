@@ -17,7 +17,9 @@ PostgreSQL applies language, tenant, publication, product, time and optional var
 
 The matcher accepts a limited set of direct Spanish statements about footwear, toe pressure, the toe box and width. For example, “La puntera es estrecha. La horma es ancha.” yields two verbatim excerpts and one matched review. Counts include each direction at most once per review, independent of stars. Every sentence must be a direct fit claim and pass the shared excerpt safety check. One unsupported sentence withholds all signals for that review. This prevents an isolated sentence from contributing to recurring alerts when another sentence retracts it. It also excludes valid observations in reviews that discuss other topics, including color or shipping.
 
-The rules miss informal, compound and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
+A compound statement can contribute more than one direction. For example, “La horma es ancha, pero la puntera es estrecha.” contributes one wide and one narrow mention from a single review. Both citations include the complete sentence. Each clause on either side of a comma, semicolon, “y” or “pero” must independently describe fit. A missing subject, uncertain clause or later correction withholds all evidence, including earlier sentences.
+
+The rules miss informal descriptions, clauses that share a subject and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
 
 ## Reproduction and measurements
 
@@ -40,6 +42,14 @@ The checks also cover direct remarks about the shoe last, the front of the shoe 
 A separate reviewer wrote 70 synthetic examples before reading the matcher. At `4986bcc3`, it found 20 of 37 expected signals. After adding correction phrases, `51a3838a` found 29 of 37 and withheld all 12 retractions from an additional check. A second reviewer then found 11 unsupported claims among 12 new retractions. Both product and variant alerts fired on two periods containing only retractions and neutral comments.
 
 Requiring direct fit statements throughout each review removed those alerts and all unsupported signals from both replay sets. Coverage fell to 24 of 37 expected signals on the original 70 examples and from 17 of 20 to 2 of 20 on the second reviewer's 36 examples. The second set deliberately includes mixed content. All 12 single affirmations were missed. Only one of four opposed pairs contained direct fit statements throughout, and the matcher retained both statements from that pair. All examples now serve as regression checks. Validation against new human labels remains open.
+
+## Compound statement checks
+
+The benchmark combines the 44 development labels with 26 new [compound examples](../test/support/fit-spanish-labels.ts). To reproduce the baseline, run the updated benchmark and labels with the matcher from `1a6130a3` in an isolated checkout. The original matcher failed the benchmark assertion with 60 of 70 cases correct. It missed all 17 expected directions from ten compound reviews. The updated matcher recovered all 17 directions with exact quotes and withheld all 16 unsupported compound examples. This set differs from the independent 70 examples above. Neither set provides a production accuracy estimate.
+
+The [service test](../test/service/fit-spanish.test.ts) counts an opposing statement toward the three-report threshold in a ten-review period. Both public and merchant reads cite the same revision for both directions, then remove both after erasure. The test runs on local PostgreSQL for both host settings.
+
+Three Node 24.22.2 runs on a shared Apple M2 Max measured 100 reports per size after ten warmups each. At 500 reviews per period, the medians across runs were 1.05 ms p50, 3.94 ms p95 and 5.64 ms p99 in memory. Across runs, p99 ranged from 2.22 to 17.34 ms. The median process CPU time for 100 reports including equality checks was 122 ms and the largest process peak was 95,968 KiB. The differing inputs and concurrent machine load preclude a speed comparison with the earlier measurements.
 
 ## Original measurements at `4986bcc3`
 
