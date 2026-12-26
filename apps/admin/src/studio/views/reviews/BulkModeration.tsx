@@ -182,6 +182,8 @@ export function BulkOutcomeNotice(props: {
   readonly outcome: BulkOutcome;
   readonly retry: readonly BulkTarget[];
   readonly disabled: boolean;
+  readonly offPage: ReadonlySet<string>;
+  readonly onCheck: (row: BulkTarget, trigger: HTMLButtonElement) => void;
   readonly onRetry: () => void;
   readonly onUndo: (decisionId: string) => void;
   readonly onDismiss: () => void;
@@ -198,6 +200,7 @@ export function BulkOutcomeNotice(props: {
     <div
       role="status"
       data-bulk-outcome=""
+      tabIndex={-1}
       className="mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
     >
       <p className="text-xs text-ds-muted">Decision receipts · Current status may have changed</p>
@@ -216,7 +219,8 @@ export function BulkOutcomeNotice(props: {
         <>
           {unknown > 0 ? (
             <p className="text-ds-muted">
-              Check All reviews for missing items. Only selected, unchanged reviews can be retried.
+              Retry selected reviews only if the revision is unchanged. Check reviews outside this
+              page one at a time.
               {intent.action === "reject" ? ` Reason: ${REASON_LABELS[intent.reason]}.` : ""}
             </p>
           ) : null}
@@ -232,6 +236,18 @@ export function BulkOutcomeNotice(props: {
                       : "Could not confirm this decision."
                     : failure.message}
                 </span>
+                {props.offPage.has(failure.reviewId) ? (
+                  <Button
+                    data-check-decision=""
+                    size="sm"
+                    variant="secondary"
+                    disabled={props.disabled}
+                    aria-label={`Check review for ${failure.label}, ${failure.reviewId}`}
+                    onClick={(event) => props.onCheck(failure, event.currentTarget)}
+                  >
+                    Check review
+                  </Button>
+                ) : null}
               </li>
             ))}
           </ul>

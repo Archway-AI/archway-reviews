@@ -6,6 +6,7 @@ import type {
   AdminBulkDecideResult,
   ReviewsAdminClient,
 } from "../src/client.ts";
+import { ReviewsAdminApiError } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { TenantContext } from "../src/studio/runtime.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
@@ -191,6 +192,125 @@ describe("W0d bulk moderation: selection", () => {
     expect(barButton(/Publish selected/)?.textContent).toBe("Publish selected (50)");
     expect(rowBox("rev-bulk-52").getAttribute("aria-checked")).toBe("false");
     expect(view.container.querySelector("[data-bulk-cap]")).not.toBeNull();
+  });
+});
+
+async function interrupted(count: number, action: "publish" | "reject" = "publish") {
+  const items = await queueOf(count);
+  const getModerationItem = vi.fn<ReviewsAdminClient["getModerationItem"]>();
+  const bulkDecide = vi
+    .fn<ReviewsAdminClient["bulkDecide"]>()
+    .mockRejectedValueOnce(new Error("Lost response"));
+  const { view, allBox, barButton } = await mountQueue(items, { getModerationItem, bulkDecide });
+  click(allBox());
+  if (action === "publish") click(barButton(/Publish selected/)!);
+  else {
+    click(barButton(/Reject selected/)!);
+    selectValue(dialog()!.querySelector("select")!, "spam_or_advertising");
+    click(byText(dialog()!, "button", `Reject ${count} reviews`));
+  }
+  await settle();
+  expect(view.container.querySelector("[data-check-decision]")).toBeNull();
+  const missing = items.shift()!;
+  Object.assign(view.runtime, { revision: 1 });
+  view.rerender(<QueueTab />);
+  await settle();
+  const check = () => click(byText(view.container, "button", "Check review"));
+  expect(getModerationItem).not.toHaveBeenCalled();
+  return { view, missing, bulkDecide, getModerationItem, check, items };
+}
+
+describe("recovering decisions outside the loaded page", () => {
+  it.each(["publish", "reject"] as const)(
+    "recovers just one missing %s without replaying the selected rows",
+    async (action) => {
+      const { view, missing, bulkDecide, getModerationItem, check } = await interrupted(3, action);
+      const first = bulkDecide.mock.calls[0]![0];
+      getModerationItem.mockResolvedValue(missing);
+      check();
+      await settle();
+      expect(getModerationItem).toHaveBeenCalledExactlyOnceWith(missing.review.id);
+      expect(dialog()!.textContent).toContain(missing.review.pending.body);
+      expect(dialog()!.textContent).not.toMatch(/stars?|rating/i);
+      expect(bulkDecide).toHaveBeenCalledTimes(1);
+      click(byText(dialog()!, "button", "Cancel"));
+      expect(dialog()).toBeNull();
+      expect(bulkDecide).toHaveBeenCalledTimes(1);
+      check();
+      await settle();
+      bulkDecide.mockResolvedValueOnce(outcome([missing.review.id], []));
+      click(
+        byText(
+          dialog()!,
+          "button",
+          action === "publish" ? "Retry publishing this review" : "Retry rejecting this review",
+        ),
+      );
+      await settle();
+      expect(bulkDecide.mock.calls[1]![0]).toEqual({ ...first, items: [first.items[0]] });
+      expect(view.container.textContent).toContain("2 unconfirmed");
+      expect(view.container.textContent).toContain(
+        action === "publish" ? "Retry publishing (2)" : "Retry rejecting (2)",
+      );
+      expect(view.container.querySelector("[data-check-decision]")).toBeNull();
+    },
+  );
+
+  it.each(["moved", "media", "gone", "offline", "different"] as const)(
+    "refuses an off-page retry when the read is %s",
+    async (reason) => {
+      const { missing, getModerationItem, bulkDecide, check } = await interrupted(1);
+      if (reason === "gone")
+        getModerationItem.mockRejectedValue(new ReviewsAdminApiError(404, "not_found", "Gone"));
+      if (reason === "offline") getModerationItem.mockRejectedValue(new Error("Lost connection"));
+      if (reason === "moved") getModerationItem.mockResolvedValue(withRevision(missing, 2));
+      if (reason === "different")
+        getModerationItem.mockResolvedValue({
+          ...missing,
+          review: { ...missing.review, id: "other" },
+        });
+      if (reason === "media")
+        getModerationItem.mockResolvedValue({ ...missing, published: missing.review.pending });
+      check();
+      await settle();
+      expect(dialog()!.textContent).toMatch(/cannot retry|couldn.t check/i);
+      expect(dialog()!.textContent).not.toContain(missing.review.pending.body);
+      expect(dialog()!.textContent).not.toContain("Retry publishing");
+      expect(bulkDecide).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("discards an in-flight read after closing without starting a second lookup", async () => {
+    const { view, missing, getModerationItem, bulkDecide, check } = await interrupted(1);
+    const gate = deferred<ModerationItem>();
+    getModerationItem.mockReturnValue(gate.promise);
+    check();
+    click(byText(dialog()!, "button", "Close"));
+    const button = view.container.querySelector<HTMLButtonElement>("[data-check-decision]")!;
+    expect(button.disabled).toBe(true);
+    gate.resolve(missing);
+    await settle();
+    expect(button.disabled).toBe(false);
+    expect(dialog()).toBeNull();
+    expect(getModerationItem).toHaveBeenCalledTimes(1);
+    expect(bulkDecide).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a delayed response if the item returns to the queue", async () => {
+    const { view, missing, getModerationItem, bulkDecide, check, items } = await interrupted(1);
+    const gate = deferred<ModerationItem>();
+    getModerationItem.mockReturnValue(gate.promise);
+    check();
+    items.push(missing);
+    Object.assign(view.runtime, { revision: 2 });
+    view.rerender(<QueueTab />);
+    await settle();
+    gate.resolve(missing);
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(view.container.querySelector("[data-check-decision]")).toBeNull();
+    expect(view.container.textContent).not.toContain("Retry publishing");
+    expect(bulkDecide).toHaveBeenCalledTimes(1);
   });
 });
 

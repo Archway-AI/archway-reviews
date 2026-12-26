@@ -1,4 +1,14 @@
-import { Badge, Button, Checkbox, EmptyState } from "@archwayai/ui";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  EmptyState,
+} from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
@@ -28,6 +38,7 @@ import {
   BulkBar,
   type BulkIntent,
   type BulkOutcome,
+  type BulkTarget,
   submitBulk,
   unconfirmed,
   BulkOutcomeNotice,
@@ -36,7 +47,7 @@ import {
   reviewLabel,
 } from "./BulkModeration.tsx";
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
-import { FLAG_CHECK_LABELS } from "./evidence.ts";
+import { FLAG_CHECK_LABELS, REASON_LABELS } from "./evidence.ts";
 
 // Omit tenantId only for sample preloads. A live session without a verified binding reads no rows.
 const moderationScope = (tenant: TenantBinding) =>
@@ -149,14 +160,7 @@ export function BlindQueueList(props: {
                 ) : null}
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
-              <div className="flex flex-wrap gap-1.5">
-                {review.heldBackAs ? (
-                  <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
-                ) : null}
-                <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
-                  {SCREENING_LABELS[pending.screening]}
-                </Badge>
-              </div>
+              <ScreeningStatus review={review} />
             </div>
             {review.heldBackAs ? (
               <p className="text-sm text-ds-muted">
@@ -190,15 +194,7 @@ export function BlindQueueList(props: {
               <ReviewText title={pending.title} body={pending.body} />
             )}
 
-            {pending.flags.length > 0 ? (
-              <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
-                {pending.flags.map((flag) => (
-                  <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
-                    {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
-                  </Badge>
-                ))}
-              </div>
-            ) : null}
+            <ScreeningFlags pending={pending} />
 
             {(review.media ?? []).length > 0 ? (
               <div className="flex min-w-0 flex-wrap items-start gap-2">
@@ -304,6 +300,30 @@ export function BlindQueueList(props: {
       })}
     </ul>
   );
+}
+
+function ScreeningStatus({ review }: { review: ModerationItem["review"] }) {
+  const { pending } = review;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {review.heldBackAs ? <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge> : null}
+      <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+        {SCREENING_LABELS[pending.screening]}
+      </Badge>
+    </div>
+  );
+}
+
+function ScreeningFlags({ pending }: { pending: ModerationItem["review"]["pending"] }) {
+  return pending.flags.length > 0 ? (
+    <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
+      {pending.flags.map((flag) => (
+        <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
+          {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
+        </Badge>
+      ))}
+    </div>
+  ) : null;
 }
 
 function ReviewText(props: {
@@ -457,6 +477,95 @@ export async function loadPinned(
   } catch (error) {
     return isReviewGone(error) ? "gone" : "error";
   }
+}
+
+type ReviewCheck = {
+  target: BulkTarget;
+  trigger: HTMLButtonElement;
+  fetchId: number;
+  read?: Awaited<ReturnType<typeof loadPinned>>;
+};
+
+function CheckBulkReview({
+  check: { target, trigger, read },
+  intent,
+  onCancel,
+  onRetry,
+}: {
+  check: ReviewCheck;
+  intent: BulkIntent;
+  onCancel: () => void;
+  onRetry: () => void;
+}) {
+  const current =
+    read &&
+    typeof read !== "string" &&
+    sameId(read.review.id, target.reviewId) &&
+    read.review.pending.n === target.expectedRevision &&
+    !awaitsOnlyMedia(read)
+      ? read
+      : null;
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (trigger.disabled) trigger.closest<HTMLElement>("[data-bulk-outcome]")?.focus();
+          else trigger.focus();
+        }}
+        className="max-h-[90dvh] w-[calc(100%-1.5rem)] space-y-4 overflow-y-auto [overflow-wrap:anywhere]"
+      >
+        <DialogHeader>
+          <DialogTitle className="pr-7">Check unconfirmed decision</DialogTitle>
+          <DialogDescription>
+            {target.label} · {target.reviewId}
+          </DialogDescription>
+        </DialogHeader>
+        {!read ? (
+          <p role="status">Checking the queue…</p>
+        ) : read === "error" ? (
+          <p role="alert">We couldn’t check this review. Close this window and try again.</p>
+        ) : !current ? (
+          <p role="status">
+            You cannot retry this decision. Check the current revision in All reviews.
+          </p>
+        ) : (
+          <>
+            <ScreeningStatus review={current.review} />
+            <ReviewText
+              title={current.review.pending.title}
+              body={current.review.pending.body}
+              label={current.published ? "Pending edit" : "Pending review"}
+            />
+            <ScreeningFlags pending={current.review.pending} />
+            <p className="text-sm text-ds-muted">
+              {intent.action === "publish"
+                ? "This review will appear on your store."
+                : `Reject for ${REASON_LABELS[intent.reason]}.`}{" "}
+              The retry applies only to this review.
+            </p>
+          </>
+        )}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" onClick={onCancel}>
+            {current ? "Cancel" : "Close"}
+          </Button>
+          {current ? (
+            <Button variant={intent.action === "publish" ? "primary" : "danger"} onClick={onRetry}>
+              {intent.action === "publish"
+                ? "Retry publishing this review"
+                : "Retry rejecting this review"}
+            </Button>
+          ) : null}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
 }
 
 export type InspectOutcome = "in_queue" | "pending" | "decided" | "error";
@@ -941,13 +1050,26 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
         selected.has(canonicalId(row.reviewId)) &&
         selection.get(canonicalId(row.reviewId)) === row.expectedRevision,
     ) ?? [];
+  const shownIds = new Set(shown.map((item) => canonicalId(item.review.id)));
+  const offPage = new Set(
+    bulkOutcome?.failed
+      .filter((row) => unconfirmed(row.code) && !shownIds.has(canonicalId(row.reviewId)))
+      .map((row) => row.reviewId),
+  );
+  const [checking, setChecking] = useState<ReviewCheck | null>(null);
+  const checkReview = useReadAction(async (target: BulkTarget, trigger: HTMLButtonElement) => {
+    const request = { target, trigger, fetchId: queue.fetchId };
+    setChecking(request);
+    const read = await loadPinned(client, target.reviewId);
+    setChecking((active) => (active === request ? { ...request, read } : active));
+  });
   const bulk = useAction(
-    (intent: BulkIntent, previous?: BulkOutcome) =>
+    (intent: BulkIntent, previous?: BulkOutcome, targets: readonly BulkTarget[] = retry) =>
       submitBulk(
         client,
         intent,
         previous
-          ? retry
+          ? targets
           : selectedItems.map((item) => ({
               reviewId: item.review.id,
               expectedRevision: item.review.pending.n,
@@ -1026,7 +1148,9 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
             key={bulkOutcome.commandId}
             outcome={bulkOutcome}
             retry={retry}
-            disabled={bulkBlocked || bulk.pending}
+            offPage={offPage}
+            onCheck={(target, trigger) => void checkReview.run(target, trigger)}
+            disabled={bulkBlocked || bulk.pending || checkReview.pending}
             onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
             onUndo={(decisionId) =>
               setBulkOutcome(
@@ -1040,6 +1164,22 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
               )
             }
             onDismiss={() => setBulkOutcome(null)}
+          />
+        ) : null}
+        {checking &&
+        checking.fetchId === queue.fetchId &&
+        bulkOutcome?.failed.some((row) => row === checking.target) &&
+        offPage.has(checking.target.reviewId) &&
+        !bulkBlocked &&
+        !bulk.pending ? (
+          <CheckBulkReview
+            intent={bulkOutcome.intent}
+            check={checking}
+            onCancel={() => setChecking(null)}
+            onRetry={() => {
+              setChecking(null);
+              void bulk.run(bulkOutcome.intent, bulkOutcome, [checking.target]);
+            }}
           />
         ) : null}
         <ResourceView resource={queue} label="the review queue">
