@@ -14,6 +14,12 @@ Each applicable badge stays visible in a native `summary`. Enter or Space opens 
 
 The [public projection](../src/service/public-reads.ts) supplies the flags and labels. A purchase link can include a [matched imported order](../src/service/canonical-import.ts). The widget has no evidence of the issuing platform, verification method or rating conditions for a particular review. It makes no third-party certification claim. It reads no private order or identity fields. Hiding the verified badge leaves both disclosures in place. It never changes review selection, ratings, ordering or JSON-LD.
 
+## Carousel selection
+
+The carousel shows the first page of published reviews in most recent order. It defaults to 12 and accepts a limit from 1 through 50. A page with a next cursor says “Recent reviews only”. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
+
+The Shopify embed supplies `recent_reviews` and `recent_media` in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction to match the layout. Previous and Next follow review order, while the left and right arrows follow the visual direction.
+
 ## Host setup
 
 Shopify uses the Reviews Core embed and review block. All 20 theme dictionaries contain the new messages. Publish the corresponding locale files and both sibling scripts together when the release gate is cleared. The optional forms chunk remains lazy. The trust control itself loads no extra script or API response.
@@ -33,7 +39,15 @@ document.head.append(dictionary);
 
 Use only one dictionary per page. When embedding JSON in server-generated HTML, escape literal `<` and `>` as Unicode escapes before interpolation. Headless strings follow the existing 18-language resolution rules, including `nb` to `no` and English fallback. Shopify has separate Traditional Chinese and regional Portuguese files. The legacy `free_product` key is the general incentive label. The `sample` key describes an explicit free product. Known service labels are translated and other disclosure text stays escaped as supplied.
 
-## Local evidence
+## Carousel evidence
+
+The follow-up to `68ed2af` measured 24,942 bytes at gzip level 9 and 24,999 at the default level, three extra bytes each. The initial implementation used 25,069 bytes at default compression. Sharing the resize handler, simplifying carousel sizing and clamping both scroll directions in one place brought the core back within budget. Default compression has only one byte left.
+
+Chromium 159.0.8154.6 measured adjacent slide offsets of −316 px on the 320 px Arabic theme fixture and −386 px on the 390 px Hebrew headless fixture. The French theme and English headless fixtures both measured +479 px on desktop. All four opened with a one-star review, preserved disclosures, handled horizontal wheel scrolling, keyboard arrows and focus at both ends, and made one mock API read each. There was no extra selection request.
+
+After a real wheel scroll, the fixture alternated the first two slides. It timed a dispatched scroll event through forced layout for 100 samples after 10 warmups. Across the four fixtures p50 fell below timer resolution, p95 was 0.1 ms and p99 ranged from 0.1 to 0.2 ms. These figures exclude browser painting, network and gesture animation. Physical touch devices and connected stores remain unverified.
+
+## Earlier trust indicator evidence
 
 The widget measured 24,939 gzip bytes at level 9 on Node 24.22.2, up from 24,927 at `e704f0e`. Default gzip measured 24,996 bytes. The mobile gallery and text direction fixes added 17 bytes at level 9 and 18 at the default level. The verified icon uses its existing SVG dimensions. Browser checks confirm it remains 12 by 12 pixels. The separate forms chunk measured 5,910 at level 9, down from 6,199. The first implementation measured 25,195. Reusing the DOM helpers, simplifying SVG paths and removing an unused locale set from the browser bundle kept the interactive core under 25,000 bytes.
 
@@ -58,6 +72,7 @@ Reproduce with the repository's Node and pnpm versions, an installed Playwright 
 pnpm build:widgets --check
 pnpm exec vitest run --maxWorkers=1 packages/reviews-widgets/test test/domain/*widget*.test.ts test/domain/theme-check-static.test.ts test/service/w0c-widget-bundle.test.ts
 node packages/reviews-widgets/scripts/verify-trust.mjs
+node packages/reviews-widgets/scripts/verify-carousel.mjs
 node packages/reviews-widgets/scripts/verify-filters.mjs
 ```
 

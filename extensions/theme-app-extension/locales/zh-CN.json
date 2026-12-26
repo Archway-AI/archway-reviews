@@ -64,6 +64,8 @@
       "ask_question": "提问",
       "verified_buyer": "已验证买家",
       "note_verified": "这条评价关联了一笔购买记录。",
+      "recent_reviews": "仅显示近期评价",
+      "recent_media": "仅显示含照片或视频的近期评价",
       "note_insider": "评价者与该品牌有关联。",
       "note_incentive": "商家为撰写这条评价提供了奖励。",
       "employee": "品牌员工",
