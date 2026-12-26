@@ -197,6 +197,7 @@ type LocalCheck = {
   vendor?: (typeof plans)[number]["vendor"];
   host?: (typeof hosts)[number];
   tasks: string[];
+  stage?: string;
   scope: string;
   files: string[];
 };
@@ -342,6 +343,15 @@ export const localChecks: LocalCheck[] = [
     scope:
       "Declared email and SMS opt-outs on synthetic orders. Capture delivery only. No evidence of vendor completeness, opt-ins or pending sends.",
     files: ["test/api/opt-out-import.test.ts"],
+  },
+  {
+    id: "M10",
+    vendor: "Yotpo",
+    host: "Shopify Plus",
+    tasks: ["Roll back writers"],
+    scope:
+      "Synthetic pause and resume of captured Shopify rating writes after Yotpo recovery. Open jobs remain queued. No prior-provider restoration.",
+    files: ["test/service/migration-switch-recovery.test.ts"],
   },
   {
     id: "R01",
@@ -515,6 +525,13 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/sms-requests.test.ts"],
   },
   {
+    id: "C08",
+    tasks: ["Award one coupon", "Retry a reward", "Compare across ratings"],
+    scope:
+      "Two product reviews at one and five stars. Check disclosure before issuance, equal captured coupons and replay. No live redemption or loyalty transfer.",
+    files: ["test/api/multi-product-journey.test.ts"],
+  },
+  {
     id: "S01",
     tasks: ["Render rating stars", "Open review list"],
     scope: "Chromium product fixture with a 3/5 rating and star bounds.",
@@ -591,6 +608,21 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Surface counterexamples", "Abstain with sparse evidence", "Refresh after erasure"],
     scope: "English width evidence only, on local published revisions.",
     files: ["test/service/fit-evidence.test.ts"],
+  },
+  {
+    id: "S07",
+    tasks: ["Validate structured data"],
+    scope:
+      "Compare rendered product JSON-LD with published review counts and ratings through both withdrawals. No external search validation.",
+    files: ["test/api/multi-product-journey.test.ts"],
+  },
+  {
+    id: "S07",
+    tasks: ["Google product feeds"],
+    stage: "Removal",
+    scope:
+      "Synthetic withdrawals remove both reviews from generated product XML. No receipt from Google.",
+    files: ["test/api/multi-product-journey.test.ts"],
   },
   {
     id: "A01",

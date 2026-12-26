@@ -98,19 +98,25 @@ if (args[0] === "--matrix") {
   const rows = [];
   for (const combo of comparisons()) {
     if (combo.groups.some((id) => !tasks[id])) throw new Error("Unknown plan feature group");
-    const fixtures = new Map<string, (typeof localChecks)[number]>();
+    const checklist = scorecard(combo.vendor, combo.plan, region, combo.host, build);
+    const fixtures = new Map<(typeof checklist)[number], (typeof localChecks)[number]>();
     for (const check of localChecks) {
       if (check.vendor && check.vendor !== combo.vendor) continue;
       if (check.host && check.host !== combo.host) continue;
       for (const task of check.tasks) {
-        const key = check.id + "/" + task;
-        if (!tasks[check.id]?.split("|").includes(task) || fixtures.has(key))
-          throw new Error("Stale or duplicate local check " + key);
-        fixtures.set(key, check);
+        // An omitted stage covers only tasks without a provider lifecycle.
+        const match = checklist.find(
+          (row) => row.id === check.id && row.task === task && row.stage === (check.stage ?? ""),
+        );
+        if (!match || fixtures.has(match))
+          throw new Error(
+            `Stale or duplicate local check ${check.id}/${task}/${check.stage ?? ""}`,
+          );
+        fixtures.set(match, check);
       }
     }
-    for (const row of scorecard(combo.vendor, combo.plan, region, combo.host, build)) {
-      const local = fixtures.get(row.id + "/" + row.task);
+    for (const row of checklist) {
+      const local = fixtures.get(row);
       const group = groups.find((g) => g[1] === row.id)!;
       rows.push({
         ...row,
