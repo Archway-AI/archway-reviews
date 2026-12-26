@@ -114,7 +114,8 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       normalized?.productConflict ||
       normalized?.variantConflict
     );
-    const published = normalized?.sourceStatus === "published" && !deletionLabel && !unresolved;
+    // Manual-review flags are independent of the status the CSV normalizer projects.
+    const published = normalized?.sourceStatus === "published" && !deletionLabel;
     // Compare every trimmed field, including information the importer cannot carry.
     const fingerprint = createHash("sha256")
       .update(schema)
@@ -199,7 +200,7 @@ export async function compareYotpoExports(
     unresolvedRows
   );
   return {
-    scope: "Declared Yotpo CSV windows and projected importer holds only",
+    scope: "Declared Yotpo CSV windows and normalized source statuses only",
     coverageVerified: false,
     overlapHours,
     baselineRows: a.rows,

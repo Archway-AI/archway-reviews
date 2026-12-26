@@ -217,3 +217,25 @@ it.each([
     ).toMatchObject({ unchanged: 5, unresolvedRows, needsReview: !flag });
   },
 );
+
+it("flags inconsistent label spelling without inventing a change to the normalized status", async () => {
+  const before = withColumn("Status", "published");
+  const after = before.replace("text,published,true,published", "text,published,true,approved");
+  for (const [a, b] of [
+    [before, after],
+    [after, before],
+  ] as const) {
+    expect(
+      await compareYotpoExports(receipt(a, false), [Buffer.from(a)], receipt(b, true), [
+        Buffer.from(b),
+      ]),
+    ).toMatchObject({
+      changed: 1,
+      unchanged: 4,
+      unresolvedRows: 1,
+      needsReview: true,
+      publishedToHeld: 0,
+      heldToPublished: 0,
+    });
+  }
+});
