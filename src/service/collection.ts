@@ -742,13 +742,18 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
               throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
           }
           await answers.writeInTx?.(db, savedReviewId);
-          // Commit attribution with acceptance. Recheck the source state under the
-          // update lock, so a delivery event or another submission cannot be overwritten.
+          // The buyer can submit after the provider starts delivery but before it
+          // acknowledges the send. Keep the earliest acceptance on that exact
+          // first-send claim. Only the sender can confirm a scheduled invitation.
           const next = requestTransition("sent", "review_submitted");
           if (next.ok && isUuid(claims.requestId)) {
             await db.query(
-              `update request set state=$4, exit_reason=null, submitted_at=$5
-               where tenant_id=$1 and id=$2 and order_id=$3 and state='sent' and email_hmac is not null`,
+              `update request
+               set state = case when state='sent' then $4::request_state else state end,
+                   submitted_at=$5
+               where tenant_id=$1 and id=$2 and order_id=$3 and email_hmac is not null
+                 and submitted_at is null
+                 and (state='sent' or (state='scheduled' and step='first' and sent_at <= $5))`,
               [claims.tenantId, claims.requestId, claims.orderId, next.to, now],
             );
           }

@@ -968,7 +968,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
-        const req = await findRequestById(db, tenantId, requestId);
+        // Serialize the sender result with signed-link submissions. A buyer may
+        // already have used the invitation while the provider was responding.
+        const req = await findRequestById(db, tenantId, requestId, "update");
+        if (req?.state === "not_requested" && req.submittedAt !== null) {
+          // Cancellation or suppression won during dispatch. The provider
+          // accepted the message, so retain its buyer deduplication window.
+          await db.query(
+            "update request set submitted_at = null where tenant_id = $1 and id = $2 and state = 'not_requested'",
+            [tenantId, requestId],
+          );
+        }
         if (!req || req.state !== "scheduled") return null;
 
         if (!sendOutcome.ok) {
@@ -984,17 +994,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return null;
         }
 
-        const next = requestTransition(req.state, "sender_accepted");
-        if (next.ok) {
-          await updateRequestState(db, {
-            tenantId,
-            requestId,
-            state: next.to,
-            exitReason: null,
-            sentAt: now,
-            providerMessageId: sendOutcome.providerMessageId,
-          });
-        }
+        const sent = requestTransition(req.state, "sender_accepted");
+        if (!sent.ok) return null;
+        const early =
+          req.step === "first" &&
+          req.sentAt !== null &&
+          req.submittedAt !== null &&
+          req.submittedAt >= req.sentAt;
+        const next = early ? requestTransition(sent.to, "review_submitted") : sent;
+        if (!next.ok) return null;
+        await updateRequestState(db, {
+          tenantId,
+          requestId,
+          state: next.to,
+          exitReason: null,
+          sentAt: early ? req.sentAt : now,
+          providerMessageId: sendOutcome.providerMessageId,
+        });
+        if (next.to === "submitted") return null;
 
         const nextStep = nextRequestStep(step, policy.reminders);
         const remStart = requestTransition("none", "create_reminder");

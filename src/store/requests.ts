@@ -1023,16 +1023,17 @@ export async function claimRequestSend(
   );
 }
 
-/** Releases a dedup claim when the sender refused the message, so it never counts as sent. */
+/** Refusal clears the claim and any provisional submission without changing a confirmed send. */
 export async function releaseRequestSendClaim(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
 ): Promise<void> {
-  await db.query("update request set sent_at = null where tenant_id = $1 and id = $2", [
-    tenantId,
-    requestId,
-  ]);
+  await db.query(
+    `update request set sent_at = null, submitted_at = null
+     where tenant_id = $1 and id = $2 and state in ('scheduled', 'waiting_for_trigger', 'not_requested')`,
+    [tenantId, requestId],
+  );
 }
 
 export async function findRequestByOrderStep(
@@ -1060,6 +1061,7 @@ export async function findRequestById(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
+  lock?: "update",
 ): Promise<RequestRow | undefined> {
   const { rows } = await db.query<RequestRow>(
     `select
@@ -1070,7 +1072,7 @@ export async function findRequestById(
        bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
        provider_message_id as "providerMessageId"
      from request
-     where tenant_id = $1 and id = $2`,
+     where tenant_id = $1 and id = $2${lock === "update" ? " for update" : ""}`,
     [tenantId, requestId],
   );
   return rows[0];
