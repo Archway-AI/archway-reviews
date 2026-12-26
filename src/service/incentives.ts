@@ -531,6 +531,7 @@ export function createIncentiveService(deps: {
           | {
               readonly done: false;
               readonly reservation: {
+                readonly programRef: string;
                 readonly couponCode: string;
                 readonly rewardType: RewardType;
                 readonly rewardValue: number;
@@ -578,6 +579,7 @@ export function createIncentiveService(deps: {
             return {
               done: false,
               reservation: {
+                programRef: invitationOffer(program).ref,
                 couponCode: existing.couponCode,
                 rewardType: existing.rewardType,
                 rewardValue: existing.rewardValue,
@@ -613,6 +615,7 @@ export function createIncentiveService(deps: {
           return {
             done: false,
             reservation: {
+              programRef: invitationOffer(program).ref,
               couponCode: reserved.couponCode ?? code,
               rewardType: reserved.rewardType,
               rewardValue: reserved.rewardValue,
@@ -633,6 +636,32 @@ export function createIncentiveService(deps: {
 
         // A reservation can wait behind other work. Recheck billing before the provider call.
         await requireAwardAccess(tenantId);
+        const dispatch = await withTenantTransaction(pool, tenantId, (db) =>
+          store.pendingCouponForDispatch(db, tenantId, reviewId, prep.reservation.couponCode),
+        );
+        if (!dispatch) {
+          // Another worker may have completed this reservation while billing resolved.
+          const existing = await withTenantTransaction(pool, tenantId, async (db) => {
+            await assertTenantActive(db, tenantId);
+            const review = await store.lockReview(db, tenantId, reviewId);
+            if (!review || review.state === "erased") return null;
+            return store.getIssuance(db, tenantId, reviewId);
+          });
+          if (existing?.state === "issued")
+            return { issued: true, alreadyIssued: true, issuance: existing };
+          if (!existing || existing.state === "erased") return { issued: false, reason: "erased" };
+          throw new ReviewError("command_conflict", { reason: "reservation_changed" });
+        }
+        if (!dispatch.active) return { issued: false, reason: "tenant_inactive" };
+        if (!dispatch.orderActive) return { issued: false, reason: "order_inactive" };
+        if (!dispatch.enabled) return { issued: false, reason: "program_disabled" };
+        if (
+          invitationOffer(dispatch).ref !== prep.reservation.programRef ||
+          (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
+        )
+          return { issued: false, reason: "offer_changed" };
+        if (prep.reservation.expiresAt <= clock.now())
+          throw new ReviewError("command_conflict", { reason: "coupon_expired" });
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
         const { externalDiscountId } = await provider.createSingleUseCoupon({
           tenantId,
@@ -844,6 +873,12 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
   }
 
   async function deliver(tenantId: string, reviewId: string): Promise<EmailStepResult> {
+    if (
+      deps.getEntitlements &&
+      !hasCapability(await deps.getEntitlements(tenantId), "incentiveCoupons")
+    ) {
+      return { emailed: false, reason: "plan_entitlement_required" };
+    }
     const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
       // Before the buyer's address is decrypted: a shop that ended after the issue step gets no
       // email.
@@ -945,14 +980,9 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         : { emailed: false, reason: prepared.reason };
     }
     if (!sender) return { emailed: false, reason: "no_mail_provider" };
-    if (
-      deps.getEntitlements &&
-      !hasCapability(await deps.getEntitlements(tenantId), "incentiveCoupons")
-    ) {
-      return { emailed: false, reason: "plan_entitlement_required" };
-    }
 
     const { issuance, toEmail, policy } = prepared;
+    if (issuance.expiresAt <= clock.now()) return { emailed: false, reason: "coupon_expired" };
     const storeName = policy.senderName ?? "our store";
     const email = couponEmail({ storeName, ...issuance });
     const result = await sender.send({

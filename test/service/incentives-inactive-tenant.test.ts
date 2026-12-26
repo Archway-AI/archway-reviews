@@ -5,6 +5,7 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
+import { invitationOffer } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import {
   createIncentiveAutomation,
@@ -13,7 +14,7 @@ import {
 } from "../../src/service/incentives.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createRequestService } from "../../src/service/requests.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "inactive-coupon-sender-32bytes!!";
@@ -83,7 +84,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       appBaseUrl: "https://reviews.example.com",
     });
     const incentives = createIncentiveService({ pool: w.pool, clock: w.clock, couponProvider });
-    await incentives.upsertProgram(id, PROGRAM, lead);
+    const program = await incentives.upsertProgram(id, PROGRAM, lead);
     const n = randomUUID();
     const email = `buyer-${n}@example.com`;
     await requests.recordOrderCreated(id, {
@@ -102,6 +103,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         author: { customerId: `cust-${n}`, displayName: "Buyer", email },
         order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
         verification: { status: "verified_buyer", method: "signed_link" },
+        incentive: { kind: "coupon", disclosed: true, offerRef: invitationOffer(program).ref },
       }),
     );
     const issuance = async () => {
@@ -116,7 +118,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       );
       return rows[0];
     };
-    return { id, reviewId, email, requests, incentives, capture, issuance };
+    return { id, reviewId, orderId: `ord-${n}`, email, requests, incentives, capture, issuance };
   }
 
   it("rechecks entitlement after reservation and reuses the same coupon on recovery", async () => {
@@ -142,6 +144,94 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     expect(await attempt()).toMatchObject({ issued: true, alreadyIssued: true });
     expect(provider.issued.map((item) => item.code)).toEqual([reserved!.couponCode]);
   });
+
+  it.each(["cancelled", "changed", "erased", "uninstalled"] as const)(
+    "rechecks a pending coupon when the order, offer, review or store is %s during billing",
+    async (scenario) => {
+      const provider = createMemoryCouponProvider();
+      const t = await shop(provider);
+      let changed = false;
+      const service = createIncentiveService({
+        pool: w.pool,
+        clock: w.clock,
+        couponProvider: provider,
+        getEntitlements: async () => {
+          if ((await t.issuance())?.state === "pending") {
+            if (scenario === "cancelled") await t.requests.handleOrderCancelled(t.id, t.orderId);
+            if (scenario === "changed")
+              await t.incentives.upsertProgram(t.id, { ...PROGRAM, rewardValue: 15 }, lead);
+            if (scenario === "erased") await w.core.eraseReview(t.id, t.reviewId);
+            if (scenario === "uninstalled") await w.pool.query(UNINSTALL, [t.id]);
+            changed = true;
+          }
+          return resolveEntitlements({ planTier: "growth", status: "active" });
+        },
+      });
+      const decision = await service.issueForReview(t.id, t.reviewId);
+      expect(changed).toBe(true);
+      expect(provider.issued).toHaveLength(0);
+      expect(decision.issued).toBe(false);
+    },
+  );
+
+  it("leaves an expired reservation for reconciliation after entitlement is restored", async () => {
+    const provider = createMemoryCouponProvider();
+    const t = await shop(provider);
+    let restored = false;
+    const service = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: provider,
+      getEntitlements: async () =>
+        resolveEntitlements({
+          planTier: "growth",
+          status: !restored && (await t.issuance())?.state === "pending" ? "cancelled" : "active",
+        }),
+    });
+    const attempt = () => service.issueForReview(t.id, t.reviewId);
+    await expect(attempt()).rejects.toMatchObject({ code: "actor_not_allowed" });
+    const reserved = await t.issuance();
+    expect(reserved?.state).toBe("pending");
+    w.clock.advance(PROGRAM.expiresInDays * DAY);
+    restored = true;
+    await expect(attempt()).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
+    expect(await t.issuance()).toEqual(reserved);
+    expect(provider.issued).toHaveLength(0);
+  });
+
+  it.each(["cancelled", "changed", "reassigned", "erased", "expired", "unchanged"] as const)(
+    "loads delivery details after billing when the order, offer or review is %s",
+    async (scenario) => {
+      const t = await shop();
+      let checked = false;
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives: t.incentives,
+        getEntitlements: async () => {
+          if (scenario === "cancelled") await t.requests.handleOrderCancelled(t.id, t.orderId);
+          if (scenario === "changed")
+            await t.incentives.upsertProgram(t.id, { ...PROGRAM, rewardValue: 15 }, lead);
+          if (scenario === "erased") await w.core.eraseReview(t.id, t.reviewId);
+          if (scenario === "reassigned")
+            await w.pool.query(
+              "update review_request_order set customer_id = $3 where tenant_id = $1 and order_id = $2",
+              [t.id, t.orderId, "new-owner"],
+            );
+          if (scenario === "expired") w.clock.advance(PROGRAM.expiresInDays * DAY);
+          checked = true;
+          return resolveEntitlements({ planTier: "growth", status: "active" });
+        },
+        sender: t.requests.sender,
+      });
+      await automation.enqueue(t.id, t.reviewId, "submitted");
+      await automation.processDueJobs("delivery");
+      expect(checked).toBe(true);
+      expect(t.capture.payloads).toHaveLength(scenario === "unchanged" ? 1 : 0);
+    },
+  );
 
   describe("issueForReview step 3", () => {
     it.each([

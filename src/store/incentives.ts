@@ -78,6 +78,13 @@ export async function listIssuances(
   return rows;
 }
 
+const ORDER_ACTIVE = `not (r.incentive ? 'offerRef') or exists (
+         select 1 from review_request_order o
+          where o.tenant_id=r.tenant_id and o.order_id=r.order_id
+            and o.cancelled_at is null and o.revoked_at is null and not o.is_test_order
+            and o.customer_id is not distinct from r.author_customer_id
+       )`;
+
 interface LockedReview {
   state: string;
   productId: string | null;
@@ -100,16 +107,39 @@ export async function lockReview(
   const { rows } = await db.query<LockedReview>(
     `select state, product_id as "productId", incentive ->> 'kind' as "incentiveKind",
        incentive ->> 'offerRef' as "offerRef", incentive ? 'awardBlocked' as "awardBlocked",
-       not (incentive ? 'offerRef') or exists (
-         select 1 from review_request_order o
-          where o.tenant_id=r.tenant_id and o.order_id=r.order_id
-            and o.cancelled_at is null and o.revoked_at is null and not o.is_test_order
-            and o.customer_id is not distinct from r.author_customer_id
-       ) as "orderActive"
+       ${ORDER_ACTIVE} as "orderActive"
      from review r where tenant_id = $1 and id = $2 for update`,
     ids,
   );
   return rows[0] ?? null;
+}
+
+/** One snapshot after resolving billing. No database locks span a provider call. */
+export async function pendingCouponForDispatch(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  couponCode: string,
+) {
+  const { rows } = await db.query<
+    IncentiveProgram & {
+      orderActive: boolean;
+      offerRef: string | null;
+      active: boolean;
+    }
+  >(
+    `select p.*, ${ORDER_ACTIVE} as "orderActive", r.incentive ->> 'offerRef' as "offerRef",
+       (t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null) as active
+     from incentive_issuance i
+     join tenant t on t.id = i.tenant_id
+     join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+     join (select ${PROGRAM_COLUMNS} from incentive_program) p on p."tenantId" = i.tenant_id
+     where i.tenant_id = $1 and i.review_id = $2 and i.state = 'pending' and i.coupon_code = $3
+       and r.state <> 'erased' and not (r.incentive ? 'awardBlocked')
+       and r.incentive ->> 'kind' is distinct from 'free_product'`,
+    [tenantId, reviewId, couponCode],
+  );
+  return rows[0];
 }
 
 export async function getIssuance(
