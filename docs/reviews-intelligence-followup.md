@@ -15,6 +15,12 @@ A variant needs **at least ten reviews and three reports of narrow fit in each p
 - Shopper responses and requests with `?variantId=…` omit the array. A new read reflects later erasures and moderation. This feature writes nothing and never sends messages, changes moderation, republishes content or calls a model. Ratings play no role.
 - [Extraction](../src/domain/fit-evidence.ts) uses English phrases with privacy and uncertainty filters. Synthetic checks matched 51 of 51 sentence labels and 21 of 21 additional review cases. These fixtures do not estimate accuracy on unseen stores. Cross-language detection, other defect types, assignment, broader benchmarks and controlled lift measurement remain open.
 
+## English corrections and retractions
+
+A correction elsewhere in a review can invalidate a quote that sounds conclusive on its own. For example, “Runs narrow. I retract that.” counts toward the sample but contributes no citation, trend signal or variant alert. The matcher withholds the whole review for explicit corrections, requests to disregard prior comments and references to a different product. It keeps separate, opposing observations such as “Runs narrow. The toe box is roomy.” The rules may miss indirect corrections or omit valid comments when an unrelated correction appears in the same review.
+
+The [review cases](../test/support/fit-review-cases.ts) extend the original 21 with 17 withdrawals or redirected comments and five controls. The previous matcher counted all 17 as width observations. Five of these withdrawals came from a separate review of the first revision. Three retracted comments and seven neutral reviews in each of two periods incorrectly triggered both product and variant recurrence. The revised matcher abstains on all 17, returns neither alert and retains all five controls. Run `node scripts/fit-evidence-benchmark.ts` to check the 51 original labels and 43 review cases. The timing loop covers the original 51 labels only. These synthetic examples served development and require independent evaluation.
+
 ## Asking through MCP
 
 Call `reviews_fit_evidence` with a `productId` and optionally a `variantId`. The [MCP server](../src/api/mcp.ts) gets the tenant from the authenticated request. Both `mcpAccess` and `qaAndAi` must be enabled. The read shares the tenant's heavy-read limit. A caller cannot select a different tenant, a rating range or a merchant audience.

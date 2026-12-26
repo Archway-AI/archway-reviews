@@ -193,3 +193,24 @@ it("discloses recurring variants only with complete, distinct samples in both wi
   expect(merchantFitReport(clipped, previous, end)).not.toHaveProperty("recurringVariants");
   expect(merchantFitReport(current, clipped, end)).not.toHaveProperty("recurringVariants");
 });
+
+it("keeps withdrawn reports out of product and variant trends", () => {
+  const withdrawn = [
+    "Runs narrow. Correction: I meant my old trainers.",
+    "The toe box is narrow. Please disregard my review.",
+    "The boots run narrow. I retract that.",
+  ];
+  const period = (prefix: string) =>
+    variantSample("blue", 10, 0, prefix).map((row, index) => ({
+      ...row,
+      body: withdrawn[index] ?? row.body,
+    }));
+  const report = merchantFitReport(period("current"), period("previous"), 2 * FIT_PERIOD);
+  expect(report).toMatchObject({
+    recurringNarrowFit: false,
+    recurringVariants: [],
+    narrowShareChangePoints: null,
+    current: { sampled: 10, matched: 0, citations: [] },
+    previous: { sampled: 10, matched: 0, citations: [] },
+  });
+});
