@@ -255,7 +255,17 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M02",
-    tasks: ["Overlap a delta", "Respect erasures"],
+    tasks: ["Overlap a delta"],
+    scope:
+      "Synthetic overlap, batch hashes and current review fields on offline PostgreSQL snapshots. No verification of vendor ownership or historical outcomes per row.",
+    files: [
+      "test/service/migration-cutover.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
+    ],
+  },
+  {
+    id: "M02",
+    tasks: ["Respect erasures"],
     scope: "Local vendor overlap, erasure and profile rollback with synthetic stores.",
     files: ["test/service/migration-cutover.test.ts"],
   },
@@ -562,8 +572,18 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "S05",
+    host: "Shopify Plus",
     tasks: ["Test locale fallback"],
-    scope: "Widget English fallback for missing, partial and malformed dictionaries.",
+    scope:
+      "Static carousel labels in 20 theme dictionaries and widget English fallback for missing, partial and malformed dictionaries. No installed theme or native speaker check.",
+    files: ["test/domain/theme-widget-i18n.test.ts", "packages/reviews-widgets/test/i18n.test.ts"],
+  },
+  {
+    id: "S05",
+    host: "Archway Commerce",
+    tasks: ["Test locale fallback"],
+    scope:
+      "Carousel labels in 18 headless languages and widget English fallback for missing, partial and malformed dictionaries. No native speaker check.",
     files: ["packages/reviews-widgets/test/i18n.test.ts"],
   },
   {

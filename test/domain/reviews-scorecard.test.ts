@@ -159,6 +159,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Withdraw restricted replies")).toContain(
       "test/service/migration-cutover.test.ts",
     );
+    expect(files("Overlap a delta")).toContain("test/service/reconcile-review-ledger.test.ts");
+    expect(files("Respect erasures")).not.toContain("test/service/reconcile-review-ledger.test.ts");
+    expect(files("Test locale fallback")?.includes("test/domain/theme-widget-i18n.test.ts")).toBe(
+      shopify,
+    );
     expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
     expect(files("Export the same cohort")).toContain("test/store/request-cohort.test.ts");
     expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
