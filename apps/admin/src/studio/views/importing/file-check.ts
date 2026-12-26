@@ -22,6 +22,8 @@ export const warnings = {
   skipped: "Incomplete review or unsupported rating. These rows will be skipped.",
   ratingOnly:
     "Rating without review text. Counted in ratings when published and excluded from text feeds.",
+  scoreConflict:
+    "Review Score and Rating disagree. Correct both columns before importing these rows.",
   rating: "Use a whole number from one to five. Invalid scores are skipped.",
   date: "Missing or invalid dates. The import date will be used for new reviews.",
   repeat: "Repeated review IDs. Compare these rows with the first occurrence.",
@@ -46,6 +48,7 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     mapping: issue(),
     skipped: issue(),
     rating: issue(),
+    scoreConflict: issue(),
     ratingOnly: issue(),
     date: issue(),
     repeat: issue(),
@@ -103,6 +106,10 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     const row = normalize(record);
     if (!row) {
       mark("skipped");
+      continue;
+    }
+    if (row.scoreConflict) {
+      mark("scoreConflict");
       continue;
     }
     if (row.productConflict || row.variantConflict) {

@@ -28,6 +28,20 @@ const yotpo = [
 ].join("\r\n");
 
 describe("Local CSV preview", () => {
+  it("excludes inconsistent Yotpo scores from the projected public counts", async () => {
+    const r = await checkFile(
+      "yotpo",
+      [
+        "Review ID,Review Score,Rating,Product ID,Review Content,Published",
+        "a,1,5,11,Conflict,true",
+        "b,2,2.0,11,Equal,true",
+      ].join("\n"),
+      signal,
+    );
+    expect(r.issues.scoreConflict).toEqual({ count: 1, examples: [1] });
+    expect(r.publishedStars.product).toEqual([0, 1, 0, 0, 0]);
+    expect(r.published).toBe(1);
+  });
   it("counts multiline records, low ratings and restricted replies without retaining customer data", async () => {
     const r = await checkFile("yotpo", "\ufeff" + yotpo, signal);
     expect(r).toMatchObject({

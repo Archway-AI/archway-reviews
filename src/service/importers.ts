@@ -395,8 +395,15 @@ function prepareImportRow(
   retainedKeys: readonly string[],
   sliceRow: NormalizedImportRow,
   i: number,
-): PreparedRow | "invalid_content" | "product_unmatched" | "variant_conflict" | "product_conflict" {
+):
+  | PreparedRow
+  | "invalid_content"
+  | "product_unmatched"
+  | "variant_conflict"
+  | "product_conflict"
+  | "score_conflict" {
   const { keyring, resolveProductId } = deps;
+  if (sliceRow.scoreConflict) return "score_conflict";
   if (sliceRow.productConflict) return "product_conflict";
   if (sliceRow.variantConflict) return "variant_conflict";
   const parsedContent = parseImportedContent(sliceRow);
@@ -1554,7 +1561,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   record.product_variant_id,
               ),
               privateReply: !!row?.replyBody && !row.replyIsPublic,
-              rating: validRating ? rating : null,
+              rating: validRating && !row?.scoreConflict ? rating : null,
             });
             if (!row) continue;
             const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);

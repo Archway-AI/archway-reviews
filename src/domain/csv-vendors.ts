@@ -26,6 +26,7 @@ export interface NormalizedImportRow {
   readonly ratingOnly?: boolean;
   readonly visibilityUnconfirmed?: boolean;
   readonly productConflict?: boolean;
+  readonly scoreConflict?: boolean;
   readonly productHandle: string | null;
   readonly sku: string | null;
   /** The product's name, from exports that carry one. */
@@ -243,13 +244,17 @@ const replyPermissionColumns = {
   yotpo: ["comment_public", "comment_is_public"],
 } as const;
 
+const allReplyPermissions = [...new Set(Object.values(replyPermissionColumns).flat())];
+
 /** Only unanimous explicit permission can release a reply. Keep uncertainty visible to the operator. */
 export function replyPermission(
   vendor: keyof typeof replyPermissionColumns,
   record: Readonly<Record<string, string>>,
 ): "public" | "private" | "unconfirmed" {
-  const fields = replyPermissionColumns[vendor].filter((name) => Object.hasOwn(record, name));
-  if (!fields.length) return "unconfirmed";
+  // An unexpected alias may contradict consent but cannot grant it by itself.
+  if (!replyPermissionColumns[vendor].some((name) => Object.hasOwn(record, name)))
+    return "unconfirmed";
+  const fields = allReplyPermissions.filter((name) => Object.hasOwn(record, name));
   if (fields.every((name) => /^(?:true|t|yes|y|1|public)$/i.test(record[name]?.trim() ?? "")))
     return "public";
   if (fields.every((name) => /^(?:false|f|no|n|0|private)$/i.test(record[name]?.trim() ?? "")))
@@ -273,6 +278,11 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
     // Never truncate a malformed or fractional star value into a valid score.
     const rawScore = (row.source === "import_yotpo" && record.review_score) || record.rating;
     if (!/^[1-5](?:\.0+)?$/.test(rawScore ?? "")) return null;
+    const scoreConflict =
+      row.source === "import_yotpo" &&
+      !!record.review_score &&
+      !!record.rating &&
+      (!/^[1-5](?:\.0+)?$/.test(record.rating) || Number(record.rating) !== row.rating);
     const ratingOnly = !row.body;
     if (ratingOnly) {
       // A missing text column may be the wrong export. Only accept an explicitly empty
@@ -327,6 +337,7 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
       ...(ratingOnly ? { ratingOnly: true } : {}),
       ...(variantConflict ? { variantConflict: true } : variant ? { variantId: variant } : {}),
       ...(productConflict ? { productConflict: true } : {}),
+      ...(scoreConflict ? { scoreConflict: true } : {}),
       ...(visibilityUnconfirmed ? { visibilityUnconfirmed: true } : {}),
       ...((row.sourceStatus === "published" || row.sourceStatus === "pending") &&
       (visibilityUnconfirmed || hasImportDisclosure(record))
