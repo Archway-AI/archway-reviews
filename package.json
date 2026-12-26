@@ -26,7 +26,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck && pnpm --filter @archwayai/reviews-widgets typecheck",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
-    "boundaries:check": "node scripts/check-boundaries.ts"
+    "boundaries:check": "node scripts/check-boundaries.ts",
+    "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs"
   },
   "dependencies": {
     "@archwayai/host-kit": "0.2.2",

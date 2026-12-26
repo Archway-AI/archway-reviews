@@ -1660,6 +1660,7 @@ describe("moderation alerts", () => {
           await deps.configV1.applyConfigV1(id, lead, pruneDoc, {
             dryRun: false,
             prune: true,
+            authorizeDestructive: true,
             expectedRevision: plan.base_revision,
             planHash: plan.plan_hash,
           });

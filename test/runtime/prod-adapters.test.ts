@@ -2308,42 +2308,184 @@ function settingNames(text: string, pattern: RegExp) {
   return new Set(names.filter((name) => name !== undefined));
 }
 
+function collectRuntimeEnvKeysReadByBehavior(): ReadonlySet<string> {
+  const readKeys = new Set<string>();
+  const base64Secret32 = Buffer.alloc(32, 7).toString("base64");
+  const secret32 = "s".repeat(32);
+  const wsId = "11111111-1111-4111-8111-111111111111";
+  const tenantId = "22222222-2222-4222-8222-222222222222";
+  const baseEnv: Record<string, string> = {
+    NODE_ENV: "development",
+    DATABASE_URL: "postgresql://reviews_app:secret@localhost:5432/reviews?sslmode=require",
+    DATABASE_POOL_MAX: "20",
+    HOST: "127.0.0.1",
+    PORT: "3000",
+    HTTP_WORKERS: "1",
+    APP_BASE_URL: "https://reviews.example.com",
+    STUDIO_BASE_URL: "https://studio.reviews.example.com",
+    REQUIRE_STRICT_DB_ROLE: "true",
+    TRUST_PROXY_HOPS: "1",
+    PUBLIC_READ_RATE_LIMIT_PER_MINUTE: "600",
+    ADMIN_RATE_LIMIT_PER_MINUTE: "600",
+    PUBLIC_ENDPOINT_RATE_LIMIT_PER_MINUTE: "1200",
+    CHECKOUT_RENDER_RATE_LIMIT_PER_MINUTE: "12000",
+    PUBLIC_WRITE_IP_RATE_LIMIT_PER_MINUTE: "30",
+    AI_GENERATION_RATE_LIMIT_PER_MINUTE: "30",
+    AI_GENERATION_TENANT_RATE_LIMIT_PER_MINUTE: "30",
+    KEYRING_JSON: JSON.stringify({ k1: base64Secret32 }),
+    KEYRING_PRIMARY_KEY_ID: "k1",
+    CHECKOUT_SIGNING_SECRET: secret32,
+    SENDER_HMAC_SECRET: secret32,
+    MEDIA_S3_ENDPOINT: "https://s3.example.com",
+    MEDIA_S3_BUCKET: "reviews-media",
+    MEDIA_S3_REGION: "auto",
+    MEDIA_S3_ACCESS_KEY_ID: "access-key-id-1",
+    MEDIA_S3_SECRET_ACCESS_KEY: "secret-access-key-1",
+    ALLOW_IN_MEMORY_MEDIA: "false",
+    MEDIA_CACHE_MAX_AGE_SEC: "300",
+    WORKER_INTERVAL_MS: "60000",
+    REVIEWS_DISABLE_BACKGROUND_WORKER: "false",
+    SHOPIFY_CLIENT_ID: "shopify-client-1",
+    SHOPIFY_CLIENT_SECRET: "shopify-secret-1",
+    SHOPIFY_SCOPES: "read_orders,read_customers",
+    SHOPIFY_BILLING_TEST_MODE: "false",
+    SHOPIFY_APP_REDIRECT_URL: "https://studio.example.com/",
+    SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
+    SHOPIFY_ADMIN_SESSION_ROLE: "lead",
+    REVIEWS_SHOPIFY_SHELL_SECRET: secret32,
+    REVIEWS_SHOPIFY_SHELL_URL: "https://app.example.com",
+    REVIEWS_RATING_SYNC_SCOPE: "product",
+    COMMERCE_CLIENT_ID: "commerce-client-1",
+    COMMERCE_CLIENT_SECRET: "commerce-secret-1",
+    COMMERCE_API_ORIGIN: "https://commerce.example.com",
+    COMMERCE_ORG_ID: wsId,
+    COMMERCE_SCOPES: "read_orders",
+    COMMERCE_SHOP_DOMAIN: "example-shop.myshopify.com",
+    COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify({
+      "other-shop.myshopify.com": { clientId: "other-cid", clientSecret: "other-csec" },
+    }),
+    SHOPIFY_API_VERSION: "2026-10",
+    STOREFRONT_REVALIDATE_URL: "https://shop.example.com/api/revalidate",
+    STOREFRONT_REVALIDATE_SECRET: secret32,
+    ARCHWAY_PIXEL_INGEST_URL: "https://pixel.example.com/v1/ingest",
+    REVIEWS_SHADOW_MODE: "false",
+    REVIEWS_SHADOW_SINK_URL: "http://127.0.0.1:9922",
+  };
+
+  const runMode = (overrides: Record<string, string | undefined>) => {
+    const merged: Record<string, string | undefined> = { ...baseEnv, ...overrides };
+    for (const key of Object.keys(merged)) {
+      if (merged[key] === undefined) delete merged[key];
+    }
+    const proxy = new Proxy(merged as NodeJS.ProcessEnv, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^[A-Z][A-Z0-9_]*$/.test(prop)) {
+          readKeys.add(prop);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    parseRuntimeConfig(proxy);
+  };
+
+  // Mode 1: Standalone auth (HMAC + OAuth + S2S) + Resend + Twilio + Cloudflare CDN + Anthropic + Cloudflare Stream
+  runMode({
+    ADMIN_HMAC_SECRET: secret32,
+    OAUTH_ISSUER_URL: "https://auth.example.com/",
+    OAUTH_JWKS_URL: "https://auth.example.com/.well-known/jwks.json",
+    OAUTH_AUDIENCE: "https://reviews.example.com",
+    CONSOLE_S2S_SECRET: base64Secret32,
+    CONSOLE_S2S_STORE_BINDINGS_JSON: JSON.stringify([
+      { orgId: "org_1", storeId: "store_1", tenantId },
+    ]),
+    MAIL_PROVIDER: "resend",
+    RESEND_API_KEY: "re_test_valid_key_123456",
+    RESEND_WEBHOOK_SECRET: `whsec_${base64Secret32}`,
+    EMAIL_OPT_OUT_WEBHOOK_SECRET: secret32,
+    EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [wsId]: tenantId }),
+    SMS_PROVIDER: "twilio",
+    TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
+    TWILIO_AUTH_TOKEN: "b".repeat(32),
+    TWILIO_SENDER_BINDINGS_JSON: JSON.stringify({ [tenantId]: ["+15550000000"] }),
+    CDN_PURGE_PROVIDER: "cloudflare",
+    CDN_CLOUDFLARE_ZONE_ID: "zone_123",
+    CDN_CLOUDFLARE_API_TOKEN: "cf_token_123",
+    CDN_CLOUDFLARE_ENDPOINT: "https://api.cloudflare.com/client/v4",
+    AI_PROVIDER: "anthropic",
+    AI_API_KEY: "anthropic-test-key-123",
+    AI_MODEL: "claude-sonnet-4-5",
+    AI_BASE_URL: "https://ai.example.com",
+    AI_TIMEOUT_MS: "20000",
+    VIDEO_PROVIDER: "cloudflare_stream",
+    VIDEO_CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+    VIDEO_CLOUDFLARE_API_TOKEN: "stream-token-123",
+    VIDEO_CLOUDFLARE_ENDPOINT: "https://api.cloudflare.com/client/v4",
+    VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "cf-webhook-secret-16b",
+  });
+
+  // Mode 2: Console OIDC + SES + Fastly CDN + Mux Video
+  runMode({
+    CONSOLE_OIDC_ENABLED: "true",
+    CONSOLE_OIDC_ISSUER: "https://console.example.com",
+    CONSOLE_OIDC_JWKS_URL: "https://console.example.com/.well-known/jwks.json",
+    CONSOLE_OIDC_AUDIENCE: "https://reviews.example.com",
+    CONSOLE_OIDC_CLIENT_ID: "reviews",
+    CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS: "3600",
+    CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "false",
+    CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
+      { orgId: "org_1", storeId: "store_1", tenantId },
+    ]),
+    MAIL_PROVIDER: "ses",
+    SES_REGION: "us-east-1",
+    SES_ACCESS_KEY_ID: "AKIAEXAMPLE12345678",
+    SES_SECRET_ACCESS_KEY: "ses-secret-key-123",
+    SES_CONFIGURATION_SET: "reviews-marketing",
+    SES_ENDPOINT: "https://email.us-east-1.amazonaws.com",
+    SES_WEBHOOK_SECRET: secret32,
+    CDN_PURGE_PROVIDER: "fastly",
+    CDN_FASTLY_SERVICE_ID: "svc_123",
+    CDN_FASTLY_API_KEY: "fastly-key-123",
+    CDN_FASTLY_ENDPOINT: "https://api.fastly.com",
+    VIDEO_PROVIDER: "mux",
+    VIDEO_MUX_TOKEN_ID: wsId,
+    VIDEO_MUX_TOKEN_SECRET: "mux-secret-123",
+    VIDEO_MUX_ENDPOINT: "https://api.mux.com/video/v1",
+    VIDEO_MUX_WEBHOOK_SECRET: "mux-webhook-secret-16b",
+  });
+
+  // Mode 3: Campaigns Mail + Campaigns SMS
+  runMode({
+    MAIL_PROVIDER: "campaigns",
+    CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
+    CAMPAIGNS_ADMIN_KEY: "campaigns-admin-key-16chars",
+    EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [wsId]: tenantId }),
+    SMS_PROVIDER: "campaigns",
+  });
+
+  // Mode 4: Klaviyo Event Mail
+  runMode({
+    MAIL_PROVIDER: "klaviyo_event",
+    KLAVIYO_API_KEY: "klaviyo-private-key-123",
+    KLAVIYO_API_BASE_URL: "https://a.klaviyo.com",
+  });
+
+  return readKeys;
+}
+
 describe(".env.example and the runtime configuration name the same settings", () => {
   const example = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
-  const source = readFileSync(new URL("../../src/runtime/config.ts", import.meta.url), "utf8");
-  const consoleAuth = readFileSync(
-    new URL("../../src/api/console-auth.ts", import.meta.url),
-    "utf8",
-  );
   const documented = settingNames(example, /^(?:# ?)?([A-Z][A-Z0-9_]*)=/gm);
-  const literals = settingNames(source, /"(_?[A-Z][A-Z0-9_]*)"/g);
-  const direct = settingNames(source + "\n" + consoleAuth, /\benv\.([A-Z][A-Z0-9_]*)\b/g);
+  const runtimeRead = collectRuntimeEnvKeysReadByBehavior();
   const notRead = new Set(["STOREFRONT_BASE_URL"]);
-
-  function builtFromLiterals(name: string): boolean {
-    for (let cut = 1; cut < name.length; cut++) {
-      if (literals.has(name.slice(0, cut)) && literals.has(name.slice(cut))) return true;
-    }
-    return false;
-  }
 
   it("reads every setting that .env.example documents", () => {
     expect(documented.size).toBeGreaterThan(40);
-    const unread = [...documented].filter(
-      (name) =>
-        !notRead.has(name) && !direct.has(name) && !literals.has(name) && !builtFromLiterals(name),
-    );
+    const unread = [...documented].filter((name) => !notRead.has(name) && !runtimeRead.has(name));
     expect(unread).toEqual([]);
   });
 
-  it("documents every setting that config.ts reads", () => {
-    const names = [...documented];
-    const undocumented = [...new Set([...direct, ...literals])].filter(
-      (name) =>
-        !documented.has(name) &&
-        (direct.has(name) ||
-          !names.some((known) => known.startsWith(name) || known.endsWith(name))),
-    );
+  it("documents every setting that parseRuntimeConfig reads across all runtime modes", () => {
+    const undocumented = [...runtimeRead].filter((name) => !documented.has(name));
     expect(undocumented).toEqual([]);
   });
 });

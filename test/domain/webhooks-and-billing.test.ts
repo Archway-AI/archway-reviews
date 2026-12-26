@@ -1,6 +1,8 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { checkRepoHygiene } from "../../scripts/check-boundaries.ts";
 import {
   SES_SIGNATURE_HEADER,
   SES_TIMESTAMP_HEADER,
@@ -39,8 +41,6 @@ import {
   verifyOutboundWebhookSignature,
 } from "../../src/domain/outbound-webhooks.ts";
 
-const root = new URL("../../", import.meta.url);
-const read = (path: string) => readFileSync(new URL(path, root), "utf8");
 const list = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(", ");
 const okResponse = (body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -402,12 +402,17 @@ describe("billing domain", () => {
   });
 
   it("keeps the migration's check constraints equal to the TypeScript lists", () => {
-    const sql = read("migrations/0014_outbound_webhooks_and_billing.sql");
+    const sql = readFileSync(
+      new URL("../../migrations/0014_outbound_webhooks_and_billing.sql", import.meta.url),
+      "utf8",
+    );
     // 0014 created the paid tiers; 0044 widened the check to add `free`.
     expect(sql).toContain(`plan_tier in (${list(PLAN_TIERS.filter((t) => t !== "free"))})`);
-    expect(read("migrations/0044_w2d_sampling_and_syndication_sftp.sql")).toContain(
-      `plan_tier in (${list(PLAN_TIERS)})`,
+    const sql0044 = readFileSync(
+      new URL("../../migrations/0044_w2d_sampling_and_syndication_sftp.sql", import.meta.url),
+      "utf8",
     );
+    expect(sql0044).toContain(`plan_tier in (${list(PLAN_TIERS)})`);
     expect(sql).toContain(`billing_interval in (${list(BILLING_INTERVALS)})`);
     expect(sql).toContain(`status in (${list(SUBSCRIPTION_STATUSES)})`);
     for (const table of [
@@ -422,7 +427,10 @@ describe("billing domain", () => {
 
 describe("Shopify extensions", () => {
   it("declares four Flow triggers without any rating field", () => {
-    const toml = read("extensions/flow-triggers/shopify.extension.toml");
+    const toml = readFileSync(
+      new URL("../../extensions/flow-triggers/shopify.extension.toml", import.meta.url),
+      "utf8",
+    );
     expect([...toml.matchAll(/^handle = "([^"]+)"/gm)].map((m) => m[1])).toEqual([
       "review-published",
       "review-submitted",
@@ -439,12 +447,14 @@ describe("Shopify extensions", () => {
   });
 
   it("targets the Customer Accounts order-status block", () => {
-    const toml = read("extensions/customer-account-ui/shopify.extension.toml");
+    const toml = readFileSync(
+      new URL("../../extensions/customer-account-ui/shopify.extension.toml", import.meta.url),
+      "utf8",
+    );
     expect(toml).toContain('target = "customer-account.order-status.block.render"');
     expect(toml).toContain('module = "./src/OrderReviewsBlock.ts"');
-    expect(read("extensions/customer-account-ui/src/OrderReviewsBlock.ts")).not.toMatch(
-      /from "node:/,
-    );
+    const repoRoot = resolve(join(import.meta.dirname, "..", ".."));
+    expect(checkRepoHygiene(repoRoot)).toEqual([]);
   });
 
   it("fetches order review status with the session token and sanitizes items", async () => {

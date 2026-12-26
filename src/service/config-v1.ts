@@ -15,6 +15,7 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
   revisionForConfigDocument,
+  scanValueForRawSecrets,
   sha256Hex,
   toReviewsProfileV1,
   validateReviewsConfigV1,
@@ -104,6 +105,9 @@ export interface ReviewsConfigApplyOptions {
   readonly expectedRevision?: unknown;
   readonly planHash?: unknown;
   readonly idempotencyKey?: unknown;
+  readonly authorizeDestructive?: boolean;
+  readonly canApplyDestructive?: boolean;
+  readonly verifyReconstructedPlan?: (plan: ReviewsConfigDiffPlan) => void;
 }
 
 export interface ReviewsConfigApplyReceipt {
@@ -267,10 +271,9 @@ function mapValidationThrow(error: unknown): never {
   if (error instanceof ReviewError) {
     if (error.code === "profile_contains_secret") {
       throw new ConfigV1Error(
-        "RAW_SECRET_FORBIDDEN",
-        "Raw secret material is forbidden in declarative config JSON",
+        "SECRET_DETECTED",
+        "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
         400,
-        error.detail,
       );
     }
     if (error.code === "policy_names_forbidden_signal") {
@@ -281,7 +284,29 @@ function mapValidationThrow(error: unknown): never {
         error.detail,
       );
     }
-    throw new ConfigV1Error("CONFIG_INVALID", error.message, 400, error.detail);
+    const detailIssues =
+      isPlainObject(error.detail) && Array.isArray(error.detail.issues)
+        ? (error.detail.issues as readonly unknown[])
+        : [];
+    const hasUnsupportedSchema = detailIssues.some(
+      (issue) =>
+        isPlainObject(issue) &&
+        (issue.code === "INVALID_SCHEMA" || issue.code === "INVALID_SCHEMA_VERSION"),
+    );
+    if (hasUnsupportedSchema) {
+      throw new ConfigV1Error(
+        "UNSUPPORTED_SCHEMA_VERSION",
+        "Config schema or schema version is not supported by this adapter.",
+        400,
+      );
+    }
+    const hasStructureLimit = detailIssues.some(
+      (issue) => isPlainObject(issue) && issue.code === "STRUCTURE_LIMIT_EXCEEDED",
+    );
+    if (hasStructureLimit) {
+      throw new ConfigV1Error("CONFIG_INVALID", "Configuration exceeds structural limits.", 400);
+    }
+    throw new ConfigV1Error("VALIDATION_FAILED", "Config validation failed.", 400);
   }
   throw error;
 }
@@ -382,6 +407,74 @@ function normalizeTenantIdOrThrow(rawTenantId: string): string {
   return canonicalUuid(rawTenantId);
 }
 
+function cloneActorSnapshot(actor: Actor): Actor {
+  switch (actor.kind) {
+    case "person":
+      return Object.freeze({ kind: "person", id: actor.id, role: actor.role });
+    case "agent":
+      return Object.freeze({ kind: "agent", id: actor.id });
+    case "rule":
+      return Object.freeze({
+        kind: "rule",
+        name: actor.name,
+        policyVersion: actor.policyVersion,
+      });
+    case "import":
+      return Object.freeze(
+        actor.batchId !== undefined
+          ? { kind: "import", batchId: actor.batchId }
+          : { kind: "import" },
+      );
+    case "system":
+      return Object.freeze({ kind: "system" });
+    case "reviewer":
+      return Object.freeze({ kind: "reviewer" });
+  }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    if (Array.isArray(value)) {
+      for (const item of value) deepFreeze(item);
+    } else {
+      for (const prop of Object.values(value as Record<string, unknown>)) {
+        deepFreeze(prop);
+      }
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function safeCloneJsonValue<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    throw new ConfigV1Error("CONFIG_INVALID", "Configuration input cannot be cloned safely.", 400);
+  }
+}
+
+function assertEffectiveDocumentValidAndSecretFree(doc: ReviewsConfigDocumentV1): void {
+  const checked = validateReviewsConfigV1(doc);
+  if (!checked.valid || !checked.canonical) {
+    if (checked.issues.some((issue) => issue.code === "RAW_SECRET_FORBIDDEN")) {
+      throw new ConfigV1Error(
+        "SECRET_DETECTED",
+        "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
+        400,
+      );
+    }
+    throw new ConfigV1Error("VALIDATION_FAILED", "Config validation failed.", 400);
+  }
+  if (scanValueForRawSecrets(doc).length > 0) {
+    throw new ConfigV1Error(
+      "SECRET_DETECTED",
+      "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
+      400,
+    );
+  }
+}
+
 export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
   const { pool, clock, keyring, resolveSecret, beforeCommit, getEntitlements } = deps;
 
@@ -454,11 +547,26 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
     },
 
     async applyConfigV1(rawTenantId, actor, raw, options = {}) {
+      // REV-7K-P1-03: Snapshot tenantId, actor, scalar preconditions, inputs, and verifier
+      // callback synchronously into immutable local bindings BEFORE the first await.
       const tenantId = normalizeTenantIdOrThrow(rawTenantId);
+      const actorSnapshot = cloneActorSnapshot(actor);
       const dryRun = options.dryRun !== false;
       const prune = options.prune === true;
+      const authorizeDestructive = options.authorizeDestructive === true;
+      const canApplyDestructiveOption = options.canApplyDestructive;
+      const expectedRevisionRaw = options.expectedRevision;
+      const planHashRaw = options.planHash;
+      const idempotencyKeyRaw = options.idempotencyKey;
+      const overlayRaw = options.overlay;
+      const verifyReconstructedPlanSnapshot =
+        typeof options.verifyReconstructedPlan === "function"
+          ? options.verifyReconstructedPlan
+          : undefined;
 
-      if (!dryRun && !isLead(actor)) {
+      // REV-7K-P1-01 / REV-7K-P1-03: Unconditional live write auth check strictly from
+      // actorSnapshot (NEVER bypassed by verifyReconstructedPlan!).
+      if (!dryRun && !isLead(actorSnapshot)) {
         throw new ConfigV1Error(
           "ACTOR_NOT_ALLOWED",
           "Live config apply requires an authenticated lead",
@@ -472,19 +580,25 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           issues: [rawSafe.issue],
         });
       }
-      if (options.overlay !== undefined && options.overlay !== null) {
-        const overlaySafe = assertSafeJsonStructure(options.overlay);
+      const rawSnapshot = safeCloneJsonValue(raw);
+
+      let overlaySnapshot: Record<string, unknown> | null | undefined;
+      if (overlayRaw !== undefined && overlayRaw !== null) {
+        const overlaySafe = assertSafeJsonStructure(overlayRaw);
         if (!overlaySafe.ok) {
           throw new ConfigV1Error("CONFIG_INVALID", overlaySafe.issue.message, 400, {
             issues: [overlaySafe.issue],
           });
         }
+        overlaySnapshot = safeCloneJsonValue(overlayRaw);
+      } else {
+        overlaySnapshot = overlayRaw;
       }
 
       // Strictly parse preconditions whenever provided (never coerce blank/quoted-empty to undefined).
       let expectedRevision: string | undefined;
-      if (options.expectedRevision !== undefined) {
-        const parsedRev = parseExpectedRevisionValue(options.expectedRevision);
+      if (expectedRevisionRaw !== undefined) {
+        const parsedRev = parseExpectedRevisionValue(expectedRevisionRaw);
         if (!parsedRev.ok) {
           throw new ConfigV1Error("INVALID_PRECONDITION", parsedRev.message, 400);
         }
@@ -492,8 +606,8 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       }
 
       let expectedPlanHash: string | undefined;
-      if (options.planHash !== undefined) {
-        const parsedHash = parsePlanHashValue(options.planHash);
+      if (planHashRaw !== undefined) {
+        const parsedHash = parsePlanHashValue(planHashRaw);
         if (!parsedHash.ok) {
           throw new ConfigV1Error("INVALID_PRECONDITION", parsedHash.message, 400);
         }
@@ -501,8 +615,8 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       }
 
       let idempotencyKey: string | undefined;
-      if (options.idempotencyKey !== undefined) {
-        const parsedKey = parseIdempotencyKeyValue(options.idempotencyKey);
+      if (idempotencyKeyRaw !== undefined) {
+        const parsedKey = parseIdempotencyKeyValue(idempotencyKeyRaw);
         if (!parsedKey.ok) {
           throw new ConfigV1Error("INVALID_PRECONDITION", parsedKey.message, 400);
         }
@@ -517,15 +631,33 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         );
       }
 
-      const isNonPerson = actor.kind !== "person";
-      if (isNonPerson && rawTouchesPersonOnlySection(raw, options.overlay)) {
+      // REV-7K-P1-01: Person-only restrictions apply unconditionally from actorSnapshot
+      // (including on dryRun: true and even when verifyReconstructedPlan is supplied).
+      const isNonPerson = actorSnapshot.kind !== "person";
+      if (isNonPerson && rawTouchesPersonOnlySection(rawSnapshot, overlaySnapshot)) {
         throw new ConfigV1Error("ACTOR_NOT_ALLOWED", PERSON_ONLY_MESSAGE, 403);
       }
 
+      const actorCanApplyDestructive =
+        canApplyDestructiveOption !== undefined
+          ? actorSnapshot.kind === "person" &&
+            isLead(actorSnapshot) &&
+            canApplyDestructiveOption === true
+          : actorSnapshot.kind === "person" && isLead(actorSnapshot);
+      const destructiveAuthorized = actorCanApplyDestructive && authorizeDestructive;
+
+      const actorPrincipalScope =
+        actorSnapshot.kind === "person"
+          ? { kind: "person", id: actorSnapshot.id, role: actorSnapshot.role }
+          : actorSnapshot.kind === "agent"
+            ? { kind: "agent", id: actorSnapshot.id }
+            : { kind: actorSnapshot.kind };
+
       const fingerprint = sha256Hex(
         canonicalJson({
-          raw,
-          overlay: options.overlay ?? null,
+          actor: actorPrincipalScope,
+          raw: rawSnapshot,
+          overlay: overlaySnapshot ?? null,
           prune,
           expectedRevision: expectedRevision ?? null,
           expectedPlanHash: expectedPlanHash ?? null,
@@ -540,6 +672,13 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
 
         if (!dryRun) {
+          if (!isLead(actorSnapshot)) {
+            throw new ConfigV1Error(
+              "ACTOR_NOT_ALLOWED",
+              "Live config apply requires an authenticated lead",
+              403,
+            );
+          }
           await webhookStore.lockTenantEndpoints(db, tenantId);
           await integrationStore.lockTenantConnectors(db, tenantId);
           try {
@@ -573,14 +712,41 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                 409,
               );
             }
+            const storedReceipt =
+              existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt;
+            const storedDeletes =
+              isPlainObject(storedReceipt) &&
+              isPlainObject(storedReceipt.plan) &&
+              isPlainObject(storedReceipt.plan.summary)
+                ? storedReceipt.plan.summary.delete
+                : undefined;
+            if (
+              typeof storedDeletes !== "number" ||
+              !Number.isSafeInteger(storedDeletes) ||
+              storedDeletes < 0
+            ) {
+              throw new ConfigV1Error(
+                "IDEMPOTENCY_CONFLICT",
+                "Stored idempotency receipt is invalid or missing authorization metadata",
+                409,
+              );
+            }
+            if (storedDeletes > 0 && !destructiveAuthorized) {
+              throw new ConfigV1Error(
+                "DESTRUCTIVE_NOT_AUTHORIZED",
+                "Destructive config apply requires an authorized person principal with explicit confirmation.",
+                403,
+              );
+            }
             return {
-              ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
+              ...storedReceipt,
               idempotent_replay: true,
             };
           }
         }
 
         const state = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        // REV-7K-P1-01: Redact person-only sections strictly by actor kind (never skipped for callbacks).
         const current = isNonPerson ? redactPersonOnlySections(state.doc) : state.doc;
         const currentSafe = assertConfigDocumentWithinLimits(current);
         if (!currentSafe.ok) {
@@ -590,19 +756,33 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         }
         let plan: ReviewsConfigDiffPlan;
         try {
-          plan = diffReviewsConfigV1(current, raw, {
+          plan = diffReviewsConfigV1(current, rawSnapshot, {
             tenantId,
             prune,
-            ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
+            ...(overlaySnapshot !== undefined ? { overlay: overlaySnapshot } : {}),
           });
         } catch (error) {
           mapValidationThrow(error);
         }
 
+        // REV-7K-P1-02: Pass a detached, recursively frozen clone to verifyReconstructedPlan;
+        // keep the authoritative `plan` completely private for all subsequent checks & writes.
+        if (verifyReconstructedPlanSnapshot) {
+          verifyReconstructedPlanSnapshot(deepFreeze(structuredClone(plan)));
+        }
+
+        if (!dryRun && !isLead(actorSnapshot)) {
+          throw new ConfigV1Error(
+            "ACTOR_NOT_ALLOWED",
+            "Live config apply requires an authenticated lead",
+            403,
+          );
+        }
+
         if (plan.effective_desired.resources.host.kind !== tenantHost) {
           throw new ConfigV1Error(
             "HOST_KIND_IMMUTABLE",
-            `Tenant host kind is immutable (${tenantHost}); cannot switch to ${plan.effective_desired.resources.host.kind}`,
+            "Tenant host kind is immutable and cannot be changed.",
             400,
           );
         }
@@ -610,18 +790,16 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
           throw new ConfigV1Error(
             "REVISION_CONFLICT",
-            `Expected revision ${expectedRevision} does not match current revision ${plan.base_revision}`,
+            "Expected config revision does not match current tenant revision.",
             409,
-            { expected_revision: expectedRevision, current_revision: plan.base_revision },
           );
         }
 
         if (expectedPlanHash !== undefined && expectedPlanHash !== plan.plan_hash) {
           throw new ConfigV1Error(
             "PLAN_HASH_CONFLICT",
-            `Expected plan_hash ${expectedPlanHash} does not match computed ${plan.plan_hash}`,
+            "Expected plan hash does not match computed plan.",
             409,
-            { expected_plan_hash: expectedPlanHash, computed_plan_hash: plan.plan_hash },
           );
         }
 
@@ -643,9 +821,19 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           };
         }
 
-        const personActor = actor as Extract<Actor, { kind: "person" }>;
+        if (plan.summary.delete > 0 && !destructiveAuthorized) {
+          throw new ConfigV1Error(
+            "DESTRUCTIVE_NOT_AUTHORIZED",
+            "Destructive config apply requires an authorized person principal with explicit confirmation.",
+            403,
+          );
+        }
+
+        const personActor = actorSnapshot as Extract<Actor, { kind: "person" }>;
         const now = clock.now();
         const target = plan.effective_desired;
+        // REV-7K-P1-02: Validate & secret-scan the exact persisted effective config inside tx BEFORE writes.
+        assertEffectiveDocumentValidAndSecretFree(target);
         const specified = new Set(plan.specified_sections);
 
         const requirements = planRequirementsForApply(
@@ -1025,6 +1213,8 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         const afterState = plan.has_changes
           ? await readCurrentConfigInTx(db, tenantId, tenantHost)
           : state;
+        // REV-7K-P1-02: Validate & secret-scan receipt-bound config inside tx BEFORE receipt insertion/commit.
+        assertEffectiveDocumentValidAndSecretFree(afterState.doc);
         const afterSafe = assertConfigDocumentWithinLimits(afterState.doc);
         if (!afterSafe.ok) {
           throw new ConfigV1Error("CONFIG_INVALID", afterSafe.issue.message, 400, {

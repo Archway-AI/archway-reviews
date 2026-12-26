@@ -70,6 +70,7 @@ const BOOLEAN_FLAGS = new Set([
   "json",
   "compact",
   "prune",
+  "authorize-destructive",
   "dry-run",
   "confirm",
 ]);
@@ -109,6 +110,7 @@ const STDIO_APPLY_ARG_KEYS = new Set([
   "dry_run",
   "confirm",
   "prune",
+  "authorize_destructive",
   "expected_revision",
   "plan_hash",
   "idempotency_key",
@@ -996,6 +998,7 @@ export async function runReviewsCli(
       }
 
       const prune = parsed.flags.prune === true;
+      const authorizeDestructive = parsed.flags["authorize-destructive"] === true;
 
       let expectedRevision: string | undefined;
       if (Object.hasOwn(parsed.flags, "expected-revision")) {
@@ -1098,6 +1101,7 @@ export async function runReviewsCli(
               ...(overlay ? { overlay } : {}),
               dry_run: dryRun,
               prune,
+              ...(authorizeDestructive ? { authorize_destructive: true } : {}),
               ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
               ...(planHash !== undefined ? { plan_hash: planHash } : {}),
               ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
@@ -1171,6 +1175,16 @@ export async function runReviewsCli(
             ),
             stderr: "",
           });
+        }
+        if (plan.summary.delete > 0 && !authorizeDestructive) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.AUTH,
+              "DESTRUCTIVE_NOT_AUTHORIZED",
+              "Destructive config apply requires --authorize-destructive confirmation.",
+              compact,
+            ),
+          );
         }
         const nextDoc = plan.effective_desired;
         if (currentPath !== undefined && plan.has_changes) {
@@ -1611,9 +1625,20 @@ export async function handleStdioMcpRequest(
             error: { code: -32602, message: "prune must be a boolean" },
           };
         }
+        if (
+          args.authorize_destructive !== undefined &&
+          typeof args.authorize_destructive !== "boolean"
+        ) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "authorize_destructive must be a boolean" },
+          };
+        }
         const dryRun = args.dry_run !== false;
         const confirm = args.confirm === true;
         const prune = args.prune === true;
+        const authorizeDestructive = args.authorize_destructive === true;
 
         let expectedRevision: string | undefined;
         if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
@@ -1666,6 +1691,7 @@ export async function handleStdioMcpRequest(
               dry_run: dryRun,
               confirm,
               prune,
+              ...(authorizeDestructive ? { authorize_destructive: true } : {}),
               ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
               ...(planHash !== undefined ? { plan_hash: planHash } : {}),
               ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
@@ -1721,6 +1747,13 @@ export async function handleStdioMcpRequest(
                 config: current,
                 rollback_snapshot: current,
               }),
+            };
+          }
+          if (plan.summary.delete > 0 && !authorizeDestructive) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32001, message: "DESTRUCTIVE_NOT_AUTHORIZED" },
             };
           }
           const nextDoc = plan.effective_desired;

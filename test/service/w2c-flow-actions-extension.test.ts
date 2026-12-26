@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-
 describe("Flow actions extension", () => {
-  const toml = read("extensions/flow-actions/shopify.extension.toml");
+  const toml = readFileSync(
+    new URL("../../extensions/flow-actions/shopify.extension.toml", import.meta.url),
+    "utf8",
+  );
 
   it("declares three actions with runtime URLs and the required fields", () => {
     const handles = [...toml.matchAll(/^handle = "([^"]+)"/gm)].map((m) => m[1]);
@@ -31,6 +32,7 @@ describe("Flow actions extension", () => {
   });
 
   it("is registered in the app manifest", () => {
-    expect(read("shopify.app.toml")).toContain('"extensions/flow-actions"');
+    const appToml = readFileSync(new URL("../../shopify.app.toml", import.meta.url), "utf8");
+    expect(appToml).toContain('"extensions/flow-actions"');
   });
 });
