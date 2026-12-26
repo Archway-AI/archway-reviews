@@ -343,3 +343,34 @@ it("retains conflicting Okendo product and variant aliases on a scoreless remova
     },
   });
 });
+
+it.each([
+  [
+    "okendo",
+    "reviewId,rating,body,status,handle,variantId",
+    "x,,,removed,site_review,42",
+    ["variant", "deletionLabel"],
+  ],
+  [
+    "yotpo",
+    "Review ID,Review Score,Review Content,Review Status,Product ID,Review Type,Variant ID",
+    "x,,,removed,yotpo_site_reviews,product_review,42",
+    ["product", "variant", "deletionLabel"],
+  ],
+] as const)(
+  "flags product fields on explicit sparse %s store removals",
+  async (vendor, header, row, issues) => {
+    const chunks = [Buffer.from(header + "\n" + row + "\n")];
+    const report = await compareReviewExports(
+      describeFile(vendor, "shopify", false, 1, chunks),
+      chunks,
+      describeFile(vendor, "shopify", true, 1, chunks),
+      chunks,
+      { ledger: true },
+    );
+    expect(report).toMatchObject({
+      unresolvedRows: 2,
+      ledger: { rows: [{ beforeIssues: issues, afterIssues: issues }] },
+    });
+  },
+);

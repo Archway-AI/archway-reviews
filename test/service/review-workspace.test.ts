@@ -207,6 +207,62 @@ describe("Review migrations and operator views", () => {
       reason: "variant_conflict",
     });
   });
+  it.each(["earlier", "later", "separate"] as const)(
+    "honors a private %s score-conflicted copy without accepting its review",
+    async (order) => {
+      const { id } = await w.tenant();
+      const svc = importer();
+      const header =
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Reviewer Email";
+      const published = "copy,42,4,4,Original,true,Thanks,true,";
+      const withheld = "copy,42,1,5,Wrong,false,Thanks,false,no-check@example.org";
+      const importRows = (...rows: string[]) =>
+        svc.importYotpoCsv(id, [header, ...rows].join("\n"));
+      const replies = async () =>
+        (
+          await w.pool.query(
+            "select r.published_rating,p.shown_on_site,p.emailed from review r join reply p on r.id=p.review_id where r.tenant_id=$1",
+            [id],
+          )
+        ).rows;
+      verifyOrderMatch.mockClear();
+      if (order === "separate") {
+        await importRows(published);
+        await importRows(
+          withheld.replace("copy,42", "other,42"),
+          withheld.replace("copy,42", "copy,43"),
+          withheld.replace("Thanks", "Different"),
+        );
+        expect(await replies()).toEqual([
+          { published_rating: 4, shown_on_site: true, emailed: false },
+        ]);
+      }
+      const result = await importRows(
+        ...(order === "separate"
+          ? [withheld]
+          : order === "earlier"
+            ? [withheld, published]
+            : [published, withheld]),
+      );
+      expect(result.counts).toMatchObject({
+        created: order === "separate" ? 0 : 1,
+        unmapped: 1,
+        merged: 0,
+      });
+      expect(verifyOrderMatch).not.toHaveBeenCalled();
+      expect(await replies()).toEqual([
+        { published_rating: 4, shown_on_site: false, emailed: false },
+      ]);
+      expect(
+        (
+          await w.pool.query(
+            "select count(*)::int as n from remoderation_item where tenant_id=$1",
+            [id],
+          )
+        ).rows[0].n,
+      ).toBe(0);
+    },
+  );
   it("shares verification within a slice and honors a later private reply before commit", async () => {
     const { id } = await w.tenant();
     const svc = importer();

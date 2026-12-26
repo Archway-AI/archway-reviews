@@ -71,6 +71,19 @@ preview, import outcomes and operator decisions.
 
 Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
 
+## Handle rejected scores and private replies
+
+A Yotpo score conflict excludes the row from review creation, review updates,
+picture fetching and published star counts. It can still restrict a matching
+reply. For a private or unclear reply, the importer checks the store, stable
+source reference, product mapping, supplied variant and exact reply text.
+It can hide an unchanged imported reply in that transaction, including a
+reply from another row in the same slice. It never emails the reply or
+replaces an operator edit. A rejected row cannot create a review, a reference
+or a reply. A withdrawal without a matching reference cannot constrain a
+future import. Resolve contradictory permissions across parts and exports
+before importing. A missing or erased review cannot supply a match.
+
 ## Repeat the local measurements
 
 ```sh
@@ -79,4 +92,4 @@ REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotp
 pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts
 ```
 
-On 26 December 2026, three separate runs each compared two generated files of 100,001 reviews. All counted 50,001 changes and 50,000 unchanged rows. Elapsed times were 1,329, 1,314 and 1,377 ms. Median throughput was 150,466 input rows/s and median Node CPU time was 1,470 ms. Peak process RSS reached 265,008 KiB including the test runner. Timings include generation of input chunks for the comparison and exclude receipt preparation, disk, database and network time. These observations cannot estimate tail latency.
+On 26 December 2026, three earlier Yotpo-only runs without the ledger each compared two generated files of 100,001 reviews. All counted 50,001 changes and 50,000 unchanged rows. Elapsed times were 1,329, 1,314 and 1,377 ms. Median throughput was 150,466 input rows/s and median Node CPU time was 1,470 ms. Peak process RSS reached 265,008 KiB including the test runner. Timings include generation of input chunks for the comparison and exclude receipt preparation, disk, database and network time. These observations cannot estimate tail latency.
