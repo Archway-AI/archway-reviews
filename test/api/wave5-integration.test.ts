@@ -155,15 +155,17 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         disclosureText: "Equal thank-you coupon for every 1-5 star review with media.",
       };
       const programPath = "/v1/admin/incentives/program";
-      const programBody = JSON.stringify(program);
-      const offer = await app(
-        new Request(`${baseEnv.APP_BASE_URL}${programPath}`, {
-          method: "PUT",
-          headers: adminHeaders("PUT", programPath, tenant.id, w.clock.now().getTime(), programBody),
-          body: programBody,
-        }),
-      );
-      expect(offer.status).toBe(200);
+      const putProgram = (input: unknown) => {
+        const body = JSON.stringify(input);
+        return app(
+          new Request(`${baseEnv.APP_BASE_URL}${programPath}`, {
+            method: "PUT",
+            headers: adminHeaders("PUT", programPath, tenant.id, w.clock.now().getTime(), body),
+            body,
+          }),
+        );
+      };
+      expect((await putProgram(program)).status).toBe(200);
 
       // 2. Buyer submits a 1-star review on `book-a` via signed collection link and uploads an MP4 video!
       const token = mintCollectionLinkToken(
@@ -344,36 +346,22 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       expect(secondVideoRes.status).toBe(400);
 
       // 3. FTC-safe non-conditional incentive program: rejects rating gate, rewards 1-star review equally!
-      const forbiddenBody = JSON.stringify({
-        enabled: true,
-        rewardType: "percentage_off",
-        rewardValue: 15,
-        codePrefix: "THANKS",
-        expiresInDays: 30,
-        requireMedia: false,
-        disclosureText: "Thank-you coupon for honest feedback across all ratings.",
-        minRating: 4,
-      });
-      const badIncentiveRes = await app(
-        new Request(`${baseEnv.APP_BASE_URL}/v1/admin/incentives/program`, {
-          method: "PUT",
-          headers: adminHeaders(
-            "PUT",
-            "/v1/admin/incentives/program",
-            tenant.id,
-            w.clock.now().getTime(),
-            forbiddenBody,
-          ),
-          body: forbiddenBody,
+      expect((await putProgram({ ...program, minRating: 4 })).status).toBe(400);
+      expect((await putProgram({ ...program, enabled: false })).status).toBe(200);
+      expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({ enabled: false });
+      expect(
+        await deps.mcp.callTool({ tenantId: tenant.id, actor: lead }, "reviews_incentive_issue", {
+          reviewId,
         }),
-      );
-      expect(badIncentiveRes.status).toBe(400);
+      ).toEqual({ issued: false, reason: "program_disabled" });
+      expect(couponProvider.issued).toHaveLength(0);
 
       await deps.mcp.callTool(
         { tenantId: tenant.id, actor: lead },
         "reviews_incentive_program_set",
         program,
       );
+      expect(await deps.incentives.getProgram(tenant.id)).toMatchObject(program);
       const issued = (await deps.mcp.callTool(
         { tenantId: tenant.id, actor: lead },
         "reviews_incentive_issue",
