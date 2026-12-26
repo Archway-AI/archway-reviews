@@ -170,15 +170,9 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       normalized || (deletionLabel && !record.review_score && !record.rating),
       "Unrecognized row",
     );
-    const conflictingScore =
-      vendor === "yotpo" &&
-      record.review_score &&
-      record.rating &&
-      (!/^[1-5](?:\.0+)?$/.test(record.rating) ||
-        Number(record.review_score) !== Number(record.rating));
     const issues: string[] = [];
     const reply = vendor === "yotpo" ? record.comment_content : record.reply;
-    if (conflictingScore) issues.push("score");
+    if (normalized?.scoreConflict) issues.push("score");
     if (reply && replyPermission(vendor, record) === "unconfirmed") issues.push("replyPermission");
     if (uncertainVisibility(vendor, record) || normalized?.visibilityUnconfirmed)
       issues.push("visibility");

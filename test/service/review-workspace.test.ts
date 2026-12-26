@@ -92,6 +92,36 @@ describe("Review migrations and operator views", () => {
     "c,103,2,,2025-01-01,true,,,false,",
     "a,104,3,Other product,2025-01-01,true,,,false,",
   ].join("\n");
+  it.each(["shopify", "commerce"] as const)(
+    "keeps conflicting Yotpo scores out of %s reviews and counts each refusal",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "score.example.org" });
+      const text = [
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published",
+        "bad,8,5,1,Positive,true",
+        "inverse,8,1,5,Negative,true",
+        "alias,8,2,2x,Invalid,true",
+        "valid,8,3.0,3,Equal,true",
+      ].join("\n");
+      const svc = importer();
+      const preview = await svc.previewCsv!(id, "yotpo_csv", text);
+      expect(preview.rows).toMatchObject([
+        ...[1, 2, 3].map((row) => ({
+          row,
+          action: "reject",
+          reason: "score_conflict",
+          rating: null,
+        })),
+        { row: 4, action: "create", rating: 3 },
+      ]);
+      const run = await svc.importYotpoCsv(id, text);
+      expect(run.counts).toMatchObject({ total: 4, created: 1, publishedOnImport: 1, unmapped: 3 });
+      expect(run.unmapped.map((x) => x.reason)).toEqual(Array(3).fill("score_conflict"));
+      expect(
+        (await w.pool.query("select published_rating from review where tenant_id=$1", [id])).rows,
+      ).toEqual([{ published_rating: 3 }]);
+    },
+  );
   it("accounts for every source record without writing reviews, contacting buyers or storing their text", async () => {
     const { id } = await w.tenant();
     const svc = importer();
