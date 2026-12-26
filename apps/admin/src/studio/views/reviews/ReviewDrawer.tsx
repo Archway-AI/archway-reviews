@@ -330,15 +330,21 @@ export function DrawerBody(props: {
       </SectionCard>
 
       {item.productId && typeof client.getFitEvidence === "function" && (
-        <FitPanel key={item.productId} client={client} productId={item.productId} />
+        <FitPanel key={"fit:" + item.productId} client={client} productId={item.productId} />
       )}
       {typeof client.getReviewFollowUp === "function" && (
-        <FollowUpPanel key={item.id} reviewId={item.id} disabled={drawerHold !== null} />
+        <FollowUpPanel
+          key={"follow-up:" + item.id}
+          reviewId={item.id}
+          disabled={drawerHold !== null}
+        />
       )}
       <AuditTimeline reviewId={item.id} />
-      <ReplyComposer key={item.id} item={item} autoFocus={startInReply} />
+      <ReplyComposer key={"reply:" + item.id} item={item} autoFocus={startInReply} />
       {/* The translate endpoint answers 404 for a review that is not published. */}
-      {item.state === "published" ? <TranslateReview key={item.id} item={item} /> : null}
+      {item.state === "published" ? (
+        <TranslateReview key={"translation:" + item.id} item={item} />
+      ) : null}
       <AffiliationForm
         item={item}
         hold={

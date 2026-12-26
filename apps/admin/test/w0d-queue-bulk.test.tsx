@@ -776,8 +776,13 @@ describe("W0d bulk moderation: submit", () => {
   it("publishes with the revision each row shows, a fresh command id and no rating", async () => {
     const [a, b, c] = await queueOf(3);
     const items = [a!, withRevision(b!, 2), c!];
-    const bulkDecide = vi.fn(async () => outcome(["rev-bulk-1", "rev-bulk-2"], []));
-    const { rowBox, barButton } = await mountQueue(items, { bulkDecide });
+    const bulkDecide = vi.fn(async (request: AdminBulkDecideInput) =>
+      outcome(
+        request.items.map((item) => item.reviewId),
+        [],
+      ),
+    );
+    const { view, rowBox, barButton } = await mountQueue(items, { bulkDecide });
 
     click(rowBox("rev-bulk-1"));
     click(rowBox("rev-bulk-2"));
@@ -785,7 +790,7 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
 
     expect(bulkDecide).toHaveBeenCalledTimes(1);
-    const sent = (bulkDecide.mock.calls[0] as unknown[])[0] as Record<string, unknown>;
+    const sent = bulkDecide.mock.calls[0]![0];
     expect(sent).toEqual({
       action: "publish",
       commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
@@ -799,8 +804,11 @@ describe("W0d bulk moderation: submit", () => {
     click(rowBox("rev-bulk-3"));
     click(barButton(/Publish selected/) as HTMLButtonElement);
     await settle();
-    const again = (bulkDecide.mock.calls[1] as unknown[])[0] as { commandId: string };
+    const again = bulkDecide.mock.calls[1]![0];
     expect(again.commandId).not.toBe(sent.commandId);
+    const receipts = view.container.querySelectorAll("[data-bulk-outcome] li");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.textContent).toContain("rev-bulk-3");
   });
 
   it("reports partial failure, keeps the failed rows selected and refreshes the queue", async () => {

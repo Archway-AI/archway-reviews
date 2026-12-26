@@ -45,7 +45,11 @@ function pressEscape() {
 }
 
 describe("P2-14 a delayed decision closes only its own drawer session", () => {
-  it("keeps another review's drawer and reply draft open", async () => {
+  it("keeps another review's drawer and reply draft open", async ({ onTestFinished }) => {
+    const errors = vi.spyOn(console, "error");
+    onTestFinished(() => {
+      errors.mockRestore();
+    });
     const page = await sample.listDecidedReviews({ limit: 100 });
     const a = page.items.find((item) => item.state === "rejected");
     const b = page.items.find((item) => item.id !== a?.id && item.title);
@@ -80,6 +84,7 @@ describe("P2-14 a delayed decision closes only its own drawer session", () => {
 
     expect(dialog()?.textContent).toContain(b.title);
     expect(textareaByLabel(document.body, "Your reply").value).toBe("Thanks for writing in.");
+    expect(errors.mock.calls.flat().join(" ")).not.toContain("children with the same key");
   });
 });
 
