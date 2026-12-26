@@ -1,3 +1,4 @@
+import { createQueryCounter } from "../support/query-counter.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -43,84 +44,6 @@ const runtimeConfig = parseRuntimeConfig({
   SENDER_HMAC_SECRET: secret(),
   ADMIN_HMAC_SECRET: secret(),
 });
-
-function bound<T extends object>(target: T, prop: string | symbol): unknown {
-  const value: unknown = Reflect.get(target, prop, target);
-  return typeof value === "function" ? value.bind(target) : value;
-}
-
-/** Wraps a `pg.Pool` to record every SQL query executed on the pool or checked-out clients. */
-function createQueryCounter(pool: pg.Pool): {
-  readonly pool: pg.Pool;
-  readonly statements: string[];
-  reset(): void;
-  sqlCount(): number;
-} {
-  const statements: string[] = [];
-  const record = (textOrConfig: unknown): void => {
-    const sql =
-      typeof textOrConfig === "string"
-        ? textOrConfig
-        : typeof textOrConfig === "object" &&
-            textOrConfig !== null &&
-            "text" in textOrConfig &&
-            typeof (textOrConfig as { text: unknown }).text === "string"
-          ? (textOrConfig as { text: string }).text
-          : "";
-    statements.push(sql.trim().replace(/\s+/g, " "));
-  };
-
-  const wrapClient = (client: pg.PoolClient): pg.PoolClient =>
-    new Proxy(client, {
-      get(target, prop) {
-        if (prop === "query") {
-          return (...args: unknown[]) => {
-            record(args[0]);
-            return (target.query as (...a: unknown[]) => unknown)(...args);
-          };
-        }
-        return bound(target, prop);
-      },
-    });
-
-  const wrappedPool = new Proxy(pool, {
-    get(target, prop) {
-      if (prop === "connect") {
-        return async (...args: unknown[]) => {
-          const client = await (target.connect as (...a: unknown[]) => Promise<pg.PoolClient>)(
-            ...args,
-          );
-          return wrapClient(client);
-        };
-      }
-      if (prop === "query") {
-        return (...args: unknown[]) => {
-          record(args[0]);
-          return (target.query as (...a: unknown[]) => unknown)(...args);
-        };
-      }
-      return bound(target, prop);
-    },
-  });
-
-  return {
-    pool: wrappedPool,
-    statements,
-    reset() {
-      statements.length = 0;
-    },
-    sqlCount() {
-      return statements.filter(
-        (sql) =>
-          sql !== "begin" &&
-          sql !== "begin isolation level repeatable read" &&
-          sql !== "commit" &&
-          sql !== "rollback" &&
-          !sql.startsWith("select set_config('app.tenant_id'"),
-      ).length;
-    },
-  };
-}
 
 function canonicalRecord(overrides: Partial<CanonicalReviewRecord> = {}): CanonicalReviewRecord {
   return {
