@@ -216,8 +216,44 @@ describe("review analytics through the RLS-bound app role", () => {
       clicked: 2,
       bounced: 1,
       published: 1,
+      schedule: { due: 0, sent: 0, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
     });
     expect((await read("all", sibling)).requestCohort?.published).toBe(0);
+  });
+
+  it("separates requests due from sent orders, including failures and pending claims", async () => {
+    const tenant = (await w.tenant("request-schedule.myshopify.com")).id;
+    const now = w.clock.now();
+    const due = new Date(now.getTime() - DAY_MS);
+    await w.pool.query(
+      `insert into request (tenant_id, order_id, step, state, scheduled_at, sent_at, exit_reason)
+       values
+         ($1,'a','first','sent',$2,$3,null),
+         ($1,'a','reminder','scheduled',$3,null,null),
+         ($1,'b','first','scheduled',$2,$3,null),
+         ($1,'c','first','not_requested',$2,null,'send_failed'),
+         ($1,'d','first','not_requested',$3,null,'suppressed'),
+         ($1,'e','first','scheduled',$4,null,null),
+         ($1,'f','first','not_requested',null,null,'no_email'),
+         ($1,'g','first','sent',$5,$3,null),
+         ($1,'h','first','bounced',$2,$2,null)`,
+      [tenant, due, now, new Date(now.getTime() + 1), new Date(now.getTime() - 45 * DAY_MS)],
+    );
+    const report = await read("30d", tenant);
+    expect(report.requests.sent).toBe(3);
+    expect(report.requestCohort?.schedule).toEqual({
+      due: 5,
+      sent: 2,
+      skipped: 1,
+      failed: 1,
+      unconfirmed: 1,
+      late: 1,
+    });
+    expect((await read("all", tenant)).requestCohort?.schedule).toMatchObject({
+      due: 6,
+      sent: 3,
+      late: 2,
+    });
   });
 
   it("answers for a store without a review or a request", async () => {

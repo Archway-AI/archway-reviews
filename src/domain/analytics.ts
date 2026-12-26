@@ -35,6 +35,15 @@ export interface ReviewAnalytics {
   /** Distinct orders by first send, including evidence from reminders. Older servers omit it. */
   readonly requestCohort?: {
     readonly measuredAt: Date;
+    /** Separate denominator of dated first requests due within this window. */
+    readonly schedule?: {
+      readonly due: number;
+      readonly sent: number;
+      readonly late: number;
+      readonly unconfirmed: number;
+      readonly skipped: number;
+      readonly failed: number;
+    };
     readonly delivered: number;
     readonly opened: number;
     readonly clicked: number;

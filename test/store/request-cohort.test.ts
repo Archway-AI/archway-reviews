@@ -11,10 +11,10 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
     const { id } = await w.tenant();
     const now = w.clock.now();
     await w.pool.query(
-      `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, submitted_at)
-       select $1::uuid,g::text,'first'::request_step,'sent'::request_state,$2::timestamptz,$2,null::timestamptz from generate_series(1,10000) g
-       union all select $1,g::text,'reminder','submitted',$2,$2,$2 from generate_series(2,10000,2) g
-       union all select $1,g::text,'reminder_2','submitted',$2,$2,$2 from generate_series(3,10000,3) g`,
+      `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, submitted_at, scheduled_at)
+       select $1::uuid,g::text,'first'::request_step,'sent'::request_state,$2::timestamptz,$2,null::timestamptz,$2 from generate_series(1,10000) g
+       union all select $1,g::text,'reminder','submitted',$2,$2,$2,null from generate_series(2,10000,2) g
+       union all select $1,g::text,'reminder_2','submitted',$2,$2,$2,null from generate_series(3,10000,3) g`,
       [id, now],
     );
     await w.pool.query("analyze request");
@@ -46,6 +46,7 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
         clicked: 0,
         bounced: 0,
         published: 0,
+        schedule: { due: 10000, sent: 10000, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
       });
     }
     if (times.length) {

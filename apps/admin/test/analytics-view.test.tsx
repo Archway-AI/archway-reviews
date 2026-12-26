@@ -128,6 +128,22 @@ describe("Analytics", () => {
     response = sample;
     expect(await client.getAnalytics("30d")).toEqual(sample);
     await expect(client.getAnalytics("90d")).rejects.toThrow();
+    const schedule = sample.requestCohort!.schedule!;
+    for (const change of [{ sent: 500 }, { late: schedule.sent + 1 }, { failed: -1 }]) {
+      response = {
+        ...sample,
+        requestCohort: { ...sample.requestCohort!, schedule: { ...schedule, ...change } },
+      };
+      await expect(client.getAnalytics("30d")).rejects.toThrow();
+    }
+    const unsent = render({
+      requestCohort: {
+        ...sample.requestCohort!,
+        schedule: { due: 1, sent: 0, late: 0, skipped: 1, failed: 0, unconfirmed: 0 },
+      },
+    });
+    expect(unsent).toContain("Download request schedule");
+    expect(unsent).not.toContain("Download request outcomes");
     for (const change of [
       { clicked: -1 },
       { opened: 79 },

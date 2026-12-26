@@ -6670,6 +6670,14 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     requests: SAMPLE_REQUESTS[range],
     requestCohort: {
       measuredAt: at,
+      schedule: {
+        due: SAMPLE_REQUESTS[range].sent + 9,
+        sent: SAMPLE_REQUESTS[range].sent,
+        late: 8,
+        skipped: 5,
+        failed: 1,
+        unconfirmed: 3,
+      },
       delivered: Math.floor(SAMPLE_REQUESTS[range].sent * 0.92),
       opened: Math.floor(SAMPLE_REQUESTS[range].sent * 0.61),
       clicked: Math.floor(SAMPLE_REQUESTS[range].sent * 0.4),

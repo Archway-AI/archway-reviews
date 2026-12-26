@@ -2024,6 +2024,16 @@ const isAnalytics = shape<ReviewAnalytics>({
   requestCohort: optional(
     shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
       measuredAt: isDate,
+      schedule: optional(
+        shape<NonNullable<NonNullable<ReviewAnalytics["requestCohort"]>["schedule"]>>({
+          due: isCount,
+          sent: isCount,
+          late: isCount,
+          skipped: isCount,
+          failed: isCount,
+          unconfirmed: isCount,
+        }),
+      ),
       delivered: isCount,
       opened: isCount,
       clicked: isCount,
@@ -2060,6 +2070,13 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   } = data;
   if (data.range !== range || reviewed > sent) return false;
   if (!cohort) return true;
+  const schedule = cohort.schedule;
+  if (
+    schedule &&
+    (schedule.late > schedule.sent ||
+      schedule.sent + schedule.unconfirmed + schedule.failed + schedule.skipped !== schedule.due)
+  )
+    return false;
   return (
     (data.sinceAt === null
       ? range === "all"

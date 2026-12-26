@@ -21,6 +21,11 @@ const inRange = (column: string) =>
 const inPrevious = (column: string) =>
   `(${column} >= $3::timestamptz and ${column} < $4::timestamptz)`;
 
+// A scheduled request can already have a sent_at as a deduplication claim.
+const accepted = "('sent', 'submitted', 'bounced', 'complained')";
+const observed = (event: "delivered" | "opened" | "clicked" | "submitted" | "bounced") =>
+  `bool_or(r.${event}_at between r.sent_at and $5)`;
+
 interface RatingRow {
   readonly source: string;
   readonly rating: 1 | 2 | 3 | 4 | 5;
@@ -102,12 +107,12 @@ export async function readAnalytics(
   // before counting orders, even if several messages recorded the same event.
   type Outcomes = NonNullable<ReviewAnalytics["requestCohort"]>;
   type Requests = ReviewAnalytics["requests"] & Omit<Outcomes, "measuredAt">;
-  // A scheduled request can already have a sent_at as a deduplication claim.
-  const accepted = "('sent', 'submitted', 'bounced', 'complained')";
-  const observed = (event: "delivered" | "opened" | "clicked" | "submitted" | "bounced") =>
-    `bool_or(r.${event}_at between r.sent_at and $5)`;
   const { rows: requestRows } = await db.query<Requests>(
-    `with orders as (
+    `with scheduled as (
+       select state, exit_reason, scheduled_at, sent_at,
+         state in ${accepted} and sent_at <= $5 as confirmed
+       from request where tenant_id = $1 and step = 'first' and ${inRange("scheduled_at")}
+     ), orders as (
        select q.tenant_id, q.order_id, q.sent_at, ${inRange("q.sent_at")} as selected,
          ${observed("submitted")} as reviewed, ${observed("delivered")} as delivered,
          ${observed("opened")} as opened, ${observed("clicked")} as clicked,
@@ -131,7 +136,15 @@ export async function readAnalytics(
          where v.tenant_id = orders.tenant_id and v.order_id = orders.order_id
            and v.state = 'published' and v.verification_method = 'signed_link'
            and v.product_id is not null and v.source = 'request_email'
-           and v.submitted_at between orders.sent_at and $5))::int as published
+           and v.submitted_at between orders.sent_at and $5))::int as published,
+       (select json_build_object(
+         'due', count(*),
+         'sent', count(*) filter (where confirmed),
+         'late', count(*) filter (where confirmed and sent_at > scheduled_at),
+         'skipped', count(*) filter (where state = 'not_requested' and exit_reason <> 'send_failed'),
+         'failed', count(*) filter (where exit_reason = 'send_failed'),
+         'unconfirmed', count(*) filter (where state <> 'not_requested' and confirmed is not true)
+       ) from scheduled) as schedule
      from orders`,
     [tenantId, ...times],
   );

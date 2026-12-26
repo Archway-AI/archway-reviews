@@ -31,27 +31,29 @@ import {
 import { productLabel } from "./reviews/product.ts";
 import { SOURCE_LABELS } from "./reviews/sources.ts";
 
-function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
-  const results = data.requestCohort;
-  const { sent, reviewed } = data.requests;
-  if (!results || sent === 0) return null;
-  const { delivered, opened, clicked, bounced, published, measuredAt } = results;
-  const rows = [
-    { name: "Sent", count: sent },
-    { name: "Delivered", count: delivered },
-    { name: "Opened", count: opened },
-    { name: "Clicked", count: clicked },
-    { name: "Submitted", count: reviewed },
-    { name: "Published", count: published },
-    { name: "Bounced", count: bounced },
-  ];
+function RequestTable({
+  data,
+  anchor,
+  rows,
+  description,
+  note,
+}: {
+  data: ReviewAnalytics;
+  anchor: "outcomes" | "schedule";
+  rows: readonly { name: string; count: number }[];
+  description: string;
+  note: string;
+}) {
+  const total = rows[0]?.count;
+  if (!total || !data.requestCohort) return null;
+  const { measuredAt } = data.requestCohort;
   const csv =
     [
       [
         "period",
-        "first_send_from_utc",
+        anchor === "outcomes" ? "first_send_from_utc" : "first_due_from_utc",
         "through_utc",
-        ...rows.map(({ name }) => name.toLowerCase()),
+        ...rows.map(({ name }) => name.toLowerCase().replaceAll(" ", "_")),
       ],
       [
         data.range,
@@ -64,15 +66,15 @@ function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
       .join("\r\n") + "\r\n";
   return (
     <SectionCard
-      title="Request outcomes"
-      description="Each order counts once per row. The period follows the first send and includes later reminders. Orders without a sent request are excluded."
+      title={anchor === "outcomes" ? "Request outcomes" : "Request schedule"}
+      description={description}
       actions={
         <a
           className="rounded-ds-sm text-sm font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
           href={`data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`}
-          download={`request-outcomes-${data.range}.csv`}
+          download={`request-${anchor}-${data.range}.csv`}
         >
-          Download request outcomes
+          Download request {anchor}
         </a>
       }
     >
@@ -80,17 +82,54 @@ function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
         names="Event"
         countLabel="Orders"
         values="Share"
-        rows={rows.map((row) => ({ ...row, value: percent(row.count, sent) }))}
+        rows={rows.map((row) => ({ ...row, value: percent(row.count, total) }))}
       />
-      <p className="mt-3 text-xs text-ds-muted">
-        Delivery, open and click reports can be missing. An order can have both a bounce and a
-        delivery. Published counts submitted orders with a public product review from a request
-        link.
-      </p>
+      <p className="mt-3 text-xs text-ds-muted">{note}</p>
       <p className="mt-2 text-xs text-ds-muted">
         Through {measuredAt.toISOString().slice(0, 19).replace("T", " ")} UTC
       </p>
     </SectionCard>
+  );
+}
+
+function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
+  if (!data.requestCohort) return null;
+  const { schedule, delivered, opened, clicked, bounced, published } = data.requestCohort;
+  const { sent, reviewed } = data.requests;
+  return (
+    <>
+      {schedule && (
+        <RequestTable
+          data={data}
+          anchor="schedule"
+          rows={[
+            { name: "Due", count: schedule.due },
+            { name: "Sent", count: schedule.sent },
+            { name: "Unconfirmed", count: schedule.unconfirmed },
+            { name: "Skipped", count: schedule.skipped },
+            { name: "Failed", count: schedule.failed },
+            { name: "Sent late", count: schedule.late },
+          ]}
+          description="First requests due in this period. Orders without a scheduled time are excluded."
+          note="Unconfirmed orders have no final send result. Sent late includes every send recorded after its due time. Those orders also count as sent."
+        />
+      )}
+      <RequestTable
+        data={data}
+        anchor="outcomes"
+        rows={[
+          { name: "Sent", count: sent },
+          { name: "Delivered", count: delivered },
+          { name: "Opened", count: opened },
+          { name: "Clicked", count: clicked },
+          { name: "Submitted", count: reviewed },
+          { name: "Published", count: published },
+          { name: "Bounced", count: bounced },
+        ]}
+        description="Each order counts once per row. The period follows the first send and includes later reminders. Orders without a sent request are excluded."
+        note="Delivery, open, click and bounce reports can be missing. An order can have both a bounce and a delivery. Published counts submitted orders with a public product review from a request link."
+      />
+    </>
   );
 }
 
