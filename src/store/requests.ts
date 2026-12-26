@@ -8,6 +8,7 @@ import type { Db } from "./db.ts";
 import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
+  readonly variantId?: string;
   readonly lineItemId: string;
   readonly productId: string;
   readonly title: string;
@@ -1396,9 +1397,11 @@ export async function findReviewByOrderAndProduct(
   tenantId: string,
   orderId: string,
   productId: string,
-): Promise<{ readonly id: string; readonly state: string } | undefined> {
-  const { rows } = await db.query<{ id: string; state: string }>(
-    `select id, state from review
+): Promise<
+  { readonly id: string; readonly state: string; readonly variantId: string | null } | undefined
+> {
+  const { rows } = await db.query<{ id: string; state: string; variantId: string | null }>(
+    `select id, state, variant_id as "variantId" from review
      where tenant_id = $1 and order_id = $2 and product_id = $3 and state <> 'erased'
      order by created_at asc
      limit 1`,

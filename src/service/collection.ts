@@ -32,6 +32,7 @@ import { requestTransition } from "../domain/request.ts";
 import { requestItems } from "../domain/request-preview.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
   countOtherAttributes,
@@ -211,7 +212,17 @@ async function reviewableOrder(
     profile?.requestPolicy ??
     DEFAULT_REQUEST_POLICY;
   const items = requestItems(policy, order.items, "form");
-  return { order: { ...order, items }, profile, policy };
+  return { order: { ...order, items }, profile, policy, originalItems: order.items };
+}
+
+// A link collects one review per product. Never guess a variant from the
+// first displayed line when an order also contains another size or color.
+function purchasedVariant(items: readonly OrderLineItemMeta[], selected: OrderLineItemMeta) {
+  const id = selected.variantId;
+  if (typeof id !== "string" || !isSafeKey(id)) return undefined;
+  return items.every((line) => line.productId !== selected.productId || line.variantId === id)
+    ? id
+    : undefined;
 }
 
 function utcDay(d: Date): string {
@@ -602,7 +613,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
         );
-        const { order } = await reviewableOrder(db, claims);
+        const { order, originalItems } = await reviewableOrder(db, claims);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -633,7 +644,13 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 order.recipientEmailEnc,
               )
             : undefined;
-        return { order, matchedItem, existing, email };
+        return {
+          order,
+          matchedItem,
+          existing,
+          email,
+          variantId: purchasedVariant(originalItems, matchedItem),
+        };
       });
 
       let reviewId: string;
@@ -646,7 +663,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         rating: input.rating,
       };
       const assertInTx = async (db: Db) => {
-        const { order } = await reviewableOrder(db, claims, "share");
+        const { order, originalItems } = await reviewableOrder(db, claims, "share");
         if (
           order.customerId !== context.order.customerId ||
           order.emailHmac !== context.order.emailHmac
@@ -656,12 +673,15 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const bound = order.items.some(
           (item) =>
             item.productId === input.productId &&
-            item.lineItemId === context.matchedItem.lineItemId,
+            item.lineItemId === context.matchedItem.lineItemId &&
+            purchasedVariant(originalItems, item) === context.variantId,
         );
         if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
       };
       const hooks = { assertInTx, ...answerHooks(claims.tenantId, input) };
-      const reviseExisting = async (existingId: string) => {
+      const reviseExisting = async (existingId: string, variantId: string | null) => {
+        if (variantId !== null && variantId !== context.variantId)
+          throw new ReviewError("invalid_subject", { field: "variantId" });
         const rev = await core.submitRevision(claims.tenantId, existingId, content, hooks);
         reviewId = existingId;
         revision = rev.revision;
@@ -669,14 +689,18 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       };
 
       if (context.existing) {
-        await reviseExisting(context.existing.id);
+        await reviseExisting(context.existing.id, context.existing.variantId);
       } else {
         const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
         const sub = await core
           .submitReview(
             claims.tenantId,
             {
-              subject: { kind: "product", productId: input.productId },
+              subject: {
+                kind: "product",
+                productId: input.productId,
+                ...(context.variantId ? { variantId: context.variantId } : {}),
+              },
               content: {
                 ...(input.title !== undefined ? { title: input.title } : {}),
                 body: input.body,
@@ -708,10 +732,10 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
               findReviewByOrderAndProduct(db, claims.tenantId, claims.orderId, input.productId),
             );
             if (!winner) throw error;
-            return { duplicateOf: winner.id };
+            return { duplicateOf: winner.id, variantId: winner.variantId };
           });
         if ("duplicateOf" in sub) {
-          await reviseExisting(sub.duplicateOf);
+          await reviseExisting(sub.duplicateOf, sub.variantId);
         } else {
           reviewId = sub.reviewId;
           revision = 1;
