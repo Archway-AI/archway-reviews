@@ -32,6 +32,7 @@ import {
   isSingleEmailAddress,
 } from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
+import { invitationOffer } from "../domain/incentives.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   REQUEST_STEPS,
@@ -846,11 +847,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         deliverability.setPostalAddress(tenantId, policy.postalAddress);
 
         const nowSec = Math.floor(now.getTime() / 1000);
+        const offered =
+          program?.enabled &&
+          allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+            ? program
+            : null;
         const linkToken = mintCollectionLinkToken(
           keyring,
           {
             tenantId,
             requestId: firstRequestId,
+            offer: offered ? invitationOffer(offered) : null,
             orderId,
             boundIdentity: {
               customerId: order.customerId,
@@ -878,11 +885,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           storeName: fromName,
           collectUrl,
           items,
-          incentiveDisclosure:
-            program?.enabled &&
-            allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
-              ? program.disclosureText
-              : null,
+          incentiveDisclosure: offered?.disclosureText ?? null,
           postalAddress: policy.postalAddress,
           unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
           ...(locale ? { locale } : {}),

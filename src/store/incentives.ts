@@ -78,24 +78,35 @@ export async function listIssuances(
   return rows;
 }
 
+interface LockedReview {
+  state: string;
+  productId: string | null;
+  incentiveKind: string | null;
+  offerRef: string | null;
+  awardBlocked: boolean;
+  orderActive: boolean;
+}
+
 export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string; productId: string | null; incentiveKind: string | null } | null> {
+): Promise<LockedReview | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{
-    state: string;
-    productId: string | null;
-    incentiveKind: string | null;
-  }>(
-    `select id, state, product_id as "productId", app_verification_status,
-       incentive ->> 'kind' as "incentiveKind" from review
-     where tenant_id = $1 and id = $2 for update`,
+  const { rows } = await db.query<LockedReview>(
+    `select state, product_id as "productId", incentive ->> 'kind' as "incentiveKind",
+       incentive ->> 'offerRef' as "offerRef", incentive ? 'awardBlocked' as "awardBlocked",
+       not (incentive ? 'offerRef') or exists (
+         select 1 from review_request_order o
+          where o.tenant_id=r.tenant_id and o.order_id=r.order_id
+            and o.cancelled_at is null and o.revoked_at is null and not o.is_test_order
+            and o.customer_id is not distinct from r.author_customer_id
+       ) as "orderActive"
+     from review r where tenant_id = $1 and id = $2 for update`,
     ids,
   );
   return rows[0] ?? null;
@@ -185,7 +196,7 @@ export async function finalizeIssuance(
   const { rows } = await db.query<IncentiveIssuance>(
     `with disclosed as (
        update review set incentive = case
-           when incentive ->> 'kind' in ('product', 'free_product')
+           when incentive ? 'offerRef' or incentive ->> 'kind' in ('product', 'free_product')
              then incentive || jsonb_build_object('disclosed', true)
            else jsonb_build_object('kind', $5::text, 'disclosed', true)
          end,

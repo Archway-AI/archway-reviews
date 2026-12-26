@@ -1554,6 +1554,8 @@ const isIssueResult = anyOf(
     issued: oneOf(false),
     reason: memberOf<Extract<AdminIncentiveIssueResult, { issued: false }>["reason"]>({
       program_disabled: true,
+      order_inactive: true,
+      offer_changed: true,
       media_required: true,
       erased: true,
       loyalty_connector_missing: true,

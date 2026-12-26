@@ -115,6 +115,8 @@ async function setup(host: Host, counter: ReturnType<typeof createQueryCounter>)
     couponProvider,
     core,
     requests: deps.requests,
+    incentives: deps.incentives,
+    billing: deps.billing,
     incentiveAutomation: deps.incentiveAutomation,
     handle,
     id,
@@ -449,3 +451,149 @@ it.each(["shopify", "commerce"] as const)(
     }
   },
 );
+
+for (const host of ["shopify", "commerce"] as const) {
+  it.each([
+    "unoffered",
+    "disabled",
+    "changed",
+    "late",
+    "cancelled",
+    "unsubscribed",
+    "downgraded",
+    "changed-during-issue",
+    "downgraded-during-issue",
+    "cancelled-during-issue",
+  ] as const)(
+    `${host} honors the emailed disclosure without silently changing the award (%s)`,
+    async (scenario) => {
+      const db = await createTestDb();
+      let role;
+      try {
+        role = await reviewsAppPool(db.pool, 2);
+        const counter = createQueryCounter(role);
+        const {
+          clock,
+          mailProvider,
+          couponProvider,
+          core,
+          requests,
+          incentives,
+          incentiveAutomation,
+          billing,
+          handle,
+          id,
+          publicKey,
+          order,
+        } = await setup(host, counter);
+        const change = (enabled: boolean, rewardValue = 10) =>
+          incentives.upsertProgram(
+            id,
+            {
+              enabled,
+              rewardType: "percentage_off",
+              rewardValue,
+              codePrefix: "THANKS",
+              expiresInDays: 30,
+              requireMedia: false,
+              disclosureText: disclosure,
+            },
+            lead,
+          );
+        const offered = scenario !== "unoffered";
+        if (!offered) await change(false);
+        await requests.recordOrderCreated(id, order);
+        await requests.handleFulfillmentDelivered(id, order.orderId);
+        clock.advance(2 * DAY);
+        await requests.processDueJobs("invite");
+        const invitation = mailProvider.messages[0]!;
+        expect(invitation.text.includes(disclosure)).toBe(offered);
+        const path = /\/v1\/collect\/[^"?]+/.exec(invitation.html)![0];
+        const claims = JSON.parse(
+          Buffer.from(path.split("/").at(-1)!.split(".")[0]!, "base64url").toString("utf8"),
+        );
+        if (offered)
+          expect(claims.offer).toEqual({
+            kind: "coupon",
+            ref: expect.stringMatching(/^[a-zA-Z0-9_-]{43}$/),
+          });
+        else expect(claims.offer).toBeNull();
+        const form = async () => (await handle(new Request(origin + path))).json();
+        expect(await form()).toMatchObject({ incentiveDisclosure: offered ? disclosure : null });
+        if (!offered) await change(true);
+        if (scenario === "disabled") await change(false);
+        if (scenario === "changed") await change(true, 25);
+        if (scenario === "downgraded")
+          await billing.recordSubscriptionUpdate(id, { planTier: "free", status: "active" });
+        if (["unoffered", "changed", "disabled", "downgraded"].includes(scenario)) {
+          expect(await form()).toMatchObject({
+            incentiveDisclosure: null,
+            incentiveRequiresMedia: false,
+          });
+        }
+        const submit = await handle(
+          new Request(origin + path + "/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": randomUUID() },
+            body: JSON.stringify(products[0]),
+          }),
+        );
+        expect(submit.status).toBe(201);
+        const { reviewId, revision } = (await submit.json()) as {
+          reviewId: string;
+          revision: number;
+        };
+        await core.decide(id, reviewId, { action: "publish", revision }, lead, "approve");
+        const visible = async () =>
+          (await handle(new Request(origin + "/v1/" + publicKey + "/reviews/" + reviewId))).json();
+        async function checkDisclosure() {
+          const response = await visible();
+          expect(response).toMatchObject({ review: { incentiveDisclosed: offered } });
+          if (offered)
+            expect(response).toHaveProperty("review.incentiveDisclosure", "Incentivized review");
+          else expect(response).not.toHaveProperty("review.incentiveDisclosure");
+        }
+        await checkDisclosure();
+        if (scenario === "disabled" || scenario === "changed") await change(true);
+        if (scenario === "late") await change(true, 20);
+        const inFlight = scenario.endsWith("-during-issue");
+        if (inFlight) {
+          const send = couponProvider.createSingleUseCoupon;
+          couponProvider.createSingleUseCoupon = async (input) => {
+            const result = await send(input);
+            if (scenario === "changed-during-issue") await change(true, 30);
+            if (scenario === "cancelled-during-issue")
+              await requests.handleOrderCancelled(id, order.orderId);
+            if (scenario === "downgraded-during-issue")
+              await billing.recordSubscriptionUpdate(id, { planTier: "free", status: "active" });
+            return result;
+          };
+        }
+        if (scenario === "cancelled") await requests.handleOrderCancelled(id, order.orderId);
+        if (scenario === "unsubscribed")
+          await requests.sender.recordSuppression({
+            workspaceId: id,
+            email: order.email,
+            reason: "unsubscribe",
+            source: "test",
+            occurredAt: clock.now().toISOString(),
+          });
+        await incentiveAutomation.processDueJobs("due");
+        await incentiveAutomation.enqueue(id, reviewId, "submitted");
+        await incentiveAutomation.processDueJobs("repeat");
+        expect(couponProvider.issued).toHaveLength(scenario === "unsubscribed" || inFlight ? 1 : 0);
+        if (["changed", "unoffered", "disabled", "late", "cancelled"].includes(scenario)) {
+          expect(await incentives.issueForReview(id, reviewId)).toEqual({
+            issued: false,
+            reason: scenario === "cancelled" ? "order_inactive" : "offer_changed",
+          });
+        }
+        expect(mailProvider.messages).toHaveLength(1);
+        await checkDisclosure();
+      } finally {
+        await role?.end();
+        await db.drop();
+      }
+    },
+  );
+}

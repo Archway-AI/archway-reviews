@@ -18,7 +18,11 @@ import {
   type EmailAccentColor,
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
-import type { IncentiveProgram } from "../domain/incentives.ts";
+import {
+  invitationOffer,
+  type IncentiveProgram,
+  type InvitationOffer,
+} from "../domain/incentives.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { Locale } from "../domain/locales.ts";
 import {
@@ -64,8 +68,11 @@ const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 function offeredProgram(
   program: IncentiveProgram | null,
   entitlements: TenantEntitlements | undefined,
+  promised: InvitationOffer | null | undefined,
 ) {
-  return program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
+  if (!program?.enabled || !allowsCapability(entitlements, "incentiveCoupons")) return null;
+  if (promised !== undefined && promised?.ref !== invitationOffer(program).ref) return null;
+  return program;
 }
 
 export interface CollectionFormItem {
@@ -584,7 +591,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       }
       // Outside the transaction: the resolver may take its own pool connection.
       const entitlements = await getEntitlements?.(tenantId);
-      const incentive = offeredProgram(program, entitlements);
+      const incentive = offeredProgram(program, entitlements, claims.offer);
       const template = resolveEmailTemplate(policy.emailTemplate);
       const view = {
         orderId: order.orderId,
@@ -786,7 +793,10 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const entitlements = context.program?.enabled
           ? await getEntitlements?.(claims.tenantId)
           : undefined;
-        const offer = offeredProgram(context.program, entitlements);
+        const offer = offeredProgram(context.program, entitlements, claims.offer);
+        // What the shopper saw and what can still be awarded are separate facts.
+        const original =
+          claims.offer === undefined ? (offer ? invitationOffer(offer) : null) : claims.offer;
         const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
         const sub = await core
           .submitReview(
@@ -812,14 +822,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 lineItemId: context.matchedItem.lineItemId,
               },
               ...(input.language ? { language: input.language } : {}),
-              ...(offer
-                ? {
-                    incentive: {
-                      kind: offer.rewardType === "loyalty_points" ? "points" : "coupon",
-                      disclosed: true,
-                    },
-                  }
-                : {}),
+              incentive: {
+                kind: original?.kind ?? "none",
+                disclosed: original !== null,
+                ...(claims.offer ? { offerRef: claims.offer.ref } : {}),
+                ...(claims.offer !== undefined && !offer ? { awardBlocked: true } : {}),
+              },
               source: "request_email",
               collectionMethod: "post_fulfillment",
               verification: {

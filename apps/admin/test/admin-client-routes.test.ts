@@ -2526,6 +2526,14 @@ describe("R12 P2-05/06/07 strict list issuance, config/profile, and domain enum 
     expect(await failure(run, 200, body)).toMatchObject(invalid);
   });
 
+  it.each(["offer_changed", "order_inactive"])(
+    "reports the incentive refusal %s",
+    async (reason) => {
+      const result = { issued: false, reason };
+      expect(await harness(200, result).client.issueIncentive("r1")).toEqual(result);
+    },
+  );
+
   it("still accepts pending state on issueIncentive and canonical values everywhere else", async () => {
     const issued = await harness(200, {
       issued: true,

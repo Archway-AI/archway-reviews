@@ -1957,6 +1957,7 @@ export function composeReviewsApp(
   };
   const incentiveAutomation = createIncentiveAutomation({
     pool,
+    getEntitlements,
     clock,
     keyring,
     senderHmacSecret,

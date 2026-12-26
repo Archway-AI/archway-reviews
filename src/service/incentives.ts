@@ -10,6 +10,7 @@ import { couponEmail } from "../domain/incentive-program.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
+  invitationOffer,
   validateIncentiveProgramInput,
   type IncentiveIssuance,
   type IncentiveProgram,
@@ -434,6 +435,14 @@ export function createIncentiveService(deps: {
     );
     return { issued: true, alreadyIssued: false, issuance };
   }
+  async function requireAwardAccess(tenantId: string) {
+    if (getEntitlements && !hasCapability(await getEntitlements(tenantId), "incentiveCoupons")) {
+      throw new ReviewError("actor_not_allowed", {
+        reason: "plan_entitlement_required",
+        capability: "incentiveCoupons",
+      });
+    }
+  }
   async function notifyIssued(tenantId: string, issuance: IncentiveIssuance): Promise<void> {
     if (!onCouponIssued) return;
     await Promise.resolve(
@@ -513,16 +522,8 @@ export function createIncentiveService(deps: {
     },
     async issueForReview(tenantId: string, reviewId: string): Promise<IssuedCouponResult> {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
-      if (getEntitlements) {
-        const entitlements = await getEntitlements(tenantId);
-        if (!hasCapability(entitlements, "incentiveCoupons")) {
-          throw new ReviewError("actor_not_allowed", {
-            reason: "plan_entitlement_required",
-            capability: "incentiveCoupons",
-          });
-        }
-      }
       return serialized(`${tenantId}\0${reviewId}`, async () => {
+        await requireAwardAccess(tenantId);
         // Step 1: Durably reserve the intended coupon code before calling the external provider so
         // crashes or timeouts can retry against the exact same reservation without minting duplicates.
         const prep = await withTenantTransaction<
@@ -563,21 +564,29 @@ export function createIncentiveService(deps: {
                 result: { issued: true, alreadyIssued: true, issuance: existing },
               };
             }
-            // Existing `pending` reservation: retry remote creation with the SAME reserved code.
-            if (existing.couponCode) {
-              return {
-                done: false,
-                reservation: {
-                  couponCode: existing.couponCode,
-                  rewardType: existing.rewardType,
-                  rewardValue: existing.rewardValue,
-                  currencyCode: existing.currencyCode,
-                  minOrderCents: program.minOrderCents,
-                  startsAt: existing.issuedAt,
-                  expiresAt: existing.expiresAt,
-                },
-              };
-            }
+          }
+          if (
+            review.awardBlocked ||
+            (review.offerRef !== null && review.offerRef !== invitationOffer(program).ref)
+          ) {
+            return { done: true, result: { issued: false, reason: "offer_changed" } };
+          }
+          if (!review.orderActive)
+            return { done: true, result: { issued: false, reason: "order_inactive" } };
+          // Existing `pending` reservation: retry remote creation with the SAME reserved code.
+          if (existing?.couponCode) {
+            return {
+              done: false,
+              reservation: {
+                couponCode: existing.couponCode,
+                rewardType: existing.rewardType,
+                rewardValue: existing.rewardValue,
+                currencyCode: existing.currencyCode,
+                minOrderCents: program.minOrderCents,
+                startsAt: existing.issuedAt,
+                expiresAt: existing.expiresAt,
+              },
+            };
           }
           if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
             return { done: true, result: { issued: false, reason: "media_required" } };
@@ -622,6 +631,8 @@ export function createIncentiveService(deps: {
           return prep.result;
         }
 
+        // A reservation can wait behind other work. Recheck billing before the provider call.
+        await requireAwardAccess(tenantId);
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
         const { externalDiscountId } = await provider.createSingleUseCoupon({
           tenantId,
@@ -757,6 +768,7 @@ export interface IncentiveAutomationDeps {
   readonly keyring: Keyring;
   readonly senderHmacSecret: string;
   readonly incentives: Pick<IncentiveService, "issueForReview">;
+  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   /**
    * The tenant-guarded sender (suppression, shadow fence, `senderAdapter` check). Without one,
    * coupons are still issued and stay visible to the merchant, but no email goes out.
@@ -846,16 +858,18 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         currencyCode: string | null;
         expiresAt: Date;
         emailedAt: Date | null;
-        minOrderCents: number | null;
+        offerRef: string | null;
         orderId: string | null;
+        authorCustomerId: string | null;
+        authorEmailHmac: string | null;
       }>(
         `select i.id as "issuanceId", i.coupon_code as "couponCode", i.reward_type as "rewardType",
            i.reward_value as "rewardValue", i.currency_code as "currencyCode",
            i.expires_at as "expiresAt", i.emailed_at as "emailedAt",
-           p.min_order_cents as "minOrderCents", r.order_id as "orderId"
+           r.incentive ->> 'offerRef' as "offerRef", r.order_id as "orderId",
+           r.author_customer_id as "authorCustomerId", r.author_email_hmac as "authorEmailHmac"
          from incentive_issuance i
          join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
-         left join incentive_program p on p.tenant_id = i.tenant_id
          where i.tenant_id = $1 and i.review_id = $2 and i.state = 'issued'
            and r.state <> 'erased'`,
         [tenantId, reviewId],
@@ -868,8 +882,22 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       const order = issuance.orderId
         ? await readRequestOrder(db, tenantId, issuance.orderId)
         : undefined;
-      if (!order || order.revokedAt || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+      if (
+        !order ||
+        order.revokedAt ||
+        order.cancelledAt ||
+        order.isTestOrder ||
+        !order.recipientEmailEnc ||
+        !order.recipientEmailEncKeyId
+      ) {
         return { reason: "no_recipient" } as const;
+      }
+      const program = await store.getProgram(db, tenantId);
+      if (
+        issuance.offerRef !== null &&
+        (!program?.enabled || invitationOffer(program).ref !== issuance.offerRef)
+      ) {
+        return { reason: "offer_changed" } as const;
       }
       const toEmail = decryptTenantText(
         keyring,
@@ -886,6 +914,14 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
           ...emailHmacsForAllKeys(keyring, tenantId, toEmail).map((entry) => entry.hmac),
         ]),
       ];
+      if (
+        issuance.offerRef !== null &&
+        (order.customerId !== issuance.authorCustomerId ||
+          !issuance.authorEmailHmac ||
+          !allKeyHmacs.includes(issuance.authorEmailHmac))
+      ) {
+        return { reason: "no_recipient" } as const;
+      }
       if (await isSuppressedInDb(db, tenantId, allKeyHmacs, order.customerId, senderHash)) {
         return { reason: "suppressed" } as const;
       }
@@ -893,7 +929,15 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         (await activeRequestPolicy(db, tenantId))?.config ??
         (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
         DEFAULT_REQUEST_POLICY;
-      return { issuance: { ...issuance, couponCode: issuance.couponCode }, toEmail, policy };
+      return {
+        issuance: {
+          ...issuance,
+          couponCode: issuance.couponCode,
+          minOrderCents: program?.minOrderCents ?? null,
+        },
+        toEmail,
+        policy,
+      };
     });
     if ("reason" in prepared) {
       return prepared.reason === "already_emailed"
@@ -901,6 +945,12 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         : { emailed: false, reason: prepared.reason };
     }
     if (!sender) return { emailed: false, reason: "no_mail_provider" };
+    if (
+      deps.getEntitlements &&
+      !hasCapability(await deps.getEntitlements(tenantId), "incentiveCoupons")
+    ) {
+      return { emailed: false, reason: "plan_entitlement_required" };
+    }
 
     const { issuance, toEmail, policy } = prepared;
     const storeName = policy.senderName ?? "our store";

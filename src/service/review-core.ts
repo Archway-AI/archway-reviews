@@ -304,6 +304,8 @@ export interface SubmitReviewInput {
   readonly incentive?: {
     readonly kind: "none" | "coupon" | "points" | "product" | "free_product";
     readonly disclosed: boolean;
+    readonly offerRef?: string;
+    readonly awardBlocked?: true;
   };
 }
 

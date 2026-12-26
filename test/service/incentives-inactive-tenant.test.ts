@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import {
   createIncentiveAutomation,
@@ -117,6 +118,30 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     };
     return { id, reviewId, email, requests, incentives, capture, issuance };
   }
+
+  it("rechecks entitlement after reservation and reuses the same coupon on recovery", async () => {
+    const provider = createMemoryCouponProvider();
+    const t = await shop(provider);
+    let restored = false;
+    const service = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: provider,
+      getEntitlements: async () => {
+        const lost = !restored && (await t.issuance())?.state === "pending";
+        return resolveEntitlements({ planTier: "growth", status: lost ? "cancelled" : "active" });
+      },
+    });
+    const attempt = () => service.issueForReview(t.id, t.reviewId);
+    await expect(attempt()).rejects.toMatchObject({ code: "actor_not_allowed" });
+    const reserved = await t.issuance();
+    expect(reserved).toMatchObject({ state: "pending", couponCode: expect.any(String) });
+    expect(provider.issued).toHaveLength(0);
+    restored = true;
+    expect(await attempt()).toMatchObject({ issued: true, alreadyIssued: false });
+    expect(await attempt()).toMatchObject({ issued: true, alreadyIssued: true });
+    expect(provider.issued.map((item) => item.code)).toEqual([reserved!.couponCode]);
+  });
 
   describe("issueForReview step 3", () => {
     it.each([
