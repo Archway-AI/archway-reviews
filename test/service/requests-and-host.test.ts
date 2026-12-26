@@ -443,7 +443,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   });
   afterEach(() => w.close());
 
-  async function enableRequests(tenantId: string, consentMode = "subscribed_only") {
+  async function enableRequests(tenantId: string, consentMode = "subscribed_only", sms = false) {
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -459,6 +459,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         senderDomain: "mail.test-store.example.com",
         postalAddress: "100 Main St, Austin, TX 78701",
         senderAdapter: "capture",
+        ...(sms ? { sms: { enabled: true } } : {}),
       },
     };
     const plan = await w.core.planProfile(tenantId, proposal);
@@ -1607,6 +1608,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   it("drops SMS consent and the stored phone on every order of a customer who withdraws SMS consent", async () => {
     const shop = "sms-consent.myshopify.com";
     const { id: tenantId } = await w.tenant(shop);
+    await enableRequests(tenantId, "subscribed_only", true);
     const requests = hardeningRequests(new CaptureMailProvider());
     const bridge = bridgeFor(shop, requests);
     const customerId = "706405506930370";
