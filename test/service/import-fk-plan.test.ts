@@ -4,7 +4,9 @@ import type { Clock } from "../../src/domain/deadline.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
 function importService(pool: pg.Pool, clock: Clock) {
@@ -19,15 +21,31 @@ function importService(pool: pg.Pool, clock: Clock) {
   });
 }
 
-it.skipIf(!!process.env.TEST_DATABASE_URL)(
-  "keeps foreign key checks bounded as a new tenant grows before ANALYZE",
-  async () => {
+it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating"] as const)(
+  "bounds parent visits before ANALYZE on %s connections",
+  async (mode) => {
     const w = await createWorld();
-    const pool = await reviewsAppPool(w.pool, 1);
+    const pools = [await reviewsAppPool(w.pool, 1)];
     try {
+      if (mode === "alternating") {
+        pools.push(await reviewsAppPool(w.pool, 1));
+        const earlier = await w.tenant();
+        await seedDecidedReviews(w.pool, earlier.id, w.clock.now(), 16);
+        // Both backends have checked this foreign key before the import grows the table.
+        for (const pool of pools) {
+          await withTenantTransaction(pool, earlier.id, async (db) => {
+            const warm = await db.query(
+              `insert into outbox (tenant_id,review_id,kind,product_id,cause,payload,created_at)
+               select tenant_id,id,'sync_rating',product_id,'publish','{}',submitted_at
+               from review where tenant_id=$1`,
+              [earlier.id],
+            );
+            expect(warm.rowCount).toBe(16);
+          });
+        }
+      }
       const { id } = await w.tenant();
-      const service = importService(pool, w.clock);
-      const count = 1500;
+      const count = mode === "alternating" ? 2000 : 1500;
       const csv = [
         "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Reviewer Display Name,Published",
         ...Array.from(
@@ -37,7 +55,10 @@ it.skipIf(!!process.env.TEST_DATABASE_URL)(
       ].join("\n");
 
       const visits: number[] = [];
-      pool.on("connect", (client) => {
+      const backends: number[] = [];
+      for (const pool of pools) {
+        const client = await pool.connect();
+        const pid = (await client.query("select pg_backend_pid() as pid")).rows[0].pid;
         const query = client.query.bind(client);
         // Count both sequential and index visits on the parent within the same transaction.
         async function reviewVisits() {
@@ -49,12 +70,20 @@ it.skipIf(!!process.env.TEST_DATABASE_URL)(
         }
         client.query = (async (sql: string, params?: unknown[]) => {
           if (!/insert into outbox\s*\(/i.test(sql)) return query(sql, params);
+          backends.push(pid);
           const before = await reviewVisits();
           const result = await query(sql, params);
           visits.push((await reviewVisits()) - before);
           return result;
         }) as typeof client.query;
-      });
+        client.release();
+      }
+      const service = importService(
+        {
+          connect: () => pools[visits.length % pools.length]!.connect(),
+        } as pg.Pool,
+        w.clock,
+      );
 
       const start = performance.now();
       const result = await service.importCsvStream(id, {
@@ -70,17 +99,20 @@ it.skipIf(!!process.env.TEST_DATABASE_URL)(
         [id],
       );
       expect(jobs.rows).toEqual([{ reviews: count, jobs: count * 4 }]);
-      const db = await pool.connect();
-      try {
-        expect((await db.query("show plan_cache_mode")).rows).toEqual([
-          { plan_cache_mode: "auto" },
-        ]);
-      } finally {
-        db.release();
+      for (const pool of pools) {
+        const db = await pool.connect();
+        try {
+          expect((await db.query("show plan_cache_mode")).rows).toEqual([
+            { plan_cache_mode: "auto" },
+          ]);
+        } finally {
+          db.release();
+        }
       }
       if (process.env.REVIEWS_COLD_WRITE_PROFILE === "1")
-        console.info(JSON.stringify({ count, elapsedMs, visits }));
-      expect(visits).toHaveLength(3);
+        console.info(JSON.stringify({ mode, count, elapsedMs, visits, backends }));
+      expect(visits).toHaveLength(count / 500);
+      expect(new Set(backends).size).toBe(pools.length);
       // The first slice can scan its own 500 parents. Later slices should take
       // at most a handful of parent visits per job, regardless of tenant size.
       for (const n of visits.slice(1)) {
@@ -88,7 +120,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL)(
         expect(n).toBeLessThan(20 * 2000);
       }
     } finally {
-      await pool.end();
+      for (const pool of pools) await pool.end();
       await w.close();
     }
   },
