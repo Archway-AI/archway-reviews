@@ -2317,6 +2317,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from reply_templates where tenant_id = $1", [tenantId]);
         await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);
         await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);
+        await db.query("delete from import_reply_restriction where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(
           "delete from product_rating_summary where tenant_id = $1 and published_count = 0",

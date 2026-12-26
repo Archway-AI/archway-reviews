@@ -67,7 +67,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
   });
 
-  it("applies every migration from 0001 through 0055, in order, on an empty database", async () => {
+  it("applies every migration from 0001 through 0056, in order, on an empty database", async () => {
     const { rows } = await pool.query<{ version: number }>(
       "select current_setting('server_version_num')::int as version",
     );
@@ -78,9 +78,9 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       .toSorted();
     expect(applied).toEqual(files);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
-    for (let n = 1; n <= 55; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
+    for (let n = 1; n <= 56; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
     expect(applied).toContain("0051_collection_command.sql");
-    expect(applied.at(-1)).toBe("0055_restrict_historical_answers.sql");
+    expect(applied.at(-1)).toBe("0056_import_reply_restrictions.sql");
     // Running it again finds nothing left to apply.
     expect((await migrate(pool)).applied).toEqual([]);
   });

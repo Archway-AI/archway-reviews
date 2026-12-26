@@ -82,24 +82,47 @@ reply from another row in the same slice. It never emails the reply or
 replaces an operator edit. A rejected row cannot create a review, a reference
 or a reply.
 
-If the rejected copy comes first, the importer keeps a digest of the
-restriction for the rest of that stream. A matching public copy cannot
-release the reply in a later transaction, even when adding a first reply
-to an existing review. If the valid row links a new source reference to
-an existing review, the same restriction applies to a matching untouched
-reply even if the valid row has no reply text. The importer checks the
-original stored reply under lock and schedules a refresh on withdrawal.
+With [migration 0056](../migrations/0056_import_reply_restrictions.sql),
+a rejected copy can restrict a reply in another part or later upload.
+The server stores two 32-byte fingerprints per distinct restriction. One
+binds the tenant, source and source ID. The second binds that fingerprint
+to the mapped product, optional variant and trimmed reply. This table
+contains no source IDs, author fields or reply text. Treat these fingerprints
+as sensitive pseudonymous data. A repeated restriction has no additional
+effect. An unchanged copy marked public cannot undo it.
 
-The importer allows up to 150,000 distinct restrictions
-per stream instead of forgetting earlier permissions. The failed transaction
-rolls back. Check earlier committed slices and correct the source before
-replaying the full stream.
+An import can link another source reference to an existing review. The
+importer checks both the prior and incoming references under the review
+lock, including a new reference with an empty reply. It schedules a refresh
+if it withdraws an existing public reply. A failed transaction rolls back
+the restriction with its other changes. Earlier committed slices keep their
+restrictions. Stop at the limit of 150,000 distinct restrictions per stream,
+inspect the source and reconcile all committed slices before retrying.
 
-A future transaction cannot reverse past exposure. Keep the storefront and
-downstream writers paused throughout reconciliation. Resolve contradictory
-permissions across separate parts and exports before importing. Restrictions
-without a matching reference expire when the stream ends. An erased review
-cannot supply a match.
+The server preview reports an incoming private flag and checks persisted
+restrictions against the matching group of up to 500 rows. Treat it as a
+forecast. Uncommitted aliases from other groups and later uploads can change
+the result. The importer rechecks after taking the store and erasure locks.
+Keep storefront and downstream writers paused through reconciliation. A
+future transaction cannot reverse past exposure. Check mismatched identifiers,
+other rejection reasons and changed text separately.
+
+### Upgrade and recovery
+
+Pause imports and erasure workers. Apply 0056 in order with the migration
+owner, reapply [runtime grants](../scripts/grant-app-role.sql), then update
+all readers and writers together. The runtime role cannot update permissions.
+It can remove them only for a tombstoned source reference or during shop
+redaction. Review erasure clears linked fingerprints before removing external
+references. Unlinked restrictions remain until a later match and erasure or
+shop redaction. Obtain retention approval before using merchant files.
+
+Earlier rejected rows left no durable record of their restrictions. The
+migration cannot reconstruct them. Reconcile the original exports under the
+pilot runbook. A completed file hash still refuses duplicate imports. Keep
+the table intact on rollback and leave imports and erasure paused until the
+running version reads and clears these restrictions. Reconcile public copies
+and outstanding refresh jobs before resuming storefront writes.
 
 ## Repeat the local measurements
 
@@ -107,6 +130,7 @@ cannot supply a match.
 unset TEST_DATABASE_URL
 REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts test/domain/vendor-overlap.test.ts
 pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts test/service/review-workspace.test.ts
+REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/import-reply-permissions.test.ts
 REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/large-migration.test.ts -t 'stream limit'
 ```
 

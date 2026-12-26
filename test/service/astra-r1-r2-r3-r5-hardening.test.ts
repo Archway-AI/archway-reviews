@@ -12094,6 +12094,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         expect(applied[0]).toBe("0041_w2a_review_translations.sql");
         expect(applied).toEqual(files.slice(pre0041.length));
         expect(applied).toContain("0055_restrict_historical_answers.sql");
+        expect(applied).toContain("0056_import_reply_restrictions.sql");
 
         // Verify normalized values AND that updating every seeded row passes the CHECK constraint.
         await withTenantTransaction(tempPool, tenantId, async (db) => {

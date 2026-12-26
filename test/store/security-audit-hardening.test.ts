@@ -34,6 +34,7 @@ const NO_UPDATE = [
   "config_apply_receipt",
   "email_opt_out_inbox",
   "erasure_tombstone",
+  "import_reply_restriction",
   "publish_policy",
   "reply_command",
   "request_policy",

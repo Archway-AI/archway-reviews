@@ -1,3 +1,4 @@
+import { restrictedReplies, saveReplyRestrictions } from "../store/import-reply-restrictions.ts";
 import { confirmImportPurchases } from "../store/import-evidence.ts";
 import { hasImportDisclosure, importRowConflict } from "../domain/csv-vendors.ts";
 import { detectLanguage } from "../domain/locales.ts";
@@ -469,58 +470,14 @@ function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): Ma
   return { row: { ...row, replyBody }, resolvedProductId, keyCandidates: [] };
 }
 
-function restrictionScope(
-  row: NormalizedImportRow,
-  resolvedProductId: string | null,
-  variantId: string | null,
-) {
-  return sha256Hex(JSON.stringify([row.source, row.sourceId, resolvedProductId, variantId]));
-}
-
-// Until a reference is matched there is no review to lock. Keep only digests
-// for this stream and attach them once, after validating the reference.
-function streamReplyRestrictions() {
-  const pending = new Map<string, Set<string>>();
-  const attached = new Map<string, Set<string>>();
-  const seen = new Set<string>();
+function replyCandidate(prep: MatchInput, match: MatchedReview) {
   return {
-    remember(veto: MatchInput) {
-      if (!veto.row.replyBody) return;
-      const scope = restrictionScope(veto.row, veto.resolvedProductId, veto.row.variantId ?? null);
-      const digest = sha256Hex(veto.row.replyBody);
-      const key = scope + digest;
-      if (seen.has(key)) return;
-      if (seen.size >= MAX_STREAM_REPLY_RESTRICTIONS)
-        throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
-      seen.add(key);
-      const bodies = pending.get(scope) ?? new Set<string>();
-      bodies.add(digest);
-      pending.set(scope, bodies);
-    },
-    attach(prep: MatchInput, match: MatchedReview, withdrawals?: Map<string, Set<string>>) {
-      if (!pending.size || !prep.row.sourceId) return;
-      for (const variant of match.variantId ? [null, match.variantId] : [null]) {
-        const scope = restrictionScope(prep.row, match.productId, variant);
-        const bodies = pending.get(scope);
-        if (!bodies) continue;
-        pending.delete(scope);
-        const restricted = attached.get(match.id) ?? new Set<string>();
-        const updates = withdrawals?.get(match.id) ?? new Set<string>();
-        for (const digest of bodies) {
-          restricted.add(digest);
-          updates.add(digest);
-        }
-        attached.set(match.id, restricted);
-        withdrawals?.set(match.id, updates);
-      }
-    },
-    canShow(reviewId: string, row: NormalizedImportRow) {
-      return Boolean(
-        row.replyIsPublic &&
-        row.replyBody &&
-        !attached.get(reviewId)?.has(sha256Hex(row.replyBody)),
-      );
-    },
+    id: match.id,
+    source: prep.row.source,
+    sourceId: prep.row.sourceId,
+    productId: match.productId,
+    variantId: match.variantId,
+    digest: prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
   };
 }
 
@@ -733,7 +690,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const publishedTargetState: PublicationState = pubStep.to;
     const pendingTargetState: PublicationState = pendStep.to;
 
-    const streamRestrictions = streamReplyRestrictions();
+    const seenRestrictions = new Set<string>();
 
     async function processSlice(slice: readonly NormalizedImportRow[]): Promise<void> {
       const prepared: PreparedRow[] = [];
@@ -866,14 +823,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           ({ row }) => !hits.refs.has(`${row.source}\0${row.sourceId}`),
         );
         if (live.length === 0 && !activeVetoes.length) return;
-        for (const veto of activeVetoes) streamRestrictions.remember(veto);
 
         const { existingByRef, existingByKey } = await loadImportMatches(
           db,
           tenantId,
           activeVetoes.length ? [...live, ...activeVetoes] : live,
         );
-        const privateBodies = new Map<string, Set<string>>();
+        const candidates: ReturnType<typeof replyCandidate>[] = [];
         const newPlans: NewRowPlan[] = [];
         const merges: { readonly prep: PreparedRow; matched: MatchedReview }[] = [];
 
@@ -896,7 +852,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, matched);
             }
             names.push(...namedProducts(item));
-            streamRestrictions.attach(item, matched, privateBodies);
             merges.push({ prep: item, matched });
             continue;
           }
@@ -933,7 +888,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (item.row.sourceId) {
             existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, newMatch);
           }
-          streamRestrictions.attach(item, newMatch);
+          if (hits.hasReplyRestrictions || activeVetoes.length)
+            candidates.push(replyCandidate(item, newMatch));
           existingByKey.set(item.importKey, newMatch);
         }
 
@@ -943,16 +899,32 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const replyMatches: { prep: MatchInput; matched: MatchedReview }[] = activeVetoes.length
           ? [...merges]
           : merges;
+        const restrictionsToSave = [];
         for (const prep of activeVetoes) {
           const match = existingByRef.get(`${prep.row.source}\0${prep.row.sourceId}`);
           if (
             match &&
-            match.state !== "erased" &&
-            match.productId === prep.resolvedProductId &&
-            (!prep.row.variantId || prep.row.variantId === match.variantId)
-          ) {
-            streamRestrictions.attach(prep, match, privateBodies);
-            replyMatches.push({ prep, matched: match });
+            (match.state === "erased" ||
+              match.productId !== prep.resolvedProductId ||
+              (prep.row.variantId && prep.row.variantId !== match.variantId))
+          )
+            continue;
+          if (match) replyMatches.push({ prep, matched: match });
+          const { source, sourceId, replyBody, variantId } = prep.row;
+          if (!sourceId || !replyBody) continue;
+          const restriction = {
+            source,
+            sourceId,
+            productId: prep.resolvedProductId,
+            variantId: variantId ?? null,
+            digest: sha256Hex(replyBody),
+          };
+          const key = sha256Hex(JSON.stringify(restriction));
+          if (!seenRestrictions.has(key)) {
+            if (seenRestrictions.size >= MAX_STREAM_REPLY_RESTRICTIONS)
+              throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
+            seenRestrictions.add(key);
+            restrictionsToSave.push(restriction);
           }
         }
         // Before the store's rating count, in the order in which a decision locks the two.
@@ -973,6 +945,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (state) merge.matched = { ...merge.matched, state };
           }
         }
+
+        await saveReplyRestrictions(db, tenantId, restrictionsToSave);
+        if (hits.hasReplyRestrictions || restrictionsToSave.length) {
+          for (const { prep, matched } of replyMatches)
+            candidates.push(replyCandidate(prep, matched));
+        }
+        const privateBodies = await restrictedReplies(db, tenantId, candidates);
+        const canShow = (id: string, row: NormalizedImportRow) =>
+          Boolean(
+            row.replyIsPublic &&
+            row.replyBody &&
+            !privateBodies.get(id)?.has(sha256Hex(row.replyBody)),
+          );
 
         if (newPlans.length > 0) {
           if (!verifyOrderMatch) {
@@ -1154,9 +1139,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [
                 tenantId,
                 withReply.map((p) => p.reviewId),
-                withReply.map(({ prep, reviewId }) =>
-                  streamRestrictions.canShow(reviewId, prep.row),
-                ),
+                withReply.map(({ prep, reviewId }) => canShow(reviewId, prep.row)),
                 withReply.map((p) => p.prep.row.replyBody),
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
@@ -1439,9 +1422,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               const { row } = prep;
               if (row.replyBody && !hasReplySet.has(matched.id)) {
                 hasReplySet.add(matched.id);
-                const shownOnSite =
-                  streamRestrictions.canShow(matched.id, row) &&
-                  !privateBodies.get(matched.id)?.has(sha256Hex(row.replyBody));
+                const shownOnSite = canShow(matched.id, row);
                 repliesToInsert.push({
                   reviewId: matched.id,
                   shownOnSite,
@@ -1713,6 +1694,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ),
           });
           await loadImportMatches(db, tenantId, items, refs, keys);
+          const candidates: Array<ReturnType<typeof replyCandidate> & { index: number }> = [];
           for (const { item, index } of ready) {
             const { row } = item;
             const ref = row.sourceId ? row.source + "\0" + row.sourceId : null;
@@ -1742,19 +1724,29 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
               };
               if (ref && !conflict) refs.set(ref, match);
+              if (!conflict && erased.hasReplyRestrictions)
+                candidates.push({ ...replyCandidate(item, match), index });
             } else {
               rows[index] = {
                 ...base,
                 action: row.sourceStatus === "published" ? "create" : "hold",
               };
               const planned = {
-                id: String(index),
+                id: randomUUID(),
                 variantId: row.variantId ?? null,
                 productId: item.resolvedProductId,
                 state: row.sourceStatus,
               };
               if (ref) refs.set(ref, planned);
               keys.set(item.importKey, planned);
+              if (erased.hasReplyRestrictions)
+                candidates.push({ ...replyCandidate(item, planned), index });
+            }
+          }
+          const blocked = await restrictedReplies(db, tenantId, candidates);
+          for (const candidate of candidates) {
+            if (candidate.digest && blocked.get(candidate.id)?.has(candidate.digest)) {
+              rows[candidate.index] = { ...rows[candidate.index]!, privateReply: true };
             }
           }
           await setImmediate();
