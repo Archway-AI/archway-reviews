@@ -229,7 +229,9 @@ describe("recovering decisions outside the loaded page", () => {
       getModerationItem.mockResolvedValue(missing);
       check();
       await settle();
-      expect(getModerationItem).toHaveBeenCalledExactlyOnceWith(missing.review.id);
+      expect(getModerationItem).toHaveBeenCalledExactlyOnceWith(missing.review.id, {
+        signal: expect.any(AbortSignal),
+      });
       expect(dialog()!.textContent).toContain(missing.review.pending.body);
       expect(dialog()!.textContent).not.toMatch(/stars?|rating/i);
       expect(bulkDecide).toHaveBeenCalledTimes(1);
@@ -247,12 +249,41 @@ describe("recovering decisions outside the loaded page", () => {
         ),
       );
       await settle();
-      expect(bulkDecide.mock.calls[1]![0]).toEqual({ ...first, items: [first.items[0]] });
+      expect(bulkDecide.mock.calls[1]![0]).toEqual({
+        ...first,
+        ...(action === "publish" ? { requireNoPendingMedia: true } : {}),
+        items: [first.items[0]],
+      });
       expect(view.container.textContent).toContain("2 unconfirmed");
       expect(view.container.textContent).toContain(
         action === "publish" ? "Retry publishing (2)" : "Retry rejecting (2)",
       );
       expect(view.container.querySelector("[data-check-decision]")).toBeNull();
+    },
+  );
+
+  it.each(["image", "video"] as const)(
+    "routes a pending %s to the full queue without publishing",
+    async (kind) => {
+      const { view, missing, getModerationItem, bulkDecide, check } = await interrupted(1);
+      const withMedia = {
+        ...missing,
+        review: {
+          ...missing.review,
+          media: [{ id: "late", kind, status: "pending" as const, width: null, height: null }],
+        },
+      };
+      getModerationItem.mockResolvedValue(withMedia);
+      check();
+      await settle();
+      expect(dialog()!.textContent).not.toContain("Retry publishing");
+      click(byText(dialog()!, "button", "Review attachments in queue"));
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(
+        view.container.querySelector("[data-highlighted=true] [data-media-id=late]"),
+      ).not.toBeNull();
+      expect(bulkDecide).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -280,20 +311,73 @@ describe("recovering decisions outside the loaded page", () => {
     },
   );
 
-  it("discards an in-flight read after closing without starting a second lookup", async () => {
+  it("routes a server refusal after a concurrent upload back to the queue", async () => {
+    const { view, missing, getModerationItem, bulkDecide, check } = await interrupted(1);
+    getModerationItem
+      .mockResolvedValueOnce(missing)
+      .mockResolvedValue({
+        ...missing,
+        review: {
+          ...missing.review,
+          media: [{ id: "late", kind: "video", status: "pending", width: null, height: null }],
+        },
+      });
+    check();
+    await settle();
+    bulkDecide.mockResolvedValueOnce({
+      succeeded: [],
+      failed: [{ reviewId: missing.review.id, code: "pending_media", message: "New attachment." }],
+    });
+    click(byText(dialog()!, "button", "Retry publishing this review"));
+    await settle();
+    click(byText(view.container, "button", "Review attachments in queue"));
+    await settle();
+    expect(
+      view.container.querySelector("[data-highlighted=true] [data-media-id=late]"),
+    ).not.toBeNull();
+    expect(bulkDecide).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels a stuck read and ignores its stale result after reopening", async () => {
     const { view, missing, getModerationItem, bulkDecide, check } = await interrupted(1);
     const gate = deferred<ModerationItem>();
-    getModerationItem.mockReturnValue(gate.promise);
+    getModerationItem
+      .mockReturnValueOnce(gate.promise)
+      .mockResolvedValueOnce(withRevision(missing, 2));
     check();
+    const signal = getModerationItem.mock.calls[0]![1]!.signal!;
+    expect(signal.aborted).toBe(false);
     click(byText(dialog()!, "button", "Close"));
+    expect(signal.aborted).toBe(true);
     const button = view.container.querySelector<HTMLButtonElement>("[data-check-decision]")!;
-    expect(button.disabled).toBe(true);
+    expect(button.disabled).toBe(false);
+    check();
+    await settle();
     gate.resolve(missing);
     await settle();
-    expect(button.disabled).toBe(false);
-    expect(dialog()).toBeNull();
-    expect(getModerationItem).toHaveBeenCalledTimes(1);
+    expect(dialog()!.textContent).toContain("cannot retry");
+    expect(dialog()!.textContent).not.toContain("Retry publishing");
+    expect(getModerationItem).toHaveBeenCalledTimes(2);
     expect(bulkDecide).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the sample store's pending attachment private under the same precondition", async () => {
+    const store = createSampleReviewsAdminClient();
+    const item = (await store.getModerationQueue()).find((row) =>
+      row.review.media?.some((media) => media.status === "pending"),
+    )!;
+    const command = {
+      action: "publish" as const,
+      commandId: "guarded",
+      items: [{ reviewId: item.review.id, expectedRevision: item.review.pending.n }],
+    };
+    expect(await store.bulkDecide({ ...command, requireNoPendingMedia: true })).toMatchObject({
+      failed: [{ code: "pending_media" }],
+      succeeded: [],
+    });
+    const normal = await store.bulkDecide(command);
+    expect(normal.succeeded).toHaveLength(1);
+    expect(await store.bulkDecide({ ...command, requireNoPendingMedia: true })).toEqual(normal);
   });
 
   it("drops a delayed response if the item returns to the queue", async () => {

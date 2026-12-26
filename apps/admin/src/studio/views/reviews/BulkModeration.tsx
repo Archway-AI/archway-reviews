@@ -63,6 +63,7 @@ export async function submitBulk(
   intent: BulkIntent,
   targets: readonly BulkTarget[],
   previous?: BulkOutcome,
+  recovery?: "off_page",
 ): Promise<{ outcome: BulkOutcome; decided: ReadonlySet<string> }> {
   const commandId = previous?.commandId ?? crypto.randomUUID();
   const sent = new Map(targets.map((row) => [canonicalId(row.reviewId), row]));
@@ -70,6 +71,9 @@ export async function submitBulk(
   try {
     result = await client.bulkDecide({
       ...intent,
+      ...(recovery === "off_page" && intent.action === "publish"
+        ? { requireNoPendingMedia: true as const }
+        : {}),
       commandId,
       items: targets.map(({ reviewId, expectedRevision }) => ({ reviewId, expectedRevision })),
     });
@@ -184,6 +188,7 @@ export function BulkOutcomeNotice(props: {
   readonly disabled: boolean;
   readonly offPage: ReadonlySet<string>;
   readonly onCheck: (row: BulkTarget, trigger: HTMLButtonElement) => void;
+  readonly onAttachments: (reviewId: string) => void;
   readonly onRetry: () => void;
   readonly onUndo: (decisionId: string) => void;
   readonly onDismiss: () => void;
@@ -236,7 +241,17 @@ export function BulkOutcomeNotice(props: {
                       : "Could not confirm this decision."
                     : failure.message}
                 </span>
-                {props.offPage.has(failure.reviewId) ? (
+                {failure.code === "pending_media" ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={props.disabled}
+                    aria-label={`Review attachments in queue for ${failure.label}, ${failure.reviewId}`}
+                    onClick={() => props.onAttachments(failure.reviewId)}
+                  >
+                    Review attachments in queue
+                  </Button>
+                ) : props.offPage.has(failure.reviewId) ? (
                   <Button
                     data-check-decision=""
                     size="sm"

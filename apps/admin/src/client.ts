@@ -297,6 +297,8 @@ export type AdminBulkDecideInput =
   | {
       readonly action: "publish";
       readonly commandId: string;
+      /** Single-item recovery cannot approve attachments outside the loaded queue. */
+      readonly requireNoPendingMedia?: true;
       readonly items: readonly AdminBulkDecideItem[];
     }
   | {
@@ -807,7 +809,10 @@ export class ReviewsAdminApiError extends Error {
 
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
-  getModerationItem(reviewId: string): Promise<ModerationItem>;
+  getModerationItem(
+    reviewId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ModerationItem>;
   bulkReviewFollowUp(
     filters: Omit<AdminDecidedReviewListOptions, "limit" | "offset">,
     cmd: BulkFollowUpRequest,
@@ -2513,11 +2518,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     path: string,
     valid: Shape,
     body?: unknown,
-    options: { readonly allowNoContent?: boolean; readonly byteLimit?: number } = {},
+    options: {
+      readonly allowNoContent?: boolean;
+      readonly byteLimit?: number;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
     const headers: Record<string, string> = { accept: "application/json", ...extra };
     const init: RequestInit = { method, headers, redirect: "error" };
+    if (options.signal) init.signal = options.signal;
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -2609,13 +2619,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       );
       return res.alerts;
     },
-    getModerationItem: async (reviewId) =>
+    getModerationItem: async (reviewId, options) =>
       sameReview(
         reviewId,
         await call<ModerationItem>(
           "GET",
           `/v1/admin/moderation/items/${seg(reviewId)}`,
           isModerationItem,
+          undefined,
+          options,
         ),
         (item) => [item.review.id],
       ),

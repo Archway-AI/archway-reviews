@@ -2046,7 +2046,11 @@ function applyCommand(
 function decideReview(
   ctx: Ctx,
   reviewId: string,
-  input: { readonly decision: unknown; readonly commandId: string },
+  input: {
+    readonly decision: unknown;
+    readonly commandId: string;
+    readonly requireNoPendingMedia?: true;
+  },
 ): DecisionRecord {
   const { commandId } = input;
   if (typeof commandId !== "string" || commandId.trim() === "") fail(400, "invalid_command_id");
@@ -2063,6 +2067,8 @@ function decideReview(
     return out(prior.record);
   }
   const review = requireReview(ctx.state, reviewId);
+  if (input.requireNoPendingMedia && review.media.some((item) => item.status === "pending"))
+    fail(409, "pending_media");
   const record = applyCommand(ctx, review, parsed.value, commandId);
   ctx.state.commands.set(commandId, { fingerprint, record });
   return out(record);
@@ -2070,6 +2076,7 @@ function decideReview(
 
 const MAX_BULK_ITEMS = 50;
 const BULK_FAILURE_COPY: Readonly<Record<string, string>> = {
+  pending_media: "Review the pending attachments in the queue before publishing.",
   not_found: "The review was not found.",
   stale_revision: "The review changed after it was read. Read it again before deciding.",
   illegal_transition: "The review is not in a state this action applies to.",
@@ -2094,6 +2101,11 @@ function bulkFlagId(
 }
 
 function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResult {
+  if (
+    "requireNoPendingMedia" in input &&
+    (input.action !== "publish" || input.requireNoPendingMedia !== true || input.items.length !== 1)
+  )
+    fail(400, "invalid_command");
   const ids = new Set(input.items.map((item) => item.reviewId));
   if (
     input.items.length < 1 ||
@@ -2129,7 +2141,13 @@ function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResul
       const commandId = `${input.commandId}:${item.reviewId}`;
       succeeded.push({
         reviewId: item.reviewId,
-        decision: decideReview(ctx, item.reviewId, { decision, commandId }),
+        decision: decideReview(ctx, item.reviewId, {
+          decision,
+          commandId,
+          ...(input.action === "publish" && input.requireNoPendingMedia
+            ? { requireNoPendingMedia: true }
+            : {}),
+        }),
       });
     } catch (error) {
       const code = error instanceof ReviewsAdminApiError ? error.code : "internal_error";

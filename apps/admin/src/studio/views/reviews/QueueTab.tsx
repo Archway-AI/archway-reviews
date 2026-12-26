@@ -471,9 +471,12 @@ export function isReviewGone(error: unknown): boolean {
 export async function loadPinned(
   client: Pick<ReviewsAdminClient, "getModerationItem">,
   reviewId: string,
+  signal?: AbortSignal,
 ): Promise<ModerationItem | "gone" | "error"> {
   try {
-    return await client.getModerationItem(reviewId);
+    return signal
+      ? await client.getModerationItem(reviewId, { signal })
+      : await client.getModerationItem(reviewId);
   } catch (error) {
     return isReviewGone(error) ? "gone" : "error";
   }
@@ -483,20 +486,30 @@ type ReviewCheck = {
   target: BulkTarget;
   trigger: HTMLButtonElement;
   fetchId: number;
-  read?: Awaited<ReturnType<typeof loadPinned>>;
 };
 
 function CheckBulkReview({
-  check: { target, trigger, read },
+  check: { target, trigger },
+  onAttachments,
   intent,
   onCancel,
   onRetry,
 }: {
   check: ReviewCheck;
+  onAttachments: (reviewId: string) => void;
   intent: BulkIntent;
   onCancel: () => void;
   onRetry: () => void;
 }) {
+  const { client } = useStudio();
+  const [read, setRead] = useState<Awaited<ReturnType<typeof loadPinned>>>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadPinned(client, target.reviewId, controller.signal).then((item) => {
+      if (!controller.signal.aborted) setRead(item);
+    });
+    return () => controller.abort();
+  }, [client, target.reviewId]);
   const current =
     read &&
     typeof read !== "string" &&
@@ -505,6 +518,9 @@ function CheckBulkReview({
     !awaitsOnlyMedia(read)
       ? read
       : null;
+  const needsMediaReview =
+    intent.action === "publish" &&
+    current?.review.media?.some((media) => media.status === "pending");
   return (
     <Dialog
       open
@@ -534,6 +550,10 @@ function CheckBulkReview({
           <p role="status">
             You cannot retry this decision. Check the current revision in All reviews.
           </p>
+        ) : needsMediaReview ? (
+          <p role="status">
+            This review has pending attachments. Check them in the queue before publishing.
+          </p>
         ) : (
           <>
             <ScreeningStatus review={current.review} />
@@ -555,7 +575,11 @@ function CheckBulkReview({
           <Button variant="ghost" onClick={onCancel}>
             {current ? "Cancel" : "Close"}
           </Button>
-          {current ? (
+          {needsMediaReview ? (
+            <Button variant="secondary" onClick={() => onAttachments(target.reviewId)}>
+              Review attachments in queue
+            </Button>
+          ) : current ? (
             <Button variant={intent.action === "publish" ? "primary" : "danger"} onClick={onRetry}>
               {intent.action === "publish"
                 ? "Retry publishing this review"
@@ -1057,26 +1081,23 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
       .map((row) => row.reviewId),
   );
   const [checking, setChecking] = useState<ReviewCheck | null>(null);
-  const checkReview = useReadAction(async (target: BulkTarget, trigger: HTMLButtonElement) => {
-    const request = { target, trigger, fetchId: queue.fetchId };
-    setChecking(request);
-    const read = await loadPinned(client, target.reviewId);
-    setChecking((active) => (active === request ? { ...request, read } : active));
-  });
+  const openAttachments = (reviewId: string) => {
+    setChecking(null);
+    setPinnedReviewId(canonicalId(reviewId));
+    setHighlightId(canonicalId(reviewId));
+  };
   const bulk = useAction(
-    (intent: BulkIntent, previous?: BulkOutcome, targets: readonly BulkTarget[] = retry) =>
-      submitBulk(
-        client,
-        intent,
-        previous
-          ? targets
-          : selectedItems.map((item) => ({
-              reviewId: item.review.id,
-              expectedRevision: item.review.pending.n,
-              label: reviewLabel(item),
-            })),
-        previous,
-      ),
+    (intent: BulkIntent, previous?: BulkOutcome, single?: BulkTarget) => {
+      if (previous && single) return submitBulk(client, intent, [single], previous, "off_page");
+      const targets = previous
+        ? retry
+        : selectedItems.map((item) => ({
+            reviewId: item.review.id,
+            expectedRevision: item.review.pending.n,
+            label: reviewLabel(item),
+          }));
+      return submitBulk(client, intent, targets, previous);
+    },
     {
       onSuccess: ({ outcome, decided }) => {
         setBulkOutcome({ ...outcome, receivedAfter: queue.currentFetchId() });
@@ -1149,8 +1170,9 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
             outcome={bulkOutcome}
             retry={retry}
             offPage={offPage}
-            onCheck={(target, trigger) => void checkReview.run(target, trigger)}
-            disabled={bulkBlocked || bulk.pending || checkReview.pending}
+            onCheck={(target, trigger) => setChecking({ target, trigger, fetchId: queue.fetchId })}
+            onAttachments={openAttachments}
+            disabled={bulkBlocked || bulk.pending}
             onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
             onUndo={(decisionId) =>
               setBulkOutcome(
@@ -1175,10 +1197,11 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
           <CheckBulkReview
             intent={bulkOutcome.intent}
             check={checking}
+            onAttachments={openAttachments}
             onCancel={() => setChecking(null)}
             onRetry={() => {
               setChecking(null);
-              void bulk.run(bulkOutcome.intent, bulkOutcome, [checking.target]);
+              void bulk.run(bulkOutcome.intent, bulkOutcome, checking.target);
             }}
           />
         ) : null}

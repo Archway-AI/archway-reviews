@@ -29,7 +29,13 @@ const html = `<!doctype html>
  const calls = window.calls = {writes:[],reads:[]};
  const client = {...sample,
    async getModerationQueue(){return calls.writes.length ? rows.slice(1) : rows},
-   async getModerationItem(id){calls.reads.push(id); return rows.find(row => row.review.id === id)},
+   async getModerationItem(id){
+     calls.reads.push(id);
+     const found = rows.find(row => row.review.id === id);
+     const kind = query.get("attachment");
+     if (!kind) return found;
+     return {...found, review:{...found.review,media:[{id:"late", kind, status:"pending", width:null, height:null}]}};
+   },
    async bulkDecide(input){
      calls.writes.push(input);
      if (calls.writes.length === 1) throw new Error("Synthetic lost response");
@@ -62,6 +68,17 @@ try {
   await app.listen();
   const origin = new URL(app.resolvedUrls.local[0]).origin;
   browser = await chromium.launch({ headless: true });
+  for (const [shell, attachment] of [
+    ["standalone", "image"],
+    ["embedded", "video"],
+  ])
+    await verifyQueue(browser, origin, {
+      width: 320,
+      colorScheme: "dark",
+      count: 1,
+      shell,
+      attachment,
+    });
   for (const width of [1440, 390, 320])
     for (const colorScheme of ["light", "dark"])
       for (const count of [1, 50])
@@ -72,7 +89,7 @@ try {
   await app.close();
 }
 
-async function verifyQueue(driver, origin, { width, colorScheme, count, shell }) {
+async function verifyQueue(driver, origin, { width, colorScheme, count, shell, attachment }) {
   const page = await driver.newPage({ viewport: { width, height: 900 }, colorScheme });
   page.setDefaultTimeout(7500);
   const errors = [];
@@ -82,7 +99,9 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell })
       ? route.continue()
       : route.abort(),
   );
-  await page.goto(origin + "/reviews?tab=queue&count=" + count + "&shell=" + shell);
+  const query = new URLSearchParams({ tab: "queue", count: String(count), shell });
+  if (attachment) query.set("attachment", attachment);
+  await page.goto(origin + "/reviews?" + query);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const byKey = async (locator, key = "Enter") => {
     await locator.focus();
@@ -106,6 +125,23 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell })
   await check.waitFor();
   const calls = () => page.evaluate(() => window.calls);
   assert.deepEqual((await calls()).reads, []);
+  if (attachment) {
+    await byKey(check);
+    const open = button("Review attachments in queue");
+    await open.waitFor();
+    assert.equal(await retry.count(), 0);
+    assert(await page.getByRole("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    if (process.env.REVIEWS_SCREENSHOTS)
+      await page.screenshot({ path: join(process.env.REVIEWS_SCREENSHOTS, attachment + ".png") });
+    await byKey(open);
+    await page.locator("[data-highlighted=true] [data-media-id=late]").waitFor();
+    await button("Preview media").waitFor();
+    assert.equal((await calls()).writes.length, 1);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ shell, width, colorScheme, count, attachment, replayed: 0 }));
+    await page.close();
+    return;
+  }
   const elapsed = [];
   for (const confirm of [false, true]) {
     const start = performance.now();
@@ -145,7 +181,7 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell })
   assert.equal(writes[0].items.length, count);
   const target = writes[0].items[0];
   assert.deepEqual(reads, [target.reviewId, target.reviewId]);
-  assert.deepEqual(writes[1], { ...writes[0], items: [target] });
+  assert.deepEqual(writes[1], { ...writes[0], requireNoPendingMedia: true, items: [target] });
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({

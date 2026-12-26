@@ -80,6 +80,32 @@ const BULK_INPUT = {
 } as const;
 
 describe("W0d bulkDecide", () => {
+  it("sends the recovery guard unchanged and forwards cancellation to the item read", async () => {
+    const controller = new AbortController();
+    const client = createReviewsAdminClient({
+      baseUrl: "https://api.example.test",
+      fetchImpl: async (_url, init) => {
+        expect(init?.signal).toBe(controller.signal);
+        return new Response(null, { status: 404 });
+      },
+    });
+    await expect(
+      client.getModerationItem("r1", { signal: controller.signal }),
+    ).rejects.toMatchObject({ status: 404 });
+    const guarded = {
+      ...BULK_INPUT,
+      items: [BULK_INPUT.items[0]],
+      requireNoPendingMedia: true as const,
+    };
+    const result = {
+      succeeded: [],
+      failed: [{ reviewId: "r1", code: "pending_media", message: "Review attachments." }],
+    };
+    const retry = harness(200, result);
+    expect(await retry.client.bulkDecide(guarded)).toEqual(result);
+    expect(retry.calls[0]?.body).toEqual(guarded);
+  });
+
   it("posts the command and decodes a partial result", async () => {
     const result = {
       succeeded: [{ reviewId: "r1", decision: DECISION }],
