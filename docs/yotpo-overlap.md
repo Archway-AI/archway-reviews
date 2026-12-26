@@ -39,6 +39,28 @@ Check conflicting ID columns before running. The old `node scripts/compare-yotpo
 
 The first and last files must each fit the limits. For split exports, check segment boundaries separately. A row repeated in one input is ambiguous even when it carries the same text. Resolve it at the source. Check identically named products against the mapping before reconciling star counts.
 
+## Account for every source record
+
+To pair every row, add `--ledger` immediately after `scripts/compare-review-exports.ts`.
+Run in the authorized store's private retention boundary. Save the JSON to a new
+file with restricted permissions. For example, in a shell with noclobber support:
+
+```sh
+(umask 077 && set -C && node scripts/compare-review-exports.ts --ledger first.json first.csv final.json final.csv >comparison.json)
+```
+
+Use a fresh destination each time. Accept only complete JSON and exit 0 or 1.
+Check both file digests against the receipts. Version 1 of `ledger.rows` lists
+each final row in file order, followed by the unpaired baseline rows. Each
+nonblank data record has exactly one one-based position in the corresponding
+`before` or `after` column. A null position means the record was absent from
+that input. Review `reason`, any visibility transition and the issue lists for
+each side. Changes to private text count without exposing the text. The ledger
+keeps at most 300,000 pairs or unmatched rows in memory. Row positions and file
+digests can link back to customer records. Protect and expire the report with
+the source data. It describes file differences only. Keep the separate store
+preview, import outcomes and operator decisions.
+
 ## Interpret the report
 
 - Exit 2 means incompatible receipts, malformed or unsupported data, mismatched counts or digests, duplicate identities, or another input failure. Correct the source evidence before comparing again. No partial report is emitted.

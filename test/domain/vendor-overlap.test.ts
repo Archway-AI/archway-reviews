@@ -155,7 +155,9 @@ for (const { vendor, header } of cases) {
       const b = describeFile(vendor, "commerce", true, rows, chunks(true));
       const cpu = process.cpuUsage(),
         start = performance.now();
-      const result = await compareReviewExports(a, chunks(false), b, chunks(true));
+      const result = await compareReviewExports(a, chunks(false), b, chunks(true), {
+        ledger: true,
+      });
       const ms = performance.now() - start,
         usage = process.cpuUsage(cpu);
       expect(result).toMatchObject({
@@ -166,10 +168,13 @@ for (const { vendor, header } of cases) {
         needsReview: true,
       });
       expect(result.examples).toHaveLength(25);
+      expect(result.ledger?.rows).toHaveLength(rows);
+      expect(result.ledger?.rows.at(-1)).toMatchObject({ before: rows, after: rows });
       if (profile)
         console.info(
           JSON.stringify({
             overlapVendor: vendor,
+            ledgerBytes: Buffer.byteLength(JSON.stringify(result.ledger)),
             rowsPerFile: rows,
             ms,
             rowsPerSecond: Math.round((2000 * rows) / ms),
@@ -241,4 +246,57 @@ it("flags conflicting or invalid Yotpo scores without treating number formatting
       needsReview: unresolved > 0,
     });
   }
+});
+
+it("accounts for every position including a scoreless removal and an unobserved row without leaking the input", async () => {
+  const header = "id,rating,body,status,reply,reply_public\n";
+  const first = [
+    Buffer.from(
+      header +
+        "secret,5,Private,published,,\n2,2,Original,published,,\n3,,,removed,retained,?\n4,4,Same,published,,\n",
+    ),
+  ];
+  const last = [
+    Buffer.from(
+      header +
+        "4,4,Same,published,,\n3,,,removed,retained,?\n2,2,Edit,hidden,,\n5,1,New,published,,\n",
+    ),
+  ];
+  const a = describeFile("judgeme", "commerce", false, 4, first);
+  const b = describeFile("judgeme", "commerce", true, 4, last);
+  const small = await compareReviewExports(a, first, b, last);
+  expect(small).toMatchObject({
+    unresolvedRows: 2,
+    deletionLabels: 1,
+    changed: 1,
+    needsReview: true,
+  });
+  expect(small).not.toHaveProperty("ledger");
+  const report = await compareReviewExports(a, first, b, last, { ledger: true });
+  expect(report).toEqual({
+    ...small,
+    ledger: {
+      version: 1,
+      vendor: "judgeme",
+      baselineSha256: a.sha256,
+      finalSha256: b.sha256,
+      rows: [
+        { before: 4, after: 1, reason: "unchanged" },
+        {
+          before: 3,
+          after: 2,
+          reason: "unchanged",
+          beforeIssues: ["replyPermission", "deletionLabel"],
+          afterIssues: ["replyPermission", "deletionLabel"],
+        },
+        { before: 2, after: 3, reason: "changed", visibility: "publishedToHeld" },
+        { before: null, after: 4, reason: "onlyInFinal" },
+        { before: 1, after: null, reason: "onlyInBaseline" },
+      ],
+    },
+  });
+  expect(JSON.stringify(report)).not.toMatch(/secret|private|retained|Original|Edit/);
+  await expect(
+    compareReviewExports(a, first, { ...b, sha256: a.sha256 }, last, { ledger: true }),
+  ).rejects.toThrow("File did not match receipt");
 });

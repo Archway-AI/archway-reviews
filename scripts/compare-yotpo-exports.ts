@@ -7,6 +7,6 @@ export function compareYotpoExports(
   lastReceipt: unknown,
   last: Bytes,
 ) {
-  return compareReviewExports(firstReceipt, first, lastReceipt, last, true);
+  return compareReviewExports(firstReceipt, first, lastReceipt, last, { legacyYotpo: true });
 }
 if (import.meta.main) await runComparison(true);
