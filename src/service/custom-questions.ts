@@ -26,8 +26,8 @@ import {
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
-import { readAuthorizedOrderForToken } from "../store/requests.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import { reviewableOrder } from "./reviewable-order.ts";
 
 export type CustomQuestionService = ReturnType<typeof createCustomQuestionService>;
 
@@ -175,7 +175,7 @@ export function createCustomQuestionService({
 
     /**
      * A verified buyer answers the questions on one of the link order's reviews. The answers
-     * replace the review's rows under every key the tenant defines and leave other keys alone.
+     * replace rows for the questions asked on this review and leave other keys alone.
      * The star rating is never read.
      */
     async submitAnswersByToken(
@@ -191,13 +191,22 @@ export function createCustomQuestionService({
         // An uninstalled or redacting tenant takes no new buyer data; the link alone is not enough.
         if ((await lockTenantLifecycle(db, tenantId)) !== "active")
           throw new ReviewError("not_found");
-        await readAuthorizedOrderForToken(db, claims, "share");
+        const { order, variants } = await reviewableOrder(db, claims, "share");
         const review = await store.lockOrderReview(db, tenantId, reviewId, orderId);
         if (!review) throw new ReviewError("not_found");
-        const questions = await store.listCustomQuestions(db, tenantId);
+        if (
+          review.variantId !== null &&
+          (review.productId === null ||
+            !order.items.some((item) => item.productId === review.productId) ||
+            variants.get(review.productId) !== review.variantId)
+        )
+          throw new ReviewError("not_found");
+        const questions = (await store.listCustomQuestions(db, tenantId)).filter((question) =>
+          isApplicable(question, review.productId, review.variantId ?? undefined),
+        );
         const keys = questions.map((question) => question.attributeKey);
         const parsed = parseAnswers(
-          questions.filter((question) => isApplicable(question, review.productId)),
+          questions,
           answers,
           await store.countOtherAttributes(db, tenantId, reviewId, keys),
         );

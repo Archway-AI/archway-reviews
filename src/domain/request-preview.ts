@@ -1,4 +1,18 @@
 import type { RequestPolicyConfig } from "./reviews-profile.ts";
+import { isSafeKey } from "./safe-key.ts";
+
+/** Before de-duplicating by product, require every original line to name the same variant. */
+export function purchasedVariants(
+  items: readonly { readonly productId: string; readonly variantId?: string }[],
+): ReadonlyMap<string, string | undefined> {
+  const result = new Map<string, string | undefined>();
+  for (const { productId, variantId } of items) {
+    const known = typeof variantId === "string" && isSafeKey(variantId);
+    const consistent = !result.has(productId) || result.get(productId) === variantId;
+    result.set(productId, known && consistent ? variantId : undefined);
+  }
+  return result;
+}
 
 export type Trigger = "fulfilled" | "delivered";
 export function requestDelay(policy: RequestPolicyConfig, trigger: Trigger) {

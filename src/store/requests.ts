@@ -1469,17 +1469,27 @@ export async function findReviewsByOrderAndProducts(
   tenantId: string,
   orderId: string,
   productIds: readonly string[],
-): Promise<ReadonlyMap<string, { readonly id: string; readonly state: string }>> {
+): Promise<
+  ReadonlyMap<
+    string,
+    { readonly id: string; readonly state: string; readonly variantId: string | null }
+  >
+> {
   if (productIds.length === 0) return new Map();
   const uniqueIds = [...new Set(productIds)];
-  const { rows } = await db.query<{ productId: string; id: string; state: string }>(
-    `select distinct on (product_id) product_id as "productId", id, state
+  const { rows } = await db.query<{
+    productId: string;
+    id: string;
+    state: string;
+    variantId: string | null;
+  }>(
+    `select distinct on (product_id) product_id as "productId", id, state, variant_id as "variantId"
      from review
      where tenant_id = $1 and order_id = $2 and product_id = any($3::text[]) and state <> 'erased'
      order by product_id, created_at asc`,
     [tenantId, orderId, uniqueIds],
   );
-  return new Map(rows.map((row) => [row.productId, { id: row.id, state: row.state }]));
+  return new Map(rows.map(({ productId, ...review }) => [productId, review]));
 }
 
 export async function countMediaForReview(

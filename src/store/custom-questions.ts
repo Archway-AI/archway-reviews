@@ -10,7 +10,8 @@ import type { ReviewAttribute } from "../domain/review-attributes.ts";
 import { isPgError, type Db } from "./db.ts";
 
 const COLUMNS = `id, attribute_key as "attributeKey", kind, label, help_text as "helpText", required,
-  enabled, sort_order as "sortOrder", scope, product_ids as "productIds", low_label as "lowLabel",
+  enabled, sort_order as "sortOrder", scope, product_ids as "productIds",
+  variant_product_id as "variantProductId", variant_ids as "variantIds", low_label as "lowLabel",
   mid_label as "midLabel", high_label as "highLabel", options, max_selections as "maxSelections",
   display_on_review_card as "displayOnReviewCard", created_at as "createdAt",
   updated_at as "updatedAt"`;
@@ -28,6 +29,8 @@ interface QuestionRow {
   readonly sortOrder: number;
   readonly scope: CustomQuestionScope;
   readonly productIds: string[];
+  readonly variantProductId: string | null;
+  readonly variantIds: string[] | null;
   readonly lowLabel: string | null;
   readonly midLabel: string | null;
   readonly highLabel: string | null;
@@ -48,7 +51,9 @@ function toQuestion(row: QuestionRow): CustomQuestion {
     required: row.required,
     enabled: row.enabled,
     sortOrder: row.sortOrder,
-    scope: row.scope,
+    ...(row.scope === "variants"
+      ? { scope: row.scope, variantProductId: row.variantProductId!, variantIds: row.variantIds! }
+      : { scope: row.scope }),
     productIds: row.productIds,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -81,7 +86,7 @@ function toQuestion(row: QuestionRow): CustomQuestion {
   }
 }
 
-/** `$1` is the tenant; the definition fills `$2`..`$14` in column order. */
+/** `$1` is the tenant; the definition fills `$2`..`$16` in column order. */
 function definitionParams(question: CustomQuestionDefinition): unknown[] {
   return [
     question.label,
@@ -97,6 +102,8 @@ function definitionParams(question: CustomQuestionDefinition): unknown[] {
     question.kind === "scale_1_5" ? null : question.options,
     question.kind === "multi_choice" ? question.maxSelections : null,
     question.kind === "profile_attribute" ? question.displayOnReviewCard : null,
+    question.variantProductId ?? null,
+    question.variantIds ?? null,
   ];
 }
 
@@ -179,8 +186,8 @@ export async function insertCustomQuestion(
       `insert into custom_question_definition
          (tenant_id, label, help_text, required, enabled, sort_order, scope, product_ids,
           low_label, mid_label, high_label, options, max_selections, display_on_review_card,
-          attribute_key, kind, created_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)
+          variant_product_id, variant_ids, attribute_key, kind, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
        returning ${COLUMNS}`,
       [tenantId, ...definitionParams(question), question.attributeKey, question.kind, now],
     );
@@ -205,8 +212,9 @@ export async function updateCustomQuestion(
     `update custom_question_definition
      set label = $2, help_text = $3, required = $4, enabled = $5, sort_order = $6, scope = $7,
        product_ids = $8, low_label = $9, mid_label = $10, high_label = $11, options = $12,
-       max_selections = $13, display_on_review_card = $14, updated_at = $16
-     where tenant_id = $1 and id = $15
+       max_selections = $13, display_on_review_card = $14, variant_product_id = $15,
+       variant_ids = $16, updated_at = $18
+     where tenant_id = $1 and id = $17
      returning ${COLUMNS}`,
     [tenantId, ...definitionParams(question), id, now],
   );
@@ -236,9 +244,9 @@ export async function lockOrderReview(
   tenantId: string,
   reviewId: string,
   orderId: string,
-): Promise<{ productId: string | null } | undefined> {
-  const { rows } = await db.query<{ productId: string | null }>(
-    `select product_id as "productId" from review
+): Promise<{ productId: string | null; variantId: string | null } | undefined> {
+  const { rows } = await db.query<{ productId: string | null; variantId: string | null }>(
+    `select product_id as "productId", variant_id as "variantId" from review
      where tenant_id = $1 and id = $2 and order_id = $3 and state in ('pending', 'published')
      for update`,
     [tenantId, reviewId, orderId],
@@ -246,7 +254,7 @@ export async function lockOrderReview(
   return rows[0];
 }
 
-/** Rows on the review under keys no definition owns: imports and the admin attribute PUT. */
+/** Rows outside the current questions include hidden answers, imports and admin attributes. */
 export async function countOtherAttributes(
   db: Db,
   tenantId: string,

@@ -29,10 +29,7 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
-import { requestItems } from "../domain/request-preview.ts";
-import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
-import { isSafeKey } from "../domain/safe-key.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
   countOtherAttributes,
@@ -41,7 +38,6 @@ import {
 } from "../store/custom-questions.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import { getProgram } from "../store/incentives.ts";
-import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   countMediaForReview,
   findReviewByOrderAndProduct,
@@ -59,6 +55,7 @@ import {
   reserveMediaUploadIntent,
 } from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { reviewableOrder } from "./reviewable-order.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
@@ -200,32 +197,6 @@ export interface CollectionService {
   ): Promise<UploadedMedia>;
 }
 
-async function reviewableOrder(
-  db: Db,
-  claims: Parameters<typeof readAuthorizedOrderForToken>[1],
-  lock?: "share",
-) {
-  const { tenantId } = claims;
-  const order = await readAuthorizedOrderForToken(db, claims, lock);
-  const profile = (await activeProfileRevision(db, tenantId))?.profile;
-  const policy =
-    (await activeRequestPolicy(db, tenantId))?.config ??
-    profile?.requestPolicy ??
-    DEFAULT_REQUEST_POLICY;
-  const items = requestItems(policy, order.items, "form");
-  return { order: { ...order, items }, profile, policy, originalItems: order.items };
-}
-
-// A link collects one review per product. Never guess a variant from the
-// first displayed line when an order also contains another size or color.
-function purchasedVariant(items: readonly OrderLineItemMeta[], selected: OrderLineItemMeta) {
-  const id = selected.variantId;
-  if (typeof id !== "string" || !isSafeKey(id)) return undefined;
-  return items.every((line) => line.productId !== selected.productId || line.variantId === id)
-    ? id
-    : undefined;
-}
-
 // A later order edit can replace a line without changing the product ID.
 function receiptDigest(token: string, line: OrderLineItemMeta, variantId?: string): Buffer {
   return createHash("sha256")
@@ -333,11 +304,14 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     reviewId: string,
     productId: string,
     answers: Readonly<Record<string, unknown>>,
+    variantId?: string,
   ): Promise<void> {
-    const questions = await listCustomQuestions(db, tenantId);
+    const questions = (await listCustomQuestions(db, tenantId)).filter((question) =>
+      isApplicable(question, productId, variantId),
+    );
     const keys = questions.map((question) => question.attributeKey);
     const parsed = parseAnswers(
-      questions.filter((question) => isApplicable(question, productId)),
+      questions,
       answers,
       await countOtherAttributes(db, tenantId, reviewId, keys),
     );
@@ -350,12 +324,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     await replaceQuestionAttributes(db, tenantId, reviewId, keys, parsed.value, clock.now());
   }
 
-  function answerHooks(tenantId: string, input: CollectionSubmitInput) {
+  function answerHooks(tenantId: string, input: CollectionSubmitInput, variantId?: string) {
     const answers = input.customAnswers;
     if (answers === undefined) return {};
     return {
       writeInTx: (db: Db, reviewId: string) =>
-        writeCustomAnswers(db, tenantId, reviewId, input.productId, answers),
+        writeCustomAnswers(db, tenantId, reviewId, input.productId, answers, variantId),
     };
   }
 
@@ -557,13 +531,15 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     async loadFormByToken(token) {
       const claims = verifyToken(token);
       const { tenantId, orderId } = claims;
-      const { order, policy, defaultLocale, program, reviewed, questions } =
+      const { order, policy, defaultLocale, program, reviewed, questions, variants } =
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockActiveTenant(db, tenantId);
-          const { order: live, profile, policy } = await reviewableOrder(db, claims);
+          const current = await reviewableOrder(db, claims);
+          const { order: live, profile } = current;
           return {
             order: live,
-            policy,
+            variants: current.variants,
+            policy: current.policy,
             defaultLocale: profile?.widgets.defaultLocale,
             program: await getProgram(db, tenantId),
             reviewed: await findReviewsByOrderAndProducts(
@@ -600,7 +576,15 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         questions: questions
           .map((question) => ({
             ...toPublicQuestion(question),
-            forProductIds: productIds.filter((id) => isApplicable(question, id)),
+            forProductIds: productIds.filter((id) => {
+              const existing = reviewed.get(id);
+              const variant = variants.get(id);
+              return isApplicable(
+                question,
+                id,
+                existing && existing.variantId !== variant ? undefined : variant,
+              );
+            }),
           }))
           .filter((question) => question.forProductIds.length > 0),
       };
@@ -616,7 +600,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       if (!isUuid(commandId)) throw new ReviewError("invalid_command_id");
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
         await lockActiveTenant(db, claims.tenantId);
-        const { order, originalItems } = await reviewableOrder(db, claims, "share");
+        const { order, variants } = await reviewableOrder(db, claims, "share");
         const line = order.items.find((item) => item.productId === productId);
         if (!line) throw new ReviewError("not_found");
         const result = await db.query(
@@ -627,7 +611,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           [
             claims.tenantId,
             commandId,
-            receiptDigest(token, line, purchasedVariant(originalItems, line)),
+            receiptDigest(token, line, variants.get(line.productId)),
             order.orderId,
             productId,
           ],
@@ -648,7 +632,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
         );
-        const { order, originalItems } = await reviewableOrder(db, claims);
+        const { order, variants } = await reviewableOrder(db, claims);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -692,7 +676,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           matchedItem,
           existing,
           email,
-          variantId: purchasedVariant(originalItems, matchedItem),
+          variantId: variants.get(matchedItem.productId),
         };
       });
 
@@ -706,7 +690,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         rating: input.rating,
       };
       const assertInTx = async (db: Db) => {
-        const { order, originalItems } = await reviewableOrder(db, claims, "share");
+        const { order, variants } = await reviewableOrder(db, claims, "share");
         if (
           order.customerId !== context.order.customerId ||
           order.emailHmac !== context.order.emailHmac
@@ -717,12 +701,11 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           (item) =>
             item.productId === input.productId &&
             item.lineItemId === context.matchedItem.lineItemId &&
-            purchasedVariant(originalItems, item) === context.variantId,
+            variants.get(item.productId) === context.variantId,
         );
         if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
       };
-      const answers = answerHooks(claims.tenantId, input);
-      const hooks = {
+      const hooksFor = (variantId?: string) => ({
         assertInTx,
         async writeInTx(db: Db, savedReviewId: string) {
           if (commandId) {
@@ -741,7 +724,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             if (!saved.rowCount)
               throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
           }
-          await answers.writeInTx?.(db, savedReviewId);
+          await answerHooks(claims.tenantId, input, variantId).writeInTx?.(db, savedReviewId);
           // The buyer can submit after the provider starts delivery but before it
           // acknowledges the send. Keep the earliest acceptance on that exact
           // first-send claim. Only the sender can confirm a scheduled invitation.
@@ -758,11 +741,16 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             );
           }
         },
-      };
+      });
       const reviseExisting = async (existingId: string, variantId: string | null) => {
         if (variantId !== null && variantId !== context.variantId)
           throw new ReviewError("invalid_subject", { field: "variantId" });
-        const rev = await core.submitRevision(claims.tenantId, existingId, content, hooks);
+        const rev = await core.submitRevision(
+          claims.tenantId,
+          existingId,
+          content,
+          hooksFor(variantId ?? undefined),
+        );
         reviewId = existingId;
         revision = rev.revision;
         created = false;
@@ -804,7 +792,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 verifiedAt: now,
               },
             },
-            hooks,
+            hooksFor(context.variantId),
           )
           .catch(async (error: unknown) => {
             if (!isSignedLinkDuplicate(error)) throw error;
