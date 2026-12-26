@@ -2474,7 +2474,7 @@ function SyndicationTab() {
 
 export function CatalogView() {
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Catalog & feeds"
         description="Import reviews, group related products, and publish feeds to retail channels."

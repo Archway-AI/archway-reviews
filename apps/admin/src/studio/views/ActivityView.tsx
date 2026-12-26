@@ -472,7 +472,7 @@ export function ActivityView() {
   );
 
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Activity log"
         description="Recent imports, moderation alerts, webhooks, and syndication deliveries."
