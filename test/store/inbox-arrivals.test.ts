@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
 import { loadavg } from "node:os";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -34,6 +35,14 @@ type Observation = {
   phases: number[];
 };
 
+const now = () => performance.now();
+
+function cleanRevision(cwd: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  if (git("status", "--porcelain")) throw new Error("Inbox comparisons require a clean checkout");
+  return git("rev-parse", "HEAD");
+}
+
 function latency(samples: number[]) {
   if (!samples.length) return null;
   const sorted = samples.toSorted((a, b) => a - b);
@@ -57,6 +66,16 @@ it.runIf(
 )(
   "compares scheduled arrivals under bounded tenant and pool admission",
   async () => {
+    const baseline = cleanRevision(checkout!);
+    assert.equal(baseline, "402ddd3b66b5e27dd889b0a5afa505b0116fe569");
+    console.info(
+      JSON.stringify({
+        arrivals: "config",
+        baseline,
+        candidate: cleanRevision(process.cwd()),
+        node: process.version,
+      }),
+    );
     const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
     const old: typeof import("../../src/store/decided-reviews.ts") = await import(
       /* @vite-ignore */ path
@@ -69,7 +88,6 @@ it.runIf(
     const capPerStore = 4;
     const rounds = 4;
     const perTask = 30;
-    const now = () => performance.now();
 
     async function read(side: Side, task: Task, target: number, index: number, delayMs: number) {
       const tenant = tenants[task.tenant]!;
