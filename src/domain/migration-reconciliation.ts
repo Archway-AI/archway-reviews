@@ -93,16 +93,20 @@ function indexParts(parts: Iterable<unknown>) {
 export function reconcileRatingParts(
   source: Iterable<unknown>,
   candidate: Iterable<unknown>,
-  inventory: unknown,
+  inventory: Iterable<unknown>,
 ) {
-  if (!Array.isArray(inventory) || !inventory.length || inventory.length > 300_000)
-    throw new TypeError("Invalid inventory");
   const expected = new Set<string>();
-  for (const row of inventory) {
-    const key = subjectKey(row, 2);
-    if (expected.has(key)) throw new TypeError("Duplicate inventory subject");
-    expected.add(key);
+  for (const part of inventory) {
+    if (!Array.isArray(part) || !part.length || expected.size + part.length > 300_000)
+      throw new TypeError("Invalid inventory");
+    for (const row of part) {
+      const key = subjectKey(row, 2);
+      if (expected.has(key)) throw new TypeError("Duplicate inventory subject");
+      expected.add(key);
+    }
   }
+  const subjects = expected.size;
+  if (!subjects) throw new TypeError("Missing inventory");
   const before = indexParts(source),
     after = indexParts(candidate);
   const unexpected: string[] = [];
@@ -114,6 +118,6 @@ export function reconcileRatingParts(
   return {
     ...result,
     matched: result.matched && !unexpected.length && !missingFromBoth.length,
-    inventory: { subjects: inventory.length, missingFromBoth, unexpected: unexpected.toSorted() },
+    inventory: { subjects, missingFromBoth, unexpected: unexpected.toSorted() },
   };
 }

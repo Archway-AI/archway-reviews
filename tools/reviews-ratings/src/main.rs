@@ -231,9 +231,9 @@ fn run() -> Option<bool> {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut source = vec![PathBuf::from(args.next()?)];
     let mut candidate = vec![PathBuf::from(args.next()?)];
-    let catalog = match args.next() {
-        None => None,
-        Some(flag) if flag == "--inventory" => Some(PathBuf::from(args.next()?)),
+    let mut catalog = match args.next() {
+        None => Vec::new(),
+        Some(flag) if flag == "--inventory" => vec![PathBuf::from(args.next()?)],
         _ => return None,
     };
     let mut approval = None;
@@ -248,6 +248,7 @@ fn run() -> Option<bool> {
     while let Some(flag) = args.next() {
         let path = PathBuf::from(args.next()?);
         match flag.to_str()? {
+            "--inventory-part" => catalog.push(path),
             "--source-part" => source.push(path),
             "--candidate-part" => candidate.push(path),
             _ => return None,
@@ -278,16 +279,14 @@ fn run() -> Option<bool> {
             )
         },
     )?;
-    let inventory = if let Some(path) = catalog {
+    let inventory = if catalog.is_empty() {
+        None
+    } else {
         Some(check_inventory(
             &mut rows,
-            &[path],
-            approval
-                .as_ref()
-                .map(|r| std::slice::from_ref(&r.inventory)),
+            &catalog,
+            approval.as_ref().map(Receipt::inventory),
         )?)
-    } else {
-        None
     };
     let report = compare(rows, inventory, pin);
     // Unix stdout treats a bad descriptor as a successful write. Use a
@@ -312,7 +311,7 @@ fn main() -> ExitCode {
         Some(false) => ExitCode::from(1),
         None => {
             eprintln!(
-                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file]...]. Check file bounds and unique subjects."
+                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects."
             );
             ExitCode::from(2)
         }

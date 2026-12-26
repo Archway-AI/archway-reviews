@@ -53,7 +53,6 @@ function receipt(path: string | undefined, pin: string | undefined) {
     !isRecord(r) ||
     Object.keys(r).length !== 11 ||
     receiptFieldCount(json) !== 11 ||
-    r.schema !== "archway.reviews.rating-files.v1" ||
     (r.host !== "shopify" && r.host !== "commerce") ||
     (r.vendor !== "yotpo" && r.vendor !== "judgeme" && r.vendor !== "okendo") ||
     typeof r.tenantId !== "string" ||
@@ -67,12 +66,15 @@ function receipt(path: string | undefined, pin: string | undefined) {
     typeof r.cutoffUnixMs !== "number" ||
     !Number.isSafeInteger(r.cutoffUnixMs) ||
     r.cutoffUnixMs <= 0 ||
-    !isDigest(r.inventory) ||
     !isList(r.source) ||
     !isList(r.candidate)
   )
     throw new Error("Invalid receipt");
-  return { pin, source: r.source, candidate: r.candidate, inventory: r.inventory };
+  if (r.schema === "archway.reviews.rating-files.v1" && isDigest(r.inventory))
+    return { pin, source: r.source, candidate: r.candidate, inventory: [r.inventory] };
+  if (r.schema === "archway.reviews.rating-files.v2" && isList(r.inventory))
+    return { pin, source: r.source, candidate: r.candidate, inventory: r.inventory };
+  throw new Error("Invalid inventory receipt");
 }
 
 function* files(paths: string[], expected?: string[]) {
@@ -99,9 +101,13 @@ function run(args: string[]) {
   if (flag !== "--inventory" || !catalog || (args.length - offset) % 2 !== 0)
     throw new Error("Expected an inventory");
   const source = [left],
-    candidate = [right];
+    candidate = [right],
+    inventory = [catalog];
   for (let i = offset; i < args.length; i += 2) {
     switch (args[i]) {
+      case "--inventory-part":
+        inventory.push(args[i + 1]!);
+        break;
       case "--source-part":
         source.push(args[i + 1]!);
         break;
@@ -112,11 +118,10 @@ function run(args: string[]) {
         throw new Error("Unknown part");
     }
   }
-  const [inventory] = files([catalog], proof ? [proof.inventory] : undefined);
   const report = reconcileRatingParts(
     files(source, proof?.source),
     files(candidate, proof?.candidate),
-    inventory,
+    files(inventory, proof?.inventory),
   );
   return proof ? { ...report, receiptSha256: proof.pin } : report;
 }
@@ -131,7 +136,7 @@ try {
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 } catch {
   console.error(
-    "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file]...]. Check file bounds and unique subjects.",
+    "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects.",
   );
   process.exitCode = 2;
 }

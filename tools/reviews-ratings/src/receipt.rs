@@ -15,7 +15,14 @@ pub struct Receipt {
     cutoff_unix_ms: f64,
     pub source: Vec<String>,
     pub candidate: Vec<String>,
-    pub inventory: String,
+    inventory: Catalog,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Catalog {
+    Single(String),
+    Pages(Vec<String>),
 }
 
 fn tenant_id(id: &str) -> bool {
@@ -29,6 +36,13 @@ fn tenant_id(id: &str) -> bool {
 }
 
 impl Receipt {
+    pub fn inventory(&self) -> &[String] {
+        match &self.inventory {
+            Catalog::Single(pin) => std::slice::from_ref(pin),
+            Catalog::Pages(pins) => pins,
+        }
+    }
+
     pub fn read(path: &Path, pin: &str) -> Option<Self> {
         let bytes = read_file(path, 16_384, Some(pin))?;
         // Derived structs also accept positional arrays. Require an object and
@@ -38,7 +52,12 @@ impl Receipt {
         }
         let r: Self = serde_json::from_slice(&bytes).ok()?;
         let generation = &r.lifecycle_generation;
-        (r.schema == "archway.reviews.rating-files.v1"
+        let version_matches = matches!(
+            (r.schema.as_str(), &r.inventory),
+            ("archway.reviews.rating-files.v1", Catalog::Single(_))
+                | ("archway.reviews.rating-files.v2", Catalog::Pages(_))
+        );
+        (version_matches
             && matches!(r.host.as_str(), "shopify" | "commerce")
             && matches!(r.vendor.as_str(), "judgeme" | "okendo" | "yotpo")
             && safe_key(&r.store)

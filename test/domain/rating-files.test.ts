@@ -205,6 +205,18 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
         "expected",
         selected.map(({ scope, id }) => ({ scope, id })),
       );
+      const pages = selected.map(({ scope, id }, i) => file("catalog" + i, [{ scope, id }]));
+      const all = file("all", selected);
+      compare(
+        [
+          all,
+          all,
+          "--inventory",
+          pages[0]!,
+          ...pages.slice(1).flatMap((page) => ["--inventory-part", page]),
+        ],
+        count === 64 ? 0 : 2,
+      );
       const more = parts.slice(1, count).flatMap((path) => ["--candidate-part", path]);
       compare(
         [file("all", selected), parts[0]!, "--inventory", catalog, ...more],
@@ -217,6 +229,17 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
     );
     writeFileSync(oversized, "[" + inventory.join(",") + "]");
     compare([a, a, "--inventory", oversized], 2);
+    writeFileSync(oversized, "[" + inventory.slice(0, -1).join(",") + "]");
+    compare(
+      [a, a, "--inventory", oversized, "--inventory-part", file("last-subject", [list[1]])],
+      2,
+    );
+    const paddedCatalog = join(dir, "padded-catalog");
+    writeFileSync(paddedCatalog, JSON.stringify([list[0]]).padEnd(64 * 1024 * 1024, " "));
+    compare(
+      [a, a, "--inventory", paddedCatalog, "--inventory-part", file("extra-catalog", [list[1]])],
+      2,
+    );
     const large = join(dir, "padded");
     writeFileSync(large, JSON.stringify([row]).padEnd(64 * 1024 * 1024, " "));
     const single = file("single", [list[0]]);
@@ -250,6 +273,55 @@ function approvedFiles() {
   const args = [a, all, "--inventory", catalog, "--receipt", manifest, pin, "--source-part", b];
   return { manifest, pin, receipt, args };
 }
+
+it("binds ordered inventory pages independently from both observed partitions", () => {
+  const { receipt, args } = approvedFiles();
+  const first = file("catalog-a", [list[1]]);
+  const last = file("catalog-b", [list[0]]);
+  const schema = "archway.reviews.rating-files.v2";
+  const inventory = [fingerprint(first), fingerprint(last)];
+  const manifest = file("approved-pages", { ...receipt, schema, inventory });
+  const pin = fingerprint(manifest);
+  const inputs = [...args.with(3, first).with(5, manifest).with(6, pin), "--inventory-part", last];
+  expect(compare(inputs, 0)).toEqual({
+    matched: true,
+    subjects: 2,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
+    receiptSha256: pin,
+  });
+  for (const changed of [
+    inputs.slice(0, -2),
+    inputs.with(3, last).with(-1, first),
+    [...inputs, "--inventory-part", catalog],
+    inputs.with(-1, catalog),
+    [...args, "--inventory-part", last],
+  ])
+    compare(changed, 2);
+  for (const bad of [
+    { inventory },
+    { schema },
+    { schema, inventory: [] },
+    { schema, inventory: [inventory[0], "bad"] },
+  ]) {
+    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(inputs.with(6, fingerprint(manifest)), 2);
+  }
+});
+
+it("preserves omissions and rejects duplicate subjects across inventory pages", () => {
+  const missing = file("missing", [{ scope: "store", id: "closed" }]);
+  const first = file("first", [list[0]]);
+  const inputs = [a, a, "--inventory", first, "--inventory-part", missing];
+  expect(compare(inputs, 1)).toEqual({
+    matched: false,
+    subjects: 1,
+    differences: [],
+    inventory: { subjects: 2, missingFromBoth: ["store/closed"], unexpected: [] },
+  });
+  for (const extra of [first, missing, file("empty", []), a])
+    compare([...inputs, "--inventory-part", extra], 2);
+});
 
 it("binds the ordered files and inventory to the independently reviewed rating receipt", () => {
   const { pin, args, receipt, manifest } = approvedFiles();
