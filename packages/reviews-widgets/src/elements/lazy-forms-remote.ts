@@ -42,7 +42,8 @@ function load(): Promise<void> {
       resolve();
     };
     const timeout = setTimeout(finish, 15_000);
-    script.onload = script.onerror = finish;
+    script.addEventListener("load", finish);
+    script.addEventListener("error", finish);
     document.head.append(script);
   }).finally(() => {
     pending = null;
