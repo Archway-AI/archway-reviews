@@ -339,3 +339,21 @@ it("retains every one-sided subject and detects duplicates after a match", () =>
     compare([left, right, "--inventory", inventory, "--candidate-part", file("again", [twice])], 2);
   }
 });
+
+it("accepts escaped keys and exact JSON numbers but requires objects and complete buckets", () => {
+  const escaped = join(dir, "escaped");
+  writeFileSync(
+    escaped,
+    String.raw`[{"id":"4\u0032","stars":[1e0,-0,1.0,0,0],"sc\u006fpe":"product"}]`,
+  );
+  compare([a, escaped], 0);
+  for (const fields of [
+    [row.scope, row.id],
+    { ...list[0], stars: null },
+    { ...list[0], stars: [] },
+    { ...list[0], unexpected: true },
+  ])
+    compare([a, a, "--inventory", file("bad-catalog", [fields])], 2);
+  for (const stars of [null, false, {}, [1, 0, 1, 0], [1, 0, 1, 0, 0, 0], [1, false, 1, 0, 0]])
+    compare([a, file("bad-counts", [{ ...row, stars }])], 2);
+});

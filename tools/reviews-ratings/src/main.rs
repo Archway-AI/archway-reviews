@@ -1,9 +1,10 @@
 mod receipt;
+mod row;
 
 use receipt::Receipt;
+use row::Row;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
@@ -55,35 +56,10 @@ fn safe_key(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_:./-".contains(&c))
 }
 
-fn subject(row: &Value, fields: usize) -> Option<String> {
-    let scope = row.get("scope")?.as_str()?;
-    let id = row.get("id")?.as_str()?;
-    if row.as_object()?.len() != fields
-        || !matches!(scope, "product" | "store" | "group")
-        || !safe_key(id)
-    {
-        return None;
-    }
-    Some(format!("{scope}/{id}"))
-}
-
-fn counts(row: &Value) -> Option<Stars> {
-    let values: &[Value; 5] = row.get("stars")?.as_array()?.as_slice().try_into().ok()?;
-    let mut result = [0; 5];
-    for (count, value) in result.iter_mut().zip(values) {
-        let number = value.as_f64()?;
-        if !(0.0..=9_007_199_254_740_991.0).contains(&number) || number.fract() != 0.0 {
-            return None;
-        }
-        *count = number as i64;
-    }
-    Some(result)
-}
-
 // Parse one row at a time. Keep only the catalog keys and five buckets across files.
 struct Rows<F>(F);
 
-impl<'de, F: FnMut(Value) -> Option<bool>> Visitor<'de> for Rows<F> {
+impl<'de, F: FnMut(Row) -> Option<bool>> Visitor<'de> for Rows<F> {
     type Value = ();
 
     fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
@@ -127,7 +103,7 @@ fn read_file(path: &Path, remaining: u64, pin: Option<&str>) -> Option<Vec<u8>> 
 fn read_parts(
     paths: &[PathBuf],
     digests: Option<&[String]>,
-    mut add: impl FnMut(Value) -> Option<bool>,
+    mut add: impl FnMut(Row) -> Option<bool>,
 ) -> Option<()> {
     if paths.is_empty() || paths.len() > 64 || digests.is_some_and(|list| list.len() != paths.len())
     {
@@ -243,7 +219,7 @@ fn run() -> Option<bool> {
             Some(
                 rows.len() < 300_000
                     && rows
-                        .insert(subject(&row, 3)?, Observation::Source(counts(&row)?))
+                        .insert(row.key, Observation::Source(row.stars?))
                         .is_none(),
             )
         },
@@ -256,7 +232,7 @@ fn run() -> Option<bool> {
             candidates += 1;
             Some(
                 candidates <= 300_000
-                    && observe_candidate(&mut rows, subject(&row, 3)?, counts(&row)?).is_some(),
+                    && observe_candidate(&mut rows, row.key, row.stars?).is_some(),
             )
         },
     )?;
@@ -267,7 +243,7 @@ fn run() -> Option<bool> {
             approval
                 .as_ref()
                 .map(|r| std::slice::from_ref(&r.inventory)),
-            |row| Some(keys.len() < 300_000 && keys.insert(subject(&row, 2)?)),
+            |row| Some(keys.len() < 300_000 && row.stars.is_none() && keys.insert(row.key)),
         )?;
         Some(keys)
     } else {
@@ -307,46 +283,6 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn rejects_incomplete_and_unsafe_buckets() {
-        for bad in [
-            json!([]),
-            json!([0, 1, 2, 3]),
-            json!([0, 1, 2, 3, 4, 5]),
-            json!([0, 1, 2, 3, 1.5]),
-            json!([0, 1, 2, 3, -1]),
-            json!([0, 1, 2, 3, "4"]),
-            json!([0, 1, 2, 3, 9_007_199_254_740_992_i64]),
-        ] {
-            assert_eq!(counts(&json!({"stars":bad})), None);
-        }
-        assert_eq!(
-            counts(&json!({"stars":[0.0,1.0,2,3,9_007_199_254_740_991_i64]})),
-            Some([0, 1, 2, 3, 9_007_199_254_740_991])
-        );
-    }
-
-    #[test]
-    fn validates_catalog_identifiers_and_exact_fields() {
-        for id in [
-            "".to_owned(),
-            "x".repeat(129),
-            "a\nb".to_owned(),
-            "a,b".to_owned(),
-        ] {
-            assert_eq!(subject(&json!({"scope":"product","id":id}), 2), None);
-        }
-        assert_eq!(subject(&json!({"scope":"other","id":"42"}), 2), None);
-        assert_eq!(
-            subject(&json!({"scope":"store","id":"site","extra":0}), 2),
-            None
-        );
-        assert_eq!(
-            subject(&json!({"scope":"group","id":"gid://example/1.x_-"}), 2).as_deref(),
-            Some("group/gid://example/1.x_-")
-        );
-    }
 
     #[test]
     fn reports_each_bucket_even_when_totals_and_mean_agree() {
