@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { bodyHash, parseAuthorDisplayName, parseImportedContent } from "../domain/content.ts";
+import { importRowConflict } from "../domain/csv-vendors.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { importKeyWindow, productMatchKeys, okendoProductId } from "../domain/import-key.ts";
@@ -122,8 +123,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       index++;
       if (index < input.from) continue;
       const row = normalize(record);
-      const urls = [...new Set(row?.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
-      if (!row || row.productConflict || row.variantConflict || urls.length === 0) continue;
+      if (!row || importRowConflict(row)) continue;
+      const urls = [...new Set(row.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
+      if (urls.length === 0) continue;
       const content = parseImportedContent(row);
       const name = parseAuthorDisplayName(row.authorName);
       if (!content.ok || !name.ok) continue;

@@ -39,6 +39,16 @@ describe("Local CSV preview", () => {
       signal,
     );
     expect(r.issues.scoreConflict).toEqual({ count: 1, examples: [1] });
+    const sample = await createSampleReviewsAdminClient().previewImport({
+      format: "yotpo",
+      payload:
+        "Review ID,Review Score,Rating,Product ID,Review Content,Published\na,1,5,11,Conflict,true",
+    });
+    expect(sample.rows[0]).toMatchObject({
+      action: "reject",
+      rating: null,
+      reason: "score_conflict",
+    });
     expect(r.publishedStars.product).toEqual([0, 1, 0, 0, 0]);
     expect(r.published).toBe(1);
   });

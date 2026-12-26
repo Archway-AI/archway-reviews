@@ -6707,6 +6707,7 @@ import { validTemplateSet, type ReplyTemplates } from "../../../../src/domain/re
 import { isSavedView, type ReviewWorkspace } from "../../../../src/domain/review-views.ts";
 import { streamCsvRecords } from "../../../../src/domain/streaming-import.ts";
 import {
+  importRowConflict,
   normalizeJudgemeRecord,
   normalizeOkendoRecord,
   normalizeYotpoRecord,
@@ -7426,17 +7427,19 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         strictColumns: true,
       })) {
         const row = parse(record);
+        const conflict = row && importRowConflict(row);
         rows.push({
           row: rowIndex + 1 + (input.part?.offset ?? 0),
-          action: !row
-            ? ("reject" as const)
-            : row.sourceStatus === "published"
-              ? ("create" as const)
-              : ("hold" as const),
-          reason: row?.sourceStatus ?? "invalid_content",
+          action:
+            !row || conflict
+              ? ("reject" as const)
+              : row.sourceStatus === "published"
+                ? ("create" as const)
+                : ("hold" as const),
+          reason: conflict ?? row?.sourceStatus ?? "invalid_content",
           productId: row?.productId ?? null,
           sourceVariantId: null,
-          rating: row?.rating ?? null,
+          rating: row?.scoreConflict ? null : (row?.rating ?? null),
           privateReply: !!row?.replyBody && !row.replyIsPublic,
         });
       }

@@ -178,7 +178,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
   const handle = r.handle || null;
   const productId = okendoProductId(r.productid || r.product_id || "") || null;
   const sku = r.sku || null;
-  const isStore = handle?.toLowerCase() === "site_review" || (!handle && !productId && !sku);
+  const isStore = explicitStoreReview("import_okendo", r) || (!handle && !productId && !sku);
   return {
     source: "import_okendo",
     sourceId: r.reviewid || r.id || null,
@@ -271,16 +271,31 @@ export function hasImportDisclosure(record: Readonly<Record<string, string>>): b
   );
 }
 
+export function importRowConflict(row: NormalizedImportRow) {
+  if (row.scoreConflict) return "score_conflict";
+  if (row.productConflict) return "product_conflict";
+  if (row.variantConflict) return "variant_conflict";
+  return null;
+}
+
+function explicitStoreReview(source: ImportSource, record: Readonly<Record<string, string>>) {
+  if (source === "import_yotpo")
+    return (
+      record.product_id?.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
+      /^site[ _]review$/i.test(record.review_type ?? "")
+    );
+  return source === "import_okendo" && record.handle?.toLowerCase() === "site_review";
+}
+
 /** Scoreless removal rows can still carry contradictory catalog identifiers. */
 export function importMapping(
   source: ImportSource,
   record: Readonly<Record<string, string>>,
   subjectKind?: NormalizedImportRow["subjectKind"],
 ) {
+  const store = subjectKind ? subjectKind === "store" : explicitStoreReview(source, record);
   const productConflict =
-    (source === "import_yotpo" &&
-      /^product[ _]review$/i.test(record.review_type ?? "") &&
-      subjectKind === "store") ||
+    (source === "import_yotpo" && /^product[ _]review$/i.test(record.review_type ?? "") && store) ||
     (source === "import_okendo" &&
       !!record.productid &&
       !!record.product_id &&
@@ -293,8 +308,7 @@ export function importMapping(
     ),
   ];
   const variant = variants[0];
-  const variantConflict =
-    !!variant && (variants.length !== 1 || !isSafeKey(variant) || subjectKind === "store");
+  const variantConflict = !!variant && (variants.length !== 1 || !isSafeKey(variant) || store);
   return { productConflict, variant, variantConflict };
 }
 
@@ -317,11 +331,7 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
       const hasBody =
         Object.hasOwn(record, "body") ||
         (row.source === "import_yotpo" && Object.hasOwn(record, "review_content"));
-      const explicitStore =
-        row.source === "import_yotpo"
-          ? record.product_id?.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
-            /^site[ _]review$/i.test(record.review_type ?? "")
-          : row.source === "import_okendo" && record.handle?.toLowerCase() === "site_review";
+      const explicitStore = explicitStoreReview(row.source, record);
       if (
         !hasBody ||
         !row.sourceId ||
@@ -472,8 +482,7 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
       replyDate: r.comment_date || r.comment_created_at || "",
       mediaUrls: parseUrls(r.published_image_url || r.published_image_urls),
     },
-    productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
-      /^site[ _]review$/i.test(r.review_type ?? ""),
+    explicitStoreReview("import_yotpo", r),
   );
   return row && { ...row, replyIsPublic: replyPermission("yotpo", r) === "public" };
 });
