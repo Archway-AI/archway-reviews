@@ -4,7 +4,11 @@ import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { bulkFollowUp } from "../service/bulk-follow-up.ts";
 import { reviewFollowUp } from "../service/review-follow-up.ts";
-import { validExtraFilters, type ExtraReviewFilters } from "../domain/review-views.ts";
+import {
+  isReplyScope,
+  validExtraFilters,
+  type ExtraReviewFilters,
+} from "../domain/review-views.ts";
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
 import { isAnalyticsRange } from "../domain/analytics.ts";
@@ -144,7 +148,7 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   const offset = intParam(params.get("offset"));
   if (
     (subject !== null && subject !== "product" && subject !== "store") ||
-    (replied !== null && replied !== "true" && replied !== "false") ||
+    (replied !== null && replied !== "true" && replied !== "false" && !isReplyScope(replied)) ||
     (state !== null && !(DECIDED_STATES as readonly string[]).includes(state)) ||
     (productId !== null && !isSafeKey(productId)) ||
     (rating !== null && !/^[1-5]$/.test(rating)) ||
@@ -157,7 +161,7 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
     ...(productId === null ? {} : { productId }),
     ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
     ...(subject === null ? {} : { subject }),
-    ...(replied === null ? {} : { replied: replied === "true" }),
+    ...(replied === null ? {} : { replied: isReplyScope(replied) ? replied : replied === "true" }),
     ...(search ? { search } : {}),
     ...(limit === undefined ? {} : { limit }),
     ...(offset === undefined ? {} : { offset }),

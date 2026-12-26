@@ -484,8 +484,62 @@ describe("Review migrations and operator views", () => {
       expect((await reads.productPage(id, "17", {})).summary.count).toBe(1);
     },
   );
+  it.each(["shopify", "commerce"] as const)(
+    "separates unanswered, private-only and mixed replies in %s lists and exports",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "reply-filter.example.org" });
+      await importer().importYotpoCsv(
+        id,
+        [
+          "review_id,product_id,rating,body,status,comment_content,comment_public,date",
+          "a,111,1,Unanswered,published,,,2025-02-01",
+          "b,112,5,Private,published,Hidden response,false,2025-02-01",
+          "c,113,1,Visible,published,Visible response,true,2025-02-01",
+          "d,114,5,Mixed,published,Visible reply,true,2025-02-01",
+        ].join("\n"),
+      );
+      await w.pool.query(
+        `insert into reply (tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at)
+      select tenant_id,id,false,false,'Hidden follow-up','staff',now()
+        from review where tenant_id=$1 and product_id='114'`,
+        [id],
+      );
+      const handler = createAdminModerationHandler({
+        core: w.core,
+        requests: {} as never,
+        authenticate: async () => ({ tenantId: id, actor: lead }),
+      });
+      async function get(query: string) {
+        const res = await handler(
+          new Request("https://localhost/v1/admin/reviews?state=published&" + query),
+        );
+        expect(res.status).toBe(200);
+        return res.json();
+      }
+      for (const [filter, expected] of [
+        ["false", ["111"]],
+        ["private", ["112"]],
+        ["site", ["113", "114"]],
+        ["true", ["112", "113", "114"]],
+      ] as const) {
+        const query = "replied=" + filter;
+        const page = await get(query + "&limit=1");
+        expect(page).toMatchObject({
+          total: expected.length,
+          items: [{ productId: expect.any(String) }],
+        });
+        const rows = await get(query + "&export=rows");
+        expect(rows.map((r: { productId: string }) => r.productId).toSorted()).toEqual(expected);
+        expect(JSON.stringify(rows)).not.toContain("Hidden");
+        const ratings = await get(query + "&export=ratings");
+        expect(ratings.map((r: { id: string }) => r.id).toSorted()).toEqual(expected);
+      }
+    },
+  );
   it.each([
     "source=oops",
+    "replied=emailed",
+    "replied=private&replied=false",
     "buyer=anyone",
     "buyer=verified&buyer=other",
     "from=2025-02-29",
@@ -614,7 +668,13 @@ describe("Review migrations and operator views", () => {
       ...one,
       name: "Team",
       shared: true,
-      filters: { ...one.filters, assignment: "mine", tag: "fit", escalation: "open" },
+      filters: {
+        ...one.filters,
+        reply: "private",
+        assignment: "mine",
+        tag: "fit",
+        escalation: "open",
+      },
     };
     await expect(
       reviewWorkspace(w.pool, id, lead, {

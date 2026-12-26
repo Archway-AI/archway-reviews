@@ -612,6 +612,7 @@ import {
 } from "../../../src/domain/reply-templates.ts";
 import {
   type ExtraReviewFilters,
+  type ReplyFilter,
   type ReviewWorkspace,
   type SavedReviewView,
   isReviewWorkspace,
@@ -642,7 +643,7 @@ export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
   readonly subject?: "product" | "store";
-  readonly replied?: boolean;
+  readonly replied?: ReplyFilter;
   readonly search?: string;
   readonly limit?: number;
   readonly offset?: number;

@@ -215,6 +215,35 @@ describe("Review views", () => {
     });
   });
 
+  it("keeps private replies out of unanswered and classifies mixed threads by any site reply", async () => {
+    const sample = createSampleReviewsAdminClient();
+    const open = await sample.listDecidedReviews({ state: "published", replied: false });
+    const id = open.items[0]!.id;
+    const site = async () =>
+      (await sample.exportReviewRows({ replied: "site" })).map((row) => row.id);
+    const hidden = async () =>
+      (await sample.exportReviewRows({ replied: "private" })).map((row) => row.id);
+    expect(await hidden()).not.toContain(id);
+    await sample.postReply(id, {
+      body: "Thanks for the suggestion.",
+      shownOnSite: false,
+      emailed: true,
+      recipientEmail: "example@example.invalid",
+    });
+    expect(await hidden()).toContain(id);
+    expect(await site()).not.toContain(id);
+    expect((await sample.exportReviewRows({ replied: false })).map((row) => row.id)).not.toContain(
+      id,
+    );
+    await sample.postReply(id, {
+      body: "Thanks for the feedback.",
+      shownOnSite: true,
+      emailed: false,
+    });
+    expect(await site()).toContain(id);
+    expect(await hidden()).not.toContain(id);
+  });
+
   it("restores filters and layout across navigation for the current store", async () => {
     const sample = createSampleReviewsAdminClient();
     const list = vi.spyOn(sample, "listDecidedReviews");

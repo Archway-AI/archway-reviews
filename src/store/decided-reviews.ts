@@ -5,7 +5,7 @@ import {
 } from "../domain/review-export.ts";
 import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
 import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
-import type { ExtraReviewFilters } from "../domain/review-views.ts";
+import type { ExtraReviewFilters, ReplyFilter } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
 import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
@@ -26,7 +26,7 @@ export interface DecidedReviewFilter extends ExtraReviewFilters {
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
   readonly subject?: "product" | "store";
-  readonly replied?: boolean;
+  readonly replied?: ReplyFilter;
   readonly search?: string;
   readonly limit: number;
   readonly offset: number;
@@ -252,10 +252,15 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
   }
   if (filter.subject !== undefined)
     clauses.push(`r.subject_kind = ${param(filter.subject)}::subject_kind`);
-  if (filter.replied !== undefined)
-    clauses.push(
-      `${filter.replied ? "" : "not "}exists (select 1 from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id)`,
-    );
+  if (filter.replied !== undefined) {
+    const replies = "select 1 from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id";
+    if (filter.replied !== "site")
+      clauses.push(`${filter.replied ? "" : "not "}exists (${replies})`);
+    if (filter.replied === "site" || filter.replied === "private")
+      clauses.push(
+        `${filter.replied === "site" ? "" : "not "}exists (${replies} and p.shown_on_site)`,
+      );
+  }
   if (filter.search !== undefined) {
     const p = param(`%${escapeLike(filter.search)}%`);
     clauses.push(

@@ -372,13 +372,16 @@ export const DECIDED_REVIEW_LIMITS = {
   maxSearchChars: 120,
 } as const;
 
-import { validExtraFilters } from "../domain/review-views.ts";
+import { isReplyScope, validExtraFilters } from "../domain/review-views.ts";
 export function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
   const { limit = DECIDED_REVIEW_LIMITS.defaultLimit, offset = 0, ...filters } = options;
   if (
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
     !validExtraFilters(filters) ||
+    (filters.replied !== undefined &&
+      typeof filters.replied !== "boolean" &&
+      !isReplyScope(filters.replied)) ||
     (filters.assignment === "mine" && !filters.operatorId) ||
     !!(filters.products && filters.productId) ||
     limit > DECIDED_REVIEW_LIMITS.maxLimit ||

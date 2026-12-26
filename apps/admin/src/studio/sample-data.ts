@@ -6690,7 +6690,11 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
     )
     .filter((review) => rating === undefined || review.decided.rating === rating)
     .filter(() => subject !== "store")
-    .filter((review) => replied === undefined || review.replies.length > 0 === replied)
+    .filter(({ replies }) => {
+      if (replied === undefined) return true;
+      if (typeof replied === "boolean") return replies.length > 0 === replied;
+      return replies.length > 0 && replies.some((r) => r.shownOnSite) === (replied === "site");
+    })
     .filter(
       (review) =>
         search === undefined ||

@@ -97,6 +97,28 @@ try {
       assert.equal(await body.inputValue(), "");
       await page.keyboard.press("Escape");
       await page.getByRole("dialog").waitFor({ state: "hidden" });
+      const replyFilter = page.getByRole("combobox", { name: "Reply", exact: true });
+      const started = performance.now();
+      await byKey(button("Published without a reply"));
+      await page.getByText("No reply yet", { exact: true }).first().waitFor();
+      await replies.first().waitFor();
+      const replyChoice = async (name) => {
+        await byKey(replyFilter);
+        const option = page.getByRole("option", { name, exact: true });
+        await option.waitFor();
+        await byKey(option);
+        await page.locator('[role="combobox"]:focus').waitFor();
+      };
+      await replyChoice("Private only");
+      await page.getByText("No reviews match", { exact: true }).waitFor();
+      assert.equal(await replies.count(), 0);
+      await replyChoice("Site reply");
+      await replies.first().waitFor();
+      assert.equal(await replies.count(), 3);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      const replyFilterMs = Math.round(performance.now() - started);
+      await byKey(button("Clear filters"));
+      await page.locator("[data-active-filters]").waitFor({ state: "hidden" });
       const views = page.getByRole("group", { name: "Review views", exact: true });
       const editName = views.getByRole("textbox", { name: "View name" });
       for (const name of ["Morning", "Evening"]) {
@@ -288,6 +310,7 @@ try {
           private: true,
           separateQaApprovals: true,
           downloadRecovery: true,
+          replyFilterMs,
           requestExports: 6,
           reorders,
           rejectMs,

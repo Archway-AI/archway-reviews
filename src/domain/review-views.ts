@@ -60,6 +60,12 @@ export function validExtraFilters(f: ExtraReviewFilters) {
         f.products.split(",").every(isSafeKey)))
   );
 }
+export type ReplyScope = "site" | "private";
+export type ReplyFilter = boolean | ReplyScope;
+export function isReplyScope(value: unknown): value is ReplyScope {
+  return value === "site" || value === "private";
+}
+
 export interface SavedReviewView {
   name: string;
   shared: boolean;
@@ -70,7 +76,7 @@ export interface SavedReviewView {
     state: "all" | "published" | "unpublished" | "rejected";
     rating: 1 | 2 | 3 | 4 | 5 | "all";
     subject: "all" | "product" | "store";
-    reply: "all" | "with" | "without";
+    reply: "all" | "with" | "without" | ReplyScope;
     productId: string;
   };
 }
@@ -121,7 +127,7 @@ export function isSavedView(v: unknown): v is SavedReviewView {
     validExtraFilters(f) &&
     ["published", "rejected", "unpublished", "all"].some((x) => x === f.state) &&
     ["product", "store", "all"].some((x) => x === f.subject) &&
-    ["with", "without", "all"].some((x) => x === f.reply) &&
+    (["with", "without", "all"].some((x) => x === f.reply) || isReplyScope(f.reply)) &&
     ["all", 1, 2, 3, 4, 5].some((x) => x === f.rating) &&
     typeof f.productId === "string" &&
     (f.productId === "" || (isSafeKey(f.productId) && !f.products))

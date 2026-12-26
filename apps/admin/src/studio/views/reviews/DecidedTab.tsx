@@ -46,9 +46,10 @@ export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
 
-import type {
-  ExtraReviewFilters,
-  SavedReviewView,
+import {
+  isReplyScope,
+  type ExtraReviewFilters,
+  type SavedReviewView,
 } from "../../../../../../src/domain/review-views.ts";
 import { validTag } from "../../../../../../src/domain/review-follow-up.ts";
 import { SOURCE_LABELS } from "./sources.ts";
@@ -56,7 +57,7 @@ export interface DecidedFilters extends ExtraReviewFilters {
   readonly state: AdminDecidedState | "all";
   readonly rating: 1 | 2 | 3 | 4 | 5 | "all";
   readonly subject: "product" | "store" | "all";
-  readonly reply: "with" | "without" | "all";
+  readonly reply: SavedReviewView["filters"]["reply"];
   readonly productId: string;
   /** Shown on the product picker; the request sends only the ID. */
   readonly productName: string | null;
@@ -92,7 +93,11 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
     ...(productId === "" ? {} : { productId }),
     ...(filters.rating === "all" ? {} : { rating: filters.rating }),
     ...(filters.subject === "all" ? {} : { subject: filters.subject }),
-    ...(filters.reply === "all" ? {} : { replied: filters.reply === "with" }),
+    ...(filters.reply === "all"
+      ? {}
+      : {
+          replied: isReplyScope(filters.reply) ? filters.reply : filters.reply === "with",
+        }),
     ...(search === "" ? {} : { search }),
     limit: DECIDED_PAGE_SIZE,
     offset: filters.offset,
@@ -125,6 +130,8 @@ const REPLY_OPTIONS = [
   { value: "all", label: "All" },
   { value: "without", label: "No reply yet" },
   { value: "with", label: "Replied" },
+  { value: "site", label: "Site reply" },
+  { value: "private", label: "Private only" },
 ];
 
 const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}…` : text);
@@ -912,6 +919,15 @@ function StoreDecidedTab() {
             <span className="text-sm text-ds-muted tabular-nums">
               {activeFilters} {activeFilters === 1 ? "filter" : "filters"} on
             </span>
+            {filters.reply === "private" ? (
+              <span className="text-sm text-ds-muted">
+                No replies are marked for site display. Check email delivery separately.
+              </span>
+            ) : filters.reply === "site" ? (
+              <span className="text-sm text-ds-muted">
+                At least one reply is marked for display when the review is published.
+              </span>
+            ) : null}
             <Button size="sm" variant="ghost" onClick={clearFilters}>
               Clear filters
             </Button>
