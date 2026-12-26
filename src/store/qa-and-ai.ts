@@ -275,10 +275,16 @@ export async function emailKeys(db: Db, tenant: string) {
  */
 export async function eraseQuestions(db: Db, tenant: string, hashes: string[], now: Date) {
   const result = await db.query<{ id: string }>(
-    `update product_question set state = 'erased', body = '[erased]',
-     author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
-     where tenant_id = $1 and author_email_hmac = any($2::text[])
-     returning id`,
+    `with erased as (
+       update product_question set state = 'erased', body = '[erased]',
+         author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
+       where tenant_id = $1 and author_email_hmac = any($2::text[])
+       returning id
+     ), historical_replies as (
+       update product_answer set state = 'erased', body = '[erased]',
+         author_display_name = null, author_id = null
+       where tenant_id = $1 and yotpo_id is not null and question_id in (select id from erased)
+     ) select id from erased`,
     [tenant, hashes],
   );
   await scrubDeliveriesForErasure(db, tenant, { questionIds: result.rows.map((r) => r.id) }, now);

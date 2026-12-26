@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { requireLead } from "../domain/actor.ts";
 import { allowsCapability, requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -239,6 +240,36 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const pathname = trimTrailingSlashes(url.pathname);
+
+    const qaImport = /^\/v1\/admin\/qa\/imports\/yotpo\/(preview|apply)$/.exec(pathname);
+    if (request.method === "POST" && qaImport) {
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        requireLead(auth.actor);
+        requireCapability(await deps.getEntitlements?.(auth.tenantId), "qaAndAi");
+        const body = await readJsonBody(request);
+        const apply = qaImport[1] === "apply";
+        if (!body || Object.keys(body).some((k) => k !== "batch" && !(apply && k === "planHash")))
+          throw new ReviewError("invalid_command");
+        const hash = body.planHash;
+        if (apply && (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)))
+          throw new ReviewError("invalid_command");
+        return jsonResponse(
+          200,
+          await qaAndAi.importYotpoQa(
+            auth.tenantId,
+            auth.actor,
+            body.batch,
+            apply && typeof hash === "string"
+              ? { mode: "apply", planHash: hash }
+              : { mode: "preview" },
+          ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
 
     if (request.method === "GET" && pathname === "/v1/admin/qa/questions") {
       try {

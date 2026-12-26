@@ -1,3 +1,4 @@
+import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
 import { productFit } from "../store/fit-evidence.ts";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
@@ -308,6 +309,9 @@ export function createQaAndAiService({
   }
 
   return {
+    importYotpoQa(tenant: string, actor: Actor, batch: unknown, command: QaImportCommand) {
+      return importYotpoQa(pool, keyring, clock, tenant, actor, batch, command);
+    },
     async submitQuestion(
       tenant: string,
       input: AuthoredText & { productId: string; email?: string },
