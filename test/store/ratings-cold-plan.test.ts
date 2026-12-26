@@ -133,7 +133,7 @@ it("bounds published export and follow-up work before statistics refresh", async
           true,
         );
         if (fresh) {
-          // A match on every decided title forces the revision join.
+          // Searching every decided title must preserve order and exclude pending edits.
           const searched = { ...page, search: "Title " };
           expect(await decidedReviewExport(db, id, searched)).toEqual(rows);
           expect(await followUpSelection(db, id, searched)).toEqual(selection);

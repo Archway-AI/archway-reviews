@@ -120,10 +120,18 @@ const CANDIDATE_DECISION = `d.scope = 'review' and d.action <> 'revert'
  * Only the decided revision (16 CFR 465): the published revision for published and unpublished
  * reviews, the rejected one for rejected reviews. A pending edit is never selected, matched or
  * filtered on.
+ *
+ * Probe the (review_id, n) primary key once. Joining on tenant inside the probe can
+ * build a tenant-wide bitmap per review before statistics refresh. LIMIT keeps the
+ * unique lookup separate. Both the tenant join and row security still apply.
  */
-const DECIDED_REVISION = `join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
-  and v.n = case when r.state = 'rejected' then eff.revision_n
-                 else coalesce(r.published_revision, eff.revision_n) end`;
+const DECIDED_REVISION = `join lateral (
+    select tenant_id, n, rating, title, body from review_revision
+    where review_id = r.id
+      and n = case when r.state = 'rejected' then eff.revision_n
+                   else coalesce(r.published_revision, eff.revision_n) end
+    limit 1
+  ) v on v.tenant_id = r.tenant_id`;
 
 const EFFECTIVE_DECISION = `join lateral (
     select d.id, d.action, d.reason_code, d.at, d.actor_role, d.revision_n
@@ -156,7 +164,7 @@ const DECIDED_FROM_REVIEWS = `from review r
     limit 1) decided on true
   where ${DECIDED_REVIEW}`;
 
-/** A published review's rating is `r.published_rating`, so only other ratings and search read `v`. */
+/** Match rating and text against the same decided revision the operator sees. */
 function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
   const clauses: string[] = [];
   let readsRevision = false;
@@ -203,9 +211,7 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
   if (filter.state !== undefined)
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
-  if (filter.rating !== undefined && filter.state === "published") {
-    clauses.push(`r.published_rating = ${param(filter.rating)}`);
-  } else if (filter.rating !== undefined) {
+  if (filter.rating !== undefined) {
     clauses.push(`v.rating = ${param(filter.rating)}`);
     readsRevision = true;
   }
@@ -222,11 +228,11 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
     );
     readsRevision = true;
   }
-  // Published reviews have a non-null revision and rating (0001 and 0026).
-  // The effective decision check still excludes imports without a decision.
-  const usePublished = filter.state === "published" && !readsRevision;
-  return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision, usePublished };
+  return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision };
 }
+
+const DECIDED_FROM_EFFECTIVE_REVISION = `from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
+  where ${DECIDED_REVIEW}`;
 
 /** Aggregate the whole selection in one snapshot. No review text, replies or buyer fields.
  * Never return a truncated file that would look like a complete reconciliation. */
@@ -237,13 +243,12 @@ export async function decidedRatingSnapshot(
 ): Promise<RatingSnapshot[] | null> {
   const params: unknown[] = [tenantId];
   const filters = filterSql(filter, params);
-  const rating = filters.usePublished ? "r.published_rating" : "v.rating";
   const { rows } = await db.query<RatingSnapshot>(
     `select r.subject_kind::text as scope, coalesce(r.product_id,'site') as id,
-      array[count(*) filter(where ${rating}=1), count(*) filter(where ${rating}=2),
-            count(*) filter(where ${rating}=3), count(*) filter(where ${rating}=4),
-            count(*) filter(where ${rating}=5)]::int[] as stars
-     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_REVISIONS}${filters.sql}
+      array[count(*) filter(where v.rating=1), count(*) filter(where v.rating=2),
+            count(*) filter(where v.rating=3), count(*) filter(where v.rating=4),
+            count(*) filter(where v.rating=5)]::int[] as stars
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
      group by r.subject_kind,r.product_id
      order by r.subject_kind,r.product_id
      limit 10001`,
@@ -253,9 +258,6 @@ export async function decidedRatingSnapshot(
     return null;
   return rows;
 }
-
-const DECIDED_FROM_EFFECTIVE_REVISION = `from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
-  where ${DECIDED_REVIEW}`;
 
 /** One database snapshot. Refuse overflow rather than return a plausible partial file.
  * Use the page's ordering and effective revision, including when a newer edit is pending. */
@@ -268,9 +270,8 @@ export async function decidedReviewExport(
   const filters = filterSql(filter, params);
   const { rows } = await db.query<ReviewExportRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
-      ${filters.usePublished ? "r.published_revision" : "v.n"} as "revisionN",
-      ${filters.usePublished ? "r.published_rating" : "v.rating"} as rating, r.submitted_at as "submittedAt"
-     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
+      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
      order by r.submitted_at desc,r.id desc limit ${REVIEW_EXPORT_LIMIT + 1}`,
     params,
   );
@@ -290,8 +291,8 @@ export async function followUpSelection(
   const filters = filterSql(filter, params);
   const { rows } = await db.query<TeamRow & { revision: number; state: string }>(
     `select chosen.*,coalesce(f.version,0) as version,coalesce(f.tags,'{}'::text[]) as tags,coalesce(f.escalated,false) as escalated
-   from (select r.id,r.state,${filters.usePublished ? "r.published_revision" : "v.n"} as revision
-     ${filters.usePublished ? DECIDED_FROM_REVIEWS : DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
+   from (select r.id,r.state,v.n as revision
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
      order by r.id limit ${FOLLOW_UP_LIMIT + 1}) chosen
    left join review_follow_up f on f.tenant_id=$1 and f.review_id=chosen.id order by chosen.id`,
     params,
