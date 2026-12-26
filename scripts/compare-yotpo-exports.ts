@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { normalizeYotpoRecord } from "../src/domain/csv-vendors.ts";
+import { explicitImportStatus, normalizeYotpoRecord } from "../src/domain/csv-vendors.ts";
 import { isSafeKey } from "../src/domain/safe-key.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 
@@ -54,10 +54,8 @@ function uncertainVisibility(record: Record<string, string>) {
   const positive = /^(true|t|yes|y|1)$/i.test(published);
   if (!positive && !/^(false|f|no|n|0)$/i.test(published)) return true;
   if (!status && !reviewStatus) return false;
-  const withoutFlag = normalizeYotpoRecord({ ...record, published: "" });
-  return withoutFlag
-    ? !!withoutFlag.visibilityUnconfirmed || positive !== (withoutFlag.sourceStatus === "published")
-    : positive;
+  const supplied = explicitImportStatus(reviewStatus || status);
+  return !supplied || positive !== (supplied === "published");
 }
 
 type Snapshot = ReturnType<typeof receipt>;

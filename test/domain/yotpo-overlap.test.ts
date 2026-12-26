@@ -199,3 +199,21 @@ it("ignores column order while detecting a changed field name, a move to a publi
     needsReview: true,
   });
 });
+
+it.each([
+  [true, 0],
+  [false, 2],
+] as const)(
+  "checks raw publication flags before applying disclosure holds (Published=%s)",
+  async (flag, unresolvedRows) => {
+    const csv = withColumn("Incentivized", "true").replace(
+      "text,published,true",
+      "text,published," + String(flag),
+    );
+    expect(
+      await compareYotpoExports(receipt(csv, false), [Buffer.from(csv)], receipt(csv, true), [
+        Buffer.from(csv),
+      ]),
+    ).toMatchObject({ unchanged: 5, unresolvedRows, needsReview: !flag });
+  },
+);

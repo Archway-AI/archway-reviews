@@ -122,6 +122,15 @@ function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceSt
   return "pending";
 }
 
+/** Only the vendor's status label, before importer holds and legacy defaults. */
+export function explicitImportStatus(
+  raw: string | undefined,
+): NormalizedImportRow["sourceStatus"] | undefined {
+  if (!raw) return undefined;
+  const state = normalizeStatus(raw);
+  return state === "pending" && !EXPLICIT_PENDING.test(raw) ? undefined : state;
+}
+
 function clampRating(raw: string | undefined): number {
   const n = Number.parseInt(raw ?? "0", 10);
   return Number.isInteger(n) && n >= 1 && n <= 5 ? n : 0;
