@@ -122,6 +122,18 @@ export const localChecks: LocalCheck[] = [
   {
     id: "M08",
     vendor: "Yotpo",
+    tasks: ["Transfer public Q&A", "Audit restricted threads"],
+    scope:
+      "Separate normalized public threads with merchant replies. Reject restricted records. No vendor extraction, automatic approvals or merchant reconciliation.",
+    files: [
+      "test/api/yotpo-qa-import.test.ts",
+      "test/api/wave4-integration.test.ts",
+      "scripts/check-studio-inbox.mjs",
+    ],
+  },
+  {
+    id: "M08",
+    vendor: "Yotpo",
     tasks: ["Reconcile the final 24 hours", "Compare hides and deletes"],
     scope:
       "Declared 24-hour overlap and synthetic visibility changes. No vendor completeness, live edits, automatic deletion or Q&A coverage.",
@@ -138,6 +150,13 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Compare independent star counts"],
     scope: "Small synthetic cutover with fixed per-product and store rating counts.",
     files: ["test/service/migration-cutover.test.ts"],
+  },
+  {
+    id: "M10",
+    tasks: ["Transfer opt-outs"],
+    scope:
+      "Declared email and SMS opt-outs on synthetic orders. Capture delivery only. No evidence of vendor completeness, opt-ins or pending sends.",
+    files: ["test/api/opt-out-import.test.ts"],
   },
   {
     id: "R01",
@@ -190,6 +209,17 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Select across pages", "Exclude items"],
     scope: "Cross-page team updates with exclusions. Publication is a separate decision.",
     files: ["test/service/review-follow-up.test.ts"],
+  },
+  {
+    id: "R04",
+    tasks: ["Retry partial failures", "Undo a bulk action", "Repeat with ratings permuted"],
+    scope:
+      "Current queue session, selected unchanged items with unknown outcomes and one confirmed rejection reversal. No publication undo. Swapped ratings in PostgreSQL.",
+    files: [
+      "test/service/w0d-bulk-moderation.test.ts",
+      "apps/admin/test/w0d-queue-bulk.test.tsx",
+      "scripts/check-studio-inbox.mjs",
+    ],
   },
   {
     id: "R05",
@@ -264,6 +294,18 @@ export const localChecks: LocalCheck[] = [
       "scripts/verify-request-form.mjs",
       "test/service/request-parity.test.ts",
       "test/api/hosted-review-form.test.ts",
+    ],
+  },
+  {
+    id: "C04",
+    tasks: ["Show variant questions", "Edit answers"],
+    scope:
+      "Unambiguous purchased variants, edits and retargeting on synthetic orders. No category targeting or installed host evidence.",
+    files: [
+      "test/api/variant-questions.test.ts",
+      "test/api/question-capacity.test.ts",
+      "test/store/answer-visibility.test.ts",
+      "scripts/check-question-targets.mjs",
     ],
   },
   {

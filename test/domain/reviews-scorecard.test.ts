@@ -123,7 +123,16 @@ it("keeps current fixture pointers separate from build results and host verifica
         ? ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"]
         : [],
     );
-    expect(files("Transfer public Q&A")).toEqual([]);
+    expect(files("Transfer public Q&A")?.includes("test/api/yotpo-qa-import.test.ts")).toBe(
+      vendor === "Yotpo",
+    );
+    expect(files("Transfer opt-outs")).toEqual(["test/api/opt-out-import.test.ts"]);
+    expect(files("Show variant questions")).toContain("scripts/check-question-targets.mjs");
+    expect(files("Show category questions")).toEqual([]);
+    expect(files("Undo a bulk action")).toContain("apps/admin/test/w0d-queue-bulk.test.tsx");
+    expect(files("Repeat with ratings permuted")).toContain(
+      "test/service/w0d-bulk-moderation.test.ts",
+    );
     expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
     expect(files("Compare independent star counts")).toContain(
       "test/service/migration-cutover.test.ts",
