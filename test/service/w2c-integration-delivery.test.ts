@@ -298,6 +298,33 @@ describe("W2-C integration delivery engine", () => {
       ]);
     });
 
+    it("observes Retry-After for a connector and respects disconnection during the wait", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      const retryAt = w.clock.now().getTime() + 3 * MINUTE;
+      reset(async () => ({ status: 503, retryAfter: { atMs: retryAt } }));
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 1, retried: 1 });
+      w.clock.advance(3 * MINUTE - 1);
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 0 });
+      await svc.saveConnector(
+        tenantId,
+        "klaviyo",
+        { enabled: false, settings: { syncProfileAttributes: false } },
+        lead,
+      );
+      w.clock.advance(1);
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({
+        claimed: 1,
+        skipped: 1,
+        delivered: 0,
+      });
+      expect(sent).toHaveLength(1);
+      expect(await rows(tenantId)).toMatchObject([
+        { status: "skipped", lastError: "connector_disabled" },
+      ]);
+    });
+
     it("retries a 503 with backoff and dead-letters a 401 at once", async () => {
       const tenantId = await buyerTenant();
       await klaviyo(tenantId, false);

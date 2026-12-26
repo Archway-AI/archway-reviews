@@ -1,7 +1,11 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
-import { allResolvedIpsArePublic } from "../domain/outbound-webhooks.ts";
+import {
+  allResolvedIpsArePublic,
+  deliveryRetryAfter,
+  type RetryAfter,
+} from "../domain/outbound-webhooks.ts";
 
 export async function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
   if (isIP(hostname) !== 0) return [hostname];
@@ -53,7 +57,9 @@ export interface PinnedHttpsRequest {
   readonly body: string;
   readonly timeoutMs: number;
 }
-export type PinnedHttpsTransport = (request: PinnedHttpsRequest) => Promise<{ status: number }>;
+export type PinnedHttpsTransport = (
+  request: PinnedHttpsRequest,
+) => Promise<{ status: number; retryAfter?: RetryAfter }>;
 
 export function createPinnedHttpsTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
@@ -82,8 +88,12 @@ export function createPinnedHttpsTransport(
         },
         (res) => {
           const status = res.statusCode ?? 0;
+          const retryAfter =
+            status === 429 || status === 503
+              ? deliveryRetryAfter(res.headersDistinct?.["retry-after"])
+              : undefined;
           res.destroy();
-          resolve({ status });
+          resolve(retryAfter ? { status, retryAfter } : { status });
         },
       );
       req.on("timeout", () => req.destroy(new Error("timeout")));

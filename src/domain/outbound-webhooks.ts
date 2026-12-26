@@ -77,11 +77,28 @@ export function verifyOutboundWebhookSignature(input: VerifyOutboundWebhookInput
   return given.byteLength === expected.byteLength && timingSafeEqual(given, expected);
 }
 
+export type RetryAfter = { readonly seconds: number } | { readonly atMs: number };
+
+/** Keep only a single, unambiguous server delay. Never store the response header. */
+export function deliveryRetryAfter(values?: readonly string[]): RetryAfter | undefined {
+  if (values?.length !== 1) return;
+  const value = values[0]!.trim();
+  if (/^\d+$/.test(value))
+    return { seconds: Math.min(Number(value), WEBHOOK_RETRY_BACKOFF_SECONDS.at(-1)!) };
+  const date = new Date(value);
+  if (Number.isFinite(date.getTime()) && date.toUTCString() === value)
+    return { atMs: date.getTime() };
+}
+
 /**
  * When to retry after `attempts` failed deliveries, or `null` once the attempt budget is spent
  * (the delivery moves to `dead_letter`).
  */
-export function nextWebhookRetryAt(attempts: number, now: Date): Date | null {
+export function nextWebhookRetryAt(
+  attempts: number,
+  now: Date,
+  retryAfter?: RetryAfter,
+): Date | null {
   if (!Number.isSafeInteger(attempts) || attempts < 1) {
     return new Date(now.getTime() + WEBHOOK_RETRY_BACKOFF_SECONDS[0] * 1000);
   }
@@ -90,7 +107,12 @@ export function nextWebhookRetryAt(attempts: number, now: Date): Date | null {
     WEBHOOK_RETRY_BACKOFF_SECONDS[
       Math.min(attempts - 1, WEBHOOK_RETRY_BACKOFF_SECONDS.length - 1)
     ]!;
-  return new Date(now.getTime() + delay * 1000);
+  const backoff = now.getTime() + delay * 1000;
+  if (!retryAfter) return new Date(backoff);
+  const requested =
+    "seconds" in retryAfter ? now.getTime() + retryAfter.seconds * 1000 : retryAfter.atMs;
+  const ceiling = now.getTime() + WEBHOOK_RETRY_BACKOFF_SECONDS.at(-1)! * 1000;
+  return new Date(Math.max(backoff, Math.min(requested, ceiling)));
 }
 
 /**

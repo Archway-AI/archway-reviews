@@ -36,6 +36,7 @@ import {
   signOutboundWebhookPayload,
   validateOutboundWebhookInput,
   type OutboundWebhookTopic,
+  type RetryAfter,
 } from "../domain/outbound-webhooks.ts";
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -132,11 +133,10 @@ export interface DispatchReport {
   readonly deadLettered: number;
 }
 
-type Failure = { readonly statusCode: number | null; readonly error: string };
-
-const fail = (error: string, statusCode: number | null = null) => ({
+const fail = (error: string, statusCode: number | null = null, retryAfter?: RetryAfter) => ({
+  retryAfter,
   ok: false as const,
-  failure: { statusCode, error } satisfies Failure,
+  failure: { statusCode, error },
 });
 
 export type OutboundWebhookService = ReturnType<typeof createOutboundWebhookService>;
@@ -163,7 +163,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     now: Date,
     lookup: typeof defaultResolveHostIps,
     onSendLease: (sendLeaseUntil: Date) => void,
-  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | "withdrawn"> {
+  ): Promise<{ ok: true; status: number } | ReturnType<typeof fail> | "withdrawn"> {
     const checked = validateHttpsMediaUrl(row.url);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
@@ -227,7 +227,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       return "withdrawn";
     }
     try {
-      const { status } = await transport({
+      const { status, retryAfter } = await transport({
         url: checked.url,
         pinnedIp,
         headers,
@@ -235,7 +235,11 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         timeoutMs,
       });
       if (status >= 200 && status < 300) return { ok: true, status };
-      return fail(status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`, status);
+      return fail(
+        status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`,
+        status,
+        retryAfter,
+      );
     } catch (error) {
       const name = error instanceof Error ? error.name : "";
       return fail(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network_error");
@@ -489,7 +493,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
               continue;
             }
             const nextAttemptAt = row.enabled
-              ? nextWebhookRetryAt(row.attempts + 1, finishedAt)
+              ? nextWebhookRetryAt(row.attempts + 1, finishedAt, outcome.retryAfter)
               : null;
             const recorded = await run(tenantId, (db) =>
               store.markFailed(db, tenantId, row.id, {

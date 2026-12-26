@@ -27,7 +27,7 @@ import {
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
-import { nextWebhookRetryAt } from "../domain/outbound-webhooks.ts";
+import { nextWebhookRetryAt, type RetryAfter } from "../domain/outbound-webhooks.ts";
 import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
@@ -129,7 +129,11 @@ export type IntegrationEventInput =
 
 /** What one send attempt came to, before it is turned into a stored outcome. */
 type SendResult =
-  | { readonly kind: "status"; readonly status: number }
+  | {
+      readonly kind: "status";
+      readonly status: number;
+      readonly retryAfter: RetryAfter | undefined;
+    }
   | { readonly kind: "refused"; readonly error: string }
   | { readonly kind: "failed"; readonly error: "timeout" | "network_error" };
 
@@ -206,8 +210,9 @@ function retryOrDeadLetter(
   statusCode: number | null,
   error: string,
   now: Date,
+  retryAfter?: RetryAfter,
 ): store.DeliveryOutcome {
-  const nextAttemptAt = nextWebhookRetryAt(row.attempts + 1, now);
+  const nextAttemptAt = nextWebhookRetryAt(row.attempts + 1, now, retryAfter);
   return nextAttemptAt
     ? { status: "pending", nextAttemptAt, statusCode, error }
     : { status: "dead_letter", statusCode, error };
@@ -276,7 +281,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
   async function send(call: DeliveryHttpCall, target: Destination): Promise<SendResult> {
     if (target.kind !== "pinned") return target;
     try {
-      const { status } = await transport({
+      const { status, retryAfter } = await transport({
         url: target.url,
         pinnedIp: target.pinnedIp,
         method: call.method,
@@ -284,7 +289,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         body: call.body,
         timeoutMs,
       });
-      return { kind: "status", status };
+      return { kind: "status", status, retryAfter };
     } catch (error) {
       const name = error instanceof Error ? error.name : "";
       const timedOut =
@@ -492,7 +497,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
           const error = statusError(status);
           return outcome({ status: "dead_letter", statusCode: status, error });
         }
-        return outcome(retryOrDeadLetter(row, status, statusError(status), now));
+        return outcome(retryOrDeadLetter(row, status, statusError(status), now, sent.retryAfter));
       }
     }
   }

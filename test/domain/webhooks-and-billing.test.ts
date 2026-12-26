@@ -35,6 +35,7 @@ import {
   generateWebhookSigningSecret,
   isValidEventId,
   nextWebhookRetryAt,
+  deliveryRetryAfter,
   prepareOutboundPayload,
   signOutboundWebhookPayload,
   validateOutboundWebhookInput,
@@ -207,6 +208,31 @@ describe("outbound webhook domain", () => {
     expect(delays).toEqual([60, 300, 1800, 7200, 43200]);
     expect(nextWebhookRetryAt(6, now)).toBeNull();
     expect(nextWebhookRetryAt(9, now)).toBeNull();
+  });
+
+  it("keeps Retry-After between the normal backoff and the longest retry window", () => {
+    const now = new Date("2026-12-01T00:00:00Z");
+    const due = (values: string[], attempts = 1) =>
+      nextWebhookRetryAt(attempts, now, deliveryRetryAfter(values))?.toISOString();
+    expect(due([" 00120 "])).toBe("2026-12-01T00:02:00.000Z");
+    expect(due(["Tue, 01 Dec 2026 00:03:01 GMT"])).toBe("2026-12-01T00:03:01.000Z");
+    expect(due(["120"], 2)).toBe("2026-12-01T00:05:00.000Z");
+    expect(due(["9".repeat(400)])).toBe("2026-12-01T12:00:00.000Z");
+    expect(due(["Wed, 02 Dec 2026 00:03:01 GMT"])).toBe("2026-12-01T12:00:00.000Z");
+    expect(due(["99999"], 6)).toBeUndefined();
+    for (const values of [
+      [],
+      [""],
+      ["120", "180"],
+      ["120, 180"],
+      ["-120"],
+      ["1e3"],
+      ["99.99"],
+      ["Mon, 30 Nov 2026 00:00:00 GMT"],
+      ["2027-01-01"],
+      ["Mon, 01 Dec 2026 00:05:00 GMT"],
+    ])
+      expect(due(values)).toBe("2026-12-01T00:01:00.000Z");
   });
 
   it("strips every rating-like field from unpublished-content events (FTC 16 CFR 465)", () => {

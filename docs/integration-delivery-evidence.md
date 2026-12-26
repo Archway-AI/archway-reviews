@@ -27,3 +27,16 @@ The regression suite checks a competing worker, connector disablement, late reso
 The benchmark's final assertion requires one DNS call per batch. On the baseline it intentionally failed after recording the eight calls. The measured reduction is seven resolver calls per eight-event batch. Median and p95 duration increased in these sequential runs under varying shared Studio load. These samples give no evidence of improved elapsed time. Repeat on an isolated worker before setting a latency target. A PostgreSQL client call count also does not measure actual packet count or lock waits.
 
 Live partner behavior, production DNS delays and external delivery receipts remain unverified. A remote acknowledgement lost after acceptance can still produce a retry. Consumers should deduplicate by event ID. The lease check does not make the database and remote service one atomic transaction.
+
+## Slow down retries for an individual delivery
+
+On `619d5242` a synthetic webhook with HTTP 429 and a 120-second delay, and a Klaviyo delivery with HTTP 503 and an absolute date three minutes ahead, were each claimed one millisecond before the requested time. Both workers had discarded the response header and used the one-minute first backoff.
+
+Both workers now read a single `Retry-After` on 429 and 503. Whole seconds count from completion of the attempt. HTTP dates use the canonical GMT form, such as `Tue, 01 Dec 2026 00:03:01 GMT`. Malformed, repeated, and expired values cannot shorten the regular delay. The longest delay stays at twelve hours, including when a receiver asks for more. The sixth failure still exhausts the retry budget. The next attempt remains in PostgreSQL, with no timer occupying a worker and no response headers saved. The change applies per delivery. It does not suspend a tenant, endpoint or other events. Disabling a connector during the wait still prevents its next send. Rolling back the worker preserves existing scheduled times and restores the old backoff for future failures.
+
+Run the two timing probes without external accounts or network traffic. Each uses a disposable PostgreSQL 18 database, a deterministic clock and a capture transport. The webhook probe counts sends across two shops sharing the event ID and endpoint URL. The connector probe requires one outbound attempt in total. Repeat the existing dispatch benchmark above to measure the normal HTTP 202 path.
+
+```sh
+pnpm test --maxWorkers=1 test/service/webhooks-and-billing.test.ts test/service/w2c-integration-delivery.test.ts -t 'observes Retry-After'
+pnpm test --maxWorkers=1 test/domain/webhooks-and-billing.test.ts test/service/webhooks-and-billing.test.ts -t 'Retry-After|pins the real https'
+```
