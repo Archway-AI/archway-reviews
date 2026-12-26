@@ -157,7 +157,7 @@ describe("defineArchwayReviewsElement", () => {
     );
     expect(html).toContain("<summary>عرض النص الأصلي</summary>");
     expect(html).toContain(
-      '<div lang="es"><h3>Excelente</h3><p>Muy bueno &lt;b&gt;y&lt;/b&gt;.</p></div>',
+      '<div lang="es" dir="ltr"><h3>Excelente</h3><p>Muy bueno &lt;b&gt;y&lt;/b&gt;.</p></div>',
     );
     expect(html).not.toContain("<b>");
   });

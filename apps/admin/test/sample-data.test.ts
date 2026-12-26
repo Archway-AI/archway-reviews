@@ -403,6 +403,19 @@ describe("sample data: decided reviews", () => {
     expect((await apiError(client.listDecidedReviews({ limit: 0 }))).status).toBe(400);
   });
 
+  it("refuses to reuse an accepted reply command in the same store", async () => {
+    const client = fresh();
+    const input = {
+      commandId: crypto.randomUUID(),
+      body: "Thanks!",
+      shownOnSite: true,
+      emailed: false,
+    };
+    await client.postReply("rev-d-205", input);
+    expect((await apiError(client.postReply("rev-d-205", input))).status).toBe(409);
+    expect((await fresh().postReply("rev-d-205", input)).reviewId).toBe("rev-d-205");
+  });
+
   it("blocks a lint-failing reply unless a lead override is given", async () => {
     const client = fresh();
     const body = "If you remove your review we will send you a refund.";
@@ -1027,6 +1040,18 @@ describe("sample data: every client method", () => {
   > = {
     getModerationQueue: (c) => c.getModerationQueue(),
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
+    bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
+    getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+    saveReviewFollowUp: (c) =>
+      c.saveReviewFollowUp("rev-d-201", {
+        version: 0,
+        tags: ["fit"],
+        note: "Review with team",
+        escalated: false,
+        assignment: "claim",
+      }),
+    exportReviewRows: (c) => c.exportReviewRows(),
+    exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
     listProducts: (c) => c.listProducts(),
@@ -1118,6 +1143,7 @@ describe("sample data: every client method", () => {
       });
       return c.editReply("rev-d-201", id, { body: "Thanks so much for the review." });
     },
+    getFitEvidence: (c) => c.getFitEvidence("boots"),
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>
@@ -1226,6 +1252,11 @@ describe("sample data: every client method", () => {
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
+    getReplyTemplates: (c) => c.getReplyTemplates(),
+    setReplyTemplates: (c) => c.setReplyTemplates({ version: 0, templates: [] }),
+    getReviewViews: (c) => c.getReviewViews(),
+    setReviewViews: (c) => c.setReviewViews({ version: 0, views: [] }),
+    previewImport: (c) => c.previewImport({ format: "judgeme", payload: "body,rating\nGreat,5" }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
     copyImportPictures: (c) =>
       c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),

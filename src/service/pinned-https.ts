@@ -13,6 +13,29 @@ export function selectPinnedIp(ips: readonly string[]): string | undefined {
   return allResolvedIpsArePublic(ips) ? ips[0] : undefined;
 }
 
+/** One tenant batch only. Share an outstanding lookup, never a completed DNS answer. */
+export function createDispatchLookup(
+  resolveHostIps: typeof defaultResolveHostIps,
+  timeoutMs: number,
+): typeof defaultResolveHostIps {
+  const pending = new Map<string, Promise<readonly string[]>>();
+  return (hostname) => {
+    const active = pending.get(hostname);
+    if (active) return active;
+    let timer: ReturnType<typeof setTimeout>;
+    const lookup = new Promise<readonly string[]>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      // A late OS result cannot reopen a timed-out promise or start an HTTP request.
+      resolveHostIps(hostname).then(resolve, reject);
+    }).finally(() => {
+      clearTimeout(timer);
+      pending.delete(hostname);
+    });
+    pending.set(hostname, lookup);
+    return lookup;
+  };
+}
+
 export function pinnedLookup(pinnedIp: string): LookupFunction {
   const family = pinnedIp.includes(":") ? 6 : 4;
   return (_host, opts, cb) => {

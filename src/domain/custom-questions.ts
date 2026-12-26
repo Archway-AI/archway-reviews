@@ -6,6 +6,7 @@ import {
   REVIEW_ATTRIBUTE_LIMITS,
   type ReviewAttribute,
 } from "./review-attributes.ts";
+import { isSafeKey } from "./safe-key.ts";
 import { foldForChecks } from "./text-fold.ts";
 
 /**
@@ -19,7 +20,18 @@ export const CUSTOM_QUESTION_KINDS = [
   "profile_attribute",
 ] as const;
 export type CustomQuestionKind = (typeof CUSTOM_QUESTION_KINDS)[number];
-export type CustomQuestionScope = "store" | "products";
+export type CustomQuestionTarget =
+  | {
+      readonly scope: "store" | "products";
+      readonly variantProductId?: never;
+      readonly variantIds?: never;
+    }
+  | {
+      readonly scope: "variants";
+      readonly variantProductId: string;
+      readonly variantIds: readonly string[];
+    };
+export type CustomQuestionScope = CustomQuestionTarget["scope"];
 
 /**
  * The key, label and choice limits come from `REVIEW_ATTRIBUTE_LIMITS`, so every answer stored is
@@ -39,19 +51,19 @@ export const CUSTOM_QUESTION_LIMITS = {
   maxSelections: REVIEW_ATTRIBUTE_LIMITS.maxChoices,
   maxSortOrder: 10_000,
   maxProductIds: 500,
+  maxVariantIds: 500,
   maxProductId: 512,
 } as const;
 
-interface QuestionCommon {
+type QuestionCommon = CustomQuestionTarget & {
   readonly attributeKey: string;
   readonly label: string;
   readonly helpText: string | null;
   readonly required: boolean;
   readonly enabled: boolean;
   readonly sortOrder: number;
-  readonly scope: CustomQuestionScope;
   readonly productIds: readonly string[];
-}
+};
 
 /** What a merchant defines: the admin JSON minus the stored id and timestamps. */
 export type CustomQuestionDefinition =
@@ -84,7 +96,14 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
 /** What the storefront sees. */
 export type PublicQuestion = DistributiveOmit<
   CustomQuestion,
-  "id" | "enabled" | "scope" | "productIds" | "createdAt" | "updatedAt"
+  | "id"
+  | "enabled"
+  | "scope"
+  | "productIds"
+  | "variantProductId"
+  | "variantIds"
+  | "createdAt"
+  | "updatedAt"
 >;
 
 export type QuestionIssueCode =
@@ -101,6 +120,9 @@ export type QuestionIssueCode =
   | "out_of_range"
   | "too_many_product_ids"
   | "duplicate_product_id"
+  | "too_many_variant_ids"
+  | "duplicate_variant_id"
+  | "invalid_target_id"
   | "forbidden_signal"
   | "email_not_allowed";
 
@@ -124,6 +146,8 @@ const MUTABLE_COMMON_FIELDS = [
   "sortOrder",
   "scope",
   "productIds",
+  "variantProductId",
+  "variantIds",
 ];
 const IMMUTABLE_FIELDS = new Set(["id", "kind", "attributeKey", "createdAt", "updatedAt"]);
 
@@ -182,7 +206,7 @@ function readHelpText(issues: Issues, raw: unknown): string | null | undefined {
 }
 
 function readScope(issues: Issues, raw: unknown): CustomQuestionScope | undefined {
-  if (raw === "store" || raw === "products") return raw;
+  if (raw === "store" || raw === "products" || raw === "variants") return raw;
   return fail(issues, "scope", "invalid_type");
 }
 
@@ -208,9 +232,30 @@ function readProductIds(
     else if (seen.has(id)) issues.push({ field: at, code: "duplicate_product_id" });
     else seen.add(id);
   });
-  if (scope === "store" && raw.length > 0) issues.push({ field, code: "too_many_product_ids" });
+  if (scope !== "products" && raw.length > 0) issues.push({ field, code: "too_many_product_ids" });
   if (scope === "products" && raw.length === 0) issues.push({ field, code: "required" });
   return issues.length === before ? (raw as string[]) : undefined;
+}
+
+function readVariantTarget(issues: Issues, input: Record<string, unknown>) {
+  const { variantProductId, variantIds } = input;
+  if (input.scope !== "variants") {
+    for (const field of ["variantProductId", "variantIds"]) {
+      if (Object.hasOwn(input, field)) issues.push({ field, code: "unknown_field" });
+    }
+    return {};
+  }
+  if (typeof variantProductId !== "string" || !isSafeKey(variantProductId))
+    issues.push({ field: "variantProductId", code: "invalid_target_id" });
+  if (!Array.isArray(variantIds) || variantIds.length === 0)
+    return fail(issues, "variantIds", "required");
+  if (variantIds.length > CUSTOM_QUESTION_LIMITS.maxVariantIds)
+    return fail(issues, "variantIds", "too_many_variant_ids");
+  if (variantIds.some((id) => typeof id !== "string" || !isSafeKey(id)))
+    return fail(issues, "variantIds", "invalid_target_id");
+  if (new Set(variantIds).size !== variantIds.length)
+    return fail(issues, "variantIds", "duplicate_variant_id");
+  return { variantProductId, variantIds };
 }
 
 function readOptions(issues: Issues, raw: unknown): readonly string[] | undefined {
@@ -308,6 +353,7 @@ function readDefinition(
     ),
     scope,
     productIds: readProductIds(issues, input.productIds, scope),
+    ...readVariantTarget(issues, input),
     ...KIND_READERS[kind](issues, input),
   };
   issues.push(...lintSignals(question));
@@ -371,7 +417,12 @@ export function parseCustomQuestionPatch(
     else if (!mutable.has(field)) issues.push({ field, code: "unknown_field" });
     else input[field] = value;
   }
-  if (raw.scope === "store" && raw.productIds === undefined) input.productIds = [];
+  if ((raw.scope === "store" || raw.scope === "variants") && raw.productIds === undefined)
+    input.productIds = [];
+  if (existing.scope === "variants" && input.scope !== "variants") {
+    if (!Object.hasOwn(raw, "variantProductId")) delete input.variantProductId;
+    if (!Object.hasOwn(raw, "variantIds")) delete input.variantIds;
+  }
   return readDefinition(issues, existing.kind, existing.attributeKey, input);
 }
 
@@ -391,15 +442,48 @@ export function questionLimitReason(
   return null;
 }
 
-/** An enabled question asked on every product, or on the products it lists. */
+/** Variant questions need unambiguous purchase evidence from a signed order. */
 export function isApplicable(
   question: CustomQuestionDefinition,
   productId: string | null,
+  purchasedVariantId?: string,
 ): boolean {
+  if (!question.enabled) return false;
+  if (question.scope === "store") return true;
+  if (question.scope === "products")
+    return productId !== null && question.productIds.includes(productId);
   return (
-    question.enabled &&
-    (question.scope === "store" || (productId !== null && question.productIds.includes(productId)))
+    question.variantProductId === productId &&
+    purchasedVariantId !== undefined &&
+    question.variantIds.includes(purchasedVariantId)
   );
+}
+
+/**
+ * Occupied keys stay editable when applicable. Other rows (including hidden
+ * answers) consume capacity. Give free slots to required questions first,
+ * breaking ties by merchant display order. Never evict a saved answer.
+ */
+export function questionsForReview(
+  definitions: readonly CustomQuestion[],
+  productId: string | null,
+  variantId?: string,
+  storedKeys: readonly string[] = [],
+) {
+  const eligible = definitions.filter((question) => isApplicable(question, productId, variantId));
+  if (storedKeys.length === 0 && eligible.length <= REVIEW_ATTRIBUTE_LIMITS.maxCount)
+    return { questions: eligible, otherRows: 0 };
+  const occupied = new Set(storedKeys);
+  const otherRows = occupied.size - eligible.filter((q) => occupied.has(q.attributeKey)).length;
+  if (eligible.length + otherRows <= REVIEW_ATTRIBUTE_LIMITS.maxCount)
+    return { questions: eligible, otherRows };
+  for (const required of [true, false]) {
+    for (const question of eligible) {
+      if (occupied.size >= REVIEW_ATTRIBUTE_LIMITS.maxCount) break;
+      if (question.required === required) occupied.add(question.attributeKey);
+    }
+  }
+  return { questions: eligible.filter((q) => occupied.has(q.attributeKey)), otherRows };
 }
 
 export function toPublicQuestion(question: CustomQuestion): PublicQuestion {
@@ -408,6 +492,8 @@ export function toPublicQuestion(question: CustomQuestion): PublicQuestion {
     enabled: _enabled,
     scope: _scope,
     productIds: _productIds,
+    variantProductId: _variantProductId,
+    variantIds: _variantIds,
     createdAt: _createdAt,
     updatedAt: _updatedAt,
     ...shown
@@ -475,7 +561,7 @@ function readAnswer(
 
 /**
  * Turns a buyer's answers into `review_attribute` rows. `applicable` is every question asked on
- * the review's product; `otherRows` counts the review's rows under keys no question owns, which
+ * the review's product. `otherRows` counts the review's rows outside the questions asked, which
  * a submit keeps, so the review never passes the 10-row cap. The star rating is never an input.
  */
 export function parseAnswers(
@@ -485,7 +571,7 @@ export function parseAnswers(
 ): Result<ReviewAttribute[], readonly AnswerError[]> {
   const keys = Object.keys(answers);
   const tooMany: AnswerError = { attributeKey: "*", code: "too_many_answers" };
-  if (keys.length > REVIEW_ATTRIBUTE_LIMITS.maxCount) return err([tooMany]);
+  if (keys.length + otherRows > REVIEW_ATTRIBUTE_LIMITS.maxCount) return err([tooMany]);
   const asked = new Set(applicable.map((question) => question.attributeKey));
   const errors: AnswerError[] = keys
     .filter((key) => !asked.has(key))
@@ -501,7 +587,6 @@ export function parseAnswers(
     if (typeof row === "string") errors.push({ attributeKey, code: row });
     else rows.push(row);
   }
-  if (keys.length + otherRows > REVIEW_ATTRIBUTE_LIMITS.maxCount) errors.push(tooMany);
   return errors.length > 0 ? err(errors) : ok(rows);
 }
 

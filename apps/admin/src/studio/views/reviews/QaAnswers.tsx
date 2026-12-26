@@ -85,7 +85,10 @@ function AnswerEditor(props: {
   );
 }
 
-function AnswerRow(props: { readonly answer: AdminQaListedAnswer }) {
+function AnswerRow(props: {
+  readonly answer: AdminQaListedAnswer;
+  readonly questionPublished: boolean;
+}) {
   const { answer } = props;
   const { client } = useStudio();
   const formatTime = useStoreTime();
@@ -116,14 +119,20 @@ function AnswerRow(props: { readonly answer: AdminQaListedAnswer }) {
       )}
       {answer.state !== "erased" && !editing ? (
         <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={toggle.disabled}
-            onClick={() => void toggle.run(answer.state === "published" ? "hidden" : "published")}
-          >
-            {answer.state === "published" ? "Hide" : "Publish"}
-          </Button>
+          {answer.state === "hidden" && !props.questionPublished ? (
+            <p className="text-xs text-ds-muted">
+              Publish the question before publishing this answer.
+            </p>
+          ) : (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={toggle.disabled}
+              onClick={() => void toggle.run(answer.state === "published" ? "hidden" : "published")}
+            >
+              {answer.state === "published" ? "Hide" : "Publish"}
+            </Button>
+          )}
           {answer.authorKind === "merchant" ? (
             <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
               Edit
@@ -150,7 +159,11 @@ export function AnswerList(props: { readonly question: AdminQaQuestion }) {
       ) : null}
       <ul className="min-w-0 space-y-2">
         {answers.map((answer) => (
-          <AnswerRow key={answer.id} answer={answer} />
+          <AnswerRow
+            key={answer.id}
+            answer={answer}
+            questionPublished={props.question.state === "published"}
+          />
         ))}
       </ul>
     </div>

@@ -59,6 +59,16 @@ describe("theme widget strings", () => {
     for (const { text } of tags) expect(expandCaptures(liquid, text)).toContain(LOCALE_ATTR);
   });
 
+  it("binds a complete product variant list with escaped IDs and names within one Liquid loop", () => {
+    const block = read("blocks", "reviews.liquid");
+    expect(block).toContain("if product.variants_count > 1 and product.variants_count <= 50");
+    expect(block).toContain('<template data-review-variants="{{ product.id | escape }}">');
+    expect(block).toContain("for variant in product.variants");
+    expect(block).toContain(
+      '<option value="{{ variant.id | escape }}">{{ variant.title | escape }}</option>',
+    );
+  });
+
   it("writes every widget string once, JSON-escaped, before the widget script loads", () => {
     const liquid = read("blocks", "reviews-core.liquid");
     const open = `<script type="application/json" data-archway-i18n>`;
@@ -95,8 +105,25 @@ describe("theme widget strings", () => {
       write_review: "Write a review",
       ask_question: "Ask a question",
       verified_buyer: "Verified Buyer",
+      note_verified: "A purchase is linked to this review.",
+      note_insider: "The reviewer is connected to the brand.",
+      note_incentive: "A reward was offered for this review.",
+      employee: "Employee of this brand",
+      affiliate: "Affiliated with this brand",
+      sample: "Received free product in exchange for an honest review",
       helpful: "Helpful?",
       report: "Report",
+      report_load_error: "The report form could not load. Try again.",
+      report_prompt: "Why are you reporting this review?",
+      report_submit: "Send report",
+      report_group: "Report review",
+      report_sent: "Thanks. We will look at this review.",
+      report_error: "Could not send. Try again.",
+      report_spam: "Spam or advertising",
+      report_abusive: "Abusive or offensive",
+      report_personal_info: "Shares personal information",
+      report_fake: "Fake or misleading",
+      report_unrelated: "Not about this product or store",
       show_original: "Show original",
       translate: "Show translation",
       ai_topics: "AI-suggested topics:",
@@ -105,6 +132,13 @@ describe("theme widget strings", () => {
       search_placeholder: "Search reviews",
       with_media: "With photos & video",
       verified_only: "Verified buyers",
+      all_variants: "All variants",
+      all: "All",
+      clear_filters: "Clear filters",
+      no_matches: "No reviews match these filters.",
+      attribute_limit: "Select up to six attributes.",
+      remove_filter: "Remove {name} filter",
+      filter_by: "Filter by {name}",
       free_product: "Incentivized Review",
       store_response: "Response from the store",
       no_reviews: "No reviews yet",
@@ -123,6 +157,9 @@ describe("theme widget strings", () => {
         expect((value as string).trim(), `${file} ${key}`).not.toBe("");
         expect(value, `${file} ${key}`).not.toBe(english[key]);
         expect(value as string, `${file} ${key}`).not.toMatch(/[<>]/);
+        if (key === "filter_by" || key === "remove_filter") {
+          expect((value as string).match(/\{name\}/g)).toEqual(["{name}"]);
+        }
       }
     },
   );

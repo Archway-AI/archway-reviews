@@ -180,7 +180,7 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
       }),
     );
     expect(sub2.status).toBe(200);
-    expect((await sub2.json()) as { revision: number }).toMatchObject({ revision: 2 });
+    expect(await sub2.json()).toMatchObject({ reviewId, created: false, revision: 2 });
 
     const sub3 = await handler(
       new Request(`https://reviews.example.com/v1/collect/${linkToken}/submit`, {

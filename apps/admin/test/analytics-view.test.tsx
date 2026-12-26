@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
+import { createReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { AnalyticsCards } from "../src/studio/views/AnalyticsView.tsx";
 import { axisMax } from "../src/studio/views/analytics/charts.tsx";
@@ -93,6 +94,69 @@ describe("Analytics", () => {
     [2_001, 4_000],
   ])("ends the axis for %s at %s", (largest, max) => {
     expect(axisMax(largest)).toBe(max);
+  });
+
+  it("exports only the displayed counts and interval with one denominator", () => {
+    const html = render({
+      sinceAt: new Date("2026-11-25T00:00:00Z"),
+      requests: { sent: 10, reviewed: 3, previousSent: null },
+      requestCohort: {
+        delivered: 9,
+        opened: 0,
+        clicked: 5,
+        bounced: 2,
+        published: 1,
+        measuredAt: new Date("2026-12-24T00:00:00Z"),
+      },
+    });
+    expect(html).toContain("Request outcomes");
+    expect(html).toContain(">Orders<");
+    expect(html).toContain("30%");
+    expect(decodeURIComponent(html.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!)).toContain(
+      "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced\r\n30d,2026-11-25T00:00:00.000Z,2026-12-24T00:00:00.000Z,10,9,0,5,3,1,2\r\n",
+    );
+    expect(render()).not.toContain("Download request outcomes");
+  });
+
+  it("accepts a legacy response and rejects impossible or wrong-period downloads", async () => {
+    let response = data;
+    const client = createReviewsAdminClient({
+      baseUrl: "https://admin.example.com",
+      fetchImpl: async () => Response.json(response),
+    });
+    expect(await client.getAnalytics("30d")).toEqual(data);
+    const sample = await createSampleReviewsAdminClient().getAnalytics("30d");
+    response = sample;
+    expect(await client.getAnalytics("30d")).toEqual(sample);
+    response = { ...sample, sinceAt: new Date(sample.sinceAt!.getTime() - 86400000) };
+    await expect(client.getAnalytics("30d")).rejects.toThrow();
+    response = sample;
+    await expect(client.getAnalytics("90d")).rejects.toThrow();
+    const schedule = sample.requestCohort!.schedule!;
+    for (const change of [{ sent: 500 }, { late: schedule.sent + 1 }, { failed: -1 }]) {
+      response = {
+        ...sample,
+        requestCohort: { ...sample.requestCohort!, schedule: { ...schedule, ...change } },
+      };
+      await expect(client.getAnalytics("30d")).rejects.toThrow();
+    }
+    const unsent = render({
+      requestCohort: {
+        ...sample.requestCohort!,
+        schedule: { due: 1, sent: 0, late: 0, skipped: 1, failed: 0, unconfirmed: 0 },
+      },
+    });
+    expect(unsent).toContain("Download request schedule");
+    expect(unsent).not.toContain("Download request outcomes");
+    for (const change of [
+      { clicked: -1 },
+      { opened: 79 },
+      { published: 18 },
+      { measuredAt: new Date(0) },
+    ]) {
+      response = { ...sample, requestCohort: { ...sample.requestCohort!, ...change } };
+      await expect(client.getAnalytics("30d")).rejects.toThrow();
+    }
   });
 
   it("says in shadow mode that requests are held back", () => {

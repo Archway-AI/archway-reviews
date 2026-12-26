@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -576,9 +577,151 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       arguments: { reviewId, body: "Hi", shownOnSite: true, emailed: false },
     });
     expect(legacyRefused.status).toBe(403);
+    const draft = {
+      reviewId,
+      body: "Thanks!",
+      shownOnSite: false,
+      emailed: false,
+      commandId: randomUUID(),
+    };
+    const post = () => rpc("lead", { tool: "reviews_reply_post", arguments: draft });
+    expect((await post()).status).toBe(200);
+    expect((await post()).status).toBe(409);
   });
 
+  it.runIf(process.env.REVIEWS_REPLY_BENCH === "1")(
+    "measures repeated reply claims under RLS",
+    async () => {
+      const { tenantId, reviewId, replyCount } = await replyWorld("claim-cost.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const replies = createReplyService({ pool, clock: w.clock });
+      const times = { legacy: [] as number[], claimed: [] as number[], replay: [] as number[] };
+      const cpu = process.cpuUsage();
+      try {
+        const base = { body: "Thank you.", shownOnSite: false, emailed: false };
+        for (let i = -5; i < 125; i++) {
+          const commandId = randomUUID();
+          const paths =
+            i % 2
+              ? (["legacy", "claimed", "replay"] as const)
+              : (["claimed", "legacy", "replay"] as const);
+          for (const path of paths) {
+            const start = performance.now();
+            const pending = replies.postReply(
+              tenantId,
+              reviewId,
+              path === "legacy" ? base : { ...base, commandId },
+              moderator,
+            );
+            const result = await pending.catch((error: unknown) => error);
+            if (i >= 0) times[path].push(performance.now() - start);
+            if (path === "replay") expect(result).toMatchObject({ code: "command_conflict" });
+            else expect(result).toMatchObject({ reviewId });
+          }
+        }
+        expect(await replyCount()).toBe(260);
+        const usage = process.cpuUsage(cpu);
+        for (const [path, values] of Object.entries(times)) {
+          const sorted = values.toSorted((a, b) => a - b);
+          console.info(
+            JSON.stringify({
+              path,
+              n: values.length,
+              p50: sorted[62],
+              p95: sorted[118],
+              p99: sorted[123],
+              combinedNodeCpuMs: (usage.user + usage.system) / 1000,
+              peakKiB: process.resourceUsage().maxRSS,
+            }),
+          );
+        }
+      } finally {
+        await pool.end();
+      }
+    },
+    120000,
+  );
+
   describe("emailed reply hardening", () => {
+    it("claims one command per store before dispatch and keeps the claim through an ambiguous failure", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-attempt.example.com",
+      );
+      const other = await replyWorld("other-attempt.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const commandId = "8ef4bc6a-47a8-4773-a668-e52ec38a2991";
+      const input = { ...emailedReply("sam@example.com"), commandId };
+      let calls = 0;
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send() {
+            calls++;
+            throw new Error("Unknown provider outcome");
+          },
+        },
+      });
+      const attempt = () => replies.postReply(tenantId, reviewId, input, moderator);
+      try {
+        await expect(
+          replies.postReply(tenantId, reviewId, { ...input, commandId: " " }, moderator),
+        ).rejects.toMatchObject({ code: "invalid_command" });
+        await expect(
+          replies.postReply(
+            tenantId,
+            reviewId,
+            { ...input, recipientEmail: "other@example.org" },
+            moderator,
+          ),
+        ).rejects.toMatchObject({ code: "invalid_content" });
+        const settled = await Promise.allSettled([attempt(), attempt()]);
+        expect(settled.every((r) => r.status === "rejected")).toBe(true);
+        expect(calls).toBe(1);
+        await expect(attempt()).rejects.toMatchObject({
+          code: "command_conflict",
+          detail: { reason: "reply_already_attempted" },
+        });
+        await expect(
+          replies.postReply(
+            tenantId,
+            reviewId,
+            { ...input, emailed: false, shownOnSite: true },
+            lead,
+          ),
+        ).rejects.toMatchObject({ code: "command_conflict" });
+        expect(calls).toBe(1);
+        expect(await replyCount()).toBe(0);
+        await expect(
+          replies.postReply(
+            other.tenantId,
+            other.reviewId,
+            { ...input, emailed: false, shownOnSite: true },
+            lead,
+          ),
+        ).resolves.toMatchObject({ shownOnSite: true });
+        const commands = async () =>
+          (
+            await w.pool.query("select tenant_id from reply_command where command_id=$1", [
+              commandId,
+            ])
+          ).rows;
+        expect(await commands()).toHaveLength(2);
+        await w.core.eraseReview(tenantId, reviewId);
+        const open = await w.core.outbox(tenantId, { open: true });
+        await w.core.markOutboxDone(
+          tenantId,
+          open.map((job) => job.id),
+        );
+        await w.core.finalizeErasure(tenantId, reviewId);
+        expect(await commands()).toEqual([{ tenant_id: other.tenantId }]);
+      } finally {
+        await pool.end();
+      }
+    });
+
     it("refuses to relay to an address that is neither the review author nor the order email", async () => {
       const { tenantId, reviewId, capture, replies, replyCount } =
         await replyWorld("reply-relay.example.com");

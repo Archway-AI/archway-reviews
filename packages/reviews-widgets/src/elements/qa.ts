@@ -95,11 +95,12 @@ export function buildQa(ctx: QaContext): HTMLElement {
     toggle.setAttribute("aria-busy", "true");
     note.textContent = "";
     withForms(
-      (forms) => {
+      "openAskQuestion",
+      (open) => {
         toggle.removeAttribute("aria-busy");
         if (!toggle.isConnected || slot.firstChild) return;
         toggle.setAttribute("aria-expanded", "true");
-        forms.openAskQuestion({ ...ctx, slot, toggle, closeForm });
+        open({ ...ctx, slot, toggle, closeForm });
       },
       () => {
         toggle.removeAttribute("aria-busy");

@@ -102,9 +102,17 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
     await make(a.id, "r1", { ...mug("Great mug", "Keeps tea warm for hours", 5), ...verified });
     await addMedia(await make(a.id, "r2", mug("Broken", "Handle broke after a week", 1)), a.id);
     await addAttribute(
-      await make(a.id, "r3", { ...mug("Decent", "Decent mug, a bit heavy", 3), ...verified }),
+      await make(a.id, "r3", {
+        ...mug("Decent", "Decent mug, a bit heavy", 3),
+        subject: { kind: "product", productId: "mug", variantId: "blue" },
+        ...verified,
+      }),
       "Large",
       5,
+    );
+    await w.pool.query(
+      "insert into review_attribute(tenant_id,review_id,attribute_key,attribute_label,value_text,created_at) values($1,$2,'style','Style','Classic',$3)",
+      [a.id, ids.r3, w.clock.now()],
     );
     const r4 = await make(a.id, "r4", mug("Cozy", "Warm and cozy every morning", 4));
     await addMedia(r4, a.id);
@@ -167,6 +175,14 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
       ["?verifiedOnly=false", ["r4", "r3", "r2", "r1"]],
       ["?withMedia=true", ["r4", "r2"]],
       ["?attributeKey=fit&attributeValue=Large", ["r3"]],
+      [
+        "?variantId=blue&attribute.fit=Large&attribute.style=Classic&verifiedOnly=true&rating=3&q=heavy",
+        ["r3"],
+      ],
+      ["?variantId=blue&attribute.fit=Large&attribute.style=Classic&withMedia=true", []],
+      ["?variantId=red", []],
+      ["?attributeKey=fit&attributeValue=Small&attribute.style=Classic", []],
+      ["?attribute.fit=Large&attribute.style=Sport", []],
       ["?q=warm", ["r4", "r1"]],
       ["?q=HAND", ["r2"]],
       ["?q=warm%20cozy", ["r4"]],
@@ -247,6 +263,12 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
       `?q=${"x".repeat(101)}`,
       "?q=%21%21%21",
       "?attributeKey=fit",
+      "?variantId=red&variantId=blue",
+      "?attribute.fit=Small&attribute.fit=Large",
+      "?attributeKey=fit&attributeValue=Small&attribute.fit=Large",
+      "?attribute.=Large",
+      "?attribute.fit=",
+      "?attribute.a=1&attribute.b=2&attribute.c=3&attribute.d=4&attribute.e=5&attribute.f=6&attribute.g=7",
       "?attributeValue=Large",
       "?cursor=not-a-cursor",
       `?cursor=${encodeURIComponent(highest.nextCursor ?? "")}`,

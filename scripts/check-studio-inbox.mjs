@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { createReviewsStudioHandler } from "../apps/admin/src/studio/server.ts";
+
+// Run against the locally built Studio with the in-memory store. No upstream or sign-in.
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const studio = createReviewsStudioHandler({
+  env: {},
+  fetchImpl: async () => {
+    throw new Error("Unexpected upstream request");
+  },
+});
+const server = createServer(async (req, res) => {
+  if (req.method !== "GET") return res.writeHead(405).end();
+  const response = await studio(new Request(new URL(req.url, origin), { headers: req.headers }));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const origin = "http://127.0.0.1:" + server.address().port;
+let browser;
+try {
+  browser = await chromium.launch({ headless: true });
+  for (const width of [1440, 768, 390, 320])
+    for (const colorScheme of ["light", "dark"]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme });
+      page.setDefaultTimeout(5000);
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.route("**/*", (route) =>
+        new URL(route.request().url()).origin === origin && route.request().method() === "GET"
+          ? route.continue()
+          : route.abort(),
+      );
+      await page.goto(origin + "/reviews");
+      const button = (name) => page.getByRole("button", { name, exact: true });
+      const byKey = async (locator) => {
+        await locator.focus();
+        await page.keyboard.press("Enter");
+      };
+      const download = button("Export review index");
+      await download.waitFor();
+      await page.evaluate(() => {
+        const create = URL.createObjectURL;
+        URL.createObjectURL = () => {
+          URL.createObjectURL = create;
+          throw new Error("Synthetic file failure");
+        };
+      });
+      await byKey(download);
+      await page.getByText("Could not export review data. Try again.", { exact: true }).waitFor();
+      const saved = page.waitForEvent("download");
+      await byKey(download);
+      const file = await saved;
+      assert.equal(file.suggestedFilename(), "review-index-all-decisions.json");
+      const rows = JSON.parse(await readFile(await file.path(), "utf8"));
+      assert(rows.length > 0);
+      assert.equal(
+        await page.locator('[data-tab-count="published"]').textContent(),
+        String(rows.length),
+      );
+      assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+      for (const row of rows)
+        assert.deepEqual(Object.keys(row).toSorted(), [
+          "id",
+          "productId",
+          "rating",
+          "revisionN",
+          "state",
+          "subjectKind",
+          "submittedAt",
+        ]);
+      const replies = page.getByRole("button", { name: /^Reply to the review by/ });
+      await byKey(replies.first());
+      await byKey(button("Open reply templates"));
+      await byKey(button("New template"));
+      await page.getByLabel("Template name", { exact: true }).fill("Delivery");
+      await page.getByLabel("Template text", { exact: true }).fill("Thanks for letting us know.");
+      await page.getByRole("checkbox", { name: "Private email only" }).check();
+      await byKey(button("Save team template"));
+      await byKey(button("Use draft"));
+      const body = page.getByLabel("Your reply", { exact: true });
+      assert.equal(await body.inputValue(), "Thanks for letting us know.");
+      await body.fill("Please share more details.");
+      const visibility = page.getByLabel("Show publicly on site");
+      assert(await visibility.isDisabled());
+      assert.equal(await visibility.getAttribute("aria-checked"), "false");
+      assert(await button("Send reply").isDisabled());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      await byKey(replies.nth(1));
+      assert.equal(await body.inputValue(), "");
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      const views = page.getByRole("group", { name: "Review views", exact: true });
+      const editName = views.getByRole("textbox", { name: "View name" });
+      for (const name of ["Morning", "Evening"]) {
+        await byKey(button("Save view"));
+        await editName.fill(name);
+        const pin = views.getByLabel("Pin above reviews");
+        await pin.focus();
+        await page.keyboard.press("Space");
+        await byKey(button("Save changes"));
+        await views.locator(":scope > button").filter({ hasText: name }).waitFor();
+      }
+      await byKey(views.locator("summary"));
+      await byKey(button("Make default, Evening"));
+      await button("Clear default view Evening").waitFor();
+      const shortcuts = views.locator(":scope > button").filter({ hasText: /^(Morning|Evening)$/ });
+      const reorders = [];
+      for (const [direction, position] of [
+        ["down", 2],
+        ["up", 1],
+      ]) {
+        const start = performance.now();
+        await byKey(button("Move " + direction + ", Morning"));
+        await views
+          .getByText(`Moved Morning to position ${position} of 2.`, { exact: true })
+          .waitFor();
+        await views
+          .locator("details button:focus")
+          .filter({ hasText: /^Morning$/ })
+          .waitFor();
+        reorders.push(performance.now() - start);
+        assert.deepEqual(
+          await shortcuts.allTextContents(),
+          position === 1 ? ["Morning", "Evening"] : ["Evening", "Morning"],
+        );
+        assert.equal(
+          await button("Clear default view Evening").getAttribute("aria-pressed"),
+          "true",
+        );
+      }
+      await byKey(button("Edit view Evening"));
+      await editName.fill("After hours");
+      await byKey(button("Save changes"));
+      await button("Clear default view After hours").waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.goto(origin + "/reviews?tab=queue");
+      const checkbox = (author) =>
+        page.getByRole("checkbox", { name: "Select review by " + author, exact: true });
+      const dana = checkbox("Dana R.");
+      const marcus = checkbox("Marcus T.");
+      await dana.waitFor();
+      const html = page.locator("html");
+      if (colorScheme === "dark" && (await html.getAttribute("data-ds-mode")) !== "dark")
+        await byKey(button("Switch to dark mode"));
+      assert.equal((await html.getAttribute("data-ds-mode")) ?? "light", colorScheme);
+      for (const row of [dana, marcus]) {
+        await row.focus();
+        await page.keyboard.press("Space");
+      }
+      const dialog = page.getByRole("dialog");
+      await byKey(button("Reject selected (2)"));
+      await dialog.locator("select").selectOption("personal_info");
+      const startReject = performance.now();
+      await byKey(button("Reject 2 reviews"));
+      await page.getByText("1 rejected, 1 not applied", { exact: true }).waitFor();
+      await marcus.waitFor({ state: "hidden" });
+      const rejectMs = performance.now() - startReject;
+      assert(await dana.isChecked());
+      await byKey(page.locator("[data-bulk-outcome] summary"));
+      const undo = page.getByRole("button", { name: /^Undo rejection for Marcus/ });
+      await byKey(undo);
+      await dialog.getByText(/may publish automatically/).waitFor();
+      assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await byKey(button("Keep rejection"));
+      await dialog.waitFor({ state: "hidden" });
+      await byKey(undo);
+      const startUndo = performance.now();
+      await byKey(button("Return to queue"));
+      await page.getByText("Rejection undone", { exact: true }).waitFor();
+      await marcus.waitFor();
+      const undoMs = performance.now() - startUndo;
+      assert(!(await marcus.isChecked()));
+      assert(await dana.isChecked());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.goto(origin + "/analytics");
+      for (const [range, sent, submitted] of [
+        ["30d", 78, 17],
+        ["90d", 214, 51],
+        ["all", 1340, 322],
+      ]) {
+        if (range !== "30d") {
+          const period = page.getByRole("combobox", { name: "Period" });
+          await byKey(period);
+          const choice = page.getByRole("option", {
+            name: range === "90d" ? "Last 90 days" : "All time",
+          });
+          await choice.waitFor();
+          await byKey(choice);
+          await choice.waitFor({ state: "hidden" });
+          // The picker restores focus as it closes. Let it finish before moving to the export.
+          await page.locator('[role="combobox"]:focus').waitFor();
+        }
+        for (const kind of ["outcomes", "schedule"]) {
+          const schedule = kind === "schedule";
+          const downloadLink = page.getByRole("link", { name: `Download request ${kind}` });
+          const path = `request-${kind}-${range}.csv`;
+          await page.locator(`a[download="${path}"]`).waitFor();
+          const saving = page.waitForEvent("download");
+          await byKey(downloadLink);
+          const csv = await saving;
+          assert.equal(csv.suggestedFilename(), path);
+          const [header, row, end, ...extra] = (await readFile(await csv.path(), "utf8")).split(
+            "\r\n",
+          );
+          assert.equal(
+            header,
+            schedule
+              ? "period,first_due_from_utc,through_utc,due,sent,unconfirmed,skipped,failed,sent_late"
+              : "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced",
+          );
+          assert.equal(end, "");
+          assert.equal(extra.length, 0);
+          const fields = row.split(",");
+          assert.equal(fields.length, schedule ? 9 : 10);
+          assert.equal(fields[0], range);
+          assert.equal(fields[1] === "", range === "all");
+          assert(Number.isFinite(Date.parse(fields[2])));
+          assert.equal(Number(fields[schedule ? 4 : 3]), sent);
+          if (!schedule) assert.equal(Number(fields[7]), submitted);
+          const grid = page.getByRole("table").filter({
+            has: page.getByRole("rowheader", {
+              name: schedule ? "Due" : "Delivered",
+              exact: true,
+            }),
+          });
+          const values = await grid.locator("tbody tr td:nth-child(3)").allTextContents();
+          assert.deepEqual(
+            values.map((n) => Number(n.replaceAll(",", ""))),
+            fields.slice(3).map(Number),
+          );
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        }
+      }
+      await page.goto(origin + "/reviews?tab=qa");
+      const question = page.locator('[data-question="qa-2"]');
+      const answer = question.locator('[data-answer="ans-qa-2"]');
+      const publish = { name: "Publish", exact: true };
+      await answer.getByText("Publish the question before publishing this answer.").waitFor();
+      assert.equal(await answer.getByRole("button", publish).count(), 0);
+      await byKey(question.getByRole("button", publish));
+      const publishAnswer = answer.getByRole("button", publish);
+      await publishAnswer.waitFor();
+      assert.equal(await answer.getByRole("button", { name: "Hide", exact: true }).count(), 0);
+      await byKey(publishAnswer);
+      await answer.getByRole("button", { name: "Hide", exact: true }).waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      assert.deepEqual(errors, []);
+      console.log(
+        JSON.stringify({
+          width,
+          colorScheme,
+          rows: rows.length,
+          keyboard: true,
+          private: true,
+          separateQaApprovals: true,
+          downloadRecovery: true,
+          requestExports: 6,
+          reorders,
+          rejectMs,
+          undoMs,
+        }),
+      );
+      await page.close();
+    }
+} finally {
+  await browser?.close();
+  server.close();
+}

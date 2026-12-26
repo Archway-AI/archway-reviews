@@ -25,6 +25,8 @@ export interface ReplyRecord {
 }
 
 export interface PostReplyInput {
+  /** Reuse for retries of a single draft. Previously accepted commands fail closed. */
+  readonly commandId?: string;
   readonly body: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
@@ -172,6 +174,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
     async postReply(tenantId, reviewId, input, actor) {
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      if (input.commandId !== undefined && !isUuid(input.commandId))
+        throw new ReviewError("invalid_command", { field: "commandId" });
       const body = checkReplyBody(input.body, actor, input.leadOverride);
       if (input.emailed && !input.recipientEmail) {
         throw new ReviewError("invalid_content", { field: "recipientEmail" });
@@ -209,6 +213,16 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           [tenantId, reviewId, input.shownOnSite && !emailing, input.emailed, body, actor.id, now],
         );
         const inserted = rows[0]!;
+        if (input.commandId !== undefined) {
+          // A conflict rolls back the tentative reply before any public event or send.
+          const claim = await db.query(
+            `insert into reply_command (tenant_id, command_id, review_id, reply_id)
+             values ($1,$2,$3,$4) on conflict do nothing`,
+            [tenantId, input.commandId, reviewId, inserted.id],
+          );
+          if (claim.rowCount !== 1)
+            throw new ReviewError("command_conflict", { reason: "reply_already_attempted" });
+        }
 
         if (input.shownOnSite && !emailing) {
           await enqueue(db, {

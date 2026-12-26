@@ -524,19 +524,34 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 ## 5. Migrate live reviews
 
-1. Apply the pilot profile with `export`, `diff`, then `apply`. Keep
-   `requestPolicy.senderAdapter = "capture"` until mail is verified.
-2. Export reviews from the previous vendor and import them at `/v1/admin/imports`.
+1. Run the [disposable rehearsal](migration-rehearsal.md) first. Record the rollback owner
+   and the current owner of each live widget, rating writer, feed and sender. Save the
+   pre-cutover profile. Apply a staging profile with `export`, `diff`, then `apply`. Verify
+   `requestPolicy.enabled = false`, `requestPolicy.senderAdapter = "capture"` and
+   `widgets.metafieldSyncEnabled = false` by exporting it again. Keep external providers
+   disconnected during rehearsal. The rating switch does not pause other worker operations.
+2. Export reviews from the previous vendor. Record independent source totals by product, visibility and star rating before relying on the file. For Yotpo, collect Q&A separately and plan a final overlapping export at least 24 hours after the last source submission. For Judge.me, split exports at the 100,000-review file limit. For Okendo, compare attributes, incentives, variants and video separately.
+   [Compare both Yotpo exports](yotpo-overlap.md) and investigate changed records and explicit removal labels. An omitted review alone cannot establish deletion.
+3. In Catalog & feeds → Import, check the preview against those totals. Resolve missing publication flags, private reply visibility, unreadable records, dates and omitted disclosures before sending data. The preview is advisory. It cannot validate product matches, tombstones, remote media or prior imports. Log aggregate discrepancies only.
+   Select **Check against store** and save the row report. Compare all parts against the independent source total. A repeated item across parts can merge at import. Resolve ambiguous product IDs and validate variant mappings first. [Eligible rating-only rows](reviews-integration.md#import-safeguards) contribute published stars without invented review text. Check text feeds separately. Stop if any discrepancy is unexplained.
+4. Import at `/v1/admin/imports`.
    The Studio copies the pictures of a CSV file afterwards, through `/v1/admin/imports/pictures`. Keep
    its browser tab open until the page shows the result. Do this while the previous vendor still
    serves the pictures. Importing the same file again gets the ones that are missing.
-3. Run a rating sync drain.
+5. After a failed import, preview the same file again. Prior slices can have committed. Check
+   each merge before retrying and verify the counts after recovery. The importer refuses an
+   exact replay of a completed file. Reconcile the final delta, including any changes to
+   visibility or replies, and prior requests, including suppressions. Confirm only one system
+   will send requests or write ratings during the handoff. Only after an approved handoff on
+   Shopify, stop the old rating writer, verify it is idle, enable
+   `widgets.metafieldSyncEnabled` and run a rating sync drain.
 
 **Verify.**
 
-- The import report's `counts.total` equals the vendor export's row count. Investigate any
-  `unmapped` or `conflicts`.
-- On 10 products, the average and count match the previous vendor within rounding.
+- Count the preview records against every nonblank source row. The write report counts normalized records, so invalid and unreadable records can be absent from that count. Explain all differences, including unmapped rows and conflicts. Run the [rating comparison](reviews-integration.md#compare-independent-ratings) against independent snapshots.
+- Compare published counts and each 1–5 star bucket for every product and store reviews, before and after grouping. Explain every difference, including merges and erasures. On 10 representative product pages verify the displayed average and count, replies, badges and media.
+- Before accepting **Export ratings**, run the read-only [published rating check](../scripts/check-published-ratings.sql) in the authorized store's existing app-role transaction. Use the verified tenant context and a bounded statement timeout. Record only the two counts. Require one result row, zero mismatches and a published count that reconciles with the source. No row, a timeout or a mismatch leaves the gate open. This compares the stored rating with the published revision, including missing revisions. It does not check vendor totals or moderation eligibility. Investigate discrepancies before any switch.
+- Before switching, complete the [migration checks](reviews-parity.md#1-switch-a-store-safely). Record any unresolved items and keep the original service available for rollback.
 - On Shopify, `product_rating_sync_state.synced_value` is set for every product with a published
   review, and the host admin shows the same `reviews.rating` metafields. Skip this check on Archway
   Commerce. It has no rating writer, so `synced_value` stays empty there.
@@ -554,15 +569,17 @@ Rollback deletes nothing. Do not drop the database or delete imported reviews.
 1. Re-enable the previous vendor's widget and disable the Archway app blocks.
 2. Unregister the checkout block provider in Archway Commerce, or set every block to
    `control_holdout` in the profile.
-3. Set `requestPolicy.enabled = false` and `senderAdapter = "capture"` in the profile.
-4. Stop the Archway service with `SIGTERM` and wait for the process to exit. The worker writes
-   the `reviews.rating` metafields, and no setting pauses those writes. Shutdown waits for the
-   rating sync that is in flight.
-5. Restore the previous vendor's `reviews.rating` metafields with its sync. Confirm a product page
+3. Set `requestPolicy.enabled = false`, `requestPolicy.senderAdapter = "capture"` and
+   `widgets.metafieldSyncEnabled = false` in the profile. Export and check all three values.
+   Pause the previous sender until deliveries, offers and suppressions reconcile.
+4. Stop the Archway service with `SIGTERM` and wait for every instance to exit. Disabling
+   rating sync leaves rating jobs open. It cannot cancel an in-flight write or stop other
+   work, including widget updates. Confirm no Archway writer remains active.
+5. On Shopify, restore the previous vendor's `reviews.rating` metafields with its sync. Confirm a product page
    shows the previous values.
 6. Point Google Merchant Center and the syndication partners back at the previous vendor.
-7. Keep the service stopped. A restarted worker drains the open rating jobs and overwrites the
-   restored metafields. Leave the database and Doppler configs in place for diagnosis. Record what
+7. Keep the service stopped. Re-enabling sync allows the worker to drain open rating jobs
+   and overwrite the restored metafields. Leave the database and Doppler configs in place for diagnosis. Record what
    ran, what was verified, the blocker and the remaining owner actions in the cutover ticket.
 
 ### Email withdrawals before a first order

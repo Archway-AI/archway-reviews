@@ -165,6 +165,21 @@ function uiFor(tag: string | undefined): { locale: WidgetLocale; s: WidgetString
   return { locale, s: WIDGET_STRINGS[locale] };
 }
 
+/** Merge these entries into the headless host's data-archway-i18n dictionary. */
+export function widgetTrustLabels(tag?: string) {
+  const { s } = uiFor(tag);
+  return {
+    verified_buyer: s.verifiedBuyer,
+    free_product: s.incentivizedReview,
+    employee: s.employee,
+    affiliate: s.affiliate,
+    sample: s.sample,
+    note_verified: s.noteVerifiedBuyer,
+    note_insider: s.noteInsider,
+    note_incentive: s.noteIncentivized,
+  };
+}
+
 /** Escapes a localized string for HTML text. Language names and tags are untrusted input. */
 const esc = escapeHtml;
 
@@ -286,12 +301,14 @@ export interface ReviewListOptions {
 }
 
 /** ` lang="xx"` (plus `dir="rtl"` for Arabic and Hebrew) for a language tag, or "" if malformed. */
-function langAttrs(tag: string | undefined): string {
+function langAttrs(tag: string | undefined, locale: WidgetLocale): string {
   if (tag === undefined || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "";
   // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
   const primary = tag.split("-")[0]!.toLowerCase();
-  const rtl = widgetDirection(primary) === "rtl" ? ` dir="rtl"` : "";
-  return ` lang="${escapeHtml(tag)}"${rtl}`;
+  const direction = widgetDirection(primary);
+  const explicit =
+    direction === "rtl" || (isWidgetLocale(primary) && widgetDirection(locale) === "rtl");
+  return ` lang="${escapeHtml(tag)}"${explicit ? ` dir="${direction}"` : ""}`;
 }
 
 /**
@@ -313,8 +330,13 @@ function renderTranslationNotice(
   const fromAttr = from ? ` data-translated-from="${escapeHtml(from)}"` : "";
   const notice = `<p class="archway-review-translation"${fromAttr}>${parts.join(" · ")}</p>`;
   if (typeof r.originalBody !== "string") return notice;
-  const originalTitle = r.originalTitle ? `<h3>${escapeHtml(r.originalTitle)}</h3>` : "";
-  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from)}>${originalTitle}<p>${escapeHtml(r.originalBody)}</p></div></details>`;
+  // A review may be written in a language the storefront does not translate into.
+  // Let title and body resolve independently when its direction is unknown.
+  const direction = isWidgetLocale(from?.split("-")[0]?.toLowerCase()) ? "" : ' dir="auto"';
+  const originalTitle = r.originalTitle
+    ? `<h3${direction}>${escapeHtml(r.originalTitle)}</h3>`
+    : "";
+  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from, locale)}>${originalTitle}<p${direction}>${escapeHtml(r.originalBody)}</p></div></details>`;
 }
 
 /**
@@ -352,31 +374,46 @@ function renderReviewList(
   if (reviews.length === 0) {
     return `<section class="archway-reviews-list"><p>${esc(s.noPublishedReviews)}</p></section>`;
   }
+  const buyerDirection = widgetDirection(locale) === "rtl" ? ' dir="auto"' : "";
   const items = reviews
     .map((r) => {
       const safeId = escapeHtml(r.id);
       const author = escapeHtml(r.authorName?.trim() || s.anonymous);
       const translated = r.isTranslated === true;
-      const textLang = translated ? langAttrs(r.translatedTo) : "";
+      const textLang = translated ? langAttrs(r.translatedTo, locale) : buyerDirection;
       const title = r.title ? `<h3${textLang}>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p${textLang}>${escapeHtml(r.body)}</p>`;
       const notice = translated ? renderTranslationNotice(r, locale, s) : "";
       const badges: string[] = [];
-      if (r.verifiedBuyer && showVerifiedBadge)
+      const notes: string[] = [];
+      if (r.verifiedBuyer && showVerifiedBadge) {
         badges.push(`<span class="archway-badge-verified">${esc(s.verifiedBuyer)}</span>`);
+        notes.push(s.noteVerifiedBuyer);
+      }
       if (r.insiderLabel) {
-        badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
+        const label =
+          r.insiderLabel === WIDGET_STRINGS.en.employee
+            ? s.employee
+            : r.insiderLabel === WIDGET_STRINGS.en.affiliate
+              ? s.affiliate
+              : r.insiderLabel;
+        badges.push(`<span class="archway-badge-insider">${escapeHtml(label)}</span>`);
+        notes.push(s.noteInsider);
       }
-      // A specific disclosure (free product) shows its own words; the generic one is localized.
-      const specific =
-        r.incentiveDisclosure && r.incentiveDisclosure !== "Incentivized review"
-          ? r.incentiveDisclosure
-          : null;
-      if (specific || r.incentiveDisclosed || r.incentiveDisclosure) {
-        badges.push(
-          `<span class="archway-badge-incentive">${specific ? escapeHtml(specific) : esc(s.incentivizedReview)}</span>`,
-        );
+      if (r.incentiveDisclosed || r.incentiveDisclosure) {
+        const disclosure = r.incentiveDisclosure;
+        const label =
+          disclosure === WIDGET_STRINGS.en.sample
+            ? s.sample
+            : !disclosure || disclosure === "Incentivized review"
+              ? s.incentivizedReview
+              : disclosure;
+        badges.push(`<span class="archway-badge-incentive">${escapeHtml(label)}</span>`);
+        notes.push(s.noteIncentivized);
       }
+      const disclosures = badges.length
+        ? `<details class="archway-review-trust"><summary>${badges.join(" ")}</summary>${notes.map((note) => `<p>${esc(note)}</p>`).join("")}</details>`
+        : "";
       const replies = r.replies
         .map(
           (rep) =>
@@ -389,7 +426,7 @@ function renderReviewList(
         ? renderStarGlyphs(rating, starStyle, ratingLabel)
         : `<span aria-label="${ratingLabel}">${"★".repeat(rating)}${"☆".repeat(5 - rating)}</span>`;
       const media = showPhotos ? r.media.map((item) => renderMedia(item, s)).join("") : "";
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${disclosures} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -1214,7 +1251,7 @@ function renderWidgetBodyHtml(
       `<li class="archway-disclosure-insider"><strong>${esc(s.materialConnection)}</strong>${esc(s.labelSeparator)}${esc(s.noteMaterialConnection)}</li>`,
     );
   }
-  if (shown.some((r) => r.incentiveDisclosed)) {
+  if (shown.some((r) => r.incentiveDisclosed || r.incentiveDisclosure)) {
     notes.push(
       `<li class="archway-disclosure-incentive"><strong>${esc(s.incentivizedReview)}</strong>${esc(s.labelSeparator)}${esc(s.noteIncentivized)}</li>`,
     );

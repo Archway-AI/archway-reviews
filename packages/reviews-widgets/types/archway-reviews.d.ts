@@ -47,7 +47,9 @@ export interface ArchwayStarBadgeElement extends HTMLElement {}
  * Server-rendered children stay visible until the element upgrades. `locale` (default: the page's
  * `<html lang>`) sets `lang`, and `dir="rtl"` for Arabic and Hebrew, and asks for disclosed machine
  * translations unless `translate="false"`. `telemetry="false"` turns the engagement beacons off.
- * The storefront script loads the Write-a-Review and Ask-a-Question forms from
+ * For a variant picker, include a child `<template data-review-variants="PRODUCT_ID">`
+ * containing `<option value="VARIANT_ID">Display name</option>` for each variant.
+ * The storefront script loads the Write-a-Review, Ask-a-Question and Report forms from
  * `archway-reviews-forms.js`, beside it, on first use.
  */
 export interface ArchwayReviewsElement extends HTMLElement {}

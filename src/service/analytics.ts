@@ -4,7 +4,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { readAnalytics } from "../store/analytics.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withRepeatableReadTenantTransaction } from "../store/db.ts";
 import { tenantInstall } from "../store/setup-status.ts";
 
 export interface AnalyticsService {
@@ -19,7 +19,7 @@ export function createAnalyticsService(deps: {
     async analytics(rawTenantId, range) {
       if (!isUuid(rawTenantId)) throw new ReviewError("not_found");
       const tenantId = rawTenantId.toLowerCase();
-      return withTenantTransaction(deps.pool, tenantId, async (db) => {
+      return withRepeatableReadTenantTransaction(deps.pool, tenantId, async (db) => {
         if (!(await tenantInstall(db, tenantId))) throw new ReviewError("not_found");
         return readAnalytics(db, tenantId, range, deps.clock.now());
       });

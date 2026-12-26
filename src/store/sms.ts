@@ -24,6 +24,7 @@ export async function upsertSmsSuppression(
     readonly at: Date;
   },
 ): Promise<void> {
+  await lockSmsPhone(db, input.tenantId, input.phoneHmac);
   await db.query(
     `insert into sms_suppression (tenant_id, phone_hmac, reason, source, suppressed_at)
      values ($1, $2, $3, $4, $5)
@@ -121,24 +122,42 @@ export async function finishSmsSend(
   );
 }
 
-/** Returns the phone hash of the matched send, or undefined when no send has that message id. */
+/** Take phone locks before writing receipts, in the same order as dispatch. */
 export async function recordSmsDeliveryStatus(
   db: Query,
   input: {
     readonly tenantId: string;
     readonly providerMessageId: string;
     readonly deliveryStatus: string;
+    readonly unsubscribed: boolean;
     readonly at: Date;
   },
-): Promise<string | undefined> {
-  const { rows } = await db.query<{ phoneHmac: string }>(
+): Promise<void> {
+  let recipients: string[] | null = null;
+  if (input.unsubscribed) {
+    const { rows } = await db.query<{ phoneHmac: string }>(
+      `select distinct phone_hmac as "phoneHmac" from sms_send_idempotency
+       where tenant_id=$1 and provider_message_id=$2 order by phone_hmac`,
+      [input.tenantId, input.providerMessageId],
+    );
+    recipients = rows.map((row) => row.phoneHmac);
+    for (const phoneHmac of recipients) {
+      await upsertSmsSuppression(db, {
+        tenantId: input.tenantId,
+        phoneHmac,
+        reason: "carrier_opt_out",
+        source: "twilio_status",
+        at: input.at,
+      });
+    }
+  }
+  await db.query(
     `update sms_send_idempotency
      set delivery_status = $3, updated_at = $4
      where tenant_id = $1 and provider_message_id = $2
-     returning phone_hmac as "phoneHmac"`,
-    [input.tenantId, input.providerMessageId, input.deliveryStatus, input.at],
+       and ($5::text[] is null or phone_hmac = any($5))`,
+    [input.tenantId, input.providerMessageId, input.deliveryStatus, input.at, recipients],
   );
-  return rows[0]?.phoneHmac;
 }
 
 /** The retention rule: no phone survives the SMS flow, not even encrypted. */

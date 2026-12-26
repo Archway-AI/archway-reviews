@@ -1,0 +1,47 @@
+# Compare successive Yotpo exports before cutover
+
+Use the [local comparison](../scripts/compare-yotpo-exports.ts) on two review CSV exports from the same account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
+
+## Collect evidence
+
+Record the vendor's export bounds in UTC, the independent count of nonblank data records excluding the header, and the exact file's SHA-256 digest at collection. Store one JSON receipt per file. Replace the illustrative digest and all other values with the observed data.
+
+```json
+{
+  "store": "synthetic-store",
+  "host": "shopify",
+  "account": "synthetic-account",
+  "from": "2026-12-01T00:00:00Z",
+  "through": "2026-12-24T00:00:00Z",
+  "rows": 100001,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable Review IDs, a Review Content or body column, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Receipts are limited to 4 KiB each. Compare like-for-like filters. A shorter second window may omit old records by design.
+
+Run with Node 24 from the repository root.
+
+```sh
+node scripts/compare-yotpo-exports.ts first.json first.csv final.json final.csv
+```
+
+## Interpret the report
+
+- Exit 2 means incompatible receipts, malformed or unsupported data, mismatched counts or digests, duplicate identities, or another input failure. Correct the source evidence before comparing again. No partial report is emitted.
+- Exit 1 requires review. The report partitions each file into unchanged, changed and unpaired records. It gives at most 25 examples by one-based nonblank data row, excluding the header. It compares normalized column names and every trimmed cell. A changed field name or metadata value can also flag a row.
+- `onlyInBaseline` means unobserved in the later export. Never delete on that basis. `deletionLabels` counts literal deleted or removed statuses in the final file, including sparse removal rows. Separate positive or unknown deletion flags such as `is_deleted` require manual reconciliation.
+- `publishedToHeld` and `heldToPublished` compare the CSV normalizer’s projected statuses, including disclosure holds. A non-public status includes a pending or hidden review. `unresolvedRows` separately counts flagged row occurrences across both inputs. Two distinct labels such as `published` and `approved` on one row require manual review but do not alone constitute a visibility change. Verify the actual vendor visibility separately. A visibility change can open a moderation item. A same-ID edit can leave the original public revision intact. Use the [two-host regression](../test/service/yotpo-delta.test.ts) as an example.
+- Exit 0 means the comparator found no differences or flagged holds requiring review. `coverageVerified` always remains false. The receipts are operator assertions. They cannot establish account ownership, file completeness, late-arriving records or the last customer submission time. The creation date in a CSV cannot serve as an edit watermark.
+
+Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
+
+## Repeat the local measurements
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts
+pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts
+```
+
+On 26 December 2026, three separate runs each compared two generated files of 100,001 reviews. All counted 50,001 changes and 50,000 unchanged rows. Elapsed times were 1,329, 1,314 and 1,377 ms. Median throughput was 150,466 input rows/s and median Node CPU time was 1,470 ms. Peak process RSS reached 265,008 KiB including the test runner. Timings include generation of input chunks for the comparison and exclude receipt preparation, disk, database and network time. These observations cannot estimate tail latency.

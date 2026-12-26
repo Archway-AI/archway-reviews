@@ -10,6 +10,7 @@ import {
 import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
 import { ArrowLeft, LogIn, Moon, Search, Sun } from "lucide-react";
 import {
+  Suspense,
   type ComponentType,
   type ReactNode,
   createContext,
@@ -569,7 +570,16 @@ function StudioFrame(props: {
   const page = (
     <>
       <RefreshBanner />
-      <View />
+      <Suspense
+        key={location.route}
+        fallback={
+          <p role="status" className="py-6 text-sm">
+            Loading {STUDIO_ROUTES[location.route].label}…
+          </p>
+        }
+      >
+        <View />
+      </Suspense>
     </>
   );
   const notices = <NoticeRegion notices={props.notices} dismiss={props.dismiss} />;

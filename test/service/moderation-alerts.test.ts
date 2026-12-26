@@ -1204,7 +1204,9 @@ describe("moderation alerts", () => {
     const resolver = pauseResolver();
     const dispatch = deps.outboundWebhooks.dispatchDueDeliveries(id);
     try {
-      await resolver.reached(2);
+      // Both deliveries share one pending resolution for this tenant and hostname.
+      await resolver.reached(1);
+      expect(await deliveries(id)).toMatchObject([{ leased: true }, { leased: true }]);
       await deps.core.eraseReview(id, reviewId);
       const held = await deliveries(id);
       expect(held).toMatchObject(

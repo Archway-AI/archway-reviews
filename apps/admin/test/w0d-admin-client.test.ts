@@ -99,6 +99,27 @@ describe("W0d bulkDecide", () => {
   });
 
   it.each([
+    ["a missing receipt", { succeeded: [], failed: [] }],
+    [
+      "the same review in both outcome lists",
+      {
+        succeeded: [{ reviewId: "r1", decision: DECISION }],
+        failed: [{ reviewId: "r1", code: "internal_error", message: "Unknown." }],
+      },
+    ],
+    ...[
+      { revisionN: 2 },
+      { action: "reject" },
+      { commandId: "other:r1" },
+      { actor: { ...DECISION.actor, kind: "rule" } },
+      { reason: "personal_info" },
+    ].map<[string, unknown]>((changes) => [
+      "a mismatched decision " + JSON.stringify(changes),
+      {
+        succeeded: [{ reviewId: "r1", decision: { ...DECISION, ...changes } }],
+        failed: [{ reviewId: "r2", code: "stale_revision", message: "Changed." }],
+      },
+    ]),
     ["a failure without a message", { succeeded: [], failed: [{ reviewId: "r2", code: "x" }] }],
     ["a decision without its record", { succeeded: [{ reviewId: "r1" }], failed: [] }],
     [

@@ -258,6 +258,71 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(stored.decision.evidence).toEqual(decision.evidence);
   });
 
+  it("round-trips saved views, fit evidence, store preview and aggregate ratings", async () => {
+    const library = await same(client.getReplyTemplates());
+    expect(library.canManage).toBe(true);
+    const saved = await same(
+      client.setReplyTemplates({
+        version: library.version,
+        templates: [{ name: "Follow up", body: "We will check with support.", channel: "private" }],
+      }),
+    );
+    expect(await same(client.getReplyTemplates())).toEqual(saved);
+    const initial = await same(client.getReviewViews());
+    await same(client.setReviewViews({ version: initial.version, views: [] }));
+    await same(client.getFitEvidence("mug"));
+    const preview = await same(client.previewImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    expect(preview.rows).toHaveLength(1);
+    const options = { state: "published", productId: "mug", media: "without" } as const;
+    expect(await same(client.exportReviewRatings(options))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 3, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings(options))).toEqual([]);
+    const index = await same(client.exportReviewRows(options));
+    expect(index).toHaveLength(3);
+    expect(index.map((row) => row.id)).toEqual(
+      (await same(client.listDecidedReviews(options))).items.map((row) => row.id),
+    );
+    expect(await same(other.exportReviewRows(options))).toEqual([]);
+  });
+
+  it("round-trips a team note without adding a public response", async () => {
+    const preview = await same(
+      client.bulkReviewFollowUp(
+        { state: "published", productId: "mug" },
+        { action: "escalate", exclude: [ids.published] },
+      ),
+    );
+    expect(preview).toMatchObject({ matched: 3, changes: 2, excluded: 1, applied: false });
+    const item = await same(client.getReviewFollowUp(ids.published));
+    const changed = await same(
+      client.saveReviewFollowUp(ids.published, {
+        version: item.version,
+        assignment: "claim",
+        tags: ["fit"],
+        note: "Ask product team",
+        escalated: true,
+      }),
+    );
+    expect(changed).toMatchObject({ mine: true, tags: ["fit"], escalated: true, version: 1 });
+    expect(
+      (
+        await same(
+          client.listDecidedReviews({ tag: "fit", assignment: "mine", escalation: "open" }),
+        )
+      ).total,
+    ).toBe(1);
+    expect(lastBody).not.toContain("Ask product team");
+    expect(await same(client.exportReviewRatings({ assignment: "mine", tag: "fit" }))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 1, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings({ escalation: "open" }))).toEqual([]);
+    expect(await same(client.exportReviewRows({ assignment: "mine", tag: "fit" }))).toMatchObject([
+      { id: ids.published },
+    ]);
+    expect(lastBody).not.toContain("Ask product team");
+  });
+
   it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {
     const page = await same(client.listDecidedReviews({ limit: 100 }));
     expect(page.items.map((item) => item.decision.kind)).toContain("reject");
@@ -326,10 +391,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     expect(bulk).toMatchObject({ succeeded: [{ reviewId }], failed: [] });
-    const posted = await client.postReply(reviewId, {
+    const reply = {
+      commandId: randomUUID(),
       body: "Thanks for the review.",
       shownOnSite: true,
       emailed: false,
+    };
+    const posted = await client.postReply(reviewId, reply);
+    await expect(client.postReply(reviewId, reply)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+    });
+    await expect(client.postReply(reviewId, { ...reply, commandId: "bad" })).rejects.toMatchObject({
+      status: 400,
     });
     const edited = await same(
       client.editReply(reviewId, posted.id, { body: "Thanks so much for the review." }),

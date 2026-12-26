@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { resolveEntitlements, type TenantEntitlements } from "../../src/domain/billing.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -16,6 +17,8 @@ import {
   createMemoryCouponProvider,
 } from "../../src/service/incentives.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
@@ -94,7 +97,12 @@ async function seedOrder(
     hasMarketingConsent: true,
     isTestOrder: false,
     items: [
-      { lineItemId: "li-1", productId: "prod-mug", title: `Mug ${HOSTILE}`, imageUrl: null },
+      {
+        lineItemId: "li-1",
+        productId: "prod-mug",
+        title: `Mug ${HOSTILE}`,
+        imageUrl: "http://cdn.example.com/insecure.jpg",
+      },
       {
         lineItemId: "li-2",
         productId: "prod-kettle",
@@ -105,7 +113,7 @@ async function seedOrder(
         lineItemId: "li-3",
         productId: "prod-excluded",
         title: "Gift Card",
-        imageUrl: "http://cdn.example.com/insecure.jpg",
+        imageUrl: null,
       },
     ],
   });
@@ -321,13 +329,6 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
           imageUrl: "https://cdn.example.com/kettle.jpg",
           alreadyReviewed: false,
         },
-        {
-          lineItemId: "li-3",
-          productId: "prod-excluded",
-          title: "Gift Card",
-          imageUrl: null,
-          alreadyReviewed: false,
-        },
       ],
       questions: [],
     });
@@ -356,6 +357,18 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expectHashOnlyCsp(html, csp);
     expect(html).toContain("--accent:#0F766E");
     expect(html).toContain('<img src="https://cdn.example.com/logo.png" alt="Test Store"');
+    expect(html).not.toContain("prod-excluded");
+    expect(html).not.toContain("Gift Card");
+    expect(html).not.toContain("insecure.jpg");
+    const excluded = await handler(
+      new Request(`${APP}/v1/collect/${token}/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ productId: "prod-excluded", rating: 3, body: "Gift card." }),
+      }),
+    );
+    expect(excluded.status).toBe(400);
+    expect(await excluded.json()).toMatchObject({ error: "invalid_subject" });
     // No `?productId=`: the first item not yet reviewed is selected.
     expect(checkedValue(html, "productId")).toBe("prod-kettle");
     expect(checkedValue(html, "rating")).toBeNull();
@@ -384,6 +397,15 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(checkedValue(picked, "productId")).toBe("prod-mug");
     expect(checkedValue(picked, "rating")).toBe("5");
     expect(picked).toContain('data-show="5"');
+
+    for (const product of ["unavailable", "prod-mug&productId=another"]) {
+      const stale = await (
+        await handler(htmlGet(`${APP}/v1/collect/${token}?productId=${product}&rating=5`))
+      ).text();
+      expect(checkedValue(stale, "productId")).not.toBeNull();
+      expect(checkedValue(stale, "rating")).toBeNull();
+      expect(stale).toContain('data-show=""');
+    }
 
     // With the program off the page carries no disclosure and no reward note.
     await enableIncentive(tenantId, { enabled: false });
@@ -463,6 +485,248 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(checkedValue(fallback, "productId")).toBe("p&quot;1");
     expect(checkedValue(fallback, "rating")).toBeNull();
   });
+
+  it("recovers only a committed attempt for this link and product without another revision", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    await applyPolicy(id);
+    await applyPolicy(other.id);
+    const { requests } = services();
+    const token = await seedOrder(requests, id, "same-order");
+    const otherToken = await seedOrder(requests, other.id, "same-order");
+    const app = await reviewsAppPool(w.pool);
+    try {
+      const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+      const collection = createCollectionService({ pool: app, clock: w.clock, keyring, core });
+      const handler = createCollectionHandler({ collection, requests });
+      const post = (commandId: string, link = token, productId = "prod-mug", body = "Holds tea.") =>
+        handler(
+          new Request(`${APP}/v1/collect/${link}/submit`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": commandId },
+            body: JSON.stringify({ productId, rating: 4, body }),
+          }),
+        );
+      const receipt = (commandId: string, link = token, productId = "prod-mug") =>
+        handler(
+          new Request(`${APP}/v1/collect/${link}/receipt?productId=${productId}`, {
+            headers: { "idempotency-key": commandId },
+          }),
+        );
+      const refused = randomUUID();
+      const invalid = await handler(
+        new Request(`${APP}/v1/collect/${token}/submit`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": refused },
+          body: JSON.stringify({
+            productId: "prod-kettle",
+            rating: 4,
+            body: "Good.",
+            customAnswers: { unknown: "Large" },
+          }),
+        }),
+      );
+      expect(invalid.status).toBe(400);
+      expect(await (await receipt(refused, token, "prod-kettle")).json()).toEqual({
+        confirmed: false,
+      });
+      const first = randomUUID();
+      const edit = randomUUID();
+      const created = await post(first);
+      expect(created.status).toBe(201);
+      expect(created.headers.get("idempotency-key")).toBe(first);
+      const { reviewId } = (await created.json()) as { reviewId: string };
+      expect((await post(first, token, "prod-mug", "Another draft")).status).toBe(409);
+      expect((await post(first, token, "prod-kettle")).status).toBe(409);
+      expect((await post("not-a-uuid")).status).toBe(400);
+      expect((await receipt("bad")).status).toBe(400);
+      const positive = await receipt(first);
+      expect(positive.status).toBe(200);
+      expect(positive.headers.get("idempotency-key")).toBe(first);
+      expect(positive.headers.get("cache-control")).toBe("no-store");
+      expect(await positive.json()).toEqual({ confirmed: true });
+      expect(await (await receipt(edit)).json()).toEqual({ confirmed: false });
+      expect(await (await receipt(first, token, "prod-kettle")).json()).toEqual({
+        confirmed: false,
+      });
+      expect(await (await receipt(first, otherToken)).json()).toEqual({ confirmed: false });
+      expect((await receipt(first, token, "prod-excluded")).status).toBe(404);
+      expect((await receipt(first, token + "x")).status).toBe(401);
+      w.clock.advance(1000);
+      const renewed = requests.mintLinkForOrder(id, "same-order")!;
+      expect(renewed).not.toBe(token);
+      expect(await (await receipt(first, renewed)).json()).toEqual({ confirmed: false });
+      const edits = await Promise.all([post(edit), post(edit)]);
+      expect(edits.map((r) => r.status).toSorted()).toEqual([200, 409]);
+      expect(await (await receipt(edit)).json()).toEqual({ confirmed: true });
+      expect(
+        (await w.pool.query("select current_revision from review where id=$1", [reviewId])).rows,
+      ).toEqual([{ current_revision: 2 }]);
+      expect((await post(first, otherToken)).status).toBe(201);
+      expect((await app.query("select 1 from collection_command")).rowCount).toBe(0);
+      const attempts = (tenant: string) =>
+        withTenantTransaction(
+          app,
+          tenant,
+          async (db) => (await db.query("select 1 from collection_command")).rowCount,
+        );
+      expect(await attempts(id)).toBe(2);
+      expect(await attempts(other.id)).toBe(1);
+      // Receipt lookup is read-only even if another edit has since landed.
+      expect(await (await receipt(first)).json()).toEqual({ confirmed: true });
+      const limited = createCollectionHandler({
+        collection,
+        requests,
+        publicIpRateLimitPerMinute: 1,
+      });
+      const check = () =>
+        limited(
+          new Request(`${APP}/v1/collect/${token}/receipt?productId=prod-mug`, {
+            headers: { "idempotency-key": first },
+          }),
+        );
+      expect((await check()).status).toBe(200);
+      expect((await check()).status).toBe(429);
+      await w.core.eraseReview(id, reviewId);
+      expect(await (await receipt(first)).json()).toEqual({ confirmed: false });
+      const open = await w.core.outbox(id, { open: true });
+      await w.core.markOutboxDone(
+        id,
+        open.map((job) => job.id),
+      );
+      await w.core.finalizeErasure(id, reviewId);
+      expect(await attempts(id)).toBe(0);
+      expect(await attempts(other.id)).toBe(1);
+      await w.pool.query(
+        `update review_request_order set items=jsonb_set(items,'{0,lineItemId}','"replacement-line"') where tenant_id=$1`,
+        [other.id],
+      );
+      expect(await (await receipt(first, otherToken)).json()).toEqual({ confirmed: false });
+      await requests.handleCustomerRedact(other.id, "cust-same-order", null);
+      expect((await receipt(first, otherToken)).status).toBe(404);
+    } finally {
+      await app.end();
+    }
+  });
+
+  it("rolls back acceptance if the sent invitation cannot transition to submitted", async () => {
+    const { id } = await w.tenant();
+    await applyPolicy(id);
+    const orderId = "refuse-attribution";
+    const { requests, collection } = await sendEmail(id, orderId);
+    const token = requests.mintLinkForOrder(id, orderId)!;
+    const command = randomUUID();
+    await w.pool.query(`
+      create function refuse_attribution() returns trigger language plpgsql as $$
+      begin
+        raise exception 'synthetic attribution failure';
+      end $$;
+      create trigger refuse_attribution before update of state on request
+      for each row when (old.order_id = 'refuse-attribution' and new.state = 'submitted')
+      execute function refuse_attribution();
+    `);
+    await expect(
+      collection.submitByToken(token, { productId: "prod-mug", rating: 5, body: "Good." }, command),
+    ).rejects.toThrow("synthetic attribution failure");
+    expect(await collection.hasSubmissionReceipt(token, "prod-mug", command)).toBe(false);
+    expect((await w.pool.query("select 1 from review where tenant_id=$1", [id])).rowCount).toBe(0);
+    expect(
+      (await w.pool.query("select state,submitted_at from request where tenant_id=$1", [id])).rows,
+    ).toEqual([{ state: "sent", submitted_at: null }]);
+  });
+
+  it("marks only sent invitations submitted and preserves a terminal delivery state", async () => {
+    const { id } = await w.tenant();
+    await applyPolicy(id);
+    const orderId = "protect-complaint";
+    const { requests, collection } = await sendEmail(id, orderId);
+    const token = requests.mintLinkForOrder(id, orderId)!;
+    const input = { productId: "prod-mug", rating: 3, body: "Holds tea." };
+    const state = async () =>
+      (await w.pool.query("select state,submitted_at from request where tenant_id=$1", [id])).rows;
+    await collection.submitByToken(token, input, randomUUID());
+    const submittedAt = w.clock.now();
+    expect(await state()).toEqual([{ state: "submitted", submitted_at: submittedAt }]);
+    w.clock.advance(1000);
+    await collection.submitByToken(token, input, randomUUID());
+    expect(await state()).toEqual([{ state: "submitted", submitted_at: submittedAt }]);
+    await w.pool.query("update request set state='complained' where tenant_id=$1", [id]);
+    await collection.submitByToken(token, input, randomUUID());
+    expect(await state()).toEqual([{ state: "complained", submitted_at: submittedAt }]);
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "uses the same query budget for present and missing signed-link receipts on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: `receipt-${host}.example.com` });
+      await applyPolicy(id);
+      const { requests } = services();
+      const token = await seedOrder(requests, id, "receipt-bench");
+      const app = await reviewsAppPool(w.pool, 1);
+      try {
+        const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+        const collection = createCollectionService({ pool: app, clock: w.clock, keyring, core });
+        const command = randomUUID();
+        const productId = "prod-mug";
+        await collection.submitByToken(
+          token,
+          { productId, rating: 3, body: "Holds tea." },
+          command,
+        );
+        let baseline: number | undefined;
+        for (const present of [true, false]) {
+          const lookup = () =>
+            collection.hasSubmissionReceipt(token, productId, present ? command : randomUUID());
+          const counter = vi.spyOn(pg.Client.prototype, "query");
+          let calls: number;
+          try {
+            expect(await lookup()).toBe(present);
+            calls = counter.mock.calls.length;
+            baseline ??= calls;
+            expect(calls).toBeGreaterThan(0);
+            // Includes BEGIN, tenant scoping, lifecycle, order, invitation, profile, policy,
+            // command and COMMIT for a single eligible product and UUID request identity.
+            expect(calls).toBeLessThanOrEqual(9);
+            expect(calls).toBe(baseline);
+          } finally {
+            counter.mockRestore();
+          }
+          if (process.env.REVIEWS_RECEIPT_BENCH !== "1") continue;
+          const elapsedMs: number[] = [];
+          let nodeCpuMs = 0;
+          for (let i = 0; i < 100; i++) {
+            const cpu = process.cpuUsage();
+            const start = performance.now();
+            const confirmed = await lookup();
+            elapsedMs.push(performance.now() - start);
+            const { user, system } = process.cpuUsage(cpu);
+            nodeCpuMs += (user + system) / 1000;
+            expect(confirmed).toBe(present);
+          }
+          const sorted = elapsedMs.toSorted((a, b) => a - b);
+          const total = sorted.reduce((sum, ms) => sum + ms, 0);
+          console.info(
+            JSON.stringify({
+              host,
+              present,
+              calls,
+              samples: elapsedMs.length,
+              p50Ms: sorted[49],
+              p95Ms: sorted[94],
+              p99Ms: sorted[98],
+              checksPerSecond: (elapsedMs.length * 1000) / total,
+              nodeCpuMs,
+              nodePeakRssKiB: process.resourceUsage().maxRSS,
+              elapsedMs,
+            }),
+          );
+        }
+      } finally {
+        await app.end();
+      }
+    },
+    60_000,
+  );
 
   it("serves the preview page without a token or database, with submissions off", async () => {
     const untouchable = new Proxy({} as CollectionService, {

@@ -1,3 +1,5 @@
+import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
+import { productFit } from "../store/fit-evidence.ts";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import {
@@ -307,6 +309,9 @@ export function createQaAndAiService({
   }
 
   return {
+    importYotpoQa(tenant: string, actor: Actor, batch: unknown, command: QaImportCommand) {
+      return importYotpoQa(pool, keyring, clock, tenant, actor, batch, command);
+    },
     async submitQuestion(
       tenant: string,
       input: AuthoredText & { productId: string; email?: string },
@@ -434,6 +439,7 @@ export function createQaAndAiService({
       }
       const { before, updated } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
+        if (patch.state === "published") await store.lockPublishedParent(db, tenant, id);
         const current = await store.lockAnswer(db, tenant, id);
         if (current.state === "erased") throw new ReviewError("not_found");
         let body: string | undefined;
@@ -626,6 +632,14 @@ export function createQaAndAiService({
         const current = await store.publishedInputHash(db, tenant, product);
         return current === summary.inputHash ? summary : null;
       });
+    },
+    getFitEvidence(
+      tenant: string,
+      product: string,
+      variant: string | null = null,
+      audience: "public" | "merchant" = "public",
+    ) {
+      return run(tenant, (db) => productFit(db, tenant, product, variant, clock.now(), audience));
     },
     /** The stored topics, only while they describe the reviews now published. Else empty. */
     getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {

@@ -30,10 +30,12 @@ const NO_DELETE = [
   "tenant_profile_revision",
 ];
 const NO_UPDATE = [
+  "collection_command",
   "config_apply_receipt",
   "email_opt_out_inbox",
   "erasure_tombstone",
   "publish_policy",
+  "reply_command",
   "request_policy",
   "review_abuse_alert",
   "review_abuse_report",

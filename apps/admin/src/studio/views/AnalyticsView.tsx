@@ -1,5 +1,5 @@
 import { SelectField } from "@archwayai/ui";
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import {
   type AnalyticsRange,
   isAnalyticsRange,
@@ -19,6 +19,8 @@ import {
 } from "../ui.tsx";
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
 import {
+  analyticsKey,
+  REQUESTS_HELD_BACK,
   averageText,
   changeText,
   percent,
@@ -29,10 +31,107 @@ import {
 import { productLabel } from "./reviews/product.ts";
 import { SOURCE_LABELS } from "./reviews/sources.ts";
 
-export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
+function RequestTable({
+  data,
+  anchor,
+  rows,
+  description,
+  note,
+}: {
+  data: ReviewAnalytics;
+  anchor: "outcomes" | "schedule";
+  rows: readonly { name: string; count: number }[];
+  description: string;
+  note: string;
+}) {
+  const total = rows[0]?.count;
+  if (!total || !data.requestCohort) return null;
+  const { measuredAt } = data.requestCohort;
+  const csv =
+    [
+      [
+        "period",
+        anchor === "outcomes" ? "first_send_from_utc" : "first_due_from_utc",
+        "through_utc",
+        ...rows.map(({ name }) => name.toLowerCase().replaceAll(" ", "_")),
+      ],
+      [
+        data.range,
+        data.sinceAt?.toISOString() ?? "",
+        measuredAt.toISOString(),
+        ...rows.map(({ count }) => count),
+      ],
+    ]
+      .map((row) => row.join(","))
+      .join("\r\n") + "\r\n";
+  return (
+    <SectionCard
+      title={anchor === "outcomes" ? "Request outcomes" : "Request schedule"}
+      description={description}
+      actions={
+        <a
+          className="rounded-ds-sm text-sm font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
+          href={`data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`}
+          download={`request-${anchor}-${data.range}.csv`}
+        >
+          Download request {anchor}
+        </a>
+      }
+    >
+      <BarTable
+        names="Event"
+        countLabel="Orders"
+        values="Share"
+        rows={rows.map((row) => ({ ...row, value: percent(row.count, total) }))}
+      />
+      <p className="mt-3 text-xs text-ds-muted">{note}</p>
+      <p className="mt-2 text-xs text-ds-muted">
+        Through {measuredAt.toISOString().slice(0, 19).replace("T", " ")} UTC
+      </p>
+    </SectionCard>
+  );
+}
 
-/** In shadow mode a request counts as sent, but no customer gets it. */
-export const REQUESTS_HELD_BACK = "Shadow mode holds requests back";
+function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
+  if (!data.requestCohort) return null;
+  const { schedule, delivered, opened, clicked, bounced, published } = data.requestCohort;
+  const { sent, reviewed } = data.requests;
+  return (
+    <>
+      {schedule && (
+        <RequestTable
+          data={data}
+          anchor="schedule"
+          rows={[
+            { name: "Due", count: schedule.due },
+            { name: "Sent", count: schedule.sent },
+            { name: "Unconfirmed", count: schedule.unconfirmed },
+            { name: "Skipped", count: schedule.skipped },
+            { name: "Failed", count: schedule.failed },
+            { name: "Sent late", count: schedule.late },
+          ]}
+          description="First requests due in this period. Orders without a scheduled time are excluded."
+          note="Unconfirmed orders have no final send result. A cancellation during dispatch can appear as skipped even if a message went out. Late sends count toward the sent total."
+        />
+      )}
+      <RequestTable
+        data={data}
+        anchor="outcomes"
+        rows={[
+          { name: "Sent", count: sent },
+          { name: "Delivered", count: delivered },
+          { name: "Opened", count: opened },
+          { name: "Clicked", count: clicked },
+          { name: "Submitted", count: reviewed },
+          { name: "Published", count: published },
+          { name: "Bounced", count: bounced },
+        ]}
+        description="Each order counts once per row. The period follows the first send and includes later reminders. Orders without a sent request are excluded."
+        note="Delivery, open, click and bounce reports can be missing. An order can have both a bounce and a delivery. Published counts submitted orders with a public product review from a request link."
+      />
+    </>
+  );
+}
 
 export function AnalyticsCards(props: {
   readonly data: ReviewAnalytics;
@@ -74,6 +173,7 @@ export function AnalyticsCards(props: {
           unavailableLabel={noneSent}
         />
       </div>
+      <RequestOutcomes data={data} />
       {received.count === 0 ? (
         <Empty
           title={`No reviews${inPeriod}`}
@@ -152,9 +252,6 @@ export function AnalyticsView() {
   const period = useId();
   const [range, setRange] = useState<AnalyticsRange>("30d");
   const resource = useResource(analyticsKey(range), () => client.getAnalytics(range));
-  const last = useRef<ReviewAnalytics | null>(null);
-  if (resource.status === "ready") last.current = resource.data;
-  const shown = resource.status === "error" ? null : last.current;
   const needsNewerServer =
     resource.status === "error" &&
     resource.error instanceof ReviewsAdminApiError &&
@@ -187,16 +284,13 @@ export function AnalyticsView() {
           title="Analytics is not available yet"
           description="The Reviews server needs its next release first."
         />
-      ) : shown ? (
-        <div
-          aria-busy={shown.range !== range}
-          className={`min-w-0 space-y-6 ${shown.range === range ? "" : "opacity-60"}`}
-        >
-          <AnalyticsCards data={shown} shadowMode={shadowMode} />
-        </div>
       ) : (
         <ResourceView resource={resource} label="your analytics">
-          {(data) => <AnalyticsCards data={data} shadowMode={shadowMode} />}
+          {(data) => (
+            <div className="min-w-0 space-y-6">
+              <AnalyticsCards data={data} shadowMode={shadowMode} />
+            </div>
+          )}
         </ResourceView>
       )}
     </Page>

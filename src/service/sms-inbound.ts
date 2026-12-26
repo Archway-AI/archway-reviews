@@ -78,21 +78,13 @@ export async function applyTwilioSmsEvent(
       });
     }
     if (event.status) {
-      const sentTo = await recordSmsDeliveryStatus(db, {
+      await recordSmsDeliveryStatus(db, {
         tenantId,
         providerMessageId: event.status.messageSid,
         deliveryStatus: event.status.messageStatus,
+        unsubscribed: event.status.unsubscribed,
         at: now,
       });
-      if (sentTo && event.status.unsubscribed) {
-        await upsertSmsSuppression(db, {
-          tenantId,
-          phoneHmac: sentTo,
-          reason: "carrier_opt_out",
-          source: "twilio_status",
-          at: now,
-        });
-      }
     }
     return true;
   });

@@ -409,6 +409,9 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query("grant update, delete on public.email_opt_out_inbox to reviews_app");
     await w.pool.query(
+      "grant update on public.collection_command, public.reply_command to reviews_app",
+    );
+    await w.pool.query(
       `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
        public.config_apply_receipt to reviews_app`,
     );
@@ -434,10 +437,12 @@ describe("PR #16 security audit hardening suite", () => {
     expect(rows.filter((r) => !r.readable)).toEqual([]);
     expect(rows.filter((r) => !r.insertable).map((r) => r.relname)).toEqual(["schema_migrations"]);
     expect(rows.filter((r) => !r.updatable).map((r) => r.relname)).toEqual([
+      "collection_command",
       "config_apply_receipt",
       "email_opt_out_inbox",
       "erasure_tombstone",
       "publish_policy",
+      "reply_command",
       "request_policy",
       "review_abuse_alert",
       "review_abuse_report",

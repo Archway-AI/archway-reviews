@@ -1,5 +1,5 @@
 import { ReviewError } from "./errors.ts";
-import { csvColumn } from "./import-key.ts";
+import { csvColumn } from "./csv-vendors.ts";
 
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_BYTES = 128 * 1024;
@@ -8,6 +8,8 @@ const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 const DECODE_SLICE_SIZE = 16 * 1024;
 
 export interface StreamingCsvOptions {
+  /** Studio can report ambiguous data before import without changing legacy parsing. */
+  readonly strictColumns?: boolean;
   readonly maxColumns?: number;
   readonly maxFieldBytes?: number;
   readonly maxRowBytes?: number;
@@ -128,7 +130,13 @@ export async function* streamCsvRecords(
     if (!values.some((value) => value !== "")) return;
     if (!headers) {
       headers = Object.freeze(values.map(csvColumn));
+      if (options.strictColumns && new Set(headers).size !== headers.length) {
+        throw invalidCsv("csv_duplicate_columns");
+      }
       return;
+    }
+    if (options.strictColumns && values.length !== headers.length) {
+      throw invalidCsv("csv_column_count");
     }
     const record = Object.fromEntries(headers.map((name, index) => [name, values[index] ?? ""]));
     return { headers, rowIndex: rowIndex++, record };

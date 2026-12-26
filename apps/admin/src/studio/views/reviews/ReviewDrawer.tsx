@@ -7,6 +7,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@archwayai/ui";
+import { FollowUpPanel } from "./FollowUpPanel.tsx";
+import { FitPanel } from "./FitPanel.tsx";
 import { useRef, useState } from "react";
 import { type MetaWriteOutcome, useAction, useStudio } from "../../runtime.tsx";
 import { Mono, RatingStars, SectionCard, useStoreTime } from "../../ui.tsx";
@@ -328,8 +330,14 @@ export function DrawerBody(props: {
         ) : null}
       </SectionCard>
 
+      {item.productId && typeof client.getFitEvidence === "function" && (
+        <FitPanel key={item.productId} client={client} productId={item.productId} />
+      )}
+      {typeof client.getReviewFollowUp === "function" && (
+        <FollowUpPanel key={item.id} reviewId={item.id} disabled={drawerHold !== null} />
+      )}
       <AuditTimeline reviewId={item.id} />
-      <ReplyComposer item={item} autoFocus={startInReply} />
+      <ReplyComposer key={item.id} item={item} autoFocus={startInReply} />
       {/* The translate endpoint answers 404 for a review that is not published. */}
       {item.state === "published" ? <TranslateReview key={item.id} item={item} /> : null}
       <AffiliationForm

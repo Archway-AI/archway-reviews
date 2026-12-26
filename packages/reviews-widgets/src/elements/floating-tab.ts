@@ -266,7 +266,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     } else if (event.key === "Tab") {
       const focusable = [
         ...this.root.querySelectorAll<HTMLElement>(
-          "button, a[href], select, [tabindex]:not([tabindex='-1'])",
+          "button, summary, a[href], select, [tabindex]:not([tabindex='-1'])",
         ),
       ].filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]") && el !== this.#tab);
       wrapTab(event, focusable, this.root.activeElement);
