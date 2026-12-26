@@ -94,7 +94,12 @@ async function seedOrder(
     hasMarketingConsent: true,
     isTestOrder: false,
     items: [
-      { lineItemId: "li-1", productId: "prod-mug", title: `Mug ${HOSTILE}`, imageUrl: null },
+      {
+        lineItemId: "li-1",
+        productId: "prod-mug",
+        title: `Mug ${HOSTILE}`,
+        imageUrl: "http://cdn.example.com/insecure.jpg",
+      },
       {
         lineItemId: "li-2",
         productId: "prod-kettle",
@@ -105,7 +110,7 @@ async function seedOrder(
         lineItemId: "li-3",
         productId: "prod-excluded",
         title: "Gift Card",
-        imageUrl: "http://cdn.example.com/insecure.jpg",
+        imageUrl: null,
       },
     ],
   });
@@ -321,13 +326,6 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
           imageUrl: "https://cdn.example.com/kettle.jpg",
           alreadyReviewed: false,
         },
-        {
-          lineItemId: "li-3",
-          productId: "prod-excluded",
-          title: "Gift Card",
-          imageUrl: null,
-          alreadyReviewed: false,
-        },
       ],
       questions: [],
     });
@@ -356,6 +354,18 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expectHashOnlyCsp(html, csp);
     expect(html).toContain("--accent:#0F766E");
     expect(html).toContain('<img src="https://cdn.example.com/logo.png" alt="Test Store"');
+    expect(html).not.toContain("prod-excluded");
+    expect(html).not.toContain("Gift Card");
+    expect(html).not.toContain("insecure.jpg");
+    const excluded = await handler(
+      new Request(`${APP}/v1/collect/${token}/submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ productId: "prod-excluded", rating: 3, body: "Gift card." }),
+      }),
+    );
+    expect(excluded.status).toBe(400);
+    expect(await excluded.json()).toMatchObject({ error: "invalid_subject" });
     // No `?productId=`: the first item not yet reviewed is selected.
     expect(checkedValue(html, "productId")).toBe("prod-kettle");
     expect(checkedValue(html, "rating")).toBeNull();
