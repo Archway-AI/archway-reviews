@@ -219,14 +219,17 @@ try {
     await page.locator("#review-review-0").waitFor({ state: "hidden" });
     await page.locator("#review-review-1").waitFor();
     assert.equal(await search.evaluate((el) => el.matches(":focus")), true);
+    assert.equal(await page.locator(".ar-card").count(), 1);
+    assert.equal(await page.locator("#review-review-0").count(), 0);
     await search.fill("");
     await page.locator("#review-review-0").waitFor();
+    assert.equal(await search.evaluate((el) => el.matches(":focus")), true);
     assert.equal(await page.locator(".ar-card").count(), 2);
     assert.equal(await order.inputValue(), "lowest_rating");
     const afterSearch = api.calls.filter((c) => c.path.endsWith("/reviews"));
     assert.equal(afterSearch.length, afterSort.length + 2);
     assert.deepEqual(
-      afterSearch.slice(-2).map(({ search }) => [search.get("q"), search.get("sort")]),
+      afterSearch.slice(-2).map((call) => [call.search.get("q"), call.search.get("sort")]),
       [
         ["RED hat", "lowest_rating"],
         [null, "lowest_rating"],
