@@ -128,7 +128,7 @@ describe("a reply that is emailed while an import holds the review", () => {
     expect(reply).toMatchObject({
       emailed: true,
       shownOnSite: false,
-      notice: expect.stringContaining("not on your site yet"),
+      notice: expect.stringContaining("may not be on your site"),
     });
     expect(mail.sent).toHaveLength(1);
     const listed = await admin("GET", `reviews/${reviewId}/replies`);

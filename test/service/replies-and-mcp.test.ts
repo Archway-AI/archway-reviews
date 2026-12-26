@@ -810,7 +810,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         ).resolves.toMatchObject({
           emailed: true,
           shownOnSite: false,
-          notice: expect.stringContaining("not on your site yet"),
+          notice: expect.stringContaining("may not be on your site"),
         });
         const { rows } = await w.pool.query<{ emailed: boolean; shownOnSite: boolean }>(
           `select emailed, shown_on_site as "shownOnSite" from reply where review_id = $1`,

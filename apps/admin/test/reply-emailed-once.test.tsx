@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 type Reply = AdminReviewReplyPage["items"][number];
-const NOTICE = "The email was sent. The reply is not on your site yet.";
+const NOTICE = "The email was sent. The reply may not be on your site.";
 
 describe("an emailed reply that is not on the site", () => {
   it("is reported as such, and can be shown on the site without another email", async () => {
@@ -98,6 +98,13 @@ describe("an emailed reply that is not on the site", () => {
   });
 });
 
+async function refuseFlaggedText(): Promise<never> {
+  throw new ReviewsAdminApiError(422, "invalid_content", "refused", {
+    reason: "reply_lint_blocked",
+    hits: [{ rule: "legal_threat", match: "legal action" }],
+  });
+}
+
 describe("showing a reply whose text only a lead may publish", () => {
   it("says why it was refused", async () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
@@ -111,13 +118,7 @@ describe("showing a reply whose text only a lead may publish", () => {
       limit: 20,
       offset: 0,
     });
-    const showReply = async () => {
-      throw new ReviewsAdminApiError(422, "invalid_content", "refused", {
-        reason: "reply_lint_blocked",
-        hits: [{ rule: "legal_threat", match: "legal action" }],
-      });
-    };
-    const client = { ...sample, listReviewReplies, showReply };
+    const client = { ...sample, listReviewReplies, showReply: refuseFlaggedText };
     const view = mount(<ReplyComposer item={item} />, {
       client: client as Partial<ReviewsAdminClient>,
     });

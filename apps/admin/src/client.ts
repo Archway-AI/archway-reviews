@@ -228,7 +228,7 @@ export interface ReplyResult {
   readonly reviewId?: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
-  /** Set when the email went out and the reply could not be shown on the site. */
+  /** Set when the email went out and the reply may not be on the site. */
   readonly notice?: string;
 }
 

@@ -130,13 +130,6 @@ export function ReplyHistory(props: {
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
   const [editingId, setEditingId] = useState<string | null>(null);
-  const show = useAction((replyId: string) => client.showReply(props.reviewId, replyId), {
-    success: "Reply is on your site. No email was sent.",
-    onSuccess: () => {
-      replies.reload();
-      props.onShown?.();
-    },
-  });
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
@@ -175,14 +168,14 @@ export function ReplyHistory(props: {
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
                             {reply.shownOnSite ? null : (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={show.disabled}
-                                onClick={() => void show.run(reply.id)}
-                              >
-                                Show on site
-                              </Button>
+                              <ShowOnSite
+                                reviewId={props.reviewId}
+                                replyId={reply.id}
+                                onShown={() => {
+                                  replies.reload();
+                                  props.onShown?.();
+                                }}
+                              />
                             )}
                           </div>
                         ) : (
@@ -233,6 +226,63 @@ export function ReplyHistory(props: {
       {replies.status === "error" ? (
         <OffsetRecovery offset={offset} onPrevious={previous} onFirstPage={firstPage} />
       ) : null}
+    </div>
+  );
+}
+
+/** A shown reply cannot be taken off again, so the first click only asks. */
+function ShowOnSite(props: {
+  readonly reviewId: string;
+  readonly replyId: string;
+  readonly onShown: () => void;
+}) {
+  const { client } = useStudio();
+  const [confirming, setConfirming] = useState(false);
+  const show = useAction(() => client.showReply(props.reviewId, props.replyId), {
+    success: "Reply is on your site. No email was sent.",
+    onSuccess: props.onShown,
+  });
+  if (!confirming) {
+    return (
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={show.disabled}
+        onClick={() => setConfirming(true)}
+      >
+        Show on site
+      </Button>
+    );
+  }
+  return (
+    <div role="alert" className="min-w-0 basis-full space-y-2">
+      <p>
+        Show this reply on your site? Everyone will be able to read it, and it cannot be taken off
+        again on its own.
+      </p>
+      {contentErrorCopy(show.error)?.map((line) => (
+        <p key={line} className="text-ds-danger">
+          {line}
+        </p>
+      ))}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={show.disabled}
+          onClick={() => void show.run()}
+        >
+          {show.pending ? "Showing…" : "Yes, show it"}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={show.pending}
+          onClick={() => setConfirming(false)}
+        >
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }
@@ -351,7 +401,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
     },
     {
       success: (reply) =>
-        reply.notice ? "Email sent. The reply is not on your site yet." : "Reply sent",
+        reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
       onSuccess: (reply) => {
         setNotice(reply.notice ?? null);
         if (bodyRef.current !== submittedRef.current) return;

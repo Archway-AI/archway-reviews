@@ -26,12 +26,13 @@ export interface ReplyRecord {
 
 /** What `postReply` answers. */
 export interface PostedReply extends ReplyRecord {
-  /** Plain words for the person, set only when an emailed reply could not be shown on the site. */
+  /** Plain words for the person, set only when an emailed reply may not be on the site. */
   readonly notice?: string;
 }
 
+// MCP callers read this too, and a failed commit can leave the reply either shown or not.
 const EMAILED_NOT_SHOWN =
-  "The email was sent. The reply is not on your site yet. Do not send it again: use Show on site on the reply, which sends no email.";
+  "The email was sent, so do not send it again. The reply may not be on your site. Check it in Reviews: Show on site puts it there without an email, unless the store has closed or the review was erased.";
 
 export interface PostReplyInput {
   readonly body: string;
@@ -280,27 +281,32 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       if (!input.emailed || !input.recipientEmail || !sender) return reply;
 
       const withdraw = (cause: unknown) =>
-        withTenantTransaction(pool, tenantId, async (db) => {
-          const { rows } = await db.query<{ shownOnSite: boolean }>(
+        withTenantTransaction(pool, tenantId, (db) =>
+          db.query<{ shownOnSite: boolean }>(
             `delete from reply where tenant_id = $1 and id = $2
              returning shown_on_site as "shownOnSite"`,
             [tenantId, reply.id],
+          ),
+        )
+          // Someone may have used Show on site while the email was on its way. The site refresh
+          // waits for the review, so it runs apart: an import holding it cannot undo the delete.
+          .then(async ({ rows }) => {
+            if (!rows[0]?.shownOnSite) return;
+            await withTenantTransaction(pool, tenantId, (db) =>
+              enqueue(db, {
+                tenantId,
+                reviewId,
+                productId,
+                cause: "publish_revision",
+                decisionId: null,
+                now,
+              }),
+            );
+          })
+          .then(
+            () => cause,
+            () => cause,
           );
-          // Someone may have used Show on site while the email was on its way.
-          if (rows[0]?.shownOnSite) {
-            await enqueue(db, {
-              tenantId,
-              reviewId,
-              productId,
-              cause: "publish_revision",
-              decisionId: null,
-              now,
-            });
-          }
-        }).then(
-          () => cause,
-          () => cause,
-        );
 
       let result: Awaited<ReturnType<typeof sender.send>>;
       try {
@@ -384,6 +390,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           throw new ReviewError("command_conflict", { reason: "reply_not_emailed" });
         }
         if (reply.shownOnSite) return reply;
+        // Showing publishes the text, so flagged text takes a lead, as posting it does.
+        checkReplyBody(reply.body, actor, true);
         await showOnSite(db, tenantId, reviewId, replyId, review.productId, now);
         return { ...reply, shownOnSite: true };
       });
