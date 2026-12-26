@@ -13,7 +13,7 @@ import {
   clearExpiredRecipientEmails,
   withdrawCustomerSmsConsent,
 } from "../../src/store/requests.ts";
-import { upsertSmsSuppression } from "../../src/store/sms.ts";
+import { lockSmsPhone, upsertSmsSuppression } from "../../src/store/sms.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
@@ -302,6 +302,87 @@ describe("SMS review requests", () => {
     w.clock.set("2027-01-12T19:00:00.000Z");
     await requests.processDueJobs("w");
     expect(sentTo(tenantId)).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "crosses into quiet hours while claiming, with replacement phone = %s",
+    async (replacePhone) => {
+      const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+      await order(tenantId, "o-defer");
+      await requests.handleFulfillmentDelivered(tenantId, "o-defer");
+      if (replacePhone) await order(tenantId, "replacement", { phone: "+15550100003" });
+      w.clock.set("2027-01-12T01:59:59.990Z");
+      const holder = await w.pool.connect();
+      await holder.query("select pg_advisory_lock(820019)");
+      await w.pool.query(`
+      create function hold_claim() returns trigger language plpgsql as $$
+      begin
+        perform pg_advisory_xact_lock(820019);
+        update review_request_order original
+           set recipient_phone_enc=replacement.recipient_phone_enc
+          from review_request_order replacement
+         where original.tenant_id=new.tenant_id and original.order_id='o-defer'
+           and replacement.tenant_id=new.tenant_id and replacement.order_id='replacement';
+        return new;
+      end $$;
+      create trigger hold_claim after insert on sms_send_idempotency for each row execute function hold_claim()
+    `);
+      const run = requests.processDueJobs("sms-defer");
+      try {
+        await expect
+          .poll(
+            async () =>
+              (
+                await w.pool.query(
+                  "select 1 from pg_locks where database=(select oid from pg_database where datname=current_database()) and locktype='advisory' and objid=820019 and not granted",
+                )
+              ).rowCount,
+            { timeout: 10000 },
+          )
+          .toBe(1);
+        w.clock.set("2027-01-12T02:00:00.000Z");
+      } finally {
+        await holder.query("select pg_advisory_unlock(820019)");
+        holder.release();
+        await run;
+      }
+      expect(sentTo(tenantId)).toHaveLength(0);
+      expect(
+        (
+          await w.pool.query("select state from sms_send_idempotency where tenant_id=$1", [
+            tenantId,
+          ])
+        ).rows,
+      ).toEqual(replacePhone ? [{ state: "failed" }] : []);
+      w.clock.set("2027-01-12T19:00:00.000Z");
+      await requests.processDueJobs("sms-wake");
+      expect(sentTo(tenantId)).toHaveLength(replacePhone ? 0 : 1);
+    },
+  );
+
+  it("serializes STOP with the final decision for that phone", async () => {
+    const tenantId = await tenantWith();
+    const hmac = phoneHmac(SENDER_SECRET, tenantId, normalizePhoneE164(PHONE)!);
+    const holder = await w.pool.connect();
+    try {
+      await holder.query("begin");
+      await lockSmsPhone(holder, tenantId, hmac);
+      await expect(
+        withTenantTransaction(w.pool, tenantId, async (db) => {
+          await db.query("set local lock_timeout = '100ms'");
+          await upsertSmsSuppression(db, {
+            tenantId,
+            phoneHmac: hmac,
+            reason: "stop",
+            source: "test",
+            at: w.clock.now(),
+          });
+        }),
+      ).rejects.toMatchObject({ code: "55P03" });
+    } finally {
+      await holder.query("rollback");
+      holder.release();
+    }
   });
 
   it("never resends after a crashed attempt left a dispatching row", async () => {

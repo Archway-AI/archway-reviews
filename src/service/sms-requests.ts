@@ -151,6 +151,20 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     );
   }
 
+  function quietHours(
+    at: Date,
+    settings: SmsRequestSettings,
+    phone: E164Phone,
+  ): Exclude<Verdict, { action: "send" }> | null {
+    const quiet = quietHoursDecisionAcross(at, settings, recipientTimeZones(phone));
+    if (!quiet.allowed) {
+      return quiet.resumeAt
+        ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
+        : { action: "exit", reason: "quiet_hours" };
+    }
+    return null;
+  }
+
   /**
    * One tenant transaction: gathers the facts, decides, then applies quiet hours. Locks the tenant
    * lifecycle, then the order row, so an uninstall, a redaction or an SMS consent withdrawal
@@ -162,17 +176,18 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     orderId: string,
     step: SmsStep,
     now: Date,
+    claimed?: Sendable,
   ): Promise<Exclude<Verdict, { action: "send" }> | Sendable> {
     const lifecycle = await lockTenantLifecycle(db, tenantId);
     const order = await readRequestOrder(db, tenantId, orderId, "share");
     if (!order) return { action: "exit", reason: "no_order" };
     // Before the phone is decrypted or its lock taken: an ended shop's buyer is never read.
     if (lifecycle !== "active") return { action: "exit", reason: "uninstalled" };
-    const policy = await readPolicy(db, tenantId);
-    const settings = resolveSmsSettings(policy.sms);
     const phone = decryptPhone(order, tenantId);
     const hmac = phone ? phoneHmac(senderHmacSecret, tenantId, phone) : null;
     if (hmac) await lockSmsPhone(db, tenantId, hmac);
+    const policy = await readPolicy(db, tenantId);
+    const settings = resolveSmsSettings(policy.sms);
     const productIds = requestItems(policy, order.items).map((item) => item.productId);
     const firstRequest = await findRequestByOrderStep(db, tenantId, orderId, "first");
     const reviewed =
@@ -216,11 +231,19 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     if (provider.name === "twilio" && !senderBound(tenantId, settings.senderNumber)) {
       return { action: "exit", reason: "sender_not_bound" };
     }
-    const quiet = quietHoursDecisionAcross(now, settings, recipientTimeZones(phone));
-    if (!quiet.allowed) {
-      return quiet.resumeAt
-        ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
-        : { action: "exit", reason: "quiet_hours" };
+    if (claimed) {
+      if (
+        hmac !== claimed.hmac ||
+        order.emailHmac !== claimed.orderEmailHmac ||
+        order.customerId !== claimed.orderCustomerId ||
+        firstRequest.id !== claimed.firstRequestId
+      ) {
+        return { action: "exit", reason: "interrupted" };
+      }
+      // The final quiet-hours check follows the claim row lock.
+    } else {
+      const blocked = quietHours(clock.now(), settings, phone);
+      if (blocked) return blocked;
     }
     return {
       action: "send",
@@ -277,24 +300,32 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     // Commit the unique attempt before any external side effect. Reacquire consent
     // locks through provider invocation, then release them before awaiting the network.
     const started = await withTenantTransaction(pool, tenantId, async (db) => {
-      const at = clock.now();
-      const current = await assess(db, tenantId, orderId, step, at);
+      const current = await assess(db, tenantId, orderId, step, clock.now(), claimed);
       const { rows } = await db.query<{ publicKey: string }>(
         `select t.public_key as "publicKey" from tenant t
          join sms_send_idempotency s on s.tenant_id=t.id
          where t.id=$1 and s.idempotency_key=$2 and s.phone_hmac=$3 and s.state='dispatching'
-         for share of s`,
-        [tenantId, key, claimed.hmac],
+           and s.created_at=$4
+         for update of s`,
+        [tenantId, key, claimed.hmac, now],
       );
       const publicKey = rows[0]?.publicKey;
       if (!publicKey) return { action: "exit", reason: "interrupted" } as const;
-      if (
-        current.action !== "send" ||
-        current.hmac !== claimed.hmac ||
-        current.orderEmailHmac !== claimed.orderEmailHmac ||
-        current.orderCustomerId !== claimed.orderCustomerId ||
-        current.firstRequestId !== claimed.firstRequestId
-      ) {
+      const at = clock.now();
+      const blocked =
+        current.action === "send" ? quietHours(at, current.settings, current.phone) : current;
+      if (blocked?.action === "defer") {
+        // Only this fresh, locked claim is known never to have reached the provider.
+        // A replay finding an earlier dispatching row exits before entering this transaction.
+        await db.query(
+          `delete from sms_send_idempotency
+           where tenant_id=$1 and idempotency_key=$2 and phone_hmac=$3
+             and created_at=$4 and state='dispatching'`,
+          [tenantId, key, claimed.hmac, now],
+        );
+        return blocked;
+      }
+      if (blocked || current.action !== "send") {
         await finishSmsSend(db, {
           tenantId,
           idempotencyKey: key,
@@ -302,11 +333,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           providerMessageId: null,
           at,
         });
-        if (current.action === "exit") return current;
-        return {
-          action: "exit",
-          reason: current.action === "defer" ? "quiet_hours" : "interrupted",
-        } as const;
+        return blocked ?? ({ action: "exit", reason: "interrupted" } as const);
       }
       const token = mintCollectionLinkToken(
         keyring,
@@ -346,14 +373,6 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     await withTenantTransaction(pool, tenantId, async (db) => {
       const active = (await lockTenantLifecycle(db, tenantId)) === "active";
       const at = clock.now();
-      // Updates the row claimed above and never inserts, so it cannot bring back a redacted send.
-      await finishSmsSend(db, {
-        tenantId,
-        idempotencyKey: key,
-        state: result.ok ? "sent" : "failed",
-        providerMessageId: result.ok ? result.providerMessageId : null,
-        at,
-      });
       if (active && !result.ok && result.reason !== "failed") {
         await upsertSmsSuppression(db, {
           tenantId,
@@ -363,6 +382,14 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           at,
         });
       }
+      // Updates the row claimed above and never inserts, so it cannot bring back a redacted send.
+      await finishSmsSend(db, {
+        tenantId,
+        idempotencyKey: key,
+        state: result.ok ? "sent" : "failed",
+        providerMessageId: result.ok ? result.providerMessageId : null,
+        at,
+      });
     });
     if (result.ok) return { action: "sent", providerMessageId: result.providerMessageId };
     if (result.reason !== "failed") return { action: "exit", reason: result.reason };
