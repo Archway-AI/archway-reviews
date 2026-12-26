@@ -269,17 +269,11 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
     expect(new Set(t.coupons.issued.map((c) => `${c.rewardType}:${c.rewardValue}`)).size).toBe(1);
   });
 
-  it("(b) require_media waits for the first photo, then issues and emails", async () => {
-    const t = await setup({ requireMedia: true });
-    const review = await t.buyer(2);
-    await t.drain();
-    expect(await t.issuance(review.reviewId)).toEqual([]);
-    expect(t.couponMails(review.email)).toHaveLength(0);
-
+  async function attachPhoto(t: Awaited<ReturnType<typeof setup>>, reviewId: string) {
     await withTenantTransaction(db.pool, t.tenantId, (tx) =>
       insertSanitizedMedia(tx, {
         tenantId: t.tenantId,
-        reviewId: review.reviewId,
+        reviewId: reviewId,
         storageKey: `media/${t.tenantId}/${randomUUID()}.png`,
         mimeType: "image/png",
         byteLength: 10,
@@ -289,7 +283,70 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
         now: clock.now(),
       }),
     );
-    await t.automation.enqueue(t.tenantId, review.reviewId, "media_attached");
+    await t.automation.enqueue(t.tenantId, reviewId, "media_attached");
+  }
+
+  it("keeps a manual award made after attachment out of the automatic sender", async () => {
+    const t = await setup({ requireMedia: true });
+    const review = await t.buyer(1);
+    await t.drain();
+    await attachPhoto(t, review.reviewId);
+    expect(await t.incentives.issueForReview(t.tenantId, review.reviewId)).toMatchObject({
+      issued: true,
+      alreadyIssued: false,
+    });
+    expect(await t.automation.processDueJobs("manual")).toBe(1);
+    const { rows } = await db.pool.query(
+      "select status,output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+      [t.tenantId, "incentive:" + review.reviewId + ":media_attached"],
+    );
+    expect(rows).toEqual([
+      { status: "completed", result: { issued: false, reason: "media_award_not_needed" } },
+    ]);
+    expect(t.coupons.issued).toHaveLength(1);
+    expect(t.couponMails(review.email)).toHaveLength(0);
+  });
+
+  it("resumes the admitted photo workflow with the same code after a provider timeout", async () => {
+    const attempted: string[] = [];
+    const t = await setup({
+      requireMedia: true,
+      couponProvider: {
+        name: "fixture",
+        async createSingleUseCoupon(input) {
+          attempted.push(input.code);
+          if (attempted.length === 1) throw new Error("timeout");
+          return { externalDiscountId: "discount" };
+        },
+      },
+    });
+    const review = await t.buyer(5);
+    await t.drain();
+    await attachPhoto(t, review.reviewId);
+    expect(await t.automation.processDueJobs("first", 1)).toBe(1);
+    expect((await t.issuance(review.reviewId))[0]).toMatchObject({
+      state: "pending",
+      emailed_at: null,
+    });
+    expect(t.couponMails(review.email)).toHaveLength(0);
+    expect(await t.automation.processDueJobs("retry")).toBe(1);
+    expect(attempted).toEqual([expect.any(String), attempted[0]]);
+    expect((await t.issuance(review.reviewId))[0]).toMatchObject({
+      state: "issued",
+      coupon_code: attempted[0],
+      emailed_at: expect.any(Date),
+    });
+    expect(t.couponMails(review.email)).toHaveLength(1);
+  });
+
+  it("(b) require_media waits for the first photo, then issues and emails", async () => {
+    const t = await setup({ requireMedia: true });
+    const review = await t.buyer(2);
+    await t.drain();
+    expect(await t.issuance(review.reviewId)).toEqual([]);
+    expect(t.couponMails(review.email)).toHaveLength(0);
+
+    await attachPhoto(t, review.reviewId);
     await t.drain();
     expect((await t.issuance(review.reviewId))[0]).toMatchObject({
       state: "issued",
