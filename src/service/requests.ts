@@ -432,6 +432,16 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
   }
 }
 
+async function readPolicy(
+  db: Db,
+  tenantId: string,
+): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
+  const policy = await activeRequestPolicy(db, tenantId);
+  if (policy) return policy;
+  const profile = await activeProfileRevision(db, tenantId);
+  return { version: null, config: profile?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY };
+}
+
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
   const shadowMail = deps.shadowMode
@@ -510,18 +520,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     orderFirstRequestId.set(key, value);
   }
 
-  async function loadPolicy(
-    tenantId: string,
-  ): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
-    return withTenantTransaction(pool, tenantId, async (db) => {
-      const rp = await activeRequestPolicy(db, tenantId);
-      if (rp) return { version: rp.version, config: rp.config };
-      const prof = await activeProfileRevision(db, tenantId);
-      return {
-        version: null,
-        config: prof?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY,
-      };
-    });
+  function loadPolicy(tenantId: string) {
+    return withTenantTransaction(pool, tenantId, (db) => readPolicy(db, tenantId));
   }
 
   async function scheduleOrderRequest(
@@ -1585,14 +1585,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
       const hasSmsConsent = input.hasSmsConsent === true;
-      // A phone is stored only while the store has text messages switched on.
-      const phone =
-        hasSmsConsent &&
-        input.phone &&
-        resolveSmsSettings((await loadPolicy(tenantId)).config.sms).enabled
-          ? normalizePhoneE164(input.phone)
-          : null;
-      const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
+      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
@@ -1612,6 +1605,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           input.orderId,
           input.customerId ?? null,
         );
+        // Profile writers take FOR UPDATE on the tenant. Read the policy after our
+        // FOR SHARE wait, in the same transaction. Only an initial insert can store a phone.
+        const phoneEnc =
+          !existing &&
+          phone &&
+          resolveSmsSettings((await readPolicy(db, tenantId)).config.sms).enabled
+            ? encryptTenantText(keyring, tenantId, "order_pii", phone)
+            : undefined;
         let priorEmail: string | null = null;
         if (existing?.recipientEmailEnc && existing.recipientEmailEncKeyId) {
           try {

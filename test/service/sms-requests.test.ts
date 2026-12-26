@@ -10,12 +10,14 @@ import { extractOrderCreatedInput } from "../../src/service/order-webhook-payloa
 import { createRequestService } from "../../src/service/requests.ts";
 import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import * as profiles from "../../src/store/profiles.ts";
 import {
   clearExpiredRecipientEmails,
   withdrawCustomerSmsConsent,
 } from "../../src/store/requests.ts";
 import { lockSmsPhone, upsertSmsSuppression } from "../../src/store/sms.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -92,8 +94,13 @@ describe("SMS review requests", () => {
     // 15:00 in New York and 10:00 in Honolulu, so delivered + 7 days is open in every US zone.
     w.clock.set("2027-01-04T20:00:00.000Z");
     sms = new CaptureSmsProvider();
-    requests = createRequestService({
-      pool: w.pool,
+    requests = requestService(w.pool);
+  });
+  afterEach(() => w.close());
+
+  function requestService(pool: World["pool"]) {
+    return createRequestService({
+      pool,
       clock: w.clock,
       keyring,
       core: w.core,
@@ -102,8 +109,7 @@ describe("SMS review requests", () => {
       senderHmacSecret: SENDER_SECRET,
       appBaseUrl: "https://reviews.example.com",
     });
-  });
-  afterEach(() => w.close());
+  }
 
   async function tenantWith(policy = smsPolicy()): Promise<string> {
     const { id } = await w.tenant();
@@ -517,6 +523,85 @@ describe("SMS review requests", () => {
     const policy = smsPolicy({}, { enabled });
     await w.core.applyProfile(tenantId, policy, await w.core.planProfile(tenantId, policy), lead);
   }
+
+  it.runIf(process.env.REVIEWS_JOURNEY_BENCH === "1")(
+    "measures order capture with SMS",
+    async () => {
+      const tenantId = await tenantWith();
+      const counter = createQueryCounter(w.pool);
+      requests = requestService(counter.pool);
+      for (const mode of ["enabled", "replay", "disabled"]) {
+        if (mode === "disabled") await setSms(tenantId, false);
+        const times = [];
+        counter.reset();
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 101; i++) {
+          const start = performance.now();
+          await order(tenantId, mode === "disabled" ? "off-" + i : "on-" + i);
+          times.push(performance.now() - start);
+        }
+        const used = process.cpuUsage(cpu);
+        times.sort((a, b) => a - b);
+        console.info(
+          JSON.stringify({
+            phase: "order-capture",
+            mode,
+            calls: times.length,
+            statements: counter.sqlCount(),
+            includingTransactions: counter.statements.length,
+            cpuUs: used.user + used.system,
+            peakRssKb: process.resourceUsage().maxRSS,
+            p50Ms: times[50],
+            p95Ms: times[95],
+            p99Ms: times[99],
+          }),
+        );
+        expect(!!(await phoneCipher(tenantId, mode === "disabled" ? "off-100" : "on-100"))).toBe(
+          mode !== "disabled",
+        );
+      }
+      expect(sentTo(tenantId)).toEqual([]);
+    },
+  );
+
+  it("uses the newly disabled SMS policy when order capture waits for the change", async () => {
+    const tenantId = await tenantWith();
+    const insert = profiles.insertRequestPolicy;
+    let capture: Promise<void> | undefined;
+    const change = vi
+      .spyOn(profiles, "insertRequestPolicy")
+      .mockImplementationOnce(async (db, input) => {
+        const version = await insert(db, input);
+        // The profile writer still holds the tenant row. Let the real order wait behind it.
+        capture = order(tenantId, "o-switch");
+        await vi.waitUntil(
+          async () => {
+            const waiting = await db.query(
+              "select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1",
+            );
+            return waiting.rowCount;
+          },
+          { timeout: 3000, interval: 10 },
+        );
+        return version;
+      });
+    try {
+      await setSms(tenantId, false);
+    } finally {
+      change.mockRestore();
+      await capture;
+    }
+    const { rows } = await w.pool.query(
+      "select recipient_phone_enc is null as cleared, recipient_phone_enc_key_id is null as unkeyed from review_request_order where tenant_id=$1 and order_id='o-switch'",
+      [tenantId],
+    );
+    expect(rows).toEqual([{ cleared: true, unkeyed: true }]);
+    await setSms(tenantId, true);
+    await requests.handleFulfillmentDelivered(tenantId, "o-switch");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toEqual([]);
+  });
 
   it("stores no phone for an order that arrives while SMS is off, also after SMS is on", async () => {
     const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
