@@ -31,6 +31,14 @@ const degree = /^(?:(?:a bit|a little|quite|slightly|very) (?:too )?|too )/;
 const uncertain =
   /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|other shoes|used to|said|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
 
+const differentProduct =
+  /\b(?:wrong\s+size|(?:wrong|old|previous|other|different)\s+(?:items?|products?|pairs?|shoes?|boots?|models?|styles?|sneakers?|trainers?))\b/i;
+const correction =
+  /\b(?:correction|i\s+was\s+(?:wrong|mistaken)|i\s+(?:retract|withdraw)|(?:i\s+am|i['’]m)\s+(?:wrong|mistaken|retracting|withdrawing))\b/i;
+const takeBack = /\b(?:i\s+(?:take|took)|(?:i\s+am|i['’]m)\s+taking)\s+(?:that|it)\s+back\b/i;
+const disregard =
+  /\b(?:disregard|ignore|(?:take|taking|took)\s+back|retract(?:ing|ed)?|withdraw(?:ing|n)?)\s+(?:that|this|it|what\s+i\s+said|(?:my|the)\s+(?:(?:previous|earlier|last|original)\s+)?(?:review|comment|statement|feedback|above))\b/i;
+
 // Skip postal cues and unexplained digits. A clearly marked shoe size can still be useful.
 function privateDetails(quote: string): boolean {
   if (
@@ -90,11 +98,12 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
   const found = new Map<FitSignal, string>();
   // Most reviews have no relevant terms. Avoid splitting or normalizing those bodies.
   if (!/\b(?:narrow|wide|width|roomy|toes|toe[ -]?box|forefoot|room)\b/i.test(body)) return found;
-  // A sentence about a previous pair can look conclusive when detached from its correction.
+  // A later correction can invalidate an earlier sentence.
   if (
-    /\b(?:wrong (?:item|product|pair|size)|(?:old|previous|other|different) (?:item|product|pair|shoes|boots)|i take (?:that|it) back)\b/i.test(
-      body,
-    )
+    differentProduct.test(body) ||
+    correction.test(body) ||
+    takeBack.test(body) ||
+    disregard.test(body)
   )
     return found;
   for (const sentence of body.split(/(?<=[.!?])\s+/u)) {
