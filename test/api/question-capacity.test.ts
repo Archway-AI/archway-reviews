@@ -128,6 +128,12 @@ it.each(["shopify", "commerce"] as const)(
         questions.submitAnswersByToken(token, reviewId, answers(keys(1, 10))),
       ).rejects.toMatchObject({ code: "invalid_command" });
       await expect(
+        questions.submitAnswersByToken(token, reviewId.toUpperCase(), eligible),
+      ).resolves.toMatchObject({ reviewId: reviewId.toUpperCase() });
+      await expect(
+        questions.submitAnswersByToken(token, reviewId.toUpperCase(), answers(keys(1, 10))),
+      ).rejects.toMatchObject({ code: "invalid_command" });
+      await expect(
         collection.submitByToken(token, review("gloves", answers(keys(1, 10)))),
       ).rejects.toMatchObject({ code: "invalid_content" });
       const rows = await w.pool.query(

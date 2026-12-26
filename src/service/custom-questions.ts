@@ -20,7 +20,7 @@ import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { ReviewAttribute } from "../domain/review-attributes.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import * as store from "../store/custom-questions.ts";
 import {
   withRepeatableReadTenantTransaction,
@@ -209,7 +209,7 @@ export function createCustomQuestionService({
           await store.listCustomQuestions(db, tenantId),
           review.productId,
           review.variantId ?? undefined,
-          (await store.reviewAttributeKeys(db, tenantId, [reviewId])).get(reviewId),
+          (await store.reviewAttributeKeys(db, tenantId, [reviewId])).get(canonicalUuid(reviewId)),
         );
         const parsed = parseAnswers(questions, answers, otherRows);
         if (!parsed.ok) {
