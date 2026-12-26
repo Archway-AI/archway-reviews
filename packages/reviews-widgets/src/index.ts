@@ -512,13 +512,38 @@ export interface WidgetTopic {
   readonly mentionCount: number;
 }
 
-const TOPIC_SENTIMENTS: Readonly<
-  Record<WidgetTopicSentiment, { readonly glyph: string; readonly meaning: string }>
-> = {
-  positive: { glyph: "✓", meaning: "Mostly positive" },
-  mixed: { glyph: "~", meaning: "Mixed" },
-  negative: { glyph: "✗", meaning: "Mostly negative" },
+const TOPIC_GLYPHS = { positive: "✓", mixed: "~", negative: "✗" };
+const TOPIC_LABELS = {
+  en: {
+    filter: "Filter reviews by topic",
+    all: "All reviews",
+    empty: "No reviews mention this topic yet.",
+    positive: "Mostly positive",
+    mixed: "Mixed",
+    negative: "Mostly negative",
+  },
+  zh: {
+    filter: "按话题筛选评价",
+    all: "全部评价",
+    empty: "暂无评价提及此话题。",
+    positive: "多数为好评",
+    mixed: "意见不一",
+    negative: "多数为差评",
+  },
+  "zh-Hant": {
+    filter: "依主題篩選評價",
+    all: "全部評價",
+    empty: "尚無評價提及此主題。",
+    positive: "多數為好評",
+    mixed: "意見不一",
+    negative: "多數為負評",
+  },
 };
+
+function topicLocale(tag?: string) {
+  const locale = widgetDisplayLocale(tag);
+  return locale === "zh" || locale === "zh-Hant" ? locale : "en";
+}
 
 const TOPIC_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -532,22 +557,32 @@ const TOPIC_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export function renderTopicChipsHtml(
   topics: readonly WidgetTopic[],
   activeSlug: string | null,
+  localeTag?: string,
 ): string {
   if (topics.length === 0) return "";
+  const locale = topicLocale(localeTag);
+  const words = TOPIC_LABELS[locale];
   const chips = topics.map((topic) => {
-    const { glyph, meaning } = TOPIC_SENTIMENTS[topic.sentiment] ?? TOPIC_SENTIMENTS.mixed;
+    const sentiment =
+      topic.sentiment === "positive" || topic.sentiment === "negative" ? topic.sentiment : "mixed";
+    const glyph = TOPIC_GLYPHS[sentiment];
+    const meaning = words[sentiment];
     const count = safeCount(topic.mentionCount);
+    const display = formatWidgetNumber(count, locale);
     const label = escapeHtml(topic.label);
-    const name = `${meaning}: ${topic.label}, ${count.toLocaleString("en-US")} ${count === 1 ? "mention" : "mentions"}`;
-    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}">${glyph} ${label} (${count.toLocaleString("en-US")})</button>`;
+    const name =
+      locale === "en"
+        ? `${meaning}: ${topic.label}, ${display} ${count === 1 ? "mention" : "mentions"}`
+        : `${meaning}：${topic.label}，提及 ${display} 次`;
+    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}">${glyph} ${label} (${display})</button>`;
   });
   const all =
     activeSlug !== null
       ? [
-          `<button type="button" class="archway-topic-chip archway-topic-chip-all" data-topic-slug="" aria-pressed="false">All reviews</button>`,
+          `<button type="button" class="archway-topic-chip archway-topic-chip-all" data-topic-slug="" aria-pressed="false">${esc(words.all)}</button>`,
         ]
       : [];
-  return `<nav class="archway-topic-chips" aria-label="Filter reviews by topic">${[...all, ...chips].join("")}</nav>`;
+  return `<nav class="archway-topic-chips" aria-label="${esc(words.filter)}">${[...all, ...chips].join("")}</nav>`;
 }
 
 export interface WidgetQaItem {
@@ -1239,10 +1274,10 @@ function renderWidgetBodyHtml(
   if (theme?.showMediaStrip && input.display?.showPhotos !== false) {
     parts.push(renderMediaStripHtml(shown));
   }
-  parts.push(renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null));
+  parts.push(renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null, input.locale));
   parts.push(
     input.activeTopic && shown.length === 0
-      ? `<section class="archway-reviews-list"><p>No reviews mention this topic yet.</p></section>`
+      ? `<section class="archway-reviews-list"><p>${esc(TOPIC_LABELS[topicLocale(input.locale)].empty)}</p></section>`
       : renderReviewList(shown, theme?.starStyle ?? null, { ...input.display, ...localeOption }),
   );
   parts.push(sections.qa);

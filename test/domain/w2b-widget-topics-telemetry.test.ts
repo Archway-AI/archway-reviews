@@ -193,6 +193,61 @@ describe("renderReviewsWidgetSectionHtml with topics", () => {
     );
   });
 
+  it.each([
+    [
+      "zh-TW",
+      "依主題篩選評價",
+      "全部評價",
+      "尚無評價提及此主題。",
+      "多數為負評",
+      "意見不一",
+      "多數為好評",
+    ],
+    [
+      "zh-Hans-TW",
+      "按话题筛选评价",
+      "全部评价",
+      "暂无评价提及此话题。",
+      "多数为差评",
+      "意见不一",
+      "多数为好评",
+    ],
+  ] as const)(
+    "localizes every chip and the empty state in %s without changing topic order",
+    (locale, nav, all, empty, negative, mixed, positive) => {
+      const ordered = [
+        { ...topics[2]!, label: '<大> "A&B"', mentionCount: 1000 },
+        topics[1]!,
+        topics[0]!,
+      ];
+      const html = renderReviewsWidgetSectionHtml({
+        ...base,
+        locale,
+        topics: ordered,
+        reviews: [],
+        activeTopic: "arrived-damaged",
+      });
+      expect(chipSlugs(html)).toEqual(["", "arrived-damaged", "runs-small", "great-fit"]);
+      expect(html).toContain(`aria-label="${nav}"`);
+      expect(html).toContain(`>${all}</button>`);
+      expect(html).toContain(`>${empty}</p>`);
+      expect(html).toContain(
+        `aria-pressed="true" aria-label="${negative}：&lt;大&gt; &quot;A&amp;B&quot;，提及 1,000 次"`,
+      );
+      expect(html).toContain(`${mixed}：Runs small，提及 9 次`);
+      expect(html).toContain(`${positive}：Great fit，提及 42 次`);
+      expect(html).not.toContain("<大>");
+      expect(html).toContain(renderTopicChipsHtml(ordered, "arrived-damaged", locale));
+      expect(renderTopicChipsHtml(ordered, null, locale)).not.toContain(all);
+    },
+  );
+
+  it("retains the existing fallback for other languages", () => {
+    expect(renderTopicChipsHtml(topics, "runs-small", "fr")).toBe(
+      renderTopicChipsHtml(topics, "runs-small"),
+    );
+  });
+
   it("says no reviews mention the topic, not that there are no reviews at all", () => {
     const html = renderReviewsWidgetSectionHtml({
       ...base,

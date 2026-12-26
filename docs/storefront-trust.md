@@ -45,6 +45,8 @@ Pass the original locale tag to both the headless renderer and `widgetTrustLabel
 
 Run `pnpm test --maxWorkers=1 test/domain/theme-widget-i18n.test.ts test/domain/w2a-widgets-locales.test.ts test/domain/w2a-widgets-translation.test.ts test/domain/w2a-widgets-element.test.ts` for theme comparisons, rendering, hydration and translation requests. The browser checks below include Traditional Chinese disclosures at 320 and 1440 pixels and a keyboard carousel at 390 and 1440 pixels.
 
+For topic filters, pass the same locale as the third argument of `renderTopicChipsHtml`. The section renderer and hydration already do this. Traditional and Simplified Chinese localize the navigation name, clear control, accessible sentiment and mention counts, and filtered empty state. Topic names keep their supplied text. Other languages retain the English controls. Negative topics stay in source order. The local Chromium check uses keyboard selection and clearing with intercepted reads. It measures rendering three topic buttons and forcing layout for 100 iterations after ten warmups, alternating filtered and unfiltered states.
+
 The legacy `free_product` key is the general incentive label. The `sample` key describes an explicit free product. Known service labels are translated and other disclosure text stays escaped as supplied.
 
 ## Carousel evidence
@@ -90,6 +92,7 @@ pnpm build:widgets --check
 pnpm exec vitest run --maxWorkers=1 packages/reviews-widgets/test test/domain/*widget*.test.ts test/domain/theme-check-static.test.ts test/service/w0c-widget-bundle.test.ts
 node packages/reviews-widgets/scripts/verify-trust.mjs
 node packages/reviews-widgets/scripts/verify-carousel.mjs
+node packages/reviews-widgets/scripts/verify-headless-topics.mjs
 node packages/reviews-widgets/scripts/verify-filters.mjs
 ```
 
