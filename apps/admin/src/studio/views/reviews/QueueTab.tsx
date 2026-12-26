@@ -14,7 +14,14 @@ import {
   type ReviewsAdminClient,
   ReviewsAdminApiError,
 } from "../../../client.ts";
-import { useAction, useReadAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
+import {
+  type TenantBinding,
+  useAction,
+  useReadAction,
+  useResource,
+  useStudio,
+  useTenant,
+} from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
 import {
@@ -31,9 +38,22 @@ import {
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
 import { FLAG_CHECK_LABELS } from "./evidence.ts";
 
-export const moderationQueueKey = (): string => "getModerationQueue:{}";
-export const moderationAlertsKey = (activeOnly: boolean): string =>
-  `getModerationAlerts:${JSON.stringify({ activeOnly })}`;
+// Omit tenantId only for sample preloads. A live session without a verified binding reads no rows.
+const moderationScope = (tenant: TenantBinding) =>
+  tenant.state === "verified" ? tenant.tenantId : tenant.state === "sample" ? undefined : null;
+
+export const moderationQueueKey = (tenantId?: string | null): string =>
+  `getModerationQueue:${JSON.stringify({ tenantId })}`;
+export const moderationAlertsKey = (activeOnly: boolean, tenantId?: string | null): string =>
+  `getModerationAlerts:${JSON.stringify({ activeOnly, tenantId })}`;
+
+export function useModerationAlerts(activeOnly: boolean) {
+  const tenantId = moderationScope(useTenant());
+  const { client } = useStudio();
+  return useResource(moderationAlertsKey(activeOnly, tenantId), async () =>
+    tenantId === null ? [] : client.getModerationAlerts({ activeOnly }),
+  );
+}
 
 const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
   not_run: "Checking",
@@ -618,23 +638,19 @@ const QUEUE_LIMIT = 200;
 export function QueueTab() {
   const tenant = useTenant();
   const { setup } = useStudio();
-  if (tenant.state === "sample") return <StoreQueue key="sample" />;
-  const store =
-    tenant.state === "verified"
-      ? tenant.tenantId
-      : setup.status === "ready"
-        ? setup.data.tenantId
-        : tenant.state;
-  return <StoreQueue key={store} />;
+  const tenantId = moderationScope(tenant);
+  // Preserve a receipt through same-store setup revalidation without reading under the old binding.
+  const owner = tenantId === null && setup.status === "ready" ? setup.data.tenantId : tenantId;
+  return <StoreQueue key={owner === undefined ? "sample" : `live:${owner}`} tenantId={tenantId} />;
 }
 
-function StoreQueue() {
+function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
   const { client, notify, setTab, revision, setup } = useStudio();
-  const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
-  const [activeOnly, setActiveOnly] = useState(true);
-  const alerts = useResource(moderationAlertsKey(activeOnly), () =>
-    client.getModerationAlerts({ activeOnly }),
+  const queue = useResource(moderationQueueKey(tenantId), async () =>
+    tenantId === null ? [] : client.getModerationQueue(),
   );
+  const [activeOnly, setActiveOnly] = useState(true);
+  const alerts = useModerationAlerts(activeOnly);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [pinnedReviewId, setPinnedReviewId] = useState<string | null>(null);
   const [fetchedPin, setFetchedPin] = useState<ModerationItem | null>(null);
@@ -650,7 +666,7 @@ function StoreQueue() {
   const conflictRef = useRef(conflict);
   conflictRef.current = conflict;
   useEffect(() => {
-    if (pinnedReviewId === null) {
+    if (pinnedReviewId === null || tenantId === null) {
       setFetchedPin(null);
       setPinError(false);
       return;
@@ -670,7 +686,7 @@ function StoreQueue() {
     return () => {
       live = false;
     };
-  }, [client, pinnedReviewId, revision, pinReload]);
+  }, [client, pinnedReviewId, revision, pinReload, tenantId]);
   const unpinAfter =
     (item: ModerationItem) =>
     <R,>(result: R): R => {
@@ -812,7 +828,7 @@ function StoreQueue() {
     },
   );
 
-  const queueData = queue.status === "ready" ? queue.data : null;
+  const queueData = tenantId !== null && queue.status === "ready" ? queue.data : null;
   useEffect(() => {
     if (highlightId === null) return;
     document
@@ -858,7 +874,35 @@ function StoreQueue() {
   const [selection, setSelection] = useState<ReadonlyMap<string, number>>(new Map());
   const [capped, setCapped] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
-  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
+  const [bulkOutcome, setBulkOutcome] = useState<(BulkOutcome & { receivedAfter: number }) | null>(
+    null,
+  );
+  useEffect(() => {
+    // A replay can report an earlier rejection even after another moderator has undone it.
+    // Never infer that from the pre-submit queue, a stale pin or an unsuccessful refresh.
+    if (
+      !bulkOutcome ||
+      bulkOutcome.intent.action !== "reject" ||
+      !queueData ||
+      queue.refreshing ||
+      queue.stale ||
+      queue.settledFetchId <= bulkOutcome.receivedAfter
+    )
+      return;
+    const pending = new Map(
+      queueData.map(({ review }) => [canonicalId(review.id), review.pending.n]),
+    );
+    const succeeded = bulkOutcome.succeeded.map((row) =>
+      row.decisionId &&
+      !row.returned &&
+      pending.get(canonicalId(row.reviewId)) === row.expectedRevision
+        ? { ...row, returned: "queued" as const }
+        : row,
+    );
+    if (succeeded.some((row, index) => row !== bulkOutcome.succeeded[index])) {
+      setBulkOutcome({ ...bulkOutcome, succeeded });
+    }
+  }, [bulkOutcome, queueData, queue.refreshing, queue.stale, queue.settledFetchId]);
   const shown = queueData === null ? [] : withPinned(queueData, pinned);
   const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
   const selectedItems = decidable.filter(
@@ -913,7 +957,7 @@ function StoreQueue() {
       ),
     {
       onSuccess: ({ outcome, decided }) => {
-        setBulkOutcome(outcome);
+        setBulkOutcome({ ...outcome, receivedAfter: queue.currentFetchId() });
         setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
         setBulkRejectOpen(false);
@@ -941,6 +985,7 @@ function StoreQueue() {
     rejecting !== null &&
     pending.some((decision) => decision.evidenceSession === rejecting.session);
 
+  if (tenantId === null) return <p role="status">Waiting for store verification.</p>;
   return (
     <>
       <SectionCard
@@ -983,6 +1028,17 @@ function StoreQueue() {
             retry={retry}
             disabled={bulkBlocked || bulk.pending}
             onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
+            onUndo={(decisionId) =>
+              setBulkOutcome(
+                (current) =>
+                  current && {
+                    ...current,
+                    succeeded: current.succeeded.map((row) =>
+                      row.decisionId === decisionId ? { ...row, returned: "undone" } : row,
+                    ),
+                  },
+              )
+            }
             onDismiss={() => setBulkOutcome(null)}
           />
         ) : null}

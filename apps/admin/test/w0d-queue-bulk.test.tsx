@@ -63,6 +63,51 @@ const outcome = (
   }) as unknown as AdminBulkDecideResult;
 
 describe("W0d bulk moderation: selection", () => {
+  it("never displays the previous store's rows or alerts while the next store loads or fails", async () => {
+    const render = (tenantId: string) => (
+      <TenantContext
+        value={{
+          state: "verified",
+          tenantId,
+          store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
+        }}
+      >
+        <QueueTab />
+      </TenantContext>
+    );
+    const queue = deferred<Awaited<ReturnType<ReviewsAdminClient["getModerationQueue"]>>>();
+    const alerts = deferred<Awaited<ReturnType<ReviewsAdminClient["getModerationAlerts"]>>>();
+    const view = mount(render("A"), {
+      client: {
+        ...sample,
+        getModerationQueue: vi
+          .fn()
+          .mockResolvedValueOnce(await queueOf(1))
+          .mockReturnValue(queue.promise),
+        getModerationAlerts: vi
+          .fn()
+          .mockResolvedValueOnce(await sample.getModerationAlerts({ activeOnly: true }))
+          .mockReturnValue(alerts.promise),
+      },
+    });
+    mounted.push(view);
+    await settle();
+    expect(view.container.textContent).toContain("Buyer 1");
+    expect(view.container.querySelector("[data-alert-kind]")).not.toBeNull();
+    view.rerender(render("B"));
+    await settle();
+    const checkEmpty = () => {
+      expect(view.container.textContent).not.toContain("Buyer 1");
+      expect(view.container.querySelector("[data-queue-item]")).toBeNull();
+      expect(view.container.querySelector("[data-alert-kind]")).toBeNull();
+      expect(view.container.querySelector("[data-bulk-bar]")).toBeNull();
+    };
+    checkEmpty();
+    queue.reject(new Error("Offline"));
+    alerts.reject(new Error("Offline"));
+    await settle();
+    checkEmpty();
+  });
   it("never carries a selection or an unconfirmed retry to another authenticated store", async () => {
     const store = { name: "Fieldwork Goods", domain: "fieldworkgoods.example.com", timezone: null };
     const render = (tenantId: string) => (
@@ -155,6 +200,62 @@ describe("W0d bulk moderation: selection", () => {
 });
 
 describe("W0d bulk moderation: submit", () => {
+  it("shows a replay as a historical receipt and retires undo only after a newer queue confirms the same pending revision", async () => {
+    const store = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
+    const getModerationQueue = vi.fn(async () =>
+      (await store.getModerationQueue()).filter(({ review }) => review.id === "rev-q-102"),
+    );
+    const initial = await getModerationQueue();
+    const bulkDecide = vi
+      .fn<ReviewsAdminClient["bulkDecide"]>()
+      .mockImplementationOnce(async (input) => {
+        const { succeeded } = await store.bulkDecide(input);
+        const { reviewId, decision } = succeeded[0]!;
+        await store.decideReview(reviewId, {
+          decision: { action: "revert", decisionId: decision.id },
+          commandId: "another-undo",
+        });
+        throw new Error("Response lost");
+      })
+      .mockImplementation(store.bulkDecide);
+    const { view, allBox, barButton } = await mountQueue(initial, {
+      getModerationQueue,
+      bulkDecide,
+    });
+    const refresh = async (revision: number) => {
+      Object.assign(view.runtime, { revision });
+      view.rerender(<QueueTab />);
+      await settle();
+    };
+    click(allBox());
+    click(barButton(/Reject selected/) as HTMLButtonElement);
+    const open = dialog()!;
+    selectValue(open.querySelector("select")!, "personal_info");
+    click(byText(open, "button", "Reject 1 review"));
+    await settle();
+    await refresh(1);
+    const notice = view.container.querySelector("[data-bulk-outcome]")!;
+    click(byText(notice, "button", "Retry rejecting (1)"));
+    await settle();
+    expect(bulkDecide.mock.calls[1]).toEqual(bulkDecide.mock.calls[0]);
+    expect(notice.textContent).toContain("1 rejected");
+    expect(notice.textContent).toContain("Undo rejection");
+    getModerationQueue.mockRejectedValueOnce(new Error("Offline"));
+    await refresh(2);
+    expect(byText<HTMLButtonElement>(notice, "button", "Undo rejection").disabled).toBe(true);
+    getModerationQueue.mockResolvedValueOnce([withRevision(initial[0]!, 2)]);
+    await refresh(3);
+    expect(notice.textContent).toContain("Undo rejection");
+    await refresh(4);
+    expect(notice.textContent).not.toContain("Undo rejection");
+    expect(notice.textContent).toContain("Decision receipts");
+    expect(notice.textContent).toContain("1 rejected");
+    expect(notice.textContent).toContain("Back in queue");
+    expect(view.container.querySelector('[data-queue-item="rev-q-102"]')).not.toBeNull();
+    getModerationQueue.mockResolvedValueOnce([]);
+    await refresh(5);
+    expect(notice.textContent).not.toContain("Undo rejection");
+  });
   it("undoes only the named rejection after confirmation and replays a lost undo receipt", async () => {
     const store = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
     const items = (await store.getModerationQueue()).filter((item) =>
@@ -169,6 +270,10 @@ describe("W0d bulk moderation: submit", () => {
       .mockImplementation(store.decideReview);
     const { view, allBox, barButton } = await mountQueue(items, {
       bulkDecide: store.bulkDecide,
+      getModerationQueue: async () =>
+        (await store.getModerationQueue()).filter(({ review }) =>
+          items.some((item) => item.review.id === review.id),
+        ),
       decideReview,
     });
     click(allBox());
@@ -178,6 +283,10 @@ describe("W0d bulk moderation: submit", () => {
     click(byText(open, "button", "Reject 2 reviews"));
     await settle();
     const rejection = (await store.getDecidedReview("rev-q-102")).decision;
+    Object.assign(view.runtime, { revision: 1 });
+    view.rerender(<QueueTab />);
+    await settle();
+    expect(view.container.querySelector('[data-queue-item="rev-q-102"]')).toBeNull();
     const notice = view.container.querySelector("[data-bulk-outcome]")!;
     expect(notice.textContent).toContain("1 rejected, 1 not applied");
     const undo = byText(notice, "button", "Undo rejection");
@@ -301,7 +410,10 @@ describe("W0d bulk moderation: submit", () => {
   });
 
   it("requires a deliberate retry of an unconfirmed rejection with the same command and reason", async () => {
-    const items = await queueOf(2);
+    const items = (await queueOf(2)).map((item) => ({
+      ...item,
+      review: { ...item.review, authorDisplayName: null },
+    }));
     const gate = deferred<AdminBulkDecideResult>();
     const bulkDecide = vi
       .fn<ReviewsAdminClient["bulkDecide"]>()
@@ -318,6 +430,11 @@ describe("W0d bulk moderation: submit", () => {
     expect(bulkDecide).toHaveBeenCalledTimes(1);
     const notice = view.container.querySelector("[data-bulk-outcome]")!;
     expect(notice.textContent).toContain("2 unconfirmed");
+    for (const { review } of items) {
+      const failure = notice.querySelector(`[data-bulk-failed="${review.id}"]`)!;
+      expect(failure.textContent).toContain("Anonymous");
+      expect(failure.textContent).toContain(review.id);
+    }
     expect(notice.textContent).not.toContain("not applied");
     click(rowBox("rev-bulk-1"));
     click(byText(notice, "button", "Retry rejecting (1)"));
@@ -378,7 +495,9 @@ describe("W0d bulk moderation: submit", () => {
     const notice = view.container.querySelector("[data-bulk-outcome]") as HTMLElement;
     expect(notice.textContent).toContain("2 published, 1 not applied");
     const failure = notice.querySelector('[data-bulk-failed="rev-bulk-2"]') as HTMLElement;
-    expect(failure.textContent).toBe("Buyer 2 · revision 1: The review changed after it was read.");
+    expect(failure.textContent).toBe(
+      "Buyer 2 · revision 1 · rev-bulk-2: The review changed after it was read.",
+    );
     expect(rowBox("rev-bulk-2").getAttribute("aria-checked")).toBe("true");
     expect(rowBox("rev-bulk-1").getAttribute("aria-checked")).toBe("false");
     expect(barButton(/Publish selected/)?.textContent).toBe("Publish selected (1)");

@@ -12,7 +12,7 @@ import { Empty, Mono, Page, PageHeader, TechnicalDetails, useStoreTime } from ".
 import { syndicationStatusBadge } from "./syndication-status.ts";
 import { describeImport } from "./importing/ImportResult.tsx";
 import { joinImportParts } from "./importing/parts.ts";
-import { moderationAlertsKey } from "./reviews/QueueTab.tsx";
+import { moderationAlertsKey, useModerationAlerts } from "./reviews/QueueTab.tsx";
 
 export type ActivityKind = "alert" | "import" | "webhook" | "syndication";
 export type ActivityFilter = "all" | ActivityKind;
@@ -429,9 +429,7 @@ export function activeAlertState(
 export function ActivityView() {
   const { client } = useStudio();
   const [filter, setFilter] = useState<ActivityFilter>("all");
-  const alerts = useResource(ACTIVITY_RESOURCE_KEYS.alerts, () =>
-    client.getModerationAlerts({ activeOnly: false }),
-  );
+  const alerts = useModerationAlerts(false);
   const imports = useResource(ACTIVITY_RESOURCE_KEYS.imports, () => client.listImports());
   const webhooks = useResource(ACTIVITY_RESOURCE_KEYS.webhooks, () =>
     client.listWebhookDeliveries(),

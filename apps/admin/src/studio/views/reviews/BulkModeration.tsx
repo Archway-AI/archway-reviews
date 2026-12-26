@@ -40,13 +40,17 @@ export interface BulkTarget extends AdminBulkDecideItem {
   readonly label: string;
 }
 
-type Rejection = BulkTarget & { readonly decisionId: string };
+type Success = BulkTarget & {
+  readonly decisionId: string | null;
+  readonly returned?: "undone" | "queued";
+};
+type Rejection = Success & { readonly decisionId: string };
 
 /** What one bulk submit did, with each refused review named the way its queue row names it. */
 export interface BulkOutcome {
   readonly intent: BulkIntent;
   readonly commandId: string;
-  readonly succeeded: readonly (BulkTarget & { readonly decisionId: string | null })[];
+  readonly succeeded: readonly Success[];
   readonly failed: readonly (BulkTarget & { readonly code: string; readonly message: string })[];
 }
 
@@ -179,12 +183,14 @@ export function BulkOutcomeNotice(props: {
   readonly retry: readonly BulkTarget[];
   readonly disabled: boolean;
   readonly onRetry: () => void;
+  readonly onUndo: (decisionId: string) => void;
   readonly onDismiss: () => void;
 }) {
   const { intent, succeeded, failed } = props.outcome;
-  const [target, setTarget] = useState<Rejection>();
-  const [undone, setUndone] = useState<ReadonlySet<string>>(new Set());
+  const [targetId, setTargetId] = useState<string>();
   const rejections = succeeded.filter((row): row is Rejection => row.decisionId !== null);
+  const target = rejections.find((row) => row.decisionId === targetId && !row.returned);
+  const undone = rejections.filter((row) => row.returned === "undone").length;
   const unknown = failed.filter(({ code }) => unconfirmed(code)).length;
   const refused = failed.length - unknown;
   const retryIds = new Set(props.retry.map((row) => row.reviewId));
@@ -194,12 +200,13 @@ export function BulkOutcomeNotice(props: {
       data-bulk-outcome=""
       className="mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
     >
+      <p className="text-xs text-ds-muted">Decision receipts · Current status may have changed</p>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="font-medium text-ds-foreground">
           {succeeded.length} {intent.action === "publish" ? "published" : "rejected"}
           {refused > 0 ? `, ${refused} not applied` : ""}
           {unknown > 0 ? `, ${unknown} unconfirmed` : ""}
-          {undone.size > 0 ? `, ${undone.size} undone` : ""}
+          {undone > 0 ? `, ${undone} undone` : ""}
         </p>
         <Button size="sm" variant="ghost" disabled={props.disabled} onClick={props.onDismiss}>
           Dismiss
@@ -216,7 +223,8 @@ export function BulkOutcomeNotice(props: {
           <ul className="min-w-0 space-y-1">
             {failed.map((failure) => (
               <li key={failure.reviewId} data-bulk-failed={failure.reviewId} className="min-w-0">
-                <span className="font-medium text-ds-foreground">{failure.label}</span>:{" "}
+                <span className="font-medium text-ds-foreground">{failure.label}</span> ·{" "}
+                <Mono>{failure.reviewId}</Mono>:{" "}
                 <span className="text-ds-muted">
                   {unconfirmed(failure.code)
                     ? retryIds.has(failure.reviewId)
@@ -246,15 +254,15 @@ export function BulkOutcomeNotice(props: {
                 <span className="min-w-0">
                   {row.label} · <Mono>{row.reviewId}</Mono>
                 </span>
-                {undone.has(row.decisionId) ? (
-                  <span>Rejection undone</span>
+                {row.returned ? (
+                  <span>{row.returned === "undone" ? "Rejection undone" : "Back in queue"}</span>
                 ) : (
                   <Button
                     size="sm"
                     variant="secondary"
                     disabled={props.disabled}
                     aria-label={`Undo rejection for ${row.label}, ${row.reviewId}`}
-                    onClick={() => setTarget(row)}
+                    onClick={() => setTargetId(row.decisionId)}
                   >
                     Undo rejection
                   </Button>
@@ -268,10 +276,10 @@ export function BulkOutcomeNotice(props: {
         <UndoRejection
           target={target}
           disabled={props.disabled}
-          onCancel={() => setTarget(undefined)}
+          onCancel={() => setTargetId(undefined)}
           onUndo={() => {
-            setUndone((current) => new Set(current).add(target.decisionId));
-            setTarget(undefined);
+            props.onUndo(target.decisionId);
+            setTargetId(undefined);
           }}
         />
       ) : null}

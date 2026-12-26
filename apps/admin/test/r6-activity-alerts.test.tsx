@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
+import { TenantContext } from "../src/studio/runtime.tsx";
 import { ACTIVITY_RESOURCE_KEYS, ActivityView } from "../src/studio/views/ActivityView.tsx";
 import { byText, click, deferred, mount, settle } from "./dom-harness.tsx";
 
@@ -39,6 +40,32 @@ const statusCount = (container: HTMLElement, status: string) =>
   alertRows(container).filter((row) => row.textContent?.includes(status)).length;
 
 describe("R7 P2-02 Activity reads alert status from one full-history query", () => {
+  it("does not show another store's moderation history on a failed request", async () => {
+    const render = (tenantId: string) => (
+      <TenantContext
+        value={{
+          state: "verified",
+          tenantId,
+          store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
+        }}
+      >
+        <ActivityView />
+      </TenantContext>
+    );
+    const getModerationAlerts = vi
+      .fn()
+      .mockResolvedValueOnce([await sampleAlert()])
+      .mockRejectedValue(new Error("Offline"));
+    const view = mount(render("A"), { client: { ...sample, getModerationAlerts } });
+    mounted.push(view);
+    await settle();
+    expect(alertRows(view.container)).toHaveLength(1);
+    view.rerender(render("B"));
+    expect(alertRows(view.container)).toHaveLength(0);
+    await settle();
+    expect(getModerationAlerts).toHaveBeenCalledTimes(2);
+    expect(alertRows(view.container)).toHaveLength(0);
+  });
   it("labels every alert on a full 100-row page from its own active flag", async () => {
     const alert = await sampleAlert();
     const page: Alerts = Array.from({ length: 100 }, (_, index) => ({
