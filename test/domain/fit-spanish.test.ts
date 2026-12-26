@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { fitExcerpts } from "../../src/domain/fit-evidence.ts";
+import { FIT_PERIOD, fitExcerpts, merchantFitReport } from "../../src/domain/fit-evidence.ts";
 import { spanishWidthLabels } from "../support/fit-spanish-labels.ts";
 
 it.each(spanishWidthLabels)("checks the complete Spanish statement %s", (body, signal) => {
@@ -7,6 +7,13 @@ it.each(spanishWidthLabels)("checks the complete Spanish statement %s", (body, s
 });
 
 it.each([
+  "La horma es estrecha. Me equivoqué…",
+  "Las botas son estrechas. Me equivoque\u0301…",
+  "El zapato es ancho. No estoy segura…",
+  "La puntera es estrecha. No estoy   de acuerdo.",
+  "La puntera es amplia. ¡Era una broma!",
+  "La horma es estrecha. Me refería a otro modelo.",
+  "Los zapatos son anchos. Esta reseña no corresponde a este producto.",
   "Las botas son estrechas. Me equivoqué de producto.",
   "La horma es estrecha. Hablaba de otro par.",
   "La puntera es estrecha. Me retracto.",
@@ -32,4 +39,48 @@ it("retains verbatim opposing observations once per signal and never quotes an u
     ["wide", wide],
   ]);
   expect([...fitExcerpts(body)]).toEqual([]);
+});
+
+it("excludes retracted statements from product and variant alerts across both periods", () => {
+  const corrections = [
+    "La horma es estrecha. Perdón, me refería al modelo anterior.",
+    "Las botas son estrechas. Rectifico, no lo son.",
+    "El zapato es estrecho. No es así, fue un error.",
+  ];
+  const period = (offset: number) =>
+    Array.from({ length: 10 }, (_, index) => ({
+      id: String(offset + index),
+      revision: 1,
+      variantId: "azul",
+      body: corrections[index] ?? "Me gusta el color.",
+    }));
+  const report = merchantFitReport(period(0), period(10), FIT_PERIOD * 3, "es");
+  expect(report.recurringNarrowFit).toBe(false);
+  expect(report.recurringVariants).toEqual([]);
+  for (const window of [report.current, report.previous]) {
+    expect(window).toMatchObject({ sampled: 10, matched: 0, citations: [] });
+  }
+});
+
+it.each([
+  ["Los tenis son angostos.", "narrow"],
+  ["Mis botas son angostas de ancho.", "narrow"],
+  ["El calzado tiene una horma estrecha.", "narrow"],
+  ["El zapato tiene una horma ancha.", "wide"],
+  ["Estas deportivas son de horma amplia.", "wide"],
+  ["La parte delantera es ancha.", "wide"],
+  ["La anchura es la habitual.", "standard"],
+] as const)("reports direct footwear descriptions verbatim in %s", (body, signal) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([[signal, body]]);
+});
+
+it.each([
+  "Los tenis no son angostos.",
+  "El zapato tiene una horma ancha según el fabricante.",
+  "La parte delantera de la caja es ancha.",
+  "La caja tiene una horma estrecha.",
+  "Estas deportivas son amplias.",
+  "El calzado es angosto de talón.",
+])("rejects indirect or ambiguous descriptions in %s", (body) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([]);
 });
