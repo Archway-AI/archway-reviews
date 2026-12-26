@@ -237,12 +237,16 @@ export async function decidedRatingSnapshot(
 ): Promise<RatingSnapshot[] | null> {
   const params: unknown[] = [tenantId];
   const filters = filterSql(filter, params);
+  // Published ratings have a non-null projection (migration 0026). Keep the
+  // effective-decision check, but avoid looking up revisions unless needed for search.
+  const published = filter.state === "published" && !filters.readsRevision;
+  const rating = published ? "r.published_rating" : "v.rating";
   const { rows } = await db.query<RatingSnapshot>(
     `select r.subject_kind::text as scope, coalesce(r.product_id,'site') as id,
-      array[count(*) filter(where v.rating=1), count(*) filter(where v.rating=2),
-            count(*) filter(where v.rating=3), count(*) filter(where v.rating=4),
-            count(*) filter(where v.rating=5)]::int[] as stars
-     ${DECIDED_FROM_REVISIONS}${filters.sql}
+      array[count(*) filter(where ${rating}=1), count(*) filter(where ${rating}=2),
+            count(*) filter(where ${rating}=3), count(*) filter(where ${rating}=4),
+            count(*) filter(where ${rating}=5)]::int[] as stars
+     ${published ? DECIDED_FROM_REVIEWS : DECIDED_FROM_REVISIONS}${filters.sql}
      group by r.subject_kind,r.product_id
      order by r.subject_kind,r.product_id
      limit 10001`,

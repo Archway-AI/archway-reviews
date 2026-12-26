@@ -602,9 +602,21 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   it("follows publish, edit, unpublish, revert, reject and erase exactly", async () => {
     const tenantId = (await w.tenant()).id;
     const product = "lifecycle";
+    async function currentHistogram() {
+      const histogram = await histogramOf(tenantId, product);
+      const exported = await core.exportReviewRatings(tenantId, {
+        state: "published",
+        productId: product,
+      });
+      const stars = Object.values(histogram);
+      expect(exported).toEqual(
+        stars.some((n) => n > 0) ? [{ scope: "product", id: product, stars }] : [],
+      );
+      return histogram;
+    }
     const five = await published(tenantId, product, 5);
     const two = await published(tenantId, product, 2);
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -614,7 +626,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     const pending = await submit(tenantId, product, 1);
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -628,7 +640,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       `reject-${pending.tag}`,
     );
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -638,7 +650,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     await core.submitRevision(tenantId, two, { body: "Edited after a week of use.", rating: 4 });
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -646,7 +658,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       "5": 1,
     });
     await w.decide(tenantId, two, { action: "publish" }, lead, "publish-edit");
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -662,7 +674,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       "unpublish-five",
     );
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -677,7 +689,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       "revert-five",
     );
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -687,7 +699,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     await core.eraseReview(tenantId, five);
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -695,7 +707,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       "5": 0,
     });
     await core.eraseReview(tenantId, two);
-    expect(await histogramOf(tenantId, product)).toEqual({
+    expect(await currentHistogram()).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
