@@ -424,6 +424,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           />
         )}
       </Field>
+      {send.error != null && body && commandId.current && emailed ? (
+        <p role="alert" className="text-sm text-ds-warning">
+          Check delivery before clearing this draft or starting a new one. A reply may have been
+          sent.
+        </p>
+      ) : null}
       {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}
       {!lint.clean ? (
         <div

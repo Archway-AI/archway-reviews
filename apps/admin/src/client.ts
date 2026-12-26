@@ -615,7 +615,12 @@ import {
   type SavedReviewView,
   isReviewWorkspace,
 } from "../../../src/domain/review-views.ts";
-import { isReviewExport, type ReviewExportRow } from "../../../src/domain/review-export.ts";
+import { readCapped } from "./read-capped.ts";
+import {
+  MAX_DECIDED_RESPONSE_BYTES,
+  isReviewExport,
+  type ReviewExportRow,
+} from "../../../src/domain/review-export.ts";
 import {
   isRatingSnapshotList,
   type RatingSnapshot,
@@ -2407,7 +2412,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     path: string,
     valid: Shape,
     body?: unknown,
-    options: { readonly allowNoContent?: boolean } = {},
+    options: { readonly allowNoContent?: boolean; readonly byteLimit?: number } = {},
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
     const headers: Record<string, string> = { accept: "application/json", ...extra };
@@ -2417,7 +2422,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       init.body = JSON.stringify(body);
     }
     const res = await doFetch(`${base}${path}`, init);
-    const text = await res.text();
+    let text: string;
+    if (options.byteLimit !== undefined) {
+      const bytes = await readCapped(res.body, options.byteLimit);
+      if (!bytes)
+        throw new ReviewsAdminApiError(413, "response_too_large", "Narrow the export filters.");
+      text = new TextDecoder().decode(bytes);
+    } else {
+      text = await res.text();
+    }
     if (res.ok) {
       if (res.status === 204 && options.allowNoContent) return null as T;
       const invalid = (message: string) =>
@@ -2533,12 +2546,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         "GET",
         `/v1/admin/reviews${query({ export: "rows", ...decidedQuery(options) })}`,
         isReviewExport,
+        undefined,
+        { byteLimit: MAX_DECIDED_RESPONSE_BYTES },
       ),
     exportReviewRatings: (options = {}) =>
       call(
         "GET",
         `/v1/admin/reviews${query({ export: "ratings", ...decidedQuery(options) })}`,
         isRatingSnapshotList,
+        undefined,
+        { byteLimit: MAX_DECIDED_RESPONSE_BYTES },
       ),
     listDecidedReviews: (options = {}) =>
       call(

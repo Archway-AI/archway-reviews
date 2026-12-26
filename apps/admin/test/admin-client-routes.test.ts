@@ -84,6 +84,36 @@ function harness(status: number, payload: unknown) {
   return { calls, client: createReviewsAdminClient({ baseUrl: BASE, fetchImpl }) };
 }
 
+it.each(["exportReviewRows", "exportReviewRatings"] as const)(
+  "caps %s before parsing and cancels overlong streams",
+  async (name) => {
+    const limit = 1536 * 1024;
+    const run = (n: number) =>
+      createReviewsAdminClient({
+        baseUrl: BASE,
+        fetchImpl: async () => new Response("[]".padEnd(n)),
+      })[name]();
+    await expect(run(limit)).resolves.toEqual([]);
+    await expect(run(limit + 1)).rejects.toMatchObject({ status: 413 });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("[]"));
+        c.enqueue(new Uint8Array(limit).fill(32));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client[name]()).rejects.toMatchObject({ status: 413 });
+    expect(cancelled).toBe(true);
+  },
+);
+
 async function failure(
   run: (c: ReviewsAdminClient) => Promise<unknown>,
   status: number,

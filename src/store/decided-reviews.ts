@@ -1,4 +1,8 @@
-import { REVIEW_EXPORT_LIMIT, type ReviewExportRow } from "../domain/review-export.ts";
+import {
+  MAX_DECIDED_RESPONSE_BYTES,
+  REVIEW_EXPORT_LIMIT,
+  type ReviewExportRow,
+} from "../domain/review-export.ts";
 import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
 import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
 import type { ExtraReviewFilters } from "../domain/review-views.ts";
@@ -11,7 +15,7 @@ import { storedProductNames } from "./product-names.ts";
 import { takeWithinByteBudget } from "./reads.ts";
 
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
-export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
+export { MAX_DECIDED_RESPONSE_BYTES };
 const PAGE_ENVELOPE_BYTES = 256;
 const REPLY_PREVIEW_CHARS = 2_000;
 

@@ -12,7 +12,7 @@ import { createReviewCore } from "../../src/service/review-core.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
-import { reviewsAppPool } from "../support/db.ts";
+import { reviewsAppPool, TestPool } from "../support/db.ts";
 import { MINUTE, reviewInput, TestClock } from "../support/world.ts";
 
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
@@ -53,7 +53,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+    pool = new TestPool({ connectionString: url.toString(), max: 4 });
     ({ applied } = await migrate(pool));
     appPool = await reviewsAppPool(pool);
   }, 300_000);

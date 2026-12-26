@@ -3,6 +3,7 @@ import { isSafeKey } from "./safe-key.ts";
 import { isUuid } from "./uuid.ts";
 
 // Review identifiers for reconciliation, without customer content or private team fields.
+export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
 export const REVIEW_EXPORT_LIMIT = 5000;
 export interface ReviewExportRow {
   id: string;

@@ -1,3 +1,5 @@
+import { reviewsAppPool } from "../support/db.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { parseReviewContent } from "../../src/domain/content.ts";
@@ -22,49 +24,55 @@ describe("Review migrations and operator views", () => {
   it("isolates team templates, checks roles and version and clears them on store redaction", async () => {
     const { id } = await w.tenant();
     const other = await w.tenant();
-    const t = {
-      name: "Check shipping",
-      channel: "private",
-      body: "Please tell us more about delivery.",
-    };
-    const save = (templates: unknown[], version = 0) =>
-      replyTemplates(w.pool, id, lead, { version, templates });
-    for (const item of [
-      null,
-      { ...t, channel: "both" },
-      { ...t, recipient: "shopper" },
-      { ...t, body: "You are lying" },
-      { ...t, body: "Hi {{email}}" },
-      { ...t, name: "a@b.test" },
-    ]) {
-      await expect(save([item])).rejects.toMatchObject({ code: "invalid_command" });
+    const app = await reviewsAppPool(w.pool);
+    try {
+      const t = {
+        name: "Check shipping",
+        channel: "private",
+        body: "Please tell us more about delivery.",
+      };
+      const save = (templates: unknown[], version = 0) =>
+        replyTemplates(app, id, lead, { version, templates });
+      for (const item of [
+        null,
+        { ...t, channel: "both" },
+        { ...t, recipient: "shopper" },
+        { ...t, body: "You are lying" },
+        { ...t, body: "Hi {{email}}" },
+        { ...t, name: "a@b.test" },
+      ]) {
+        await expect(save([item])).rejects.toMatchObject({ code: "invalid_command" });
+      }
+      await expect(save([t, { ...t, name: t.name.toUpperCase() }])).rejects.toMatchObject({
+        code: "invalid_command",
+      });
+      await expect(replyTemplates(app, id, agent)).rejects.toMatchObject({
+        code: "actor_not_allowed",
+      });
+      await expect(
+        replyTemplates(app, id, moderator, { templates: [], version: 0 }),
+      ).rejects.toMatchObject({ code: "actor_not_allowed" });
+      const writes = await Promise.allSettled([save([t]), save([t])]);
+      expect(writes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+      expect(await replyTemplates(app, id, moderator)).toEqual({
+        version: 1,
+        templates: [t],
+        canManage: false,
+      });
+      expect((await replyTemplates(app, other.id, lead)).templates).toEqual([]);
+      expect((await save([], 1)).version).toBe(2);
+      await expect(save([t], 1)).rejects.toMatchObject({ code: "command_conflict" });
+      await save([t], 2);
+      await w.pool.query("update tenant set uninstalled_at=$2 where id=$1", [id, w.clock.now()]);
+      const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+      await core.requestTenantRedaction(id);
+      await core.processTenantRedaction(id);
+      expect(
+        (await w.pool.query("select 1 from reply_templates where tenant_id=$1", [id])).rowCount,
+      ).toBe(0);
+    } finally {
+      await app.end();
     }
-    await expect(save([t, { ...t, name: t.name.toUpperCase() }])).rejects.toMatchObject({
-      code: "invalid_command",
-    });
-    await expect(replyTemplates(w.pool, id, agent)).rejects.toMatchObject({
-      code: "actor_not_allowed",
-    });
-    await expect(
-      replyTemplates(w.pool, id, moderator, { templates: [], version: 0 }),
-    ).rejects.toMatchObject({ code: "actor_not_allowed" });
-    const writes = await Promise.allSettled([save([t]), save([t])]);
-    expect(writes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
-    expect(await replyTemplates(w.pool, id, moderator)).toEqual({
-      version: 1,
-      templates: [t],
-      canManage: false,
-    });
-    expect((await replyTemplates(w.pool, other.id, lead)).templates).toEqual([]);
-    expect((await save([], 1)).version).toBe(2);
-    await expect(save([t], 1)).rejects.toMatchObject({ code: "command_conflict" });
-    await save([t], 2);
-    await w.pool.query("update tenant set uninstalled_at=$2 where id=$1", [id, w.clock.now()]);
-    await w.core.requestTenantRedaction(id);
-    await w.core.processTenantRedaction(id);
-    expect(
-      (await w.pool.query("select 1 from reply_templates where tenant_id=$1", [id])).rowCount,
-    ).toBe(0);
   });
   const verifyOrderMatch = vi.fn(async () => false);
   const importer = () =>
@@ -324,15 +332,17 @@ describe("Review migrations and operator views", () => {
       limit: 50,
     });
     expect(exported).toEqual(
-      list.items.map(({ id: reviewId, productId, rating, revisionN, state, subjectKind, submittedAt }) => ({
-        id: reviewId,
-        productId,
-        rating,
-        revisionN,
-        state,
-        subjectKind,
-        submittedAt: submittedAt.toISOString(),
-      })),
+      list.items.map(
+        ({ id: reviewId, productId, rating, revisionN, state, subjectKind, submittedAt }) => ({
+          id: reviewId,
+          productId,
+          rating,
+          revisionN,
+          state,
+          subjectKind,
+          submittedAt: submittedAt.toISOString(),
+        }),
+      ),
     );
     expect(JSON.stringify(exported)).not.toMatch(/Fit review|Staff response|Some buyer|Pending/);
     expect(await (await get(lead, "export=rows&subject=store")).json()).toMatchObject([

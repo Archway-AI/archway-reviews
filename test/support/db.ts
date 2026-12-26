@@ -11,7 +11,7 @@ export interface TestDb {
 
 // pg-pool resolves end() as soon as it starts closing idle connections. A
 // subsequent DROP DATABASE WITH (FORCE) can still terminate them with 57P01.
-class TestPool extends pg.Pool {
+export class TestPool extends pg.Pool {
   readonly #connected = new Set<pg.PoolClient>();
 
   constructor(options: pg.PoolConfig) {
