@@ -354,7 +354,7 @@ export class ArchwayReviews extends ArchwayElement {
       h("option", { value: "" }, label),
       variants.map((o) => h("option", { value: o.value }, o.textContent)),
     );
-    const sort = reviewSort("ar-in", (sort) => this.#setQuery({ sort }));
+    const sort = reviewSort("ar-in", (value) => this.#setQuery({ sort: value }));
     // A search the API cannot run (one character, punctuation only) shows a hint and fetches nothing.
     const hint = h("p", { class: "ar-muted ar-hint", id: "ar-search-hint", role: "status" });
     const search = h("input", {

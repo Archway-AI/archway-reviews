@@ -215,6 +215,23 @@ try {
       afterSort.slice(-3).map((c) => c.search.get("sort")),
       ["most_recent", "highest_rating", "lowest_rating"],
     );
+    await search.fill("RED hat");
+    await page.locator("#review-review-0").waitFor({ state: "hidden" });
+    await page.locator("#review-review-1").waitFor();
+    assert.equal(await search.evaluate((el) => el.matches(":focus")), true);
+    await search.fill("");
+    await page.locator("#review-review-0").waitFor();
+    assert.equal(await page.locator(".ar-card").count(), 2);
+    assert.equal(await order.inputValue(), "lowest_rating");
+    const afterSearch = api.calls.filter((c) => c.path.endsWith("/reviews"));
+    assert.equal(afterSearch.length, afterSort.length + 2);
+    assert.deepEqual(
+      afterSearch.slice(-2).map(({ search }) => [search.get("q"), search.get("sort")]),
+      [
+        ["RED hat", "lowest_rating"],
+        [null, "lowest_rating"],
+      ],
+    );
     assert.equal(await jsonLd.textContent(), before);
     assert.equal(forms, 0);
     const report = page.locator("[part=report]").first();
@@ -240,7 +257,8 @@ try {
         theme,
         locale,
         listRequests,
-        totalListRequests: afterSort.length,
+        totalListRequests: afterSearch.length,
+        searchCleared: true,
         filterMs: { p50: sorted[49], p95: sorted[94], p99: sorted[98], samples },
         forms,
         errors,
