@@ -366,6 +366,27 @@ describe("localized rendering", () => {
     expect(section("ru")).not.toContain("lang=");
   });
 
+  it.each(["zh-TW", " zh_hant ", "ZH-HANT-cn", "zh-HK", "zh-MO", "zh-TW-u-nu-latn"])(
+    "uses Traditional Chinese display text for %s while preserving the supported locale",
+    (tag) => {
+      expect(resolveWidgetLocale(tag)).toBe("zh");
+      const html = section(tag);
+      expect(html).toContain('lang="zh-Hant"');
+      expect(html).toContain("已驗證買家");
+      expect(html).toContain("2 則評價");
+      expect(html).toContain("查看更多評價");
+      expect(widgetTrustLabels(tag).carousel_next).toBe("下一組評價");
+    },
+  );
+
+  it.each(["zh", "zh-Hans-TW", "zh-CN", "zh-x-tw", "zh-SG", "zh-Two"])(
+    "keeps the default Chinese display for %s",
+    (tag) => {
+      expect(section(tag)).toBe(section("zh"));
+      expect(widgetTrustLabels(tag)).toEqual(widgetTrustLabels("zh"));
+    },
+  );
+
   it("renders the Arabic and Hebrew sections right-to-left in their own words", () => {
     const ar = section("ar");
     expect(ar).toContain(WIDGET_STRINGS.ar.verifiedBuyer);

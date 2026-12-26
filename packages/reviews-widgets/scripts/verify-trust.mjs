@@ -64,6 +64,8 @@ try {
     [390, "dark", "fr", "theme", true],
     [390, "light", "de", "headless", false],
     [1440, "dark", "en", "headless", true],
+    [320, "dark", "zh-TW", "headless", true],
+    [1440, "light", "zh-Hant", "headless", true],
   ]) {
     const language = locale.split(".")[0];
     const words =
@@ -71,6 +73,7 @@ try {
         ? JSON.parse(readFileSync(join(themeRoot, "locales", locale + ".json"), "utf8"))
             .archway_reviews.widget
         : widgetTrustLabels(language);
+    if (language.startsWith("zh-")) assert.equal(words.verified_buyer, "已驗證買家");
     const page = await browser.newPage({
       viewport: { width, height: 900 },
       colorScheme: theme,

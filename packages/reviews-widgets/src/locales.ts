@@ -47,6 +47,16 @@ export function resolveWidgetLocale(tag: unknown): WidgetLocale {
   return isWidgetLocale(language) ? language : "en";
 }
 
+// Preserve the display script without adding a new API language. Explicit scripts take
+// precedence over region, and private-use subtags do not select a script.
+export type WidgetDisplayLocale = WidgetLocale | "zh-Hant";
+export function widgetDisplayLocale(tag: string | undefined): WidgetDisplayLocale {
+  const locale = resolveWidgetLocale(tag);
+  if (locale === "zh" && tag && /^zh[-_](?:hant|tw|hk|mo)(?:[-_]|$)/i.test(tag.trim()))
+    return "zh-Hant";
+  return locale;
+}
+
 export type WidgetDirection = "ltr" | "rtl";
 
 export function widgetDirection(locale: string): WidgetDirection {
@@ -114,7 +124,15 @@ export type I18nKey = (typeof I18N_KEYS)[number];
 
 /** Headless carousel controls. Position templates may put the total before the index. */
 type CarouselLabels = Record<Extract<I18nKey, `carousel_${string}`>, string>;
-export const CAROUSEL_LABELS: Record<WidgetLocale, CarouselLabels> = {
+export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
+  "zh-Hant": {
+    carousel_previous: "上一組評價",
+    carousel_next: "下一組評價",
+    carousel_label: "顧客評價",
+    carousel_role: "輪播區",
+    carousel_slide: "投影片",
+    carousel_position: "第{index}則，共{total}則",
+  },
   en: {
     carousel_previous: "Previous reviews",
     carousel_next: "Next reviews",
@@ -315,6 +333,41 @@ export interface WidgetStrings {
   readonly viewOriginal: string;
   readonly machineTranslated: string;
 }
+
+export const TRADITIONAL_CHINESE: WidgetStrings = {
+  noReviewsYet: "尚無評價",
+  starsLabel: "滿分 5 星，{rating} 星",
+  reviewCount: { other: "{count} 則評價" },
+  noPublishedReviews: "尚無評價。",
+  anonymous: "匿名",
+  verifiedBuyer: "已驗證買家",
+  incentivizedReview: "獲得獎勵的評價",
+  customerReviewPhoto: "買家評價圖片",
+  aiSummaryHeading: "AI 評價摘要",
+  positiveThemes: "正面主題",
+  criticalThemes: "負面主題",
+  buyerAttributes: "買家屬性",
+  questionsAndAnswers: "問答",
+  merchant: "商家",
+  loadMoreReviews: "查看更多評價",
+  materialConnection: "重大利益關係",
+  labelSeparator: "：",
+  employee: "品牌員工",
+  affiliate: "品牌關係人",
+  sample: "免費獲得商品，以換取真實評論",
+  noteInsider: "評論者與此品牌有關聯。",
+  noteVerifiedBuyer: "這則評論連結到一筆購買紀錄。",
+  recentReviews: "僅顯示近期評價",
+  recentMedia: "僅顯示含相片或影片的近期評價",
+  noteMaterialConnection: "附有標籤的評價來自員工或與品牌有關聯的人員（FTC 16 CFR 465）。",
+  noteIncentivized: "撰寫此評論可獲得獎勵。",
+  acrossVariants: { other: "涵蓋 {count} 個款式" },
+  verifiedCount: { other: "{count} 則已驗證" },
+  sharedFromOtherStores: "包含來自我們其他商店的共享評價",
+  translatedFrom: "譯自{language}",
+  viewOriginal: "查看原文",
+  machineTranslated: "由 AI 機器翻譯",
+};
 
 export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   en: {
@@ -992,7 +1045,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
 
 // The BCP-47 tag Intl uses for each locale. English keeps "en-US" so its numbers never change.
 // Arabic is pinned to Latin digits so displayed numbers match the data attributes.
-const INTL_TAGS: Readonly<Record<WidgetLocale, string>> = {
+const INTL_TAGS: Readonly<Record<WidgetDisplayLocale, string>> = {
   en: "en-US",
   es: "es",
   fr: "fr",
@@ -1008,18 +1061,19 @@ const INTL_TAGS: Readonly<Record<WidgetLocale, string>> = {
   ja: "ja",
   ko: "ko",
   zh: "zh-CN",
+  "zh-Hant": "zh-TW",
   ar: "ar-u-nu-latn",
   he: "he",
   tr: "tr",
 };
 
 /** Whole number, grouped for the locale ("9,412" in en, "9.412" in de). */
-export function formatWidgetNumber(value: number, locale: WidgetLocale): string {
+export function formatWidgetNumber(value: number, locale: WidgetDisplayLocale): string {
   return value.toLocaleString(INTL_TAGS[locale]);
 }
 
 /** One decimal place ("4.5" in en, "4,5" in de). English keeps `toFixed(1)` exactly. */
-export function formatWidgetDecimal(value: number, locale: WidgetLocale): string {
+export function formatWidgetDecimal(value: number, locale: WidgetDisplayLocale): string {
   if (locale === "en") return value.toFixed(1);
   return value.toLocaleString(INTL_TAGS[locale], {
     minimumFractionDigits: 1,
@@ -1032,7 +1086,7 @@ export function fillWidgetTemplate(template: string, values: Readonly<Record<str
   return template.replace(/\{(\w+)\}/g, (match, key: string) => values[key] ?? match);
 }
 
-const PLURAL_RULES = new Map<WidgetLocale, Intl.PluralRules>();
+const PLURAL_RULES = new Map<WidgetDisplayLocale, Intl.PluralRules>();
 
 /**
  * Picks the plural form for `count` with `Intl.PluralRules` and fills `{count}` with `display`.
@@ -1041,7 +1095,7 @@ const PLURAL_RULES = new Map<WidgetLocale, Intl.PluralRules>();
 export function pluralizeWidget(
   forms: PluralForms,
   count: number,
-  locale: WidgetLocale,
+  locale: WidgetDisplayLocale,
   display: string,
 ): string {
   let rules = PLURAL_RULES.get(locale);
@@ -1054,7 +1108,7 @@ export function pluralizeWidget(
 }
 
 /** A language's name in the widget locale ("es" in "de" -> "Spanisch"); the uppercase code if unknown. */
-export function widgetLanguageName(language: string, locale: WidgetLocale): string {
+export function widgetLanguageName(language: string, locale: WidgetDisplayLocale): string {
   try {
     const name = new Intl.DisplayNames([INTL_TAGS[locale]], { type: "language" }).of(language);
     if (name && name.toLowerCase() !== language.toLowerCase()) return name;

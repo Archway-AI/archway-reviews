@@ -4,6 +4,7 @@
 
 import {
   CAROUSEL_LABELS,
+  TRADITIONAL_CHINESE,
   WIDGET_STRINGS,
   fillWidgetTemplate,
   formatWidgetDecimal,
@@ -12,8 +13,10 @@ import {
   pluralizeWidget,
   resolveWidgetLocale,
   widgetDirection,
+  widgetDisplayLocale,
   widgetLanguageName,
   type PluralForms,
+  type WidgetDisplayLocale,
   type WidgetLocale,
   type WidgetStrings,
 } from "./locales.ts";
@@ -161,9 +164,9 @@ function disclosedReviewBody(review: WidgetReviewItem, body: string): string {
 }
 
 /** Strings for a caller-supplied locale tag; English when absent or unsupported. */
-function uiFor(tag: string | undefined): { locale: WidgetLocale; s: WidgetStrings } {
-  const locale = resolveWidgetLocale(tag);
-  return { locale, s: WIDGET_STRINGS[locale] };
+function uiFor(tag: string | undefined) {
+  const locale = widgetDisplayLocale(tag);
+  return { locale, s: locale === "zh-Hant" ? TRADITIONAL_CHINESE : WIDGET_STRINGS[locale] };
 }
 
 /** Merge these entries into the headless host's data-archway-i18n dictionary. */
@@ -305,7 +308,7 @@ export interface ReviewListOptions {
 }
 
 /** ` lang="xx"` (plus `dir="rtl"` for Arabic and Hebrew) for a language tag, or "" if malformed. */
-function langAttrs(tag: string | undefined, locale: WidgetLocale): string {
+function langAttrs(tag: string | undefined, locale: WidgetDisplayLocale): string {
   if (tag === undefined || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "";
   // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
   const primary = tag.split("-")[0]!.toLowerCase();
@@ -321,7 +324,7 @@ function langAttrs(tag: string | undefined, locale: WidgetLocale): string {
  */
 function renderTranslationNotice(
   r: WidgetReviewItem,
-  locale: WidgetLocale,
+  locale: WidgetDisplayLocale,
   s: WidgetStrings,
 ): string {
   const from = typeof r.translatedFrom === "string" ? r.translatedFrom : undefined;
@@ -1179,7 +1182,7 @@ export function renderReviewsWidgetSectionHtml(input: ReviewsWidgetSectionInput)
     ? ` data-archway-reviews-config="${serializeWidgetConfigAttr(input.config)}"`
     : "";
   const theme = parseWidgetTheme(input.theme);
-  const locale = resolveWidgetLocale(input.locale);
+  const locale = widgetDisplayLocale(input.locale);
   const rtl = widgetDirection(locale) === "rtl" ? ` dir="rtl"` : "";
   const lang = locale === "en" ? "" : ` lang="${locale}"${rtl}`;
   return `<section class="archway-reviews-widget" data-archway-reviews-widget data-subject="${input.subjectKind}"${lang}${configAttr}${theme ? themeAttrs(theme) : ""}>${renderWidgetBodyHtml(input, theme)}</section>`;
@@ -1832,7 +1835,7 @@ export async function hydrateReviewsWidgets(options: {
         { top: preservedTop, qa: preservedQa, scripts: preservedJsonLd },
       );
       host.innerHTML = `${preservedGroup}${rendered}`;
-      const locale = resolveWidgetLocale(renderLocale);
+      const locale = widgetDisplayLocale(renderLocale);
       if (renderLocale !== undefined && locale !== "en") {
         host.setAttribute?.("lang", locale);
         if (widgetDirection(locale) === "rtl") host.setAttribute?.("dir", "rtl");
@@ -2012,7 +2015,7 @@ export function defineArchwayReviewsElement(
       const productId = this.getAttribute("product-id");
       if (!apiOrigin || !publicKey || !productId) return;
       const localeAttr = this.getAttribute("locale");
-      const locale = localeAttr ? resolveWidgetLocale(localeAttr) : undefined;
+      const locale = localeAttr ? widgetDisplayLocale(localeAttr) : undefined;
       if (locale !== undefined) {
         this.setAttribute("lang", locale);
         this.setAttribute("dir", widgetDirection(locale));
@@ -2027,7 +2030,7 @@ export function defineArchwayReviewsElement(
           productId,
           ...(pageSize !== undefined ? { limit: pageSize } : {}),
           ...(cursor ? { cursor } : {}),
-          ...(locale !== undefined ? { translateTo: locale } : {}),
+          ...(locale !== undefined ? { translateTo: resolveWidgetLocale(locale) } : {}),
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         });
         if (token !== this.renderToken) return;

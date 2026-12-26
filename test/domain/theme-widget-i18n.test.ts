@@ -105,9 +105,8 @@ describe("theme widget strings", () => {
       "{index}",
       "{total}",
     ]);
-    // The Shopify theme has a separate Traditional Chinese file.
-    if (file === "zh-TW.json") return;
     const headless = widgetTrustLabels(file.split(".")[0]);
+    if (file === "zh-TW.json") expect(strings).toMatchObject(headless);
     for (const key of I18N_KEYS) {
       if (key.startsWith("carousel_")) {
         expect(headless, key).toHaveProperty(key, strings[key]);

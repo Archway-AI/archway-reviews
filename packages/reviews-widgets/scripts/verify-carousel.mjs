@@ -21,6 +21,8 @@ try {
     ["he", 390, "light", true, true],
     ["fr", 1440, "light", true, false],
     ["en", 1440, "dark", false, true],
+    ["zh-Hant-TW", 390, "dark", true, true],
+    ["zh-TW", 1440, "light", false, true],
   ]) {
     const rtl = locale === "ar" || locale === "he";
     const heading = media ? "Fieldwork Goods" : "";
@@ -28,6 +30,7 @@ try {
       ? widgetTrustLabels(locale)
       : JSON.parse(readFileSync(join(root, "locales", locale + ".json"), "utf8")).archway_reviews
           .widget;
+    if (locale.startsWith("zh-")) assert.equal(labels.carousel_next, "下一組評價");
     const html = `<!doctype html><html lang="${locale}" dir="${rtl ? "rtl" : "ltr"}"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="${theme}">
     <body style="font-family:sans-serif"><script type="application/json" data-archway-i18n>${JSON.stringify(labels).replaceAll("<", "\\u003c")}</script>

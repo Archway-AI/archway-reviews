@@ -39,7 +39,13 @@ dictionary.textContent = JSON.stringify(labels);
 document.head.append(dictionary);
 ```
 
-Use only one dictionary per page. When embedding JSON in server-generated HTML, escape literal `<` and `>` as Unicode escapes before interpolation. Headless strings follow the existing 18-language resolution rules, including `nb` to `no` and English fallback. Shopify has separate Traditional Chinese and regional Portuguese files. The legacy `free_product` key is the general incentive label. The `sample` key describes an explicit free product. Known service labels are translated and other disclosure text stays escaped as supplied.
+Use only one dictionary per page. When embedding JSON in server-generated HTML, escape literal `<` and `>` as Unicode escapes before interpolation. Headless strings follow the existing 18-language resolution rules, including `nb` to `no` and English fallback. Shopify has separate Traditional Chinese and regional Portuguese files.
+
+Pass the original locale tag to both the headless renderer and `widgetTrustLabels`. For a hydrated widget, also pass it as `config.locale`. Headless display uses Traditional Chinese for `zh-Hant`, `zh-TW`, `zh-HK` and `zh-MO`. An explicit script wins over the region. Plain `zh` and `zh-Hans` use Simplified Chinese. The Traditional Chinese labels follow the Taiwan theme dictionary. No regional copy review has been completed. The language service still resolves these tags to `zh`, so review translations may use a different script. The host still provides other controls such as Helpful and Report.
+
+Run `pnpm test --maxWorkers=1 test/domain/theme-widget-i18n.test.ts test/domain/w2a-widgets-locales.test.ts test/domain/w2a-widgets-translation.test.ts test/domain/w2a-widgets-element.test.ts` for theme comparisons, rendering, hydration and translation requests. The browser checks below include Traditional Chinese disclosures at 320 and 1440 pixels and a keyboard carousel at 390 and 1440 pixels.
+
+The legacy `free_product` key is the general incentive label. The `sample` key describes an explicit free product. Known service labels are translated and other disclosure text stays escaped as supplied.
 
 ## Carousel evidence
 
