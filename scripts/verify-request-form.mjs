@@ -7,11 +7,13 @@ import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { createCollectionHandler } from "../src/api/collection.ts";
 import { ReviewError } from "../src/domain/errors.ts";
-import { FORM_STRINGS } from "../src/domain/locales.ts";
+import { FORM_STRINGS, SUPPORTED_LOCALES } from "../src/domain/locales.ts";
 
 const submissions = [];
 const uploads = [];
 const checks = [];
+let requestCount = 0;
+const submitBytes = [];
 let receiptGate;
 let expired = false;
 let gate;
@@ -88,6 +90,8 @@ const handler = createCollectionHandler({
 });
 
 const server = createServer(async (req, res) => {
+  requestCount++;
+  if (req.url.endsWith("/submit")) submitBytes.push(Number(req.headers["content-length"]));
   const response = await handler(
     new Request(new URL(req.url, origin), {
       method: req.method,
@@ -172,9 +176,41 @@ async function verify(width, scheme) {
       text: scheme === "dark" ? "rgb(250, 250, 249)" : "rgb(28, 25, 23)",
       send: "rgb(15, 118, 110)",
     });
+    const initialRequests = requestCount;
+    const writing = FORM_STRINGS.en.client.writing;
+    const idea = () => inspect("document.querySelector('#writing-question').textContent");
+    const openIdea = async () => {
+      await inspect("document.querySelector('#body').focus()");
+      await browser("press", "Tab");
+      assert.equal(await inspect("document.activeElement.id"), "writing-toggle");
+      assert.equal(await inspect("getComputedStyle(document.activeElement).outlineStyle"), "solid");
+      await browser("press", "Enter");
+      assert.equal(
+        await inspect("document.querySelector('#writing-toggle').getAttribute('aria-expanded')"),
+        "true",
+      );
+      assert.equal(
+        await inspect("document.querySelector('#writing-toggle').textContent"),
+        writing.skip,
+      );
+      assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
+    };
+    await openIdea();
+    assert.equal(await idea(), writing.feature);
+    await browser("press", "Space");
+    assert.equal(await inspect("document.activeElement.id"), "body");
+    assert.equal((await state()).text, "");
     await browser("click", "label[for=rating-2]");
     await browser("fill", "#headline", "Narrow handle");
     await browser("fill", "#body", "The mug handle feels small.");
+    const draftBefore = await state();
+    await openIdea();
+    assert.equal(await idea(), writing.duration);
+    assert.equal(
+      await inspect("document.querySelector('#writing-product').textContent"),
+      "Stoneware mug",
+    );
+    assert.deepEqual(await state(), draftBefore);
     await browser("fill", "#display-name", "Pat");
     await browser("click", ".cq input[value=Small]");
     const png =
@@ -214,8 +250,48 @@ async function verify(width, scheme) {
       answer: "",
       disabled: 0,
     });
+    assert.equal(await idea(), "");
+    assert.equal(await inspect("document.querySelector('#writing-prompt').hidden"), true);
     await browser("click", "label[for=rating-5]");
-    await browser("fill", "#body", "The kettle heats quickly.");
+    await browser("fill", "#body", "I used this kettle every day for two weeks.");
+    const kettleBefore = await state();
+    await openIdea();
+    assert.equal(await idea(), writing.feature);
+    assert.equal(
+      await inspect("document.querySelector('#writing-product').textContent"),
+      "Copper kettle",
+    );
+    await browser("press", "Space");
+    assert.equal(await inspect("document.activeElement.id"), "body");
+    assert.deepEqual(await state(), kettleBefore);
+    const timings = await inspect(`(() => {
+      const button=document.querySelector("#writing-toggle");
+      const prompt=document.querySelector("#writing-prompt");
+      const samples=[];
+      for(let i=0;i<=100;i++) {
+        const start=performance.now();
+        button.click();
+        if (!(prompt.getBoundingClientRect().height>0)) throw new Error("Prompt did not open");
+        if(i) samples.push(performance.now()-start);
+        button.click();
+      }
+      return samples.sort((a,b)=>a-b);
+    })()`);
+    assert.equal(await inspect("localStorage.length + sessionStorage.length"), 0);
+    assert.equal(await inspect("history.state"), null);
+    assert.deepEqual(await state(), kettleBefore);
+    assert.equal(requestCount, initialRequests);
+    console.info(
+      JSON.stringify({
+        width,
+        scheme,
+        ideaOpens: timings.length,
+        requests: requestCount - initialRequests,
+        p50Ms: timings[49],
+        p95Ms: timings[94],
+        p99Ms: timings[98],
+      }),
+    );
     await browser("click", ".cq input[value=Large]");
     // Stall only the kettle attachment. Accelerate its idle watchdog while leaving
     // the mug's real loopback upload and all other browser timers intact.
@@ -245,9 +321,11 @@ async function verify(width, scheme) {
     await inspect("document.querySelector('[name=productId]:checked').focus()");
     await browser("press", "ArrowLeft");
     assert.deepEqual(await state(), mug);
+    assert.equal(await idea(), writing.duration);
     assert.equal(await stars(), 2);
     await browser("press", "ArrowRight");
     assert.deepEqual(await state(), kettle);
+    assert.equal(await idea(), "");
     await browser("click", "#submit-btn");
     await inspect("document.querySelector('[name=productId][value=p0]').click()");
     assert.deepEqual(await state(), { ...kettle, disabled: 2 });
@@ -287,6 +365,12 @@ async function verify(width, scheme) {
         },
       ],
     );
+    const sentBytes = [submitBytes.at(-3), submitBytes.at(-1)];
+    assert.deepEqual(
+      sentBytes,
+      submissions.slice(-2).map(({ input }) => Buffer.byteLength(JSON.stringify(input))),
+    );
+    console.info(JSON.stringify({ width, scheme, submitBodyBytes: sentBytes }));
     assert.deepEqual(uploads.at(-1), {
       reviewId: submissions.at(-1).reviewId,
       bytes: Buffer.from(png, "base64").length,
@@ -408,10 +492,20 @@ async function verify(width, scheme) {
           );
           continue;
         }
+        await browser("click", "#writing-toggle");
+        assert.equal(
+          await inspect("document.querySelector('#body').getAttribute('aria-describedby')"),
+          "body-count writing-prompt",
+        );
         interruption = { mode, resume };
         await browser("click", "#submit-btn");
         await browser("wait", "#status[data-tone=error]");
         assert.equal(await inspect("document.activeElement.id"), "status");
+        assert.equal(await inspect("document.querySelector('#writing-prompt').hidden"), true);
+        assert.equal(
+          await inspect("document.querySelector('#body').getAttribute('aria-describedby')"),
+          "body-count",
+        );
         assert.equal(
           await inspect("document.querySelector('#status').textContent"),
           FORM_STRINGS[locale].client.submitErrors[0],
@@ -468,6 +562,7 @@ async function verify(width, scheme) {
           true,
           "Reload must not enable a duplicate",
         );
+        assert.equal(await inspect("document.querySelector('#writing-toggle').hidden"), true);
         const messages = FORM_STRINGS[locale].client;
         assert.equal(
           await inspect("document.querySelector('#check-btn').textContent"),
@@ -552,6 +647,44 @@ async function verify(width, scheme) {
         interruption = undefined;
         expired = false;
       }
+    }
+    if (width === 390) {
+      for (const language of SUPPORTED_LOCALES) {
+        await browser("open", url + "?lang=" + language);
+        const before = requestCount;
+        const { duration, feature, durationTerms } = FORM_STRINGS[language].client.writing;
+        const result = await inspect(`(() => {
+          const button=document.querySelector('#writing-toggle');
+          const text=document.querySelector('#body');
+          const questions=[];
+          const draft="…";
+          text.value=draft;
+          for (const star of [1,2,3,4,5]) {
+            document.querySelector('#rating-'+star).click();
+            button.click();
+            questions.push(document.querySelector('#writing-question').textContent);
+            button.click();
+            if(text.value!==draft) throw new Error("Draft changed");
+          }
+          text.value=${JSON.stringify(durationTerms[0])};
+          button.click();
+          return {questions,followUp:document.querySelector('#writing-question').textContent,overflow:document.documentElement.scrollWidth>innerWidth};
+        })()`);
+        assert.deepEqual(
+          result,
+          { questions: Array(5).fill(duration), followUp: feature, overflow: false },
+          language,
+        );
+        assert.equal(requestCount, before);
+      }
+      console.info(
+        JSON.stringify({
+          width,
+          writingLocales: SUPPORTED_LOCALES.length,
+          ratings: 5,
+          requests: 0,
+        }),
+      );
     }
   } finally {
     gate.resolve();

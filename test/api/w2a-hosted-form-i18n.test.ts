@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import {
@@ -99,6 +100,40 @@ describe("hosted review form language", () => {
     }
     expect(warnings.size).toBe(SUPPORTED_LOCALES.length);
     expect(FORM_STRINGS.en.client.submitErrors[0]).toContain("Copy your draft");
+  });
+
+  it("keeps the writing aid optional and localized across every rating", async () => {
+    const handler = handlerFor(makeView());
+    for (const locale of SUPPORTED_LOCALES) {
+      const form = async (rating: number) =>
+        (await handler(page(`${APP}/v1/collect/tok?lang=${locale}&rating=${rating}`))).text();
+      const html = await form(1);
+      const prompt = JSON.parse(blobOf(html)).writing;
+      expect(prompt, locale).toBeDefined();
+      for (const rating of [2, 3, 4, 5]) {
+        expect(prompt).toEqual(JSON.parse(blobOf(await form(rating))).writing);
+      }
+      expect(prompt).toEqual(FORM_STRINGS[locale].client.writing);
+      expect(prompt.feature).not.toEqual(prompt.duration);
+      expect(prompt.durationTerms.length).toBeGreaterThan(0);
+      expect(html).toContain(
+        'type="button" id="writing-toggle" aria-controls="writing-prompt" aria-expanded="false"',
+      );
+      expect(html).toContain('id="writing-prompt"');
+    }
+  });
+
+  it("keeps the prompt empty before an explicit action in every language", async () => {
+    const handler = handlerFor(makeView());
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      expect(html).toContain('<p id="writing-prompt" role="status" hidden>');
+      expect(html).toContain('<span id="writing-question"></span>');
+      if (process.env.REVIEWS_PROMPT_BENCH === "1")
+        console.info(
+          JSON.stringify({ locale, raw: Buffer.byteLength(html), gzip: gzipSync(html).byteLength }),
+        );
+    }
   });
 
   it("renders Arabic and Hebrew right to left", async () => {

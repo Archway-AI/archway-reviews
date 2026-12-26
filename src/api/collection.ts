@@ -171,7 +171,12 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .field input[type=text]:focus,.field textarea:focus{border-color:var(--selection);outline:2px solid var(--ink);outline-offset:2px}
 .field textarea{min-height:140px;resize:vertical}
 .field textarea::placeholder{color:var(--muted);opacity:1}
-.count{display:block;margin-top:4px;color:var(--muted);font-size:13px;direction:ltr;text-align:right}
+.writing-tools{display:flex;gap:8px;align-items:center;justify-content:space-between}
+#writing-toggle{min-height:44px;padding:6px 0;border:0;background:none;color:var(--ink);font:inherit;font-size:14px;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+#writing-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#writing-prompt{margin:0;padding:10px 12px;border-inline-start:3px solid var(--selection);background:var(--subtle);color:var(--body);font-size:15px;overflow-wrap:anywhere}
+#writing-prompt bdi{display:block;text-align:match-parent;font-weight:600}
+.count{display:block;white-space:nowrap;color:var(--muted);font-size:13px;direction:ltr;text-align:right}
 [dir=rtl] .count{text-align:left}
 .cq .hint{margin:0 0 8px}
 .scale{display:flex;gap:6px}
@@ -312,6 +317,33 @@ const FORM_SCRIPT = `(function () {
   body.addEventListener("input", updateCount);
   updateCount();
 
+  // Offer one question on request. Keep it stable as the shopper writes.
+  var writingButton = byId("writing-toggle");
+  var writingPrompt = byId("writing-prompt");
+  var writingIdea = "";
+  function showIdea(idea) {
+    writingIdea = idea;
+    writingButton.hidden = body.readOnly || !currentProduct;
+    var question = writingButton.hidden ? "" : idea;
+    writingButton.textContent = question ? msg.writing.skip : msg.writing.show;
+    writingButton.setAttribute("aria-expanded", String(Boolean(question)));
+    writingPrompt.hidden = !question;
+    byId("writing-product").textContent = question ? currentProduct.dataset.title : "";
+    byId("writing-question").textContent = question;
+    body.setAttribute("aria-describedby", question ? "body-count writing-prompt" : "body-count");
+  }
+  writingButton.addEventListener("click", function () {
+    if (!writingPrompt.hidden) {
+      showIdea("");
+      body.focus();
+      return;
+    }
+    var draft = (headline.value + " " + body.value).toLocaleLowerCase(document.documentElement.lang);
+    var mentionsTime = msg.writing.durationTerms.some(function (term) { return draft.includes(term); });
+    showIdea(draft.trim() && !mentionsTime ? msg.writing.duration : msg.writing.feature);
+  });
+  showIdea("");
+
   function megabytes(bytes) { return Math.round(bytes / 1048576) + " MB"; }
   function kindOf(file) {
     if (file.type.indexOf("video/") === 0) return "video";
@@ -419,7 +451,7 @@ const FORM_SCRIPT = `(function () {
       if (!p.checked || p === currentProduct) return;
       drafts.set(currentProduct, {
         rating: rating(), headline: headline.value, body: body.value, displayName: displayName.value,
-        answers: form.querySelectorAll(".cq input:checked"), media: picked
+        answers: form.querySelectorAll(".cq input:checked"), media: picked, idea: writingIdea
       });
       restoreProduct(p);
     });
@@ -464,6 +496,7 @@ const FORM_SCRIPT = `(function () {
     var draft = drafts.get(product);
     drafts.delete(product);
     currentProduct = product;
+    writingIdea = draft ? draft.idea : "";
     each(ratings, function (r) { r.checked = !!draft && draft.rating === Number(r.value); });
     showStars(rating());
     headline.value = draft ? draft.headline : "";
@@ -587,6 +620,7 @@ const FORM_SCRIPT = `(function () {
     each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = locked; });
     form.querySelector(".products").disabled = nextBtn.disabled = busy;
     headline.readOnly = body.readOnly = displayName.readOnly = fileInput.disabled = locked;
+    showIdea(writingIdea);
     checkBtn.hidden = !unconfirmed.has(currentProduct);
     checkBtn.disabled = busy;
     byId("submit-btn").hidden = !checkBtn.hidden;
@@ -968,8 +1002,12 @@ ${productCards}
 </div>
 <div class="field">
 <label class="label" for="body">${escapeHtml(s.bodyLabel)}</label>
-<textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="${escapeHtml(s.bodyPlaceholder)}"></textarea>
+<textarea id="body" name="body" dir="auto" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="${escapeHtml(s.bodyPlaceholder)}"></textarea>
+<div class="writing-tools">
+<button type="button" id="writing-toggle" aria-controls="writing-prompt" aria-expanded="false" hidden></button>
 <span class="count" id="body-count">0 / 5000</span>
+</div>
+<p id="writing-prompt" role="status" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p>
 </div>
 ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <div class="field">
