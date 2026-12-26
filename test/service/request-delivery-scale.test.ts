@@ -94,7 +94,9 @@ it.each(["shopify", "commerce"] as const)(
             },
           ]);
         }
-        if (measure) {
+        if (process.env.REVIEWS_REQUEST_BENCH === "counts") {
+          console.info(JSON.stringify({ host, lines, calls }));
+        } else if (measure) {
           const sorted = elapsedMs.toSorted((a, b) => a - b);
           const totalMs = sorted.reduce((sum, ms) => sum + ms, 0);
           console.info(

@@ -16,7 +16,7 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { createRequestService } from "../../src/service/requests.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { lockInvitationAddress } from "../../src/store/requests.ts";
-import { createWorld, DAY, lead, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "r4c-request-fencing-sender-32b!!";
@@ -276,6 +276,40 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
+    it("withholds a claimed email when the same customer reviews the product before transport", async () => {
+      let reviewed = false;
+      const t = await shop({
+        onDispatchStarted: async () => {
+          await w.core.submitReview(
+            t.id,
+            reviewInput({
+              subject: { kind: "product", productId: t.orderId.replace("ord-", "prod-") },
+              content: { rating: 5, body: "I like the handle." },
+              author: { customerId: t.customerId, email: "changed@example.com" },
+            }),
+          );
+          reviewed = true;
+        },
+      });
+      await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("dispatch");
+      expect(reviewed).toBe(true);
+      w.clock.advance(10 * DAY);
+      await t.requests.processDueJobs("retry");
+      expect(t.sentTo()).toHaveLength(0);
+      expect(await t.requestRows()).toEqual([
+        { step: "first", state: "not_requested", exitReason: "already_reviewed" },
+      ]);
+      const receipt = await w.pool.query(
+        `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'requestExitReason' as reason
+         from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+        [t.id],
+      );
+      expect(receipt.rows).toEqual([
+        { sent_at: null, status: "completed", reason: "already_reviewed" },
+      ]);
+    });
     it.each(["canceled", "test order", "replaced item", "paused", "excluded"])(
       "withholds the rendered invitation if the order or policy changed at dispatch (%s)",
       async (change) => {

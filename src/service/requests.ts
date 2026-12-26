@@ -926,6 +926,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (result.status === "paused_deliverability") {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
+        if (
+          result.status === "rejected" &&
+          "requestExitReason" in result &&
+          result.requestExitReason === "already_reviewed"
+        ) {
+          return { ok: false as const, reason: "already_reviewed" as const };
+        }
         const mappedReason: RequestExitReason =
           result.suppressReason === "missing_consent"
             ? "no_consent"

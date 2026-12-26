@@ -29,9 +29,12 @@ export function invitationDispatch(
   suppressionEmailHmacs?: readonly string[],
 ): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
   const { tenantId, orderId, customerId, emailHmac } = order;
-  const suppressionHmacs =
-    suppressionEmailHmacs && suppressionEmailHmacs.length > 0 ? suppressionEmailHmacs : emailHmac;
-  let blocked: "missing_consent" | "unsubscribe" | "paused" | undefined;
+  const recipientEmailHmacs = suppressionEmailHmacs?.length
+    ? suppressionEmailHmacs
+    : emailHmac
+      ? [emailHmac]
+      : [];
+  let blocked: "missing_consent" | "unsubscribe" | "paused" | "already_reviewed" | undefined;
   const withheld = new Error("Invitation withheld before provider dispatch");
 
   return {
@@ -52,9 +55,7 @@ export function invitationDispatch(
                     cancelled_at is null and not is_test_order
                     and items @> $5::jsonb
                     and (select version from request_policy where tenant_id=$1
-                         order by version desc limit 1) is not distinct from $6::int
-                    and not exists (select 1 from request where tenant_id=$1 and order_id=$2
-                                    and step='first' and state='submitted') as current
+                         order by version desc limit 1) is not distinct from $6::int as current
              from review_request_order
              where tenant_id=$1 and order_id=$2 and revoked_at is null
                and customer_id is not distinct from $3 and email_hmac=$4
@@ -73,9 +74,29 @@ export function invitationDispatch(
             return { reason: "missing_consent" } as const;
           if (!rows[0].current) return { reason: "paused" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
-          if (await isSuppressedInDb(db, tenantId, suppressionHmacs, customerId, senderHash)) {
+          if (await isSuppressedInDb(db, tenantId, recipientEmailHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }
+          // Eligibility can be replayed. Recheck after lock waits and the sender claim.
+          // Onsite reviews leave the request state alone. Match the rendered products
+          // against the customer or the current address across retained key versions.
+          const reviewed = await db.query(
+            `select 1 from request where tenant_id=$1 and order_id=$2
+                and step='first' and state='submitted'
+             union all
+             select 1 from review where tenant_id=$1 and state <> 'erased'
+                and product_id = any($3::text[])
+                and (author_customer_id = $4 or author_email_hmac = any($5::text[]))
+             limit 1`,
+            [
+              tenantId,
+              orderId,
+              invitation.items.map((item) => item.productId),
+              customerId,
+              recipientEmailHmacs,
+            ],
+          );
+          if (reviewed.rows.length) return { reason: "already_reviewed" } as const;
           // Start delivery while holding the row, but release it before waiting for the network.
           const delivery = provider.sendRaw(payload);
           void delivery.catch(() => {}); // A fast rejection may precede COMMIT.
@@ -117,23 +138,17 @@ export function invitationDispatch(
               };
             }
             if (error !== withheld || !blocked || !deliveryId) throw error;
-            // sender-port has no suppress reason for an ended shop. Its paused status is the
-            // request's "paused" exit.
-            const result: SendEmailResult =
-              blocked === "paused"
-                ? {
-                    ok: false,
-                    deliveryId,
-                    provider: provider.provider,
-                    status: "paused_deliverability",
-                  }
-                : {
-                    ok: false,
-                    deliveryId,
-                    provider: provider.provider,
-                    status: "suppressed",
-                    suppressReason: blocked,
-                  };
+            // A product already reviewed is a local refusal, never a recipient suppression.
+            // Keep its reason with the receipt so a replay reports the same request exit.
+            const receipt = { ok: false, deliveryId, provider: provider.provider };
+            let result: SendEmailResult & { requestExitReason?: "already_reviewed" };
+            if (blocked === "already_reviewed") {
+              result = { ...receipt, status: "rejected", requestExitReason: blocked };
+            } else if (blocked === "paused") {
+              result = { ...receipt, status: "paused_deliverability" };
+            } else {
+              result = { ...receipt, status: "suppressed", suppressReason: blocked };
+            }
             await ctx.recordResult(result, {
               countsForDeliverability: false,
               sentRecorded: true,
