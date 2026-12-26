@@ -177,6 +177,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
     expect(files("Skip a writing prompt")).toContain("scripts/verify-request-form.mjs");
     expect(files("Retain original opinion")).toContain("test/api/w2a-hosted-form-i18n.test.ts");
+    for (const task of ["Reconcile group totals", "Unshare a product", "Remove a product"])
+      expect(files(task)).toEqual(["test/service/product-groups.test.ts"]);
+    expect(files("Explain a rating discrepancy")).toEqual([]);
+    for (const task of ["Read reviews by API", "Export by API"])
+      expect(files(task)).toEqual(["test/api/decided-review-exports.test.ts"]);
     expect(files("Add media later")).toEqual([]);
     for (const task of [
       "Award one coupon",

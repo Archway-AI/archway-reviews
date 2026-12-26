@@ -596,6 +596,13 @@ export const localChecks: LocalCheck[] = [
     ],
   },
   {
+    id: "S04",
+    tasks: ["Reconcile group totals", "Unshare a product", "Remove a product"],
+    scope:
+      "Public rollups and one-item pages across overlapping shares in both directions. Removal covers group membership only. No deletion from a host catalog, installed theme or cache purge.",
+    files: ["test/service/product-groups.test.ts"],
+  },
+  {
     id: "S05",
     tasks: ["Navigate by keyboard", "Read right to left"],
     scope:
@@ -669,6 +676,13 @@ export const localChecks: LocalCheck[] = [
       "apps/admin/test/fit-variants.test.tsx",
       "scripts/check-fit-variants.mjs",
     ],
+  },
+  {
+    id: "A05",
+    tasks: ["Read reviews by API", "Export by API"],
+    scope:
+      "Admin handler and PostgreSQL with injected roles and colliding Yotpo and product IDs in two synthetic stores. Moderators see their own store's private reply preview. Lead row and rating exports omit text and replies. No installed authentication or partner proof.",
+    files: ["test/api/decided-review-exports.test.ts"],
   },
   {
     id: "A05",
