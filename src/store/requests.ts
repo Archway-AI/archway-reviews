@@ -1281,6 +1281,23 @@ export async function hasRecentSentRequest(
   return (rowCount ?? 0) > 0;
 }
 
+/** A signed-link review can cover any product on this order, including one beyond the invitation cap. */
+export async function hasOrderReviewForInvitation(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  productIds: readonly string[],
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+       and product_id is not null
+       and (verification_method='signed_link' or product_id = any($3::text[]))
+     limit 1`,
+    [tenantId, orderId, productIds],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 export async function hasExistingReviewForProducts(
   db: Pick<Db, "query">,
   tenantId: string,

@@ -35,8 +35,8 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   findRequestByOrderStep,
-  findReviewsByOrderAndProducts,
   hasExistingReviewForProducts,
+  hasOrderReviewForInvitation,
   readRequestOrder,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
@@ -197,7 +197,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         order.emailHmac,
         order.customerId,
         productIds,
-      )) || (await findReviewsByOrderAndProducts(db, tenantId, orderId, productIds)).size > 0;
+      )) || (await hasOrderReviewForInvitation(db, tenantId, orderId, productIds));
     const decision = decideSmsEligibility({
       step,
       tenantInstalled: lifecycle === "active",

@@ -80,11 +80,14 @@ export function invitationDispatch(
             return { reason: "unsubscribe" } as const;
           }
           // Eligibility can be replayed. Recheck after lock waits and the sender claim.
-          // Onsite reviews leave the request state alone. Match the rendered products
-          // against the customer or the current address across retained key versions.
+          // A signed link can collect a review for this order outside the invitation
+          // cap. For other orders only match the buyer and the rendered products.
           const reviewed = await db.query(
             `select 1 from request where tenant_id=$1 and order_id=$2
                 and step='first' and state='submitted'
+             union all
+             select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+                and verification_method='signed_link' and product_id is not null
              union all
              select 1 from review where tenant_id=$1 and state <> 'erased'
                 and product_id = any($3::text[])

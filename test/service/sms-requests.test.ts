@@ -5,6 +5,7 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
 import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
 import { extractOrderCreatedInput } from "../../src/service/order-webhook-payload.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
@@ -231,6 +232,34 @@ describe("SMS review requests", () => {
     await requests.processDueJobs("w");
     expect(sentTo(tenantId)).toHaveLength(1);
     expect(await phoneCipher(tenantId, "o-rev")).toBeNull();
+  });
+
+  it("withholds a reminder after a signed review outside the invitation product cap", async () => {
+    const tenantId = await tenantWith(smsPolicy({ maxProductsPerRequest: 1 }));
+    const orderId = "o-cap";
+    await order(tenantId, orderId, {
+      items: [
+        { lineItemId: "1", productId: "mug", title: "Mug", imageUrl: null },
+        { lineItemId: "2", productId: "cup", title: "Cup", imageUrl: null },
+      ],
+    });
+    await requests.handleFulfillmentDelivered(tenantId, orderId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    const messages = sentTo(tenantId);
+    expect(messages).toHaveLength(1);
+    const token = /\/v1\/collect\/(\S+)/.exec(messages[0]!.body)![1]!;
+    const collection = createCollectionService({
+      pool: w.pool,
+      keyring,
+      clock: w.clock,
+      core: w.core,
+    });
+    await collection.submitByToken(token, { productId: "cup", body: "I use it daily.", rating: 5 });
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("reminder");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, orderId)).toBeNull();
   });
 
   it("never texts without explicit SMS consent, even under existing_customer_optout", async () => {

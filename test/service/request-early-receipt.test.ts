@@ -39,6 +39,7 @@ it.each([
           enabled: true,
           delayDays: 0,
           reminders: 2,
+          maxProductsPerRequest: 1,
           reminderDelayDays: 3,
           consentMode: "subscribed_only",
           senderName: "Example Shop",
@@ -79,7 +80,10 @@ it.each([
         email: "buyer@example.com",
         hasMarketingConsent: true,
         isTestOrder: false,
-        items: [{ lineItemId: "one", productId: "boots", title: "Boots", imageUrl: null }],
+        items: [
+          { lineItemId: "one", productId: "socks", title: "Socks", imageUrl: null },
+          { lineItemId: "two", productId: "boots", title: "Boots", imageUrl: null },
+        ],
       });
       await requests.handleFulfillmentDelivered(id, orderId);
       if (at !== "claim") {
