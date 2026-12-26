@@ -91,6 +91,11 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     if (this.hidden) return;
     const shape = starShape(this);
     const actions = cardActions(api, () => reviews, config, shape);
+    const slide = t("carousel_slide", "slide");
+    const position = t("carousel_position", "{index} of {total}").replaceAll(
+      "{total}",
+      String(reviews.length),
+    );
     this.#slides = reviews.map((review, i) =>
       h(
         "div",
@@ -98,8 +103,8 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           class: "ar-slide",
           part: "slide",
           role: "group",
-          "aria-roledescription": "slide",
-          "aria-label": `${i + 1} of ${reviews.length}`,
+          "aria-roledescription": slide,
+          "aria-label": position.replaceAll("{index}", String(i + 1)),
         },
         reviewCard(review, {
           showVerified: config.showVerifiedBadge,
@@ -124,8 +129,8 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
         },
         icon(ICONS.chevronLeft, 20, step > 0 !== rtl ? "ar-flip" : ""),
       );
-    this.#prev = button("prev", "Previous reviews", -1);
-    this.#next = button("next", "Next reviews", 1);
+    this.#prev = button("prev", t("carousel_previous", "Previous reviews"), -1);
+    this.#next = button("next", t("carousel_next", "Next reviews"), 1);
     this.#track = h(
       "div",
       { class: "ar-track", part: "track", onScroll: () => this.#sync() },
@@ -140,8 +145,8 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           class: "ar-car",
           part: "carousel",
           role: "region",
-          "aria-roledescription": "carousel",
-          "aria-label": heading || "Customer reviews",
+          "aria-roledescription": t("carousel_role", "carousel"),
+          "aria-label": heading || t("carousel_label", "Customer reviews"),
           onKeydown: (event: Event) => {
             const key = (event as KeyboardEvent).key;
             if (key !== "ArrowLeft" && key !== "ArrowRight") return;
