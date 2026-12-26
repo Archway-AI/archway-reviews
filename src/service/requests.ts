@@ -521,10 +521,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
-      // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
+      // Strict global lock DAG (FINAL20-P1-01):
+      // Level 0:   tenant (FOR SHARE)
+      // Level 0.5: tenant_redaction_gate (SHARED)
+      // Level 2:   review_request_order (FOR UPDATE — acquired BEFORE reading order identity and
+      //            retained through request insertion so a concurrent `recordOrderCreated`
+      //            different-customer replacement can never race between read and insert)
+      // Level 3:   request (INSERT / UPDATE)
       if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
       await lockTenantRedactionGateShared(db, tenantId);
-      const order = await readRequestOrder(db, tenantId, orderId);
+      const order = await readRequestOrder(db, tenantId, orderId, "update");
       if (!order) return null;
 
       await markOrderTimestamp(
@@ -609,15 +615,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const entitlements =
         step === "first" && getEntitlements ? await getEntitlements(tenantId) : undefined;
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
+        // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+        // Level 2 (review_request_order FOR SHARE) -> Level 3 (request).
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
+        const order = await readRequestOrder(db, tenantId, orderId, "share");
+        if (!order) return { action: "skip" as const };
         const req = await findRequestById(db, tenantId, requestId);
         if (!req || (req.state !== "scheduled" && req.state !== "waiting_for_trigger")) {
           return { action: "skip" as const };
         }
-        const order = await readRequestOrder(db, tenantId, orderId);
-        if (!order) return { action: "skip" as const };
 
         const failWith = async (reason: RequestExitReason) => {
           const next = requestTransition(req.state, "eligibility_failed");
@@ -743,11 +750,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
+          // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+          // Level 2 (review_request_order FOR SHARE) -> Level 3 (request read).
           if ((await lockTenantLifecycle(db, tenantId)) !== "active") return "paused" as const;
           await lockTenantRedactionGateShared(db, tenantId);
+          const order = await readRequestOrder(db, tenantId, orderId, "share");
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          const order = await readRequestOrder(db, tenantId, orderId);
           // A delayed order update can restore stale consent after a customer-keyed opt-out.
           if (order && (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))) {
             if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
@@ -929,10 +937,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
+        // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+        // Level 2 (review_request_order FOR SHARE) -> Level 3 (request update + reminder insert).
+        // Serializes against concurrent `recordOrderCreated` replacement so a reminder row can
+        // never be inserted with a replaced customer's stale `email_hmac`.
         const state = await lockTenantState(db, tenantId);
         if (!state || state === "redacting") return null;
         await lockTenantRedactionGateShared(db, tenantId);
+        const order = await readRequestOrder(db, tenantId, orderId, "share");
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
@@ -966,7 +978,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const nextStep = nextRequestStep(step, policy.reminders);
         const remStart = requestTransition("none", "create_reminder");
-        if (state === "active" && nextStep && remStart.ok) {
+        const orderStillMatchesRequest =
+          order !== undefined &&
+          order.revokedAt === null &&
+          order.cancelledAt === null &&
+          req.emailHmac !== null &&
+          (order.emailHmac === req.emailHmac || order.retainedEmailHmacs.includes(req.emailHmac));
+        if (state === "active" && nextStep && remStart.ok && orderStillMatchesRequest) {
           const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
           const remRow = await insertRequestRow(db, {
             tenantId,

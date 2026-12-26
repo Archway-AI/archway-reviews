@@ -356,8 +356,9 @@ export async function readRequestOrder(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  lock?: "share",
+  lock?: "share" | "update",
 ): Promise<ReviewRequestOrderRow | undefined> {
+  const lockClause = lock === "update" ? " for update" : lock === "share" ? " for share" : "";
   const { rows } = await db.query<ReviewRequestOrderRow>(
     `select
        tenant_id as "tenantId",
@@ -380,7 +381,7 @@ export async function readRequestOrder(
        revoked_at as "revokedAt",
        items
      from review_request_order
-     where tenant_id = $1 and order_id = $2${lock ? " for share" : ""}`,
+     where tenant_id = $1 and order_id = $2${lockClause}`,
     [tenantId, orderId],
   );
   return rows[0];

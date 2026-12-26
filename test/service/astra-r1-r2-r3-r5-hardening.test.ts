@@ -10930,6 +10930,348 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         expect(reviewCount.rows[0]!.n).toBe(0);
       },
     );
+
+    it.each([
+      "fulfilled_fulfillFirst_overlapA2_k1",
+      "fulfilled_replaceFirst_overlapA2_k2Rotated",
+      "delivered_fulfillFirst_overlapA2_k2Rotated",
+      "delivered_replaceFirst_overlapA2_k1",
+      "fulfilled_fulfillFirst_directDiffEmail_k2Rotated",
+      "delivered_replaceFirst_directDiffEmail_k1",
+    ] as const)(
+      "FINAL20-P1-01 (%s): live 2-session PG18 contention between fulfillment/delivery scheduling and order ownership replacement serializes via FOR UPDATE with zero deadlocks and zero stale A hashes on B's order (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final20-01-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(520_000 + Math.floor(Math.random() * 380_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const k1Bytes = new Uint8Array(32).fill(123);
+        const k2Bytes = new Uint8Array(32).fill(124);
+        const keyringK1 = derivedKeyring({ k1: k1Bytes }, "k1");
+        const keyringK1K2 = derivedKeyring({ k1: k1Bytes, k2: k2Bytes }, "k2");
+
+        const isDelivered = mode.startsWith("delivered_");
+        const isFulfillFirst = mode.includes("_fulfillFirst_");
+        const isOverlapA2 = mode.includes("_overlapA2_");
+        const isRotated = mode.endsWith("_k2Rotated");
+
+        const customerAId = "92001";
+        const customerBId = "92002";
+        const emailA1 = `f20-a1-${modeSlug}@example.com`;
+        const emailA2 = `f20-a2-${modeSlug}@example.com`;
+        const emailBDirect = `f20-b-${modeSlug}@example.com`;
+        const bEmail = isOverlapA2 ? emailA2 : emailBDirect;
+
+        const hashA1K1 = emailHmac(keyringK1, tenantId!, emailA1, "k1").hmac;
+        const hashA1K2 = emailHmac(keyringK1K2, tenantId!, emailA1, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const setupSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: setupCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed A's order at a1 (NO request yet), A's independent email-only review, and A's sampling row.
+        const { reviewId: reviewA1Id } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA1 },
+          content: { title: "A1 review", body: "Must survive B's deletion.", rating: 5 },
+        });
+        const camp = await setupSampling.transition(
+          tenantId!,
+          (
+            await setupSampling.createCampaign(tenantId!, {
+              name: `FINAL20-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await setupSampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA1, productId: "prod-r1" },
+        ]);
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-f20",
+          customerId: customerAId,
+          email: emailA1,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        const activeKeyring = isRotated ? keyringK1K2 : keyringK1;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeCro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const activeQa = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // Wrap Session 1's pool to pause right AFTER acquiring FOR UPDATE on `review_request_order`.
+        let signalLockHeld!: () => void;
+        const lockHeld = new Promise<void>((resolve) => {
+          signalLockHeld = resolve;
+        });
+        let releaseSession1!: () => void;
+        const canContinue = new Promise<void>((resolve) => {
+          releaseSession1 = resolve;
+        });
+        let pausedOnce = false;
+        const pausingPool = new Proxy(appPool, {
+          get(target, prop, receiver) {
+            if (prop === "connect") {
+              return async () => {
+                const client = await target.connect();
+                const origQuery = client.query.bind(client);
+                const patchedQuery = (async (...args: unknown[]) => {
+                  const res = await (origQuery as (...a: unknown[]) => Promise<unknown>)(...args);
+                  const sql =
+                    typeof args[0] === "string"
+                      ? args[0]
+                      : typeof (args[0] as { text?: unknown } | undefined)?.text === "string"
+                        ? ((args[0] as { text: string }).text as string)
+                        : "";
+                  if (
+                    !pausedOnce &&
+                    /from\s+review_request_order/i.test(sql) &&
+                    /for\s+update/i.test(sql)
+                  ) {
+                    pausedOnce = true;
+                    signalLockHeld();
+                    await canContinue;
+                  }
+                  return res;
+                }) as typeof client.query;
+                return new Proxy(client, {
+                  get(cTarget, cProp, cReceiver) {
+                    if (cProp === "query") return patchedQuery;
+                    const value = Reflect.get(cTarget, cProp, cReceiver);
+                    return typeof value === "function" ? value.bind(cTarget) : value;
+                  },
+                });
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+
+        const session1Requests = createRequestService({
+          pool: pausingPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const session2Requests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        if (isOverlapA2) {
+          // For `replaceFirst`, advance A to a2 first so the paused replace is directly A(a2) -> B(a2);
+          // for `fulfillFirst`, leave A at a1 when fulfillment acquires FOR UPDATE so Session 2 must
+          // wait before performing a1->a2 and A->B!
+          if (!isFulfillFirst) {
+            await session2Requests.recordOrderCreated(tenantId!, {
+              orderId: "oa-f20",
+              customerId: customerAId,
+              email: emailA2,
+              displayName: "Customer A",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+            });
+          }
+        }
+
+        const runSchedule = (svc: ReturnType<typeof createRequestService>) =>
+          isDelivered
+            ? svc.handleFulfillmentDelivered(tenantId!, "oa-f20")
+            : svc.handleOrderFulfilled(tenantId!, "oa-f20");
+        const runReplace = async (svc: ReturnType<typeof createRequestService>) => {
+          if (isOverlapA2 && isFulfillFirst) {
+            await svc.recordOrderCreated(tenantId!, {
+              orderId: "oa-f20",
+              customerId: customerAId,
+              email: emailA2,
+              displayName: "Customer A",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+            });
+          }
+          await svc.recordOrderCreated(tenantId!, {
+            orderId: "oa-f20",
+            customerId: customerBId,
+            email: bEmail,
+            displayName: "Customer B",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+          });
+        };
+
+        // 2. Launch Session 1 (pauses holding FOR UPDATE on `review_request_order`), then launch
+        // Session 2 on a second live PG18 backend and prove Session 2 genuinely blocks on the lock!
+        const session1Promise = isFulfillFirst
+          ? runSchedule(session1Requests)
+          : runReplace(session1Requests);
+        await lockHeld;
+
+        let session2Settled = false;
+        const session2Promise = (
+          isFulfillFirst ? runReplace(session2Requests) : runSchedule(session2Requests)
+        ).finally(() => {
+          session2Settled = true;
+        });
+
+        let waitedOnRowLock = false;
+        for (let attempt = 0; attempt < 150; attempt++) {
+          const { rows } = await w.pool.query<{ n: number }>(
+            `select count(*)::int as n from pg_stat_activity
+             where datname = current_database()
+               and wait_event_type = 'Lock'
+               and pid <> pg_backend_pid()`,
+          );
+          if ((rows[0]?.n ?? 0) > 0) {
+            waitedOnRowLock = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        expect(waitedOnRowLock).toBe(true);
+        expect(session2Settled).toBe(false);
+
+        // 3. Release Session 1 -> both sessions complete cleanly with ZERO deadlocks!
+        releaseSession1();
+        await Promise.all([session1Promise, session2Promise]);
+
+        // 4. Verify ZERO stale `a1` hashes remain on `review_request_order` or `request` for `oa-f20`!
+        const preRedact = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const ord = await db.query<{
+            customerId: string | null;
+            emailHmac: string | null;
+            retained: string[];
+          }>(
+            `select customer_id as "customerId", email_hmac as "emailHmac",
+               retained_email_hmacs as retained
+             from review_request_order where tenant_id = $1 and order_id = 'oa-f20'`,
+            [tenantId],
+          );
+          const reqs = await db.query<{ emailHmac: string | null }>(
+            `select email_hmac as "emailHmac" from request
+             where tenant_id = $1 and order_id = 'oa-f20'`,
+            [tenantId],
+          );
+          return { ord: ord.rows[0], reqHmacs: reqs.rows.map((r) => r.emailHmac) };
+        });
+        expect(preRedact.ord?.customerId).toBe(customerBId);
+        expect(preRedact.ord?.retained).not.toContain(hashA1K1);
+        expect(preRedact.ord?.retained).not.toContain(hashA1K2);
+        expect(preRedact.reqHmacs).not.toContain(hashA1K1);
+        expect(preRedact.reqHmacs).not.toContain(hashA1K2);
+
+        // 5. Execute B's omitted-email redaction -> A's review, sampling row, and address MUST survive!
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          requests: session2Requests,
+          cro: activeCro,
+          qaAndAi: activeQa,
+          sampling: activeSampling,
+        });
+        const res = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerBId}`,
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(res.status).toBe(200);
+
+        const afterB = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const rev = await db.query<{ state: string; scrubbedAt: Date | null }>(
+            `select state, scrubbed_at as "scrubbedAt" from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewA1Id],
+          );
+          const rec = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2`,
+            [tenantId, camp.id],
+          );
+          const sups = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          return {
+            rev: rev.rows[0],
+            rec: rec.rows[0]!.n,
+            sups: sups.rows.map((r) => r.hmac),
+          };
+        });
+        expect(afterB.rev?.state).not.toBe("erased");
+        expect(afterB.rev?.scrubbedAt).toBeNull();
+        expect(afterB.rec).toBe(1);
+        expect(afterB.sups).not.toContain(hashA1K1);
+        expect(afterB.sups).not.toContain(hashA1K2);
+      },
+    );
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
