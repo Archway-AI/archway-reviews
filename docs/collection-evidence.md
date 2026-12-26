@@ -62,9 +62,49 @@ node scripts/verify-request-form.mjs
 REVIEWS_REQUEST_BENCH=1 pnpm exec vitest run --maxWorkers=1 --silent=false test/service/request-delivery-scale.test.ts
 ```
 
-The signed-link form waits up to 30 seconds for the status and JSON receipt. A missing or invalid receipt or server error leaves the draft and files visible, moves focus to the warning and blocks further submissions and uploads for that product on this page. Another product remains usable. Reloading loses this state. A GET cannot establish which revision was saved and another accepted POST can create a revision. A stalled upload also has a 30-second inactivity limit and a five-minute absolute limit. A timeout cannot prove that a write failed.
+## Recovering a lost submission response
 
-The browser check requires `agent-browser` (tested on 0.43.0). It starts an ephemeral loopback HTTP listener with the real collection handler, synthetic service responses and no customer account. It submits two different ratings, handles a delayed response and a failed attempt, then verifies the photo reached only the correct review ID. With accelerated timers, Spanish mobile and English desktop fixtures also stall headers or JSON, simulate a failure after acceptance and return an incomplete edit receipt. No attachment was uploaded for an uncertain review. Successful revision receipts on both viewports did allow an upload to the confirmed review. The complete run recorded 14 accepted synthetic requests and four uploads. Run with `--serve` for interactive inspection of the synthetic page. Press Enter to close the listener.
+On 26 December 2026, the regression at `f1f1b17` reproduced two failures on the implementation from `278f790`. Repeating a signed-link submission created another revision. Reloading the page after a lost response enabled the same product’s submit button.
+
+The hosted form now saves a random command UUID under a digest of the link and product in the current browser history entry before sending. If it cannot record the attempt it does not send. The marker contains no draft, file, rating, product ID or link. No local or session storage is used. The form waits up to 30 seconds for the status and complete JSON receipt. A missing, malformed or mismatched success response or server error leaves the draft and files visible, moves focus to the warning and locks that product. Validation refusals allow correction. Other products remain usable.
+
+Reloading this history entry keeps the affected product locked and discards the draft and files. **Check review status** makes a read-only request. A confirmed attempt goes to the receipt screen without uploading attachments or sending another review. A missing receipt may still be in flight, so the form stays locked and allows another explicit check. A confirmed receipt proves acceptance of that attempt, even if a later revision exists. It says nothing about moderation, publication or delivery of a reward.
+
+Opening the link in a new history entry or losing browser history does not restore a marker. Clients without a key retain the existing edit behavior. No check can distinguish a never-dispatched attempt from an unresolved write. An already-started media upload is a separate operation with a 30-second inactivity limit and a five-minute absolute limit. This flow does not resume uploads.
+
+### API and rollout
+
+1. Apply `0051_collection_command.sql` with the normal migration runner before serving the new API. The migration adds an empty table and indexes. It grants the existing `reviews_app` role select, insert and delete. The standard `scripts/grant-app-role.sql` also revokes updates on subsequent provisioning. Forced tenant row security and a composite foreign key keep the command and review in the same tenant. No historical review is backfilled.
+2. Route both the page and requests to compatible servers. Preserve `Idempotency-Key` in requests and successful responses. An old server cannot record a receipt. A client seeing an uncorrelated success will keep the item locked. Rolling application code back requires preserving the table and draining open forms. An old server cannot guarantee deduplication for a new client.
+3. `POST /v1/collect/:token/submit` accepts the UUID in that header. The review or revision, custom answers, receipt and any sent invitation’s transition to submitted commit together. A synthetic failure in that transition confirmed that no review or receipt survived the rollback. Subsequent edits preserve the first submission timestamp and cannot overwrite a complaint or bounce. A replay returns 409 before an additional revision can commit. Concurrent duplicates that both pass preflight can consume additional submission quota. A refusal after writing the receipt in the transaction rolls it back.
+4. `GET /v1/collect/:token/receipt?productId=…` requires the same header and returns only `{"confirmed":true}` or `{"confirmed":false}` for an eligible product. It checks current tenant lifecycle, recipient, signed invitation, product eligibility, exact link, selected line, unambiguous variant and review state. It uses the public IP budget in a separate scope, default 30 checks per minute. A revoked link or excluded product is unavailable. Erasure hides the receipt immediately and finalization removes it. A tenant purge removes all remaining receipts.
+
+### Browser and database evidence
+
+The 26 December follow-up passed 268 tests in the 19 files above plus `test/domain/form-answer-locales.test.ts` with one worker. Type checking, boundary checks and lint passed. Lint reported 113 warnings. The separate schema and grant checks passed 31 tests in `test/service/security-hardening.test.ts`, `test/store/security-audit-hardening.test.ts` and `test/store/release-migration-scale.test.ts`. The legacy 0041 upgrade regression also passed through migration 0051.
+
+The browser check requires `agent-browser` and Node 24. It starts an ephemeral loopback listener with the real collection handler and a synthetic service. Run `node scripts/verify-request-form.mjs --serve` to inspect the page and press Enter to stop the listener. The automated run exercised Spanish mobile light mode and English desktop dark mode, keyboard product switching, ratings, delayed responses, validation, stalled headers and bodies, stale and incomplete receipts, a server failure after acceptance, unavailable history, reload during a request and repeated checks. The verifier recorded 17 accepted synthetic submissions, 13 explicit checks and four uploads. A synthetic link expiry leaves the item locked with its localized explanation. A failed history cleanup after a successful upload leaves a stale marker. Checking that marker uploaded no second file and made no claim about the attachment or reward. The separate Archway UI audit passed desktop and mobile in both color schemes with zero horizontal overflow. Native-language review and live host validation remain open.
+
+Reproduce the PostgreSQL 18 receipt test and benchmark with
+
+```sh
+REVIEWS_RECEIPT_BENCH=1 pnpm exec vitest run --maxWorkers=1 --silent=false test/api/hosted-review-form.test.ts
+```
+
+The local test uses the application role and a single pooled connection. The first run measured the receipt service at `e031258`. The second measured `3cdce7b` after moving invitation attribution into the write transaction. Each row has one untimed query-count sample and 100 sequential service lookups on a three-line order. An absent receipt uses a new UUID each time. Timing excludes HTTP, rate limiting and assertions. The test runner shared the machine with other work. RSS is a process high-water mark. These samples establish a query budget, without measuring production concurrency, network round trips or lock contention.
+
+| Revision  | Tenant host | Present | PG client calls | p50 ms | p95 ms | p99 ms | Checks/s | Node CPU ms per 100 | Node peak RSS KiB |
+| --------- | ----------- | ------- | --------------: | -----: | -----: | -----: | -------: | ------------------: | ----------------: |
+| `e031258` | Shopify     | Yes     |               9 |   3.08 |   8.90 |  13.73 |   241.37 |              136.03 |            132272 |
+| `e031258` | Shopify     | No      |               9 |   2.77 |  10.63 |  17.55 |   255.53 |              113.67 |            136688 |
+| `e031258` | Commerce    | Yes     |               9 |   3.36 |  20.05 |  25.29 |   188.28 |              110.28 |            151248 |
+| `e031258` | Commerce    | No      |               9 |   3.92 |  15.38 |  36.47 |   169.06 |              112.57 |            160240 |
+| `3cdce7b` | Shopify     | Yes     |               9 |   3.64 |  13.00 |  18.14 |   187.24 |              134.75 |            134400 |
+| `3cdce7b` | Shopify     | No      |               9 |   3.92 |  25.78 |  54.28 |   127.96 |              137.82 |            143968 |
+| `3cdce7b` | Commerce    | Yes     |               9 |   2.14 |   8.88 |  89.63 |   195.30 |               96.11 |            154144 |
+| `3cdce7b` | Commerce    | No      |               9 |   3.95 |  19.72 |  50.75 |   139.41 |              133.75 |            168576 |
+
+The read path used nine database client calls in every case. The high variation at p99 needs an isolated, repeated load test before setting any latency target.
 
 ## Request benchmark
 
