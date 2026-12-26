@@ -136,6 +136,49 @@ it("rejects an unsupported comparison from an older server without dropping a su
   expect((await client.getFitEvidence("boots")).narrowShareChangePoints).toBe(0);
 });
 
+it.each(["en", "es"] as const)(
+  "rechecks the %s trend and recurrence against the returned counts",
+  async (language) => {
+    const report = await productEvidence();
+    const noNarrow = { matched: 3, mentions: { narrow: 0, standard: 3, wide: 0 } };
+    const stable = {
+      ...report,
+      language,
+      current: { ...report.current, ...noNarrow },
+      previous: { ...report.previous, ...noNarrow },
+      status: "mentions",
+      recurringVariants: [],
+      recurringNarrowFit: false,
+    };
+    const read = vi.fn(async () => Response.json(stable));
+    const client = createReviewsAdminClient({
+      baseUrl: "https://admin.example.com",
+      fetchImpl: read,
+    });
+    const get = () => client.getFitEvidence("boots", undefined, language);
+    for (const invalid of [
+      { ...stable, recurringNarrowFit: true },
+      { ...stable, narrowShareChangePoints: 10 },
+      { ...stable, current: { ...stable.current, matched: 4 } },
+      { ...stable, previous: { ...stable.previous, matched: 2 } },
+      { ...stable, status: "mixed" },
+    ]) {
+      read.mockResolvedValueOnce(Response.json(invalid));
+      await expect(get()).rejects.toMatchObject({ code: "invalid_response" });
+    }
+    expect(await get()).toEqual(stable);
+    read.mockResolvedValueOnce(
+      Response.json({
+        ...stable,
+        current: { ...report.current, sampled: 11 },
+        status: "mixed",
+        narrowShareChangePoints: 27.3,
+      }),
+    );
+    expect((await get()).narrowShareChangePoints).toBe(27.3);
+  },
+);
+
 it("requires the requested language and preserves the encoded variant when reading Spanish", async () => {
   const product = await productEvidence();
   const spanish = { ...product, language: "es" as const };

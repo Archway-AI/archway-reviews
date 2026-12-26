@@ -10,7 +10,11 @@ import type {
 import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import { isSafeKey } from "../../../src/domain/safe-key.ts";
-import { hasNarrowSample, supportsFitComparison } from "../../../src/domain/fit-thresholds.ts";
+import {
+  compareFitCounts,
+  FIT_LIMIT,
+  hasNarrowSample,
+} from "../../../src/domain/fit-thresholds.ts";
 import type {
   FitEvidence,
   FitLanguage,
@@ -2305,22 +2309,31 @@ function isFitEvidence(value: unknown, language: FitLanguage): boolean {
   if (!isFitEvidenceShape(value)) return false;
   const report = value as MerchantFitEvidence;
   if (report.language !== language) return false;
+  for (const { matched, mentions, sampled, truncated } of [report.current, report.previous]) {
+    // One review can contribute to multiple directions, at most once per direction.
+    if (
+      sampled > FIT_LIMIT ||
+      (truncated && sampled !== FIT_LIMIT) ||
+      matched > sampled ||
+      Math.max(mentions.narrow, mentions.standard, mentions.wide) > matched ||
+      matched > mentions.narrow + mentions.standard + mentions.wide
+    )
+      return false;
+  }
+  const expected = compareFitCounts(report.current, report.previous);
   if (
-    (report.narrowShareChangePoints !== null || report.recurringNarrowFit) &&
-    (!supportsFitComparison(report.current) || !supportsFitComparison(report.previous))
+    report.status !== expected.status ||
+    report.fallback !== expected.fallback ||
+    report.narrowShareChangePoints !== expected.narrowShareChangePoints ||
+    report.recurringNarrowFit !== expected.recurringNarrowFit
   )
     return false;
   const rows = report.recurringVariants;
   if (!rows?.length) return true;
-  if (
-    !report.recurringNarrowFit ||
-    report.status === "insufficient" ||
-    new Set(rows.map((row) => row.variantId)).size !== rows.length
-  )
+  if (!report.recurringNarrowFit || new Set(rows.map((row) => row.variantId)).size !== rows.length)
     return false;
   for (const period of ["current", "previous"] as const) {
     const totals = report[period];
-    if (totals.truncated) return false;
     let available = totals.sampled,
       narrow = totals.mentions.narrow;
     for (const row of rows) {

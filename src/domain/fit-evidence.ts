@@ -1,12 +1,7 @@
 import { spanishFitExcerpts } from "./fit-spanish.ts";
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 import { isSafeKey } from "./safe-key.ts";
-import {
-  FIT_LIMIT,
-  FIT_MIN_MATCHES,
-  hasNarrowSample,
-  supportsFitComparison,
-} from "./fit-thresholds.ts";
+import { FIT_LIMIT, compareFitCounts, hasNarrowSample } from "./fit-thresholds.ts";
 
 export { FIT_LIMIT };
 export const FIT_PERIOD = 28 * 86400000;
@@ -162,29 +157,12 @@ export function compareFit(
   previous: ReturnType<typeof fitWindow>,
   language: FitLanguage = "en",
 ) {
-  const insufficient = current.matched < FIT_MIN_MATCHES;
-  const mixed =
-    current.mentions.narrow > 0 && current.mentions.standard + current.mentions.wide > 0;
-  const comparable = supportsFitComparison(current) && supportsFitComparison(previous);
-  const difference = comparable
-    ? current.mentions.narrow / current.sampled - previous.mentions.narrow / previous.sampled
-    : null;
   return {
     topic: "width" as const,
     language,
     current,
     previous,
-    status: insufficient
-      ? ("insufficient" as const)
-      : mixed
-        ? ("mixed" as const)
-        : ("mentions" as const),
-    narrowShareChangePoints: difference === null ? null : Math.round(difference * 1000) / 10,
-    recurringNarrowFit:
-      comparable &&
-      hasNarrowSample(current.sampled, current.mentions.narrow) &&
-      hasNarrowSample(previous.sampled, previous.mentions.narrow),
-    fallback: insufficient ? ("read_reviews" as const) : null,
+    ...compareFitCounts(current, previous),
   };
 }
 
