@@ -22,7 +22,13 @@ Check the number of tests run. An external database URL disables the large
 cases. Each completed large case logs aggregate counts, elapsed time through
 reconciliation and the duration of a subsequent change and erasure check.
 Times include the local client and database, and exclude fixture setup and
-teardown.
+teardown. For the large case, the disposable database owner runs `ANALYZE` after all
+part replays and before the independent check. A cold plan for the check ran for more
+than two minutes. Planning again on the same database after automatic statistics
+collection gave a 160 ms execution. The original plan was not captured. The log
+reports import including previews and replays, statistics, and reconciliation with
+the ratings snapshot separately. This test measures an analyzed store during
+verification. It supplies no bound for a cold database.
 
 ## Expected counts per host
 

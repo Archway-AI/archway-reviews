@@ -138,6 +138,15 @@ async function rehearse(host: "shopify" | "commerce", source: typeof small) {
     }
     expect(replayed).toBe(distinct + overlap);
 
+    const importedMs = Math.round(performance.now() - began);
+    // A new database can finish all 52 parts before the first statistics refresh.
+    // Only the test owner gathers statistics. Reconciliation still runs as reviews_app.
+    if (source === large) {
+      await w.pool.query(
+        "analyze review, review_revision, review_external_ref, import_batch, decision",
+      );
+    }
+    const statisticsMs = Math.round(performance.now() - began) - importedMs;
     // Link by source ID before testing dependent fields so coincident ratings
     // or swapped dates cannot hide a lost identity. Count unlinked reviews too.
     // Each review keeps the original instant. A held revision starts its
@@ -264,6 +273,9 @@ async function rehearse(host: "shopify" | "commerce", source: typeof small) {
           batches,
           overlap,
           replayed,
+          importedMs,
+          statisticsMs,
+          reconciliationMs: baselineMs - importedMs - statisticsMs,
           baselineMs,
           deltaMs: Math.round(performance.now() - began) - baselineMs,
         }),
