@@ -153,6 +153,10 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
               tenantId,
               orderId,
               requestId: deterministicOrderRequestUuid(tenantId, orderId),
+              boundIdentity: {
+                customerId: order.customerId,
+                emailHmac: order.emailHmac,
+              },
             },
             nowSec,
           );

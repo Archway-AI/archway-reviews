@@ -1,7 +1,9 @@
+import type { CollectionLinkIdentityBinding } from "../domain/collection-link.ts";
 import { emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { RequestExitReason, RequestState, RequestStep } from "../domain/request.ts";
+import { isUuid } from "../domain/uuid.ts";
 import type { Db } from "./db.ts";
 import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
@@ -18,6 +20,7 @@ export interface ReviewRequestOrderRow {
   readonly customerId: string | null;
   readonly emailHmac: string | null;
   readonly emailKeyId: string | null;
+  readonly retainedEmailHmacs: readonly string[];
   readonly recipientEmailEnc: string | null;
   readonly recipientEmailEncKeyId: string | null;
   readonly authorDisplayName: string | null;
@@ -131,7 +134,7 @@ export async function lockExistingRequestOrderForUpsert(
  * consent and clears it otherwise, so a phone the SMS flow or a withdrawal cleared never returns.
  */
 export type OrderIdentityUpdateMode =
-  "merge" | "preserve_identity" | "preserve_and_revoke" | "replace";
+  "merge" | "preserve_identity" | "preserve_and_revoke" | "update_same_customer_email" | "replace";
 
 export async function upsertRequestOrder(
   db: Pick<Db, "query">,
@@ -167,8 +170,13 @@ export async function upsertRequestOrder(
      *   identity & consent columns strictly untouched without revoking the order.
      * - `"preserve_and_revoke"`: erasure-locked or open-job conflict — keep all existing identity
      *   columns strictly untouched, fail closed on consent, and set `revoked_at`.
-     * - `"replace"`: non-preserved explicit identity conflict (neither side locked/redacting) —
-     *   atomically replace all identity columns with `EXCLUDED.*` (zero cross-identity `COALESCE`).
+     * - `"update_same_customer_email"`: confirmed same-customer email change (`sameCustomerId &&
+     *   emailsDiffer`, neither side locked/redacting, `FINAL18-P1-01`) — switch primary email and
+     *   ciphertext to the customer's new address while UNIONing `retained_email_hmacs` so prior
+     *   email erasure linkage is preserved and keeping SMS withdrawal monotonic.
+     * - `"replace"`: non-preserved different-customer explicit identity conflict (neither side
+     *   locked/redacting) — atomically replace all identity columns with `EXCLUDED.*` (zero
+     *   cross-identity `COALESCE`).
      */
     readonly identityUpdateMode?: OrderIdentityUpdateMode;
   },
@@ -237,21 +245,23 @@ export async function upsertRequestOrder(
        email_hmac = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.email_hmac
-         when $16 = 'replace'
+         when $16 in ('replace', 'update_same_customer_email')
            then excluded.email_hmac
          else coalesce(excluded.email_hmac, review_request_order.email_hmac)
        end,
        email_key_id = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.email_key_id
-         when $16 = 'replace'
+         when $16 in ('replace', 'update_same_customer_email')
            then excluded.email_key_id
          when excluded.email_hmac is not null then excluded.email_key_id
          else review_request_order.email_key_id
        end,
-       -- FINAL12-P1-01 / FINAL16-P1-01: on same-email overlap, UNION retained_email_hmacs so
-       -- retired-key hashes are never dropped; on replace with a different or null email, replace
-       -- cleanly with excluded.retained_email_hmacs so unrelated identities never mix.
+       -- FINAL12-P1-01 / FINAL16-P1-01 / FINAL18-P1-01: on same-email overlap OR confirmed
+       -- same-customer email change (update_same_customer_email), UNION retained_email_hmacs
+       -- so prior-email & retired-key erasure linkage is never dropped; on different-customer
+       -- replace, replace cleanly with excluded.retained_email_hmacs so unrelated identities
+       -- never mix.
        retained_email_hmacs = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.retained_email_hmacs
@@ -259,7 +269,8 @@ export async function upsertRequestOrder(
            then excluded.retained_email_hmacs
          when excluded.email_hmac is null
            then review_request_order.retained_email_hmacs
-         when review_request_order.email_hmac = excluded.email_hmac
+         when $16 = 'update_same_customer_email'
+           or review_request_order.email_hmac = excluded.email_hmac
            or review_request_order.email_hmac = any(excluded.retained_email_hmacs)
            or excluded.email_hmac = any(review_request_order.retained_email_hmacs)
            or review_request_order.retained_email_hmacs && excluded.retained_email_hmacs
@@ -283,7 +294,7 @@ export async function upsertRequestOrder(
        recipient_email_enc = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.recipient_email_enc
-         when $16 = 'replace'
+         when $16 in ('replace', 'update_same_customer_email')
            then excluded.recipient_email_enc
          when excluded.email_hmac is not null then excluded.recipient_email_enc
          else review_request_order.recipient_email_enc
@@ -291,7 +302,7 @@ export async function upsertRequestOrder(
        recipient_email_enc_key_id = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.recipient_email_enc_key_id
-         when $16 = 'replace'
+         when $16 in ('replace', 'update_same_customer_email')
            then excluded.recipient_email_enc_key_id
          when excluded.email_hmac is not null then excluded.recipient_email_enc_key_id
          else review_request_order.recipient_email_enc_key_id
@@ -352,6 +363,7 @@ export async function readRequestOrder(
        customer_id as "customerId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
        author_display_name as "authorDisplayName",
@@ -370,6 +382,63 @@ export async function readRequestOrder(
     [tenantId, orderId],
   );
   return rows[0];
+}
+
+function orderHasEmailHmac(order: ReviewRequestOrderRow, hmac: string): boolean {
+  return order.emailHmac === hmac || order.retainedEmailHmacs.includes(hmac);
+}
+
+/**
+ * Loads the live order for a verified collection-link token and enforces that previously issued
+ * collection authority has not been invalidated by order ownership replacement (`FINAL18-P1-02`):
+ * 1. If the signed token carries a cryptographic `boundIdentity` (`customerId` / `emailHmac` at
+ *    mint time), the live order must still belong to that customer and/or retain that email HMAC.
+ * 2. If a persisted `request` row exists for `claims.requestId`, it must belong to `claims.orderId`,
+ *    must not have been invalidated (`not_requested` + `suppressed`, or `sent`/`submitted` with
+ *    detached `email_hmac = null`), and any stored `request.email_hmac` must still belong to the
+ *    live order (`order.email_hmac` or `order.retained_email_hmacs`).
+ */
+export async function readAuthorizedOrderForToken(
+  db: Pick<Db, "query">,
+  claims: {
+    readonly tenantId: string;
+    readonly requestId: string;
+    readonly orderId: string;
+    readonly boundIdentity?: CollectionLinkIdentityBinding;
+  },
+  lock?: "share",
+): Promise<ReviewRequestOrderRow> {
+  const order = await readRequestOrder(db, claims.tenantId, claims.orderId, lock);
+  if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
+    throw new ReviewError("not_found");
+  }
+  if (claims.boundIdentity) {
+    const { customerId, emailHmac } = claims.boundIdentity;
+    if (customerId !== null && order.customerId !== customerId) {
+      throw new ReviewError("not_found");
+    }
+    if (emailHmac !== null && !orderHasEmailHmac(order, emailHmac)) {
+      throw new ReviewError("not_found");
+    }
+  }
+  if (isUuid(claims.requestId)) {
+    const req = await findRequestById(db, claims.tenantId, claims.requestId);
+    if (req) {
+      if (req.orderId !== claims.orderId) {
+        throw new ReviewError("not_found");
+      }
+      if (req.state === "not_requested" && req.exitReason === "suppressed") {
+        throw new ReviewError("not_found");
+      }
+      if ((req.state === "sent" || req.state === "submitted") && req.emailHmac === null) {
+        throw new ReviewError("not_found");
+      }
+      if (req.emailHmac !== null && !orderHasEmailHmac(order, req.emailHmac)) {
+        throw new ReviewError("not_found");
+      }
+    }
+  }
+  return order;
 }
 
 export async function markOrderTimestamp(

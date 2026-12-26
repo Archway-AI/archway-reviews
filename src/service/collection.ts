@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { allowsCapability, requireCapability, type TenantEntitlements } from "../domain/billing.ts";
-import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
+import {
+  verifyCollectionLinkToken,
+  type CollectionLinkIdentityBinding,
+} from "../domain/collection-link.ts";
 import {
   isApplicable,
   parseAnswers,
@@ -45,10 +48,9 @@ import {
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
   markRequestEngagement,
-  readRequestOrder,
+  readAuthorizedOrderForToken,
   updateRequestState,
   type OrderLineItemMeta,
-  type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { findActiveTenantByPublicKey, lockTenantLifecycle } from "../store/tenants.ts";
 import {
@@ -199,19 +201,6 @@ function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
-async function readLiveOrder(
-  db: Pick<Db, "query">,
-  tenantId: string,
-  orderId: string,
-  lock?: "share",
-): Promise<ReviewRequestOrderRow> {
-  const order = await readRequestOrder(db, tenantId, orderId, lock);
-  if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
-    throw new ReviewError("not_found");
-  }
-  return order;
-}
-
 /**
  * A signed link outlives the shop that issued it. Locks the tenant row first, as every writer
  * does, and answers `not_found` for an uninstalled or redacting shop, as for a revoked order.
@@ -233,6 +222,8 @@ function isSignedLinkDuplicate(error: unknown): boolean {
 interface MediaScope {
   readonly tenantId: string;
   readonly orderId: string | null;
+  readonly requestId?: string;
+  readonly boundIdentity?: CollectionLinkIdentityBinding;
 }
 
 async function assertMediaUploadAllowed(
@@ -243,7 +234,18 @@ async function assertMediaUploadAllowed(
   lock: boolean,
 ): Promise<void> {
   await lockActiveTenant(db, claims.tenantId);
-  if (claims.orderId !== null) await readLiveOrder(db, claims.tenantId, claims.orderId);
+  if (claims.orderId !== null) {
+    await readAuthorizedOrderForToken(
+      db,
+      {
+        tenantId: claims.tenantId,
+        requestId: claims.requestId ?? "",
+        orderId: claims.orderId,
+        ...(claims.boundIdentity ? { boundIdentity: claims.boundIdentity } : {}),
+      },
+      lock ? "share" : undefined,
+    );
+  }
   if (!isUuid(reviewId)) throw new ReviewError("not_found");
   const owner = await db.query<{ state: string }>(
     `select state from review where tenant_id = $1 and id = $2 and state <> 'erased'
@@ -494,7 +496,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const claims = verifyToken(token);
       await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await lockActiveTenant(db, claims.tenantId);
-        await readLiveOrder(db, claims.tenantId, claims.orderId);
+        await readAuthorizedOrderForToken(db, claims);
       });
       return { tenantId: claims.tenantId };
     },
@@ -503,8 +505,8 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
         await lockActiveTenant(db, claims.tenantId);
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
-        if (order.cancelledAt !== null || order.isTestOrder || !order.customerId?.trim()) {
+        const order = await readAuthorizedOrderForToken(db, claims);
+        if (!order.customerId?.trim()) {
           throw new ReviewError("not_found");
         }
         return {
@@ -517,11 +519,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async loadFormByToken(token) {
-      const { tenantId, orderId } = verifyToken(token);
+      const claims = verifyToken(token);
+      const { tenantId, orderId } = claims;
       const { order, policy, defaultLocale, program, reviewed, questions } =
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockActiveTenant(db, tenantId);
-          const live = await readLiveOrder(db, tenantId, orderId);
+          const live = await readAuthorizedOrderForToken(db, claims);
           const profile = (await activeProfileRevision(db, tenantId))?.profile;
           return {
             order: live,
@@ -586,7 +589,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
         );
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+        const order = await readAuthorizedOrderForToken(db, claims);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -630,7 +633,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         rating: input.rating,
       };
       const assertInTx = async (db: Db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        const order = await readAuthorizedOrderForToken(db, claims, "share");
         if (
           order.customerId !== context.order.customerId ||
           order.emailHmac !== context.order.emailHmac

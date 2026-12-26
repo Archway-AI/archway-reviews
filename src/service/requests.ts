@@ -481,8 +481,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     ...(deps.twilioSenderBindings ? { twilioSenderBindings: deps.twilioSenderBindings } : {}),
   });
 
-  const orderFirstRequestId = new Map<string, string>();
-  function cacheOrderFirstRequestId(key: string, value: string): void {
+  interface CachedOrderFirstRequest {
+    readonly requestId: string;
+    readonly customerId: string | null;
+    readonly emailHmac: string | null;
+  }
+  const orderFirstRequestId = new Map<string, CachedOrderFirstRequest>();
+  function cacheOrderFirstRequestId(key: string, value: CachedOrderFirstRequest): void {
     if (orderFirstRequestId.has(key)) orderFirstRequestId.delete(key);
     else if (orderFirstRequestId.size >= MAX_CACHED_ORDER_REQUESTS) {
       const oldest = orderFirstRequestId.keys().next().value;
@@ -550,7 +555,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           emailKeyId: order.emailKeyId,
         });
       }
-      cacheOrderFirstRequestId(`${tenantId}:${orderId}`, req.id);
+      cacheOrderFirstRequestId(`${tenantId}:${orderId}`, {
+        requestId: req.id,
+        customerId: order.customerId,
+        emailHmac: order.emailHmac,
+      });
 
       if (req.state === "scheduled" && req.scheduledAt !== null) {
         return { requestId: req.id, sendAt: req.scheduledAt, smsWanted };
@@ -811,7 +820,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const nowSec = Math.floor(now.getTime() / 1000);
         const linkToken = mintCollectionLinkToken(
           keyring,
-          { tenantId, requestId: firstRequestId, orderId },
+          {
+            tenantId,
+            requestId: firstRequestId,
+            orderId,
+            boundIdentity: {
+              customerId: order.customerId,
+              emailHmac: order.emailHmac,
+            },
+          },
           nowSec,
         );
         // The links carry the email's language, so the form and unsubscribe page match the email.
@@ -1681,23 +1698,32 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             preserveExistingEmail = true;
           }
         }
-        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02 / FINAL16-P1-01:
+        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02 / FINAL16-P1-01 /
+        // FINAL18-P1-01:
         // Classify the order-identity transition strictly so unrelated identities can NEVER be
-        // fused into a mixed row — even BEFORE any deletion job or suppression exists:
+        // fused into a mixed row while confirmed same-customer email updates preserve erasure
+        // linkage across the customer's prior and new email addresses:
         // - `preserve_and_revoke`: erasure lock or open deletion job applies to an unlinked/differing
         //   replay -> preserve existing identity untouched, fail closed on consent, and revoke.
         // - `preserve_identity`: disjoint partial replay (e.g. guest order + ID-only replay, or
-        //   ID-only order + email-only replay) with no active lock/job -> preserve existing identity
-        //   & consent untouched without revoking the benign order.
-        // - `replace`: non-preserved explicit conflict (customerIdsConflict || emailsDiffer) with
-        //   no active lock/job -> atomically replace all identity columns with EXCLUDED.* (zero
-        //   cross-identity COALESCE on half-conflict updates like `{A,A} + {null,B}` or `{B,null}`).
+        //   ID-only order + email-only replay) or order already holding a review by a different
+        //   author, with no active lock/job -> preserve existing identity & consent untouched.
+        // - `update_same_customer_email`: confirmed same-customer email change (`sameCustomerId &&
+        //   emailsDiffer`, neither side locked/redacting) -> update active email/ciphertext to the
+        //   new address, UNION `retained_email_hmacs` to preserve prior-address erasure linkage,
+        //   keep historical `request.email_hmac`, and keep SMS withdrawal monotonic.
+        // - `replace`: non-preserved different-customer explicit conflict (`!sameCustomerId &&
+        //   (customerIdsConflict || emailsDiffer)`) with no active lock/job -> atomically replace
+        //   all identity columns with EXCLUDED.*, cancel/detach historical `request` rows, and
+        //   invalidate previously issued collection links for this order.
         // - `merge`: positively linked update (same customerId or same email, zero conflict) or
         //   single-sided identity -> safely fill missing complementary fields and union retained hashes.
-        const isExplicitConflict = customerIdsConflict || emailsDiffer;
+        const isConfirmedSameCustomerEmailChange = sameCustomerId && emailsDiffer;
+        const isDifferentCustomerConflict =
+          !sameCustomerId && (customerIdsConflict || emailsDiffer);
         let existingOrderHasDifferentAuthorReview = false;
-        if (isExplicitConflict && !preserveExistingEmail && existing?.revokedAt === null) {
-          // If an un-erased review is already attached to this `order_id` for a different author,
+        if (isDifferentCustomerConflict && !preserveExistingEmail && existing?.revokedAt === null) {
+          // If an unscrubbed review is already attached to this `order_id` for a different author,
           // never reassign the order to the incoming identity (otherwise a later redaction of the
           // incoming identity would erase that review via `order_id` and absorb the original author's
           // email HMAC into the incoming customer's redaction job).
@@ -1722,27 +1748,40 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           existingOrderHasDifferentAuthorReview = reviewCheck.rows[0]?.exists === true;
         }
         const isDisjointPartialReplay =
-          (identitiesUnlinkedOrDiffer && !isExplicitConflict) ||
+          (identitiesUnlinkedOrDiffer &&
+            !isConfirmedSameCustomerEmailChange &&
+            !isDifferentCustomerConflict) ||
           existingOrderHasDifferentAuthorReview;
         const identityUpdateMode = preserveExistingEmail
           ? "preserve_and_revoke"
           : isDisjointPartialReplay
             ? "preserve_identity"
-            : isExplicitConflict
-              ? "replace"
-              : "merge";
+            : isConfirmedSameCustomerEmailChange
+              ? "update_same_customer_email"
+              : isDifferentCustomerConflict
+                ? "replace"
+                : "merge";
         const incomingIdentityRejected =
           existing !== undefined &&
           !incomingPositivelyLinked &&
           (existing.revokedAt !== null ||
             (identitiesUnlinkedOrDiffer && (preserveExistingEmail || isDisjointPartialReplay)));
+        const upsertRetainedHmacs =
+          identityUpdateMode === "update_same_customer_email"
+            ? [
+                ...new Set([
+                  ...incomingAllKeyedHmacs.map((entry) => entry.hmac),
+                  ...existingAllKeyedHmacs.map((entry) => entry.hmac),
+                ]),
+              ]
+            : incomingAllKeyedHmacs.map((entry) => entry.hmac);
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
           customerId: input.customerId ?? null,
           emailHmac: hashed?.hmac ?? null,
           emailKeyId: hashed?.keyId ?? null,
-          retainedEmailHmacs: incomingAllKeyedHmacs.map((entry) => entry.hmac),
+          retainedEmailHmacs: upsertRetainedHmacs,
           recipientEmailEnc: encrypted?.ciphertext ?? null,
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
@@ -1765,11 +1804,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             [tenantId, input.orderId],
           );
         } else if (identityUpdateMode === "replace" && existing?.revokedAt === null) {
-          // FINAL17-P1-01: when an explicit non-preserved replacement switches an order's identity,
-          // detach stale former-identity `email_hmac` from historical `request` rows on this
-          // `order_id` (and cancel any still-open unsent requests) at Level 3 so a subsequent
-          // redaction of the new order owner can NEVER absorb the replaced customer's HMAC via the
-          // reused `order_id`.
+          // FINAL17-P1-01 / FINAL18-P1-02: when an explicit non-preserved different-customer
+          // replacement switches an order's ownership, invalidate previously issued collection
+          // authority and detach stale former-identity `email_hmac` from historical `request`
+          // rows on this `order_id` (and cancel any still-open unsent requests) at Level 3 so:
+          // 1. A subsequent redaction of the new order owner can NEVER absorb the replaced
+          //    customer's HMAC via the reused `order_id`.
+          // 2. Any previously delivered collection link bound to those `request` rows is
+          //    durably invalidated (even if the order were later replayed back).
           const replacementHmacs = [...incomingHmacSet];
           await db.query(
             `update request
@@ -1779,7 +1821,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                  else state
                end,
                exit_reason = case
-                 when state in ('waiting_for_trigger', 'scheduled') then 'suppressed'::request_exit_reason
+                 when state in ('waiting_for_trigger', 'scheduled', 'not_requested') then 'suppressed'::request_exit_reason
                  else exit_reason
                end,
                scheduled_at = case
@@ -2869,11 +2911,19 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     },
 
     mintLinkForOrder(tenantId, orderId) {
-      const requestId = orderFirstRequestId.get(`${tenantId}:${orderId}`);
-      if (!requestId) return null;
+      const cached = orderFirstRequestId.get(`${tenantId}:${orderId}`);
+      if (!cached) return null;
       return mintCollectionLinkToken(
         keyring,
-        { tenantId, requestId, orderId },
+        {
+          tenantId,
+          requestId: cached.requestId,
+          orderId,
+          boundIdentity: {
+            customerId: cached.customerId,
+            emailHmac: cached.emailHmac,
+          },
+        },
         Math.floor(clock.now().getTime() / 1000),
       );
     },
