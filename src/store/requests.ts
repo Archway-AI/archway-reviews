@@ -427,7 +427,7 @@ export interface RedactionTargetRow {
   readonly orderId: string;
   readonly emailHmac: string | null;
   readonly emailKeyId: string | null;
-  readonly retainedEmailHmacs?: readonly string[];
+  readonly retainedEmailHmacs: readonly string[];
   readonly recipientEmailEnc: string | null;
   readonly recipientEmailEncKeyId: string | null;
 }
@@ -453,6 +453,7 @@ export async function revokeRequestOrdersForRedaction(
        order_id as "orderId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId"`,
     [tenantId, customerId, [...orderIds], now],

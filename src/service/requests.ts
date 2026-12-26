@@ -1555,7 +1555,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ),
         );
         const effectiveCustomerId = input.customerId ?? existing?.customerId ?? null;
-        const incomingMatchesExisting =
+        const sameCustomerId =
+          existing !== undefined &&
+          existing.customerId !== null &&
+          input.customerId != null &&
+          existing.customerId === input.customerId;
+        const sameEmail =
           existing !== undefined && [...incomingHmacSet].some((h) => existingHmacSet.has(h));
         const customerIdsConflict =
           existing !== undefined &&
@@ -1566,19 +1571,37 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           existing !== undefined &&
           existingHmacSet.size > 0 &&
           incomingHmacSet.size > 0 &&
-          !incomingMatchesExisting;
-        const identitiesDiffer = customerIdsConflict || emailsDiffer;
+          !sameEmail;
+        // FINAL15-P1-02: require positive identity linkage (`sameCustomerId || sameEmail` with no
+        // conflict) before treating an incoming update as linked to an existing order's identity.
+        // Incomplete/disjoint transitions (e.g. guest order `{customerId: null, email: A}` +
+        // customer-ID-only replay `{customerId: B, email: null}`, or customer-ID-only order +
+        // email-only replay) are treated as unlinked and protected whenever either side has an
+        // erasure lock or an open redaction job.
+        const incomingPositivelyLinked =
+          existing !== undefined &&
+          !customerIdsConflict &&
+          !emailsDiffer &&
+          (sameCustomerId || sameEmail);
+        const hasExistingIdentity =
+          existing !== undefined && (existing.customerId !== null || existingHmacSet.size > 0);
+        const hasIncomingIdentity = input.customerId != null || incomingHmacSet.size > 0;
+        const identitiesUnlinkedOrDiffer =
+          existing !== undefined &&
+          hasExistingIdentity &&
+          hasIncomingIdentity &&
+          !incomingPositivelyLinked;
 
         let existingLocked = false;
         let incomingLocked = false;
         let existingHasOpenJob = false;
         let incomingHasOpenJob = false;
         let preserveExistingEmail = false;
-        if (existing && existing.revokedAt === null && identitiesDiffer) {
-          // If either the existing order identity or the differing incoming identity carries an
-          // `erasure_locked` GDPR tombstone OR an active open `customer_redaction_job`, preserve
-          // ALL of the existing order's identity columns untouched and fail closed for delivery
-          // (FINAL4-P1-01 / FINAL12-P1-04 / FINAL13-P1-02 / FINAL14-P1-01).
+        if (existing && existing.revokedAt === null && identitiesUnlinkedOrDiffer) {
+          // If either the existing order identity or the differing/unlinked incoming identity
+          // carries an `erasure_locked` GDPR tombstone OR an active open `customer_redaction_job`,
+          // preserve ALL of the existing order's identity columns untouched and fail closed for
+          // delivery (FINAL4-P1-01 / FINAL12-P1-04 / FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-02).
           const existingHmacList = [...existingHmacSet];
           const incomingHmacList = [...incomingHmacSet];
           const locked = await db.query<{
@@ -1658,15 +1681,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             preserveExistingEmail = true;
           }
         }
-        // FINAL13-P1-02 / FINAL14-P1-01: whenever an existing order rejects a differing incoming
-        // identity (because the order is already revoked OR `preserveExistingEmail` rejected
-        // incoming due to `existingLocked`, `incomingLocked`, or an open redaction job), the order
-        // still belongs strictly to `existing`. Incoming MUST NOT match or expand any open job
-        // (including its own open job!) with `existing`'s email, hashes, or `input.orderId`.
+        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02:
+        // Whenever an existing order rejects a differing or unlinked incoming identity (because
+        // the order is already revoked OR `preserveExistingEmail` rejected incoming due to an
+        // erasure lock or open redaction job), the order still belongs strictly to `existing`.
+        // Incoming MUST NOT match or expand any open job with `existing`'s email, hashes, or
+        // `input.orderId`, nor contaminate `existing`'s job with incoming's identity.
         const incomingIdentityRejected =
           existing !== undefined &&
-          identitiesDiffer &&
-          (existing.revokedAt !== null || preserveExistingEmail);
+          !incomingPositivelyLinked &&
+          (existing.revokedAt !== null || (identitiesUnlinkedOrDiffer && preserveExistingEmail));
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -1698,11 +1722,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
         // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
-        // Match against ALL retained keyring versions so rotated-key guest orders still match
-        // pre-rotation open redaction jobs (FINAL10-P1-01), while strictly isolating rejected
-        // foreign identities in both directions (FINAL13-P1-02 / FINAL14-P1-01).
+        // FINAL15-P1-01: a fully scrubbed revoked order (`revoked_at IS NOT NULL`, no customer_id,
+        // no email_hmac/retained hashes) rejected `upsertRequestOrder` (`WHERE revoked_at IS NULL`)
+        // and carries zero remaining identity — skip replay-driven job expansion unconditionally,
+        // independently of `identitiesUnlinkedOrDiffer`!
         const skipNoopScrubbedOrder =
-          incomingIdentityRejected &&
+          existing !== undefined &&
           existing.revokedAt !== null &&
           existing.customerId === null &&
           existingHmacSet.size === 0;
@@ -1820,15 +1845,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               );
             }
             for (const openJob of openJobs) {
-              // Strictly isolate differing identities per matched job:
+              // Strictly isolate unlinked/differing identities per matched job:
               // - When `incomingIdentityRejected` is true, only `existing`-matched jobs were
               //   fetched and only `existing`'s identity is merged.
-              // - On a non-preserved differing-identity update, a job matching only `existing`
-              //   gets only `existing` and a job matching only `incoming` gets only `incoming`.
+              // - On any unlinked/differing update, a job matching only `existing` gets only
+              //   `existing` and a job matching only `incoming` never absorbs `existing` or
+              //   `input.orderId` without positive identity linkage.
               const includeExisting =
-                incomingIdentityRejected || !identitiesDiffer || openJob.matchedExisting;
+                incomingIdentityRejected || !identitiesUnlinkedOrDiffer || openJob.matchedExisting;
               const includeIncoming =
-                !incomingIdentityRejected && (!identitiesDiffer || openJob.matchedIncoming);
+                !incomingIdentityRejected &&
+                (!identitiesUnlinkedOrDiffer || openJob.matchedIncoming);
               await mergeCustomerRedactionJobInTx(
                 db,
                 tenantId,
@@ -1842,7 +1869,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                     ...(includeExisting ? existingJobHmacs : []),
                     ...(includeIncoming ? incomingJobHmacs : []),
                   ],
-                  orderIds: [input.orderId],
+                  orderIds: includeExisting || !identitiesUnlinkedOrDiffer ? [input.orderId] : [],
                   forceBumpRevision: true,
                 },
                 now,
