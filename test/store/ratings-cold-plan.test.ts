@@ -108,26 +108,30 @@ it("bounds published export and follow-up work before statistics refresh", async
   const pool = await reviewsAppPool(w.pool, 1);
   const count = 4000;
   try {
-    const { id } = await w.tenant();
-    await seedDecidedReviews(w.pool, id, w.clock.now(), count);
+    const { id: tenantId } = await w.tenant();
+    await seedDecidedReviews(w.pool, tenantId, w.clock.now(), count);
     const expected = await w.pool.query(
-      `select id, rating1 as rating from ${seedTable(id)}
+      `select id, rating1 as rating from ${seedTable(tenantId)}
        where kind like 'published%' order by at desc, id desc`,
     );
     const page = { state: "published", limit: 25, offset: 0 } as const;
     for (const fresh of [false, true]) {
       if (fresh) await w.pool.query("analyze review, review_revision, decision");
-      await withRepeatableReadTenantTransaction(pool, id, async (db) => {
-        const rows = await decidedReviewExport(measuredQuery(db, fresh, "index", count), id, page);
+      await withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
+        const rows = await decidedReviewExport(
+          measuredQuery(db, fresh, "index", count),
+          tenantId,
+          page,
+        );
         const selection = await followUpSelection(
           measuredQuery(db, fresh, "bulk", count),
-          id,
+          tenantId,
           page,
         );
         expect(rows?.map(({ id, rating, revisionN }) => ({ id, rating, revisionN }))).toEqual(
           expected.rows.map(({ id, rating }) => ({ id, rating, revisionN: 1 })),
         );
-        const ids = expected.rows.map((row) => row.id).sort();
+        const ids = expected.rows.map((row) => row.id).toSorted();
         expect(selection.map((row) => row.id)).toEqual(ids.slice(0, 1001));
         expect(selection.every((row) => row.revision === 1 && row.state === "published")).toBe(
           true,
@@ -135,11 +139,11 @@ it("bounds published export and follow-up work before statistics refresh", async
         if (fresh) {
           // Searching every decided title must preserve order and exclude pending edits.
           const searched = { ...page, search: "Title " };
-          expect(await decidedReviewExport(db, id, searched)).toEqual(rows);
-          expect(await followUpSelection(db, id, searched)).toEqual(selection);
+          expect(await decidedReviewExport(db, tenantId, searched)).toEqual(rows);
+          expect(await followUpSelection(db, tenantId, searched)).toEqual(selection);
           const pending = { ...page, search: "Edited body with phone" };
-          expect(await decidedReviewExport(db, id, pending)).toEqual([]);
-          expect(await followUpSelection(db, id, pending)).toEqual([]);
+          expect(await decidedReviewExport(db, tenantId, pending)).toEqual([]);
+          expect(await followUpSelection(db, tenantId, pending)).toEqual([]);
         }
       });
     }
