@@ -250,6 +250,9 @@ const FORM_SCRIPT = `(function () {
   var formView = byId("form-view");
   var doneView = byId("done-view");
   var uploads = byId("uploads");
+  var filesOnly = byId("files-only");
+  var attachBtn = byId("attach-btn");
+  var laterUploads = byId("later-uploads");
   var nextBtn = byId("next-btn");
   var checkBtn = byId("check-btn");
   var nextTitle = byId("next-title");
@@ -372,6 +375,7 @@ const FORM_SCRIPT = `(function () {
     renderMedia();
   }
   function renderMedia() {
+    attachBtn.disabled = busy || picked.length === 0;
     mediaList.textContent = "";
     picked.forEach(function (m, i) {
       var li = document.createElement("li");
@@ -452,7 +456,7 @@ const FORM_SCRIPT = `(function () {
       if (!p.checked || p === currentProduct) return;
       drafts.set(currentProduct, {
         rating: rating(), headline: headline.value, body: body.value, displayName: displayName.value,
-        answers: form.querySelectorAll(".cq input:checked"), media: picked, idea: writingIdea
+        answers: form.querySelectorAll(".cq input:checked"), media: picked, idea: writingIdea, filesOnly: filesOnly.checked
       });
       restoreProduct(p);
     });
@@ -497,7 +501,8 @@ const FORM_SCRIPT = `(function () {
     var draft = drafts.get(product);
     drafts.delete(product);
     currentProduct = product;
-    if (rewardBanner) rewardBanner.hidden = product.dataset.reward !== "1";
+    filesOnly.checked = !!draft && draft.filesOnly;
+    laterUploads.textContent = "";
     writingIdea = draft ? draft.idea : "";
     each(ratings, function (r) { r.checked = !!draft && draft.rating === Number(r.value); });
     showStars(rating());
@@ -532,6 +537,7 @@ const FORM_SCRIPT = `(function () {
   function markReviewed(product) {
     reviewed[product.value] = true;
     product.dataset.reviewed = "1";
+    delete product.dataset.mediaBinding;
     product.dataset.reward = "0";
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
@@ -550,10 +556,17 @@ const FORM_SCRIPT = `(function () {
     window.scrollTo(0, 0);
     doneView.focus();
   }
-  function send(reviewId, file, bar) {
+  function send(target, file, bar) {
     return new Promise(function (resolve) {
       var xhr = new XMLHttpRequest();
-      xhr.open("POST", cfg.mediaBase + "/" + encodeURIComponent(reviewId) + "/media");
+      var later = typeof target !== "string";
+      xhr.open("POST", later
+        ? cfg.laterUrl + "?productId=" + encodeURIComponent(target.productId)
+        : cfg.mediaBase + "/" + encodeURIComponent(target) + "/media");
+      if (later) {
+        xhr.setRequestHeader("x-review-binding", target.binding);
+        xhr.responseType = "json";
+      }
       xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
       var timer;
       function watch() {
@@ -569,18 +582,24 @@ const FORM_SCRIPT = `(function () {
         watch();
         if (e.lengthComputable) bar.value = e.loaded / e.total;
       };
-      xhr.onload = function () { finish(xhr.status); };
+      xhr.onload = function () {
+        if (later && xhr.status >= 200 && xhr.status < 300 &&
+            (xhr.status !== 201 || !xhr.response || xhr.response.attached !== true)) return finish(0);
+        finish(xhr.status);
+      };
       xhr.onerror = xhr.onabort = xhr.ontimeout = function () { finish(0); };
       watch();
       xhr.send(file);
     });
   }
-  function uploadAll(reviewId, offered) {
+  function uploadAll(target, offered) {
+    var later = typeof target !== "string";
+    var results = later ? laterUploads : uploads;
     var queue = picked;
     picked = [];
     renderMedia();
-    uploads.textContent = "";
-    uploads.hidden = queue.length === 0;
+    results.textContent = "";
+    results.hidden = queue.length === 0;
     var added = 0;
     var chain = Promise.resolve();
     queue.forEach(function (m) {
@@ -595,10 +614,10 @@ const FORM_SCRIPT = `(function () {
       li.appendChild(name);
       li.appendChild(bar);
       li.appendChild(state);
-      uploads.appendChild(li);
+      results.appendChild(li);
       chain = chain.then(function () {
         state.textContent = msg.uploading;
-        return send(reviewId, m.file, bar).then(function (code) {
+        return send(target, m.file, bar).then(function (code) {
           URL.revokeObjectURL(m.url);
           if (code >= 200 && code < 300) {
             added++;
@@ -606,17 +625,53 @@ const FORM_SCRIPT = `(function () {
             state.textContent = msg.added;
             state.dataset.tone = "ok";
           } else {
-            state.textContent = (UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other) + " " + msg.stillSent;
+            var problem = UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other;
+            if (later && (code === 410 || code === 401)) problem = SUBMIT_ERRORS[code];
+            if (later && code === 404) problem = UPLOAD_ERRORS[409];
+            state.textContent = later ? problem : problem + " " + msg.stillSent;
             state.dataset.tone = "error";
           }
         });
       });
     });
     return chain.then(function () {
+      if (later) return;
       if (rewardSentNote) rewardSentNote.hidden = !offered || (rewardMediaNote && added === 0);
       if (rewardMediaNote) rewardMediaNote.hidden = !(offered && added === 0);
     });
   }
+
+  function updateMode() {
+    var eligible = currentProduct && currentProduct.dataset.mediaBinding && !unconfirmed.has(currentProduct);
+    if (!eligible) filesOnly.checked = false;
+    var later = filesOnly.checked;
+    byId("attachment-choice").hidden = !eligible;
+    filesOnly.disabled = busy || !eligible;
+    byId("review-content").hidden = byId("author-field").hidden = later;
+    byId("media-optional").hidden = later;
+    if (rewardBanner) rewardBanner.hidden = !currentProduct || currentProduct.dataset.reward !== "1";
+    attachBtn.hidden = !later;
+    attachBtn.disabled = busy || !picked.length;
+    laterUploads.hidden = !later || !laterUploads.childElementCount;
+    byId("submit-btn").hidden = later || !checkBtn.hidden;
+  }
+  filesOnly.addEventListener("change", function () {
+    say("");
+    updateMode();
+  });
+  attachBtn.addEventListener("click", async function () {
+    var product = currentProduct;
+    if (busy || !filesOnly.checked || !picked.length || cfg.preview === "1" ||
+        !product || product !== selectedProduct() || !product.dataset.mediaBinding || unconfirmed.has(product)) return;
+    setBusy(true);
+    try {
+      await uploadAll({ productId: product.value, binding: product.dataset.mediaBinding }, false);
+      laterUploads.focus();
+    } finally {
+      setBusy(false);
+    }
+  });
+  updateMode();
 
   function setBusy(value) {
     busy = value;
@@ -627,7 +682,7 @@ const FORM_SCRIPT = `(function () {
     showIdea(writingIdea);
     checkBtn.hidden = !unconfirmed.has(currentProduct);
     checkBtn.disabled = busy;
-    byId("submit-btn").hidden = !checkBtn.hidden;
+    updateMode();
     if (cfg.preview === "1") byId("submit-btn").disabled = true;
   }
   async function requestJson(url, commandId, payload) {
@@ -663,7 +718,7 @@ const FORM_SCRIPT = `(function () {
   }
   form.addEventListener("submit", function (e) {
     e.preventDefault();
-    if (cfg.preview === "1" || busy) return;
+    if (cfg.preview === "1" || busy || filesOnly.checked) return;
     var product = selectedProduct();
     var n = rating();
     if (!product) return say(SUBMIT_ERRORS.other, "error");
@@ -781,6 +836,7 @@ interface HostedFormPage {
     readonly submit: string;
     readonly receipt: string;
     readonly mediaBase: string;
+    readonly laterUrl: string;
   } | null;
   readonly query: URLSearchParams;
   readonly locale: Locale;
@@ -997,11 +1053,15 @@ ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` :
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-<form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
+<form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-later-url="${escapeHtml(endpoints?.laterUrl ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}
 </fieldset>
+<div id="attachment-choice" class="field" hidden>
+<label class="choice"><input id="files-only" type="checkbox"><span>${escapeHtml(s.filesOnly)}</span></label>
+</div>
+<div id="review-content">
 <fieldset class="stars" id="stars" data-show="${rating ?? ""}">
 <legend>${escapeHtml(s.ratingLegend)}</legend>
 <div class="star-row" id="star-row">${starInputs}</div>
@@ -1021,8 +1081,9 @@ ${productCards}
 <div role="status" aria-atomic="true"><p id="writing-prompt" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p></div>
 </div>
 ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
+</div>
 <div class="field">
-<span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt">${escapeHtml(s.optional)}</span></span>
+<span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt" id="media-optional">${escapeHtml(s.optional)}</span></span>
 <div class="drop" id="drop">
 <p>${escapeHtml(view.allowVideo ? s.dropPhotosVideo : s.dropPhotos)}</p>
 <input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
@@ -1032,12 +1093,14 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <p class="err" id="media-error" role="alert" hidden></p>
 <ul class="media-list" id="media-list" aria-label="${escapeHtml(s.selectedFilesLabel)}"></ul>
 </div>
-<div class="field">
+<div class="field" id="author-field">
 <label class="label" for="display-name">${escapeHtml(s.displayNameLabel)} <span class="opt">${escapeHtml(s.optional)}</span></label>
 <input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="off">
 <p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
 ${rewardBanner}
+<button class="submit" type="button" id="attach-btn" hidden disabled>${escapeHtml(s.attachFiles)}</button>
+<ul class="uploads" id="later-uploads" aria-label="${escapeHtml(s.uploadsLabel)}" tabindex="-1" aria-live="polite" hidden></ul>
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
 <button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
@@ -1389,6 +1452,7 @@ export function createCollectionHandler(
                 submit: `${base}/submit`,
                 receipt: `${base}/receipt`,
                 mediaBase: `${base}/reviews`,
+                laterUrl: `${base}/media`,
               },
               query: url.searchParams,
               locale: pageLocale(request, url, view.defaultLocale),

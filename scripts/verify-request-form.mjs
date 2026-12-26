@@ -11,6 +11,7 @@ import { FORM_STRINGS, SUPPORTED_LOCALES } from "../src/domain/locales.ts";
 
 const submissions = [];
 const uploads = [];
+const mediaBinding = "m".repeat(43);
 const checks = [];
 let requestCount = 0;
 const submitBytes = [];
@@ -22,7 +23,12 @@ let interruption;
 const handler = createCollectionHandler({
   collection: {
     async loadFormByToken(token) {
-      const reward = ["revision", "disabled", "offered", "legacy", "changed"].includes(token);
+      const reopened =
+        token === "later-preview" ||
+        (token.startsWith("later-") && submissions.some((entry) => entry.token === token));
+      const reward =
+        token.startsWith("later-") ||
+        ["revision", "disabled", "offered", "legacy", "changed"].includes(token);
       return {
         orderId: "sample",
         storeName: "Fieldwork Goods",
@@ -37,7 +43,8 @@ const handler = createCollectionHandler({
           lineItemId: "l" + i,
           title,
           imageUrl: null,
-          alreadyReviewed: token === "revision" && i === 0,
+          alreadyReviewed: (token === "revision" || reopened) && i === 0,
+          ...(reopened && i === 0 ? { mediaBinding } : {}),
           incentiveEligible: reward && (token !== "revision" || i !== 0),
         })),
         questions: [
@@ -95,9 +102,11 @@ const handler = createCollectionHandler({
       return { reviewId, created: true, revision: 1 };
     },
     async preflightMediaUpload() {
+      if (expired) throw new ReviewError("stale_revision");
       return { tenantId: "sample" };
     },
     async uploadMediaByToken(_token, reviewId, bytes) {
+      if (typeof reviewId !== "string") await gate?.promise;
       uploads.push({ reviewId, bytes: bytes.length });
       return { id: randomUUID() };
     },
@@ -191,6 +200,105 @@ async function verify(width, scheme) {
       text: scheme === "dark" ? "rgb(250, 250, 249)" : "rgb(28, 25, 23)",
       send: "rgb(15, 118, 110)",
     });
+    if (process.argv.includes("--later-only")) {
+      const laterUrl = origin + "/v1/collect/later-" + width + "?productId=p0";
+      const start = submissions.length;
+      const files = uploads.length;
+      const shown = (selector) =>
+        inspect(`document.querySelector("${selector}").checkVisibility()`);
+      const choose = () =>
+        inspect(`(() => {
+        const data = new DataTransfer();
+        const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="), c=>c.charCodeAt(0));
+        data.items.add(new File([bytes],"detail.png",{type:"image/png"}));
+        const input = document.querySelector("#media-input");
+        input.files = data.files;
+        input.dispatchEvent(new Event("change"));
+        return bytes.length;
+      })()`);
+      await browser("open", laterUrl);
+      assert.equal(await shown("#files-only"), false);
+      gate.resolve();
+      await browser("click", "label[for=rating-1]");
+      await browser("fill", "#body", "The handle came off.");
+      await browser("click", "#submit-btn");
+      await browser("wait", "#done-view:not([hidden])");
+      await browser("reload");
+      await browser("wait", "#files-only:enabled");
+      await browser("click", "label[for=rating-5]");
+      await browser("fill", "#body", "An unsent draft.");
+      const draft = await state();
+      await inspect("document.querySelector('[name=productId]:checked').focus()");
+      await browser("press", "Tab");
+      assert.equal(await inspect("document.activeElement.id"), "files-only");
+      await browser("press", "Space");
+      assert.equal(await shown("#submit-btn"), false);
+      assert.equal(await shown("#review-content"), false);
+      assert.equal(await shown(".reward"), true);
+      assert.equal(await inspect("document.querySelector('#attach-btn').disabled"), true);
+      const bytes = await choose();
+      await inspect("document.querySelector('[name=productId]:checked').focus()");
+      await browser("press", "ArrowRight");
+      assert.equal(await shown("#files-only"), false);
+      assert.equal(await shown("#submit-btn"), true);
+      assert.equal((await state()).photos, 0);
+      await browser("press", "ArrowLeft");
+      assert.equal((await state()).photos, 1);
+      assert.equal(await shown("#attach-btn"), true);
+      assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
+      const before = requestCount;
+      gate = Promise.withResolvers();
+      await inspect(
+        "document.querySelector('form').requestSubmit();document.querySelector('#attach-btn').focus()",
+      );
+      await browser("press", "Enter");
+      assert.equal(
+        await inspect(
+          "document.querySelector('#files-only').disabled && document.querySelector('.products').disabled",
+        ),
+        true,
+      );
+      await inspect("document.querySelector('#attach-btn').click()");
+      gate.resolve();
+      await browser("wait", "#later-uploads [data-tone=ok]");
+      assert.equal(requestCount, before + 1);
+      assert.equal(await inspect("document.activeElement.id"), "later-uploads");
+      assert.equal(await shown("#reward-sent-note"), false);
+      assert.equal(uploads.length, files + 1);
+      assert.deepEqual(uploads.at(-1), {
+        reviewId: { productId: "p0", binding: mediaBinding },
+        bytes,
+      });
+      assert.deepEqual(await state(), draft);
+      expired = true;
+      await choose();
+      await browser("click", "#attach-btn");
+      await browser("wait", "#later-uploads [data-tone=error]");
+      expired = false;
+      assert.equal(
+        await inspect("document.querySelector('#later-uploads [data-tone=error]').textContent"),
+        FORM_STRINGS.en.client.submitErrors[410],
+      );
+      assert.equal(await shown("#done-view"), false);
+      await browser("click", "#files-only");
+      assert.deepEqual(await state(), draft);
+      assert.equal(submissions.length, start + 1);
+      assert.equal(submissions.at(-1).input.body, "The handle came off.");
+      assert.equal(submissions.at(-1).input.rating, 1);
+      assert.equal(uploads.length, files + 1);
+      assert.equal(requestCount, before + 2);
+      console.info(
+        JSON.stringify({
+          width,
+          scheme,
+          reviewPosts: 1,
+          laterUploads: 1,
+          expiredRefusals: 1,
+          mediaBytes: bytes,
+        }),
+      );
+      return;
+    }
     if (process.argv.includes("--offers-only")) {
       gate.resolve();
       const shown = (selector) =>
@@ -759,16 +867,21 @@ async function verify(width, scheme) {
 
 try {
   if (process.argv.includes("--serve")) {
-    console.info(url);
+    console.info(
+      process.argv.includes("--later-only")
+        ? origin + "/v1/collect/later-preview?productId=p0"
+        : url,
+    );
     await once(process.stdin, "data");
     process.stdin.pause();
   } else {
     await verify(390, "light");
     await verify(1440, "dark");
     const offers = process.argv.includes("--offers-only");
-    assert.equal(submissions.length, offers ? 12 : 17);
-    assert.equal(checks.length, offers ? 0 : 13);
-    assert.equal(uploads.length, offers ? 0 : 4);
+    const later = process.argv.includes("--later-only");
+    assert.equal(submissions.length, later ? 2 : offers ? 12 : 17);
+    assert.equal(checks.length, offers || later ? 0 : 13);
+    assert.equal(uploads.length, later ? 2 : offers ? 0 : 4);
   }
 } finally {
   server.close();

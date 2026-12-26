@@ -138,6 +138,33 @@ describe("hosted review form language", () => {
     }
   });
 
+  it("localizes the attachment-only choice and action for every reopened form", async () => {
+    const handler = handlerFor(
+      makeView({
+        items: [
+          {
+            lineItemId: "l1",
+            productId: "p1",
+            title: "Mug",
+            imageUrl: null,
+            alreadyReviewed: true,
+            mediaBinding: "m".repeat(43),
+          },
+        ],
+      }),
+    );
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
+      const { filesOnly, attachFiles } = FORM_STRINGS[locale];
+      expect(html).toContain(`id="files-only" type="checkbox"><span>${filesOnly}</span>`);
+      expect(html).toContain(`id="attach-btn" hidden disabled>${attachFiles}</button>`);
+      if (locale !== "en") {
+        expect(filesOnly).not.toBe(FORM_STRINGS.en.filesOnly);
+        expect(attachFiles).not.toBe(FORM_STRINGS.en.attachFiles);
+      }
+    }
+  });
+
   it("renders Arabic and Hebrew right to left", async () => {
     const handler = handlerFor(makeView());
     for (const locale of SUPPORTED_LOCALES) {
