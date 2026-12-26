@@ -1,5 +1,11 @@
 // Every account gets the same checklist, including tasks with unknown entitlement.
-import { comparisons, hosts, localChecks, plans } from "./reviews-reference-plans.ts";
+import {
+  comparisons,
+  hosts,
+  localChecks,
+  plans,
+  publicCondition,
+} from "./reviews-reference-plans.ts";
 import { readFileSync } from "node:fs";
 const tasks: Record<string, string> = {
   M01: "Parse translated headers|Match multiline records|Account for rating-only rows|Preserve source dates|Resolve conflicting visibility",
@@ -109,9 +115,10 @@ if (args[0] === "--matrix") {
       rows.push({
         ...row,
         vendorReference: {
-          date: "2026-12-25",
+          date: "2026-12-26",
           planSource: combo.source,
           featureSource: combo.specification,
+          ...publicCondition(combo.vendor, combo.plan, row.id, row.task),
           family: combo.groups.includes(row.id) ? "Mentioned" : "Unconfirmed",
           entitlement: "Unverified",
         },

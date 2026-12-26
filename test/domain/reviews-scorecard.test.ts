@@ -27,7 +27,12 @@ function generate(...args: string[]) {
     localScope?: string | null;
     localTest?: unknown;
     regressionFiles?: string[];
-    vendorReference?: { entitlement: string; family: string };
+    vendorReference?: {
+      entitlement: string;
+      family: string;
+      featureSource: string;
+      qualification?: string;
+    };
     evidence: unknown;
   }>;
 }
@@ -58,6 +63,39 @@ it("keeps all tasks on blank account sheets regardless of public mentions or ent
   ).toBe(true);
 });
 
+it("qualifies add-ons, backend prerequisites and public MCP separately from licensed evidence", () => {
+  const rows = generate("--matrix", "unverified", build);
+  const ref = (vendor: string, plan: string, task: string) =>
+    rows.find((r) => r.vendor === vendor && r.plan === plan && r.task === task)?.vendorReference;
+  for (const plan of ["Premium", "Enterprise"]) {
+    expect(ref("Yotpo", plan, "Walmart")?.qualification).toContain("add-on");
+    expect(ref("Yotpo", plan, "Walmart")?.featureSource).toMatch(/walmart-syndication$/);
+    expect(ref("Yotpo", plan, "Meta")?.qualification).toBeUndefined();
+  }
+  expect(ref("Judge.me", "Awesome", "Render headless")?.qualification).toContain("Shopify");
+  expect(ref("Judge.me", "Free", "Change a reminder")?.qualification).toContain("Awesome");
+  expect(ref("Judge.me", "Awesome", "Google product feeds")?.qualification).toContain("hidden");
+  expect(ref("Judge.me", "Awesome", "Google seller ratings")?.qualification).toContain(
+    "unsupported",
+  );
+  expect(ref("Okendo", "Advanced", "Bazaarvoice")?.qualification).toContain("contract");
+  expect(ref("Okendo", "Enterprise", "Google seller ratings")?.qualification).toContain("included");
+  expect(ref("Okendo", "Growth", "Google seller ratings")?.qualification).toContain("add-on");
+  expect(ref("Judge.me", "Free", "Render headless")?.qualification).toBeUndefined();
+  expect(ref("Okendo", "Essentials", "Verify MCP permissions")?.family).toBe("Unconfirmed");
+  for (const plan of ["Growth", "Power", "Advanced", "Enterprise"]) {
+    expect(ref("Okendo", plan, "Verify MCP permissions")?.qualification).toContain("public");
+    expect(Boolean(ref("Okendo", plan, "Replay webhooks")?.qualification)).toBe(
+      ["Advanced", "Enterprise"].includes(plan),
+    );
+    expect(Boolean(ref("Okendo", plan, "Klaviyo")?.qualification)).toBe(plan !== "Growth");
+  }
+  expect(ref("Okendo", "Essentials", "Approve a draft manually")?.qualification).toContain(
+    "suggestions",
+  );
+  expect(ref("Okendo", "Essentials", "Review multiple items")?.qualification).toContain("bundle");
+});
+
 it("keeps current fixture pointers separate from build results and host verification", () => {
   const one = generate("Yotpo", "Premium", "US", "Shopify Plus", build);
   const matrix = generate("--matrix", "US", build);
@@ -74,7 +112,21 @@ it("keeps current fixture pointers separate from build results and host verifica
     ),
   ).toBe(true);
   const dimensions = [...comparisons()];
-  expect(dimensions).toHaveLength(22);
+  expect(dimensions).toHaveLength(24);
+  expect(
+    new Set(dimensions.map(({ vendor, plan, host }) => [vendor, plan, host].join("/"))).size,
+  ).toBe(24);
+  for (const target of ["Shopify Plus", "Archway Commerce"]) {
+    const free = matrix.filter(
+      (r) => r.vendor === "Yotpo" && r.host === target && r.plan === "Free",
+    );
+    expect(checklist(free)).toEqual(checklist(one));
+    expect(free.find((r) => r.id === "C01")?.vendorReference).toMatchObject({
+      family: "Mentioned",
+      featureSource: "https://support.yotpo.com/docs/free-growth-plans-faq",
+    });
+    expect(free.find((r) => r.id === "A05")?.vendorReference?.family).toBe("Unconfirmed");
+  }
   expect(matrix).toHaveLength(229 * dimensions.length);
   for (const { vendor, plan, host, groups } of dimensions) {
     const rows = matrix.filter(
