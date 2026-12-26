@@ -956,6 +956,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ],
           );
 
+          // Before the first statistics refresh PostgreSQL can cache a tenant-wide
+          // scan for each foreign key probe. Let it plan again after a full slice.
+          if (created < IMPORT_TX_CHUNK_SIZE) {
+            await db.query(`
+              select set_config('plan_cache_mode', 'force_custom_plan', true)
+              from pg_catalog.pg_class
+              where oid = 'public.review'::regclass and reltuples <= 0
+                and current_setting('plan_cache_mode') = 'auto'`);
+          }
           await db.query(
             `insert into review_revision (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
              select $1::uuid, u.review_id, 1, u.title, u.body, u.rating, u.body_hash, u.submitted_at
