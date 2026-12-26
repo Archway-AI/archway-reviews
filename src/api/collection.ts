@@ -997,7 +997,11 @@ function mapError(error: unknown): Response {
     if (error.code === "stale_revision") return respond(410, { error: "expired_token" });
     if (error.code === "not_found") return respond(404, { error: "not_found" });
     if (error.code === "illegal_transition") return respond(409, { error: "illegal_transition" });
-    if (error.code === "command_conflict") return respond(429, { error: "rate_limited" });
+    if (error.code === "command_conflict") {
+      if (isRecord(error.detail) && error.detail.reason === "duplicate_submission")
+        return respond(409, { error: "duplicate_submission" });
+      return respond(429, { error: "rate_limited" });
+    }
     if (error.code === "invalid_content") {
       const detail = isRecord(error.detail) ? error.detail : undefined;
       if (detail?.reason === "invalid_custom_answers") {
@@ -1169,6 +1173,7 @@ async function receiveMedia(
  * Web-standard HTTP handler for:
  *   GET  /v1/collect/:token          (hosted review page for browsers, JSON form context otherwise)
  *   GET  /v1/collect/preview         (the hosted page for a sample order; submissions off)
+ *   GET  /v1/collect/:token/receipt?productId=...  (Idempotency-Key, acceptance only)
  *   POST /v1/collect/:token/submit   (verified-buyer submit / revision, max 3/day per product)
  *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
@@ -1191,6 +1196,11 @@ export function createCollectionHandler(
     deps.sharedRateLimit,
   );
 
+  const limitReceipts = keyedRateLimiter(
+    "collect-receipt",
+    deps.publicIpRateLimitPerMinute ?? 30,
+    deps.sharedRateLimit,
+  );
   const allowMediaUpload = keyedRateLimiterAll(
     [
       { scope: "collect-media-ip", limitPerMinute: deps.mediaUploadPerIpPerMinute ?? 30 },
@@ -1246,6 +1256,27 @@ export function createCollectionHandler(
         return respond(200, view);
       }
 
+      if (
+        request.method === "GET" &&
+        parts.length === 4 &&
+        parts[0] === "v1" &&
+        parts[1] === "collect" &&
+        parts[3] === "receipt"
+      ) {
+        const limited = await limitReceipts?.(clientIpFromRequest(request));
+        if (limited && !limited.allowed) return rateLimitedResponse(limited.retryAfterSec);
+        const product = url.searchParams.getAll("productId");
+        const commandId = request.headers.get("idempotency-key");
+        if (product.length !== 1 || !isProductId(product[0]) || !commandId || !isUuid(commandId))
+          return respond(400, { error: "invalid_command" });
+        const confirmed = await deps.collection.hasSubmissionReceipt(
+          pathSegment(parts[2]),
+          product[0],
+          commandId,
+        );
+        return respond(200, { confirmed });
+      }
+
       // POST /v1/collect/:token/submit
       if (
         request.method === "POST" &&
@@ -1267,17 +1298,24 @@ export function createCollectionHandler(
         const answers = readCustomAnswers(body);
         if (answers instanceof Response) return answers;
         const language = submittedLanguage(body.language);
-        const res = await deps.collection.submitByToken(token, {
-          productId: body.productId,
-          rating: body.rating,
-          body: body.body,
-          ...(typeof body.title === "string" || body.title === null ? { title: body.title } : {}),
-          ...(typeof body.authorDisplayName === "string"
-            ? { authorDisplayName: body.authorDisplayName }
-            : {}),
-          ...answers,
-          ...(language ? { language } : {}),
-        });
+        const commandId = request.headers.get("idempotency-key") ?? undefined;
+        if (commandId !== undefined && !isUuid(commandId))
+          return respond(400, { error: "invalid_command_id" });
+        const res = await deps.collection.submitByToken(
+          token,
+          {
+            productId: body.productId,
+            rating: body.rating,
+            body: body.body,
+            ...(typeof body.title === "string" || body.title === null ? { title: body.title } : {}),
+            ...(typeof body.authorDisplayName === "string"
+              ? { authorDisplayName: body.authorDisplayName }
+              : {}),
+            ...answers,
+            ...(language ? { language } : {}),
+          },
+          commandId,
+        );
         return respond(res.created ? 201 : 200, res);
       }
 

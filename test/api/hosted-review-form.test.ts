@@ -512,6 +512,23 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
             headers: { "idempotency-key": commandId },
           }),
         );
+      const refused = randomUUID();
+      const invalid = await handler(
+        new Request(`${APP}/v1/collect/${token}/submit`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": refused },
+          body: JSON.stringify({
+            productId: "prod-kettle",
+            rating: 4,
+            body: "Good.",
+            customAnswers: { unknown: "Large" },
+          }),
+        }),
+      );
+      expect(invalid.status).toBe(400);
+      expect(await (await receipt(refused, token, "prod-kettle")).json()).toEqual({
+        confirmed: false,
+      });
       const first = randomUUID();
       const edit = randomUUID();
       const created = await post(first);
@@ -552,7 +569,23 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
         );
       expect(await attempts(id)).toBe(2);
       expect(await attempts(other.id)).toBe(1);
+      // Receipt lookup is read-only even if another edit has since landed.
+      expect(await (await receipt(first)).json()).toEqual({ confirmed: true });
+      const limited = createCollectionHandler({
+        collection,
+        requests,
+        publicIpRateLimitPerMinute: 1,
+      });
+      const check = () =>
+        limited(
+          new Request(`${APP}/v1/collect/${token}/receipt?productId=prod-mug`, {
+            headers: { "idempotency-key": first },
+          }),
+        );
+      expect((await check()).status).toBe(200);
+      expect((await check()).status).toBe(429);
       await w.core.eraseReview(id, reviewId);
+      expect(await (await receipt(first)).json()).toEqual({ confirmed: false });
       const open = await w.core.outbox(id, { open: true });
       await w.core.markOutboxDone(
         id,
@@ -561,6 +594,11 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       await w.core.finalizeErasure(id, reviewId);
       expect(await attempts(id)).toBe(0);
       expect(await attempts(other.id)).toBe(1);
+      await w.pool.query(
+        `update review_request_order set items=jsonb_set(items,'{0,lineItemId}','"replacement-line"') where tenant_id=$1`,
+        [other.id],
+      );
+      expect(await (await receipt(first, otherToken)).json()).toEqual({ confirmed: false });
       await requests.handleCustomerRedact(other.id, "cust-same-order", null);
       expect((await receipt(first, otherToken)).status).toBe(404);
     } finally {

@@ -2029,6 +2029,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             [tenantId, replies.rows.map((reply) => `${tenantId}:reply:${reply.id}`)],
           );
         }
+        await db.query("delete from collection_command where tenant_id=$1 and review_id=$2", [
+          tenantId,
+          reviewId,
+        ]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
           tenantId,
@@ -2304,6 +2308,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from collection_command where tenant_id = $1", [tenantId]);
         await db.query("delete from reply_command where tenant_id = $1", [tenantId]);
         await db.query("delete from reply_templates where tenant_id = $1", [tenantId]);
         await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);

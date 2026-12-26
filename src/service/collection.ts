@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type pg from "pg";
 import { allowsCapability, requireCapability, type TenantEntitlements } from "../domain/billing.ts";
 import {
@@ -167,9 +167,12 @@ export interface CollectionService {
     readonly authorDisplayName: string | null;
   }>;
   loadFormByToken(token: string): Promise<CollectionFormView>;
+  /** True only for an attempt accepted under this exact, still-authorized link and product. */
+  hasSubmissionReceipt(token: string, productId: string, commandId: string): Promise<boolean>;
   submitByToken(
     token: string,
     input: CollectionSubmitInput,
+    commandId?: string,
   ): Promise<{ readonly reviewId: string; readonly revision: number; readonly created: boolean }>;
   uploadMediaByToken(token: string, reviewId: string, bytes: Uint8Array): Promise<UploadedMedia>;
   /** `uploadToken` lets the reviewer attach media to this one review for 30 minutes. */
@@ -223,6 +226,13 @@ function purchasedVariant(items: readonly OrderLineItemMeta[], selected: OrderLi
   return items.every((line) => line.productId !== selected.productId || line.variantId === id)
     ? id
     : undefined;
+}
+
+// A later order edit can replace a line without changing the product ID.
+function receiptDigest(token: string, line: OrderLineItemMeta, variantId?: string): Buffer {
+  return createHash("sha256")
+    .update(JSON.stringify([token, line.productId, line.lineItemId, variantId]))
+    .digest();
 }
 
 function utcDay(d: Date): string {
@@ -603,8 +613,35 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       return view;
     },
 
-    async submitByToken(token, input) {
+    async hasSubmissionReceipt(token, productId, commandId) {
       const claims = verifyToken(token);
+      if (!isUuid(commandId)) throw new ReviewError("invalid_command_id");
+      return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
+        const { order, originalItems } = await reviewableOrder(db, claims, "share");
+        const line = order.items.find((item) => item.productId === productId);
+        if (!line) throw new ReviewError("not_found");
+        const result = await db.query(
+          `select 1 from collection_command c
+           join review r on r.tenant_id=c.tenant_id and r.id=c.review_id
+           where c.tenant_id=$1 and c.command_id=$2 and c.link_digest=$3
+             and r.order_id=$4 and r.product_id=$5 and r.state <> 'erased'`,
+          [
+            claims.tenantId,
+            commandId,
+            receiptDigest(token, line, purchasedVariant(originalItems, line)),
+            order.orderId,
+            productId,
+          ],
+        );
+        return result.rowCount === 1;
+      });
+    },
+
+    async submitByToken(token, input, commandId) {
+      const claims = verifyToken(token);
+      if (commandId !== undefined && !isUuid(commandId))
+        throw new ReviewError("invalid_command_id");
       const now = clock.now();
 
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
@@ -617,6 +654,14 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
+        if (commandId) {
+          const prior = await db.query(
+            "select 1 from collection_command where tenant_id=$1 and command_id=$2",
+            [claims.tenantId, commandId],
+          );
+          if (prior.rowCount)
+            throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
+        }
         const rate = await incrementCollectionSubmitRate(db, {
           tenantId: claims.tenantId,
           requestId: claims.requestId,
@@ -678,7 +723,29 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         );
         if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
       };
-      const hooks = { assertInTx, ...answerHooks(claims.tenantId, input) };
+      const answers = answerHooks(claims.tenantId, input);
+      const hooks = {
+        assertInTx,
+        async writeInTx(db: Db, reviewId: string) {
+          if (commandId) {
+            // Concurrent callers can both pass preflight. Only the winning transaction
+            // may commit its revision, screening, custom answers and downstream events.
+            const saved = await db.query(
+              `insert into collection_command(tenant_id,command_id,link_digest,review_id)
+               values ($1,$2,$3,$4) on conflict (tenant_id,command_id) do nothing`,
+              [
+                claims.tenantId,
+                commandId,
+                receiptDigest(token, context.matchedItem, context.variantId),
+                reviewId,
+              ],
+            );
+            if (!saved.rowCount)
+              throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
+          }
+          await answers.writeInTx?.(db, reviewId);
+        },
+      };
       const reviseExisting = async (existingId: string, variantId: string | null) => {
         if (variantId !== null && variantId !== context.variantId)
           throw new ReviewError("invalid_subject", { field: "variantId" });
