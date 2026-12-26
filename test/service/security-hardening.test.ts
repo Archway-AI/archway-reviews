@@ -408,6 +408,7 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query("grant update, delete on public.email_opt_out_inbox to reviews_app");
+    await w.pool.query("grant update on public.reply_command to reviews_app");
     await w.pool.query(
       `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
        public.config_apply_receipt to reviews_app`,
@@ -438,6 +439,7 @@ describe("PR #16 security audit hardening suite", () => {
       "email_opt_out_inbox",
       "erasure_tombstone",
       "publish_policy",
+      "reply_command",
       "request_policy",
       "review_abuse_alert",
       "review_abuse_report",
