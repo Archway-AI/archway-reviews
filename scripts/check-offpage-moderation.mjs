@@ -19,9 +19,11 @@ const html = `<!doctype html>
  import {STUDIO_VIEWS} from "/src/studio/views.ts";
  import {sampleStudioSession} from "/src/studio/session.ts";
  import {createSampleReviewsAdminClient} from "/src/studio/sample-data.ts";
+ const query = new URLSearchParams(location.search);
+ const session = sampleStudioSession({embedded:query.get("shell")==="embedded"});
  const sample = createSampleReviewsAdminClient();
  const [item] = await sample.getModerationQueue();
- const rows = Array.from({length: Number(new URLSearchParams(location.search).get("count"))}, (_, index) => ({
+ const rows = Array.from({length: Number(query.get("count"))}, (_, index) => ({
    ...item, review: {...item.review, id: crypto.randomUUID(), authorDisplayName: "Buyer " + (index+1)}
  }));
  const calls = window.calls = {writes:[],reads:[]};
@@ -34,7 +36,7 @@ const html = `<!doctype html>
      return {succeeded:[{reviewId:rows[0].review.id,decision:{action:"publish"}}],failed:[]};
    }
  };
- createRoot(document.querySelector("#root")).render(createElement(StudioApp, {session:sampleStudioSession(),client,views:STUDIO_VIEWS}));
+ createRoot(document.querySelector("#root")).render(createElement(StudioApp, {session,client,views:STUDIO_VIEWS}));
 </script></html>`;
 const app = await createServer({
   root: fileURLToPath(new URL("../apps/admin/", import.meta.url)),
@@ -62,91 +64,99 @@ try {
   browser = await chromium.launch({ headless: true });
   for (const width of [1440, 390, 320])
     for (const colorScheme of ["light", "dark"])
-      for (const count of [1, 50]) {
-        const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme });
-        page.setDefaultTimeout(7500);
-        const errors = [];
-        page.on("pageerror", (e) => errors.push(e.message));
-        await page.route("**/*", (route) =>
-          new URL(route.request().url()).origin === origin && route.request().method() === "GET"
-            ? route.continue()
-            : route.abort(),
-        );
-        await page.goto(origin + "/reviews?tab=queue&count=" + count);
-        const button = (name) => page.getByRole("button", { name, exact: true });
-        const byKey = async (locator, key = "Enter") => {
-          await locator.focus();
-          await page.keyboard.press(key);
-        };
-        const all = page.getByRole("checkbox", { name: "Select all on page", exact: true });
-        await all.waitFor();
-        const root = page.locator("html");
-        if (colorScheme === "dark" && (await root.getAttribute("data-ds-mode")) !== "dark") {
-          await byKey(page.locator("button.aui-frame__person"));
-          await byKey(page.getByRole("menuitem", { name: "Use dark mode" }));
-        }
-        assert.equal((await root.getAttribute("data-ds-mode")) ?? "light", colorScheme);
-        await byKey(all, "Space");
-        await byKey(button("Publish selected (" + count + ")"));
-        const check = page.getByRole("button", { name: /^Check review for Buyer 1 ·/ });
-        const retry = button("Retry publishing this review");
-        await check.waitFor();
-        const calls = () => page.evaluate(() => window.calls);
-        assert.deepEqual((await calls()).reads, []);
-        const elapsed = [];
-        for (const confirm of [false, true]) {
-          const start = performance.now();
-          await byKey(check);
-          await retry.waitFor();
-          elapsed.push(Math.round(performance.now() - start));
-          assert.equal((await calls()).writes.length, 1);
-          assert(
-            await page.evaluate(
-              () =>
-                document.documentElement.scrollWidth <= innerWidth + 1 &&
-                [...document.querySelectorAll("[role=dialog], [role=dialog] button")].every(
-                  (el) => el.scrollWidth <= el.clientWidth + 1,
-                ),
-            ),
-          );
-          if (confirm) {
-            if (process.env.REVIEWS_SCREENSHOTS)
-              await page.screenshot({
-                path: join(
-                  process.env.REVIEWS_SCREENSHOTS,
-                  [width, colorScheme, count].join("-") + ".png",
-                ),
-              });
-            await byKey(retry);
-          } else {
-            await page.keyboard.press("Escape");
-            await retry.waitFor({ state: "hidden" });
-            await page.locator("[data-check-decision]:focus").waitFor();
-          }
-        }
-        await page
-          .getByText(count === 1 ? "1 published" : "1 published, 49 unconfirmed", { exact: true })
-          .waitFor();
-        const { writes, reads } = await calls();
-        assert.equal(writes.length, 2);
-        assert.equal(writes[0].items.length, count);
-        const target = writes[0].items[0];
-        assert.deepEqual(reads, [target.reviewId, target.reviewId]);
-        assert.deepEqual(writes[1], { ...writes[0], items: [target] });
-        assert.deepEqual(errors, []);
-        console.log(
-          JSON.stringify({
-            width,
-            colorScheme,
-            count,
-            reads: reads.length,
-            replayed: writes[1].items.length,
-            dialogMs: elapsed,
-          }),
-        );
-        await page.close();
-      }
+      for (const count of [1, 50])
+        for (const shell of ["standalone", "embedded"])
+          await verifyQueue(browser, origin, { width, colorScheme, count, shell });
 } finally {
   await browser?.close();
   await app.close();
+}
+
+async function verifyQueue(driver, origin, { width, colorScheme, count, shell }) {
+  const page = await driver.newPage({ viewport: { width, height: 900 }, colorScheme });
+  page.setDefaultTimeout(7500);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/*", (route) =>
+    new URL(route.request().url()).origin === origin && route.request().method() === "GET"
+      ? route.continue()
+      : route.abort(),
+  );
+  await page.goto(origin + "/reviews?tab=queue&count=" + count + "&shell=" + shell);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const byKey = async (locator, key = "Enter") => {
+    await locator.focus();
+    await page.keyboard.press(key);
+  };
+  const all = page.getByRole("checkbox", { name: "Select all on page", exact: true });
+  await all.waitFor();
+  const root = page.locator("html");
+  if (colorScheme === "dark" && (await root.getAttribute("data-ds-mode")) !== "dark") {
+    if (shell === "embedded") await byKey(button("Switch to dark mode"));
+    else {
+      await byKey(page.locator("button.aui-frame__person"));
+      await byKey(page.getByRole("menuitem", { name: "Use dark mode" }));
+    }
+  }
+  assert.equal((await root.getAttribute("data-ds-mode")) ?? "light", colorScheme);
+  await byKey(all, "Space");
+  await byKey(button("Publish selected (" + count + ")"));
+  const check = page.getByRole("button", { name: /^Check review for Buyer 1 ·/ });
+  const retry = button("Retry publishing this review");
+  await check.waitFor();
+  const calls = () => page.evaluate(() => window.calls);
+  assert.deepEqual((await calls()).reads, []);
+  const elapsed = [];
+  for (const confirm of [false, true]) {
+    const start = performance.now();
+    await byKey(check);
+    await retry.waitFor();
+    elapsed.push(Math.round(performance.now() - start));
+    assert.equal((await calls()).writes.length, 1);
+    assert(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth + 1 &&
+          [...document.querySelectorAll("[role=dialog], [role=dialog] button")].every(
+            (el) => el.scrollWidth <= el.clientWidth + 1,
+          ),
+      ),
+    );
+    if (confirm) {
+      if (process.env.REVIEWS_SCREENSHOTS)
+        await page.screenshot({
+          path: join(
+            process.env.REVIEWS_SCREENSHOTS,
+            [shell, width, colorScheme, count].join("-") + ".png",
+          ),
+        });
+      await byKey(retry);
+    } else {
+      await page.keyboard.press("Escape");
+      await retry.waitFor({ state: "hidden" });
+      await page.locator("[data-check-decision]:focus").waitFor();
+    }
+  }
+  await page
+    .getByText(count === 1 ? "1 published" : "1 published, 49 unconfirmed", { exact: true })
+    .waitFor();
+  const { writes, reads } = await calls();
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].items.length, count);
+  const target = writes[0].items[0];
+  assert.deepEqual(reads, [target.reviewId, target.reviewId]);
+  assert.deepEqual(writes[1], { ...writes[0], items: [target] });
+  assert.deepEqual(errors, []);
+  console.log(
+    JSON.stringify({
+      shell,
+      width,
+      colorScheme,
+      count,
+      reads: reads.length,
+      replayed: writes[1].items.length,
+      dialogMs: elapsed,
+    }),
+  );
+  await page.close();
 }

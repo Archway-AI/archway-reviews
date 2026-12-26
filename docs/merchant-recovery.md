@@ -25,11 +25,13 @@ node scripts/check-offpage-moderation.mjs
 
 The browser check uses the real Studio shell, design system and queue with a synthetic in-memory client. It blocks requests other than loopback GETs. Each run simulates a lost publish response, drops the first row, opens and cancels with Escape, verifies focus returns, then opens again and confirms by keyboard. It checks the exact replay payload and the remaining receipt. Component tests also exercise reject, missing and changed items, media-only rows, mismatched reads, connection loss, late responses and cancellation.
 
-On 2026-12-26 Chromium passed all 12 combinations of 1440, 390 and 320 CSS pixels, light and dark mode, and one or 50 selected rows. Each case made zero speculative lookups, one lookup per open and one single-item replay.
+On 2026-12-26 Chromium passed all 24 combinations of the standalone and embedded Studio shells, 1440, 390 and 320 CSS pixels, light and dark mode, and one or 50 selected rows. Each case made zero speculative lookups, one lookup per open and one single-item replay. Dark mode used each shell's own keyboard control.
 
-| Selected | Dialog opens |   p50 |    p95 |    p99 |
-| -------: | -----------: | ----: | -----: | -----: |
-|        1 |           12 | 28 ms |  52 ms |  52 ms |
-|       50 |           12 | 53 ms | 136 ms | 136 ms |
+| Shell      | Selected | Dialog opens |   p50 |    p95 |    p99 |
+| ---------- | -------: | -----------: | ----: | -----: | -----: |
+| Standalone |        1 |           12 | 45 ms | 241 ms | 241 ms |
+| Standalone |       50 |           12 | 75 ms | 273 ms | 273 ms |
+| Embedded   |        1 |           12 | 54 ms | 217 ms | 217 ms |
+| Embedded   |       50 |           12 | 93 ms | 200 ms | 200 ms |
 
-Times measure Playwright focus and Enter through the visible retry button. Each row pools two opens per viewport and theme using nearest-rank percentiles. Both tail estimates are the maximum of 12 observations. The check measures a local development build under shared load. Live host latency, concurrent production decisions and licensed competitor parity remain unverified.
+Times measure Playwright focus and Enter through the visible retry button. Each row pools two opens per viewport and theme using nearest-rank percentiles. Both tail estimates are the maximum of 12 observations. An earlier standalone run on the same feature gave p50 values of 28 and 53 ms, with maxima of 52 and 136 ms. The shared machine and small samples make these timings unsuitable as release thresholds. Live host latency, concurrent production decisions and licensed competitor parity remain unverified.
