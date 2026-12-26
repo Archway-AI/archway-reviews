@@ -197,6 +197,9 @@ experiment excludes database time, file parsing and compilation, and makes no cl
 about a persistent worker, Wasm or other import stages. No production path calls
 the benchmark.
 
+For standalone JSON files, use the [separate command benchmark](rating-files.md).
+It includes file parsing, inventory, output and process startup for both engines.
+
 ## Release gates still open
 
 Obtain independently counted licensed exports, including Yotpo Q&A and a final

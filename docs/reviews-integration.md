@@ -96,7 +96,7 @@ Produce two JSON arrays using the same catalog ID mapping, grouping rules, cutof
 node scripts/reconcile-ratings.ts source.json candidate.json
 ```
 
-Exit 0 means all supplied buckets agree. Exit 1 reports candidate minus source by bucket, including subjects present on only one side. Exit 2 means incomplete or malformed input. Missing subjects on both sides cannot be detected. Check each inventory independently.
+Exit 0 means all supplied buckets agree. Exit 1 reports candidate minus source by bucket, including subjects present on only one side. Exit 2 means incomplete or malformed input. The two-file command cannot detect subjects missing from both sides. Use the [inventory comparison](rating-files.md) with a separately counted catalog for cutover. It checks disjoint export parts and flags shared omissions and unexpected subjects.
 
 ## Merchant and shopper workflows
 

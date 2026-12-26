@@ -6,6 +6,8 @@ A merchant should be able to switch, keep operating on Monday morning and explai
 
 **Release decision — incomplete.** This is a first audit of vendor documentation and candidate code. Vendor mentions identify examples to match, never evidence that an unlisted vendor lacks the feature. Check plan, region, partner and account entitlements against a licensed reference store. This matrix contains groups of tests, so counting rows would overstate progress. For each vendor, record one test per distinct task, platform, plan restriction and outcome. The denominator is the union of those tasks. Only a reproducible pass on the target build counts. Open, partial, inaccessible and partner-dependent cases stay in the denominator. Never claim complete parity until the inventory itself has been verified.
 
+The December 26 follow-up adds [catalog checks across disjoint rating exports](rating-files.md) for M02, [cross-upload Yotpo reply restrictions](yotpo-overlap.md#handle-rejected-scores-and-private-replies) for M04, [bounded CSV comparisons](csv-file-check.md) for M01 and [reservation reconciliation](reviews-acceptance.md#reconcile-pending-coupons) for C08 and M10. These checks use generated data. Plan and installed-host evidence remains open.
+
 Use the [plan and host register](reviews-resumption.md#comparison-register) for task-level evidence. See the [integration evidence and open gates](reviews-integration.md) before scheduling a pilot.
 
 ## Start where a merchant works

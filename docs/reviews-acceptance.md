@@ -37,6 +37,14 @@ The loopback browser fixture exercises keyboard selection, disabled terms, edits
 
 Before enabling new links, update all collection and award workers together. An older worker ignores the extra fields. Pause issuance before rollback and reconcile pending provider calls. Each link stands alone, including reminders. Older, SMS and customer-account links without signed offer terms retain their submission-time rules. To show reward messages, match the form’s `incentiveVersion` to the receipt’s version and require a new review with `incentiveStatus` set to `offered`. A version authorizes no reward. No prior invitations or reviews are reconstructed. Before a pilot, verify the handling of those links, in-flight provider changes, loyalty delivery and withdrawal receipts with the authorized operator.
 
+### Reconcile pending coupons
+
+A lead can read `GET /v1/admin/incentives/reservations?limit=50` in the active store. Follow the returned `next` value as `after` until it is null. The limit is 1–200. The list uses review UUID order and contains only review ID, reservation time, expiration time and an expiry flag. Erased reviews are excluded. A page is a live read. For a cutoff, pause writers and check again from the beginning.
+
+Pending means a reservation exists without a completed local issuance. A provider may already have accepted the request. Keep issuance and sending paused until the authorized operator reconciles the provider receipt, submitted terms, active order and eligibility. At expiry, leave the record for investigation. Never create a second code or email a customer based on this list.
+
+The [workflow regression](../test/service/incentives-inactive-tenant.test.ts) exercises loss of billing access after reservation. Restoring access and repeating the submitted event does not restart that completed job. The existing issue operation can retry a still-eligible reservation using the same code. It does not send the coupon email. Confirm delivery separately. To profile a two-row page on each local host fixture, set `REVIEWS_JOURNEY_BENCH=1` and run that file with `--silent=false`.
+
 ## Compare concurrent inbox reads
 
 Use a second clean checkout of this repository with frozen dependencies at `496619706fb5d25715ef9aeb67c7b63c8648a321`. Both revisions perform three page statements. The [published filter](../src/store/decided-reviews.ts) now matches tenant revisions by rating and checks the published revision pointer before searching for active decisions. The cached published rating can drift. Pending edits remain excluded. Text search and other states retain the existing path.
