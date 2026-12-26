@@ -129,7 +129,7 @@ describe("W0d bulk moderation: selection", () => {
     expect(bulkDecide).toHaveBeenCalledTimes(1);
   });
   it("reads just the selected receipt in a 50-row batch and cancels the read when stores change", async () => {
-    const items = await queueOf(50);
+    const queue = await queueOf(50);
     const store = createSampleReviewsAdminClient();
     const decision = (await store.getDecidedReview("rev-d-201")).decision;
     const pending = deferred<Awaited<ReturnType<ReviewsAdminClient["getReviewTimeline"]>>>();
@@ -139,7 +139,7 @@ describe("W0d bulk moderation: selection", () => {
     const view = mount(queueForTenant("A"), {
       client: {
         ...store,
-        getModerationQueue: async () => items,
+        getModerationQueue: async () => queue,
         bulkDecide: async ({ commandId, items }) => ({
           succeeded: items.map(({ reviewId }) => ({
             reviewId,

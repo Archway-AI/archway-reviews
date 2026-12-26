@@ -201,7 +201,7 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
     const parts = rows.map((item, i) => file("part" + i, [item]));
     for (const count of [64, 65]) {
       const selected = rows.slice(0, count);
-      const catalog = file(
+      const expectedCatalog = file(
         "expected",
         selected.map(({ scope, id }) => ({ scope, id })),
       );
@@ -218,10 +218,7 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
         count === 64 ? 0 : 2,
       );
       const more = parts.slice(1, count).flatMap((path) => ["--candidate-part", path]);
-      compare(
-        [file("all", selected), parts[0]!, "--inventory", catalog, ...more],
-        count === 64 ? 0 : 2,
-      );
+      compare([all, parts[0]!, "--inventory", expectedCatalog, ...more], count === 64 ? 0 : 2);
     }
     const oversized = join(dir, "oversized");
     const inventory = Array.from({ length: 300_001 }, (_, i) =>
@@ -290,11 +287,12 @@ it("binds ordered inventory pages independently from both observed partitions", 
     inventory: { subjects: 2, missingFromBoth: [], unexpected: [] },
     receiptSha256: pin,
   });
+  const lastPart = inputs.length - 1;
   for (const changed of [
     inputs.slice(0, -2),
-    inputs.with(3, last).with(-1, first),
+    inputs.with(3, last).with(lastPart, first),
     [...inputs, "--inventory-part", catalog],
-    inputs.with(-1, catalog),
+    inputs.with(lastPart, catalog),
     [...args, "--inventory-part", last],
   ])
     compare(changed, 2);
