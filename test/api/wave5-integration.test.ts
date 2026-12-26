@@ -144,6 +144,27 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         ).status,
       ).toBe(200);
 
+      // Starter supports coupons. The merchant can use MCP only after the plan upgrade.
+      const program = {
+        enabled: true,
+        rewardType: "percentage_off",
+        rewardValue: 15,
+        codePrefix: "HONEST",
+        expiresInDays: 30,
+        requireMedia: true,
+        disclosureText: "Equal thank-you coupon for every 1-5 star review with media.",
+      };
+      const programPath = "/v1/admin/incentives/program";
+      const programBody = JSON.stringify(program);
+      const offer = await app(
+        new Request(`${baseEnv.APP_BASE_URL}${programPath}`, {
+          method: "PUT",
+          headers: adminHeaders("PUT", programPath, tenant.id, w.clock.now().getTime(), programBody),
+          body: programBody,
+        }),
+      );
+      expect(offer.status).toBe(200);
+
       // 2. Buyer submits a 1-star review on `book-a` via signed collection link and uploads an MP4 video!
       const token = mintCollectionLinkToken(
         config.keyring,
@@ -168,7 +189,9 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         }),
       );
       expect(submitRes.status).toBe(201);
-      const { reviewId } = (await submitRes.json()) as { reviewId: string };
+      const receipt = (await submitRes.json()) as { reviewId: string };
+      expect(receipt).toMatchObject({ incentiveStatus: "offered" });
+      const { reviewId } = receipt;
 
       const starterVideoRes = await app(
         new Request(
@@ -349,15 +372,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       await deps.mcp.callTool(
         { tenantId: tenant.id, actor: lead },
         "reviews_incentive_program_set",
-        {
-          enabled: true,
-          rewardType: "percentage_off",
-          rewardValue: 15,
-          codePrefix: "HONEST",
-          expiresInDays: 30,
-          requireMedia: true,
-          disclosureText: "Equal thank-you coupon for every 1-5 star review with media.",
-        },
+        program,
       );
       const issued = (await deps.mcp.callTool(
         { tenantId: tenant.id, actor: lead },
