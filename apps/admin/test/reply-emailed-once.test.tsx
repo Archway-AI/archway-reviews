@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdminReviewReplyPage, ReviewsAdminClient } from "../src/client.ts";
+import {
+  type AdminReviewReplyPage,
+  type ReviewsAdminClient,
+  ReviewsAdminApiError,
+} from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { ReplyComposer } from "../src/studio/views/reviews/DrawerSections.tsx";
 import { byText, click, mount, setValue, settle, textareaByLabel } from "./dom-harness.tsx";
@@ -74,10 +78,59 @@ describe("an emailed reply that is not on the site", () => {
     click(byText(row("mail"), "button", "Show on site"));
     await settle();
 
+    // It cannot be taken back, so the first click only asks.
+    expect(showReply).not.toHaveBeenCalled();
+    expect(row("mail").textContent).toContain("Everyone will be able to read it");
+    expect(row("mail").textContent).toContain("cannot be taken off again on its own");
+    click(byText(row("mail"), "button", "Cancel"));
+    await settle();
+    expect(showReply).not.toHaveBeenCalled();
+
+    click(byText(row("mail"), "button", "Show on site"));
+    click(byText(row("mail"), "button", "Yes, show it"));
+    await settle();
+
     expect(showReply).toHaveBeenCalledExactlyOnceWith(item.id, "mail");
     expect(postReply).toHaveBeenCalledOnce();
     expect(row("mail").textContent).toContain("Shown on site · Emailed to buyer");
     expect(row("mail").textContent).not.toContain("Show on site");
     expect(container.querySelector("[data-reply-notice]")).toBeNull();
+  });
+});
+
+describe("showing a reply whose text only a lead may publish", () => {
+  it("says why it was refused", async () => {
+    const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
+    const first = page.items[0];
+    if (!first) throw new Error("sample has no published review");
+    const item = { ...first, replyCount: 1 };
+    const at = new Date("2026-11-30T12:00:00Z");
+    const listReviewReplies = async () => ({
+      items: [{ id: "mail", body: "Legal.", shownOnSite: false, emailed: true, createdAt: at }],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+    const showReply = async () => {
+      throw new ReviewsAdminApiError(422, "invalid_content", "refused", {
+        reason: "reply_lint_blocked",
+        hits: [{ rule: "legal_threat", match: "legal action" }],
+      });
+    };
+    const client = { ...sample, listReviewReplies, showReply };
+    const view = mount(<ReplyComposer item={item} />, {
+      client: client as Partial<ReviewsAdminClient>,
+    });
+    mounted.push(view);
+    await settle();
+    const { container } = view;
+
+    click(byText(container, "button", "Show on site"));
+    click(byText(container, "button", "Yes, show it"));
+    await settle();
+
+    expect(container.querySelector('[data-reply="mail"]')?.textContent).toContain(
+      "Replies can't threaten a reviewer.",
+    );
   });
 });

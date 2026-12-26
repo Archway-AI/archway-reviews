@@ -21,12 +21,15 @@ const config = parseRuntimeConfig({
   ADMIN_HMAC_SECRET: adminSecret,
 });
 
-/** A mail provider that lets a test act while an email is on its way out. */
+/** A mail provider that lets a test act before and after it accepts an email. */
 class Mail extends CaptureMailProvider {
   whileSending: () => Promise<void> = async () => {};
+  onceAccepted: () => Promise<void> = async () => {};
   override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
     await this.whileSending();
-    return super.sendRaw(payload);
+    const sent = await super.sendRaw(payload);
+    await this.onceAccepted();
+    return sent;
   }
 }
 
@@ -143,5 +146,64 @@ describe("a reply that is emailed while an import holds the review", () => {
     expect((await admin("PATCH", route, { shownOnSite: true })).status).toBe(200);
     expect(await storefrontReplies()).toEqual([body]);
     expect(mail.sent).toHaveLength(1);
+  });
+
+  const replyIds = async () => {
+    const listed = await admin("GET", `reviews/${reviewId}/replies`);
+    const { items } = (await listed.json()) as { items: { id: string }[] };
+    return items.map((item) => item.id);
+  };
+
+  const emailReply = (shownOnSite: boolean) =>
+    admin("POST", `reviews/${reviewId}/replies`, {
+      body: "We are sending a new one.",
+      shownOnSite,
+      emailed: true,
+      recipientEmail: "sam@example.com",
+    });
+
+  it.each([true, false])(
+    "keeps a reply the mail service accepted when recording the email fails (show on site: %s)",
+    async (shownOnSite) => {
+      const sent = mail.sent.length;
+      const holder = await w.pool.connect();
+      let posted: Response;
+      try {
+        // The store's row is locked as soon as the mail service has the email.
+        mail.onceAccepted = async () => {
+          await holder.query("begin");
+          await holder.query("select 1 from tenant where id = $1 for update", [tenant.id]);
+        };
+        posted = await emailReply(shownOnSite);
+      } finally {
+        mail.onceAccepted = async () => {};
+        await holder.query("rollback");
+        holder.release();
+      }
+
+      expect(posted.status).toBe(201);
+      const reply = (await posted.json()) as { id: string };
+      expect(reply).toMatchObject({ emailed: true, shownOnSite: false });
+      expect(await replyIds()).toContain(reply.id);
+      expect(mail.sent).toHaveLength(sent + 1);
+    },
+  );
+
+  it("withdraws a reply the mail service refuses", async () => {
+    const before = await replyIds();
+    const sent = mail.sent.length;
+    let posted: Response;
+    try {
+      mail.whileSending = async () => {
+        throw new Error("Mail delivery failed (422)");
+      };
+      posted = await emailReply(true);
+    } finally {
+      mail.whileSending = async () => {};
+    }
+
+    expect(posted.ok).toBe(false);
+    expect(await replyIds()).toEqual(before);
+    expect(mail.sent).toHaveLength(sent);
   });
 });

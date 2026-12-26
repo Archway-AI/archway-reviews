@@ -1,5 +1,5 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import type pg from "pg";
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
 import { emailHmac } from "../../src/domain/email.ts";
@@ -858,6 +858,67 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       ).rejects.toMatchObject({ detail: { reason: "reply_not_delivered" } });
       expect(await replyCount()).toBe(0);
       expect(await outboxCount()).toBeGreaterThan(outboxWhileShown);
+    });
+
+    it("withdraws a refused reply shown during the send while an import holds the review", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-shown-refused-held.example.com",
+      );
+      const impatient = new pg.Pool({ ...w.pool.options, lock_timeout: 500, max: 2 });
+      const importer = await w.pool.connect();
+      const replies: ReplyService = createReplyService({
+        pool: impatient,
+        clock: w.clock,
+        sender: {
+          async send(req) {
+            await replies.showReply(tenantId, req.idempotencyKey.replace("reply:", ""), moderator);
+            await importer.query("begin");
+            await importer.query("select 1 from review where id = $1 for update", [reviewId]);
+            return {
+              ok: false,
+              status: "rejected",
+              deliveryId: "d1",
+              provider: "capture",
+            } as never;
+          },
+        },
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      try {
+        await expect(
+          replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+        ).rejects.toMatchObject({ detail: { reason: "reply_not_delivered" } });
+        expect(await replyCount()).toBe(0);
+      } finally {
+        await importer.query("rollback");
+        importer.release();
+        await impatient.end();
+      }
+    });
+
+    it("lets only a lead use Show on site on a reply with flagged text", async () => {
+      const { tenantId, reviewId, replies } = await replyWorld("reply-show-flagged.example.com");
+      const reply = await replies.postReply(
+        tenantId,
+        reviewId,
+        {
+          ...emailedReply("sam@example.com"),
+          body: "We will take legal action.",
+          leadOverride: true,
+        },
+        lead,
+      );
+      await expect(replies.showReply(tenantId, reply.id, moderator)).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "reply_lint_blocked", hits: [{ rule: "legal_threat" }] },
+      });
+      await expect(replies.listReplies(tenantId, reviewId)).resolves.toMatchObject([
+        { id: reply.id, shownOnSite: false },
+      ]);
+      await expect(replies.showReply(tenantId, reply.id, lead)).resolves.toMatchObject({
+        shownOnSite: true,
+      });
     });
 
     it("shows only an emailed reply, so a private imported one stays private", async () => {
