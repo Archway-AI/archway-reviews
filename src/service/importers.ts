@@ -882,7 +882,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           : merges;
         for (const prep of activeVetoes) {
           const match = existingByRef.get(`${prep.row.source}\0${prep.row.sourceId}`);
-          if (match && match.state !== "erased" && !mappingConflict(prep, match)) {
+          if (
+            match &&
+            match.state !== "erased" &&
+            match.productId === prep.resolvedProductId &&
+            (!prep.row.variantId || prep.row.variantId === match.variantId)
+          ) {
             replyMatches.push({ prep, matched: match });
           }
         }
