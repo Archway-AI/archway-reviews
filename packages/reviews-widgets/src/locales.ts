@@ -59,6 +59,8 @@ export function widgetDirection(locale: string): WidgetDirection {
  */
 export const I18N_KEYS = [
   "reviews",
+  "recent_reviews",
+  "recent_media",
   "questions",
   "write_review",
   "ask_question",
@@ -146,6 +148,8 @@ export interface WidgetStrings {
   readonly sample: string;
   readonly noteInsider: string;
   readonly noteVerifiedBuyer: string;
+  readonly recentReviews: string;
+  readonly recentMedia: string;
   readonly noteMaterialConnection: string;
   readonly noteIncentivized: string;
   readonly acrossVariants: PluralForms;
@@ -182,6 +186,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Received free product in exchange for an honest review",
     noteInsider: "The reviewer is connected to the brand.",
     noteVerifiedBuyer: "A purchase is linked to this review.",
+    recentReviews: "Recent reviews only",
+    recentMedia: "Recent reviews with media only",
     noteMaterialConnection:
       "labelled reviews come from employees or others connected to the brand (FTC 16 CFR 465).",
     noteIncentivized: "A reward was offered for this review.",
@@ -215,6 +221,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Recibió un producto gratis a cambio de una reseña sincera",
     noteInsider: "Quien escribió la reseña tiene una relación con la marca.",
     noteVerifiedBuyer: "Esta reseña está vinculada a una compra.",
+    recentReviews: "Solo reseñas recientes",
+    recentMedia: "Solo reseñas recientes con fotos o vídeos",
     noteMaterialConnection:
       "las reseñas etiquetadas proceden de empleados u otras personas vinculadas a la marca (FTC 16 CFR 465).",
     noteIncentivized: "Se ofreció una recompensa por escribir esta reseña.",
@@ -248,6 +256,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Produit gratuit reçu en échange d’un avis honnête",
     noteInsider: "La personne qui a rédigé cet avis a un lien avec la marque.",
     noteVerifiedBuyer: "Cet avis est lié à un achat.",
+    recentReviews: "Avis récents uniquement",
+    recentMedia: "Avis récents avec photo ou vidéo uniquement",
     noteMaterialConnection:
       "les avis signalés proviennent d’employés ou d’autres personnes liées à la marque (FTC 16 CFR 465).",
     noteIncentivized: "Une contrepartie a été proposée pour cet avis.",
@@ -281,6 +291,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Kostenloses Produkt für eine ehrliche Bewertung erhalten",
     noteInsider: "Die bewertende Person steht in Verbindung mit der Marke.",
     noteVerifiedBuyer: "Diese Bewertung ist mit einem Kauf verknüpft.",
+    recentReviews: "Nur aktuelle Bewertungen",
+    recentMedia: "Nur aktuelle Bewertungen mit Foto oder Video",
     noteMaterialConnection:
       "Gekennzeichnete Bewertungen stammen von Mitarbeitenden oder anderen Personen mit Verbindung zur Marke (FTC 16 CFR 465).",
     noteIncentivized: "Für diese Bewertung wurde eine Prämie angeboten.",
@@ -314,6 +326,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Prodotto gratuito ricevuto in cambio di una recensione sincera",
     noteInsider: "Chi ha scritto la recensione ha un legame con il marchio.",
     noteVerifiedBuyer: "Questa recensione è collegata a un acquisto.",
+    recentReviews: "Solo recensioni recenti",
+    recentMedia: "Solo recensioni recenti con foto o video",
     noteMaterialConnection:
       "le recensioni contrassegnate provengono da dipendenti o da altre persone legate al marchio (FTC 16 CFR 465).",
     noteIncentivized: "È stata offerta una ricompensa per questa recensione.",
@@ -347,6 +361,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Recebeu um produto gratuito em troca de uma avaliação sincera",
     noteInsider: "Quem escreveu a avaliação tem uma ligação com a marca.",
     noteVerifiedBuyer: "Esta avaliação está associada a uma compra.",
+    recentReviews: "Apenas avaliações recentes",
+    recentMedia: "Apenas avaliações recentes com fotos ou vídeos",
     noteMaterialConnection:
       "as avaliações identificadas vêm de funcionários ou de outras pessoas ligadas à marca (FTC 16 CFR 465).",
     noteIncentivized: "Foi oferecida uma recompensa por esta avaliação.",
@@ -380,6 +396,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Gratis product ontvangen in ruil voor een eerlijke review",
     noteInsider: "De schrijver van deze review is verbonden aan het merk.",
     noteVerifiedBuyer: "Deze review is gekoppeld aan een aankoop.",
+    recentReviews: "Alleen recente beoordelingen",
+    recentMedia: "Alleen recente beoordelingen met foto of video",
     noteMaterialConnection:
       "gelabelde beoordelingen zijn afkomstig van medewerkers of anderen die verbonden zijn aan het merk (FTC 16 CFR 465).",
     noteIncentivized: "Voor deze review is een beloning aangeboden.",
@@ -413,6 +431,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Fick en gratis produkt i utbyte mot ett ärligt omdöme",
     noteInsider: "Den som skrev omdömet har en koppling till varumärket.",
     noteVerifiedBuyer: "Omdömet är kopplat till ett köp.",
+    recentReviews: "Endast nya recensioner",
+    recentMedia: "Endast nya recensioner med bild eller video",
     noteMaterialConnection:
       "märkta recensioner kommer från anställda eller andra som har en koppling till varumärket (FTC 16 CFR 465).",
     noteIncentivized: "En belöning erbjöds för omdömet.",
@@ -446,6 +466,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Modtog et gratis produkt til gengæld for en ærlig anmeldelse",
     noteInsider: "Anmelderen har en tilknytning til mærket.",
     noteVerifiedBuyer: "Anmeldelsen er knyttet til et køb.",
+    recentReviews: "Kun nyere anmeldelser",
+    recentMedia: "Kun nyere anmeldelser med foto eller video",
     noteMaterialConnection:
       "mærkede anmeldelser kommer fra ansatte eller andre med tilknytning til mærket (FTC 16 CFR 465).",
     noteIncentivized: "Der blev tilbudt en belønning for anmeldelsen.",
@@ -479,6 +501,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Fikk et gratis produkt i bytte mot en ærlig omtale",
     noteInsider: "Den som skrev omtalen har en tilknytning til merket.",
     noteVerifiedBuyer: "Omtalen er knyttet til et kjøp.",
+    recentReviews: "Kun nyere anmeldelser",
+    recentMedia: "Kun nyere anmeldelser med bilde eller video",
     noteMaterialConnection:
       "merkede anmeldelser kommer fra ansatte eller andre med tilknytning til merkevaren (FTC 16 CFR 465).",
     noteIncentivized: "Det ble tilbudt en belønning for denne omtalen.",
@@ -512,6 +536,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Sai ilmaisen tuotteen vastineeksi rehellisestä arvostelusta",
     noteInsider: "Arvostelijalla on yhteys tuotemerkkiin.",
     noteVerifiedBuyer: "Arvostelu liittyy ostokseen.",
+    recentReviews: "Vain uusimmat arvostelut",
+    recentMedia: "Vain uusimmat kuvan tai videon sisältävät arvostelut",
     noteMaterialConnection:
       "merkityt arvostelut ovat peräisin työntekijöiltä tai muilta tuotemerkkiin liittyviltä henkilöiltä (FTC 16 CFR 465).",
     noteIncentivized: "Arvostelusta tarjottiin palkkio.",
@@ -550,6 +576,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Otrzymano bezpłatny produkt w zamian za szczerą opinię",
     noteInsider: "Osoba wystawiająca opinię jest związana z marką.",
     noteVerifiedBuyer: "Ta opinia jest powiązana z zakupem.",
+    recentReviews: "Tylko najnowsze opinie",
+    recentMedia: "Tylko najnowsze opinie ze zdjęciami lub filmami",
     noteMaterialConnection:
       "oznaczone opinie pochodzą od pracowników lub innych osób związanych z marką (FTC 16 CFR 465).",
     noteIncentivized: "Za tę opinię zaoferowano nagrodę.",
@@ -593,6 +621,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "率直なレビューと引き換えに商品を無料で受け取りました",
     noteInsider: "投稿者はこのブランドと関係があります。",
     noteVerifiedBuyer: "このレビューには購入記録が紐付いています。",
+    recentReviews: "最近のレビューのみ",
+    recentMedia: "写真または動画付きの最近のレビューのみ",
     noteMaterialConnection:
       "ラベル付きのレビューは、従業員またはブランドと関係のある方によるものです（FTC 16 CFR 465）。",
     noteIncentivized: "このレビューの投稿には特典の提供がありました。",
@@ -626,6 +656,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "솔직한 리뷰를 작성하는 조건으로 제품을 무료로 받았습니다",
     noteInsider: "작성자는 이 브랜드와 관련이 있습니다.",
     noteVerifiedBuyer: "이 리뷰는 구매 기록과 연결되어 있습니다.",
+    recentReviews: "최근 리뷰만 표시",
+    recentMedia: "사진 또는 동영상이 포함된 최근 리뷰만 표시",
     noteMaterialConnection:
       "라벨이 표시된 리뷰는 직원 또는 브랜드와 관련된 사람이 작성한 것입니다(FTC 16 CFR 465).",
     noteIncentivized: "이 리뷰 작성에 대한 보상이 제안되었습니다.",
@@ -659,6 +691,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "免费获得产品，以换取真实评价",
     noteInsider: "评价者与该品牌有关联。",
     noteVerifiedBuyer: "这条评价关联了一笔购买记录。",
+    recentReviews: "仅显示近期评价",
+    recentMedia: "仅显示含照片或视频的近期评价",
     noteMaterialConnection: "带标签的评价来自员工或与品牌有关联的人员（FTC 16 CFR 465）。",
     noteIncentivized: "商家为撰写这条评价提供了奖励。",
     acrossVariants: { other: "涵盖 {count} 个款式" },
@@ -698,6 +732,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "حصل على منتج مجاني مقابل مراجعة صادقة",
     noteInsider: "لصاحب المراجعة صلة بالعلامة التجارية.",
     noteVerifiedBuyer: "ترتبط هذه المراجعة بعملية شراء.",
+    recentReviews: "المراجعات الحديثة فقط",
+    recentMedia: "المراجعات الحديثة التي تتضمن صورًا أو مقاطع فيديو فقط",
     noteMaterialConnection:
       "التقييمات الموسومة صادرة عن موظفين أو أشخاص تربطهم صلة بالعلامة التجارية (FTC 16 CFR 465).",
     noteIncentivized: "عُرضت مكافأة مقابل كتابة هذه المراجعة.",
@@ -750,6 +786,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "המוצר התקבל בחינם בתמורה לביקורת כנה",
     noteInsider: "לכותב הביקורת יש קשר למותג.",
     noteVerifiedBuyer: "הביקורת הזו מקושרת לרכישה.",
+    recentReviews: "ביקורות אחרונות בלבד",
+    recentMedia: "ביקורות אחרונות עם תמונה או סרטון בלבד",
     noteMaterialConnection:
       "ביקורות מסומנות מגיעות מעובדים או מאחרים הקשורים למותג (FTC 16 CFR 465).",
     noteIncentivized: "הוצעה הטבה תמורת כתיבת הביקורת הזו.",
@@ -783,6 +821,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     sample: "Dürüst bir değerlendirme karşılığında ücretsiz ürün aldı",
     noteInsider: "Değerlendirmeyi yazan kişinin markayla bağlantısı var.",
     noteVerifiedBuyer: "Bu değerlendirme bir satın alma kaydıyla bağlantılıdır.",
+    recentReviews: "Yalnızca son yorumlar",
+    recentMedia: "Yalnızca fotoğraf veya video içeren son yorumlar",
     noteMaterialConnection:
       "etiketli yorumlar çalışanlardan veya markayla bağlantılı diğer kişilerden gelir (FTC 16 CFR 465).",
     noteIncentivized: "Bu değerlendirme için bir ödül teklif edildi.",

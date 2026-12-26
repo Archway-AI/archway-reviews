@@ -279,6 +279,8 @@
 <script type="application/json" data-archway-i18n>
 {
   "reviews": {{ 'archway_reviews.widget.reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "recent_reviews": {{ 'archway_reviews.widget.recent_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "recent_media": {{ 'archway_reviews.widget.recent_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "questions": {{ 'archway_reviews.widget.questions' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "write_review": {{ 'archway_reviews.widget.write_review' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "ask_question": {{ 'archway_reviews.widget.ask_question' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
