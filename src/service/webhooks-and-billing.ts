@@ -493,7 +493,12 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
               continue;
             }
             const nextAttemptAt = row.enabled
-              ? nextWebhookRetryAt(row.attempts + 1, finishedAt, outcome.retryAfter)
+              ? nextWebhookRetryAt(
+                  row.attempts + 1,
+                  finishedAt,
+                  outcome.failure.statusCode,
+                  outcome.retryAfter,
+                )
               : null;
             const recorded = await run(tenantId, (db) =>
               store.markFailed(db, tenantId, row.id, {

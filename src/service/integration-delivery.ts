@@ -212,7 +212,7 @@ function retryOrDeadLetter(
   now: Date,
   retryAfter?: RetryAfter,
 ): store.DeliveryOutcome {
-  const nextAttemptAt = nextWebhookRetryAt(row.attempts + 1, now, retryAfter);
+  const nextAttemptAt = nextWebhookRetryAt(row.attempts + 1, now, statusCode, retryAfter);
   return nextAttemptAt
     ? { status: "pending", nextAttemptAt, statusCode, error }
     : { status: "dead_letter", statusCode, error };

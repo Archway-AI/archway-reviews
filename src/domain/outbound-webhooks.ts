@@ -97,6 +97,7 @@ export function deliveryRetryAfter(values?: readonly string[]): RetryAfter | und
 export function nextWebhookRetryAt(
   attempts: number,
   now: Date,
+  status?: number | null,
   retryAfter?: RetryAfter,
 ): Date | null {
   if (!Number.isSafeInteger(attempts) || attempts < 1) {
@@ -108,7 +109,9 @@ export function nextWebhookRetryAt(
       Math.min(attempts - 1, WEBHOOK_RETRY_BACKOFF_SECONDS.length - 1)
     ]!;
   const backoff = now.getTime() + delay * 1000;
-  if (!retryAfter) return new Date(backoff);
+  if (!retryAfter || (status !== 429 && status !== 503)) return new Date(backoff);
+  const value = "seconds" in retryAfter ? retryAfter.seconds : retryAfter.atMs;
+  if (!Number.isSafeInteger(value)) return new Date(backoff);
   const requested =
     "seconds" in retryAfter ? now.getTime() + retryAfter.seconds * 1000 : retryAfter.atMs;
   const ceiling = now.getTime() + WEBHOOK_RETRY_BACKOFF_SECONDS.at(-1)! * 1000;

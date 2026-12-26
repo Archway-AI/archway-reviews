@@ -210,10 +210,24 @@ describe("outbound webhook domain", () => {
     expect(nextWebhookRetryAt(9, now)).toBeNull();
   });
 
+  it("checks custom transport hints against the status and clock", () => {
+    const now = new Date("2026-12-01T00:00:00Z");
+    const normal = nextWebhookRetryAt(1, now);
+    for (const status of [null, 408, 500, 502])
+      expect(nextWebhookRetryAt(1, now, status, { seconds: 3600 })).toEqual(normal);
+    for (const status of [429, 503]) {
+      expect(nextWebhookRetryAt(1, now, status, { seconds: NaN })).toEqual(normal);
+      expect(nextWebhookRetryAt(1, now, status, { atMs: Infinity })).toEqual(normal);
+      expect(nextWebhookRetryAt(1, now, status, { seconds: 3600 })).toEqual(
+        new Date("2026-12-01T01:00:00Z"),
+      );
+    }
+  });
+
   it("keeps Retry-After between the normal backoff and the longest retry window", () => {
     const now = new Date("2026-12-01T00:00:00Z");
     const due = (values: string[], attempts = 1) =>
-      nextWebhookRetryAt(attempts, now, deliveryRetryAfter(values))?.toISOString();
+      nextWebhookRetryAt(attempts, now, 429, deliveryRetryAfter(values))?.toISOString();
     expect(due([" 00120 "])).toBe("2026-12-01T00:02:00.000Z");
     expect(due(["Tue, 01 Dec 2026 00:03:01 GMT"])).toBe("2026-12-01T00:03:01.000Z");
     expect(due(["120"], 2)).toBe("2026-12-01T00:05:00.000Z");
