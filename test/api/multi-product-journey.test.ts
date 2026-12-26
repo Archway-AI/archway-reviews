@@ -18,6 +18,7 @@ import { createQueryCounter } from "../support/query-counter.ts";
 import { DAY, lead, TestClock } from "../support/world.ts";
 
 const origin = "https://reviews.example.org";
+const disclosure = "The same coupon is offered for every honest review regardless of rating.";
 const products = [
   { productId: "mug", rating: 1, body: "The handle was loose. Batch sample A." },
   { productId: "kettle", rating: 5, body: "The lid stays closed. Batch sample B." },
@@ -88,7 +89,7 @@ async function setup(host: Host, counter: ReturnType<typeof createQueryCounter>)
       codePrefix: "THANKS",
       expiresInDays: 30,
       requireMedia: false,
-      disclosureText: "The same coupon is offered for every honest review regardless of rating.",
+      disclosureText: disclosure,
     },
     lead,
   );
@@ -157,6 +158,7 @@ function expectStorefront(
   expect(html).toContain('data-rating="' + rating.toFixed(1) + '"');
   expect(html).toContain('id="review-' + reviewId + '"');
   expect(html).toContain('class="archway-badge-incentive"');
+  expect(product.review![0]!.reviewBody).toContain("[Incentivized review]");
   expect(html).toContain('class="archway-badge-verified"');
   expect(html).toContain("<p>" + body + "</p>");
   expect(product.aggregateRating).toMatchObject({
@@ -260,7 +262,7 @@ it.each(["shopify", "commerce"] as const)(
       expect(form.status).toBe(200);
       expect(await form.json()).toMatchObject({
         items: products.map(({ productId }) => ({ productId })),
-        incentiveDisclosure: expect.any(String),
+        incentiveDisclosure: disclosure,
       });
       const reviews: Review[] = [];
       for (const product of products) {
@@ -273,7 +275,18 @@ it.each(["shopify", "commerce"] as const)(
               body: JSON.stringify(product),
             }),
           );
+        const sqlBeforeSubmit = counter.sqlCount();
+        const submitStart = performance.now();
         const response = await submit();
+        if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
+          console.info(
+            JSON.stringify({
+              host,
+              submitMs: performance.now() - submitStart,
+              submitSql: counter.sqlCount() - sqlBeforeSubmit,
+            }),
+          );
+        }
         expect(response.status).toBe(201);
         const result = (await response.json()) as { reviewId: string; revision: number };
         expect(result.revision).toBe(1);
@@ -321,9 +334,21 @@ it.each(["shopify", "commerce"] as const)(
           expect(summary.count).toBe(count);
           expect(summary.average).toBe(show ? rating : null);
           expect(items).toHaveLength(count);
-          expect((await get("/v1/" + publicKey + "/reviews/" + reviewId)).status).toBe(
-            show ? 200 : 404,
-          );
+          const byId = await get("/v1/" + publicKey + "/reviews/" + reviewId);
+          expect(byId.status).toBe(show ? 200 : 404);
+          if (show) {
+            expect(await byId.json()).toMatchObject({
+              review: {
+                id: reviewId,
+                productId,
+                rating,
+                body: review.body,
+                verifiedBuyer: true,
+                incentiveDisclosed: true,
+                incentiveDisclosure: "Incentivized review",
+              },
+            });
+          }
           expectStorefront(review, show, items, html, xml, entries);
         }
       }
@@ -340,6 +365,8 @@ it.each(["shopify", "commerce"] as const)(
         );
         visible.add(productId);
       }
+      expect(couponProvider.issued).toHaveLength(0);
+      await reconcile(visible);
       await incentiveAutomation.processDueJobs("due");
       expect(couponProvider.issued).toHaveLength(2);
       await reconcile(visible);

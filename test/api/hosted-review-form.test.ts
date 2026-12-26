@@ -243,6 +243,62 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(view.incentiveDisclosure).toBeNull();
   });
 
+  it.each(["absent", "disabled", "lapsed", "points"] as const)(
+    "captures only the entitled offer on the first signed submission (%s)",
+    async (state) => {
+      const { id, publicKey } = await w.tenant();
+      await applyPolicy(id);
+      const { collection, requests } = services(
+        new HtmlCaptureMailProvider(),
+        resolveEntitlements({
+          planTier: "growth",
+          status: state === "lapsed" ? "cancelled" : "active",
+        }),
+      );
+      if (state === "points") {
+        await createIncentiveService({ pool: w.pool, clock: w.clock }).upsertProgram(
+          id,
+          {
+            ...program,
+            rewardType: "loyalty_points",
+            disclosureText: "A photo review qualifies for points regardless of its rating.",
+          },
+          lead,
+        );
+      } else if (state !== "absent") {
+        await enableIncentive(id, { enabled: state !== "disabled" });
+      }
+      const token = await seedOrder(requests, id, "offer-" + state);
+      const input = { productId: "prod-mug", rating: 2, body: "The handle is narrow." };
+      const onsite = await collection.submitOnsite(publicKey, input);
+      const { reviewId } = await collection.submitByToken(token, input);
+      const stored = async (key: string) =>
+        withTenantTransaction(
+          w.pool,
+          id,
+          async (db) =>
+            (
+              await db.query<{ incentive: unknown }>(
+                "select incentive from review where tenant_id=$1 and id=$2",
+                [id, key],
+              )
+            ).rows[0]!.incentive,
+        );
+      const none = { kind: "none", disclosed: false };
+      const expected = state === "points" ? { kind: "points", disclosed: true } : none;
+      expect(await stored(onsite.reviewId)).toEqual(none);
+      expect(await stored(reviewId)).toEqual(expected);
+      // A later program change cannot rewrite the original offer on edit.
+      await enableIncentive(id, { enabled: state !== "points" });
+      const edited = await collection.submitByToken(token, {
+        ...input,
+        body: "The handle is narrow but fits.",
+      });
+      expect(edited).toMatchObject({ reviewId, created: false, revision: 2 });
+      expect(await stored(reviewId)).toEqual(expected);
+    },
+  );
+
   it("GET on the unsubscribe link never unsubscribes; POST does, as JSON or as a page", async () => {
     const { id: tenantId } = await w.tenant();
     await applyPolicy(tenantId);

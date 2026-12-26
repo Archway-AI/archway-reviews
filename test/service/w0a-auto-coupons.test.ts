@@ -493,6 +493,14 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
         ])
       ).rows[0]!.state;
     expect(await state()).toBe("published");
+    // The offer is already public even though this coupon still requires an attachment.
+    const page = await createPublicReads(db.pool).productPage(tenantId, "prod-e2e", {});
+    expect(page.reviews[0]).toMatchObject({
+      id: reviewId,
+      incentiveDisclosed: true,
+      incentiveDisclosure: "Incentivized review",
+    });
+    expect(coupons.issued).toHaveLength(0);
     await app.requests.processDueJobs("w");
     await app.incentiveAutomation.processDueJobs("w");
     expect(coupons.issued).toHaveLength(0);
