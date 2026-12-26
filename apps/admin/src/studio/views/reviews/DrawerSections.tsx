@@ -114,6 +114,7 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
 export function ReplyHistory(props: {
   readonly reviewId: string;
   readonly replyCount: number;
+  readonly reviewPublished: boolean;
   readonly onShown?: () => void;
 }) {
   const { client } = useStudio();
@@ -167,7 +168,7 @@ export function ReplyHistory(props: {
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
-                            {reply.shownOnSite ? null : (
+                            {reply.shownOnSite || !props.reviewPublished ? null : (
                               <ShowOnSite
                                 reviewId={props.reviewId}
                                 replyId={reply.id}
@@ -445,6 +446,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
+          reviewPublished={props.item.state === "published"}
           onShown={() => setNotice(null)}
         />
       ) : null}

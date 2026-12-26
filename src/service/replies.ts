@@ -32,7 +32,7 @@ export interface PostedReply extends ReplyRecord {
 
 // MCP callers read this too, and a failed commit can leave the reply either shown or not.
 const EMAILED_NOT_SHOWN =
-  "The email was sent, so do not send it again. The reply may not be on your site. Check it in Reviews: Show on site puts it there without an email, unless the store has closed or the review was erased.";
+  "The email was sent, so do not send it again. The reply may not be on your site. Check it in Reviews: on a published review, Show on site puts it there without an email, unless the store has closed.";
 
 export interface PostReplyInput {
   readonly body: string;

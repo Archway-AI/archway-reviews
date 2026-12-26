@@ -98,6 +98,33 @@ describe("an emailed reply that is not on the site", () => {
   });
 });
 
+describe("an emailed reply on a review that is not published", () => {
+  it.each(["unpublished", "rejected"] as const)(
+    "has no Show on site button (%s)",
+    async (state) => {
+      const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
+      const first = page.items[0];
+      if (!first) throw new Error("sample has no published review");
+      const at = new Date("2026-11-30T12:00:00Z");
+      const listReviewReplies = async () => ({
+        items: [{ id: "mail", body: "Sorry.", shownOnSite: false, emailed: true, createdAt: at }],
+        total: 1,
+        limit: 20,
+        offset: 0,
+      });
+      const view = mount(<ReplyComposer item={{ ...first, state, replyCount: 1 }} />, {
+        client: { ...sample, listReviewReplies } as Partial<ReviewsAdminClient>,
+      });
+      mounted.push(view);
+      await settle();
+
+      const row = view.container.querySelector('[data-reply="mail"]');
+      expect(row?.textContent).toContain("Emailed to buyer");
+      expect(row?.textContent).not.toContain("Show on site");
+    },
+  );
+});
+
 async function refuseFlaggedText(): Promise<never> {
   throw new ReviewsAdminApiError(422, "invalid_content", "refused", {
     reason: "reply_lint_blocked",
