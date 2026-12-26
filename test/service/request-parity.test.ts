@@ -61,10 +61,10 @@ it("keeps product exclusions across email, submission, publication and removal, 
       displayName: "Sample Buyer",
       hasMarketingConsent: true,
       isTestOrder: false,
-      items: ["excluded", "boots", "socks"].map((productId) => ({
+      items: ["excluded", "boots", "boots", "socks", "bag"].map((productId, index) => ({
         productId,
-        lineItemId: "item-" + productId,
-        title: "Product " + productId,
+        lineItemId: "item-" + index,
+        title: index === 2 ? "Another pair of boots" : "Product " + productId,
         imageUrl: null,
       })),
     };
@@ -79,16 +79,24 @@ it("keeps product exclusions across email, submission, publication and removal, 
     await request.processDueJobs("test");
     expect(mailProvider.sent.length).toBe(1);
     expect(mailProvider.html).not.toContain("Product excluded");
+    expect(mailProvider.html).toContain("Product boots");
+    expect(mailProvider.html).not.toContain("Another pair of boots");
     expect(mailProvider.html).toContain("Product socks");
+    expect(mailProvider.html).not.toContain("Product bag");
     const token = /\/v1\/collect\/([^"?]+)/.exec(mailProvider.html)?.[1] ?? "";
     const view = await form.loadFormByToken(token);
-    expect(view.items.map((i) => i.productId)).toEqual(["boots", "socks"]);
+    expect(view.items.map((i) => [i.lineItemId, i.productId])).toEqual([
+      ["item-1", "boots"],
+      ["item-3", "socks"],
+      ["item-4", "bag"],
+    ]);
     await expect(
       form.submitByToken(token, { productId: "excluded", rating: 4, body: "I bought this." }),
     ).rejects.toMatchObject({ code: "invalid_subject" });
     for (const [productId, rating] of [
       ["boots", 1],
       ["socks", 5],
+      ["bag", 3],
     ] as const) {
       const { reviewId } = await form.submitByToken(token, {
         productId,

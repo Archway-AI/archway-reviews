@@ -6,14 +6,22 @@ export function requestDelay(policy: RequestPolicyConfig, trigger: Trigger) {
     ? policy.fallbackDays
     : policy.delayDays;
 }
+/** Signed-link reviews are unique per order and product. Keep the first eligible line. */
 export function requestItems<T extends { productId: string }>(
   policy: RequestPolicyConfig,
   items: readonly T[],
+  surface: "invitation" | "form" = "invitation",
 ): T[] {
-  const excluded = new Set(policy.excludedProductIds);
-  return items
-    .filter((item) => !excluded.has(item.productId))
-    .slice(0, policy.maxProductsPerRequest);
+  const skipped = new Set(policy.excludedProductIds);
+  const selected: T[] = [];
+  for (const item of items) {
+    const { productId } = item;
+    if (skipped.has(productId)) continue;
+    skipped.add(productId);
+    selected.push(item);
+    if (surface === "invitation" && selected.length === policy.maxProductsPerRequest) break;
+  }
+  return selected;
 }
 export interface SampleOrder {
   trigger: Trigger;

@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { previewRequest, type SampleOrder } from "../../src/domain/request-preview.ts";
+import {
+  previewRequest,
+  requestItems,
+  type SampleOrder,
+} from "../../src/domain/request-preview.ts";
 import { DEFAULT_REQUEST_POLICY } from "../../src/domain/reviews-profile.ts";
 
 describe("Sample request schedule", () => {
@@ -40,4 +44,23 @@ describe("Sample request schedule", () => {
   );
   it("honors paused schedules", () =>
     expect(previewRequest({ ...policy, enabled: false }, order).days).toEqual([]));
+
+  it("counts distinct eligible products when filling the invitation", () => {
+    expect(
+      previewRequest(policy, { ...order, products: ["x", "b", "b", "x", "a", "z"] }).products,
+    ).toEqual(["b", "a"]);
+  });
+
+  it.each([2, 100, 10000])("stops reading the %i lines once it fills the invitation", (count) => {
+    let reads = 0;
+    const lines = Array.from({ length: count }, (_, i) => ({
+      line: i,
+      get productId() {
+        reads++;
+        return String(i);
+      },
+    }));
+    expect(requestItems(policy, lines).map((item) => item.line)).toEqual([0, 1]);
+    expect(reads).toBeLessThanOrEqual(4);
+  });
 });

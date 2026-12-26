@@ -29,6 +29,7 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
+import { requestItems } from "../domain/request-preview.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -209,9 +210,7 @@ async function reviewableOrder(
     (await activeRequestPolicy(db, tenantId))?.config ??
     profile?.requestPolicy ??
     DEFAULT_REQUEST_POLICY;
-  const excluded = new Set(policy.excludedProductIds);
-  // Email length limits are not a limit on how many purchased products a buyer may review.
-  const items = order.items.filter((item) => !excluded.has(item.productId));
+  const items = requestItems(policy, order.items, "form");
   return { order: { ...order, items }, profile, policy };
 }
 
@@ -557,7 +556,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             questions: await listCustomQuestions(db, tenantId),
           };
         });
-      const productIds = [...new Set(order.items.map((item) => item.productId))];
+      const productIds = order.items.map((item) => item.productId);
       // Outside the transaction: the resolver may take its own pool connection.
       const entitlements = await getEntitlements?.(tenantId);
       const incentive =
