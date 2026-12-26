@@ -9,6 +9,7 @@ import { createCustomQuestionService } from "../../src/service/custom-questions.
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { benchmarkHostedForm } from "../support/benchmark-hosted-form.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead } from "../support/world.ts";
 
@@ -231,31 +232,12 @@ it.each(["shopify", "commerce"] as const)(
         } finally {
           counter.mockRestore();
         }
-        if (process.env.REVIEWS_VARIANT_QUESTION_BENCH === "1") {
-          const elapsedMs: number[] = [];
-          const cpu = process.cpuUsage();
-          for (let sample = 0; sample < 100; sample++) {
-            const start = performance.now();
-            await collection.loadFormByToken(scale);
-            elapsedMs.push(performance.now() - start);
-          }
-          const { user, system } = process.cpuUsage(cpu);
-          elapsedMs.sort((a, b) => a - b);
-          console.info(
-            JSON.stringify({
-              host,
-              lines,
-              samples: elapsedMs.length,
-              p50: elapsedMs[49],
-              p95: elapsedMs[94],
-              p99: elapsedMs[98],
-              max: elapsedMs.at(-1),
-              nodeCpuMs: (user + system) / 1000,
-              rssBytes: process.memoryUsage().rss,
-              formsPerSecond: (1000 * elapsedMs.length) / elapsedMs.reduce((a, b) => a + b, 0),
-            }),
-          );
-        }
+        await benchmarkHostedForm(collection, scale, {
+          host,
+          lines,
+          storedRows: 0,
+          definitions: 1,
+        });
       }
       await expect(
         collection.submitOnsite(publicKey, {

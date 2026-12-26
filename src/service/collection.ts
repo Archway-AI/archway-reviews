@@ -6,7 +6,7 @@ import {
   type CollectionLinkIdentityBinding,
 } from "../domain/collection-link.ts";
 import {
-  isApplicable,
+  questionsForReview,
   parseAnswers,
   toPublicQuestion,
   type PublicQuestion,
@@ -32,7 +32,7 @@ import { requestTransition } from "../domain/request.ts";
 import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
-  countOtherAttributes,
+  reviewAttributeKeys,
   listCustomQuestions,
   replaceQuestionAttributes,
 } from "../store/custom-questions.ts";
@@ -306,15 +306,14 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     answers: Readonly<Record<string, unknown>>,
     variantId?: string,
   ): Promise<void> {
-    const questions = (await listCustomQuestions(db, tenantId)).filter((question) =>
-      isApplicable(question, productId, variantId),
+    const { questions, otherRows } = questionsForReview(
+      await listCustomQuestions(db, tenantId),
+      productId,
+      variantId,
+      (await reviewAttributeKeys(db, tenantId, [reviewId])).get(reviewId),
     );
     const keys = questions.map((question) => question.attributeKey);
-    const parsed = parseAnswers(
-      questions,
-      answers,
-      await countOtherAttributes(db, tenantId, reviewId, keys),
-    );
+    const parsed = parseAnswers(questions, answers, otherRows);
     if (!parsed.ok) {
       throw new ReviewError("invalid_content", {
         reason: "invalid_custom_answers",
@@ -531,27 +530,51 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     async loadFormByToken(token) {
       const claims = verifyToken(token);
       const { tenantId, orderId } = claims;
-      const { order, policy, defaultLocale, program, reviewed, questions, variants } =
+      const { order, policy, defaultLocale, program, reviewed, questions, variants, storedKeys } =
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockActiveTenant(db, tenantId);
           const current = await reviewableOrder(db, claims);
           const { order: live, profile } = current;
+          const existingReviews = await findReviewsByOrderAndProducts(
+            db,
+            tenantId,
+            orderId,
+            live.items.map((item) => item.productId),
+          );
+          const definitions = await listCustomQuestions(db, tenantId);
           return {
             order: live,
             variants: current.variants,
             policy: current.policy,
             defaultLocale: profile?.widgets.defaultLocale,
             program: await getProgram(db, tenantId),
-            reviewed: await findReviewsByOrderAndProducts(
+            reviewed: existingReviews,
+            questions: definitions,
+            storedKeys: await reviewAttributeKeys(
               db,
               tenantId,
-              orderId,
-              live.items.map((item) => item.productId),
+              definitions.length === 0
+                ? []
+                : Array.from(existingReviews.values(), (review) => review.id),
             ),
-            questions: await listCustomQuestions(db, tenantId),
           };
         });
-      const productIds = order.items.map((item) => item.productId);
+      const productsByQuestion = new Map<string, string[]>();
+      for (const { productId } of order.items) {
+        const existing = reviewed.get(productId);
+        const variant = variants.get(productId);
+        const selected = questionsForReview(
+          questions,
+          productId,
+          existing && existing.variantId !== variant ? undefined : variant,
+          existing && storedKeys.get(existing.id),
+        );
+        for (const { attributeKey } of selected.questions) {
+          const ids = productsByQuestion.get(attributeKey);
+          if (ids) ids.push(productId);
+          else productsByQuestion.set(attributeKey, [productId]);
+        }
+      }
       // Outside the transaction: the resolver may take its own pool connection.
       const entitlements = await getEntitlements?.(tenantId);
       const incentive =
@@ -576,15 +599,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         questions: questions
           .map((question) => ({
             ...toPublicQuestion(question),
-            forProductIds: productIds.filter((id) => {
-              const existing = reviewed.get(id);
-              const variant = variants.get(id);
-              return isApplicable(
-                question,
-                id,
-                existing && existing.variantId !== variant ? undefined : variant,
-              );
-            }),
+            forProductIds: productsByQuestion.get(question.attributeKey) ?? [],
           }))
           .filter((question) => question.forProductIds.length > 0),
       };

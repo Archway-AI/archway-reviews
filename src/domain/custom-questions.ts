@@ -459,6 +459,33 @@ export function isApplicable(
   );
 }
 
+/**
+ * Occupied keys stay editable when applicable. Other rows (including hidden
+ * answers) consume capacity. Give free slots to required questions first,
+ * breaking ties by merchant display order. Never evict a saved answer.
+ */
+export function questionsForReview(
+  definitions: readonly CustomQuestion[],
+  productId: string | null,
+  variantId?: string,
+  storedKeys: readonly string[] = [],
+) {
+  const eligible = definitions.filter((question) => isApplicable(question, productId, variantId));
+  if (storedKeys.length === 0 && eligible.length <= REVIEW_ATTRIBUTE_LIMITS.maxCount)
+    return { questions: eligible, otherRows: 0 };
+  const occupied = new Set(storedKeys);
+  const otherRows = occupied.size - eligible.filter((q) => occupied.has(q.attributeKey)).length;
+  if (eligible.length + otherRows <= REVIEW_ATTRIBUTE_LIMITS.maxCount)
+    return { questions: eligible, otherRows };
+  for (const required of [true, false]) {
+    for (const question of eligible) {
+      if (occupied.size >= REVIEW_ATTRIBUTE_LIMITS.maxCount) break;
+      if (question.required === required) occupied.add(question.attributeKey);
+    }
+  }
+  return { questions: eligible.filter((q) => occupied.has(q.attributeKey)), otherRows };
+}
+
 export function toPublicQuestion(question: CustomQuestion): PublicQuestion {
   const {
     id: _id,
@@ -534,7 +561,7 @@ function readAnswer(
 
 /**
  * Turns a buyer's answers into `review_attribute` rows. `applicable` is every question asked on
- * the review's product; `otherRows` counts the review's rows under keys no question owns, which
+ * the review's product. `otherRows` counts the review's rows outside the questions asked, which
  * a submit keeps, so the review never passes the 10-row cap. The star rating is never an input.
  */
 export function parseAnswers(
@@ -544,7 +571,7 @@ export function parseAnswers(
 ): Result<ReviewAttribute[], readonly AnswerError[]> {
   const keys = Object.keys(answers);
   const tooMany: AnswerError = { attributeKey: "*", code: "too_many_answers" };
-  if (keys.length > REVIEW_ATTRIBUTE_LIMITS.maxCount) return err([tooMany]);
+  if (keys.length + otherRows > REVIEW_ATTRIBUTE_LIMITS.maxCount) return err([tooMany]);
   const asked = new Set(applicable.map((question) => question.attributeKey));
   const errors: AnswerError[] = keys
     .filter((key) => !asked.has(key))
@@ -560,7 +587,6 @@ export function parseAnswers(
     if (typeof row === "string") errors.push({ attributeKey, code: row });
     else rows.push(row);
   }
-  if (keys.length + otherRows > REVIEW_ATTRIBUTE_LIMITS.maxCount) errors.push(tooMany);
   return errors.length > 0 ? err(errors) : ok(rows);
 }
 

@@ -8,6 +8,7 @@ import {
   parseCustomQuestionCreate,
   parseCustomQuestionPatch,
   questionLimitReason,
+  questionsForReview,
   toPublicQuestion,
   type AttributeRollup,
   type CustomQuestion,
@@ -149,7 +150,10 @@ export function createCustomQuestionService({
     ): Promise<{ readonly productId: string; readonly questions: PublicQuestion[] }> {
       return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => ({
         productId,
-        questions: (await applicableQuestions(db, tenantId, productId)).map(toPublicQuestion),
+        questions: questionsForReview(
+          await store.listActiveCustomQuestions(db, tenantId),
+          productId,
+        ).questions.map(toPublicQuestion),
       }));
     },
 
@@ -201,15 +205,14 @@ export function createCustomQuestionService({
             variants.get(review.productId) !== review.variantId)
         )
           throw new ReviewError("not_found");
-        const questions = (await store.listCustomQuestions(db, tenantId)).filter((question) =>
-          isApplicable(question, review.productId, review.variantId ?? undefined),
+        const { questions, otherRows } = questionsForReview(
+          await store.listCustomQuestions(db, tenantId),
+          review.productId,
+          review.variantId ?? undefined,
+          (await store.reviewAttributeKeys(db, tenantId, [reviewId])).get(reviewId),
         );
         const keys = questions.map((question) => question.attributeKey);
-        const parsed = parseAnswers(
-          questions,
-          answers,
-          await store.countOtherAttributes(db, tenantId, reviewId, keys),
-        );
+        const parsed = parseAnswers(questions, answers, otherRows);
         if (!parsed.ok) {
           throw new ReviewError("invalid_command", {
             reason: "invalid_answers",

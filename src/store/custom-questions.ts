@@ -254,19 +254,21 @@ export async function lockOrderReview(
   return rows[0];
 }
 
-/** Rows outside the current questions include hidden answers, imports and admin attributes. */
-export async function countOtherAttributes(
+/** Read only occupied keys. A single order may have many reviewed products. */
+export async function reviewAttributeKeys(
   db: Db,
   tenantId: string,
-  reviewId: string,
-  questionKeys: readonly string[],
-): Promise<number> {
-  const { rows } = await db.query<{ n: number }>(
-    `select count(*)::int as n from review_attribute
-     where tenant_id = $1 and review_id = $2 and not (attribute_key = any($3::text[]))`,
-    [tenantId, reviewId, questionKeys],
+  reviewIds: readonly string[],
+): Promise<ReadonlyMap<string, readonly string[]>> {
+  if (reviewIds.length === 0) return new Map();
+  const { rows } = await db.query<{ reviewId: string; keys: string[] }>(
+    `select review_id as "reviewId", array_agg(attribute_key) as keys
+     from review_attribute
+     where tenant_id = $1 and review_id = any($2::uuid[])
+     group by review_id`,
+    [tenantId, reviewIds],
   );
-  return rows[0]?.n ?? 0;
+  return new Map(rows.map(({ reviewId, keys }) => [reviewId, keys]));
 }
 
 /** Write the scope validated for this submission, even if a definition changes concurrently. */
