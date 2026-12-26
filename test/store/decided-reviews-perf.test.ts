@@ -22,6 +22,7 @@ const REVIEWS = 10_000;
 interface PlanNode {
   readonly "Node Type": string;
   readonly "Relation Name"?: string;
+  readonly "Index Name"?: string;
   readonly "Actual Rows": number;
   readonly "Actual Loops": number;
   readonly Plans?: readonly PlanNode[];
@@ -373,6 +374,15 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
         [],
       );
     });
+  });
+
+  it("avoids probing a revert target for every ordinary decision in the inbox count", async () => {
+    const [count] = await explainPage(page);
+    const probes = executedNodes(count!.plan)
+      .filter((node) => node["Index Name"] === "decision_reverts_decision")
+      .reduce((n, node) => n + node["Actual Loops"], 0);
+    // Three of twenty histories have reverts. A single set lookup is also fine.
+    expect(probes).toBeLessThan(REVIEWS / 2);
   });
 
   it("reads revisions only of the listed reviews for the default first page", async () => {
