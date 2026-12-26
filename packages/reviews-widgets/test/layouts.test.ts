@@ -268,6 +268,47 @@ describe("<archway-reviews-carousel>", () => {
     expect(slides[0]?.textContent).toContain("Incentivized Review");
     expect(mock.calls[0]?.search.get("limit")).toBe("12");
     expect(mock.calls[0]?.search.get("sort")).toBe("most_recent");
+    expect(root(el).querySelector("[part=selection]")).toBeNull();
+  });
+
+  it("labels a limited newest-first page independently of the heading and ratings", async () => {
+    const mock = setup([review(1, { rating: 1 }), review(2, { rating: 5 })]);
+    const el = mountEl(CAROUSEL_TAG, {
+      "product-id": "p1",
+      limit: "1",
+      heading: "Customer voices",
+    });
+    await settle();
+    expect(one(el, "h2").textContent).toBe("Customer voices");
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews only");
+    expect(one(el, ".ar-card").getAttribute("data-rating")).toBe("1");
+    expect(mock.calls).toHaveLength(1);
+  });
+
+  it("tracks negative RTL slide offsets and clamps overscroll to the nearest end", async () => {
+    setup(carouselReviews());
+    const el = mountEl<ArchwayReviewsCarousel>(CAROUSEL_TAG, {
+      "product-id": "p1",
+      "per-view": "2",
+      dir: "rtl",
+    });
+    await settle();
+    const slides = all(el, "[part=slide]");
+    slides.forEach((slide, i) =>
+      Object.defineProperty(slide, "offsetLeft", { value: 200 - i * 100 }),
+    );
+    const track = one<HTMLElement>(el, "[part=track]");
+    for (const [left, index] of [
+      [-105, 1],
+      [-900, 4],
+      [80, 0],
+    ] as const) {
+      track.scrollLeft = left;
+      track.dispatchEvent(new Event("scroll"));
+      expect(el.index).toBe(index);
+      expect(one<HTMLButtonElement>(el, "[part=prev]").disabled).toBe(index === 0);
+      expect(one<HTMLButtonElement>(el, "[part=next]").disabled).toBe(index === 4);
+    }
   });
 
   it("moves one card with Previous, Next and the arrow keys, and disables the ends", async () => {
@@ -279,8 +320,9 @@ describe("<archway-reviews-carousel>", () => {
     await settle();
     const prev = one<HTMLButtonElement>(el, "[part=prev]");
     const next = one<HTMLButtonElement>(el, "[part=next]");
-    expect(prev.getAttribute("aria-label")).toBeTruthy();
-    expect(next.getAttribute("aria-label")).toBeTruthy();
+    expect(one(el, "[role=region]").getAttribute("aria-label")).toBe("Customer reviews");
+    expect(prev.getAttribute("aria-label")).toBe("Previous reviews");
+    expect(next.getAttribute("aria-label")).toBe("Next reviews");
     expect(el.visible).toBe(2);
     expect(one<HTMLElement>(el, "[part=track]").style.getPropertyValue("--pv")).toBe("2");
     expect(el.index).toBe(0);
@@ -353,6 +395,7 @@ describe("<archway-reviews-carousel>", () => {
     expect(mock.calls[0]?.search.get("withMedia")).toBe("true");
     expect(mock.calls[0]?.search.get("limit")).toBe("4");
     expect(all(el, "[part=slide]")).toHaveLength(1);
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews with media only");
     expect(root(el).textContent).toContain("Blue Hat");
   });
 
@@ -415,6 +458,7 @@ describe("<archway-ugc-gallery>", () => {
     expect(root(el).textContent).toContain("As seen on you");
     expect(tiles[0]?.textContent).toContain("Reviewer 1");
     expect(tiles[0]?.textContent).toContain("Affiliated");
+    expect(tiles[0]?.querySelector("details, summary")).toBeNull();
     expect(tiles[0]?.querySelector(".ar-stars")).not.toBeNull();
     expect(tiles[2]?.textContent).toContain("Incentivized Review");
     expect(tiles[2]?.querySelector(".ar-play")).not.toBeNull();
@@ -432,6 +476,12 @@ describe("<archway-ugc-gallery>", () => {
     expect(lightbox().currentIndex).toBe(2);
     expect(lightbox().shadowRoot?.textContent).toContain("Reviewer 2");
     expect(lightbox().shadowRoot?.textContent).toContain("Incentivized Review");
+    expect(lightbox().shadowRoot?.querySelector("summary")?.textContent).toContain(
+      "Incentivized Review",
+    );
+    expect(lightbox().shadowRoot?.querySelector("details")?.textContent).toContain(
+      "A reward was offered",
+    );
   });
 
   it("applies columns and layout, and appends more tiles on Load more", async () => {

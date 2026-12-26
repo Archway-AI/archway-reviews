@@ -14,6 +14,7 @@ import {
   type AttributionOrderLine,
   type ReviewAttributionOrderInput,
 } from "../domain/attribution.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { isRecord } from "../domain/policy.ts";
 import { removeAttributedOrders } from "../store/attribution.ts";
 import type { Db } from "../store/db.ts";
@@ -62,13 +63,12 @@ export function extractCheckoutExperiments(order: Record<string, unknown>): Reco
   return out;
 }
 
-export function parseCents(raw: unknown): number {
-  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
-  if (typeof raw === "string") {
-    const num = Number.parseFloat(raw);
-    if (Number.isFinite(num)) return Math.max(0, Math.round(num * 100));
-  }
-  return 0;
+function checkoutTotal(body: Record<string, unknown>, currencyCode: string): number | null {
+  const explicit = body.total_price_cents;
+  if (explicit == null) return decimalToMinorUnits(body.total_price, currencyCode);
+  const units =
+    typeof explicit === "string" && /^\d{1,16}$/.test(explicit) ? Number(explicit) : explicit;
+  return typeof units === "number" && Number.isSafeInteger(units) && units >= 0 ? units : null;
 }
 
 export function parseOrderLineItems(order: Record<string, unknown>): OrderLineItemMeta[] {
@@ -80,7 +80,15 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
       raw.product_id !== undefined && raw.product_id !== null ? String(raw.product_id) : "";
     const lineItemId = raw.id !== undefined && raw.id !== null ? String(raw.id) : productId;
     if (!productId) continue;
+    const rawVariant = raw.variant_id;
+    const variantId =
+      typeof rawVariant === "string"
+        ? rawVariant
+        : typeof rawVariant === "number" && Number.isSafeInteger(rawVariant) && rawVariant > 0
+          ? String(rawVariant)
+          : "";
     items.push({
+      ...(isSafeKey(variantId) ? { variantId } : {}),
       lineItemId,
       productId,
       title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",
@@ -161,8 +169,19 @@ export function extractCheckoutAttribution(
   body: Record<string, unknown>,
   orderId: string,
 ): ParsedCheckoutAttribution | null {
+  if (
+    body.test === true ||
+    body.cancelled_at != null ||
+    body.cancel_reason != null ||
+    body.financial_status === "voided" ||
+    typeof body.currency !== "string" ||
+    !/^[A-Z]{3}$/.test(body.currency)
+  )
+    return null;
   const checkoutExperiments = extractCheckoutExperiments(body);
   if (Object.keys(checkoutExperiments).length === 0) return null;
+  const totalCents = checkoutTotal(body, body.currency);
+  if (totalCents === null) return null;
   const checkoutToken =
     typeof body.checkout_token === "string" && body.checkout_token.length > 0
       ? body.checkout_token
@@ -176,8 +195,8 @@ export function extractCheckoutAttribution(
     orderId,
     cartToken: primaryToken,
     ...(alternateCartTokens ? { alternateCartTokens } : {}),
-    totalCents: parseCents(body.total_price_cents ?? body.total_price),
-    currencyCode: orderCurrencyCode(body),
+    totalCents,
+    currencyCode: body.currency,
     checkoutExperiments,
   };
 }

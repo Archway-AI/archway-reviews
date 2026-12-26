@@ -84,6 +84,21 @@ describe("W0d Q&A answers in Studio", () => {
     expect(buttons("a-hidden")).toEqual(["Publish"]);
   });
 
+  it.each(["pending", "hidden"] as const)(
+    "keeps an answer hidden while its question is %s",
+    async (state) => {
+      const { row, buttons } = await mountQa({
+        listQaQueue: async () => [
+          { ...QUESTION, state, publishedAt: null, answers: [answer({ state: "hidden" })] },
+        ],
+      });
+      expect(buttons("a-store")).toEqual(["Edit"]);
+      expect(row("a-store").textContent).toContain(
+        "Publish the question before publishing this answer.",
+      );
+    },
+  );
+
   it("hides and publishes an answer through PATCH", async () => {
     const updateQaAnswer = vi.fn(async (id: string, patch: { state?: string }) =>
       answer({ id, state: patch.state as AdminQaListedAnswer["state"] }),

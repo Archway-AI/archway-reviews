@@ -18,6 +18,12 @@ export async function writeTombstones(db: Db, reviewId: string, now: Date): Prom
      on conflict do nothing`,
     [reviewId, now],
   );
+  await db.query(
+    `delete from import_reply_restriction p using review_external_ref f
+     where f.review_id=$1 and f.tenant_id=p.tenant_id
+       and p.reference_digest=import_reply_reference(f.tenant_id,f.source,f.source_id)`,
+    [reviewId],
+  );
 }
 
 /**
@@ -68,6 +74,7 @@ export async function tombstoneHits(
 }
 
 export interface BatchTombstoneHits {
+  readonly hasReplyRestrictions: boolean;
   readonly importKeys: Set<string>;
   readonly refs: Set<string>;
 }
@@ -83,7 +90,7 @@ export async function batchTombstoneHits(
   const importKeys = new Set<string>();
   const refs = new Set<string>();
   if (probe.importKeys.length === 0 && probe.refs.length === 0) {
-    return { importKeys, refs };
+    return { importKeys, refs, hasReplyRestrictions: false };
   }
   const refSources = probe.refs.map((r) => r.source);
   const refIds = probe.refs.map((r) => r.sourceId);
@@ -91,16 +98,20 @@ export async function batchTombstoneHits(
     import_key: string | null;
     source: string | null;
     source_id: string | null;
+    restricted: boolean;
   }>(
-    `select import_key, null::text as source, null::text as source_id
+    `select import_key, null::text as source, null::text as source_id, false as restricted
        from erasure_tombstone
        where tenant_id = $1 and import_key is not null and import_key = any($2::text[])
      union all
-     select null::text as import_key, t.source, t.source_id
+     select null::text as import_key, t.source, t.source_id, false
        from erasure_tombstone t
        join unnest($3::text[], $4::text[]) as q(source, source_id)
          on t.source = q.source and t.source_id = q.source_id
-       where t.tenant_id = $1 and t.source is not null`,
+       where t.tenant_id = $1 and t.source is not null
+     union all
+     select null, null, null, true
+       where exists(select 1 from import_reply_restriction where tenant_id=$1)`,
     [tenantId, probe.importKeys, refSources, refIds],
   );
   for (const row of rows) {
@@ -109,5 +120,9 @@ export async function batchTombstoneHits(
       refs.add(`${row.source}\0${row.source_id}`);
     }
   }
-  return { importKeys, refs };
+  return {
+    importKeys,
+    refs,
+    hasReplyRestrictions: rows.some((r) => r.restricted),
+  };
 }

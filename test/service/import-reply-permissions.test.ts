@@ -1,0 +1,417 @@
+import { expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createWorld } from "../support/world.ts";
+
+const header =
+  "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Variant ID,Reviewer Email,Review Creation Date";
+
+const row = (id: string, product: string, reply: string, visibility = "true", variant = "") =>
+  [
+    id,
+    product,
+    5,
+    visibility === "true" ? 5 : 1,
+    "Original " + product,
+    true,
+    reply,
+    visibility,
+    variant,
+    "test@example.org",
+    "2025-01-01",
+  ].join(",");
+
+async function setup() {
+  const w = await createWorld();
+  const pool = await reviewsAppPool(w.pool);
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const core = createReviewCore({ pool, keyring, clock: w.clock });
+  const service = (verifyOrderMatch?: () => Promise<boolean>) =>
+    createImportService({
+      ...(verifyOrderMatch ? { verifyOrderMatch } : {}),
+      pool,
+      keyring,
+      core,
+      clock: w.clock,
+      resolveProductId: ({ productId }) => productId,
+    });
+  const upload = (tenant: string, ...rows: string[]) =>
+    service().importYotpoCsv(tenant, [header, ...rows].join("\n"));
+  const reads = createPublicReads(pool);
+  const close = async () => {
+    await pool.end();
+    await w.close();
+  };
+  return { w, pool, core, upload, reads, close, service };
+}
+
+it.each(["shopify", "commerce"] as const)(
+  "keeps rejected private copies across files, aliases and retries on %s",
+  async (host) => {
+    const { w, pool, core, upload, reads, close, service } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "reply.example.org" });
+      const other = await core.createTenant({ host, shopKey: "other.example.org" });
+      const veto = [
+        row("first", "41", "Thanks", "false", "21"),
+        row("later", "42", "Thanks", "unclear"),
+        row("new", "43", "Thanks", "false"),
+        row("body", "44", "Different", "false"),
+        row("variant", "45", "Thanks", "false", "22"),
+        row("product", "46", "Thanks", "false"),
+        row("other", "48", "Thanks", "false"),
+        row("edited", "49", "Thanks", "false"),
+        row("blank", "50", "Thanks", "false"),
+      ];
+      expect((await upload(id, ...veto)).counts).toMatchObject({
+        created: 0,
+        merged: 0,
+        unmapped: 9,
+      });
+      await expect(upload(id, ...veto)).rejects.toMatchObject({ code: "command_conflict" });
+      expect((await upload(id, ...veto.toReversed())).counts.unmapped).toBe(9);
+      const candidate = row("first", "41", "Thanks", "true", "21");
+      const preview = await service().previewCsv!(
+        id,
+        "yotpo_csv",
+        [
+          header,
+          candidate,
+          row("body", "44", "Thanks"),
+          row("blank", "50", ""),
+          row("alias", "50", "Thanks"),
+        ].join("\n"),
+      );
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([true, false, false, true]);
+      expect((await core.outbox(id)).length).toBe(0);
+      await upload(other.id, candidate);
+      await upload(
+        id,
+        candidate,
+        row("old", "42", ""),
+        row("prev", "43", "Thanks"),
+        row("body", "44", "Thanks"),
+        row("variant", "45", "Thanks", "true", "23"),
+        row("product", "47", "Thanks"),
+        row("ref", "48", "Thanks"),
+        row("initial", "49", "Thanks"),
+        row("blank", "50", ""),
+        row("alias", "50", "Thanks"),
+      );
+      const page = async (tenant: string, product: string, show: boolean) => {
+        const result = await reads.productPage(tenant, product, {});
+        expect(result.reviews).toHaveLength(1);
+        const item = result.reviews[0]!;
+        expect(
+          item.replies.map((x) => x.body),
+          product,
+        ).toEqual(show ? ["Thanks"] : []);
+        expect(await reads.review(tenant, item.id)).toEqual(item);
+        return item.id;
+      };
+      await page(other.id, "41", true);
+      const first = await page(id, "41", false);
+      await page(id, "50", false);
+      for (const product of ["43", "44", "45", "47", "48", "49"]) await page(id, product, true);
+      await w.pool.query(
+        "update reply set edited_at=now() where tenant_id=$1 and review_id in (select id from review where tenant_id=$1 and product_id='49')",
+        [id],
+      );
+      await upload(id, row("later", "42", ""), row("new", "43", ""), row("edited", "49", ""));
+      expect(
+        (
+          await service().previewCsv!(
+            id,
+            "yotpo_csv",
+            [header, row("old", "42", "Thanks")].join("\n"),
+          )
+        ).rows[0]?.privateReply,
+      ).toBe(true);
+      await upload(id, row("old", "42", "Thanks"), row("prev", "43", "Thanks"));
+      await page(id, "42", false);
+      await page(id, "43", false);
+      await page(id, "49", true);
+      const jobs = (await core.outbox(id)).filter((j) => j.cause === "publish_revision");
+      expect(jobs.map((j) => j.productId)).toEqual(Array(4).fill("43"));
+      expect(
+        (
+          await w.pool.query(
+            "select 1 from reply where tenant_id=$1 and emailed union all select 1 from reply_command where tenant_id=$1",
+            [id],
+          )
+        ).rowCount,
+      ).toBe(0);
+
+      const count = async (tenant: string) =>
+        withTenantTransaction(
+          pool,
+          tenant,
+          async (db) => (await db.query("select 1 from import_reply_restriction")).rowCount,
+        );
+      expect(await count(id)).toBe(9);
+      await withTenantTransaction(pool, id, async (db) => {
+        expect((await db.query("delete from import_reply_restriction")).rowCount).toBe(0);
+      });
+      expect(await count(other.id)).toBe(0);
+      await core.eraseReview(id, first);
+      await core.markOutboxDone(
+        id,
+        (await core.outbox(id, { open: true })).map((j) => j.id),
+      );
+      await core.finalizeErasure(id, first);
+      expect(await count(id)).toBe(8);
+      await upload(id, veto[0]!);
+      expect(await count(id)).toBe(8);
+      await w.pool.query("update tenant set uninstalled_at=now() where id=$1", [id]);
+      await core.requestTenantRedaction(id);
+      await core.processTenantRedaction(id);
+      expect(await count(id)).toBe(0);
+    } finally {
+      await close();
+    }
+  },
+);
+
+it.skipIf(!!process.env.TEST_DATABASE_URL)(
+  "rolls back a failed slice and replays its complete permission check",
+  async () => {
+    const { w, core, upload, reads, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host: "shopify", shopKey: "retry.example.org" });
+      const submit = () =>
+        upload(id, row("r1", "41", "Thanks", "false"), row("r1", "41", "Thanks"));
+      await w.pool.query("alter table outbox add constraint synthetic_fault check(false)");
+      await expect(submit()).rejects.toMatchObject({
+        code: "23514",
+        constraint: "synthetic_fault",
+      });
+      expect(
+        (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+          .rowCount,
+      ).toBe(0);
+      expect((await reads.productPage(id, "41", {})).reviews).toEqual([]);
+      await w.pool.query("alter table outbox drop constraint synthetic_fault");
+      expect((await submit()).counts).toMatchObject({ created: 1, unmapped: 1 });
+      expect((await reads.productPage(id, "41", {})).reviews).toMatchObject([{ replies: [] }]);
+      expect(
+        (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+          .rowCount,
+      ).toBe(1);
+      await expect(submit()).rejects.toMatchObject({ code: "command_conflict" });
+    } finally {
+      await close();
+    }
+  },
+);
+
+it
+  .runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)
+  .each([500, 5000])(
+  "reconciles %i restrictions against a separate upload",
+  async (count) => {
+    const { w, core, upload, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host: "commerce", shopKey: "scale.example.org" });
+      const withheld = Array.from({ length: count }, (_, i) =>
+        row("r" + i, String(i + 1), "Thanks", "false"),
+      );
+      const matching = Array.from({ length: count }, (_, i) =>
+        row("r" + i, String(i + 1), i % 2 ? "Thanks" : "New"),
+      );
+      const started = performance.now();
+      const cpu = process.cpuUsage();
+      expect((await upload(id, ...withheld)).counts).toMatchObject({ created: 0, unmapped: count });
+      const saved = performance.now();
+      expect((await upload(id, ...matching)).counts).toMatchObject({
+        created: count,
+        publishedOnImport: count,
+      });
+      const finished = performance.now();
+      const used = process.cpuUsage(cpu);
+      const { rows } = await w.pool.query(
+        `select count(*)::int as total,
+           count(*) filter(where emailed or shown_on_site<>(body='New'))::int as mistakes
+         from reply where tenant_id=$1`,
+        [id],
+      );
+      expect(rows).toEqual([{ total: count, mistakes: 0 }]);
+      console.info(
+        JSON.stringify({
+          count,
+          phase: "cross-file-permissions",
+          writeMs: Math.round(saved - started),
+          readAndImportMs: Math.round(finished - saved),
+          nodeCpuMs: Math.round((used.user + used.system) / 1000),
+          peakRssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    } finally {
+      await close();
+    }
+  },
+  120000,
+);
+
+it("rechecks privacy after another upload commits during order verification", async () => {
+  const { core, upload, service, reads, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "concurrent.example.org" });
+    let verified = false;
+    const importer = service(async () => {
+      const blocked = await upload(id, row("r1", "41", "Thanks", "false"));
+      expect(blocked.counts.unmapped).toBe(1);
+      verified = true;
+      return false;
+    });
+    const csv = [header, row("r1", "41", "Thanks")].join("\n");
+    expect((await importer.importYotpoCsv(id, csv)).counts.created).toBe(1);
+    expect(verified).toBe(true);
+    expect((await reads.productPage(id, "41", {})).reviews).toMatchObject([{ replies: [] }]);
+  } finally {
+    await close();
+  }
+});
+
+it.each(["shopify", "commerce"] as const)(
+  "keeps a variant restriction when the %s review has no variant in the first valid file",
+  async (host) => {
+    const { core, upload, reads, service, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "variant.example.org" });
+      const blocked = (n: string) => row(n, n, "Withheld", "false", "22");
+      await upload(id, blocked("51"), blocked("52"), blocked("53"), blocked("55"));
+      await upload(id, row("51", "51", ""), row("52", "52", ""), row("54", "54", ""));
+      await upload(id, blocked("54"));
+      const incoming = [
+        row("51", "51", "Withheld", "true", "22"),
+        row("52", "52", "Withheld"),
+        row("53", "53", "Withheld", "true", "23"),
+        row("54", "54", "Withheld", "true", "22"),
+        row("55", "55", "Withheld"),
+      ];
+      const preview = await service().previewCsv!(
+        id,
+        "yotpo_csv",
+        [header, ...incoming].join("\n"),
+      );
+      await upload(id, ...incoming);
+      const shown = [];
+      for (const product of ["51", "52", "53", "54", "55"]) {
+        const page = await reads.productPage(id, product, {});
+        expect(page.reviews).toHaveLength(1);
+        const review = page.reviews[0]!;
+        expect(await reads.review(id, review.id)).toEqual(review);
+        shown.push(review.replies.map((r) => r.body));
+      }
+      expect(shown).toEqual([[], [], ["Withheld"], [], []]);
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([true, true, false, true, true]);
+    } finally {
+      await close();
+    }
+  },
+);
+
+it("forecasts an uncommitted private copy in either order without persisting the restriction", async () => {
+  const { core, service, w, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "forecast.example.org" });
+    for (const reversed of [false, true]) {
+      const records = [
+        row("one", "41", "Thanks", "false", "22"),
+        row("one", "41", "Thanks", "true", "22"),
+        row("two", "42", "Thanks", "false", "23"),
+        row("two", "42", "Thanks", "true", "24"),
+        row("three", "43", "Thanks", "false"),
+        row("three", "43", ""),
+        row("alias", "43", "Thanks"),
+      ];
+      if (reversed) records.reverse();
+      const preview = await service().previewCsv!(id, "yotpo_csv", [header, ...records].join("\n"));
+      const flags = preview.rows.map((x) => x.privateReply);
+      expect(reversed ? flags.toReversed() : flags).toEqual([
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+      ]);
+    }
+    expect(
+      (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+        .rowCount,
+    ).toBe(0);
+    expect((await core.outbox(id)).length).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+it.each(["shopify", "commerce"] as const)(
+  "does not borrow a blank sibling's variant to withhold an unrelated %s reply",
+  async (host) => {
+    const { core, upload, reads, service, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "sibling.example.org" });
+      const incoming = [
+        row("one", "41", "Thanks", "false", "22"),
+        row("one", "41", ""),
+        row("one", "41", "Thanks", "true", "23"),
+        row("two", "42", "Thanks", "false", "22"),
+        row("two", "42", ""),
+        row("two", "42", "Thanks", "true", "22"),
+        row("three", "43", "Thanks", "false", "22"),
+        row("three", "43", ""),
+        row("three", "43", "Thanks", "true", "23"),
+        row("three", "43", "Thanks", "true", "22"),
+      ];
+      const preview = await service().previewCsv!(
+        id,
+        "yotpo_csv",
+        [header, ...incoming].join("\n"),
+      );
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+      ]);
+      await upload(id, ...incoming);
+      const page = await reads.productPage(id, "41", {});
+      expect(page.reviews[0]?.replies.map((r) => r.body)).toEqual(["Thanks"]);
+      for (const product of ["42", "43"]) {
+        expect((await reads.productPage(id, product, {})).reviews[0]?.replies).toEqual([]);
+      }
+    } finally {
+      await close();
+    }
+  },
+);
+
+it("forecasts continued visibility of a previously published unscoped reply", async () => {
+  const { core, upload, reads, service, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "visible.example.org" });
+    await upload(id, row("r", "41", "Thanks"));
+    const incoming = [row("r", "41", "Thanks", "false", "22"), row("r", "41", "Thanks")];
+    const preview = await service().previewCsv!(id, "yotpo_csv", [header, ...incoming].join("\n"));
+    await upload(id, ...incoming);
+    expect((await reads.productPage(id, "41", {})).reviews[0]?.replies.map((r) => r.body)).toEqual([
+      "Thanks",
+    ]);
+    expect(preview.rows.map((r) => r.privateReply)).toEqual([true, false]);
+  } finally {
+    await close();
+  }
+});

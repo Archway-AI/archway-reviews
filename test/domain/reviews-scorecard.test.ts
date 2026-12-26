@@ -1,0 +1,289 @@
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { expect, it } from "vitest";
+import { comparisons, localChecks } from "../../scripts/reviews-reference-plans.ts";
+
+const build = "402ddd3b66b5e27dd889b0a5afa505b0116fe569";
+function generate(...args: string[]) {
+  const json = execFileSync(process.execPath, ["scripts/reviews-scorecard.ts", ...args], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return JSON.parse(json) as Array<{
+    vendor: string;
+    plan: string;
+    host: string;
+    task: string;
+    id: string;
+    stage: string;
+    expected: string;
+    build: string;
+    status: string;
+    fixture: unknown;
+    observed: unknown;
+    owner: unknown;
+    date: unknown;
+    independentVerification?: unknown;
+    localScope?: string | null;
+    localTest?: unknown;
+    regressionFiles?: string[];
+    vendorReference?: {
+      entitlement: string;
+      family: string;
+      featureSource: string;
+      qualification?: string;
+    };
+    evidence: unknown;
+  }>;
+}
+function checklist(rows: ReturnType<typeof generate>) {
+  return rows.map((row) => [row.id, row.task, row.stage].join("/"));
+}
+
+it("keeps all tasks on blank account sheets regardless of public mentions or entitlement", () => {
+  const one = generate("Judge.me", "Free", "US", "Shopify Plus", build);
+  const other = generate("Okendo", "Enterprise", "US", "Archway Commerce", build);
+  expect(one).toHaveLength(229);
+  expect(checklist(one)).toEqual(checklist(other));
+  expect(new Set(checklist(one)).size).toBe(one.length);
+  expect(new Set(one.map((row) => row.id)).size).toBe(42);
+  expect(
+    [...one, ...other].every(
+      (row) =>
+        row.status === "Unverified" &&
+        row.fixture === null &&
+        row.observed === null &&
+        row.owner === null &&
+        row.date === null &&
+        row.evidence === null &&
+        !("localTest" in row) &&
+        !("vendorReference" in row) &&
+        !("regressionFiles" in row),
+    ),
+  ).toBe(true);
+});
+
+it("qualifies add-ons, backend prerequisites and public MCP separately from licensed evidence", () => {
+  const rows = generate("--matrix", "unverified", build);
+  const ref = (vendor: string, plan: string, task: string) =>
+    rows.find((r) => r.vendor === vendor && r.plan === plan && r.task === task)?.vendorReference;
+  for (const plan of ["Premium", "Enterprise"]) {
+    expect(ref("Yotpo", plan, "Walmart")?.qualification).toContain("add-on");
+    expect(ref("Yotpo", plan, "Walmart")?.featureSource).toMatch(/walmart-syndication$/);
+    expect(ref("Yotpo", plan, "Meta")?.qualification).toBeUndefined();
+  }
+  expect(ref("Judge.me", "Awesome", "Render headless")?.qualification).toContain("Shopify");
+  expect(ref("Judge.me", "Free", "Change a reminder")?.qualification).toContain("Awesome");
+  expect(ref("Judge.me", "Awesome", "Google product feeds")?.qualification).toContain("hidden");
+  expect(ref("Judge.me", "Awesome", "Google seller ratings")?.qualification).toContain(
+    "unsupported",
+  );
+  expect(ref("Okendo", "Advanced", "Bazaarvoice")?.qualification).toContain("contract");
+  expect(ref("Okendo", "Enterprise", "Google seller ratings")?.qualification).toContain("included");
+  expect(ref("Okendo", "Growth", "Google seller ratings")?.qualification).toContain("add-on");
+  expect(ref("Judge.me", "Free", "Render headless")?.qualification).toBeUndefined();
+  expect(ref("Okendo", "Essentials", "Verify MCP permissions")?.family).toBe("Unconfirmed");
+  for (const plan of ["Growth", "Power", "Advanced", "Enterprise"]) {
+    expect(ref("Okendo", plan, "Verify MCP permissions")?.qualification).toContain("public");
+    expect(Boolean(ref("Okendo", plan, "Replay webhooks")?.qualification)).toBe(
+      ["Advanced", "Enterprise"].includes(plan),
+    );
+    expect(Boolean(ref("Okendo", plan, "Klaviyo")?.qualification)).toBe(plan !== "Growth");
+  }
+  expect(ref("Okendo", "Essentials", "Approve a draft manually")?.qualification).toContain(
+    "suggestions",
+  );
+  expect(ref("Okendo", "Essentials", "Review multiple items")?.qualification).toContain("bundle");
+});
+
+it("keeps current fixture pointers separate from build results and host verification", () => {
+  const one = generate("Yotpo", "Premium", "US", "Shopify Plus", build);
+  const matrix = generate("--matrix", "US", build);
+  expect(
+    matrix.every(
+      (row) =>
+        row.status === "Blocked" &&
+        row.build === build &&
+        row.expected &&
+        row.localTest === null &&
+        row.evidence === null &&
+        row.independentVerification === null &&
+        row.vendorReference?.entitlement === "Unverified",
+    ),
+  ).toBe(true);
+  const dimensions = [...comparisons()];
+  expect(dimensions).toHaveLength(24);
+  expect(
+    new Set(dimensions.map(({ vendor, plan, host }) => [vendor, plan, host].join("/"))).size,
+  ).toBe(24);
+  for (const target of ["Shopify Plus", "Archway Commerce"]) {
+    const free = matrix.filter(
+      (r) => r.vendor === "Yotpo" && r.host === target && r.plan === "Free",
+    );
+    expect(checklist(free)).toEqual(checklist(one));
+    expect(free.find((r) => r.id === "C01")?.vendorReference).toMatchObject({
+      family: "Mentioned",
+      featureSource: "https://support.yotpo.com/docs/free-growth-plans-faq",
+    });
+    expect(free.find((r) => r.id === "A05")?.vendorReference?.family).toBe("Unconfirmed");
+  }
+  expect(matrix).toHaveLength(229 * dimensions.length);
+  for (const { vendor, plan, host, groups } of dimensions) {
+    const rows = matrix.filter(
+      (row) => row.vendor === vendor && row.plan === plan && row.host === host,
+    );
+    expect(checklist(rows)).toEqual(checklist(one));
+    expect(
+      rows.every(
+        (row) =>
+          row.vendorReference?.family === (groups.includes(row.id) ? "Mentioned" : "Unconfirmed"),
+      ),
+    ).toBe(true);
+    expect(rows.filter((row) => row.task === "Walmart").map((row) => row.stage)).toEqual([
+      "Acceptance",
+      "Correction",
+      "Removal",
+    ]);
+    expect(rows.find((row) => row.task === "Retry without sending twice")?.localScope).toContain(
+      "UUID",
+    );
+    expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
+    const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
+    const shopify = host === "Shopify Plus";
+    expect(files("Filter by variant")?.includes("test/domain/theme-widget-i18n.test.ts")).toBe(
+      shopify,
+    );
+    expect(
+      files("Resolve conflicting visibility")?.includes("test/service/held-back-imports.test.ts"),
+    ).toBe(vendor === "Yotpo" && shopify);
+    expect(files("Withdraw restricted replies")).toContain(
+      "test/service/migration-cutover.test.ts",
+    );
+    expect(files("Overlap a delta")).toContain("test/service/reconcile-review-ledger.test.ts");
+    expect(files("Respect erasures")).not.toContain("test/service/reconcile-review-ledger.test.ts");
+    expect(files("Test locale fallback")?.includes("test/domain/theme-widget-i18n.test.ts")).toBe(
+      shopify,
+    );
+    expect(files("Test locale fallback")?.includes("test/domain/w2a-widgets-locales.test.ts")).toBe(
+      !shopify,
+    );
+    expect(files("Render headless")).toContain(
+      "packages/reviews-widgets/scripts/verify-headless-topics.mjs",
+    );
+    expect(files("Abstain with sparse evidence")).toContain("test/domain/fit-evidence.test.ts");
+    expect(files("Refresh after erasure")).toContain("test/service/fit-spanish.test.ts");
+    expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
+    expect(files("Inspect variant evidence")).toContain("test/service/fit-spanish.test.ts");
+    expect(files("Preserve public replies")).toContain(
+      "test/service/reconcile-review-ledger.test.ts",
+    );
+    expect(files("Separate email-only responses")).toEqual([]);
+    expect(files("Compare independent star counts")).toContain("test/domain/rating-files.test.ts");
+    expect(files("Retry partial failures")).toContain("apps/admin/test/w0d-admin-client.test.ts");
+    expect(files("Undo a bulk action")).not.toContain("apps/admin/test/w0d-admin-client.test.ts");
+    expect(files("Export the same cohort")).toContain("test/store/request-cohort.test.ts");
+    expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
+    expect(files("Skip a writing prompt")).toContain("scripts/verify-request-form.mjs");
+    expect(files("Retain original opinion")).toContain("test/api/w2a-hosted-form-i18n.test.ts");
+    for (const task of ["Reconcile group totals", "Unshare a product", "Remove a product"])
+      expect(files(task)).toEqual(["test/service/product-groups.test.ts"]);
+    expect(files("Explain a rating discrepancy")).toEqual([]);
+    for (const task of ["Read reviews by API", "Export by API"])
+      expect(files(task)).toEqual(["test/api/decided-review-exports.test.ts"]);
+    expect(files("Add media later")).toContain("test/api/media-upload-hardening.test.ts");
+    expect(files("Check the audit trail")).toContain("apps/admin/test/w0d-queue-bulk.test.tsx");
+    expect(files("Check holdout stability")).toContain(
+      "test/domain/convert-wasm-live-parity.test.ts",
+    );
+    expect(files("Estimate conversion lift")).toContain("test/service/checkout-cro.test.ts");
+    expect(files("Separate influenced revenue")).toContain("test/service/w2b-attribution.test.ts");
+    expect(files("Estimate returns")).toEqual([]);
+    for (const task of [
+      "Award one coupon",
+      "Retry a reward",
+      "Compare across ratings",
+      "Validate structured data",
+    ])
+      expect(files(task)).toContain("test/api/multi-product-journey.test.ts");
+    for (const task of [
+      "Expire an offer",
+      "Verify referral or loyalty handoff",
+      "Google seller ratings",
+      "Switch writers",
+    ])
+      expect(files(task)).toEqual([]);
+    const productFeed = rows.filter((row) => row.task === "Google product feeds");
+    expect(productFeed.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
+      ["Acceptance", []],
+      ["Correction", []],
+      ["Removal", ["test/api/multi-product-journey.test.ts"]],
+    ]);
+    expect(files("Roll back writers")).toEqual(
+      vendor === "Yotpo" && shopify ? ["test/service/migration-switch-recovery.test.ts"] : [],
+    );
+    expect(files("Explain trust indicators")).toContain(
+      "packages/reviews-widgets/scripts/verify-trust.mjs",
+    );
+    expect(files("Label curated picks")).toEqual([]);
+    expect(files("Save and resume")).toEqual([]);
+    expect(files("Compare hides and deletes")).toEqual(
+      vendor === "Yotpo"
+        ? ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"]
+        : vendor === "Judge.me"
+          ? ["test/domain/vendor-overlap.test.ts", "test/service/judgeme-split-rehearsal.test.ts"]
+          : ["test/domain/vendor-overlap.test.ts"],
+    );
+    expect(files("Transfer public Q&A")?.includes("test/api/yotpo-qa-import.test.ts")).toBe(
+      vendor === "Yotpo",
+    );
+    expect(files("Check boundary dates")).toEqual(
+      vendor === "Judge.me" ? ["test/service/judgeme-split-rehearsal.test.ts"] : [],
+    );
+    expect(files("Read right to left")).toContain(
+      "packages/reviews-widgets/scripts/verify-carousel.mjs",
+    );
+    expect(files("Transfer opt-outs")).toEqual(["test/api/opt-out-import.test.ts"]);
+    expect(files("Show variant questions")).toContain("scripts/check-question-targets.mjs");
+    expect(files("Show category questions")).toEqual([]);
+    expect(files("Undo a bulk action")).toContain("apps/admin/test/w0d-queue-bulk.test.tsx");
+    expect(files("Repeat with ratings permuted")).toContain(
+      "test/service/w0d-bulk-moderation.test.ts",
+    );
+    expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
+    expect(files("Compare independent star counts")).toContain(
+      "test/service/migration-cutover.test.ts",
+    );
+    expect(files("Withhold after a review during dispatch")).toContain(
+      "test/service/request-early-receipt.test.ts",
+    );
+    expect(files("Stop on completion")).toContain("test/service/request-early-receipt.test.ts");
+    expect(files("Pin and reorder")).toContain("scripts/check-studio-inbox.mjs");
+    expect(files("Set a default")).toContain("apps/admin/test/review-migration.test.tsx");
+    expect(files("Cancel an order")).toEqual(
+      shopify ? ["test/service/r4-c-request-fencing.test.ts"] : [],
+    );
+    expect(files("Opt out of SMS")).toEqual(
+      shopify
+        ? ["test/runtime/sms-twilio-webhook.test.ts", "test/service/sms-requests.test.ts"]
+        : [],
+    );
+    expect(files("Enforce quiet hours")).toEqual(
+      shopify ? ["test/service/sms-requests.test.ts"] : [],
+    );
+  }
+  for (const check of localChecks) {
+    for (const file of check.files) expect(statSync(file).isFile(), file).toBe(true);
+    for (const task of check.tasks) {
+      expect(
+        matrix.some(
+          (row) =>
+            row.id === check.id &&
+            row.task === task &&
+            row.stage === (check.stage ?? "") &&
+            row.localScope === check.scope,
+        ),
+        task,
+      ).toBe(true);
+    }
+  }
+});

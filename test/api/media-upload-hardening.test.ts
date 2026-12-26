@@ -8,8 +8,11 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import { bulkDecide } from "../../src/service/bulk-moderation.ts";
 import { createCollectionService, type CollectionService } from "../../src/service/collection.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead, type World } from "../support/world.ts";
 
 function minimalJpeg(): Uint8Array {
@@ -59,8 +62,10 @@ describe("media upload pipeline hardening", () => {
     shop: string,
     handlerOptions: Partial<Parameters<typeof createCollectionHandler>[0]> = {},
     serviceOptions: Partial<Parameters<typeof createCollectionService>[0]> = {},
+    withReceipt = false,
+    host: "shopify" | "commerce" = "shopify",
   ) {
-    const { id: tenantId } = await w.tenant(shop);
+    const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
     const plan = await w.core.planProfile(tenantId, {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: { enabled: true, senderName: "Shop", postalAddress: "1 Main St" },
@@ -99,7 +104,10 @@ describe("media upload pipeline hardening", () => {
     const created = await handler(
       new Request(`https://reviews.example.com/v1/collect/${token}/submit`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(withReceipt ? { "idempotency-key": randomUUID() } : {}),
+        },
         body: JSON.stringify({ productId: "prod-h", rating: 5, body: "A sturdy, beautiful book." }),
       }),
     );
@@ -128,6 +136,322 @@ describe("media upload pipeline hardening", () => {
       ]);
     return { tenantId, token, reviewId, handler, collection, upload, publish, unpublish };
   }
+
+  async function returningBuyer(
+    shop: string,
+    options: Parameters<typeof setup>[2] = {},
+    host: "shopify" | "commerce" = "shopify",
+  ) {
+    const fixture = await setup(shop, {}, options, true, host);
+    const { token, reviewId, handler } = fixture;
+    const formUrl = `https://reviews.example.com/v1/collect/${token}`;
+    const reopen = async () => {
+      const html = await (
+        await handler(new Request(formUrl, { headers: { accept: "text/html" } }))
+      ).text();
+      expect(html).not.toContain(reviewId);
+      return /data-media-binding="([A-Za-z0-9_-]{43})"/.exec(html)?.[1];
+    };
+    const attach = (binding: string, query = "productId=prod-h") => {
+      const { stream, state } = countingBody([minimalJpeg()]);
+      const response = handler(
+        new Request(`${formUrl}/media?${query}`, {
+          method: "POST",
+          body: stream,
+          duplex: "half",
+          headers: { "content-type": "image/jpeg", "x-review-binding": binding },
+        } as RequestInit),
+      );
+      return { state, response };
+    };
+    return { ...fixture, reopen, attach };
+  }
+
+  for (const host of ["shopify", "commerce"] as const) {
+    it(`keeps a single pending file when the initial ${host} upload finishes after a later retry`, async () => {
+      const paused = deferred(),
+        resume = deferred();
+      const stored: string[] = [],
+        discarded: string[] = [];
+      const { tenantId, reviewId, handler, upload, attach, reopen } = await returningBuyer(
+        `retry-${host}`,
+        {
+          async putMediaBlob({ storageKey }) {
+            stored.push(storageKey);
+            if (stored.length === 1) {
+              paused.resolve();
+              await resume.promise;
+            }
+          },
+          async deleteMediaBlob(key) {
+            discarded.push(key);
+          },
+        },
+        host,
+      );
+      const first = handler(upload(countingBody([minimalJpeg()]).stream));
+      await paused.promise;
+      try {
+        const binding = await reopen();
+        assert(binding);
+        expect((await attach(binding).response).status).toBe(201);
+      } finally {
+        resume.resolve();
+      }
+      expect((await first).status).toBe(201);
+      const media = await w.pool.query(
+        "select status,storage_key from review_media where tenant_id=$1 and review_id=$2",
+        [tenantId, reviewId],
+      );
+      expect(media.rows).toEqual([{ status: "pending", storage_key: stored[1] }]);
+      expect(discarded).toEqual([stored[0]]);
+    });
+
+    it(`deduplicates an earlier ${host} submission file and requires its separate approval`, async () => {
+      const { tenantId, reviewId, handler, upload, attach, reopen } = await returningBuyer(
+        `earlier-${host}`,
+        {},
+        host,
+      );
+      expect((await handler(upload(countingBody([minimalJpeg()]).stream))).status).toBe(201);
+      const binding = await reopen();
+      assert(binding);
+      expect((await attach(binding).response).status).toBe(201);
+      await w.core.decide(
+        tenantId,
+        reviewId,
+        { action: "publish", revision: 1 },
+        lead,
+        randomUUID(),
+      );
+      const after = await w.core.moderationItem(tenantId, reviewId);
+      expect(after.review.media).toMatchObject([{ status: "pending" }]);
+    });
+
+    for (const mode of ["single", "bulk", "recovery"]) {
+      it(`keeps later media pending when a stale ${host} ${mode} decision arrives`, async () => {
+        const { tenantId, reviewId, attach, reopen } = await returningBuyer(
+          `late-${host}-${mode}`,
+          {},
+          host,
+        );
+        const before = await w.core.moderationItem(tenantId, reviewId);
+        expect(before.review.media ?? []).toHaveLength(0);
+        const revision = before.review.pending.n;
+        const binding = await reopen();
+        assert(binding);
+        expect((await attach(binding).response).status).toBe(201);
+        if (mode === "single")
+          await w.core.decide(
+            tenantId,
+            reviewId,
+            { action: "publish", revision },
+            lead,
+            randomUUID(),
+          );
+        else {
+          const result = await bulkDecide(
+            w.core,
+            tenantId,
+            {
+              action: "publish",
+              commandId: randomUUID(),
+              items: [{ reviewId, expectedRevision: revision }],
+              ...(mode === "recovery" ? { requireNoPendingMedia: true } : {}),
+            },
+            lead,
+          );
+          if (mode === "recovery")
+            expect(result.failed).toMatchObject([{ reviewId, code: "pending_media" }]);
+          else expect(result.succeeded).toHaveLength(1);
+        }
+        const after = await w.core.moderationItem(tenantId, reviewId);
+        expect(after.review.media).toMatchObject([{ status: "pending" }]);
+        if (mode !== "recovery") {
+          const mediaId = after.review.media![0]!.id;
+          const approved = await w.core.moderateMedia(
+            tenantId,
+            reviewId,
+            mediaId,
+            { action: "restore" },
+            lead,
+          );
+          expect(approved.status).toBe("published");
+        }
+      });
+    }
+  }
+
+  it.each(["shopify", "commerce"] as const)(
+    "reopens a signed %s review and attaches one pending file across concurrent retries without revising it",
+    async (host) => {
+      const app = await reviewsAppPool(w.pool);
+      const stored: string[] = [];
+      const discarded: string[] = [];
+      const both = deferred();
+      try {
+        const counter = createQueryCounter(app);
+        const { tenantId, reviewId, publish, reopen, attach, collection, token } =
+          await returningBuyer(
+            "mh-reopen-" + host,
+            {
+              pool: counter.pool,
+              async putMediaBlob({ storageKey }) {
+                stored.push(storageKey);
+                if (stored.length === 2) both.resolve();
+                await both.promise;
+              },
+              async deleteMediaBlob(key) {
+                discarded.push(key);
+              },
+            },
+            host,
+          );
+        await publish();
+        const binding = await reopen();
+        assert(binding);
+        const snapshot = async () =>
+          (
+            await w.pool.query(
+              `select r.state, r.current_revision, r.published_revision, r.incentive, v.rating, v.body,
+            (select count(*) from collection_command c where c.review_id=r.id) as receipts
+         from review r join review_revision v on v.review_id=r.id where r.tenant_id=$1 and r.id=$2`,
+              [tenantId, reviewId],
+            )
+          ).rows;
+        const before = await snapshot();
+        expect(before).toMatchObject([
+          { state: "published", current_revision: 1, rating: 5, receipts: "1" },
+        ]);
+        const responses = await Promise.all([attach(binding).response, attach(binding).response]);
+        responses.push(await attach(binding).response);
+        for (const response of responses) {
+          expect(response.status).toBe(201);
+          expect(await response.json()).toEqual({ attached: true });
+        }
+        expect(stored).toHaveLength(2);
+        expect(discarded).toHaveLength(1);
+        expect(await snapshot()).toEqual(before);
+        const { rows } = await w.pool.query(
+          "select status, storage_key from review_media where tenant_id=$1 and review_id=$2",
+          [tenantId, reviewId],
+        );
+        expect(rows).toEqual([
+          { status: "pending", storage_key: stored.find((key) => !discarded.includes(key)) },
+        ]);
+        expect((await w.core.moderationQueue(tenantId)).map((item) => item.review.id)).toContain(
+          reviewId,
+        );
+        const target = { productId: "prod-h", binding };
+        const check = () => collection.preflightMediaUpload(token, target, "image");
+        counter.reset();
+        expect(await check()).toEqual({ tenantId });
+        const calls = counter.statements.length;
+        expect(calls).toBeGreaterThan(0);
+        expect(calls).toBeLessThanOrEqual(10);
+        if (process.env.REVIEWS_LATE_MEDIA_BENCH === "1") {
+          const samples: number[] = [];
+          const cpu = process.cpuUsage();
+          for (let n = 0; n < 100; n++) {
+            counter.reset();
+            const start = performance.now();
+            const result = await check();
+            samples.push(performance.now() - start);
+            expect(result).toEqual({ tenantId });
+            expect(counter.statements.length).toBe(calls);
+          }
+          const { user, system } = process.cpuUsage(cpu);
+          const sorted = samples.toSorted((a, b) => a - b);
+          console.info(
+            JSON.stringify({
+              host,
+              operation: "laterMediaPreflight",
+              calls,
+              samples,
+              p50Ms: sorted[49],
+              p95Ms: sorted[94],
+              p99Ms: sorted[98],
+              checksPerSecond: 100000 / samples.reduce((sum, n) => sum + n, 0),
+              nodeCpuMs: (user + system) / 1000,
+              rssBytes: process.memoryUsage().rss,
+            }),
+          );
+        }
+      } finally {
+        both.resolve();
+        await app.end();
+      }
+    },
+  );
+
+  it("refuses another store, product, changed revision and withdrawn review before reading later files", async () => {
+    const first = await returningBuyer("mh-original");
+    const other = await returningBuyer("mh-other");
+    const binding = await first.reopen();
+    assert(binding);
+    const refused = async (attempt: ReturnType<typeof first.attach>, status: number) => {
+      expect((await attempt.response).status).toBe(status);
+      expect(attempt.state.pulls).toBe(0);
+    };
+    await refused(other.attach(binding), 404);
+    await refused(first.attach(binding, "productId=other"), 404);
+    await refused(first.attach(binding, "productId=prod-h&reviewId=" + first.reviewId), 400);
+    await refused(first.attach(binding, "productId=prod-h&productId=prod-h"), 400);
+    await first.collection.submitByToken(
+      first.token,
+      { productId: "prod-h", rating: 1, body: "I changed my mind." },
+      randomUUID(),
+    );
+    await refused(first.attach(binding), 404);
+    const updated = await first.reopen();
+    assert(updated && updated !== binding);
+    await first.unpublish();
+    expect(await first.reopen()).toBeUndefined();
+    await refused(first.attach(updated), 404);
+  });
+
+  it("does not grant a later upload on a link without its own receipt or after line replacement", async () => {
+    const original = await setup("mh-noreceipt");
+    expect(
+      (await original.collection.loadFormByToken(original.token, true)).items[0]?.mediaBinding,
+    ).toBeUndefined();
+    const { tenantId, reopen, attach } = await returningBuyer("mh-replaced");
+    const binding = await reopen();
+    assert(binding);
+    await w.pool.query(
+      `update review_request_order set items=jsonb_set(items,'{0,lineItemId}','"another-line"') where tenant_id=$1`,
+      [tenantId],
+    );
+    expect(await reopen()).toBeUndefined();
+    const stale = attach(binding);
+    expect((await stale.response).status).toBe(404);
+    expect(stale.state.pulls).toBe(0);
+  });
+
+  it("discards the new blob when a reopened invitation expires during storage", async () => {
+    const stored: string[] = [],
+      discarded: string[] = [];
+    const { reviewId, reopen, attach } = await returningBuyer("mh-expiring", {
+      async putMediaBlob({ storageKey }) {
+        stored.push(storageKey);
+        w.clock.advance(61 * 86_400_000);
+      },
+      async deleteMediaBlob(key) {
+        discarded.push(key);
+      },
+    });
+    const binding = await reopen();
+    assert(binding);
+    expect((await attach(binding).response).status).toBe(410);
+    expect(stored).toHaveLength(1);
+    expect(discarded).toEqual(stored);
+    expect(
+      (await w.pool.query("select 1 from review_media where review_id=$1", [reviewId])).rowCount,
+    ).toBe(0);
+    const stale = attach(binding);
+    expect((await stale.response).status).toBe(410);
+    expect(stale.state.pulls).toBe(0);
+  });
 
   it("rejects a non-UUID reviewId without reading the body", async () => {
     const { handler, upload } = await setup("mh-baduuid");

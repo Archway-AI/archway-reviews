@@ -3,9 +3,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DecisionAction } from "../../src/domain/decision.ts";
 import type { DecidedState } from "../../src/domain/publication.ts";
 import type { RejectionReason } from "../../src/domain/reasons.ts";
+import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
 import type { FlagView } from "../../src/domain/views.ts";
 import {
   decidedReviewPage,
+  decidedReviewExport,
   type DecidedReviewAttribute,
   type DecidedReviewFilter,
   type DecidedReviewListItem,
@@ -13,13 +15,15 @@ import {
 } from "../../src/store/decided-reviews.ts";
 import { seedDecidedReviews, seedTable } from "../support/decided-reviews-fixture.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld, type World } from "../support/world.ts";
+import { createWorld, lead, type World } from "../support/world.ts";
 
 const REVIEWS = 10_000;
 
 interface PlanNode {
   readonly "Node Type": string;
   readonly "Relation Name"?: string;
+  readonly "Shared Hit Blocks": number;
+  readonly "Shared Read Blocks": number;
   readonly "Actual Rows": number;
   readonly "Actual Loops": number;
   readonly Plans?: readonly PlanNode[];
@@ -103,6 +107,18 @@ async function expectedPage(
        (select count(*)::int from review_media m where m.review_id = r.id) as media
      from review r where r.tenant_id = $1`,
   );
+  const team = await q<{
+    review_id: string;
+    tags: string[];
+    owner_id: string | null;
+    escalated: boolean;
+  }>("select review_id, tags, owner_id, escalated from review_follow_up where tenant_id=$1");
+  const followUps = new Map(
+    team.map((t) => [
+      t.review_id,
+      { tags: t.tags, assigned: t.owner_id !== null, escalated: t.escalated },
+    ]),
+  );
   const latestReplies = await q<{
     reviewId: string;
     body: string;
@@ -129,10 +145,13 @@ async function expectedPage(
      from review_attribute where tenant_id = $1 order by attribute_key`,
   );
 
-  const reverted = new Set(decisions.flatMap((d) => (d.reverts ? [d.reverts] : [])));
+  const reverted = new Set(
+    decisions.flatMap((d) => (d.reverts ? [`${d.reviewId}:${d.reverts}`] : [])),
+  );
   const effective = new Map<string, (typeof decisions)[number]>();
   for (const d of decisions) {
-    if (d.scope !== "review" || d.kind === "revert" || reverted.has(d.id)) continue;
+    if (d.scope !== "review" || d.kind === "revert" || reverted.has(`${d.reviewId}:${d.id}`))
+      continue;
     const best = effective.get(d.reviewId);
     if (!best || BigInt(d.seq) > BigInt(best.seq)) effective.set(d.reviewId, d);
   }
@@ -147,6 +166,11 @@ async function expectedPage(
     const n = r.state === "rejected" ? eff.revisionN : (r.publishedRevision ?? eff.revisionN);
     const v = revision.get(`${r.id}:${n}`);
     if (!v) return [];
+    const followUp = followUps.get(r.id) ?? null;
+    if (filter.tag && !followUp?.tags.includes(filter.tag)) return [];
+    if (filter.assignment === "assigned" && !followUp?.assigned) return [];
+    if (filter.assignment === "unassigned" && followUp?.assigned) return [];
+    if (filter.escalation && !!followUp?.escalated !== (filter.escalation === "open")) return [];
     if (filter.state !== undefined && r.state !== filter.state) return [];
     if (filter.productId !== undefined && r.productId !== filter.productId) return [];
     if (filter.rating !== undefined && v.rating !== filter.rating) return [];
@@ -161,6 +185,7 @@ async function expectedPage(
     const { publishedRevision: _, ...review } = r;
     const item: DecidedReviewListItem = {
       ...review,
+      followUp,
       productName: r.productId !== null ? (productNameOf.get(r.productId) ?? null) : null,
       revisionN: v.n,
       rating: v.rating,
@@ -195,18 +220,32 @@ async function expectedPage(
   };
 }
 
+function revisionVisits({ plan }: Explained): number {
+  return executedNodes(plan)
+    .filter((node) => node["Relation Name"] === "review_revision")
+    .reduce((sum, node) => sum + node["Actual Rows"] * node["Actual Loops"], 0);
+}
+
 describe(`decided review list over ${REVIEWS} reviews`, () => {
   let w: World;
   let tenantId: string;
+  let otherTenantId: string;
   /** The production role: `reviews_app`, NOBYPASSRLS, so every plan below runs under FORCE RLS. */
   let appPool: pg.Pool;
 
   beforeAll(async () => {
     w = await createWorld();
     tenantId = (await w.tenant("decided-perf.myshopify.com")).id;
-    const otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
+    otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
     await seedDecidedReviews(w.pool, tenantId, w.clock.now(), REVIEWS);
     await seedDecidedReviews(w.pool, otherTenantId, w.clock.now(), REVIEWS * 4);
+    for (const id of [tenantId, otherTenantId])
+      await w.pool.query(
+        `insert into review_follow_up (tenant_id,review_id,version,owner_id,tags,escalated,note,history)
+         select $1,id,1,case when g%3=0 then 'team-member' end,array[$2::text],g%4=0,'private','[]'
+         from ${seedTable(id)} where g%2=0`,
+        [id, id === tenantId ? "fit" : "different-store"],
+      );
     await w.pool.query("analyze");
     appPool = await reviewsAppPool(w.pool);
   }, 300_000);
@@ -215,12 +254,12 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     await w.close();
   });
 
-  async function explainPage(filter: DecidedReviewFilter): Promise<Explained[]> {
+  async function explainPage(filter: DecidedReviewFilter, store = tenantId): Promise<Explained[]> {
     const explained: Explained[] = [];
     const client = await appPool.connect();
     try {
       await client.query("set statement_timeout = '600s'");
-      await client.query("select set_config('app.tenant_id', $1, false)", [tenantId]);
+      await client.query("select set_config('app.tenant_id', $1, false)", [store]);
       const listed = await decidedReviewPage(
         {
           async query(text: string, values?: unknown[]) {
@@ -232,11 +271,11 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
             return (await client.query(text, values)) as never;
           },
         } as Parameters<typeof decidedReviewPage>[0],
-        tenantId,
+        store,
         filter,
       );
       // Under FORCE RLS a missing tenant setting would read nothing and still plan cleanly.
-      expect(listed.total).toBe((await decidedReviewPage(w.pool, tenantId, filter)).total);
+      expect(listed.total).toBe((await decidedReviewPage(w.pool, store, filter)).total);
     } finally {
       client.release();
     }
@@ -246,6 +285,9 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
   const page = { limit: 25, offset: 0 } as const;
   const filters: readonly DecidedReviewFilter[] = [
     page,
+    { ...page, tag: "fit", assignment: "assigned", escalation: "open" },
+    { ...page, assignment: "unassigned", escalation: "none" },
+    { ...page, tag: "different-store" },
     { ...page, offset: 25 },
     { ...page, offset: 4_000 },
     { ...page, state: "published" },
@@ -322,17 +364,157 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     expect(decisionSeqScans).toEqual([]);
   });
 
+  it("refuses a partial review index and keeps filtered exports tenant scoped", async () => {
+    await withRepeatableReadTenantTransaction(appPool, tenantId, async (db) => {
+      expect(await decidedReviewExport(db, tenantId, page)).toBeNull();
+      const filter = { ...page, tag: "fit" };
+      const result = await decidedReviewExport(db, tenantId, filter);
+      const expected = await decidedReviewPage(db, tenantId, filter);
+      expect(expected.total).toBeGreaterThan(page.limit);
+      expect(result).toHaveLength(expected.total);
+      expect(result?.slice(0, page.limit).map((row) => row.id)).toEqual(
+        expected.items.map((row) => row.id),
+      );
+      expect(await decidedReviewExport(db, tenantId, { ...page, tag: "different-store" })).toEqual(
+        [],
+      );
+    });
+  });
+
+  it.each([REVIEWS, REVIEWS * 4])(
+    "avoids per-review probes on ordinary histories in the %i-review count",
+    async (size) => {
+      const [count] = await explainPage(page, size === REVIEWS ? tenantId : otherTenantId);
+      const decisions = executedNodes(count!.plan).filter(
+        (node) => node["Relation Name"] === "decision",
+      );
+      const visits = decisions.reduce((n, node) => n + node["Actual Loops"], 0);
+      // Two set reads per store. Leave room for other index plans without
+      // permitting one lookup per review.
+      expect(visits).toBeLessThan(10);
+      expect(decisions.filter((node) => node["Node Type"] === "Seq Scan")).toEqual([]);
+    },
+  );
+
+  it("keeps only effective decisions for a small store alongside reversal-heavy neighbors", async () => {
+    const { id } = await w.tenant();
+    await seedDecidedReviews(w.pool, id, w.clock.now(), 20);
+    const table = seedTable(id);
+    // Simulate historical state with a decision that was fully reverted.
+    await w.pool.query(
+      `update review set state='rejected' where tenant_id=$1 and id=(select id from ${table} where g=18)`,
+      [id],
+    );
+    const { rows } = await w.pool.query<{ id: string }>(`select id from ${table} where g=10`);
+    const target = rows[0]!.id;
+    const unpublish = await w.decide(
+      id,
+      target,
+      { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "Body" } },
+      lead,
+      "repeat-unpublish",
+    );
+    await w.decide(
+      id,
+      target,
+      { action: "revert", decisionId: unpublish.id },
+      lead,
+      "repeat-revert",
+    );
+    const expected = await expectedPage(w.pool, id, page);
+    expect(expected.total).toBe(17);
+    expect(expected.items.filter((r) => r.id === target)).toHaveLength(1);
+    await withRepeatableReadTenantTransaction(appPool, id, async (db) => {
+      expect(await decidedReviewPage(db, id, page)).toEqual(expected);
+    });
+    const [count] = await explainPage(page, id);
+    const blocks = count!.plan["Shared Hit Blocks"] + count!.plan["Shared Read Blocks"];
+    if (process.env.REVIEWS_INBOX_MIXED_BASELINE)
+      console.info(
+        JSON.stringify({ smallStore: 20, neighbors: REVIEWS * 5, blocks, ms: count!.executionMs }),
+      );
+    expect(blocks).toBeLessThan(REVIEWS / 10);
+  });
+
+  it("pairs historical reversals with the decision on the same review only", async () => {
+    const { id } = await w.tenant();
+    const read = () =>
+      withRepeatableReadTenantTransaction(appPool, id, (db) => decidedReviewPage(db, id, page));
+    expect(await read()).toEqual({ ...page, total: 0, items: [] });
+    await seedDecidedReviews(w.pool, id, w.clock.now(), 20);
+    const table = seedTable(id);
+    // A historical import could name a valid decision on the wrong review.
+    await w.pool.query(
+      `insert into decision (
+         tenant_id, review_id, revision_n, scope, action, actor_kind, state_before, state_after,
+         reverts_decision_id, command_id, at)
+       select $1, a.id, 1, 'review', 'revert', 'import', 'published', 'pending',
+         b.d1, 'wrong-review', a.at
+       from ${table} a cross join ${table} b where a.g=1 and b.g=2`,
+      [id],
+    );
+    const expected = await expectedPage(w.pool, id, page);
+    expect(expected.total).toBe(17);
+    expect(await read()).toEqual(expected);
+  });
+
   it("reads revisions only of the listed reviews for the default first page", async () => {
     const [count, ...rest] = await explainPage(page);
-    const revisionRows = (plans: readonly Explained[]) =>
-      plans
-        .flatMap((e) => executedNodes(e.plan))
-        .filter((n) => n["Relation Name"] === "review_revision")
-        .reduce((sum, n) => sum + n["Actual Rows"] * n["Actual Loops"], 0);
-    expect(revisionRows([count!])).toBe(0);
+    expect(rest).toHaveLength(2);
+    expect(revisionVisits(count!)).toBe(0);
     // Each seeded review has at most two revisions.
-    expect(revisionRows(rest)).toBeLessThanOrEqual(2 * page.limit);
+    expect(rest.reduce((sum, entry) => sum + revisionVisits(entry), 0)).toBeLessThanOrEqual(
+      2 * page.limit,
+    );
   });
+
+  it.each([{ search: "mug" }, { rating: 5 } as const])(
+    "reads matched revisions once before loading a filtered page for %j",
+    async (criteria) => {
+      const filter = { ...page, ...criteria, offset: 125 };
+      const plans = await explainPage(filter);
+      const work = plans.map(revisionVisits);
+      if (process.env.REVIEWS_INBOX_MIXED_BASELINE)
+        console.info(JSON.stringify({ criteria, work, ms: plans.map((p) => p.executionMs) }));
+      // 17 out of every 20 fixture rows have a decided revision.
+      expect(work[0]).toBe((REVIEWS / 20) * 17);
+      expect(work.slice(1).reduce((total, n) => total + n, 0)).toBeLessThanOrEqual(page.limit * 2);
+      const result = await decidedReviewPage(w.pool, tenantId, filter);
+      const expected = await expectedPage(w.pool, tenantId, filter);
+      expect(result.total).toBe(expected.total);
+      expect(result.items).toEqual(expected.items);
+      const beyond = await decidedReviewPage(w.pool, tenantId, { ...filter, offset: REVIEWS });
+      expect(beyond.items).toEqual([]);
+      expect(beyond.total).toBe(expected.total);
+    },
+  );
+
+  it.each([1, 5] as const)(
+    "filters published rating %i before walking unrelated decision histories",
+    async (rating) => {
+      const filter = { ...page, offset: 125, state: "published", rating } as const;
+      const [matches, ...hydration] = await explainPage(filter);
+      const decisions = executedNodes(matches!.plan).filter(
+        (node) => node["Relation Name"] === "decision",
+      );
+      const visits = decisions.reduce(
+        (sum, node) => sum + Math.max(1, node["Actual Rows"]) * node["Actual Loops"],
+        0,
+      );
+      // Include unsuccessful revert probes. In each group of 20, two
+      // five-star matches need two probes each. The three one-star matches
+      // include an undone removal, so allow two extra decision probes.
+      const perGroup = rating === 1 ? 3 : 2;
+      const total = (REVIEWS / 20) * perGroup;
+      expect(visits).toBeLessThanOrEqual(2 * total + (rating === 1 ? REVIEWS / 10 : 0));
+      expect(hydration).toHaveLength(2);
+      const listed = await withRepeatableReadTenantTransaction(appPool, tenantId, (db) =>
+        decidedReviewPage(db, tenantId, filter),
+      );
+      expect(listed).toEqual(await expectedPage(w.pool, tenantId, filter));
+      expect(listed.total).toBe(total);
+    },
+  );
 
   it("serves the default first page in under 250 ms of database time", async () => {
     await explainPage(page);
@@ -344,5 +526,31 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     // Wall-clock medians vary on shared CI runners. 250 ms is still more than 30 times under the
     // 8 s request timeout; the plan and revision-row assertions above stay strict.
     expect(ms[2]).toBeLessThan(250);
+  });
+
+  it("keeps an empty inbox bounded after a pending-only import", async () => {
+    const { id } = await w.tenant();
+    const pending = 2_000;
+    await w.pool.query(
+      `with imported as (
+         insert into review (
+           tenant_id, subject_kind, source, collection_method, app_verification_status,
+           verification_method, state, current_revision, submitted_at, created_at, updated_at)
+         select $1, 'store', 'api', 'unsolicited', 'unverified', 'none', 'pending', 1, $2, $2, $2
+         from generate_series(1, $3::int) returning id
+       )
+       insert into review_revision (tenant_id, review_id, n, rating, body, body_hash, submitted_at)
+       select $1, id, 1, 3, 'Pending', md5(id::text), $2 from imported`,
+      [id, w.clock.now(), pending],
+    );
+    await w.pool.query("analyze review");
+    const result = await withRepeatableReadTenantTransaction(appPool, id, (db) =>
+      decidedReviewPage(db, id, page),
+    );
+    expect(result).toEqual({ ...page, total: 0, items: [] });
+    const [count] = await explainPage(page, id);
+    expect(count!.plan["Shared Hit Blocks"] + count!.plan["Shared Read Blocks"]).toBeLessThan(
+      pending / 2,
+    );
   });
 });

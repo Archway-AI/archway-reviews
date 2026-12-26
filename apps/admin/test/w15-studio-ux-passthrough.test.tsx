@@ -530,7 +530,7 @@ describe("Wave 15 /reviews default tab & formatted counts", () => {
     expect(html).toContain("4,820");
     expect(html).toContain("All reviews");
     expect(html).toContain('data-tab-count="queue"');
-    expect(html).toMatch(/data-tab-count="published"[^>]*>4,820</);
+    expect(html).toMatch(/data-tab-count="published"[^>]*>5,200</);
     expect(html).toContain('data-tab-count="qa"');
 
     // Explicit ?tab=queue overrides the smart default.

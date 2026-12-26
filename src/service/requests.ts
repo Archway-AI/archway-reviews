@@ -1,3 +1,4 @@
+import { requestDelay, requestItems } from "../domain/request-preview.ts";
 import { randomUUID } from "node:crypto";
 import {
   CaptureMailProvider,
@@ -18,6 +19,7 @@ import {
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
+import { createOptOutImporter } from "./opt-out-import.ts";
 import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
 import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
@@ -30,16 +32,19 @@ import {
   isSingleEmailAddress,
 } from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
+import { invitationOffer } from "../domain/incentives.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   REQUEST_STEPS,
   nextRequestStep,
+  requestStepEnabled,
   requestTransition,
   type RequestExitReason,
   type RequestStep,
 } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { removeCheckoutOrders } from "../store/checkout-cro.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
 import { stopTenantIntegrationDeliveries } from "../store/ecosystem-integrations.ts";
 import { getProgram } from "../store/incentives.ts";
@@ -62,6 +67,7 @@ import {
   lockInvitationAddress,
   listRequestsForOrder,
   markOrderTimestamp,
+  markRequestBounceByMessageId,
   markRequestEngagement,
   markRequestEngagementByMessageId,
   markTenantUninstalled,
@@ -252,6 +258,7 @@ export type RequestSender = UnifiedSenderService & {
 export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
   readonly sender: RequestSender;
+  readonly importOptOuts: ReturnType<typeof createOptOutImporter>;
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
   handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
@@ -389,6 +396,13 @@ export interface RequestService {
     providerMessageId: string,
     kind: RequestEngagement,
   ): Promise<boolean>;
+  /** First observed bounce, only for a matching provider send. Does not change delivery policy. */
+  recordBounceByMessageId(
+    tenantId: string,
+    provider: "resend" | "ses_tenant",
+    providerMessageId: string,
+    recipient: string,
+  ): Promise<boolean>;
   handleOneClickUnsubscribe(
     token: string,
   ): Promise<
@@ -417,6 +431,16 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
     const address = this.addresses.get(tenantId);
     return address ? { ...stats, physicalPostalAddress: address } : stats;
   }
+}
+
+async function readPolicy(
+  db: Db,
+  tenantId: string,
+): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
+  const policy = await activeRequestPolicy(db, tenantId);
+  if (policy) return policy;
+  const profile = await activeProfileRevision(db, tenantId);
+  return { version: null, config: profile?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY };
 }
 
 export function createRequestService(deps: RequestServiceDeps): RequestService {
@@ -497,18 +521,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     orderFirstRequestId.set(key, value);
   }
 
-  async function loadPolicy(
-    tenantId: string,
-  ): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
-    return withTenantTransaction(pool, tenantId, async (db) => {
-      const rp = await activeRequestPolicy(db, tenantId);
-      if (rp) return { version: rp.version, config: rp.config };
-      const prof = await activeProfileRevision(db, tenantId);
-      return {
-        version: null,
-        config: prof?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY,
-      };
-    });
+  function loadPolicy(tenantId: string) {
+    return withTenantTransaction(pool, tenantId, (db) => readPolicy(db, tenantId));
   }
 
   async function scheduleOrderRequest(
@@ -518,7 +532,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   ): Promise<void> {
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
-    const delayDays = basis === "delivered" ? config.delayDays : config.fallbackDays;
+    const delayDays = requestDelay(config, basis);
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -552,7 +566,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         req = await insertRequestRow(db, {
           tenantId,
           orderId,
-          lineItemIds: order.items.slice(0, config.maxProductsPerRequest).map((i) => i.lineItemId),
+          lineItemIds: requestItems(config, order.items).map((i) => i.lineItemId),
           policyVersion: version,
           step: "first",
           state: created.to,
@@ -609,7 +623,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
     const { tenantId, orderId, requestId, step } = input;
     const now = clock.now();
-    const { config: policy } = await loadPolicy(tenantId);
+    const { config: policy, version: policyVersion } = await loadPolicy(tenantId);
 
     const evaluation = await ctx.step("evaluate_eligibility", async () => {
       // Before the transaction: the resolver may use its own pool connection.
@@ -642,7 +656,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         if (lifecycle !== "active") return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
-        if (!policy.enabled) return failWith("paused");
+        if (!requestStepEnabled(policy, step)) return failWith("paused");
         if (entitlements) {
           if (!entitlements.active) return failWith("paused");
           if (entitlements.monthlyOrderLimit !== null) {
@@ -666,10 +680,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return failWith("no_email");
         }
 
-        const excludedSet = new Set(policy.excludedProductIds);
-        const eligibleItems = order.items
-          .filter((i) => !excludedSet.has(i.productId))
-          .slice(0, policy.maxProductsPerRequest);
+        const eligibleItems = requestItems(policy, order.items);
         if (eligibleItems.length === 0) return failWith("product_excluded");
 
         if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
@@ -747,7 +758,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter) {
+        // A resumed workflow may reuse eligibility decided before the merchant changed the policy.
+        if (
+          !requestStepEnabled(policy, step) ||
+          (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
+        ) {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -772,6 +787,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ) {
             return "no_email" as const;
           }
+          if (order.cancelledAt !== null) return "order_cancelled" as const;
+          if (order.isTestOrder) return "test_order" as const;
+          if (firstReq?.state === "submitted") return "already_reviewed" as const;
+          const items = requestItems(policy, order.items);
+          if (!items.length) return "product_excluded" as const;
           const toEmail = decryptTenantText(
             keyring,
             tenantId,
@@ -802,6 +822,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return {
             order,
             firstReq,
+            items,
             toEmail,
             allKeyHmacs,
             program: await getProgram(db, tenantId),
@@ -811,7 +832,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq, toEmail, allKeyHmacs, program, locale } = loaded;
+        const { order, firstReq, items, toEmail, allKeyHmacs, program, locale } = loaded;
         if (!isSingleEmailAddress(toEmail)) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
@@ -827,11 +848,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         deliverability.setPostalAddress(tenantId, policy.postalAddress);
 
         const nowSec = Math.floor(now.getTime() / 1000);
+        const offered =
+          program?.enabled &&
+          allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+            ? program
+            : null;
         const linkToken = mintCollectionLinkToken(
           keyring,
           {
             tenantId,
             requestId: firstRequestId,
+            offer: offered ? invitationOffer(offered) : null,
             orderId,
             boundIdentity: {
               customerId: order.customerId,
@@ -853,21 +880,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
-        const excluded = new Set(policy.excludedProductIds);
         const email = renderReviewRequestEmail({
           template: policy.emailTemplate,
           step,
           storeName: fromName,
           collectUrl,
-          items: order.items
-            .filter((i) => !excluded.has(i.productId))
-            .slice(0, policy.maxProductsPerRequest)
-            .map((i) => ({ productId: i.productId, title: i.title, imageUrl: i.imageUrl })),
-          incentiveDisclosure:
-            program?.enabled &&
-            allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
-              ? program.disclosureText
-              : null,
+          items,
+          incentiveDisclosure: offered?.disclosureText ?? null,
           postalAddress: policy.postalAddress,
           unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
           ...(locale ? { locale } : {}),
@@ -877,7 +896,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ...invitationDispatch(
             pool,
             order,
-            policy.consentMode === "subscribed_only",
+            {
+              requiresConsent: policy.consentMode === "subscribed_only",
+              policyVersion,
+              items,
+              senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,
+            },
             senderEmailHash,
             mailProvider,
             senderOptions.idempotencyStore,
@@ -922,6 +946,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (result.status === "paused_deliverability") {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
+        if (
+          result.status === "rejected" &&
+          "requestExitReason" in result &&
+          result.requestExitReason === "already_reviewed"
+        ) {
+          return { ok: false as const, reason: "already_reviewed" as const };
+        }
         const mappedReason: RequestExitReason =
           result.suppressReason === "missing_consent"
             ? "no_consent"
@@ -949,7 +980,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
-        const req = await findRequestById(db, tenantId, requestId);
+        // Serialize the sender result with signed-link submissions. A buyer may
+        // already have used the invitation while the provider was responding.
+        const req = await findRequestById(db, tenantId, requestId, "update");
+        if (req?.state === "not_requested" && req.submittedAt !== null) {
+          // Cancellation or suppression won during dispatch. The provider
+          // accepted the message, so retain its buyer deduplication window.
+          await db.query(
+            "update request set submitted_at = null where tenant_id = $1 and id = $2 and state = 'not_requested'",
+            [tenantId, requestId],
+          );
+        }
         if (!req || req.state !== "scheduled") return null;
 
         if (!sendOutcome.ok) {
@@ -965,17 +1006,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return null;
         }
 
-        const next = requestTransition(req.state, "sender_accepted");
-        if (next.ok) {
-          await updateRequestState(db, {
-            tenantId,
-            requestId,
-            state: next.to,
-            exitReason: null,
-            sentAt: now,
-            providerMessageId: sendOutcome.providerMessageId,
-          });
-        }
+        const sent = requestTransition(req.state, "sender_accepted");
+        if (!sent.ok) return null;
+        const early =
+          req.step === "first" &&
+          req.sentAt !== null &&
+          req.submittedAt !== null &&
+          req.submittedAt >= req.sentAt;
+        const next = early ? requestTransition(sent.to, "review_submitted") : sent;
+        if (!next.ok) return null;
+        await updateRequestState(db, {
+          tenantId,
+          requestId,
+          state: next.to,
+          exitReason: null,
+          sentAt: early ? req.sentAt : now,
+          providerMessageId: sendOutcome.providerMessageId,
+        });
+        if (next.to === "submitted") return null;
 
         const nextStep = nextRequestStep(step, policy.reminders);
         const remStart = requestTransition("none", "create_reminder");
@@ -1526,6 +1574,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   return {
     runner,
     sender,
+    importOptOuts: createOptOutImporter(deps),
 
     async recordOrderCreated(tenantId, input) {
       const now = clock.now();
@@ -1537,14 +1586,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
       const hasSmsConsent = input.hasSmsConsent === true;
-      // A phone is stored only while the store has text messages switched on.
-      const phone =
-        hasSmsConsent &&
-        input.phone &&
-        resolveSmsSettings((await loadPolicy(tenantId)).config.sms).enabled
-          ? normalizePhoneE164(input.phone)
-          : null;
-      const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
+      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
@@ -1564,6 +1606,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           input.orderId,
           input.customerId ?? null,
         );
+        // Profile writers take FOR UPDATE on the tenant. Read the policy after our
+        // FOR SHARE wait, in the same transaction. Only an initial insert can store a phone.
+        const phoneEnc =
+          !existing &&
+          phone &&
+          resolveSmsSettings((await readPolicy(db, tenantId)).config.sms).enabled
+            ? encryptTenantText(keyring, tenantId, "order_pii", phone)
+            : undefined;
         let priorEmail: string | null = null;
         if (existing?.recipientEmailEnc && existing.recipientEmailEncKeyId) {
           try {
@@ -2032,6 +2082,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         await lockTenantState(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+        await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
         // A cancelled order is never texted, so its phone is not kept.
         await clearOrderPhone(db, tenantId, orderId);
         for (const step of REQUEST_STEPS) {
@@ -2880,6 +2931,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const state = await lockTenantState(db, tenantId);
         if (!state || state === "redacting") return false;
         return markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now());
+      });
+    },
+
+    async recordBounceByMessageId(tenantId, provider, providerMessageId, recipient) {
+      if (!isUuid(tenantId) || !providerMessageId.trim() || !isSingleEmailAddress(recipient))
+        return false;
+      const recipientHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, recipient);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockTenantState(db, tenantId)) !== "active") return false;
+        await lockTenantRedactionGateShared(db, tenantId);
+        return markRequestBounceByMessageId(
+          db,
+          tenantId,
+          provider,
+          providerMessageId,
+          recipientHash,
+          clock.now(),
+        );
       });
     },
 

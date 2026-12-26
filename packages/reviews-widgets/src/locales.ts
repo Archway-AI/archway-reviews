@@ -25,7 +25,7 @@ export const WIDGET_LOCALES = [
 
 export type WidgetLocale = (typeof WIDGET_LOCALES)[number];
 
-const LOCALE_SET: ReadonlySet<string> = new Set(WIDGET_LOCALES);
+const LOCALE_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(WIDGET_LOCALES);
 
 export function isWidgetLocale(value: unknown): value is WidgetLocale {
   return typeof value === "string" && LOCALE_SET.has(value);
@@ -47,6 +47,16 @@ export function resolveWidgetLocale(tag: unknown): WidgetLocale {
   return isWidgetLocale(language) ? language : "en";
 }
 
+// Preserve the display script without adding a new API language. Explicit scripts take
+// precedence over region, and private-use subtags do not select a script.
+export type WidgetDisplayLocale = WidgetLocale | "zh-Hant";
+export function widgetDisplayLocale(tag: string | undefined): WidgetDisplayLocale {
+  const locale = resolveWidgetLocale(tag);
+  if (locale === "zh" && tag && /^zh[-_](?:hant|tw|hk|mo)(?:[-_]|$)/i.test(tag.trim()))
+    return "zh-Hant";
+  return locale;
+}
+
 export type WidgetDirection = "ltr" | "rtl";
 
 export function widgetDirection(locale: string): WidgetDirection {
@@ -59,12 +69,37 @@ export function widgetDirection(locale: string): WidgetDirection {
  */
 export const I18N_KEYS = [
   "reviews",
+  "recent_reviews",
+  "recent_media",
+  "carousel_previous",
+  "carousel_next",
+  "carousel_label",
+  "carousel_role",
+  "carousel_slide",
+  "carousel_position",
   "questions",
   "write_review",
   "ask_question",
   "verified_buyer",
+  "note_verified",
+  "note_insider",
+  "note_incentive",
+  "employee",
+  "affiliate",
+  "sample",
   "helpful",
   "report",
+  "report_load_error",
+  "report_prompt",
+  "report_submit",
+  "report_group",
+  "report_sent",
+  "report_error",
+  "report_spam",
+  "report_abusive",
+  "report_personal_info",
+  "report_fake",
+  "report_unrelated",
   "show_original",
   "translate",
   "ai_topics",
@@ -73,12 +108,176 @@ export const I18N_KEYS = [
   "search_placeholder",
   "with_media",
   "verified_only",
+  "all_variants",
+  "all",
+  "clear_filters",
+  "no_matches",
+  "attribute_limit",
+  "remove_filter",
+  "filter_by",
   "free_product",
   "store_response",
   "no_reviews",
 ] as const;
 
 export type I18nKey = (typeof I18N_KEYS)[number];
+
+/** Headless carousel controls. Position templates may put the total before the index. */
+type CarouselLabels = Record<Extract<I18nKey, `carousel_${string}`>, string>;
+export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
+  "zh-Hant": {
+    carousel_previous: "上一組評價",
+    carousel_next: "下一組評價",
+    carousel_label: "顧客評價",
+    carousel_role: "輪播區",
+    carousel_slide: "投影片",
+    carousel_position: "第{index}則，共{total}則",
+  },
+  en: {
+    carousel_previous: "Previous reviews",
+    carousel_next: "Next reviews",
+    carousel_label: "Customer reviews",
+    carousel_role: "carousel",
+    carousel_slide: "slide",
+    carousel_position: "{index} of {total}",
+  },
+  es: {
+    carousel_previous: "Reseñas anteriores",
+    carousel_next: "Reseñas siguientes",
+    carousel_label: "Reseñas de clientes",
+    carousel_role: "carrusel",
+    carousel_slide: "diapositiva",
+    carousel_position: "{index} de {total}",
+  },
+  fr: {
+    carousel_previous: "Avis précédents",
+    carousel_next: "Avis suivants",
+    carousel_label: "Avis clients",
+    carousel_role: "carrousel",
+    carousel_slide: "diapositive",
+    carousel_position: "{index} sur {total}",
+  },
+  de: {
+    carousel_previous: "Vorherige Bewertungen",
+    carousel_next: "Nächste Bewertungen",
+    carousel_label: "Kundenbewertungen",
+    carousel_role: "Karussell",
+    carousel_slide: "Folie",
+    carousel_position: "{index} von {total}",
+  },
+  it: {
+    carousel_previous: "Recensioni precedenti",
+    carousel_next: "Recensioni successive",
+    carousel_label: "Recensioni dei clienti",
+    carousel_role: "carosello",
+    carousel_slide: "diapositiva",
+    carousel_position: "{index} di {total}",
+  },
+  pt: {
+    carousel_previous: "Avaliações anteriores",
+    carousel_next: "Próximas avaliações",
+    carousel_label: "Avaliações de clientes",
+    carousel_role: "carrossel",
+    carousel_slide: "diapositivo",
+    carousel_position: "{index} de {total}",
+  },
+  nl: {
+    carousel_previous: "Vorige beoordelingen",
+    carousel_next: "Volgende beoordelingen",
+    carousel_label: "Klantbeoordelingen",
+    carousel_role: "carrousel",
+    carousel_slide: "dia",
+    carousel_position: "{index} van {total}",
+  },
+  sv: {
+    carousel_previous: "Föregående recensioner",
+    carousel_next: "Nästa recensioner",
+    carousel_label: "Kundrecensioner",
+    carousel_role: "karusell",
+    carousel_slide: "bild",
+    carousel_position: "{index} av {total}",
+  },
+  da: {
+    carousel_previous: "Forrige anmeldelser",
+    carousel_next: "Næste anmeldelser",
+    carousel_label: "Kundeanmeldelser",
+    carousel_role: "karrusel",
+    carousel_slide: "dias",
+    carousel_position: "{index} af {total}",
+  },
+  no: {
+    carousel_previous: "Forrige anmeldelser",
+    carousel_next: "Neste anmeldelser",
+    carousel_label: "Kundeanmeldelser",
+    carousel_role: "karusell",
+    carousel_slide: "lysbilde",
+    carousel_position: "{index} av {total}",
+  },
+  fi: {
+    carousel_previous: "Edelliset arvostelut",
+    carousel_next: "Seuraavat arvostelut",
+    carousel_label: "Asiakasarvostelut",
+    carousel_role: "karuselli",
+    carousel_slide: "dia",
+    carousel_position: "{index} / {total}",
+  },
+  pl: {
+    carousel_previous: "Poprzednie opinie",
+    carousel_next: "Następne opinie",
+    carousel_label: "Opinie klientów",
+    carousel_role: "karuzela",
+    carousel_slide: "slajd",
+    carousel_position: "{index} z {total}",
+  },
+  ja: {
+    carousel_previous: "前のレビュー",
+    carousel_next: "次のレビュー",
+    carousel_label: "カスタマーレビュー",
+    carousel_role: "カルーセル",
+    carousel_slide: "スライド",
+    carousel_position: "全{total}件中{index}件目",
+  },
+  ko: {
+    carousel_previous: "이전 리뷰",
+    carousel_next: "다음 리뷰",
+    carousel_label: "고객 리뷰",
+    carousel_role: "캐러셀",
+    carousel_slide: "슬라이드",
+    carousel_position: "전체 {total}개 중 {index}번째",
+  },
+  zh: {
+    carousel_previous: "上一组评价",
+    carousel_next: "下一组评价",
+    carousel_label: "顾客评价",
+    carousel_role: "轮播区",
+    carousel_slide: "幻灯片",
+    carousel_position: "第{index}条，共{total}条",
+  },
+  ar: {
+    carousel_previous: "المراجعات السابقة",
+    carousel_next: "المراجعات التالية",
+    carousel_label: "مراجعات العملاء",
+    carousel_role: "عارض شرائح",
+    carousel_slide: "شريحة",
+    carousel_position: "{index} من {total}",
+  },
+  he: {
+    carousel_previous: "הביקורות הקודמות",
+    carousel_next: "הביקורות הבאות",
+    carousel_label: "ביקורות לקוחות",
+    carousel_role: "קרוסלה",
+    carousel_slide: "שקופית",
+    carousel_position: "{index} מתוך {total}",
+  },
+  tr: {
+    carousel_previous: "Önceki yorumlar",
+    carousel_next: "Sonraki yorumlar",
+    carousel_label: "Müşteri yorumları",
+    carousel_role: "döngüsel galeri",
+    carousel_slide: "slayt",
+    carousel_position: "{total} yorumdan {index}. yorum",
+  },
+};
 
 /** Text for each CLDR plural category. `other` is required and is the fallback. */
 export interface PluralForms {
@@ -117,7 +316,13 @@ export interface WidgetStrings {
   readonly materialConnection: string;
   /** Joins a disclosure label to its note. */
   readonly labelSeparator: string;
+  readonly employee: string;
+  readonly affiliate: string;
+  readonly sample: string;
+  readonly noteInsider: string;
   readonly noteVerifiedBuyer: string;
+  readonly recentReviews: string;
+  readonly recentMedia: string;
   readonly noteMaterialConnection: string;
   readonly noteIncentivized: string;
   readonly acrossVariants: PluralForms;
@@ -128,6 +333,41 @@ export interface WidgetStrings {
   readonly viewOriginal: string;
   readonly machineTranslated: string;
 }
+
+export const TRADITIONAL_CHINESE: WidgetStrings = {
+  noReviewsYet: "尚無評價",
+  starsLabel: "滿分 5 星，{rating} 星",
+  reviewCount: { other: "{count} 則評價" },
+  noPublishedReviews: "尚無評價。",
+  anonymous: "匿名",
+  verifiedBuyer: "已驗證買家",
+  incentivizedReview: "獲得獎勵的評價",
+  customerReviewPhoto: "買家評價圖片",
+  aiSummaryHeading: "AI 評價摘要",
+  positiveThemes: "正面主題",
+  criticalThemes: "負面主題",
+  buyerAttributes: "買家屬性",
+  questionsAndAnswers: "問答",
+  merchant: "商家",
+  loadMoreReviews: "查看更多評價",
+  materialConnection: "重大利益關係",
+  labelSeparator: "：",
+  employee: "品牌員工",
+  affiliate: "品牌關係人",
+  sample: "免費獲得商品，以換取真實評論",
+  noteInsider: "評論者與此品牌有關聯。",
+  noteVerifiedBuyer: "這則評論連結到一筆購買紀錄。",
+  recentReviews: "僅顯示近期評價",
+  recentMedia: "僅顯示含相片或影片的近期評價",
+  noteMaterialConnection: "附有標籤的評價來自員工或與品牌有關聯的人員（FTC 16 CFR 465）。",
+  noteIncentivized: "撰寫此評論可獲得獎勵。",
+  acrossVariants: { other: "涵蓋 {count} 個款式" },
+  verifiedCount: { other: "{count} 則已驗證" },
+  sharedFromOtherStores: "包含來自我們其他商店的共享評價",
+  translatedFrom: "譯自{language}",
+  viewOriginal: "查看原文",
+  machineTranslated: "由 AI 機器翻譯",
+};
 
 export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   en: {
@@ -149,10 +389,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Load more reviews",
     materialConnection: "Material connection",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "the reviewer bought this item from this store.",
+    employee: "Employee of this brand",
+    affiliate: "Affiliated with this brand",
+    sample: "Received free product in exchange for an honest review",
+    noteInsider: "The reviewer is connected to the brand.",
+    noteVerifiedBuyer: "A purchase is linked to this review.",
+    recentReviews: "Recent reviews only",
+    recentMedia: "Recent reviews with media only",
     noteMaterialConnection:
       "labelled reviews come from employees or others connected to the brand (FTC 16 CFR 465).",
-    noteIncentivized: "the reviewer received an incentive that did not depend on their rating.",
+    noteIncentivized: "A reward was offered for this review.",
     acrossVariants: { one: "across {count} variant", other: "across {count} variants" },
     verifiedCount: { other: "{count} verified" },
     sharedFromOtherStores: "Includes reviews shared from our other stores",
@@ -178,11 +424,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Cargar más reseñas",
     materialConnection: "Vínculo material",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "el autor de la reseña compró este artículo en esta tienda.",
+    employee: "Empleado de la marca",
+    affiliate: "Afiliado a la marca",
+    sample: "Recibió un producto gratis a cambio de una reseña sincera",
+    noteInsider: "Quien escribió la reseña tiene una relación con la marca.",
+    noteVerifiedBuyer: "Esta reseña está vinculada a una compra.",
+    recentReviews: "Solo reseñas recientes",
+    recentMedia: "Solo reseñas recientes con fotos o vídeos",
     noteMaterialConnection:
       "las reseñas etiquetadas proceden de empleados u otras personas vinculadas a la marca (FTC 16 CFR 465).",
-    noteIncentivized:
-      "el autor de la reseña recibió un incentivo que no dependía de su valoración.",
+    noteIncentivized: "Se ofreció una recompensa por escribir esta reseña.",
     acrossVariants: { one: "en {count} variante", other: "en {count} variantes" },
     verifiedCount: { one: "{count} verificada", other: "{count} verificadas" },
     sharedFromOtherStores: "Incluye reseñas compartidas de nuestras otras tiendas",
@@ -208,10 +459,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Charger plus d’avis",
     materialConnection: "Lien d’intérêt",
     labelSeparator: " : ",
-    noteVerifiedBuyer: "l’auteur de l’avis a acheté cet article dans cette boutique.",
+    employee: "Personnel de la marque",
+    affiliate: "Personne affiliée à la marque",
+    sample: "Produit gratuit reçu en échange d’un avis honnête",
+    noteInsider: "La personne qui a rédigé cet avis a un lien avec la marque.",
+    noteVerifiedBuyer: "Cet avis est lié à un achat.",
+    recentReviews: "Avis récents uniquement",
+    recentMedia: "Avis récents avec photo ou vidéo uniquement",
     noteMaterialConnection:
       "les avis signalés proviennent d’employés ou d’autres personnes liées à la marque (FTC 16 CFR 465).",
-    noteIncentivized: "l’auteur de l’avis a reçu une contrepartie qui ne dépendait pas de sa note.",
+    noteIncentivized: "Une contrepartie a été proposée pour cet avis.",
     acrossVariants: { one: "sur {count} variante", other: "sur {count} variantes" },
     verifiedCount: { one: "{count} vérifié", other: "{count} vérifiés" },
     sharedFromOtherStores: "Inclut des avis partagés par nos autres boutiques",
@@ -237,11 +494,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Weitere Bewertungen laden",
     materialConnection: "Wesentliche Verbindung",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "Die bewertende Person hat diesen Artikel in diesem Shop gekauft.",
+    employee: "Bei dieser Marke beschäftigt",
+    affiliate: "Mit dieser Marke verbunden",
+    sample: "Kostenloses Produkt für eine ehrliche Bewertung erhalten",
+    noteInsider: "Die bewertende Person steht in Verbindung mit der Marke.",
+    noteVerifiedBuyer: "Diese Bewertung ist mit einem Kauf verknüpft.",
+    recentReviews: "Nur aktuelle Bewertungen",
+    recentMedia: "Nur aktuelle Bewertungen mit Foto oder Video",
     noteMaterialConnection:
       "Gekennzeichnete Bewertungen stammen von Mitarbeitenden oder anderen Personen mit Verbindung zur Marke (FTC 16 CFR 465).",
-    noteIncentivized:
-      "Die bewertende Person hat eine Gegenleistung erhalten, die nicht von ihrer Bewertung abhing.",
+    noteIncentivized: "Für diese Bewertung wurde eine Prämie angeboten.",
     acrossVariants: { one: "über {count} Variante", other: "über {count} Varianten" },
     verifiedCount: { other: "{count} verifiziert" },
     sharedFromOtherStores: "Enthält Bewertungen, die aus unseren anderen Shops übernommen wurden",
@@ -267,11 +529,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Carica altre recensioni",
     materialConnection: "Legame rilevante",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "l’autore della recensione ha acquistato questo articolo in questo negozio.",
+    employee: "Dipendente del marchio",
+    affiliate: "Affiliato al marchio",
+    sample: "Prodotto gratuito ricevuto in cambio di una recensione sincera",
+    noteInsider: "Chi ha scritto la recensione ha un legame con il marchio.",
+    noteVerifiedBuyer: "Questa recensione è collegata a un acquisto.",
+    recentReviews: "Solo recensioni recenti",
+    recentMedia: "Solo recensioni recenti con foto o video",
     noteMaterialConnection:
       "le recensioni contrassegnate provengono da dipendenti o da altre persone legate al marchio (FTC 16 CFR 465).",
-    noteIncentivized:
-      "l’autore della recensione ha ricevuto un incentivo che non dipendeva dalla sua valutazione.",
+    noteIncentivized: "È stata offerta una ricompensa per questa recensione.",
     acrossVariants: { one: "su {count} variante", other: "su {count} varianti" },
     verifiedCount: { one: "{count} verificata", other: "{count} verificate" },
     sharedFromOtherStores: "Include recensioni condivise dai nostri altri negozi",
@@ -297,10 +564,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Carregar mais avaliações",
     materialConnection: "Vínculo material",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "o autor da avaliação comprou este item nesta loja.",
+    employee: "Funcionário da marca",
+    affiliate: "Afiliado à marca",
+    sample: "Recebeu um produto gratuito em troca de uma avaliação sincera",
+    noteInsider: "Quem escreveu a avaliação tem uma ligação com a marca.",
+    noteVerifiedBuyer: "Esta avaliação está associada a uma compra.",
+    recentReviews: "Apenas avaliações recentes",
+    recentMedia: "Apenas avaliações recentes com fotos ou vídeos",
     noteMaterialConnection:
       "as avaliações identificadas vêm de funcionários ou de outras pessoas ligadas à marca (FTC 16 CFR 465).",
-    noteIncentivized: "o autor da avaliação recebeu um incentivo que não dependia da sua nota.",
+    noteIncentivized: "Foi oferecida uma recompensa por esta avaliação.",
     acrossVariants: { one: "em {count} variante", other: "em {count} variantes" },
     verifiedCount: { one: "{count} verificada", other: "{count} verificadas" },
     sharedFromOtherStores: "Inclui avaliações compartilhadas de nossas outras lojas",
@@ -326,11 +599,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Meer beoordelingen laden",
     materialConnection: "Materiële band",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "de beoordelaar heeft dit artikel in deze winkel gekocht.",
+    employee: "Medewerker van dit merk",
+    affiliate: "Verbonden aan dit merk",
+    sample: "Gratis product ontvangen in ruil voor een eerlijke review",
+    noteInsider: "De schrijver van deze review is verbonden aan het merk.",
+    noteVerifiedBuyer: "Deze review is gekoppeld aan een aankoop.",
+    recentReviews: "Alleen recente beoordelingen",
+    recentMedia: "Alleen recente beoordelingen met foto of video",
     noteMaterialConnection:
       "gelabelde beoordelingen zijn afkomstig van medewerkers of anderen die verbonden zijn aan het merk (FTC 16 CFR 465).",
-    noteIncentivized:
-      "de beoordelaar ontving een tegenprestatie die niet afhing van de gegeven beoordeling.",
+    noteIncentivized: "Voor deze review is een beloning aangeboden.",
     acrossVariants: { one: "voor {count} variant", other: "voor {count} varianten" },
     verifiedCount: { other: "{count} geverifieerd" },
     sharedFromOtherStores: "Bevat beoordelingen die zijn gedeeld vanuit onze andere winkels",
@@ -356,10 +634,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Visa fler recensioner",
     materialConnection: "Väsentlig koppling",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "recensenten köpte den här varan i den här butiken.",
+    employee: "Anställd hos varumärket",
+    affiliate: "Anknuten till varumärket",
+    sample: "Fick en gratis produkt i utbyte mot ett ärligt omdöme",
+    noteInsider: "Den som skrev omdömet har en koppling till varumärket.",
+    noteVerifiedBuyer: "Omdömet är kopplat till ett köp.",
+    recentReviews: "Endast nya recensioner",
+    recentMedia: "Endast nya recensioner med bild eller video",
     noteMaterialConnection:
       "märkta recensioner kommer från anställda eller andra som har en koppling till varumärket (FTC 16 CFR 465).",
-    noteIncentivized: "recensenten fick en förmån som inte berodde på betyget.",
+    noteIncentivized: "En belöning erbjöds för omdömet.",
     acrossVariants: { one: "för {count} variant", other: "för {count} varianter" },
     verifiedCount: { one: "{count} verifierad", other: "{count} verifierade" },
     sharedFromOtherStores: "Inkluderar recensioner som delas från våra andra butiker",
@@ -385,10 +669,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Indlæs flere anmeldelser",
     materialConnection: "Væsentlig forbindelse",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "anmelderen har købt varen i denne butik.",
+    employee: "Ansat hos mærket",
+    affiliate: "Tilknyttet mærket",
+    sample: "Modtog et gratis produkt til gengæld for en ærlig anmeldelse",
+    noteInsider: "Anmelderen har en tilknytning til mærket.",
+    noteVerifiedBuyer: "Anmeldelsen er knyttet til et køb.",
+    recentReviews: "Kun nyere anmeldelser",
+    recentMedia: "Kun nyere anmeldelser med foto eller video",
     noteMaterialConnection:
       "mærkede anmeldelser kommer fra ansatte eller andre med tilknytning til mærket (FTC 16 CFR 465).",
-    noteIncentivized: "anmelderen modtog en fordel, som ikke afhang af vurderingen.",
+    noteIncentivized: "Der blev tilbudt en belønning for anmeldelsen.",
     acrossVariants: { one: "på tværs af {count} variant", other: "på tværs af {count} varianter" },
     verifiedCount: { other: "{count} verificerede" },
     sharedFromOtherStores: "Inkluderer anmeldelser delt fra vores andre butikker",
@@ -414,10 +704,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Last inn flere anmeldelser",
     materialConnection: "Vesentlig tilknytning",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "anmelderen kjøpte denne varen i denne butikken.",
+    employee: "Ansatt hos merket",
+    affiliate: "Tilknyttet merket",
+    sample: "Fikk et gratis produkt i bytte mot en ærlig omtale",
+    noteInsider: "Den som skrev omtalen har en tilknytning til merket.",
+    noteVerifiedBuyer: "Omtalen er knyttet til et kjøp.",
+    recentReviews: "Kun nyere anmeldelser",
+    recentMedia: "Kun nyere anmeldelser med bilde eller video",
     noteMaterialConnection:
       "merkede anmeldelser kommer fra ansatte eller andre med tilknytning til merkevaren (FTC 16 CFR 465).",
-    noteIncentivized: "anmelderen mottok en fordel som ikke var avhengig av vurderingen.",
+    noteIncentivized: "Det ble tilbudt en belønning for denne omtalen.",
     acrossVariants: { one: "på tvers av {count} variant", other: "på tvers av {count} varianter" },
     verifiedCount: { other: "{count} verifiserte" },
     sharedFromOtherStores: "Inkluderer anmeldelser delt fra våre andre butikker",
@@ -443,10 +739,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Lataa lisää arvosteluja",
     materialConnection: "Olennainen yhteys",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "arvostelija osti tuotteen tästä kaupasta.",
+    employee: "Tuotemerkin työntekijä",
+    affiliate: "Yhteistyössä tuotemerkin kanssa",
+    sample: "Sai ilmaisen tuotteen vastineeksi rehellisestä arvostelusta",
+    noteInsider: "Arvostelijalla on yhteys tuotemerkkiin.",
+    noteVerifiedBuyer: "Arvostelu liittyy ostokseen.",
+    recentReviews: "Vain uusimmat arvostelut",
+    recentMedia: "Vain uusimmat kuvan tai videon sisältävät arvostelut",
     noteMaterialConnection:
       "merkityt arvostelut ovat peräisin työntekijöiltä tai muilta tuotemerkkiin liittyviltä henkilöiltä (FTC 16 CFR 465).",
-    noteIncentivized: "arvostelija sai edun, joka ei riippunut annetusta arvosanasta.",
+    noteIncentivized: "Arvostelusta tarjottiin palkkio.",
     acrossVariants: { other: "{count} variantista" },
     verifiedCount: { one: "{count} vahvistettu", other: "{count} vahvistettua" },
     sharedFromOtherStores: "Sisältää muista myymälöistämme jaettuja arvosteluja",
@@ -477,10 +779,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Wczytaj więcej opinii",
     materialConnection: "Istotny związek",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "autor opinii kupił ten produkt w tym sklepie.",
+    employee: "Pracownik marki",
+    affiliate: "Osoba związana z marką",
+    sample: "Otrzymano bezpłatny produkt w zamian za szczerą opinię",
+    noteInsider: "Osoba wystawiająca opinię jest związana z marką.",
+    noteVerifiedBuyer: "Ta opinia jest powiązana z zakupem.",
+    recentReviews: "Tylko najnowsze opinie",
+    recentMedia: "Tylko najnowsze opinie ze zdjęciami lub filmami",
     noteMaterialConnection:
       "oznaczone opinie pochodzą od pracowników lub innych osób związanych z marką (FTC 16 CFR 465).",
-    noteIncentivized: "autor opinii otrzymał korzyść, która nie zależała od wystawionej oceny.",
+    noteIncentivized: "Za tę opinię zaoferowano nagrodę.",
     acrossVariants: {
       one: "w {count} wariancie",
       few: "w {count} wariantach",
@@ -516,10 +824,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "さらにレビューを読み込む",
     materialConnection: "重要な利害関係",
     labelSeparator: "：",
-    noteVerifiedBuyer: "レビュー投稿者がこのストアでこの商品を購入しました。",
+    employee: "ブランドの従業員",
+    affiliate: "ブランドの関係者",
+    sample: "率直なレビューと引き換えに商品を無料で受け取りました",
+    noteInsider: "投稿者はこのブランドと関係があります。",
+    noteVerifiedBuyer: "このレビューには購入記録が紐付いています。",
+    recentReviews: "最近のレビューのみ",
+    recentMedia: "写真または動画付きの最近のレビューのみ",
     noteMaterialConnection:
       "ラベル付きのレビューは、従業員またはブランドと関係のある方によるものです（FTC 16 CFR 465）。",
-    noteIncentivized: "レビュー投稿者は、評価に左右されないインセンティブを受け取りました。",
+    noteIncentivized: "このレビューの投稿には特典の提供がありました。",
     acrossVariants: { other: "{count}種類のバリエーション全体" },
     verifiedCount: { other: "{count}件が購入確認済み" },
     sharedFromOtherStores: "他のストアから共有されたレビューを含みます",
@@ -545,10 +859,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "리뷰 더 보기",
     materialConnection: "중대한 이해관계",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "리뷰 작성자가 이 스토어에서 이 상품을 구매했습니다.",
+    employee: "브랜드 직원",
+    affiliate: "브랜드 관계자",
+    sample: "솔직한 리뷰를 작성하는 조건으로 제품을 무료로 받았습니다",
+    noteInsider: "작성자는 이 브랜드와 관련이 있습니다.",
+    noteVerifiedBuyer: "이 리뷰는 구매 기록과 연결되어 있습니다.",
+    recentReviews: "최근 리뷰만 표시",
+    recentMedia: "사진 또는 동영상이 포함된 최근 리뷰만 표시",
     noteMaterialConnection:
       "라벨이 표시된 리뷰는 직원 또는 브랜드와 관련된 사람이 작성한 것입니다(FTC 16 CFR 465).",
-    noteIncentivized: "리뷰 작성자는 평점과 무관한 혜택을 받았습니다.",
+    noteIncentivized: "이 리뷰 작성에 대한 보상이 제안되었습니다.",
     acrossVariants: { other: "{count}개 옵션 전체" },
     verifiedCount: { other: "{count}개 구매 인증" },
     sharedFromOtherStores: "다른 스토어에서 공유된 리뷰가 포함되어 있습니다",
@@ -574,9 +894,15 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "加载更多评价",
     materialConnection: "重大利益关系",
     labelSeparator: "：",
-    noteVerifiedBuyer: "评价者在本店购买了该商品。",
+    employee: "品牌员工",
+    affiliate: "品牌关联人士",
+    sample: "免费获得产品，以换取真实评价",
+    noteInsider: "评价者与该品牌有关联。",
+    noteVerifiedBuyer: "这条评价关联了一笔购买记录。",
+    recentReviews: "仅显示近期评价",
+    recentMedia: "仅显示含照片或视频的近期评价",
     noteMaterialConnection: "带标签的评价来自员工或与品牌有关联的人员（FTC 16 CFR 465）。",
-    noteIncentivized: "评价者获得了与其评分无关的激励。",
+    noteIncentivized: "商家为撰写这条评价提供了奖励。",
     acrossVariants: { other: "涵盖 {count} 个款式" },
     verifiedCount: { other: "{count} 条已验证" },
     sharedFromOtherStores: "包含来自我们其他店铺的共享评价",
@@ -609,10 +935,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "تحميل المزيد من التقييمات",
     materialConnection: "صلة جوهرية",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "اشترى صاحب التقييم هذا المنتج من هذا المتجر.",
+    employee: "موظف لدى العلامة التجارية",
+    affiliate: "مرتبط بالعلامة التجارية",
+    sample: "حصل على منتج مجاني مقابل مراجعة صادقة",
+    noteInsider: "لصاحب المراجعة صلة بالعلامة التجارية.",
+    noteVerifiedBuyer: "ترتبط هذه المراجعة بعملية شراء.",
+    recentReviews: "المراجعات الحديثة فقط",
+    recentMedia: "المراجعات الحديثة التي تتضمن صورًا أو مقاطع فيديو فقط",
     noteMaterialConnection:
       "التقييمات الموسومة صادرة عن موظفين أو أشخاص تربطهم صلة بالعلامة التجارية (FTC 16 CFR 465).",
-    noteIncentivized: "تلقّى صاحب التقييم حافزًا لا يعتمد على تقييمه.",
+    noteIncentivized: "عُرضت مكافأة مقابل كتابة هذه المراجعة.",
     acrossVariants: {
       zero: "عبر {count} متغير",
       one: "عبر متغير واحد",
@@ -657,10 +989,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "טעינת ביקורות נוספות",
     materialConnection: "קשר מהותי",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "הביקורת נכתבה על ידי מי שרכש את הפריט הזה בחנות זו.",
+    employee: "עובד של המותג",
+    affiliate: "בעל זיקה למותג",
+    sample: "המוצר התקבל בחינם בתמורה לביקורת כנה",
+    noteInsider: "לכותב הביקורת יש קשר למותג.",
+    noteVerifiedBuyer: "הביקורת הזו מקושרת לרכישה.",
+    recentReviews: "ביקורות אחרונות בלבד",
+    recentMedia: "ביקורות אחרונות עם תמונה או סרטון בלבד",
     noteMaterialConnection:
       "ביקורות מסומנות מגיעות מעובדים או מאחרים הקשורים למותג (FTC 16 CFR 465).",
-    noteIncentivized: "הביקורת נכתבה על ידי מי שקיבל הטבה שאינה תלויה בדירוג שנתן.",
+    noteIncentivized: "הוצעה הטבה תמורת כתיבת הביקורת הזו.",
     acrossVariants: { other: "על פני {count} גרסאות" },
     verifiedCount: { one: "ביקורת אחת מאומתת", other: "{count} מאומתות" },
     sharedFromOtherStores: "כולל ביקורות ששותפו מהחנויות האחרות שלנו",
@@ -686,10 +1024,16 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     loadMoreReviews: "Daha fazla yorum yükle",
     materialConnection: "Maddi bağlantı",
     labelSeparator: ": ",
-    noteVerifiedBuyer: "yorumu yazan kişi bu ürünü bu mağazadan satın aldı.",
+    employee: "Marka çalışanı",
+    affiliate: "Markayla bağlantılı",
+    sample: "Dürüst bir değerlendirme karşılığında ücretsiz ürün aldı",
+    noteInsider: "Değerlendirmeyi yazan kişinin markayla bağlantısı var.",
+    noteVerifiedBuyer: "Bu değerlendirme bir satın alma kaydıyla bağlantılıdır.",
+    recentReviews: "Yalnızca son yorumlar",
+    recentMedia: "Yalnızca fotoğraf veya video içeren son yorumlar",
     noteMaterialConnection:
       "etiketli yorumlar çalışanlardan veya markayla bağlantılı diğer kişilerden gelir (FTC 16 CFR 465).",
-    noteIncentivized: "yorumu yazan kişi, verdiği puana bağlı olmayan bir teşvik aldı.",
+    noteIncentivized: "Bu değerlendirme için bir ödül teklif edildi.",
     acrossVariants: { other: "{count} varyant genelinde" },
     verifiedCount: { other: "{count} doğrulanmış" },
     sharedFromOtherStores: "Diğer mağazalarımızdan paylaşılan yorumları içerir",
@@ -701,7 +1045,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
 
 // The BCP-47 tag Intl uses for each locale. English keeps "en-US" so its numbers never change.
 // Arabic is pinned to Latin digits so displayed numbers match the data attributes.
-const INTL_TAGS: Readonly<Record<WidgetLocale, string>> = {
+const INTL_TAGS: Readonly<Record<WidgetDisplayLocale, string>> = {
   en: "en-US",
   es: "es",
   fr: "fr",
@@ -717,18 +1061,19 @@ const INTL_TAGS: Readonly<Record<WidgetLocale, string>> = {
   ja: "ja",
   ko: "ko",
   zh: "zh-CN",
+  "zh-Hant": "zh-TW",
   ar: "ar-u-nu-latn",
   he: "he",
   tr: "tr",
 };
 
 /** Whole number, grouped for the locale ("9,412" in en, "9.412" in de). */
-export function formatWidgetNumber(value: number, locale: WidgetLocale): string {
+export function formatWidgetNumber(value: number, locale: WidgetDisplayLocale): string {
   return value.toLocaleString(INTL_TAGS[locale]);
 }
 
 /** One decimal place ("4.5" in en, "4,5" in de). English keeps `toFixed(1)` exactly. */
-export function formatWidgetDecimal(value: number, locale: WidgetLocale): string {
+export function formatWidgetDecimal(value: number, locale: WidgetDisplayLocale): string {
   if (locale === "en") return value.toFixed(1);
   return value.toLocaleString(INTL_TAGS[locale], {
     minimumFractionDigits: 1,
@@ -741,7 +1086,7 @@ export function fillWidgetTemplate(template: string, values: Readonly<Record<str
   return template.replace(/\{(\w+)\}/g, (match, key: string) => values[key] ?? match);
 }
 
-const PLURAL_RULES = new Map<WidgetLocale, Intl.PluralRules>();
+const PLURAL_RULES = new Map<WidgetDisplayLocale, Intl.PluralRules>();
 
 /**
  * Picks the plural form for `count` with `Intl.PluralRules` and fills `{count}` with `display`.
@@ -750,7 +1095,7 @@ const PLURAL_RULES = new Map<WidgetLocale, Intl.PluralRules>();
 export function pluralizeWidget(
   forms: PluralForms,
   count: number,
-  locale: WidgetLocale,
+  locale: WidgetDisplayLocale,
   display: string,
 ): string {
   let rules = PLURAL_RULES.get(locale);
@@ -763,7 +1108,7 @@ export function pluralizeWidget(
 }
 
 /** A language's name in the widget locale ("es" in "de" -> "Spanisch"); the uppercase code if unknown. */
-export function widgetLanguageName(language: string, locale: WidgetLocale): string {
+export function widgetLanguageName(language: string, locale: WidgetDisplayLocale): string {
   try {
     const name = new Intl.DisplayNames([INTL_TAGS[locale]], { type: "language" }).of(language);
     if (name && name.toLowerCase() !== language.toLowerCase()) return name;

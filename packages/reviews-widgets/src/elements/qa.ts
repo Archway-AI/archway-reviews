@@ -7,15 +7,7 @@ import { t } from "./i18n.ts";
 import { withForms } from "./lazy-forms.ts";
 import type { Question } from "./types.ts";
 
-export const QA_CSS = `
-.ar-qa{display:grid;gap:1rem}
-.ar-q{display:grid;gap:.4rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-q h3{margin:0;font-size:1rem}
-.ar-q p{margin:0;overflow-wrap:anywhere;white-space:pre-line}
-.ar-ans{display:grid;gap:.2rem;padding:.6rem .8rem;border-left:3px solid var(--_border);background:var(--_surface)}
-.ar-ans-head{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
-.ar-ask{display:grid;gap:.9rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius)}
-`;
+export { QA_CSS } from "./styles.ts";
 
 export interface QaContext {
   readonly api: ReviewsApi;
@@ -95,11 +87,12 @@ export function buildQa(ctx: QaContext): HTMLElement {
     toggle.setAttribute("aria-busy", "true");
     note.textContent = "";
     withForms(
-      (forms) => {
+      "openAskQuestion",
+      (open) => {
         toggle.removeAttribute("aria-busy");
         if (!toggle.isConnected || slot.firstChild) return;
         toggle.setAttribute("aria-expanded", "true");
-        forms.openAskQuestion({ ...ctx, slot, toggle, closeForm });
+        open({ ...ctx, slot, toggle, closeForm });
       },
       () => {
         toggle.removeAttribute("aria-busy");

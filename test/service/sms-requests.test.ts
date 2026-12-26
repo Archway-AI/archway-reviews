@@ -5,16 +5,19 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
 import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
 import { extractOrderCreatedInput } from "../../src/service/order-webhook-payload.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import * as profiles from "../../src/store/profiles.ts";
 import {
   clearExpiredRecipientEmails,
   withdrawCustomerSmsConsent,
 } from "../../src/store/requests.ts";
-import { upsertSmsSuppression } from "../../src/store/sms.ts";
+import { lockSmsPhone, upsertSmsSuppression } from "../../src/store/sms.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -91,8 +94,13 @@ describe("SMS review requests", () => {
     // 15:00 in New York and 10:00 in Honolulu, so delivered + 7 days is open in every US zone.
     w.clock.set("2027-01-04T20:00:00.000Z");
     sms = new CaptureSmsProvider();
-    requests = createRequestService({
-      pool: w.pool,
+    requests = requestService(w.pool);
+  });
+  afterEach(() => w.close());
+
+  function requestService(pool: World["pool"]) {
+    return createRequestService({
+      pool,
       clock: w.clock,
       keyring,
       core: w.core,
@@ -101,8 +109,7 @@ describe("SMS review requests", () => {
       senderHmacSecret: SENDER_SECRET,
       appBaseUrl: "https://reviews.example.com",
     });
-  });
-  afterEach(() => w.close());
+  }
 
   async function tenantWith(policy = smsPolicy()): Promise<string> {
     const { id } = await w.tenant();
@@ -196,6 +203,23 @@ describe("SMS review requests", () => {
     ]);
   });
 
+  it("drops the phone without sending a queued text when reminders are turned off", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-disabled");
+    await requests.handleFulfillmentDelivered(tenantId, "o-disabled");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-disabled")).toEqual(expect.any(String));
+
+    const update = smsPolicy({ reminders: 0 });
+    await w.core.applyProfile(tenantId, update, await w.core.planProfile(tenantId, update), lead);
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("after-change");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-disabled")).toBeNull();
+  });
+
   it("skips the reminder once the order has a review, and drops the phone", async () => {
     const tenantId = await tenantWith();
     await order(tenantId, "o-rev");
@@ -214,6 +238,34 @@ describe("SMS review requests", () => {
     await requests.processDueJobs("w");
     expect(sentTo(tenantId)).toHaveLength(1);
     expect(await phoneCipher(tenantId, "o-rev")).toBeNull();
+  });
+
+  it("withholds a reminder after a signed review outside the invitation product cap", async () => {
+    const tenantId = await tenantWith(smsPolicy({ maxProductsPerRequest: 1 }));
+    const orderId = "o-cap";
+    await order(tenantId, orderId, {
+      items: [
+        { lineItemId: "1", productId: "mug", title: "Mug", imageUrl: null },
+        { lineItemId: "2", productId: "cup", title: "Cup", imageUrl: null },
+      ],
+    });
+    await requests.handleFulfillmentDelivered(tenantId, orderId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    const messages = sentTo(tenantId);
+    expect(messages).toHaveLength(1);
+    const token = /\/v1\/collect\/(\S+)/.exec(messages[0]!.body)![1]!;
+    const collection = createCollectionService({
+      pool: w.pool,
+      keyring,
+      clock: w.clock,
+      core: w.core,
+    });
+    await collection.submitByToken(token, { productId: "cup", body: "I use it daily.", rating: 5 });
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("reminder");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, orderId)).toBeNull();
   });
 
   it("never texts without explicit SMS consent, even under existing_customer_optout", async () => {
@@ -285,6 +337,87 @@ describe("SMS review requests", () => {
     w.clock.set("2027-01-12T19:00:00.000Z");
     await requests.processDueJobs("w");
     expect(sentTo(tenantId)).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "crosses into quiet hours while claiming, with replacement phone = %s",
+    async (replacePhone) => {
+      const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+      await order(tenantId, "o-defer");
+      await requests.handleFulfillmentDelivered(tenantId, "o-defer");
+      if (replacePhone) await order(tenantId, "replacement", { phone: "+15550100003" });
+      w.clock.set("2027-01-12T01:59:59.990Z");
+      const holder = await w.pool.connect();
+      await holder.query("select pg_advisory_lock(820019)");
+      await w.pool.query(`
+      create function hold_claim() returns trigger language plpgsql as $$
+      begin
+        perform pg_advisory_xact_lock(820019);
+        update review_request_order original
+           set recipient_phone_enc=replacement.recipient_phone_enc
+          from review_request_order replacement
+         where original.tenant_id=new.tenant_id and original.order_id='o-defer'
+           and replacement.tenant_id=new.tenant_id and replacement.order_id='replacement';
+        return new;
+      end $$;
+      create trigger hold_claim after insert on sms_send_idempotency for each row execute function hold_claim()
+    `);
+      const run = requests.processDueJobs("sms-defer");
+      try {
+        await expect
+          .poll(
+            async () =>
+              (
+                await w.pool.query(
+                  "select 1 from pg_locks where database=(select oid from pg_database where datname=current_database()) and locktype='advisory' and objid=820019 and not granted",
+                )
+              ).rowCount,
+            { timeout: 10000 },
+          )
+          .toBe(1);
+        w.clock.set("2027-01-12T02:00:00.000Z");
+      } finally {
+        await holder.query("select pg_advisory_unlock(820019)");
+        holder.release();
+        await run;
+      }
+      expect(sentTo(tenantId)).toHaveLength(0);
+      expect(
+        (
+          await w.pool.query("select state from sms_send_idempotency where tenant_id=$1", [
+            tenantId,
+          ])
+        ).rows,
+      ).toEqual(replacePhone ? [{ state: "failed" }] : []);
+      w.clock.set("2027-01-12T19:00:00.000Z");
+      await requests.processDueJobs("sms-wake");
+      expect(sentTo(tenantId)).toHaveLength(replacePhone ? 0 : 1);
+    },
+  );
+
+  it("serializes STOP with the final decision for that phone", async () => {
+    const tenantId = await tenantWith();
+    const hmac = phoneHmac(SENDER_SECRET, tenantId, normalizePhoneE164(PHONE)!);
+    const holder = await w.pool.connect();
+    try {
+      await holder.query("begin");
+      await lockSmsPhone(holder, tenantId, hmac);
+      await expect(
+        withTenantTransaction(w.pool, tenantId, async (db) => {
+          await db.query("set local lock_timeout = '100ms'");
+          await upsertSmsSuppression(db, {
+            tenantId,
+            phoneHmac: hmac,
+            reason: "stop",
+            source: "test",
+            at: w.clock.now(),
+          });
+        }),
+      ).rejects.toMatchObject({ code: "55P03" });
+    } finally {
+      await holder.query("rollback");
+      holder.release();
+    }
   });
 
   it("never resends after a crashed attempt left a dispatching row", async () => {
@@ -390,6 +523,85 @@ describe("SMS review requests", () => {
     const policy = smsPolicy({}, { enabled });
     await w.core.applyProfile(tenantId, policy, await w.core.planProfile(tenantId, policy), lead);
   }
+
+  it.runIf(process.env.REVIEWS_JOURNEY_BENCH === "1")(
+    "measures order capture with SMS",
+    async () => {
+      const tenantId = await tenantWith();
+      const counter = createQueryCounter(w.pool);
+      requests = requestService(counter.pool);
+      for (const mode of ["enabled", "replay", "disabled"]) {
+        if (mode === "disabled") await setSms(tenantId, false);
+        const times = [];
+        counter.reset();
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 101; i++) {
+          const start = performance.now();
+          await order(tenantId, mode === "disabled" ? "off-" + i : "on-" + i);
+          times.push(performance.now() - start);
+        }
+        const used = process.cpuUsage(cpu);
+        times.sort((a, b) => a - b);
+        console.info(
+          JSON.stringify({
+            phase: "order-capture",
+            mode,
+            calls: times.length,
+            statements: counter.sqlCount(),
+            includingTransactions: counter.statements.length,
+            cpuUs: used.user + used.system,
+            peakRssKb: process.resourceUsage().maxRSS,
+            p50Ms: times[50],
+            p95Ms: times[95],
+            p99Ms: times[99],
+          }),
+        );
+        expect(!!(await phoneCipher(tenantId, mode === "disabled" ? "off-100" : "on-100"))).toBe(
+          mode !== "disabled",
+        );
+      }
+      expect(sentTo(tenantId)).toEqual([]);
+    },
+  );
+
+  it("uses the newly disabled SMS policy when order capture waits for the change", async () => {
+    const tenantId = await tenantWith();
+    const insert = profiles.insertRequestPolicy;
+    let capture: Promise<void> | undefined;
+    const change = vi
+      .spyOn(profiles, "insertRequestPolicy")
+      .mockImplementationOnce(async (db, input) => {
+        const version = await insert(db, input);
+        // The profile writer still holds the tenant row. Let the real order wait behind it.
+        capture = order(tenantId, "o-switch");
+        await vi.waitUntil(
+          async () => {
+            const waiting = await db.query(
+              "select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1",
+            );
+            return waiting.rowCount;
+          },
+          { timeout: 3000, interval: 10 },
+        );
+        return version;
+      });
+    try {
+      await setSms(tenantId, false);
+    } finally {
+      change.mockRestore();
+      await capture;
+    }
+    const { rows } = await w.pool.query(
+      "select recipient_phone_enc is null as cleared, recipient_phone_enc_key_id is null as unkeyed from review_request_order where tenant_id=$1 and order_id='o-switch'",
+      [tenantId],
+    );
+    expect(rows).toEqual([{ cleared: true, unkeyed: true }]);
+    await setSms(tenantId, true);
+    await requests.handleFulfillmentDelivered(tenantId, "o-switch");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toEqual([]);
+  });
 
   it("stores no phone for an order that arrives while SMS is off, also after SMS is on", async () => {
     const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
@@ -564,6 +776,32 @@ describe("SMS review requests", () => {
       }
     },
   );
+
+  it("withholds SMS if consent changes with the durable claim, before the provider call", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-cutover");
+    await requests.handleFulfillmentDelivered(tenantId, "o-cutover");
+    // Model a withdrawal first visible at the end of the claim transaction.
+    await w.pool.query(`
+      create function withdraw_at_claim() returns trigger language plpgsql as $$
+      begin
+        update review_request_order set has_sms_consent=false
+        where tenant_id=new.tenant_id and order_id='o-cutover';
+        return new;
+      end $$;
+      create trigger withdraw_at_claim after insert on sms_send_idempotency
+        for each row execute function withdraw_at_claim()
+    `);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toEqual([]);
+    expect(
+      (await w.pool.query("select state from sms_send_idempotency where tenant_id=$1", [tenantId]))
+        .rows,
+    ).toEqual([{ state: "failed" }]);
+    expect(await reminderRuns(tenantId, "o-cutover")).toBe(0);
+    expect(await phoneCipher(tenantId, "o-cutover")).toBeNull();
+  });
 
   it("waits for an uncommitted SMS consent withdrawal on the order before it texts", async () => {
     const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));

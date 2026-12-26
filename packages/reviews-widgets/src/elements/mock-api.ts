@@ -7,6 +7,7 @@ export interface MockReview {
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly variantId?: string;
   readonly productTitle?: string | null;
   readonly productUrl?: string | null;
   readonly rating: number;
@@ -173,6 +174,16 @@ function readQuery(search: URLSearchParams, allowSearch: boolean) {
   const value = get("attributeValue");
   if ((key === null) !== (value === null))
     return bad(key === null ? "attributeKey" : "attributeValue");
+  const attributes = new Map<string, string>();
+  if (key && value) attributes.set(key, value);
+  for (const [name, answer] of search) {
+    if (!name.startsWith("attribute.")) continue;
+    const field = name.slice(10);
+    if (!field || !answer || attributes.has(field) || attributes.size >= 6) return bad("attribute");
+    attributes.set(field, answer);
+  }
+  const pairs = Array.from(attributes);
+  const variant = get("variantId");
   for (const flag of FLAGS) {
     const v = get(flag);
     if (v !== null && v !== "true" && v !== "false") return bad(flag);
@@ -188,7 +199,10 @@ function readQuery(search: URLSearchParams, allowSearch: boolean) {
     (get("withMedia") !== "true" || r.media.length > 0) &&
     (get("verifiedOnly") !== "true" || r.verifiedBuyer) &&
     terms.every((term) => `${r.title ?? ""} ${r.body}`.toLowerCase().includes(term)) &&
-    (!key || (r.attributes ?? []).some((a) => a.key === key && a.valueText === value)) &&
+    (!variant || r.variantId === variant) &&
+    pairs.every(([field, answer]) =>
+      r.attributes?.some((a) => a.key === field && a.valueText === answer),
+    ) &&
     (!topic || (r.topics ?? []).includes(topic));
   return { sort, matches, translate: translateTo !== null };
 }

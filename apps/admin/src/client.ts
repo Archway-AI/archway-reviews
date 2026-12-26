@@ -7,7 +7,20 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
+import { isSafeKey } from "../../../src/domain/safe-key.ts";
+import {
+  compareFitCounts,
+  FIT_LIMIT,
+  hasNarrowSample,
+} from "../../../src/domain/fit-thresholds.ts";
+import type {
+  FitEvidence,
+  FitLanguage,
+  MerchantFitEvidence,
+  RecurringFitVariant,
+} from "../../../src/domain/fit-evidence.ts";
 import { SMS_PROVIDERS, type SmsRequestSettings } from "../../../src/domain/sms-settings.ts";
 import {
   FLOATING_TAB_POSITIONS,
@@ -28,7 +41,7 @@ import type {
   ReviewsConfigValidationResult,
 } from "../../../src/domain/config-v1.ts";
 import type {
-  ExperimentLiftReport,
+  CheckoutLiftReport,
   VariantLiftComparison,
   VariantLiftMetrics,
 } from "../../../src/domain/cro-stats.ts";
@@ -92,6 +105,7 @@ import {
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import {
   ANALYTICS_RANGES,
+  analyticsWindow,
   type AnalyticsRange,
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
@@ -116,7 +130,7 @@ import {
   type RejectionReason,
 } from "../../../src/domain/reasons.ts";
 import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../../src/domain/screening.ts";
-import { sameId } from "../../../src/domain/uuid.ts";
+import { canonicalId, sameId } from "../../../src/domain/uuid.ts";
 import { parseStrictIsoTimestamp } from "../../../src/domain/strict-iso-timestamp.ts";
 import { parseApiBaseUrl, pathSegment } from "../../../src/domain/base-url.ts";
 import { SHA256_HEX_PATTERN } from "../../../src/domain/config-preconditions.ts";
@@ -127,6 +141,8 @@ import {
 } from "../../../src/domain/checkout-cro-spec.ts";
 import type { BulkDecideResult } from "../../../src/service/bulk-moderation.ts";
 import type {
+  ImportPreview,
+  PreviewRow,
   ImportHistoryEntry,
   ImportPart,
   ImportPicturesReport,
@@ -288,6 +304,8 @@ export type AdminBulkDecideInput =
   | {
       readonly action: "publish";
       readonly commandId: string;
+      /** Single-item recovery cannot approve attachments outside the loaded queue. */
+      readonly requireNoPendingMedia?: true;
       readonly items: readonly AdminBulkDecideItem[];
     }
   | {
@@ -413,49 +431,28 @@ export interface AdminOutboundWebhookEndpoint {
   readonly updatedAt: Date;
 }
 
-export type CustomQuestionKind =
-  "scale_1_5" | "single_choice" | "multi_choice" | "profile_attribute";
+export type CustomQuestionKind = CustomQuestionDefinition["kind"];
 
-interface CustomQuestionCommon {
-  readonly attributeKey: string;
-  readonly label: string;
-  readonly helpText: string | null;
-  readonly required: boolean;
-  readonly enabled: boolean;
-  readonly sortOrder: number;
-  readonly scope: "store" | "products";
-  /** Empty when `scope` is "store". */
-  readonly productIds: readonly string[];
-}
+type CustomQuestionCommon = Pick<
+  CustomQuestionDefinition,
+  | "attributeKey"
+  | "label"
+  | "helpText"
+  | "required"
+  | "enabled"
+  | "sortOrder"
+  | "scope"
+  | "productIds"
+  | "variantProductId"
+  | "variantIds"
+>;
 
-interface CustomQuestionRecord {
+/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
+export type CustomQuestion = CustomQuestionDefinition & {
   readonly id: string;
   readonly createdAt: Date;
   readonly updatedAt: Date;
-}
-
-/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
-export type CustomQuestion = CustomQuestionCommon &
-  CustomQuestionRecord &
-  (
-    | {
-        readonly kind: "scale_1_5";
-        readonly lowLabel: string;
-        readonly midLabel: string;
-        readonly highLabel: string;
-      }
-    | { readonly kind: "single_choice"; readonly options: readonly string[] }
-    | {
-        readonly kind: "multi_choice";
-        readonly options: readonly string[];
-        readonly maxSelections: number;
-      }
-    | {
-        readonly kind: "profile_attribute";
-        readonly options: readonly string[];
-        readonly displayOnReviewCard: boolean;
-      }
-  );
+};
 
 /** The create body. Fields the API defaults are optional; any unknown field is refused. */
 export type CustomQuestionInput = Pick<CustomQuestionCommon, "attributeKey" | "label"> &
@@ -604,7 +601,39 @@ export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
 export type AdminConfigExport = ReviewsConfigExportResult;
 export type AdminConfigApplyReceipt = ReviewsConfigApplyReceipt;
 
-export interface AdminDecidedReviewListOptions {
+import {
+  isReplyTemplates,
+  type ReplyTemplates,
+  type TemplateSet,
+} from "../../../src/domain/reply-templates.ts";
+import {
+  type ExtraReviewFilters,
+  type ReviewWorkspace,
+  type SavedReviewView,
+  isReviewWorkspace,
+} from "../../../src/domain/review-views.ts";
+import { readCapped } from "./read-capped.ts";
+import {
+  MAX_DECIDED_RESPONSE_BYTES,
+  isReviewExport,
+  type ReviewExportRow,
+} from "../../../src/domain/review-export.ts";
+import {
+  isRatingSnapshotList,
+  type RatingSnapshot,
+} from "../../../src/domain/migration-reconciliation.ts";
+import {
+  validTag,
+  isFollowUp,
+  type FollowUp,
+  type FollowUpEdit,
+} from "../../../src/domain/review-follow-up.ts";
+import {
+  isBulkResult as isBulkFollowUpResult,
+  type BulkFollowUpRequest,
+  type BulkFollowUpResult,
+} from "../../../src/domain/bulk-follow-up.ts";
+export interface AdminDecidedReviewListOptions extends ExtraReviewFilters {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
@@ -787,7 +816,22 @@ export class ReviewsAdminApiError extends Error {
 
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
-  getModerationItem(reviewId: string): Promise<ModerationItem>;
+  getModerationItem(
+    reviewId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ModerationItem>;
+  bulkReviewFollowUp(
+    filters: Omit<AdminDecidedReviewListOptions, "limit" | "offset">,
+    cmd: BulkFollowUpRequest,
+  ): Promise<BulkFollowUpResult>;
+  getReviewFollowUp(reviewId: string): Promise<FollowUp>;
+  saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
+  exportReviewRows(
+    options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+  ): Promise<ReviewExportRow[]>;
+  exportReviewRatings(
+    options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+  ): Promise<RatingSnapshot[]>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
   /** Most published reviews first. An API older than this route answers 404. */
@@ -799,7 +843,10 @@ export interface ReviewsAdminClient {
     reviewId: string,
     page?: { readonly limit?: number; readonly offset?: number },
   ): Promise<AdminReviewReplyPage>;
-  getReviewTimeline(reviewId: string): Promise<AdminReviewTimeline>;
+  getReviewTimeline(
+    reviewId: string,
+    options?: { readonly decisionId: string; readonly signal?: AbortSignal },
+  ): Promise<AdminReviewTimeline>;
   setReviewAffiliation(
     reviewId: string,
     input: AdminReviewAffiliationInput,
@@ -888,6 +935,7 @@ export interface ReviewsAdminClient {
   postReply(
     reviewId: string,
     input: {
+      readonly commandId?: string;
       readonly body: string;
       readonly shownOnSite: boolean;
       readonly emailed: boolean;
@@ -903,6 +951,11 @@ export interface ReviewsAdminClient {
   ): Promise<AdminReply>;
   /** Shows an emailed reply on the site. No email is sent. */
   showReply(reviewId: string, replyId: string): Promise<AdminReply>;
+  getFitEvidence(
+    productId: string,
+    variantId?: string,
+    language?: FitLanguage,
+  ): Promise<MerchantFitEvidence>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -1012,10 +1065,19 @@ export interface ReviewsAdminClient {
    */
   getProductQrCode(productId: string, path?: string): Promise<AdminQrCode>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
-  getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
+  getExperimentLift(experimentId: string): Promise<CheckoutLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
   /** `days` defaults to the backend's own window when omitted. */
   getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
+  getReplyTemplates(): Promise<ReplyTemplates>;
+  setReplyTemplates(input: TemplateSet): Promise<ReplyTemplates>;
+  getReviewViews(): Promise<ReviewWorkspace>;
+  setReviewViews(input: { version: number; views: SavedReviewView[] }): Promise<ReviewWorkspace>;
+  previewImport(input: {
+    format: AdminImportFormat;
+    payload: string;
+    part?: ImportPart;
+  }): Promise<ImportPreview>;
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
@@ -1301,6 +1363,15 @@ const isProduct = shape<AdminProduct>({
 });
 type DecidedListItem = AdminDecidedReviewPage["items"][number];
 const isDecidedListItem = shape<DecidedListItem>({
+  followUp: optional(
+    nullable(
+      shape<NonNullable<DecidedListItem["followUp"]>>({
+        tags: arrayOf(validTag),
+        assigned: isBoolean,
+        escalated: isBoolean,
+      }),
+    ),
+  ),
   id: isId,
   subjectKind: isSubjectKind,
   productId: isNullableString,
@@ -1505,6 +1576,8 @@ const isIssueResult = anyOf(
     issued: oneOf(false),
     reason: memberOf<Extract<AdminIncentiveIssueResult, { issued: false }>["reason"]>({
       program_disabled: true,
+      order_inactive: true,
+      offer_changed: true,
       media_required: true,
       erased: true,
       loyalty_connector_missing: true,
@@ -1616,13 +1689,15 @@ const isCustomQuestion = (() => {
     required: isBoolean,
     enabled: isBoolean,
     sortOrder: intIn(0, 10_000),
-    scope: oneOf("store", "products"),
+    scope: oneOf("store", "products", "variants"),
     productIds: isIdArray,
+    variantProductId: optional(isId),
+    variantIds: optional(isIdArray),
     createdAt: isDate,
     updatedAt: isDate,
   } as const;
   const kind = (name: CustomQuestionKind): Shape => oneOf(name);
-  return anyOf(
+  const fields = anyOf(
     shape<Extract<CustomQuestion, { kind: "scale_1_5" }>>({
       ...common,
       kind: kind("scale_1_5"),
@@ -1648,6 +1723,22 @@ const isCustomQuestion = (() => {
       displayOnReviewCard: isBoolean,
     }),
   );
+  return (value: unknown) => {
+    if (!isRecord(value) || !fields(value)) return false;
+    if (value.scope !== "variants")
+      return value.variantIds === undefined && value.variantProductId === undefined;
+    return (
+      Array.isArray(value.productIds) &&
+      value.productIds.length === 0 &&
+      typeof value.variantProductId === "string" &&
+      isSafeKey(value.variantProductId) &&
+      Array.isArray(value.variantIds) &&
+      value.variantIds.length > 0 &&
+      value.variantIds.length <= 500 &&
+      value.variantIds.every(isSafeKey) &&
+      new Set(value.variantIds).size === value.variantIds.length
+    );
+  };
 })();
 const isIntegrationKind = oneOf(...INTEGRATION_KINDS);
 const isHelpdeskTrigger = oneOf(...HELPDESK_TRIGGERS);
@@ -1953,6 +2044,26 @@ const isAnalytics = shape<ReviewAnalytics>({
     reviewed: isCount,
     previousSent: nullableCount,
   }),
+  requestCohort: optional(
+    shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
+      measuredAt: isDate,
+      schedule: optional(
+        shape<NonNullable<NonNullable<ReviewAnalytics["requestCohort"]>["schedule"]>>({
+          due: isCount,
+          sent: isCount,
+          late: isCount,
+          skipped: isCount,
+          failed: isCount,
+          unconfirmed: isCount,
+        }),
+      ),
+      delivered: isCount,
+      opened: isCount,
+      clicked: isCount,
+      bounced: isCount,
+      published: isCount,
+    }),
+  ),
   timeline: arrayOf(
     shape<ReviewAnalytics["timeline"][number]>({ startAt: isDate, count: isCount }),
   ),
@@ -1973,26 +2084,50 @@ const isAnalytics = shape<ReviewAnalytics>({
     }),
   ),
 });
-const isLiftReport = shape<ExperimentLiftReport>({
+function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
+  if (!isAnalytics(value)) return false;
+  const data = value as ReviewAnalytics;
+  const {
+    requestCohort: cohort,
+    requests: { sent, reviewed },
+  } = data;
+  if (data.range !== range || reviewed > sent) return false;
+  if (!cohort) return true;
+  const schedule = cohort.schedule;
+  if (
+    schedule &&
+    (schedule.late > schedule.sent ||
+      schedule.sent + schedule.unconfirmed + schedule.failed + schedule.skipped !== schedule.due)
+  )
+    return false;
+  return (
+    data.sinceAt?.getTime() === analyticsWindow(range, cohort.measuredAt)?.since.getTime() &&
+    cohort.published <= reviewed &&
+    [cohort.delivered, cohort.opened, cohort.clicked, cohort.bounced].every((n) => n <= sent)
+  );
+}
+
+const isLiftReport = shape<CheckoutLiftReport>({
   experimentId: isId,
+  currencyCode: optional(isNullableString),
   controlVariantKey: isNullableString,
   variants: arrayOf(
-    shape<VariantLiftMetrics>({
+    shape<VariantLiftMetrics<number | null>>({
       variantKey: isId,
       sessions: isCount,
       orders: isCount,
-      revenueCents: isNumber,
+      revenueCents: nullableNumber,
       completionRate: isNumber,
-      revenuePerSessionCents: isNumber,
-      aovCents: isNumber,
+      revenuePerSessionCents: nullableNumber,
+      aovCents: nullableNumber,
       liftVsControl: nullable(
-        shape<VariantLiftComparison>({
+        shape<VariantLiftComparison<number | null>>({
           completionRateRelative: nullableNumber,
           completionRateAbsolute: isNumber,
           rpsRelative: nullableNumber,
-          rpsDeltaCents: isNumber,
+          rpsDeltaCents: nullableNumber,
           aovRelative: nullableNumber,
-          aovDeltaCents: isNumber,
+          aovDeltaCents: nullableNumber,
           completionZScore: nullableNumber,
           completionPValue: nullableNumber,
           rpsZScore: nullableNumber,
@@ -2045,6 +2180,26 @@ const isImportCounts = shape<ImportReport["counts"]>({
   unmapped: isCount,
   conflicts: isCount,
   mediaNotImported: optional(isCount),
+});
+const isPreview = shape<ImportPreview>({
+  id: isId,
+  rows: arrayOf(
+    shape<PreviewRow>({
+      row: isCount,
+      reason: isString,
+      productId: isNullableString,
+      sourceVariantId: isNullableString,
+      privateReply: isBoolean,
+      rating: nullable(isCount),
+      action: memberOf<PreviewRow["action"]>({
+        create: true,
+        hold: true,
+        merge: true,
+        skip: true,
+        reject: true,
+      }),
+    }),
+  ),
 });
 const isImportReport = shape<ImportReport>({
   batchId: isId,
@@ -2114,6 +2269,86 @@ const isQuestion = shape<AdminQaQuestion>({
   answers: optional(arrayOf(isListedAnswer)),
   answerCount: optional(isCount),
 });
+const isFitWindow = shape<FitEvidence["current"]>({
+  from: isId,
+  untilExclusive: isId,
+  sampled: isCount,
+  truncated: isBoolean,
+  matched: isCount,
+  mentions: shape<FitEvidence["current"]["mentions"]>({
+    narrow: isCount,
+    wide: isCount,
+    standard: isCount,
+  }),
+  citations: arrayOf(
+    shape<FitEvidence["current"]["citations"][number]>({
+      reviewId: isId,
+      revision: isCount,
+      quote: isString,
+      signal: oneOf("narrow", "wide", "standard"),
+    }),
+  ),
+});
+const isNarrowSample: Shape = (value) =>
+  isRecord(value) &&
+  isCount(value.sampled) &&
+  isCount(value.narrow) &&
+  hasNarrowSample(value.sampled, value.narrow);
+const isRecurringVariant = shape<RecurringFitVariant>({
+  variantId: (value) => isString(value) && isSafeKey(value),
+  current: isNarrowSample,
+  previous: isNarrowSample,
+});
+const isFitEvidenceShape = shape<MerchantFitEvidence>({
+  topic: (x) => x === "width",
+  language: oneOf("en", "es"),
+  current: isFitWindow,
+  previous: isFitWindow,
+  status: oneOf("mixed", "mentions", "insufficient"),
+  narrowShareChangePoints: nullable(isNumber),
+  recurringNarrowFit: isBoolean,
+  recurringVariants: optional(arrayOf(isRecurringVariant)),
+  fallback: (x) => x === null || x === "read_reviews",
+});
+function isFitEvidence(value: unknown, language: FitLanguage): boolean {
+  if (!isFitEvidenceShape(value)) return false;
+  const report = value as MerchantFitEvidence;
+  if (report.language !== language) return false;
+  for (const { matched, mentions, sampled, truncated } of [report.current, report.previous]) {
+    // One review can contribute to multiple directions, at most once per direction.
+    if (
+      sampled > FIT_LIMIT ||
+      (truncated && sampled !== FIT_LIMIT) ||
+      matched > sampled ||
+      Math.max(mentions.narrow, mentions.standard, mentions.wide) > matched ||
+      matched > mentions.narrow + mentions.standard + mentions.wide
+    )
+      return false;
+  }
+  const expected = compareFitCounts(report.current, report.previous);
+  if (
+    report.status !== expected.status ||
+    report.fallback !== expected.fallback ||
+    report.narrowShareChangePoints !== expected.narrowShareChangePoints ||
+    report.recurringNarrowFit !== expected.recurringNarrowFit
+  )
+    return false;
+  const rows = report.recurringVariants;
+  if (!rows?.length) return true;
+  if (!report.recurringNarrowFit || new Set(rows.map((row) => row.variantId)).size !== rows.length)
+    return false;
+  for (const period of ["current", "previous"] as const) {
+    const totals = report[period];
+    let available = totals.sampled,
+      narrow = totals.mentions.narrow;
+    for (const row of rows) {
+      available -= row[period].sampled;
+      narrow -= row[period].narrow;
+    }
+    if (narrow < 0 || available < narrow) return false;
+  }
+  return true;
+}
 /** Answers and their total come together, belong to the question, and never exceed the total. */
 function isListedQuestion(value: unknown): boolean {
   if (!isQuestion(value)) return false;
@@ -2255,24 +2490,40 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
   return value;
 }
 
-/** Rejects a bulk result that reports a review the request did not send, or a mismatched decision. */
+function invalidBulkResult(): never {
+  throw new ReviewsAdminApiError(
+    200,
+    "invalid_response",
+    "The API did not return one matching result for each review.",
+  );
+}
+
+/** Require exactly one receipt per item before the queue offers retries or undo. */
 function sameBulkReviews(
-  items: readonly AdminBulkDecideItem[],
+  input: AdminBulkDecideInput,
   result: AdminBulkDecideResult,
 ): AdminBulkDecideResult {
-  const sent = (reviewId: string) => items.some((item) => sameId(item.reviewId, reviewId));
-  const reported = [
-    ...result.succeeded.map(({ reviewId, decision }) => [reviewId, decision.reviewId]),
-    ...result.failed.map(({ reviewId }) => [reviewId, reviewId]),
-  ];
-  if (
-    reported.some(([reviewId = "", decided = ""]) => !sent(reviewId) || !sameId(decided, reviewId))
-  )
-    throw new ReviewsAdminApiError(
-      200,
-      "invalid_response",
-      "The API reported a review that was not in the request.",
-    );
+  const remaining = new Map(input.items.map((item) => [canonicalId(item.reviewId), item]));
+  if (remaining.size !== input.items.length) invalidBulkResult();
+  for (const { reviewId, decision } of result.succeeded) {
+    const key = canonicalId(reviewId);
+    const item = remaining.get(key);
+    if (
+      !item ||
+      !sameId(decision.reviewId, reviewId) ||
+      decision.revisionN !== item.expectedRevision ||
+      decision.action !== input.action ||
+      decision.reason !== (input.action === "reject" ? input.reason : null) ||
+      decision.actor.kind !== "person" ||
+      decision.commandId !== `${input.commandId}:${item.reviewId}`
+    )
+      invalidBulkResult();
+    remaining.delete(key);
+  }
+  for (const { reviewId } of result.failed) {
+    if (!remaining.delete(canonicalId(reviewId))) invalidBulkResult();
+  }
+  if (remaining.size !== 0) invalidBulkResult();
   return result;
 }
 
@@ -2300,17 +2551,30 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     path: string,
     valid: Shape,
     body?: unknown,
-    options: { readonly allowNoContent?: boolean } = {},
+    options: {
+      readonly allowNoContent?: boolean;
+      readonly byteLimit?: number;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
     const headers: Record<string, string> = { accept: "application/json", ...extra };
     const init: RequestInit = { method, headers, redirect: "error" };
+    if (options.signal) init.signal = options.signal;
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
     }
     const res = await doFetch(`${base}${path}`, init);
-    const text = await res.text();
+    let text: string;
+    if (options.byteLimit !== undefined) {
+      const bytes = await readCapped(res.body, options.byteLimit);
+      if (!bytes)
+        throw new ReviewsAdminApiError(413, "response_too_large", "Narrow the export filters.");
+      text = new TextDecoder().decode(bytes);
+    } else {
+      text = await res.text();
+    }
     if (res.ok) {
       if (res.status === 204 && options.allowNoContent) return null as T;
       const invalid = (message: string) =>
@@ -2362,6 +2626,23 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     );
   }
 
+  const decidedQuery = (options: AdminDecidedReviewListOptions) => ({
+    source: options.source,
+    from: options.from,
+    through: options.through,
+    media: options.media,
+    buyer: options.buyer,
+    tag: options.tag,
+    assignment: options.assignment,
+    escalation: options.escalation,
+    products: options.products,
+    state: options.state,
+    productId: options.productId,
+    rating: options.rating,
+    subject: options.subject,
+    replied: options.replied,
+    search: options.search,
+  });
   return {
     async getModerationQueue() {
       const res = await call<
@@ -2384,26 +2665,62 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       );
       return res.alerts;
     },
-    getModerationItem: async (reviewId) =>
+    getModerationItem: async (reviewId, options) =>
       sameReview(
         reviewId,
         await call<ModerationItem>(
           "GET",
           `/v1/admin/moderation/items/${seg(reviewId)}`,
           isModerationItem,
+          undefined,
+          options,
         ),
         (item) => [item.review.id],
+      ),
+    bulkReviewFollowUp: (filters, cmd) =>
+      call(
+        "POST",
+        `/v1/admin/reviews/bulk/follow-up${query(decidedQuery(filters))}`,
+        (v) =>
+          isBulkFollowUpResult(v) &&
+          v.applied === (cmd.confirm !== undefined) &&
+          (!cmd.confirm || v.selection === cmd.confirm),
+        cmd,
+      ),
+    getReviewFollowUp: (reviewId) =>
+      call(
+        "GET",
+        `/v1/admin/reviews/${seg(reviewId)}/follow-up`,
+        (v) => isFollowUp(v) && sameId(v.reviewId, reviewId),
+      ),
+    saveReviewFollowUp: (reviewId, edit) =>
+      call(
+        "POST",
+        `/v1/admin/reviews/${seg(reviewId)}/follow-up`,
+        (v) => isFollowUp(v) && sameId(v.reviewId, reviewId),
+        edit,
+      ),
+    exportReviewRows: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({ export: "rows", ...decidedQuery(options) })}`,
+        isReviewExport,
+        undefined,
+        { byteLimit: MAX_DECIDED_RESPONSE_BYTES },
+      ),
+    exportReviewRatings: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({ export: "ratings", ...decidedQuery(options) })}`,
+        isRatingSnapshotList,
+        undefined,
+        { byteLimit: MAX_DECIDED_RESPONSE_BYTES },
       ),
     listDecidedReviews: (options = {}) =>
       call(
         "GET",
         `/v1/admin/reviews${query({
-          state: options.state,
-          productId: options.productId,
-          rating: options.rating,
-          subject: options.subject,
-          replied: options.replied,
-          search: options.search,
+          ...decidedQuery(options),
           limit: options.limit,
           offset: options.offset,
         })}`,
@@ -2433,13 +2750,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/reviews/${seg(reviewId)}/replies${query(page)}`,
         pageOf(isReviewReply, REPLY_PAGE),
       ),
-    getReviewTimeline: async (reviewId) =>
+    getReviewTimeline: async (reviewId, options) =>
       sameReview(
         reviewId,
         await call<AdminReviewTimeline>(
           "GET",
-          `/v1/admin/reviews/${seg(reviewId)}/timeline`,
+          `/v1/admin/reviews/${seg(reviewId)}/timeline${query({ decisionId: options?.decisionId })}`,
           isTimeline,
+          undefined,
+          options,
         ),
         (timeline) => [
           timeline.reviewId,
@@ -2457,7 +2776,10 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         isIntegrityReport,
       ),
     getSetupStatus: () => call("GET", "/v1/admin/setup", isAdminSetupStatus),
-    getAnalytics: (range) => call("GET", `/v1/admin/analytics${query({ range })}`, isAnalytics),
+    getAnalytics: (range) =>
+      call("GET", `/v1/admin/analytics${query({ range })}`, (value) =>
+        validAnalytics(value, range),
+      ),
     issueIncentive: (reviewId) =>
       call("POST", `/v1/admin/incentives/issue/${seg(reviewId)}`, isIssueResult),
     async listWebhookDeliveries(options = {}) {
@@ -2728,7 +3050,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, isDecisionRecord, input),
     bulkDecide: async (input) =>
       sameBulkReviews(
-        input.items,
+        input,
         await call<AdminBulkDecideResult>(
           "POST",
           "/v1/admin/moderation/bulk-decide",
@@ -2782,6 +3104,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, isReply, input),
     editReply: patchReply,
     showReply: (reviewId, replyId) => patchReply(reviewId, replyId, { shownOnSite: true }),
+    getFitEvidence: (productId, variantId, language = "en") =>
+      call(
+        "GET",
+        `/v1/admin/ai/products/${seg(productId)}/fit-evidence${query({ variantId, language: language === "en" ? undefined : language })}`,
+        (value) => isFitEvidence(value, language),
+      ),
     listQaQueue: (options) =>
       call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),
     moderateQuestion: (questionId, state) =>
@@ -3097,6 +3425,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/attribution/summary${query({ days: options.days })}`,
         isAttributionSummary,
       ),
+    getReplyTemplates: () => call("GET", "/v1/admin/reply-templates", isReplyTemplates),
+    setReplyTemplates: (input) =>
+      call("POST", "/v1/admin/reply-templates", isReplyTemplates, input),
+    getReviewViews: () => call("GET", "/v1/admin/review-views", isReviewWorkspace),
+    setReviewViews: (input) => call("POST", "/v1/admin/review-views", isReviewWorkspace, input),
+    previewImport: (input) => call("POST", "/v1/admin/imports/preview", isPreview, input),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     copyImportPictures: (input) =>
       call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),

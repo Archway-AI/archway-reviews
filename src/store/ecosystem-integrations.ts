@@ -83,6 +83,34 @@ export async function getConnectorCredential(
   return row?.ciphertext && row.keyId ? { ciphertext: row.ciphertext, keyId: row.keyId } : null;
 }
 
+/** Tests can intentionally target a disabled draft. Its state and credential must still match. */
+export async function canTestConnector(
+  db: Db,
+  tenantId: string,
+  generation: string,
+  connector: StoredIntegrationConnector,
+  sealed: SealedCredential,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from integration_connector c
+     join tenant t on t.id = c.tenant_id
+     where c.tenant_id = $1 and c.id = $2 and t.lifecycle_generation = $3
+       and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+       and c.enabled = $4 and c.settings_json = $5::jsonb
+       and c.credential_enc = $6 and c.credential_key_id = $7`,
+    [
+      tenantId,
+      connector.id,
+      generation,
+      connector.enabled,
+      JSON.stringify(connector.settings),
+      sealed.ciphertext,
+      sealed.keyId,
+    ],
+  );
+  return rowCount === 1;
+}
+
 /** Serializes connector writes per tenant, so a Studio save and a config apply never interleave. */
 export async function lockTenantConnectors(db: Db, tenantId: string): Promise<void> {
   await db.query(

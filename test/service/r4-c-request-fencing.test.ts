@@ -16,7 +16,7 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { createRequestService } from "../../src/service/requests.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { lockInvitationAddress } from "../../src/store/requests.ts";
-import { createWorld, DAY, lead, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "r4c-request-fencing-sender-32b!!";
@@ -157,6 +157,7 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
       customerId,
       email,
       requests,
+      proposal,
       end: (ending: Ending) => w.pool.query(ENDINGS[ending], [id]),
       sentTo: () => capture.sent.filter((message) => message.toEmail === email),
       requestRows: async () =>
@@ -275,6 +276,100 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
+    it("withholds a claimed email when the same customer reviews the product before transport", async () => {
+      let reviewed = false;
+      const t = await shop({
+        onDispatchStarted: async () => {
+          await w.core.submitReview(
+            t.id,
+            reviewInput({
+              subject: { kind: "product", productId: t.orderId.replace("ord-", "prod-") },
+              content: { rating: 5, body: "I like the handle." },
+              author: { customerId: t.customerId, email: "changed@example.com" },
+            }),
+          );
+          reviewed = true;
+        },
+      });
+      await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("dispatch");
+      expect(reviewed).toBe(true);
+      w.clock.advance(10 * DAY);
+      await t.requests.processDueJobs("retry");
+      expect(t.sentTo()).toHaveLength(0);
+      expect(await t.requestRows()).toEqual([
+        { step: "first", state: "not_requested", exitReason: "already_reviewed" },
+      ]);
+      const receipt = await w.pool.query(
+        `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'requestExitReason' as reason
+         from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+        [t.id],
+      );
+      expect(receipt.rows).toEqual([
+        { sent_at: null, status: "completed", reason: "already_reviewed" },
+      ]);
+    });
+    it.each(["canceled", "test order", "replaced item", "paused", "excluded"])(
+      "withholds the rendered invitation if the order or policy changed at dispatch (%s)",
+      async (change) => {
+        let changed = false;
+        const t = await shop({
+          onDispatchStarted: async () => {
+            if (change === "canceled") {
+              await t.requests.handleOrderCancelled(t.id, t.orderId);
+            } else if (change === "test order" || change === "replaced item") {
+              await t.requests.recordOrderCreated(t.id, {
+                orderId: t.orderId,
+                customerId: t.customerId,
+                email: t.email,
+                hasMarketingConsent: true,
+                isTestOrder: change === "test order",
+                items:
+                  change === "test order"
+                    ? []
+                    : [{ lineItemId: "li-new", productId: "new", title: "Plate", imageUrl: null }],
+              });
+            } else {
+              const update = {
+                ...t.proposal,
+                requestPolicy: {
+                  ...t.proposal.requestPolicy,
+                  enabled: change !== "paused",
+                  excludedProductIds:
+                    change === "excluded" ? [t.orderId.replace("ord-", "prod-")] : [],
+                },
+              };
+              await w.core.applyProfile(t.id, update, await w.core.planProfile(t.id, update), lead);
+            }
+            changed = true;
+          },
+        });
+        await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("dispatch");
+        expect(changed).toBe(true);
+        w.clock.advance(10 * DAY);
+        await t.requests.processDueJobs("retry");
+        expect(t.sentTo()).toEqual([]);
+        expect(await t.requestRows()).toEqual([
+          {
+            step: "first",
+            state: "not_requested",
+            exitReason: change === "canceled" ? "order_cancelled" : "paused",
+          },
+        ]);
+        const receipt = await w.pool.query(
+          `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'status' as result
+           from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+          [t.id],
+        );
+        expect(receipt.rows).toEqual([
+          { sent_at: null, status: "completed", result: "paused_deliverability" },
+        ]);
+      },
+    );
+
     it.each(["uninstalled", "redacting"] as const)(
       "a shop %s right before the provider call gets no email, and dispatch waits on the tenant row before the order row",
       async (ending) => {

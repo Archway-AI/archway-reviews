@@ -1,0 +1,700 @@
+import { createHash } from "node:crypto";
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
+import { compareReviewExports } from "../../scripts/compare-review-exports.ts";
+import { reconcileReviewLedger } from "../../scripts/reconcile-review-ledger.ts";
+import type { LedgerScope } from "../../scripts/review-ledger-source.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { saveReplyRestrictions } from "../../src/store/import-reply-restrictions.ts";
+import { withRepeatableReadTenantTransaction, withTenantTransaction } from "../../src/store/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
+import { createWorld, type World } from "../support/world.ts";
+
+const headers = {
+  yotpo:
+    "Review ID,Product ID,Review Score,Review Content,Review Status,Review Creation Date,Reviewer Display Name",
+  judgeme: "id,product_id,rating,body,curated,review_date,reviewer_name",
+  okendo: "reviewId,productId,rating,body,status,dateCreated,name",
+};
+const replyHeaders = {
+  yotpo: ",Comment Content,Comment Public,Comment Date",
+  judgeme: ",reply,reply_is_public,reply_date",
+  okendo: ",reply,replyIsPublic,replyDateCreated",
+};
+const vendors = ["yotpo", "judgeme", "okendo"] as const;
+const cases = vendors.flatMap((vendor) =>
+  (["shopify", "commerce"] as const).map((host) => ({ host, vendor })),
+);
+const sha = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const text = (id: string, body = id, status = "published", score = 4) =>
+  [id, 17, score, body, status, "2026-01-01T12:00:00Z", "Private Writer"].join(",");
+let world: World;
+let pool: Awaited<ReturnType<typeof reviewsAppPool>>;
+let core: ReturnType<typeof createReviewCore>;
+let importer: ReturnType<typeof createImportService>;
+beforeAll(async () => {
+  world = await createWorld();
+  pool = await reviewsAppPool(world.pool);
+  const deps = {
+    pool,
+    clock: world.clock,
+    keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+  };
+  core = createReviewCore(deps);
+  importer = createImportService({ ...deps, core, resolveProductId: ({ productId }) => productId });
+});
+afterAll(async () => {
+  await pool.end();
+  await world.close();
+});
+
+let n = 0;
+async function fixture(
+  vendor: LedgerScope["vendor"],
+  host: LedgerScope["host"],
+  first: string[],
+  last: string[],
+  { bom, replies }: { bom?: boolean; replies?: boolean } = {},
+) {
+  const store = "private-store-" + ++n;
+  const { id } = await core.createTenant({ host, shopKey: store });
+  const scope = { vendor, host, store, account: "private-vendor-account" };
+  function file(rows: string[], later: boolean) {
+    const csv = Buffer.from(
+      (bom ? "\uFEFF" : "") +
+        [headers[vendor] + (replies ? replyHeaders[vendor] : ""), ...rows].join("\n"),
+    );
+    const info = {
+      ...scope,
+      rows: rows.length,
+      sha256: sha(csv),
+      from: "2025-12-01T00:00:00Z",
+      through: later ? "2026-01-04T12:00:00Z" : "2026-01-03T12:00:00Z",
+    };
+    return { csv, info, receipt: Buffer.from(JSON.stringify(info)) };
+  }
+  const a = file(first, false),
+    b = file(last, true);
+  const approved = await compareReviewExports(a.info, [a.csv], b.info, [b.csv], { ledger: true });
+  const pin: LedgerScope = {
+    ...scope,
+    tenantId: id,
+    lifecycleGeneration: "1",
+    delivery: "whole",
+    baselineReceiptSha256: sha(a.receipt),
+    finalReceiptSha256: sha(b.receipt),
+    comparisonSha256: sha(JSON.stringify(approved) + "\n"),
+  };
+  const source = `${vendor}_csv` as const;
+  const receive = ({ csv }: { csv: Buffer }) =>
+    importer.importCsvStream(id, {
+      source,
+      ...csvImportHashes(source, csv.toString()),
+      chunks: [csv],
+    });
+  return { a, b, id, pin, receive };
+}
+
+it.each(cases)(
+  "compares $vendor outcomes by source identity on $host without undoing holds or erasure",
+  async ({ vendor, host }) => {
+    const omitted = text("old-id");
+    const erase = text("erased-id");
+    const hidden = text("hidden-id", "Private review", "hidden");
+    const first = [text("edit-id", "Original"), hidden, omitted, erase];
+    const last = [hidden, text("edit-id", "Changed", "hidden", 2), erase, text("new-id")];
+    const { a, b, pin, id, receive } = await fixture(vendor, host, first, last);
+    await receive(a);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    const partial = await read();
+    expect(partial.batches.final).toMatchObject({ missingRows: 4, matchedParts: 0 });
+    expect(partial.snapshot.missing).toBe(1);
+    const erased = await world.pool.query(
+      "select review_id from review_external_ref where tenant_id=$1 and source_id='erased-id'",
+      [id],
+    );
+    await core.eraseReview(id, erased.rows[0].review_id);
+    await receive(b);
+    const outcomes = async () =>
+      (
+        await world.pool.query(
+          "select id,state,published_revision,held_back_as from review where tenant_id=$1 order by id",
+          [id],
+        )
+      ).rows;
+    const before = await outcomes();
+    const report = await read();
+    expect(report).toMatchObject({
+      needsReview: true,
+      coverageVerified: false,
+      historicalRowOutcomesVerified: false,
+      sourceAccountVerified: false,
+      source: { changed: 1, onlyInBaseline: 1, onlyInFinal: 1, unchanged: 2, publishedToHeld: 1 },
+      batches: {
+        baseline: { matchedParts: 1, total: 4, created: 4, queuedForModeration: 1 },
+        final: {
+          matchedParts: 1,
+          total: 4,
+          created: 1,
+          merged: 2,
+          tombstoneSkipped: 1,
+          remoderationOpened: 1,
+          missingRows: 0,
+        },
+      },
+      snapshot: {
+        identities: 5,
+        linked: 4,
+        missing: 0,
+        erased: 1,
+        sourceHeld: 2,
+        observedHeld: 1,
+        visibilityDifferences: 1,
+        ratingDifferences: 1,
+        contentDifferences: 1,
+        matchedFields: 3,
+      },
+    });
+    expect(report.examples).toContainEqual({
+      before: 1,
+      after: 2,
+      reason: "visibilityDifferences",
+    });
+    expect(await outcomes()).toEqual(before);
+    const output = JSON.stringify(report);
+    for (const value of [
+      "Private Writer",
+      "Original",
+      "Private review",
+      "edit-id",
+      id,
+      pin.store,
+      pin.account,
+      pin.comparisonSha256,
+      a.info.sha256,
+    ])
+      expect(output).not.toContain(value);
+  },
+);
+
+const withReply = (id: string, reply: string, shown: string, status = "published") =>
+  [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
+
+it("holds a public import when an earlier private restriction survives under another alias", async () => {
+  const rows = [
+    withReply("open", "Reviewed reply", "yes"),
+    withReply("two", "Different reply", "yes"),
+  ];
+  const { a, b, pin, id, receive } = await fixture("yotpo", "shopify", rows, rows.toReversed(), {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  const read = () => reconcileReviewLedger(pool, pin, a, b);
+  await world.pool.query(
+    `insert into review_external_ref(tenant_id,review_id,source,source_id)
+     select tenant_id,review_id,'import_okendo','prior-' || source_id from review_external_ref
+     where tenant_id=$1 and source='import_yotpo'`,
+    [id],
+  );
+  const restrict = async (sourceId: string, productId: string, variantId: string | null) =>
+    withTenantTransaction(pool, id, (db) =>
+      saveReplyRestrictions(db, id, [
+        { source: "import_okendo", sourceId, productId, variantId, digest: sha("Reviewed reply") },
+      ]),
+    );
+  await restrict("prior-two", "17", null);
+  await restrict("prior-open", "18", null);
+  await restrict("prior-open", "17", "other-variant");
+  expect((await read()).needsReview).toBe(false);
+  await restrict("prior-open", "17", null);
+  const report = await read();
+  expect(report.needsReview).toBe(true);
+  expect(report.snapshot).toMatchObject({
+    linked: 2,
+    matchedFields: 1,
+    restrictedPublicReplies: 1,
+    replyPermissionDifferences: 0,
+    replyExposureDifferences: 0,
+  });
+  expect(JSON.stringify(report)).not.toContain("Reviewed reply");
+  expect(await read()).toEqual(report);
+});
+
+it.each(cases)(
+  "checks the imported reply on $vendor / $host without disclosing private text or repairing it",
+  async ({ vendor, host }) => {
+    const rows = [
+      withReply("open", "  Thanks kindly  ", "yes"),
+      withReply("closed", "Private answer", "no"),
+    ];
+    const { a, b, pin, id, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      replies: true,
+    });
+    await receive(a);
+    await receive(b);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    expect((await read()).needsReview).toBe(false);
+    const pages = createPublicReads(pool);
+    const visible = async () =>
+      (await pages.productPage(id, "17", {})).reviews
+        .flatMap((r) => r.replies.map((x) => x.body))
+        .toSorted();
+    expect(await visible()).toEqual(["Thanks kindly"]);
+    await world.pool.query(
+      `update reply set body=case when shown_on_site then 'Replaced answer' else body end,
+         posted_at=posted_at + interval '1 second', shown_on_site=true where tenant_id=$1`,
+      [id],
+    );
+    const report = await read();
+    expect(report.needsReview).toBe(true);
+    expect(report.snapshot).toMatchObject({
+      linked: 2,
+      matchedFields: 0,
+      sourceReplies: 2,
+      importedReplies: 2,
+      replyContentDifferences: 1,
+      replyTimestampDifferences: 2,
+      replyPermissionDifferences: 1,
+      replyExposureDifferences: 2,
+    });
+    expect(await read()).toEqual(report);
+    expect(await visible()).toEqual(["Private answer", "Replaced answer"]);
+    for (const value of [
+      "Private answer",
+      "Thanks kindly",
+      "Replaced answer",
+      sha("Private answer"),
+      id,
+    ])
+      expect(JSON.stringify(report)).not.toContain(value);
+  },
+);
+
+it.each(vendors)(
+  "checks a %s permission withdrawal separately from a held review",
+  async (vendor) => {
+    const first = [withReply("withdraw", "Answer", "yes"), withReply("on-hold", "Other", "yes")];
+    const last = [
+      withReply("withdraw", "Answer", "no"),
+      withReply("on-hold", "Other", "yes", "hidden"),
+    ];
+    const { a, b, pin, id, receive } = await fixture(vendor, "commerce", first, last, {
+      replies: true,
+    });
+    await receive(a);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    expect((await read()).snapshot).toMatchObject({
+      replyPermissionDifferences: 1,
+      replyExposureDifferences: 2,
+    });
+    await receive(b);
+    expect((await read()).snapshot).toMatchObject({
+      replyPermissionDifferences: 0,
+      replyExposureDifferences: 1,
+      visibilityDifferences: 1,
+    });
+    const page = await createPublicReads(pool).productPage(id, "17", {});
+    expect(page.reviews.flatMap((x) => x.replies.map((r) => r.body))).toEqual(["Other"]);
+  },
+);
+
+it("checks stored permission on a held review while excluding erased replies", async () => {
+  const rows = [withReply("held", "Hidden", "?", "hidden"), withReply("erase", "Erased", "yes")];
+  const { a, b, pin, receive, id } = await fixture("okendo", "commerce", rows, rows.toReversed(), {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  const erased = await world.pool.query(
+    "select review_id from review_external_ref where tenant_id=$1 and source_id='erase'",
+    [id],
+  );
+  await core.eraseReview(id, erased.rows[0].review_id);
+  await world.pool.query(
+    "update reply set shown_on_site=true where tenant_id=$1 and body='Hidden'",
+    [id],
+  );
+  const report = await reconcileReviewLedger(pool, pin, a, b);
+  expect(report.snapshot).toMatchObject({
+    linked: 1,
+    erased: 1,
+    sourceReplies: 1,
+    importedReplies: 1,
+    replyPermissionDifferences: 1,
+    replyExposureDifferences: 0,
+  });
+});
+
+it("keeps local, duplicate, removed, and emailed replies separate from intact imports", async () => {
+  const rows = ["staff", "multiple", "gone", "mail", "unknown"].map((k) =>
+    withReply(k, k, k === "unknown" ? "?" : "yes"),
+  );
+  const next = rows
+    .toReversed()
+    .map((r) => (r.startsWith("gone,") ? withReply("gone", "", "") : r));
+  const { a, b, pin, receive, id } = await fixture("yotpo", "shopify", rows, next, {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  await world.pool.query(
+    `update reply set author_id='operator' where tenant_id=$1 and body='staff'`,
+    [id],
+  );
+  await world.pool.query(
+    `insert into reply(tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at)
+      select tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at from reply where tenant_id=$1 and body='multiple'`,
+    [id],
+  );
+  await world.pool.query(`update reply set emailed=true where tenant_id=$1 and body='mail'`, [id]);
+  const result = await reconcileReviewLedger(pool, pin, a, b);
+  expect(result).toMatchObject({
+    needsReview: true,
+    source: { unresolvedRows: 2 },
+    snapshot: {
+      matchedFields: 1,
+      sourceReplies: 4,
+      importedReplies: 4,
+      missingReplies: 1,
+      multipleReplies: 1,
+      unexpectedReplies: 1,
+      emailedReplies: 1,
+      replyExposureDifferences: 3,
+    },
+  });
+});
+
+it("requires independently pinned files, comparison, tenant, account, host, lifecycle and application role", async () => {
+  const rows = [text("private-source"), text("another")];
+  const { a, b, pin, receive } = await fixture("judgeme", "commerce", rows, rows.toReversed());
+  await receive(a);
+  await receive(b);
+  const check = (patch: Partial<LedgerScope>) =>
+    reconcileReviewLedger(pool, { ...pin, ...patch }, a, b);
+  expect(await check({})).toMatchObject({
+    needsReview: false,
+    coverageVerified: false,
+    snapshot: { matchedFields: 2 },
+  });
+  const another = await world.tenant();
+  for (const patch of [
+    { tenantId: another.id },
+    { host: "shopify" },
+    { vendor: "yotpo" },
+    { store: "different" },
+    { account: "different" },
+    { lifecycleGeneration: "2" },
+    { comparisonSha256: "a".repeat(64) },
+    { baselineReceiptSha256: sha(b.receipt) },
+    { finalReceiptSha256: sha(a.receipt) },
+  ] as const)
+    await expect(check(patch)).rejects.toThrow("Unable to reconcile");
+  await expect(reconcileReviewLedger(world.pool, pin, a, b)).rejects.toThrow("Unable to reconcile");
+  await expect(reconcileReviewLedger(pool, pin, a, { ...b, csv: a.csv })).rejects.toThrow(
+    "Unable to reconcile",
+  );
+  await expect(
+    reconcileReviewLedger(pool, pin, a, { ...b, receipt: Buffer.alloc(4097) }),
+  ).rejects.toThrow("Unable to reconcile");
+  const csv = Buffer.from([headers.judgeme, rows[0], rows[0]].join("\n"));
+  const receipt = Buffer.from(JSON.stringify({ ...b.info, sha256: sha(csv) }));
+  await expect(
+    reconcileReviewLedger(pool, { ...pin, finalReceiptSha256: sha(receipt) }, a, { csv, receipt }),
+  ).rejects.toThrow("Unable to reconcile");
+  await world.pool.query("update tenant set uninstalled_at=now() where id=$1", [pin.tenantId]);
+  await expect(check({})).rejects.toThrow("Unable to reconcile");
+  await world.pool.query("update tenant set uninstalled_at=null where id=$1", [pin.tenantId]);
+  await expect(check({})).rejects.toThrow("Unable to reconcile");
+});
+
+it.each(["shopify", "commerce"] as const)(
+  "rejects a host-only uninstall on %s even with the current generation",
+  async (host) => {
+    const rows = [text("one"), text("two")];
+    const { a, b, pin, receive } = await fixture("okendo", host, rows, rows.toReversed());
+    await world.pool.query(
+      `insert into host_install (tenant_id,host,shop_domain,installed_at,updated_at)
+       values ($1,$2,$3,now(),now())`,
+      [pin.tenantId, host, pin.store],
+    );
+    await receive(a);
+    await receive(b);
+    expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(false);
+    // Exercise each signal independently while leaving the tenant installed.
+    await world.pool.query(
+      host === "shopify"
+        ? "update host_install set install_state='uninstalled' where tenant_id=$1"
+        : "update host_install set uninstalled_at=now() where tenant_id=$1",
+      [pin.tenantId],
+    );
+    const current = await world.pool.query(
+      "select lifecycle_generation,uninstalled_at from tenant where id=$1",
+      [pin.tenantId],
+    );
+    expect(current.rows).toEqual([{ lifecycle_generation: "2", uninstalled_at: null }]);
+    await expect(
+      reconcileReviewLedger(pool, { ...pin, lifecycleGeneration: "2" }, a, b),
+    ).rejects.toThrow("Unable to reconcile");
+  },
+);
+
+it.each(vendors)("flags a retained %s hold after an explicit pending update", async (vendor) => {
+  const pending = text("still-pending", "No hold", "pending");
+  const { a, b, pin, receive } = await fixture(
+    vendor,
+    "commerce",
+    [text("old", "Held", "hidden"), pending, text("unknown", "Unclear", "hidden")],
+    [text("old", "Held", "pending"), pending, text("unknown", "Unclear", "uncertain")],
+  );
+  await receive(a);
+  await receive(b);
+  const report = await reconcileReviewLedger(pool, pin, a, b);
+  expect(report).toMatchObject({
+    needsReview: true,
+    source: { unresolvedRows: 1 },
+    snapshot: {
+      sourceHeld: 3,
+      observedHeld: 3,
+      holdDifferences: 1,
+      visibilityDifferences: 0,
+      matchedFields: 2,
+    },
+  });
+  expect(report.examples).toContainEqual({ before: 1, after: 1, reason: "holdDifferences" });
+});
+
+it("keeps sparse removal records visible in the gap count even if the importer omitted them", async () => {
+  const { a, b, pin, receive } = await fixture(
+    "judgeme",
+    "shopify",
+    [text("known"), text("removed")],
+    [text("known"), "removed,17,,,deleted,,"],
+  );
+  await receive(a);
+  await receive(b);
+  expect(await reconcileReviewLedger(pool, pin, a, b)).toMatchObject({
+    needsReview: true,
+    source: { deletionLabels: 1 },
+    batches: { final: { matchedParts: 1, missingRows: 1, total: 1 } },
+    snapshot: { linked: 2, visibilityDifferences: 1, uncomparable: 1 },
+  });
+});
+
+it("counts all missing identities without exposing raw inputs or more than 25 examples", async () => {
+  const rows = Array.from({ length: 40 }, (_, i) => text("private-" + i));
+  const { a, b, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed());
+  const other = await fixture("yotpo", "shopify", rows, rows.toReversed());
+  await other.receive(other.a);
+  await other.receive(other.b);
+  const report = await reconcileReviewLedger(pool, pin, a, b);
+  expect(report).toMatchObject({
+    needsReview: true,
+    snapshot: { missing: 40, linked: 0 },
+    batches: { baseline: { missingRows: 40 }, final: { missingRows: 40 } },
+  });
+  expect(report.examples).toHaveLength(25);
+  expect(JSON.stringify(report)).not.toContain("private-");
+  const receipt = Buffer.from("private-receipt-bytes");
+  await expect(
+    reconcileReviewLedger(
+      pool,
+      { ...pin, baselineReceiptSha256: sha(receipt) },
+      { ...a, receipt },
+      b,
+    ),
+  ).rejects.toThrow(
+    /^Unable to reconcile\. Check approved scope, receipts, comparison, bounds and offline snapshot\.$/,
+  );
+});
+
+it("fails closed on contradictory counts, failed batches and missing part evidence", async () => {
+  const rows = [text("one"), text("two")];
+  const { a, b, pin, receive } = await fixture("okendo", "shopify", rows, rows.toReversed());
+  await receive(a);
+  const final = await receive(b);
+  const verify = () => reconcileReviewLedger(pool, pin, a, b);
+  await world.pool.query(
+    'update import_batch set counts=counts||\'{"part":{"rows":2,"of":3,"offset":1}}\' where id=$1',
+    [final.batchId],
+  );
+  expect((await verify()).batches.final).toMatchObject({ matchedParts: 0, missingRows: 2 });
+  await world.pool.query("update import_batch set counts=counts||'{\"created\":2}' where id=$1", [
+    final.batchId,
+  ]);
+  await expect(verify()).rejects.toThrow("Unable to reconcile");
+  await world.pool.query("update import_batch set status='failed' where id=$1", [final.batchId]);
+  expect(await verify()).toMatchObject({
+    needsReview: true,
+    batches: { final: { missingRows: 2 }, incompleteAttempts: 1 },
+  });
+});
+
+it("accounts for a scrubbed reference using only the vendor tombstone", async () => {
+  const rows = [text("private-hidden", "held", "hidden"), text("kept")];
+  const { id, a, b, pin, receive } = await fixture("okendo", "commerce", rows, rows.toReversed());
+  await receive(a);
+  const held = await world.pool.query(
+    "select id from review where tenant_id=$1 and state='pending'",
+    [id],
+  );
+  await core.eraseReview(id, held.rows[0].id);
+  await core.finalizeErasure(id, held.rows[0].id);
+  const refs = await world.pool.query(
+    "select source_id from review_external_ref where tenant_id=$1",
+    [id],
+  );
+  expect(refs.rows).toEqual([{ source_id: "kept" }]);
+  await receive(b);
+  expect(await reconcileReviewLedger(pool, pin, a, b)).toMatchObject({
+    needsReview: true,
+    batches: { final: { tombstoneSkipped: 1 } },
+    snapshot: { erased: 1, linked: 1, missing: 0, identities: 2, matchedFields: 1 },
+  });
+});
+
+it("flags distinct references sharing a review, repeated receipts and unrelated records", async () => {
+  const rows = [text("one", "Repeated"), text("two", "Repeated")];
+  const { a, b, pin, receive } = await fixture("okendo", "shopify", rows, rows);
+  await receive(a);
+  await receive({ csv: Buffer.from(headers.okendo + "\n" + text("other")) });
+  expect(await reconcileReviewLedger(pool, pin, a, b)).toMatchObject({
+    needsReview: true,
+    batches: { final: { reusedParts: 1 } },
+    snapshot: { sharedTargets: 2, outsideLedger: 1, matchedFields: 0 },
+  });
+});
+
+it.each([2, 2001])("matches Studio's BOM-prefixed upload of %i rows", async (size) => {
+  const rows = Array.from({ length: size }, (_, i) => text("item-" + i));
+  const { a, b, id, pin } = await fixture("judgeme", "shopify", rows, rows.toReversed(), {
+    bom: true,
+  });
+  const source = "judgeme_csv";
+  for (const input of [a, b]) {
+    const decoded = await new Blob([input.csv]).text();
+    expect(sha(decoded)).not.toBe(input.info.sha256);
+    const parts = splitCsv(decoded);
+    expect(parts).toHaveLength(size === 2 ? 1 : 2);
+    for (const { payload, part } of parts)
+      await importer.importCsvStream(id, {
+        source,
+        ...csvImportHashes(source, payload),
+        chunks: [payload],
+        part,
+      });
+  }
+  expect((await reconcileReviewLedger(pool, pin, a, b)).batches.final.missingRows).toBe(size);
+  const report = await reconcileReviewLedger(pool, { ...pin, delivery: "studio" }, a, b);
+  expect(report.needsReview).toBe(false);
+  expect(report.batches.final).toMatchObject({ matchedParts: size === 2 ? 1 : 2, missingRows: 0 });
+});
+
+it("keeps a leading BOM in direct whole-stream import hashes", async () => {
+  const rows = [text("first"), text("second")];
+  const { a, b, pin, receive } = await fixture("okendo", "commerce", rows, rows.toReversed(), {
+    bom: true,
+  });
+  await receive(a);
+  await receive(b);
+  expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(false);
+  const studio = await reconcileReviewLedger(pool, { ...pin, delivery: "studio" }, a, b);
+  expect(studio.batches.final.missingRows).toBe(2);
+});
+
+type PlanNode = {
+  "Actual Rows": number;
+  "Actual Loops": number;
+  "Rows Removed by Filter"?: number;
+  "Rows Removed by Join Filter"?: number;
+  Plans?: PlanNode[];
+};
+
+function peakNodeVisits(node: PlanNode): number {
+  const rows =
+    node["Actual Rows"] +
+    (node["Rows Removed by Filter"] ?? 0) +
+    (node["Rows Removed by Join Filter"] ?? 0);
+  return Math.max(rows * node["Actual Loops"], ...(node.Plans ?? []).map(peakNodeVisits));
+}
+
+it("checks actual Studio part digests and counts, including incomplete uploads", async () => {
+  const size =
+    process.env.REVIEWS_LEDGER_SCALE === "1" && !process.env.TEST_DATABASE_URL ? 100001 : 2101;
+  const replies = process.env.REVIEWS_LEDGER_REPLIES === "1";
+  const rows = Array.from({ length: size }, (_, i) =>
+    replies ? withReply("row-" + i, "Thanks " + i, i % 2 ? "yes" : "no") : text("row-" + i),
+  );
+  const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed(), { replies });
+  const parts = [a, b].flatMap((f) => splitCsv(f.csv.toString()));
+  const source = "yotpo_csv";
+  const upload = async ({ payload, part }: (typeof parts)[number]) =>
+    importer.importCsvStream(id, {
+      source,
+      ...csvImportHashes(source, payload),
+      chunks: [payload],
+      part,
+    });
+  const last = parts.pop()!;
+  for (const part of parts) await upload(part);
+  const counter = createQueryCounter(pool);
+  const verify = () => reconcileReviewLedger(counter.pool, { ...pin, delivery: "studio" }, a, b);
+  const partial = await verify();
+  expect(partial.needsReview).toBe(true);
+  expect(partial.batches.final.missingRows).toBe(last.rows);
+  expect(partial.snapshot.missing).toBe(0);
+  await upload(last);
+  for (let run = 0; run < 3; run++) {
+    counter.reset();
+    const started = performance.now(),
+      cpu = process.cpuUsage();
+    const result = await verify();
+    const ms = performance.now() - started,
+      used = process.cpuUsage(cpu);
+    expect(result).toMatchObject({
+      needsReview: false,
+      snapshot: {
+        identities: size,
+        matchedFields: size,
+        sourceReplies: replies ? size : 0,
+        importedReplies: replies ? size : 0,
+      },
+    });
+    expect(counter.statements[0]).toBe("begin isolation level repeatable read, read only");
+    expect(counter.statements.length).toBe(8 + Math.floor(size / 2048));
+    if (process.env.REVIEWS_LEDGER_BENCH === "1")
+      console.info(
+        JSON.stringify({
+          size,
+          replies,
+          run,
+          ms,
+          statements: counter.statements.length,
+          rowsPerSecond: Math.round((2000 * size) / ms),
+          nodeCpuMs: (used.user + used.system) / 1000,
+          nodePeakKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+  }
+  // Inspect the same cursor outside the timed runs, only on the isolated fixture.
+  if (process.env.TEST_DATABASE_URL) return;
+  const cursor = counter.statements.find((sql) => sql.startsWith("declare ledger_refs "));
+  if (!cursor) throw new Error("Missing ledger cursor");
+  await withRepeatableReadTenantTransaction(pool, id, async (db) => {
+    const { rows: plans } = await db.query<{
+      "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
+    }>("explain (analyze, timing off, format json) " + cursor, [id, "import_yotpo"]);
+    const plan = plans[0]?.["QUERY PLAN"][0];
+    if (!plan) throw new Error("Missing ledger execution plan");
+    const peakVisits = peakNodeVisits(plan.Plan);
+    if (process.env.REVIEWS_LEDGER_BENCH === "1")
+      console.info(JSON.stringify({ size, replies, peakVisits, cursorMs: plan["Execution Time"] }));
+    // Allow different plan shapes while catching one full tenant scan per review.
+    expect(peakVisits).toBeGreaterThanOrEqual(size);
+    expect(peakVisits).toBeLessThan(size * 8);
+  });
+}, 600_000);

@@ -1,3 +1,4 @@
+import { createQueryCounter } from "../support/query-counter.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -10,7 +11,6 @@ import type { CanonicalCroEvent } from "../../src/domain/checkout-cro.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
-import { detectLanguage } from "../../src/domain/locales.ts";
 import {
   MODERATION_ALERT_TOPIC_BY_KIND,
   type ModerationAlertRecord,
@@ -44,84 +44,6 @@ const runtimeConfig = parseRuntimeConfig({
   SENDER_HMAC_SECRET: secret(),
   ADMIN_HMAC_SECRET: secret(),
 });
-
-function bound<T extends object>(target: T, prop: string | symbol): unknown {
-  const value: unknown = Reflect.get(target, prop, target);
-  return typeof value === "function" ? value.bind(target) : value;
-}
-
-/** Wraps a `pg.Pool` to record every SQL query executed on the pool or checked-out clients. */
-function createQueryCounter(pool: pg.Pool): {
-  readonly pool: pg.Pool;
-  readonly statements: string[];
-  reset(): void;
-  sqlCount(): number;
-} {
-  const statements: string[] = [];
-  const record = (textOrConfig: unknown): void => {
-    const sql =
-      typeof textOrConfig === "string"
-        ? textOrConfig
-        : typeof textOrConfig === "object" &&
-            textOrConfig !== null &&
-            "text" in textOrConfig &&
-            typeof (textOrConfig as { text: unknown }).text === "string"
-          ? (textOrConfig as { text: string }).text
-          : "";
-    statements.push(sql.trim().replace(/\s+/g, " "));
-  };
-
-  const wrapClient = (client: pg.PoolClient): pg.PoolClient =>
-    new Proxy(client, {
-      get(target, prop) {
-        if (prop === "query") {
-          return (...args: unknown[]) => {
-            record(args[0]);
-            return (target.query as (...a: unknown[]) => unknown)(...args);
-          };
-        }
-        return bound(target, prop);
-      },
-    });
-
-  const wrappedPool = new Proxy(pool, {
-    get(target, prop) {
-      if (prop === "connect") {
-        return async (...args: unknown[]) => {
-          const client = await (target.connect as (...a: unknown[]) => Promise<pg.PoolClient>)(
-            ...args,
-          );
-          return wrapClient(client);
-        };
-      }
-      if (prop === "query") {
-        return (...args: unknown[]) => {
-          record(args[0]);
-          return (target.query as (...a: unknown[]) => unknown)(...args);
-        };
-      }
-      return bound(target, prop);
-    },
-  });
-
-  return {
-    pool: wrappedPool,
-    statements,
-    reset() {
-      statements.length = 0;
-    },
-    sqlCount() {
-      return statements.filter(
-        (sql) =>
-          sql !== "begin" &&
-          sql !== "begin isolation level repeatable read" &&
-          sql !== "commit" &&
-          sql !== "rollback" &&
-          !sql.startsWith("select set_config('app.tenant_id'"),
-      ).length;
-    },
-  };
-}
 
 function canonicalRecord(overrides: Partial<CanonicalReviewRecord> = {}): CanonicalReviewRecord {
   return {
@@ -230,6 +152,108 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
     await w.close();
   });
 
+  it("requires fulfilled order evidence and keeps missing visibility off site after deadlines", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    const ring = derivedKeyring(
+      { k1: new Uint8Array(32).fill(7), k2: new Uint8Array(32).fill(8) },
+      "k2",
+    );
+    const deps = { pool: rlsPool, clock: w.clock, keyring: ring };
+    const csv = createImportService({
+      ...deps,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    const canonical = createCanonicalImportService(deps);
+    const email = "customer@shop.example";
+    const hash = emailHmac(ring, id, email, "k1").hmac;
+    const products = [
+      "ok",
+      "test",
+      "cancelled",
+      "unfulfilled",
+      "revoked",
+      "late",
+      "other",
+      "retained",
+    ];
+    for (const product of products) {
+      await w.pool.query(
+        `insert into review_request_order
+          (tenant_id,order_id,email_key_id,email_hmac,items,is_test_order,cancelled_at,fulfilled_at,revoked_at,created_at,updated_at,retained_email_hmacs)
+        values ($1,$2,'k1',$3,$4,$5,$6,$7,$8,'2026-01-01','2026-02-01',$9)`,
+        [
+          product === "other" ? other.id : id,
+          product,
+          product === "retained" ? emailHmac(ring, id, "new@shop.example", "k1").hmac : hash,
+          JSON.stringify([{ productId: product, lineItemId: "li" }]),
+          product === "test",
+          product === "cancelled" ? "2026-01-05" : null,
+          product === "unfulfilled" ? null : product === "late" ? "2026-11-01" : "2026-01-02",
+          product === "revoked" ? "2026-01-04" : null,
+          [hash],
+        ],
+      );
+    }
+    const header =
+      "Review ID,Product ID,Review Score,Review Content,Published,Reviewer Email,Review Creation Date,Verified Buyer";
+    const file = [
+      header,
+      ...products.map((p, i) => `r${i},${p},1,Review ${i},true,${email},2026-09-01,true`),
+    ].join("\n");
+    await csv.importYotpoCsv(id, file);
+    const backfill = (product: string, status: string | null) =>
+      canonicalRecord({
+        external_id: "back-" + product,
+        product_external_id: product,
+        reviewer_email: email,
+        status,
+      });
+    await canonical.importCanonicalItems(id, {
+      items: asRawItems([
+        backfill("ok", "approved"),
+        backfill("other", "approved"),
+        backfill("test", null),
+      ]),
+    });
+    const verified = await w.pool.query(
+      "select product_id from review where tenant_id=$1 and app_verification_status='verified_buyer'",
+      [id],
+    );
+    expect(verified.rows).toEqual([{ product_id: "ok" }, { product_id: "ok" }]);
+    const summary = await w.pool.query(
+      "select verified_count from store_rating_summary where tenant_id=$1",
+      [id],
+    );
+    expect(summary.rows).toEqual([{ verified_count: 2 }]);
+    const noVisibility = [
+      ["judgeme_csv", "id,product_id,rating,body\nj,91,1,Stars"],
+      ["okendo_csv", "ReviewId,ProductId,Rating,Body,Status\no,92,5,Great,"],
+      [
+        "yotpo_csv",
+        "Review ID,Product ID,Review Score,Review Content,Review Status\ny,93,4,Good,Escalated",
+      ],
+    ] as const;
+    for (const [source, payload] of noVisibility) {
+      const preview = await csv.previewCsv!(id, source, payload);
+      expect(preview.rows[0]).toMatchObject({ action: "hold", reason: "unconfirmed_visibility" });
+      const result = await csv.importCsvStream(id, {
+        source,
+        chunks: [payload],
+        fileHash: "b".repeat(64),
+      });
+      expect(result.counts).toMatchObject({ queuedForModeration: 1, publishedOnImport: 0 });
+    }
+    w.clock.advance(30 * DAY);
+    expect(await w.core.sweepDeadlines(id)).toEqual([]);
+    const held = await w.pool.query(
+      "select count(*)::int n from review where tenant_id=$1 and state='pending' and held_back_as='hidden'",
+      [id],
+    );
+    expect(held.rows).toEqual([{ n: 4 }]);
+    w.clock.advance(-30 * DAY);
+  });
   describe("1. canonical-import.ts: importCanonicalItems", () => {
     it("executes O(1) queries across 2 vs 25 creates and 2 vs 25 updates under FORCE RLS", async () => {
       const counter = createQueryCounter(rlsPool);
@@ -256,8 +280,9 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
 
       expect(create2).toMatchObject({ created: 2, updated: 0, rejected: 0 });
       expect(create25).toMatchObject({ created: 25, updated: 0, rejected: 0 });
-      expect(createQueries2).toBe(19);
-      expect(createQueries25).toBe(19);
+      // One order-evidence lookup covers all vendor claims in the batch.
+      expect(createQueries2).toBe(20);
+      expect(createQueries25).toBe(20);
 
       // Update all 2 vs all 25 existing reviews (new content + status flip + screening + decisions).
       counter.reset();
@@ -343,7 +368,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
           status: "approved",
           rating: 5,
           title: "First draft",
-          body: "Initial published body.",
+          body: "Me gusta mucho el sabor de este producto.",
           verified_buyer: false,
         }),
         canonicalRecord({
@@ -391,7 +416,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
           status: "approved",
           rating: 4,
           title: "Restored",
-          body: "Restored review content.",
+          body: "I love this tea and the taste is great.",
         }),
         // C. Pre-existing review updated twice: 1st sets new email + edits body, 2nd sends null email + same body.
         canonicalRecord({
@@ -511,15 +536,15 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       );
       const byKey = new Map(reviewRows.map((r) => [r.importKey, r]));
 
-      // A. intra-create-upd: rev 2, rating 3, verified true, email preserved, edited_at sticky at 2026-10-02T09:00:00Z.
+      // A. Later updates in this batch preserve the language detected at creation.
       const intra = byKey.get("okendo:intra-create-upd")!;
       expect(intra).toMatchObject({
         state: "published",
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 3,
-        verifiedBuyer: true,
-        language: detectLanguage("First draft\nInitial published body."),
+        verifiedBuyer: false,
+        language: "es",
         heldBackAs: null,
       });
       expect(intra.authorEmailHmac).toBe(emailHmac(keyring, tenantId, "keepme@example.com").hmac);
@@ -534,7 +559,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       );
       expect(intraDecisions.rows.map((d) => d.revisionN)).toEqual([1, 2]);
 
-      // B. intra-sparse: rev 1 erased, rev 2 live and published (language stayed null from sparse create).
+      // B. intra-sparse: rev 1 erased, rev 2 live and published.
       const sparse = byKey.get("okendo:intra-sparse")!;
       expect(sparse).toMatchObject({
         state: "published",
@@ -556,7 +581,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       expect(sparseRevs.rows[0]?.erasedAt).toBeInstanceOf(Date);
       expect(sparseRevs.rows[1]).toMatchObject({
         n: 2,
-        body: "Restored review content.",
+        body: "I love this tea and the taste is great.",
         erasedAt: null,
       });
 
@@ -567,7 +592,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 5,
-        verifiedBuyer: true,
+        verifiedBuyer: false,
       });
       expect(preMulti.editedAt?.toISOString()).toBe("2026-10-05T11:00:00.000Z");
       expect(preMulti.authorEmailHmac).toBe(
@@ -681,8 +706,8 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       const rem25 = await runMergeCase(25, "remoderate", "remod");
       expect(rem2.report.counts).toMatchObject({ merged: 2, remoderationOpened: 2, created: 0 });
       expect(rem25.report.counts).toMatchObject({ merged: 25, remoderationOpened: 25, created: 0 });
-      expect(rem2.queries).toBe(20);
-      expect(rem25.queries).toBe(20);
+      expect(rem2.queries).toBe(19);
+      expect(rem25.queries).toBe(19);
 
       const noop2 = await runMergeCase(2, "noop", "noop");
       const noop25 = await runMergeCase(25, "noop", "noop");
@@ -692,8 +717,8 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         remoderationOpened: 0,
         created: 0,
       });
-      expect(noop2.queries).toBe(17);
-      expect(noop25.queries).toBe(17);
+      expect(noop2.queries).toBe(16);
+      expect(noop25.queries).toBe(16);
     });
 
     it("deduplicates intra-chunk replies, heldBackAs, and noop order_id backfill keeping first-wins semantics", async () => {
@@ -794,10 +819,6 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
 
   describe("3. sweepModerationAlerts & outboundWebhooks.enqueueEventsInTx", () => {
     it("executes O(1) queries across 2 vs 25 flagged reviews (4 vs 50 alerts) with fan-out to 2 endpoints", async () => {
-      const setupApp = composeReviewsApp(w.pool, runtimeConfig, w.clock, {
-        outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
-        outboundWebhookTransport: async () => ({ status: 200 }),
-      });
       const counter = createQueryCounter(w.pool);
       const app = composeReviewsApp(counter.pool, runtimeConfig, w.clock, {
         outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
@@ -805,24 +826,26 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       });
 
       const setupTenant = async (shopKey: string, reviewCount: number) => {
-        const tenant = await setupApp.core.createTenant({ host: "shopify", shopKey });
-        await setupApp.billing.recordSubscriptionUpdate(tenant.id, {
+        const tenant = await app.core.createTenant({ host: "shopify", shopKey });
+        await app.billing.recordSubscriptionUpdate(tenant.id, {
           planTier: "growth",
           status: "ACTIVE",
         });
         const topics = Object.values(MODERATION_ALERT_TOPIC_BY_KIND);
-        await setupApp.outboundWebhooks.createEndpoint(
+        await app.outboundWebhooks.createEndpoint(
           tenant.id,
           { url: `https://hook-a-${shopKey}/alerts`, topics },
           lead,
         );
-        await setupApp.outboundWebhooks.createEndpoint(
+        await app.outboundWebhooks.createEndpoint(
           tenant.id,
           { url: `https://hook-b-${shopKey}/alerts`, topics },
           lead,
         );
         for (let i = 0; i < reviewCount; i++) {
-          await setupApp.core.submitReview(
+          // Seed outside the measured pool. Studio notifications after submission
+          // run asynchronously and otherwise leak into the next sweep's counts.
+          await w.core.submitReview(
             tenant.id,
             reviewInput({
               subject: { kind: "product", productId: `prod-${i % 3}` },
@@ -1015,7 +1038,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
   });
 
   describe("4. checkout-cro.ts: recordOrderAttribution", () => {
-    it("executes O(1) queries (3 SQL statements including lifecycle fence) across 2 vs 25 experiments × 4 candidate tokens", async () => {
+    it("executes O(1) queries (tenant lock plus 2 SQL statements) across 2 vs 25 experiments × 4 candidate tokens", async () => {
       const counter = createQueryCounter(rlsPool);
       const cro = createCheckoutCroService({
         pool: counter.pool,
@@ -1162,7 +1185,6 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         { experimentId: "exp-3", variantKey: "v_alt1_high", cartToken: "tok-alt-1" },
       ]);
 
-      // Inactive (uninstalled) tenant must not record attributions or emit conversion events.
       await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
         tenant.id,
         w.clock.now(),
@@ -1178,6 +1200,11 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       });
       expect(inactive).toEqual({ recorded: 0 });
       expect(events).toEqual([]);
+      const afterUninstall = await w.pool.query(
+        "select 1 from checkout_cro_order_attribution where tenant_id = $1 and order_id = $2",
+        [tenant.id, "ord-prio-after-uninstall"],
+      );
+      expect(afterUninstall.rows).toEqual([]);
     });
   });
 });

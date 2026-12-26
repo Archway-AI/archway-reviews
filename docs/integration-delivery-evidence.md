@@ -1,0 +1,29 @@
+# Connector and webhook delivery under slow DNS
+
+## Reproduced behavior
+
+On `402ddd3`, a worker could resolve a connector's address after confirming its send lease. Advancing the fixture clock during that lookup let another worker reclaim and deliver the same event. The old worker then sent it again. A separate run captured a send after a merchant disconnected the connector during lookup.
+
+The integration worker now resolves and validates the destination before the final PostgreSQL check. That check still requires an active shop in the same lifecycle generation, live subject, unchanged connector and unexpired claim. A connection test checks the connector and tenant generation again after lookup, with a separate short database transaction. Changes stop the attempt with `connector_changed`. A fresh test uses the latest saved settings.
+
+In both the integration and outbound webhook workers, a pending lookup can serve multiple concurrent rows for the same hostname in one tenant batch. Every row still validates the resolved addresses, checks its own claim and pins its transport. A completed lookup leaves no cache. Both services limit lookup time to the configured HTTP timeout, separately from the HTTP deadline. A timed-out lookup follows the existing backoff schedule. The OS may finish a lookup later, but that completion cannot start a send.
+
+## Local verification
+
+Use Node 24, pnpm 10 and the repository's PostgreSQL 18 harness. Both tests use synthetic event data with injected DNS and capture transports.
+
+```sh
+pnpm exec vitest run --maxWorkers=1 test/service/integration-lookup.test.ts test/service/webhook-dispatch-scale.test.ts
+REVIEWS_DISPATCH_BENCH=1 pnpm exec vitest run --maxWorkers=1 --silent=false test/service/webhook-dispatch-scale.test.ts
+```
+
+The regression suite checks a competing worker, connector disablement, late resolution and retry, credential replacement, uninstall and reinstall, and separate endpoint hostnames. The benchmark records the time to dispatch eight distinct webhook events to one hostname from an already populated queue, with a simulated five-millisecond resolver and immediate HTTP 202 responses. It checks every delivered event ID. The PostgreSQL client uses the RLS-bound application role with four connections. One untimed warmup counts database calls including transaction boundaries, followed by 100 timed batches.
+
+| Local run                | Lookups per batch | PG client calls per batch | p50 ms | p95 ms | p99 ms | Events/s | Node CPU ms | Process peak KiB |
+| ------------------------ | ----------------: | ------------------------: | -----: | -----: | -----: | -------: | ----------: | ---------------: |
+| Baseline `402ddd3`       |                 8 |                        94 |  22.76 |  84.10 | 136.57 |   239.33 |      687.84 |           124544 |
+| Shared in-flight lookups |                 1 |                        94 |  31.22 |  98.81 | 136.34 |   198.71 |      690.29 |           128352 |
+
+The benchmark's final assertion requires one DNS call per batch. On the baseline it intentionally failed after recording the eight calls. The measured reduction is seven resolver calls per eight-event batch. Median and p95 duration increased in these sequential runs under varying shared Studio load. These samples give no evidence of improved elapsed time. Repeat on an isolated worker before setting a latency target. A PostgreSQL client call count also does not measure actual packet count or lock waits.
+
+Live partner behavior, production DNS delays and external delivery receipts remain unverified. A remote acknowledgement lost after acceptance can still produce a retry. Consumers should deduplicate by event ID. The lease check does not make the database and remote service one atomic transaction.

@@ -119,6 +119,37 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
     expect(html).not.toContain("out of 5");
   });
 
+  it("labels checkout money by order currency and hides incomparable amounts", () => {
+    const variant = {
+      variantKey: "control",
+      sessions: 2,
+      orders: 1,
+      revenueCents: 1500,
+      completionRate: 0.5,
+      revenuePerSessionCents: 750,
+      aovCents: 1500,
+      liftVsControl: null,
+    };
+    const report = { experimentId: "cart", controlVariantKey: "control", variants: [variant] };
+    for (const [currencyCode, expected] of [
+      ["JPY", "¥1,500"],
+      ["EUR", "€15.00"],
+      ["KWD", "1.500"],
+    ] as const) {
+      const html = renderToStaticMarkup(
+        <CheckoutCroLiftDashboard report={{ ...report, currencyCode }} />,
+      );
+      expect(html).toContain(expected);
+      expect(html).not.toContain("$15.00");
+    }
+    const hidden = renderToStaticMarkup(
+      <CheckoutCroLiftDashboard report={{ ...report, currencyCode: null }} />,
+    );
+    expect(hidden).toContain("Revenue is hidden");
+    expect(hidden).toContain("50.0%");
+    expect(hidden).not.toContain("$15.00");
+  });
+
   it("renders Request Health Card, Checkout CRO Lift Dashboard, Importer Panel, Profile Diff Panel, and full Shell", () => {
     const healthHtml = renderToStaticMarkup(
       <RequestHealthCard

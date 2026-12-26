@@ -63,6 +63,34 @@ export async function upsertProgram(
   return rows[0]!;
 }
 
+export async function pendingReservations(
+  db: Db,
+  tenantId: string,
+  after: string | null,
+  limit: number,
+  now: Date,
+) {
+  const { rows } = await db.query<{
+    reviewId: string;
+    reservedAt: Date;
+    expiresAt: Date;
+    expired: boolean;
+  }>(
+    `select i.review_id as "reviewId", i.issued_at as "reservedAt", i.expires_at as "expiresAt",
+            i.expires_at <= $4 as expired
+       from incentive_issuance i
+       join review r on r.tenant_id=i.tenant_id and r.id=i.review_id
+      where i.tenant_id=$1 and i.state='pending' and i.erased_at is null and r.state <> 'erased'
+        and ($2::uuid is null or i.review_id > $2)
+      order by i.review_id limit $3`,
+    [tenantId, after, limit + 1, now],
+  );
+  return {
+    reservations: rows.slice(0, limit),
+    next: rows.length > limit ? rows[limit - 1]!.reviewId : null,
+  };
+}
+
 export async function listIssuances(
   db: Db,
   tenantId: string,
@@ -78,27 +106,68 @@ export async function listIssuances(
   return rows;
 }
 
+const ORDER_ACTIVE = `not (r.incentive ? 'offerRef') or exists (
+         select 1 from review_request_order o
+          where o.tenant_id=r.tenant_id and o.order_id=r.order_id
+            and o.cancelled_at is null and o.revoked_at is null and not o.is_test_order
+            and o.customer_id is not distinct from r.author_customer_id
+       )`;
+
+interface LockedReview {
+  state: string;
+  productId: string | null;
+  incentiveKind: string | null;
+  offerRef: string | null;
+  awardBlocked: boolean;
+  orderActive: boolean;
+}
+
 export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string; productId: string | null; incentiveKind: string | null } | null> {
+): Promise<LockedReview | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{
-    state: string;
-    productId: string | null;
-    incentiveKind: string | null;
-  }>(
-    `select id, state, product_id as "productId", app_verification_status,
-       incentive ->> 'kind' as "incentiveKind" from review
-     where tenant_id = $1 and id = $2 for update`,
+  const { rows } = await db.query<LockedReview>(
+    `select state, product_id as "productId", incentive ->> 'kind' as "incentiveKind",
+       incentive ->> 'offerRef' as "offerRef", incentive ? 'awardBlocked' as "awardBlocked",
+       ${ORDER_ACTIVE} as "orderActive"
+     from review r where tenant_id = $1 and id = $2 for update`,
     ids,
   );
   return rows[0] ?? null;
+}
+
+/** One snapshot after resolving billing. No database locks span a provider call. */
+export async function pendingCouponForDispatch(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  couponCode: string,
+) {
+  const { rows } = await db.query<
+    IncentiveProgram & {
+      orderActive: boolean;
+      offerRef: string | null;
+      active: boolean;
+    }
+  >(
+    `select p.*, ${ORDER_ACTIVE} as "orderActive", r.incentive ->> 'offerRef' as "offerRef",
+       (t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null) as active
+     from incentive_issuance i
+     join tenant t on t.id = i.tenant_id
+     join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+     join (select ${PROGRAM_COLUMNS} from incentive_program) p on p."tenantId" = i.tenant_id
+     where i.tenant_id = $1 and i.review_id = $2 and i.state = 'pending' and i.coupon_code = $3
+       and r.state <> 'erased' and not (r.incentive ? 'awardBlocked')
+       and r.incentive ->> 'kind' is distinct from 'free_product'`,
+    [tenantId, reviewId, couponCode],
+  );
+  return rows[0];
 }
 
 export async function getIssuance(
@@ -185,7 +254,7 @@ export async function finalizeIssuance(
   const { rows } = await db.query<IncentiveIssuance>(
     `with disclosed as (
        update review set incentive = case
-           when incentive ->> 'kind' in ('product', 'free_product')
+           when incentive ? 'offerRef' or incentive ->> 'kind' in ('product', 'free_product')
              then incentive || jsonb_build_object('disclosed', true)
            else jsonb_build_object('kind', $5::text, 'disclosed', true)
          end,

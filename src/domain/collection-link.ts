@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import type { InvitationOffer } from "./incentives.ts";
 import type { Keyring } from "./keyring.ts";
 import { isUuid } from "./uuid.ts";
 
@@ -17,6 +18,8 @@ export interface MintCollectionLinkParams {
   readonly requestId: string;
   readonly orderId: string;
   readonly ttlSec?: number;
+  /** Null means the email offered no incentive. Earlier and non-email links omit this field. */
+  readonly offer?: InvitationOffer | null;
   /**
    * Optional order-owner identity bound into the signed token at mint time (`FINAL18-P1-02`) so
    * previously issued collection authority is rejected if the order is later reassigned to a
@@ -32,6 +35,7 @@ export type VerifyCollectionLinkResult =
       readonly requestId: string;
       readonly orderId: string;
       readonly keyId: string;
+      readonly offer?: InvitationOffer | null;
       readonly boundIdentity?: CollectionLinkIdentityBinding;
     }
   | {
@@ -61,6 +65,7 @@ export function mintCollectionLinkToken(
       k: keyId,
       iat: nowSec,
       exp,
+      offer: params.offer,
       ...(bound
         ? {
             b: 1,
@@ -94,6 +99,7 @@ export function verifyCollectionLinkToken(
     o?: unknown;
     k?: unknown;
     exp?: unknown;
+    offer?: unknown;
     b?: unknown;
     c?: unknown;
     eh?: unknown;
@@ -147,6 +153,23 @@ export function verifyCollectionLinkToken(
     return { ok: false, error: "invalid_claims" };
   }
 
+  let offer: InvitationOffer | null | undefined;
+  if (parsed.offer === null) offer = null;
+  else if (parsed.offer !== undefined) {
+    const value = parsed.offer;
+    if (
+      typeof value !== "object" ||
+      !("kind" in value) ||
+      (value.kind !== "coupon" && value.kind !== "points") ||
+      !("ref" in value) ||
+      typeof value.ref !== "string" ||
+      !/^[a-zA-Z0-9_-]{43}$/.test(value.ref)
+    ) {
+      return { ok: false, error: "invalid_claims" };
+    }
+    offer = { kind: value.kind, ref: value.ref };
+  }
+
   if (parsed.exp <= nowSec) return { ok: false, error: "expired_token" };
 
   let key: Uint8Array;
@@ -169,6 +192,7 @@ export function verifyCollectionLinkToken(
     requestId: parsed.r,
     orderId: parsed.o,
     keyId: parsed.k,
+    ...(offer === undefined ? {} : { offer }),
     ...(boundIdentity ? { boundIdentity } : {}),
   };
 }
