@@ -2015,8 +2015,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("select set_config('reviews.erasing', 'off', true)");
         await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         const replies = await db.query<{ id: string }>(
-          "delete from reply where review_id = $1 returning id",
-          [reviewId],
+          `with removed as (
+             delete from reply where tenant_id = $1 and review_id = $2 returning id
+           ), attempts as (
+             delete from reply_command where tenant_id = $1 and review_id = $2 returning reply_id
+           )
+           select id from removed union select reply_id from attempts`,
+          [tenantId, reviewId],
         );
         if (replies.rows.length > 0) {
           await db.query(
@@ -2299,6 +2304,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from reply_command where tenant_id = $1", [tenantId]);
         await db.query("delete from reply_templates where tenant_id = $1", [tenantId]);
         await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);
         await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);

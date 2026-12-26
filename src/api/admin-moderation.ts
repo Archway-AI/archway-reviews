@@ -351,7 +351,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
  *   GET  /v1/admin/products?search=&limit=
- *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
+ *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
@@ -678,6 +678,13 @@ export function createAdminModerationHandler(
               expected: "{ body, shownOnSite, emailed }",
             });
           }
+          const key = request.headers.get("idempotency-key");
+          const commandId = key ?? body.commandId;
+          if (
+            (key !== null && body.commandId !== undefined && body.commandId !== key) ||
+            (commandId !== undefined && (typeof commandId !== "string" || !isUuid(commandId)))
+          )
+            throw new ReviewError("invalid_command", { field: "commandId" });
           const reply = await deps.replies.postReply(
             auth.tenantId,
             id,
@@ -685,6 +692,7 @@ export function createAdminModerationHandler(
               body: body.body,
               shownOnSite: body.shownOnSite,
               emailed: body.emailed,
+              ...(commandId !== undefined ? { commandId } : {}),
               ...(typeof body.recipientEmail === "string"
                 ? { recipientEmail: body.recipientEmail }
                 : {}),

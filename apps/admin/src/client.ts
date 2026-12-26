@@ -927,6 +927,7 @@ export interface ReviewsAdminClient {
   postReply(
     reviewId: string,
     input: {
+      readonly commandId?: string;
       readonly body: string;
       readonly shownOnSite: boolean;
       readonly emailed: boolean;

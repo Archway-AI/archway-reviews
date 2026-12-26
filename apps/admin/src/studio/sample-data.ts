@@ -6840,6 +6840,7 @@ import {
 } from "../../../../src/domain/csv-vendors.ts";
 import { planChanges } from "../../../../src/domain/bulk-follow-up.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
+  const replyCommands = new Set<string>();
   let replySet: ReplyTemplates = { version: 0, templates: [], canManage: true };
   let previewKey = "",
     previewId = 0;
@@ -7195,7 +7196,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return { contentType: "image/svg+xml", bytes: new TextEncoder().encode(PREVIEW_SVG) };
     },
     async postReply(reviewId, input) {
-      return postReply(ctx, reviewId, input);
+      const key = input.commandId?.toLowerCase();
+      if (key && replyCommands.has(key))
+        fail(409, "command_conflict", { reason: "reply_already_attempted" });
+      const reply = postReply(ctx, reviewId, input);
+      if (key) replyCommands.add(key);
+      return reply;
     },
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);

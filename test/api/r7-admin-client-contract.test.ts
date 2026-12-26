@@ -391,10 +391,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     expect(bulk).toMatchObject({ succeeded: [{ reviewId }], failed: [] });
-    const posted = await client.postReply(reviewId, {
+    const reply = {
+      commandId: randomUUID(),
       body: "Thanks for the review.",
       shownOnSite: true,
       emailed: false,
+    };
+    const posted = await client.postReply(reviewId, reply);
+    await expect(client.postReply(reviewId, reply)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+    });
+    await expect(client.postReply(reviewId, { ...reply, commandId: "bad" })).rejects.toMatchObject({
+      status: 400,
     });
     const edited = await same(
       client.editReply(reviewId, posted.id, { body: "Thanks so much for the review." }),

@@ -62,6 +62,40 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
     },
   );
 
+  it("turns off public visibility when the operator chooses private email", async () => {
+    const item = await publishedItem();
+    const { container } = show(<ReplyComposer item={item} />, { client: sample });
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    expect(
+      container.querySelector('[aria-label="Show publicly on site"]')?.getAttribute("aria-checked"),
+    ).toBe("false");
+  });
+
+  it("keeps the command through a lost response until the draft is cleared", async () => {
+    const item = await publishedItem();
+    const postReply = vi
+      .fn<ReviewsAdminClient["postReply"]>()
+      .mockRejectedValue(new Error("offline"));
+    const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
+    const draft = textareaByLabel(container, "Your reply");
+    const send = () => click(byText(container, "button", "Send reply"));
+    setValue(draft, "Thanks.");
+    send();
+    await settle();
+    setValue(draft, "Thanks again.");
+    send();
+    await settle();
+    setValue(draft, "");
+    setValue(draft, "A new reply.");
+    send();
+    await settle();
+    const ids = postReply.mock.calls.map(([, input]) => input.commandId);
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
   it("still drafts when the tenant is verified", async () => {
     const item = await publishedItem();
     const draftAiReply = vi.fn(sample.draftAiReply);
@@ -215,6 +249,7 @@ describe("Team templates", () => {
     );
     click(button("Send reply"));
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      commandId: expect.any(String),
       body: draft.value,
       shownOnSite: false,
       emailed: true,

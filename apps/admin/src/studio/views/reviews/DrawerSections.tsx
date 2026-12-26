@@ -308,6 +308,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const bodyRef = useRef(body);
   bodyRef.current = body;
   const submittedRef = useRef("");
+  const commandId = useRef<string | null>(null);
   const draftSeqRef = useRef(0);
 
   const lint = lintMerchantReply(body);
@@ -323,7 +324,9 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const send = useAction(
     () => {
       submittedRef.current = body;
+      commandId.current ??= crypto.randomUUID();
       return client.postReply(props.item.id, {
+        commandId: commandId.current,
         body: body.trim(),
         shownOnSite,
         emailed,
@@ -334,6 +337,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
     {
       success: "Reply sent",
       onSuccess: () => {
+        commandId.current = null;
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
         setRecipientEmail("");
@@ -410,6 +414,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             onChange={(event) => {
               setBody(event.target.value);
               if (event.target.value === "") {
+                commandId.current = null;
                 setPrivateDraft(false);
                 setRecipientEmail("");
               }
@@ -456,7 +461,10 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           <Switch
             checked={emailed}
             disabled={privateDraft || send.pending}
-            onCheckedChange={setEmailed}
+            onCheckedChange={(enabled) => {
+              setEmailed(enabled);
+              if (enabled) setShownOnSite(false);
+            }}
             aria-label="Email privately to buyer"
           />
           Email privately to buyer

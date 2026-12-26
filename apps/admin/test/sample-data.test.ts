@@ -403,6 +403,19 @@ describe("sample data: decided reviews", () => {
     expect((await apiError(client.listDecidedReviews({ limit: 0 }))).status).toBe(400);
   });
 
+  it("refuses to reuse an accepted reply command in the same store", async () => {
+    const client = fresh();
+    const input = {
+      commandId: crypto.randomUUID(),
+      body: "Thanks!",
+      shownOnSite: true,
+      emailed: false,
+    };
+    await client.postReply("rev-d-205", input);
+    expect((await apiError(client.postReply("rev-d-205", input))).status).toBe(409);
+    expect((await fresh().postReply("rev-d-205", input)).reviewId).toBe("rev-d-205");
+  });
+
   it("blocks a lint-failing reply unless a lead override is given", async () => {
     const client = fresh();
     const body = "If you remove your review we will send you a refund.";
