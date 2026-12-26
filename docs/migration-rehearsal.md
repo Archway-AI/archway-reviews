@@ -1,0 +1,96 @@
+# Review migration rehearsal
+
+These checks use generated CSV files and an isolated PostgreSQL 18 cluster. They exercise
+the import service under `reviews_app`, including row-level security. They use a local
+product resolver, a capture callback for Shopify rating writes and no Commerce rating
+writer. They establish no live merchant, tier or partner acceptance.
+
+## Reproduce
+
+Use Node 24 and pnpm 10.34.7 with frozen dependencies. Point `PG_BIN` to PostgreSQL 18
+if multiple versions are installed. Unset `TEST_DATABASE_URL` so the test harness creates
+and removes its own temporary databases. Run the scale cases sequentially.
+
+```sh
+unset TEST_DATABASE_URL
+pnpm test --maxWorkers=1 test/support/db.test.ts test/service/migration-cutover.test.ts \
+  test/domain/expanded-importers.test.ts test/service/held-back-imports.test.ts \
+  test/service/large-migration.test.ts test/service/import-reference-plan.test.ts
+REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 \
+  test/service/import-reference-plan.test.ts test/service/large-migration.test.ts
+```
+
+The first command runs the small cases. The second adds three large imports and prints
+aggregate timings and buffer counts. Keep customer exports, connection details and
+review text out of test logs.
+
+## What to reconcile
+
+Run [the same cutover](../test/service/migration-cutover.test.ts) for Yotpo, Judge.me
+and Okendo on each host. Check the following against separately specified counts.
+
+1. With requests disabled, sender set to capture and rating writes paused, four published
+   rows cover two products and one store review. Product 43 has two stars and no text.
+   The product group includes products 42 and 43. One reply is public and one private.
+2. Advance the test clock one day. The overlap adds a four-star review and matches two
+   others. An unchanged imported reply becomes private. Neither reply is emailed.
+   A previously published review is now hidden at the source. The importer opens one
+   moderation item and preserves the prior publication decision. Replaying the completed
+   file returns `command_conflict`.
+3. [Compare ratings](reviews-integration.md#compare-independent-ratings). The discrepancy
+   for product 42 is `[0,0,0,0,1]`, one extra five-star review. A lead verifies that the
+   review describes another product and unpublishes it with a supporting quote. Never
+   moderate to force a rating match. Recheck all products, the store and all five group
+   buckets. The group changes from `[1,1,0,0,1]` to `[1,1,0,1,0]`.
+4. Apply the active profile in the fixture. The capture callback gets two Shopify ratings,
+   2.5 from two reviews and 2.0 from one. Commerce leaves the jobs open without a
+   writer. Restore the paused profile, verify the exported settings, counts and import
+   history, and check that the next drain makes no additional writes.
+5. Erase the unrelated review. While erasure work is pending, preview and import a stale
+   export with that review and one new entry. Check that the erased row has no product
+   or rating in the preview, only the new row imports, and the group counts still exclude
+   the erased review.
+
+The [transaction test](../test/service/large-migration.test.ts) forces an outbox failure
+in the second two-row slice of a five-row import. Two committed reviews, two references,
+two decisions and eight publication jobs remain. Preview the same file again after
+correcting the failure. Retry merges two reviews and creates three. All 20 publication
+jobs are unique by review and kind. A completed-file replay must fail without side effects.
+
+## Local scale results
+
+On 2026-12-25, revision `cd99acf` passed all three transaction tests and all three
+100,001-review cases in 246.60 seconds on a shared Apple M2 Max with 12 CPU cores,
+64 GiB RAM, Node 24.22.2 and PostgreSQL 18.4. The disposable cluster disables
+`fsync`, `synchronous_commit` and `full_page_writes`. Each source used a fresh database
+in the same cluster, in the displayed order. Each part contained 50,001 rows, with one
+shared ID. The additional 10,000-row overlap merged every row. Each of 100,001 IDs
+matched its product, rating and published text. All 35 product and star buckets matched
+both PostgreSQL rows and the merchant ratings export.
+
+| Source   | Preview A / B, seconds | Import A / B, seconds | Import A / B, rows/s | Import A / B, Node CPU seconds | Merge 10,000, seconds | Ratings export, seconds | Node peak KiB |
+| -------- | ---------------------: | --------------------: | -------------------: | -----------------------------: | --------------------: | ----------------------: | ------------: |
+| Yotpo    |          7.046 / 3.325 |      122.532 / 16.285 |          408 / 3,070 |                  3.829 / 2.996 |                 0.786 |                   0.502 |       358,432 |
+| Judge.me |          1.954 / 2.651 |       17.731 / 14.366 |        2,820 / 3,481 |                  2.654 / 2.810 |                 0.714 |                   0.459 |       399,392 |
+| Okendo   |          2.544 / 4.040 |       26.140 / 14.446 |        1,913 / 3,461 |                  3.632 / 3.229 |                 0.890 |                   0.461 |       399,392 |
+
+Peak memory is cumulative for the Node worker. The CPU and memory measurements exclude
+PostgreSQL. A prior run with Judge.me first also took over 120 seconds for its initial
+import. Investigate this first-load cost separately. Single-run results cannot establish
+a vendor ranking, production capacity or a latency improvement.
+
+The [reference lookup test](../test/service/import-reference-plan.test.ts) runs
+`EXPLAIN (ANALYZE, BUFFERS)` on a 500-ID slice before explicit `ANALYZE`. At 15,000
+existing records, the old lookup visited 2,880,335 shared pages on a miss. Restricting
+the join to matching references and reviews reduced that count to 349. A 500-hit slice
+visited 706 pages. The metric counts repeated buffer accesses, including cache hits.
+The regression bound allows 20 page visits per requested ID plus one per seeded row.
+
+## Release gates still open
+
+Obtain independently counted licensed exports, including Yotpo Q&A and a final
+overlapping window of at least 24 hours. Reconcile edits, deletes, disclosures, variants,
+attributes, media permissions and transfers, suppressions, outstanding offers and
+invitations. Verify storefronts, feed ownership, request delivery and rollback against
+real host configurations under the [pilot runbook](pilot-cutover-runbook.md#5-migrate-live-reviews).
+Keep the previous provider available and pause the switch for any unexplained difference.
