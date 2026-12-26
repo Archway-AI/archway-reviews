@@ -1,5 +1,5 @@
 import { confirmImportPurchases } from "../store/import-evidence.ts";
-import { hasImportDisclosure } from "../domain/csv-vendors.ts";
+import { hasImportDisclosure, importRowConflict } from "../domain/csv-vendors.ts";
 import { detectLanguage } from "../domain/locales.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
@@ -403,9 +403,8 @@ function prepareImportRow(
   | "product_conflict"
   | "score_conflict" {
   const { keyring, resolveProductId } = deps;
-  if (sliceRow.scoreConflict) return "score_conflict";
-  if (sliceRow.productConflict) return "product_conflict";
-  if (sliceRow.variantConflict) return "variant_conflict";
+  const conflict = importRowConflict(sliceRow);
+  if (conflict) return conflict;
   const parsedContent = parseImportedContent(sliceRow);
   const parsedName = parseAuthorDisplayName(sliceRow.authorName);
   const replyBody = sliceRow.replyBody?.trim() || null;
@@ -445,10 +444,33 @@ function prepareImportRow(
   };
 }
 
+type MatchInput = Pick<PreparedRow, "row" | "resolvedProductId" | "keyCandidates">;
+
+// A rejected score cannot supply content, evidence or a new identity. It can
+// still withdraw an exact imported reply by stable reference under the same lock.
+function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): MatchInput | null {
+  const replyBody = row.replyBody?.trim();
+  if (
+    !row.sourceId ||
+    !replyBody ||
+    row.replyIsPublic ||
+    row.productConflict ||
+    row.variantConflict ||
+    !isImportableReply(replyBody)
+  )
+    return null;
+  const resolvedProductId =
+    row.subjectKind === "product"
+      ? deps.resolveProductId({ productId: row.productId, handle: row.productHandle, sku: row.sku })
+      : null;
+  if (row.subjectKind === "product" && !resolvedProductId) return null;
+  return { row: { ...row, replyBody }, resolvedProductId, keyCandidates: [] };
+}
+
 async function loadImportMatches(
   db: pg.PoolClient,
   tenantId: string,
-  live: readonly PreparedRow[],
+  live: readonly MatchInput[],
   existingByRef = new Map<string, MatchedReview>(),
   existingByKey = new Map<string, MatchedReview>(),
 ) {
@@ -542,7 +564,7 @@ function awaitingScrub(
   );
 }
 
-function mappingConflict(item: PreparedRow, match: MatchedReview) {
+function mappingConflict(item: MatchInput, match: MatchedReview) {
   // Match the same narrowly scoped legacy aliases as the import-key lookup.
   // Keep the existing product assignment so erasure still follows that record.
   if (
@@ -656,6 +678,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
     async function processSlice(slice: readonly NormalizedImportRow[]): Promise<void> {
       const prepared: PreparedRow[] = [];
+      const vetoes: MatchInput[] = [];
       const candidateKeySet = new Set<string>();
       const refMap = new Map<string, { source: string; sourceId: string }>();
 
@@ -674,6 +697,16 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
         if (typeof result === "string") {
+          if (result === "score_conflict" && existingRefMode !== "noop") {
+            const veto = privateReplyVeto(deps, sliceRow);
+            if (veto && sliceRow.sourceId) {
+              vetoes.push(veto);
+              refMap.set(`${sliceRow.source}\0${sliceRow.sourceId}`, {
+                source: sliceRow.source,
+                sourceId: sliceRow.sourceId,
+              });
+            }
+          }
           unmappedCount++;
           if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
             unmapped.push({ rowIndex: i, reason: result });
@@ -688,7 +721,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         prepared.push(result);
       }
 
-      if (prepared.length === 0) return;
+      if (prepared.length === 0 && !vetoes.length) return;
 
       const tombstoneProbe = { importKeys: [...candidateKeySet], refs: [...refMap.values()] };
       function dropTombstoned(rows: readonly PreparedRow[], hits: BatchTombstoneHits) {
@@ -724,7 +757,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             })
           : prepared;
 
-      if (probed.length === 0) return;
+      if (probed.length === 0 && !vetoes.length) return;
 
       if (verifyOrderMatch) {
         // Share identical lookups only within this tenant and bounded slice.
@@ -768,10 +801,18 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         ]);
 
         await lockImportTombstones(db, tenantId);
-        const live = dropTombstoned(probed, await batchTombstoneHits(db, tenantId, tombstoneProbe));
-        if (live.length === 0) return;
+        const hits = await batchTombstoneHits(db, tenantId, tombstoneProbe);
+        const live = dropTombstoned(probed, hits);
+        const activeVetoes = vetoes.filter(
+          ({ row }) => !hits.refs.has(`${row.source}\0${row.sourceId}`),
+        );
+        if (live.length === 0 && !activeVetoes.length) return;
 
-        const { existingByRef, existingByKey } = await loadImportMatches(db, tenantId, live);
+        const { existingByRef, existingByKey } = await loadImportMatches(
+          db,
+          tenantId,
+          activeVetoes.length ? [...live, ...activeVetoes] : live,
+        );
         const newPlans: NewRowPlan[] = [];
         const merges: { readonly prep: PreparedRow; matched: MatchedReview }[] = [];
 
@@ -835,17 +876,27 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         // Tombstoned rows and conflicting product mappings must not update names.
         await saveProductNames(db, tenantId, newestProductNames(names));
+        // Resolve after planning so a veto can precede or follow the matching source row.
+        const replyMatches: { prep: MatchInput; matched: MatchedReview }[] = activeVetoes.length
+          ? [...merges]
+          : merges;
+        for (const prep of activeVetoes) {
+          const match = existingByRef.get(`${prep.row.source}\0${prep.row.sourceId}`);
+          if (match && match.state !== "erased" && !mappingConflict(prep, match)) {
+            replyMatches.push({ prep, matched: match });
+          }
+        }
         // Before the store's rating count, in the order in which a decision locks the two.
-        if (merges.length > 0) {
+        if (replyMatches.length > 0) {
           const locked = await db.query<{ id: string; state: string }>(
             `select id, state::text from review where tenant_id = $1 and id = any($2::uuid[])
              order by id for update`,
-            [tenantId, merges.map(({ matched }) => matched.id)],
+            [tenantId, replyMatches.map(({ matched }) => matched.id)],
           );
           // A concurrent decision may have committed while we waited for the row lock.
           // In-slice creations have no stored row yet and retain their planned state.
           const states = new Map(locked.rows.map((r) => [r.id, r.state]));
-          for (const merge of merges) {
+          for (const merge of replyMatches) {
             const state = states.get(merge.matched.id);
             // Fail the slice if erasure began after matching and won the lock.
             if (state === "erased")
@@ -1168,7 +1219,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
 
-        if (merges.length > 0) {
+        if (replyMatches.length > 0) {
           const mergeRefs: { reviewId: string; source: string; sourceId: string }[] = [];
           const mergeRefSeen = new Set<string>();
           const mergeHoldBacks = new Map<string, HeldBackAs>();
@@ -1248,7 +1299,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             for (const {
               prep: { row },
               matched,
-            } of merges) {
+            } of replyMatches) {
               if (row.replyBody && row.sourceId && !row.replyIsPublic) {
                 const bodies = privateBodies.get(matched.id) ?? new Set<string>();
                 bodies.add(row.replyBody);
