@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import {
   explicitImportStatus,
+  importMapping,
   replyPermission,
   normalizeYotpoRecord,
   normalizeJudgemeRecord,
@@ -176,8 +177,9 @@ async function* readRows(file: Bytes, expected: Snapshot) {
     if (reply && replyPermission(vendor, record) === "unconfirmed") issues.push("replyPermission");
     if (uncertainVisibility(vendor, record) || normalized?.visibilityUnconfirmed)
       issues.push("visibility");
-    if (normalized?.productConflict) issues.push("product");
-    if (normalized?.variantConflict) issues.push("variant");
+    const mapping = normalized ?? importMapping(`import_${vendor}`, record);
+    if (mapping.productConflict) issues.push("product");
+    if (mapping.variantConflict) issues.push("variant");
     const unresolved = issues.length > 0;
     if (deletionLabel) issues.push("deletionLabel");
     // Manual-review flags are independent of the status the CSV normalizer projects.

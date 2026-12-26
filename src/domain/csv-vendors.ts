@@ -271,6 +271,33 @@ export function hasImportDisclosure(record: Readonly<Record<string, string>>): b
   );
 }
 
+/** Scoreless removal rows can still carry contradictory catalog identifiers. */
+export function importMapping(
+  source: ImportSource,
+  record: Readonly<Record<string, string>>,
+  subjectKind?: NormalizedImportRow["subjectKind"],
+) {
+  const productConflict =
+    (source === "import_yotpo" &&
+      /^product[ _]review$/i.test(record.review_type ?? "") &&
+      subjectKind === "store") ||
+    (source === "import_okendo" &&
+      !!record.productid &&
+      !!record.product_id &&
+      okendoProductId(record.productid) !== okendoProductId(record.product_id));
+  const variants = [
+    ...new Set(
+      [record.variantid, record.variant_id, record.product_variant_id, record.productvariantid]
+        .filter((value): value is string => !!value)
+        .map((value) => (source === "import_okendo" ? okendoProductId(value) : value)),
+    ),
+  ];
+  const variant = variants[0];
+  const variantConflict =
+    !!variant && (variants.length !== 1 || !isSafeKey(variant) || subjectKind === "store");
+  return { productConflict, variant, variantConflict };
+}
+
 function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
   return (record) => {
     const row = normalize(record);
@@ -314,24 +341,11 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
     const visibilityUnconfirmed =
       (!status && !hasPublishedFlag) ||
       (row.sourceStatus === "pending" && !EXPLICIT_PENDING.test(status ?? ""));
-    const productConflict =
-      (row.source === "import_yotpo" &&
-        /^product[ _]review$/i.test(record.review_type ?? "") &&
-        row.subjectKind === "store") ||
-      (row.source === "import_okendo" &&
-        !!record.productid &&
-        !!record.product_id &&
-        okendoProductId(record.productid) !== okendoProductId(record.product_id));
-    const variants = [
-      ...new Set(
-        [record.variantid, record.variant_id, record.product_variant_id, record.productvariantid]
-          .filter((value): value is string => !!value)
-          .map((value) => (row.source === "import_okendo" ? okendoProductId(value) : value)),
-      ),
-    ];
-    const variant = variants[0];
-    const variantConflict =
-      !!variant && (variants.length !== 1 || !isSafeKey(variant) || row.subjectKind !== "product");
+    const { productConflict, variant, variantConflict } = importMapping(
+      row.source,
+      record,
+      row.subjectKind,
+    );
     return {
       ...row,
       ...(ratingOnly ? { ratingOnly: true } : {}),
