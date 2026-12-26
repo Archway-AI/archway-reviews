@@ -231,7 +231,6 @@ const FORM_SCRIPT = `(function () {
   var count = byId("body-count");
   var displayName = byId("display-name");
   var status = byId("status");
-  var submitBtn = byId("submit-btn");
   var fileInput = byId("media-input");
   var drop = byId("drop");
   var mediaList = byId("media-list");
@@ -259,7 +258,9 @@ const FORM_SCRIPT = `(function () {
     return text;
   }
   var picked = [];
-  var reviewed = {};
+  var reviewed = Object.create(null);
+  var drafts = new Map();
+  var currentProduct = selectedProduct();
   var busy = false;
   products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
 
@@ -296,6 +297,7 @@ const FORM_SCRIPT = `(function () {
     return picked.filter(function (m) { return m.kind === kind; }).length;
   }
   function addFiles(list) {
+    if (busy) return;
     var problems = [];
     function note(text) { if (problems.indexOf(text) < 0) problems.push(text); }
     each(list, function (file) {
@@ -331,6 +333,7 @@ const FORM_SCRIPT = `(function () {
       remove.textContent = "\\u00d7";
       remove.setAttribute("aria-label", fmt(msg.removeFile, { name: m.file.name }));
       remove.addEventListener("click", function () {
+        if (busy) return;
         URL.revokeObjectURL(m.url);
         picked.splice(i, 1);
         renderMedia();
@@ -386,7 +389,16 @@ const FORM_SCRIPT = `(function () {
       limitChoices(q);
     });
   });
-  products.forEach(function (p) { p.addEventListener("change", showQuestions); });
+  products.forEach(function (p) {
+    p.addEventListener("change", function () {
+      if (!p.checked || p === currentProduct) return;
+      drafts.set(currentProduct, {
+        rating: rating(), headline: headline.value, body: body.value, displayName: displayName.value,
+        answers: form.querySelectorAll(".cq input:checked"), media: picked
+      });
+      restoreProduct(p);
+    });
+  });
   function answerOf(q) {
     var picked = [];
     each(inputsOf(q), function (i) { if (i.checked) picked.push(i.value); });
@@ -423,11 +435,26 @@ const FORM_SCRIPT = `(function () {
     return first;
   }
   function focusQuestion(q) { var i = inputsOf(q)[0]; if (i) i.focus(); }
-  function resetQuestions() {
+  function restoreProduct(product) {
+    var draft = drafts.get(product);
+    drafts.delete(product);
+    currentProduct = product;
+    each(ratings, function (r) { r.checked = !!draft && draft.rating === Number(r.value); });
+    showStars(rating());
+    headline.value = draft ? draft.headline : "";
+    body.value = draft ? draft.body : "";
+    displayName.value = draft ? draft.displayName : "";
+    updateCount();
+    picked = draft ? draft.media : [];
+    renderMedia();
+    mediaError.hidden = true;
+    say("");
     questions.forEach(function (q) {
-      each(inputsOf(q), function (i) { i.checked = false; i.disabled = false; });
+      each(inputsOf(q), function (i) { i.checked = false; });
       setAnswerError(q, "");
     });
+    if (draft) each(draft.answers, function (i) { i.checked = true; });
+    questions.forEach(limitChoices);
     showQuestions();
   }
   function nextUnreviewed(from) {
@@ -463,7 +490,7 @@ const FORM_SCRIPT = `(function () {
       xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
       xhr.upload.onprogress = function (e) { if (e.lengthComputable) bar.value = e.loaded / e.total; };
       xhr.onload = function () { resolve(xhr.status); };
-      xhr.onerror = function () { resolve(0); };
+      xhr.onerror = xhr.onabort = function () { resolve(0); };
       xhr.send(file);
     });
   }
@@ -509,6 +536,12 @@ const FORM_SCRIPT = `(function () {
     });
   }
 
+  function setBusy(value) {
+    busy = value;
+    each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = value; });
+    headline.readOnly = body.readOnly = displayName.readOnly = value;
+    fileInput.disabled = nextBtn.disabled = value;
+  }
   form.addEventListener("submit", function (e) {
     e.preventDefault();
     if (cfg.preview === "1" || busy) return;
@@ -521,8 +554,7 @@ const FORM_SCRIPT = `(function () {
     if (collected.missing) { say(msg.answerSummary, "error"); focusQuestion(collected.missing); return; }
     var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value, customAnswers: collected.answers };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
-    busy = true;
-    submitBtn.disabled = true;
+    setBusy(true);
     say(msg.sending);
     fetch(cfg.submitUrl, {
       method: "POST",
@@ -532,6 +564,7 @@ const FORM_SCRIPT = `(function () {
     }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (data.error === "invalid_custom_answers") {
+          setBusy(false);
           var first = showAnswerIssues(data.issues);
           say(msg.answerSummary, "error");
           if (first) focusQuestion(first);
@@ -548,9 +581,8 @@ const FORM_SCRIPT = `(function () {
       });
     }, function () {
       say(SUBMIT_ERRORS[0], "error");
-    }).then(function () {
-      busy = false;
-      submitBtn.disabled = false;
+    }).finally(function () {
+      setBusy(false);
     });
   });
 
@@ -558,15 +590,8 @@ const FORM_SCRIPT = `(function () {
     var next = nextUnreviewed(selectedProduct());
     if (!next) return;
     next.checked = true;
-    resetQuestions();
-    each(ratings, function (r) { r.checked = false; });
-    showStars(0);
-    headline.value = "";
-    body.value = "";
-    updateCount();
-    mediaError.hidden = true;
+    restoreProduct(next);
     uploads.hidden = true;
-    say("");
     doneView.hidden = true;
     formView.hidden = false;
     window.scrollTo(0, 0);
@@ -698,10 +723,8 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
     ? view.accentColor
     : DEFAULT_EMAIL_TEMPLATE.accentColor;
   const style = `:root{--accent:${accent};--accent-ink:${contrastText(accent)}}${FORM_STYLE}`;
-  // One card per product: a review belongs to an order and a product, not a line item.
-  const items = view.items.filter(
-    (item, i, all) => all.findIndex((o) => o.productId === item.productId) === i,
-  );
+  // The collection service already selects one eligible line per product.
+  const items = view.items;
   const selected = pickProductId(items, query.get("productId"));
   const rating = pickRating(query.get("rating"));
   const storeName = view.storeName?.trim() || null;

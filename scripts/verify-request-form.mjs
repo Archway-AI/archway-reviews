@@ -1,0 +1,214 @@
+// Real hosted handler, synthetic service and loopback HTTP. Requires Node 24 and agent-browser.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
+import { createCollectionHandler } from "../src/api/collection.ts";
+
+const submissions = [];
+const uploads = [];
+let gate;
+let failNextSubmit = false;
+const handler = createCollectionHandler({
+  collection: {
+    async loadFormByToken() {
+      return {
+        orderId: "sample",
+        storeName: "Fieldwork Goods",
+        accentColor: "#0F766E",
+        logoUrl: null,
+        incentiveDisclosure: null,
+        incentiveRequiresMedia: false,
+        allowVideo: false,
+        items: ["Stoneware mug", "Copper kettle"].map((title, i) => ({
+          productId: "p" + i,
+          lineItemId: "l" + i,
+          title,
+          imageUrl: null,
+          alreadyReviewed: false,
+        })),
+        questions: [
+          {
+            attributeKey: "size",
+            label: "How was the size?",
+            helpText: null,
+            required: false,
+            sortOrder: 0,
+            kind: "multi_choice",
+            options: ["Small", "Large"],
+            maxSelections: 1,
+            forProductIds: ["p0", "p1"],
+          },
+        ],
+      };
+    },
+    async submitByToken(_token, input) {
+      if (failNextSubmit) {
+        failNextSubmit = false;
+        throw new Error("Synthetic service interruption");
+      }
+      const reviewId = randomUUID();
+      submissions.push({ input, reviewId });
+      await gate?.promise;
+      return { reviewId, created: true, revision: 1 };
+    },
+    async preflightMediaUpload() {
+      return { tenantId: "sample" };
+    },
+    async uploadMediaByToken(_token, reviewId, bytes) {
+      uploads.push({ reviewId, bytes: bytes.length });
+      return { id: randomUUID() };
+    },
+  },
+});
+
+const server = createServer(async (req, res) => {
+  const response = await handler(
+    new Request(new URL(req.url, origin), {
+      method: req.method,
+      headers: req.headers,
+      ...(req.method === "POST" ? { body: req, duplex: "half" } : {}),
+    }),
+  );
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const origin = "http://127.0.0.1:" + server.address().port;
+const url = origin + "/v1/collect/sample";
+
+async function verify(width, scheme) {
+  const session = "reviews-form-" + randomUUID();
+  gate = Promise.withResolvers();
+  const browser = async (...args) => {
+    const { stdout } = await promisify(execFile)(
+      "agent-browser",
+      ["--session", session, "--json", ...args],
+      { timeout: 30000 },
+    );
+    const result = JSON.parse(stdout);
+    assert.equal(result.success, true, result.error);
+    return result.data.result;
+  };
+  const inspect = (expr) => browser("eval", expr);
+  const state = () =>
+    inspect(`({
+    product: document.querySelector('[name=productId]:checked').value,
+    rating: document.querySelector('[name=rating]:checked')?.value || "",
+    title: document.querySelector('#headline').value,
+    text: document.querySelector('#body').value,
+    author: document.querySelector('#display-name').value,
+    photos: document.querySelectorAll('#media-list img').length,
+    answer: document.querySelector('.cq input:checked')?.value || "",
+    disabled: document.querySelectorAll('.cq input:disabled').length,
+  })`);
+  try {
+    await browser("--allowed-domains", "127.0.0.1", "--color-scheme", scheme, "open", url);
+    await browser("set", "viewport", String(width), "844");
+    assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
+    assert.equal(await inspect(`matchMedia('(prefers-color-scheme: ${scheme})').matches`), true);
+    await browser("click", "label[for=rating-2]");
+    await browser("fill", "#headline", "Narrow handle");
+    await browser("fill", "#body", "The mug handle feels small.");
+    await browser("fill", "#display-name", "Pat");
+    await browser("click", ".cq input[value=Small]");
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    await inspect(`(() => {
+      const data = new DataTransfer();
+      const bytes = Uint8Array.from(atob("${png}"), c => c.charCodeAt(0));
+      data.items.add(new File([bytes], "mug.png", {type:"image/png"}));
+      const input = document.querySelector('#media-input');
+      input.files = data.files;
+      input.dispatchEvent(new Event('change'));
+      document.querySelector('[name=productId]:checked').focus();
+    })()`);
+    const mug = await state();
+    assert.equal(mug.photos, 1);
+    assert.equal(mug.disabled, 1);
+    await browser("press", "ArrowRight");
+    assert.deepEqual(await state(), {
+      product: "p1",
+      rating: "",
+      title: "",
+      text: "",
+      author: "",
+      photos: 0,
+      answer: "",
+      disabled: 0,
+    });
+    await browser("click", "label[for=rating-5]");
+    await browser("fill", "#body", "The kettle heats quickly.");
+    await browser("click", ".cq input[value=Large]");
+    const kettle = await state();
+    await inspect("document.querySelector('[name=productId]:checked').focus()");
+    await browser("press", "ArrowLeft");
+    assert.deepEqual(await state(), mug);
+    await browser("press", "ArrowRight");
+    assert.deepEqual(await state(), kettle);
+    await browser("click", "#submit-btn");
+    await inspect("document.querySelector('[name=productId][value=p0]').click()");
+    assert.deepEqual(await state(), { ...kettle, disabled: 2 });
+    gate.resolve();
+    await browser("wait", "#next-btn:not([hidden]):enabled");
+    await browser("click", "#next-btn");
+    assert.deepEqual(await state(), mug);
+    assert.equal(await inspect("document.activeElement.value"), "p0");
+    failNextSubmit = true;
+    await browser("click", "#submit-btn");
+    await browser("wait", "#status[data-tone=error]");
+    assert.deepEqual(await state(), mug);
+    assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), false);
+    await browser("click", "#submit-btn");
+    await browser("wait", "#uploads [data-tone=ok]");
+    assert.equal(await inspect("document.querySelector('#all-done').hidden"), false);
+    assert.deepEqual(
+      submissions.slice(-2).map(({ input }) => input),
+      [
+        {
+          productId: "p1",
+          rating: 5,
+          body: kettle.text,
+          title: null,
+          customAnswers: { size: ["Large"] },
+        },
+        {
+          productId: "p0",
+          rating: 2,
+          body: mug.text,
+          title: mug.title,
+          authorDisplayName: "Pat",
+          customAnswers: { size: ["Small"] },
+        },
+      ],
+    );
+    assert.deepEqual(uploads.at(-1), {
+      reviewId: submissions.at(-1).reviewId,
+      bytes: Buffer.from(png, "base64").length,
+    });
+    console.info(
+      JSON.stringify({ width, scheme, submissions: submissions.length, uploads: uploads.length }),
+    );
+  } finally {
+    gate.resolve();
+    await browser("close");
+  }
+}
+
+try {
+  if (process.argv.includes("--serve")) {
+    console.info(url);
+    await once(process.stdin, "data");
+    process.stdin.pause();
+  } else {
+    await verify(390, "light");
+    await verify(1440, "dark");
+    assert.equal(submissions.length, 4);
+    assert.equal(uploads.length, 2);
+  }
+} finally {
+  server.close();
+}
