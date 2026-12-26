@@ -151,6 +151,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           tenantId: tenant.id,
           orderId: "9501",
           requestId: "00000000-0000-4000-8000-000000009501",
+          boundIdentity: { customerId: "777", emailHmac: null },
         },
         Math.floor(w.clock.now().getTime() / 1000),
       );

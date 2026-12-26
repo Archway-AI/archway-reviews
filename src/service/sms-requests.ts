@@ -93,6 +93,8 @@ interface Sendable {
   readonly settings: SmsRequestSettings;
   readonly policy: RequestPolicyConfig;
   readonly firstRequestId: string;
+  readonly orderCustomerId: string | null;
+  readonly orderEmailHmac: string | null;
 }
 
 export interface SmsRequestWorkflowDeps {
@@ -219,7 +221,16 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
         : { action: "exit", reason: "quiet_hours" };
     }
-    return { action: "send", phone, hmac, settings, policy, firstRequestId: firstRequest.id };
+    return {
+      action: "send",
+      phone,
+      hmac,
+      settings,
+      policy,
+      firstRequestId: firstRequest.id,
+      orderCustomerId: order.customerId,
+      orderEmailHmac: order.emailHmac,
+    };
   }
 
   async function evaluate(tenantId: string, orderId: string, step: SmsStep): Promise<Verdict> {
@@ -259,7 +270,15 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
 
     const token = mintCollectionLinkToken(
       keyring,
-      { tenantId, requestId: claimed.firstRequestId, orderId },
+      {
+        tenantId,
+        requestId: claimed.firstRequestId,
+        orderId,
+        boundIdentity: {
+          customerId: claimed.orderCustomerId,
+          emailHmac: claimed.orderEmailHmac,
+        },
+      },
       Math.floor(now.getTime() / 1000),
     );
     const body = renderSmsRequestText({

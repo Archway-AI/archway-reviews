@@ -139,7 +139,12 @@ describe("custom questions over HTTP and MCP", () => {
     );
     return mintCollectionLinkToken(
       keyring,
-      { tenantId, requestId: `req-${orderId}`, orderId },
+      {
+        tenantId,
+        requestId: `req-${orderId}`,
+        orderId,
+        boundIdentity: { customerId: "cust-1", emailHmac: null },
+      },
       Math.floor(now.getTime() / 1000),
     );
   }

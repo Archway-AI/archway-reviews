@@ -26,7 +26,7 @@ import {
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
-import { readRequestOrder } from "../store/requests.ts";
+import { readAuthorizedOrderForToken } from "../store/requests.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 
 export type CustomQuestionService = ReturnType<typeof createCustomQuestionService>;
@@ -183,17 +183,15 @@ export function createCustomQuestionService({
       reviewId: string,
       answers: unknown,
     ): Promise<{ readonly reviewId: string; readonly attributes: ReviewAttribute[] }> {
-      const { tenantId, orderId } = verifyToken(token);
+      const claims = verifyToken(token);
+      const { tenantId, orderId } = claims;
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
       if (!isRecord(answers)) throw new ReviewError("invalid_command", { field: "answers" });
       return withTenantTransaction(pool, tenantId, async (db) => {
         // An uninstalled or redacting tenant takes no new buyer data; the link alone is not enough.
         if ((await lockTenantLifecycle(db, tenantId)) !== "active")
           throw new ReviewError("not_found");
-        const order = await readRequestOrder(db, tenantId, orderId);
-        if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
-          throw new ReviewError("not_found");
-        }
+        await readAuthorizedOrderForToken(db, claims, "share");
         const review = await store.lockOrderReview(db, tenantId, reviewId, orderId);
         if (!review) throw new ReviewError("not_found");
         const questions = await store.listCustomQuestions(db, tenantId);

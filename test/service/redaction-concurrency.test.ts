@@ -112,10 +112,15 @@ describe("redaction and signed-link submits under concurrency", () => {
   });
   afterAll(() => w.close());
 
-  function linkFor(tenantId: string, orderId: string): string {
+  function linkFor(tenantId: string, orderId: string, customerId = `cust-${orderId}`): string {
     return mintCollectionLinkToken(
       keyring,
-      { tenantId, requestId: randomUUID(), orderId },
+      {
+        tenantId,
+        requestId: randomUUID(),
+        orderId,
+        boundIdentity: { customerId, emailHmac: null },
+      },
       Math.floor(w.clock.now().getTime() / 1000),
     );
   }
@@ -125,8 +130,9 @@ describe("redaction and signed-link submits under concurrency", () => {
     orderId: string,
     overrides: Partial<OrderCreatedInput> = {},
   ): Promise<string> {
-    await requests.recordOrderCreated(tenantId, orderInput(orderId, overrides));
-    return linkFor(tenantId, orderId);
+    const input = orderInput(orderId, overrides);
+    await requests.recordOrderCreated(tenantId, input);
+    return linkFor(tenantId, orderId, input.customerId ?? `cust-${orderId}`);
   }
 
   const liveOrderReviews = (tenantId: string, orderId: string) =>

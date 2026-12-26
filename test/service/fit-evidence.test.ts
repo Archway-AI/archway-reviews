@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createAdminQaAndAiHandler,createPublicQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
+import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { compareFit, fitExcerpts, fitWindow, FIT_PERIOD } from "../../src/domain/fit-evidence.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
@@ -66,11 +66,19 @@ describe("Width evidence", () => {
             "/products/boots/fit-evidence?variantId=blue",
         ),
       );
-      const admin=createAdminQaAndAiHandler({qaAndAi:qa,authenticate:async()=>({tenantId:tenant.id,actor:lead})});
-    const adminResponse=await admin(new Request("http://localhost/v1/admin/ai/products/boots/fit-evidence?variantId=blue"));
-    expect(adminResponse.status).toBe(200);
-    expect(await adminResponse.json()).toMatchObject({status:"mixed",current:{sampled:3}});
-    expect(response.headers.get("cache-control")).toBe("no-store");
+      const admin = createAdminQaAndAiHandler({
+        qaAndAi: qa,
+        authenticate: async () => ({ tenantId: tenant.id, actor: lead }),
+      });
+      const adminResponse = await admin(
+        new Request("http://localhost/v1/admin/ai/products/boots/fit-evidence?variantId=blue"),
+      );
+      expect(adminResponse.status).toBe(200);
+      expect(await adminResponse.json()).toMatchObject({
+        status: "mixed",
+        current: { sampled: 3 },
+      });
+      expect(response.headers.get("cache-control")).toBe("no-store");
       const result = await response.json();
       expect(result).toMatchObject({
         status: "mixed",

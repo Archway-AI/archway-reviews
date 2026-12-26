@@ -80,7 +80,12 @@ describe("token-gated collection on an inactive shop", () => {
     const token = (requestId = randomUUID()) =>
       mintCollectionLinkToken(
         keyring,
-        { tenantId: id, requestId, orderId: "ord-1" },
+        {
+          tenantId: id,
+          requestId,
+          orderId: "ord-1",
+          boundIdentity: { customerId: "cust-1", emailHmac: null },
+        },
         Math.floor(w.clock.now().getTime() / 1000),
       );
     const { reviewId } = await collection.submitByToken(token(), SUBMIT);

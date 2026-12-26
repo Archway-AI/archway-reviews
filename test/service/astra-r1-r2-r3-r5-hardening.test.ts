@@ -45,6 +45,7 @@ import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
@@ -1376,16 +1377,9 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         enrolled.map((r) => r.id),
       );
 
-      // Order starts with email C, then a paid-order update switches order address to email A.
-      await requests.recordOrderCreated(tenantId!, {
-        orderId: "ord-link-1",
-        customerId,
-        email: emailC,
-        displayName: "Buyer C",
-        hasMarketingConsent: true,
-        isTestOrder: false,
-        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
-      });
+      // Order is created with email A; later, a collection-link review on `ord-link-1` arrives
+      // with an unrelated email C (no authorCustomerId), so email C is matched solely via orderId
+      // inside `eraseReviewsForOrders`.
       await requests.recordOrderCreated(tenantId!, {
         orderId: "ord-link-1",
         customerId,
@@ -9228,6 +9222,1714 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         );
       },
     );
+
+    it.each([
+      "guestA_idOnlyB_withEmail_k1Active",
+      "guestA_idOnlyB_withEmail_k1Retired",
+      "guestA_idOnlyB_omitEmail_k1Active",
+      "guestA_idOnlyB_omitEmail_k1Retired",
+      "idOnlyA_emailOnlyB_withEmail_k1Active",
+      "idOnlyA_emailOnlyB_withEmail_k1Retired",
+      "idOnlyA_emailOnlyB_omitEmail_k1Active",
+      "idOnlyA_emailOnlyB_omitEmail_k1Retired",
+    ] as const)(
+      "FINAL16-P1-01 (%s): disjoint partial replay BEFORE any deletion job or suppression exists never fuses customer_id and email_hmac across unrelated customers and leaves unrelated customer records intact on subsequent deletion (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final16-${modeSlug.slice(0, 32)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const key1Bytes = new Uint8Array(32).fill(103);
+        const key2Bytes = new Uint8Array(32).fill(104);
+        const keyringK1K2 = derivedKeyring({ k1: key1Bytes, k2: key2Bytes }, "k2");
+        const keyringK2Only = derivedKeyring({ k2: key2Bytes }, "k2");
+
+        const isGuestA = mode.startsWith("guestA_");
+        const withEmail = mode.includes("_withEmail_");
+        const isK1Retired = mode.endsWith("_k1Retired");
+
+        const customerAId = "87111";
+        const customerBId = "87112";
+        const emailA = `f16-a-${modeSlug}@example.com`;
+        const emailB = `f16-b-${modeSlug}@example.com`;
+        const hashAK1 = emailHmac(keyringK1K2, tenantId!, emailA, "k1").hmac;
+        const hashAK2 = emailHmac(keyringK1K2, tenantId!, emailA, "k2").hmac;
+        const hashBK1 = emailHmac(keyringK1K2, tenantId!, emailB, "k1").hmac;
+        const hashBK2 = emailHmac(keyringK1K2, tenantId!, emailB, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const setupSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed independent reviews and sampling recipients for both A and B.
+        const { reviewId: reviewAId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA },
+          content: { title: "A review", body: "Independent A review.", rating: 5 },
+        });
+        const { reviewId: reviewBId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer B", email: emailB },
+          content: { title: "B review", body: "Independent B review.", rating: 5 },
+        });
+        const camp = await setupSampling.transition(
+          tenantId!,
+          (
+            await setupSampling.createCampaign(tenantId!, {
+              name: `FINAL16-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await setupSampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA, productId: "prod-r1" },
+          { email: emailB, productId: "prod-r1" },
+        ]);
+
+        // 2. Create `oa` with either Guest A `{null, emailA}` or ID-only A `{customerAId, null}`.
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isGuestA ? { email: emailA } : { customerId: customerAId }),
+          displayName: "Customer A",
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 3. Confirm ZERO open deletion jobs and ZERO suppressions exist before replay!
+        const preCheck = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const jobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          const supps = await db.query<{ n: number }>(
+            `select count(*)::int as n from suppression where tenant_id = $1`,
+            [tenantId],
+          );
+          return { jobs: jobs.rows[0]!.n, supps: supps.rows[0]!.n };
+        });
+        expect(preCheck).toEqual({ jobs: 0, supps: 0 });
+
+        // 4. Replay disjoint partial B onto `oa` (NO open job, NO suppression yet!).
+        const activeKeyring = isK1Retired ? keyringK2Only : keyringK1K2;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isGuestA ? { customerId: customerBId } : { email: emailB }),
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 5. Confirm `oa` was NOT fused, kept its original identity & consent, and was NOT revoked!
+        const afterReplay = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{
+            customerId: string | null;
+            emailHmac: string | null;
+            retained: string[];
+            consent: boolean;
+            revokedAt: Date | null;
+          }>(
+            `select customer_id as "customerId", email_hmac as "emailHmac",
+               retained_email_hmacs as retained, has_marketing_consent as consent,
+               revoked_at as "revokedAt"
+             from review_request_order where tenant_id = $1 and order_id = 'oa'`,
+            [tenantId],
+          ),
+        );
+        expect(afterReplay.rows[0]?.revokedAt).toBeNull();
+        expect(afterReplay.rows[0]?.consent).toBe(false);
+        if (isGuestA) {
+          expect(afterReplay.rows[0]?.customerId).toBeNull();
+          expect(afterReplay.rows[0]?.emailHmac).toBe(hashAK2);
+          expect(afterReplay.rows[0]?.retained).toContain(hashAK1);
+          expect(afterReplay.rows[0]?.retained).toContain(hashAK2);
+        } else {
+          expect(afterReplay.rows[0]?.customerId).toBe(customerAId);
+          expect(afterReplay.rows[0]?.emailHmac).toBeNull();
+          expect(afterReplay.rows[0]?.retained).toEqual([]);
+        }
+
+        // 6. Execute subsequent deletion (of B when guestA, or of A when idOnlyA) WITHOUT listing `oa`.
+        const activeCro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const activeQa = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          sender: activeRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          requests: activeRequests,
+          cro: activeCro,
+          qaAndAi: activeQa,
+          sampling: activeSampling,
+        });
+
+        const targetCustomerId = isGuestA ? customerBId : customerAId;
+        const targetEmail = isGuestA ? emailB : emailA;
+        const victimReviewId = isGuestA ? reviewAId : reviewBId;
+        const victimHashes = isGuestA ? [hashAK1, hashAK2] : [hashBK1, hashBK2];
+        const victimK2Hash = isGuestA ? hashAK2 : hashBK2;
+
+        const redactRes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${targetCustomerId}`,
+              ...(withEmail ? { email: targetEmail } : {}),
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactRes.status).toBe(200);
+
+        // 7. Unrelated customer's review, sampling row, and suppression status are 100% preserved!
+        const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const victimRev = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, victimReviewId],
+          );
+          const victimRec = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2 and email_hmac = $3`,
+            [tenantId, camp.id, victimK2Hash],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            victimRev: victimRev.rows[0],
+            victimRec: victimRec.rows[0]!.n,
+            suppressions: suppressions.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(verified.openJobs).toBe(0);
+        expect(verified.victimRev?.state).not.toBe("erased");
+        expect(verified.victimRev?.scrubbedAt).toBeNull();
+        expect(verified.victimRev?.emailHmac).toBe(victimK2Hash);
+        expect(verified.victimRec).toBe(1);
+        for (const h of victimHashes) {
+          expect(verified.suppressions).not.toContain(h);
+        }
+      },
+    );
+
+    it("FINAL16-P1-01 (half-conflict atomic replace & legitimate positively-linked upgrades): non-preserved explicit conflicts atomically replace all identity columns with zero COALESCE fusion, while same-email guest->customer and same-customer email-fill upgrades keep working (reviews_app)", async () => {
+      const shopDomain = `final16-half-conflict-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+
+      const emailA = "f16-half-a@example.com";
+      const emailB = "f16-half-b@example.com";
+      const hashA = emailHmac(keyring, tenantId!, emailA).hmac;
+      const hashB = emailHmac(keyring, tenantId!, emailB).hmac;
+
+      // 1. Half-conflict 1: {customerId: 'cA', email: A} replaced by {customerId: undefined, email: B}
+      // MUST NOT fuse customer_id = 'cA' with email_hmac = hashB!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-1",
+        customerId: "cA",
+        email: emailA,
+        displayName: "Name A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-1",
+        email: emailB,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const half1 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{
+          customerId: string | null;
+          emailHmac: string | null;
+          retained: string[];
+          displayName: string | null;
+        }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             retained_email_hmacs as retained, author_display_name as "displayName"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-half-1'`,
+          [tenantId],
+        ),
+      );
+      expect(half1.rows[0]).toEqual({
+        customerId: null,
+        emailHmac: hashB,
+        retained: [hashB],
+        displayName: null,
+      });
+
+      // 2. Half-conflict 2: {customerId: 'cA', email: A} replaced by {customerId: 'cB', email: undefined}
+      // MUST NOT fuse customer_id = 'cB' with email_hmac = hashA!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-2",
+        customerId: "cA",
+        email: emailA,
+        displayName: "Name A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-2",
+        customerId: "cB",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const half2 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{
+          customerId: string | null;
+          emailHmac: string | null;
+          retained: string[];
+          enc: string | null;
+          displayName: string | null;
+        }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             retained_email_hmacs as retained, recipient_email_enc as enc,
+             author_display_name as "displayName"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-half-2'`,
+          [tenantId],
+        ),
+      );
+      expect(half2.rows[0]).toEqual({
+        customerId: "cB",
+        emailHmac: null,
+        retained: [],
+        enc: null,
+        displayName: null,
+      });
+
+      // 3. Legitimate same-email guest -> customer upgrade ({null, A} + {cA, A}) still merges!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-1",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-3", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-1",
+        customerId: "cA",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-3", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const upg1 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null; emailHmac: string | null }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-upg-1'`,
+          [tenantId],
+        ),
+      );
+      expect(upg1.rows[0]).toEqual({ customerId: "cA", emailHmac: hashA });
+
+      // 4. Legitimate same-customer email-fill upgrade ({cA, null} + {cA, A}) still merges!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-2",
+        customerId: "cA",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-4", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-2",
+        customerId: "cA",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-4", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const upg2 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null; emailHmac: string | null }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-upg-2'`,
+          [tenantId],
+        ),
+      );
+      expect(upg2.rows[0]).toEqual({ customerId: "cA", emailHmac: hashA });
+    });
+
+    it.each([
+      "idOnlyB_scheduled_k1Active",
+      "idOnlyB_scheduled_k1Retired",
+      "emailOnlyB_scheduled_k1Active",
+      "emailOnlyB_scheduled_k1Retired",
+      "idOnlyB_sent_k1Active",
+      "emailOnlyB_sent_k1Active",
+      "idOnlyB_reviewed_k1Active",
+      "emailOnlyB_reviewed_k1Active",
+    ] as const)(
+      "FINAL17-P1-01 (%s): replacing an order's identity isolates scheduled and already-sent historical request rows so subsequent redaction of B never absorbs A's email HMAC via reused order_id (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final17-01-${modeSlug.slice(0, 28)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const key1Bytes = new Uint8Array(32).fill(105);
+        const key2Bytes = new Uint8Array(32).fill(106);
+        const keyringK1K2 = derivedKeyring({ k1: key1Bytes, k2: key2Bytes }, "k2");
+        const keyringK2Only = derivedKeyring({ k2: key2Bytes }, "k2");
+
+        const isIdOnlyB = mode.startsWith("idOnlyB_");
+        const isAlreadySent = mode.includes("_sent_");
+        const isAlreadyReviewed = mode.includes("_reviewed_");
+        const isK1Retired = mode.endsWith("_k1Retired");
+
+        const customerAId = "87211";
+        const customerBId = "87212";
+        const emailA = `f17-a-${modeSlug}@example.com`;
+        const emailB = `f17-b-${modeSlug}@example.com`;
+        const hashAK1 = emailHmac(keyringK1K2, tenantId!, emailA, "k1").hmac;
+        const hashAK2 = emailHmac(keyringK1K2, tenantId!, emailA, "k2").hmac;
+        const hashBK1 = emailHmac(keyringK1K2, tenantId!, emailB, "k1").hmac;
+        const hashBK2 = emailHmac(keyringK1K2, tenantId!, emailB, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const setupSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed A's independent review, sampling recipient, and order `oa` `{A, A}`.
+        const { reviewId: reviewAId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA },
+          content: { title: "A review", body: "Must survive B's deletion.", rating: 5 },
+        });
+        const camp = await setupSampling.transition(
+          tenantId!,
+          (
+            await setupSampling.createCampaign(tenantId!, {
+              name: `FINAL17-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await setupSampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA, productId: "prod-r1" },
+        ]);
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          customerId: customerAId,
+          email: emailA,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 2. Fulfill `oa` so a `request` row carrying A's email_hmac is scheduled (or already sent!).
+        await setupRequests.handleOrderFulfilled(tenantId!, "oa");
+        if (isAlreadySent) {
+          w.clock.advance(20 * DAY);
+          await setupRequests.processDueJobs(`f17-send-${mode}`);
+          const sentCheck = await withTenantTransaction(appPool, tenantId!, (db) =>
+            db.query<{ state: string }>(
+              `select state from request where tenant_id = $1 and order_id = 'oa' and step = 'first'`,
+              [tenantId],
+            ),
+          );
+          expect(sentCheck.rows[0]?.state).toBe("sent");
+        }
+        if (isAlreadyReviewed) {
+          await setupCore.submitReview(tenantId!, {
+            subject: { kind: "product", productId: "prod-r2" },
+            author: { customerId: customerAId, displayName: "Customer A", email: emailA },
+            order: { orderId: "oa", lineItemId: "li-oa" },
+            content: { title: "A order review", body: "Verified purchase on oa.", rating: 5 },
+          });
+        }
+
+        // 3. Replay `oa` with `{B, undefined}` or `{undefined, B}` (triggers `replace`).
+        const activeKeyring = isK1Retired ? keyringK2Only : keyringK1K2;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const activeCro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const activeQa = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          sender: activeRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isIdOnlyB ? { customerId: customerBId } : { email: emailB }),
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 4. Execute customer redaction for B (without explicit order IDs; with B's email ONLY for
+        // the email-only replacement where B has no customerId on `oa`, or omitted email for ID-only B).
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          requests: activeRequests,
+          cro: activeCro,
+          qaAndAi: activeQa,
+          sampling: activeSampling,
+        });
+        const redactBRes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerBId}`,
+              ...(isIdOnlyB ? {} : { email: emailB }),
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactBRes.status).toBe(200);
+
+        // 5. Verify ZERO A records were erased or suppressed!
+        const afterB = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const revA = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewAId],
+          );
+          const recA = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2 and email_hmac = $3`,
+            [tenantId, camp.id, hashAK2],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            revA: revA.rows[0],
+            recA: recA.rows[0]!.n,
+            suppressions: suppressions.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(afterB.openJobs).toBe(0);
+        expect(afterB.revA?.state).not.toBe("erased");
+        expect(afterB.revA?.scrubbedAt).toBeNull();
+        expect(afterB.revA?.emailHmac).toBe(hashAK2);
+        expect(afterB.recA).toBe(1);
+        expect(afterB.suppressions).not.toContain(hashAK1);
+        expect(afterB.suppressions).not.toContain(hashAK2);
+        if (!isIdOnlyB) {
+          expect(afterB.suppressions).toContain(hashBK2);
+          if (!isK1Retired) expect(afterB.suppressions).toContain(hashBK1);
+        }
+
+        // 6. Verify A's own subsequent redaction still erases A cleanly!
+        const redactARes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerAId}`,
+              email: emailA,
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactARes.status).toBe(200);
+        const afterA = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const revA = await db.query<{ state: string; scrubbedAt: Date | null }>(
+            `select state, scrubbed_at as "scrubbedAt" from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewAId],
+          );
+          const recA = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2`,
+            [tenantId, camp.id],
+          );
+          return { revA: revA.rows[0], recA: recA.rows[0]!.n };
+        });
+        expect(afterA.revA?.state).toBe("erased");
+        expect(afterA.revA?.scrubbedAt).not.toBeNull();
+        expect(afterA.recA).toBe(0);
+      },
+    );
+
+    it("FINAL17-P1-02: identity replacement (changed email for same customer OR different customer) never restores withdrawn SMS consent or encrypted phone number (reviews_app)", async () => {
+      const shopDomain = `final17-02-sms-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+
+      const smsProfile = {
+        schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+        requestPolicy: {
+          enabled: true,
+          delayBasis: "delivered",
+          delayDays: 7,
+          fallbackDays: 14,
+          reminders: 0,
+          reminderDelayDays: 3,
+          dedupWindowDays: 7,
+          consentMode: "subscribed_only",
+          senderName: "SMS Test Store",
+          senderDomain: "mail.sms-test.example.com",
+          postalAddress: "100 Main St, Austin, TX 78701",
+          senderAdapter: "capture",
+          sms: {
+            enabled: true,
+            provider: "capture",
+            senderNumber: "+15550001111",
+            quietHoursStart: "21:00",
+            quietHoursEnd: "09:00",
+            timeZone: "America/New_York",
+            messageTemplate: "{{storeName}}: share your review: {{link}}",
+          },
+        },
+      };
+      await w.core.applyProfile(
+        tenantId!,
+        smsProfile,
+        await w.core.planProfile(tenantId!, smsProfile),
+        lead,
+      );
+
+      // Keep clock in open SMS hours (15:00 New York).
+      const savedNow = w.clock.now().toISOString();
+      w.clock.set("2027-01-04T20:00:00.000Z");
+      try {
+        const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+        const mail = new CaptureMailProvider();
+        const sms = new CaptureSmsProvider();
+        const requests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core,
+          mailProvider: mail,
+          smsProvider: sms,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        const phone = "+1 (555) 010-0099";
+        // 1. Create SMS-enabled order for customer A.
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "ord-sms-f17",
+          customerId: "cust-sms-a",
+          email: "sms-a-old@example.com",
+          phone,
+          hasSmsConsent: true,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-sms", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 2. Withdraw SMS consent and confirm phone & consent cleared.
+        await requests.handleCustomerSmsConsentWithdrawn(tenantId!, "cust-sms-a");
+        const afterWithdraw = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ phoneEnc: string | null; hasSmsConsent: boolean }>(
+            `select recipient_phone_enc as "phoneEnc", has_sms_consent as "hasSmsConsent"
+             from review_request_order where tenant_id = $1 and order_id = 'ord-sms-f17'`,
+            [tenantId],
+          ),
+        );
+        expect(afterWithdraw.rows[0]).toEqual({ phoneEnc: null, hasSmsConsent: false });
+
+        // 3. Replay SAME customerId with CHANGED email + original phone + stale hasSmsConsent: true!
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "ord-sms-f17",
+          customerId: "cust-sms-a",
+          email: "sms-a-new@example.com",
+          phone,
+          hasSmsConsent: true,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-sms", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+        const afterReplace = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ phoneEnc: string | null; hasSmsConsent: boolean }>(
+            `select recipient_phone_enc as "phoneEnc", has_sms_consent as "hasSmsConsent"
+             from review_request_order where tenant_id = $1 and order_id = 'ord-sms-f17'`,
+            [tenantId],
+          ),
+        );
+        expect(afterReplace.rows[0]).toEqual({ phoneEnc: null, hasSmsConsent: false });
+
+        // 4. Fulfill order and advance clock beyond scheduled send -> ZERO SMS sent!
+        await requests.handleOrderFulfilled(tenantId!, "ord-sms-f17");
+        w.clock.advance(20 * DAY);
+        await requests.processDueJobs("f17-sms-w1");
+        await requests.processDueJobs("f17-sms-w2");
+        expect(sms.sent.filter((m) => m.tenantId === tenantId)).toHaveLength(0);
+      } finally {
+        w.clock.set(savedNow);
+      }
+    });
+
+    it("FINAL17-P2-LIMIT: single-key clearExpiredRecipientEmails respects limit = 1 strictly across 3 eligible orders (reviews_app)", async () => {
+      const shopDomain = `final17-p2-limit-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const singleKeyring = derivedKeyring({ k1: new Uint8Array(32).fill(107) }, "k1");
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring: singleKeyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: singleKeyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+
+      for (const id of ["ord-lim-1", "ord-lim-2", "ord-lim-3"]) {
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: id,
+          email: `${id}@example.com`,
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: `li-${id}`, productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+        await requests.handleOrderCancelled(tenantId!, id);
+      }
+
+      w.clock.advance(95 * DAY);
+      const clearedCounts: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        clearedCounts.push(
+          await withTenantTransaction(appPool, tenantId!, (db) =>
+            clearExpiredRecipientEmails(db, tenantId!, w.clock.now(), 1, singleKeyring),
+          ),
+        );
+      }
+      expect(clearedCounts).toEqual([1, 1, 1, 0]);
+    });
+
+    it.each([
+      "scheduled_omitEmail",
+      "scheduled_supplyNewEmail",
+      "sent_omitEmail",
+      "sent_supplyNewEmail",
+    ] as const)(
+      "FINAL18-P1-01 (%s): confirmed same-customer email change preserves historical erasure linkage across review_request_order.retained_email_hmacs and request.email_hmac (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final18-01-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(500_000 + Math.floor(Math.random() * 400_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const k1 = new Uint8Array(32).fill(111);
+        const k2 = new Uint8Array(32).fill(112);
+        const keyringK1K2 = derivedKeyring({ k1, k2 }, "k2");
+
+        const isSent = mode.startsWith("sent_");
+        const supplyNewEmail = mode.endsWith("_supplyNewEmail");
+        const customerAId = "91801";
+        const emailA1 = `f18-a1-${modeSlug}@example.com`;
+        const emailA2 = `f18-a2-${modeSlug}@example.com`;
+        const hashA1K2 = emailHmac(keyringK1K2, tenantId!, emailA1, "k2").hmac;
+        const hashA2K2 = emailHmac(keyringK1K2, tenantId!, emailA2, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const core = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+        const requests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const cro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const qaAndAi = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+        });
+        const sampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core,
+          sender: requests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed A's order with original email a1, plus sampling & independent email-only review for a1.
+        const { reviewId: reviewA1Id } = await core.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA1 },
+          content: { title: "A1 review", body: "Must be erased when A is redacted.", rating: 5 },
+        });
+        const camp = await sampling.transition(
+          tenantId!,
+          (
+            await sampling.createCampaign(tenantId!, {
+              name: `FINAL18-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await sampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA1, productId: "prod-r1" },
+        ]);
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          customerId: customerAId,
+          email: emailA1,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 2. Fulfill order (testing both scheduled & sent variants).
+        await requests.handleOrderFulfilled(tenantId!, "oa");
+        if (isSent) {
+          w.clock.advance(20 * DAY);
+          await requests.processDueJobs(`f18-send-${mode}`);
+          const sentCheck = await withTenantTransaction(appPool, tenantId!, (db) =>
+            db.query<{ state: string; emailHmac: string | null }>(
+              `select state, email_hmac as "emailHmac" from request
+               where tenant_id = $1 and order_id = 'oa' and step = 'first'`,
+              [tenantId],
+            ),
+          );
+          expect(sentCheck.rows[0]).toEqual({ state: "sent", emailHmac: hashA1K2 });
+        }
+
+        // 3. Replay order with SAME customerId = A and changed email a2.
+        await requests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          customerId: customerAId,
+          email: emailA2,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        const midState = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const ord = await db.query<{
+            emailHmac: string | null;
+            retained: string[];
+          }>(
+            `select email_hmac as "emailHmac", retained_email_hmacs as retained
+             from review_request_order where tenant_id = $1 and order_id = 'oa'`,
+            [tenantId],
+          );
+          const req = await db.query<{ emailHmac: string | null }>(
+            `select email_hmac as "emailHmac" from request
+             where tenant_id = $1 and order_id = 'oa' and step = 'first'`,
+            [tenantId],
+          );
+          return { ord: ord.rows[0], req: req.rows[0] };
+        });
+        expect(midState.ord?.emailHmac).toBe(hashA2K2);
+        expect(midState.ord?.retained).toContain(hashA1K2);
+        expect(midState.ord?.retained).toContain(hashA2K2);
+        expect(midState.req?.emailHmac).toBe(hashA1K2);
+
+        // 4. Execute A's redaction (omitted email OR supplying new email a2, no explicit order IDs).
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core,
+          requests,
+          cro,
+          qaAndAi,
+          sampling,
+        });
+        const res = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerAId}`,
+              ...(supplyNewEmail ? { email: emailA2 } : {}),
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(res.status).toBe(200);
+
+        // 5. Assert a1's independent review erased, a1's sampling recipient removed, and BOTH a1 & a2 suppressed!
+        const after = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const rev = await db.query<{ state: string; scrubbedAt: Date | null }>(
+            `select state, scrubbed_at as "scrubbedAt" from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewA1Id],
+          );
+          const rec = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2`,
+            [tenantId, camp.id],
+          );
+          const sups = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            rev: rev.rows[0],
+            rec: rec.rows[0]!.n,
+            sups: sups.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+        expect(after.openJobs).toBe(0);
+        expect(after.rev?.state).toBe("erased");
+        expect(after.rev?.scrubbedAt).not.toBeNull();
+        expect(after.rec).toBe(0);
+        expect(after.sups).toContain(hashA1K2);
+        expect(after.sups).toContain(hashA2K2);
+      },
+    );
+
+    it.each([
+      "idOnlyB_k1Active",
+      "idOnlyB_k2Rotated",
+      "emailOnlyB_k1Active",
+      "emailOnlyB_k2Rotated",
+      "fullB_k1Active",
+      "fullB_k2Rotated",
+    ] as const)(
+      "FINAL18-P1-02 (%s): different-customer order replacement invalidates previously delivered collection links on load, buyer lookup, and submit (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final18-02-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const k1Bytes = new Uint8Array(32).fill(113);
+        const k2Bytes = new Uint8Array(32).fill(114);
+        const keyringK1 = derivedKeyring({ k1: k1Bytes }, "k1");
+        const keyringK1K2 = derivedKeyring({ k1: k1Bytes, k2: k2Bytes }, "k2");
+
+        const isRotated = mode.endsWith("_k2Rotated");
+        const customerAId = "91821";
+        const customerBId = "91822";
+        const emailA = `f18-link-a-${modeSlug}@example.com`;
+        const emailB = `f18-link-b-${modeSlug}@example.com`;
+
+        const capturedTexts = new Map<string, string>();
+        class LinkCaptureMailProvider extends CaptureMailProvider {
+          override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+            capturedTexts.set(payload.toEmail, payload.text ?? payload.html ?? "");
+            return super.sendRaw(payload);
+          }
+        }
+        const mail = new LinkCaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        // 1. Create & fulfill A's order, advance workflow clock, and capture the REAL sent link token.
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-link",
+          customerId: customerAId,
+          email: emailA,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+        await setupRequests.handleOrderFulfilled(tenantId!, "oa-link");
+        w.clock.advance(20 * DAY);
+        await setupRequests.processDueJobs(`f18-link-send-${mode}`);
+
+        const sentBody = capturedTexts.get(emailA);
+        expect(sentBody).toBeDefined();
+        const linkMatch = sentBody!.match(/\/v1\/collect\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
+        expect(linkMatch).not.toBeNull();
+        const capturedToken = linkMatch![1]!;
+
+        // 2. Replay order with B (optionally after rotating to k2 while retaining k1).
+        const activeKeyring = isRotated ? keyringK1K2 : keyringK1;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const activeCollection = createCollectionService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+        });
+
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-link",
+          ...(mode.startsWith("idOnlyB_")
+            ? { customerId: customerBId }
+            : mode.startsWith("emailOnlyB_")
+              ? { email: emailB }
+              : { customerId: customerBId, email: emailB }),
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 3. Previously delivered collection link MUST be rejected across ALL collection operations!
+        await expect(activeCollection.assertLinkActive(capturedToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(activeCollection.loadFormByToken(capturedToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(
+          activeCollection.resolveVerifiedBuyerByToken(capturedToken),
+        ).rejects.toMatchObject({ code: "not_found" });
+        await expect(
+          activeCollection.submitByToken(capturedToken, {
+            productId: "prod-r2",
+            rating: 5,
+            title: "Stale link submit",
+            body: "Must never transfer authorship to B.",
+          }),
+        ).rejects.toMatchObject({ code: "not_found" });
+
+        // 4. Verify zero reviews created for `oa-link` (zero authorship transfer to B!).
+        const reviewCount = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ n: number }>(
+            `select count(*)::int as n from review where tenant_id = $1 and order_id = 'oa-link'`,
+            [tenantId],
+          ),
+        );
+        expect(reviewCount.rows[0]!.n).toBe(0);
+
+        // 5. Even if the order were later replayed back to A, the invalidated link stays rejected!
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-link",
+          customerId: customerAId,
+          email: emailA,
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+        await expect(activeCollection.loadFormByToken(capturedToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+      },
+    );
+
+    it("FINAL18-P1-02 (positive control): same-customer email change preserves A's previously delivered collection link and attributes submission to A (reviews_app)", async () => {
+      const shopDomain = `final18-02-ctrl-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const k1 = new Uint8Array(32).fill(115);
+      const k2 = new Uint8Array(32).fill(116);
+      const keyringK1 = derivedKeyring({ k1 }, "k1");
+      const keyringK1K2 = derivedKeyring({ k1, k2 }, "k2");
+
+      const capturedTexts = new Map<string, string>();
+      class LinkCaptureMailProvider extends CaptureMailProvider {
+        override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+          capturedTexts.set(payload.toEmail, payload.text ?? payload.html ?? "");
+          return super.sendRaw(payload);
+        }
+      }
+      const mail = new LinkCaptureMailProvider();
+      const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+      const setupRequests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1,
+        core: setupCore,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+
+      const emailA1 = "f18-ctrl-a1@example.com";
+      const emailA2 = "f18-ctrl-a2@example.com";
+      await setupRequests.recordOrderCreated(tenantId!, {
+        orderId: "oa-ctrl",
+        customerId: "91855",
+        email: emailA1,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+      });
+      await setupRequests.handleOrderFulfilled(tenantId!, "oa-ctrl");
+      w.clock.advance(20 * DAY);
+      await setupRequests.processDueJobs("f18-ctrl-send");
+      const sentBody = capturedTexts.get(emailA1);
+      expect(sentBody).toBeDefined();
+      const capturedToken = sentBody!.match(/\/v1\/collect\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/)![1]!;
+
+      // Rotate to k2 and update SAME customer A's email to a2.
+      const activeCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+      const activeRequests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1K2,
+        core: activeCore,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const activeCollection = createCollectionService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1K2,
+        core: activeCore,
+      });
+
+      await activeRequests.recordOrderCreated(tenantId!, {
+        orderId: "oa-ctrl",
+        customerId: "91855",
+        email: emailA2,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+      });
+
+      const form = await activeCollection.loadFormByToken(capturedToken);
+      expect(form.orderId).toBe("oa-ctrl");
+      const submitted = await activeCollection.submitByToken(capturedToken, {
+        productId: "prod-r2",
+        rating: 5,
+        title: "Customer A review",
+        body: "Same customer after email update and key rotation.",
+      });
+      expect(submitted.created).toBe(true);
+      const rev = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null }>(
+          `select author_customer_id as "customerId" from review where tenant_id = $1 and id = $2`,
+          [tenantId, submitted.reviewId],
+        ),
+      );
+      expect(rev.rows[0]?.customerId).toBe("91855");
+    });
+
+    it("FINAL19-P1-01: different-customer replace with an overlapping address unconditionally replaces retained_email_hmacs so previous customer's historical a1 never transfers to B (reviews_app)", async () => {
+      const shopDomain = `final19-01-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(510_000 + Math.floor(Math.random() * 390_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const k1 = new Uint8Array(32).fill(117);
+      const k2 = new Uint8Array(32).fill(118);
+      const keyringK1K2 = derivedKeyring({ k1, k2 }, "k2");
+
+      const customerAId = "91901";
+      const customerBId = "91902";
+      const emailA1 = "f19-a1@example.com";
+      const emailA2 = "f19-a2@example.com";
+      const hashA1K2 = emailHmac(keyringK1K2, tenantId!, emailA1, "k2").hmac;
+      const hashA1K1 = emailHmac(keyringK1K2, tenantId!, emailA1, "k1").hmac;
+      const hashA2K2 = emailHmac(keyringK1K2, tenantId!, emailA2, "k2").hmac;
+
+      const mail = new CaptureMailProvider();
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1K2,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1K2,
+      });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1K2,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      // 1-3. Create A's order at a1, enroll a1 in sampling + independent email-only review, deliver invite.
+      const { reviewId: reviewA1Id } = await core.submitReview(tenantId!, {
+        subject: { kind: "product", productId: "prod-r1" },
+        author: { displayName: "Customer A", email: emailA1 },
+        content: { title: "A1 review", body: "Must survive B's deletion.", rating: 5 },
+      });
+      const camp = await sampling.transition(
+        tenantId!,
+        (
+          await sampling.createCampaign(tenantId!, {
+            name: "FINAL19-P1-01",
+            productIds: ["prod-r1"],
+            disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+            inviteDelayDays: 1,
+          })
+        ).id,
+        "activate",
+      );
+      await sampling.enrollRecipients(tenantId!, camp.id, [
+        { email: emailA1, productId: "prod-r1" },
+      ]);
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "oa-f19-01",
+        customerId: customerAId,
+        email: emailA1,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+      });
+      await requests.handleOrderFulfilled(tenantId!, "oa-f19-01");
+      w.clock.advance(20 * DAY);
+      await requests.processDueJobs("f19-01-send");
+
+      // 4. Same-customer email change for A: a1 -> a2 (retained_email_hmacs now holds a1 & a2).
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "oa-f19-01",
+        customerId: customerAId,
+        email: emailA2,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+      });
+
+      // 5. Reassign order to different customer B using overlapping email a2 (`replace`!).
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "oa-f19-01",
+        customerId: customerBId,
+        email: emailA2,
+        displayName: "Customer B",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+      });
+
+      const retainedAfterReplace = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ retained: string[] }>(
+          `select retained_email_hmacs as retained from review_request_order
+           where tenant_id = $1 and order_id = 'oa-f19-01'`,
+          [tenantId],
+        ),
+      );
+      expect(retainedAfterReplace.rows[0]?.retained).not.toContain(hashA1K2);
+      expect(retainedAfterReplace.rows[0]?.retained).not.toContain(hashA1K1);
+      expect(retainedAfterReplace.rows[0]?.retained).toContain(hashA2K2);
+
+      // 6. Execute B's omitted-email redaction -> A's historical a1 review & sampling MUST survive!
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+      const res = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: `gid://shopify/Customer/${customerBId}`,
+            ordersToRedact: [],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(res.status).toBe(200);
+
+      const afterB = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const rev = await db.query<{ state: string; scrubbedAt: Date | null }>(
+          `select state, scrubbed_at as "scrubbedAt" from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewA1Id],
+        );
+        const rec = await db.query<{ n: number }>(
+          `select count(*)::int as n from sampling_recipient
+           where tenant_id = $1 and campaign_id = $2`,
+          [tenantId, camp.id],
+        );
+        const sups = await db.query<{ hmac: string | null }>(
+          `select email_hmac as hmac from suppression
+           where tenant_id = $1 and erasure_locked = true`,
+          [tenantId],
+        );
+        return {
+          rev: rev.rows[0],
+          rec: rec.rows[0]!.n,
+          sups: sups.rows.map((r) => r.hmac),
+        };
+      });
+      expect(afterB.rev?.state).not.toBe("erased");
+      expect(afterB.rev?.scrubbedAt).toBeNull();
+      expect(afterB.rec).toBe(1);
+      expect(afterB.sups).not.toContain(hashA1K2);
+      expect(afterB.sups).not.toContain(hashA1K1);
+    });
+
+    it.each([
+      "reproA_k1Active",
+      "reproA_k2Rotated",
+      "reproB_guestToAToB_k1Active",
+      "reproB_guestToAToB_k2Rotated",
+    ] as const)(
+      "FINAL19-P1-02 (%s): same-email different-customer replacement permanently invalidates previously delivered links (including guest links and replay back to A) (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final19-02-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const k1Bytes = new Uint8Array(32).fill(119);
+        const k2Bytes = new Uint8Array(32).fill(120);
+        const keyringK1 = derivedKeyring({ k1: k1Bytes }, "k1");
+        const keyringK1K2 = derivedKeyring({ k1: k1Bytes, k2: k2Bytes }, "k2");
+
+        const isRotated = mode.endsWith("_k2Rotated");
+        const isReproB = mode.startsWith("reproB_");
+        const customerAId = "91921";
+        const customerBId = "91922";
+        const sharedEmail = `f19-shared-${modeSlug}@example.com`;
+
+        const capturedTexts = new Map<string, string>();
+        class LinkCaptureMailProvider extends CaptureMailProvider {
+          override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+            capturedTexts.set(payload.toEmail, payload.text ?? payload.html ?? "");
+            return super.sendRaw(payload);
+          }
+        }
+        const mail = new LinkCaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        // 1. Create order (guest for Repro B, customer A for Repro A) and deliver real collection link.
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-f19-02",
+          ...(isReproB ? {} : { customerId: customerAId }),
+          email: sharedEmail,
+          displayName: "Initial Buyer",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+        await setupRequests.handleOrderFulfilled(tenantId!, "oa-f19-02");
+        w.clock.advance(20 * DAY);
+        await setupRequests.processDueJobs(`f19-02-send-${mode}`);
+
+        const sentBody = capturedTexts.get(sharedEmail);
+        expect(sentBody).toBeDefined();
+        const capturedToken = sentBody!.match(
+          /\/v1\/collect\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/,
+        )![1]!;
+
+        const activeKeyring = isRotated ? keyringK1K2 : keyringK1;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const activeCollection = createCollectionService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+        });
+
+        if (isReproB) {
+          // 2. Associate guest order with customer A at the SAME email (`merge`).
+          await activeRequests.recordOrderCreated(tenantId!, {
+            orderId: "oa-f19-02",
+            customerId: customerAId,
+            email: sharedEmail,
+            displayName: "Customer A",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+          });
+        }
+
+        // 3. Replace A with B using the SAME email (`customerIdsConflict` -> `replace`).
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-f19-02",
+          customerId: customerBId,
+          email: sharedEmail,
+          displayName: "Customer B",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 4. Original delivered link MUST be rejected immediately across all collection operations!
+        await expect(activeCollection.assertLinkActive(capturedToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(activeCollection.loadFormByToken(capturedToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(
+          activeCollection.resolveVerifiedBuyerByToken(capturedToken),
+        ).rejects.toMatchObject({ code: "not_found" });
+        await expect(
+          activeCollection.submitByToken(capturedToken, {
+            productId: "prod-r2",
+            rating: 5,
+            title: "Stale same-email link",
+            body: "Must never attribute review to B.",
+          }),
+        ).rejects.toMatchObject({ code: "not_found" });
+
+        if (!isReproB) {
+          // 5 (Repro A): Replay order back to A -> previously invalidated link MUST stay rejected!
+          await activeRequests.recordOrderCreated(tenantId!, {
+            orderId: "oa-f19-02",
+            customerId: customerAId,
+            email: sharedEmail,
+            displayName: "Customer A",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+          });
+          await expect(activeCollection.loadFormByToken(capturedToken)).rejects.toMatchObject({
+            code: "not_found",
+          });
+          await expect(
+            activeCollection.submitByToken(capturedToken, {
+              productId: "prod-r2",
+              rating: 5,
+              title: "Replayed back to A",
+              body: "Previously invalidated link must stay rejected.",
+            }),
+          ).rejects.toMatchObject({ code: "not_found" });
+        }
+
+        const reviewCount = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ n: number }>(
+            `select count(*)::int as n from review where tenant_id = $1 and order_id = 'oa-f19-02'`,
+            [tenantId],
+          ),
+        );
+        expect(reviewCount.rows[0]!.n).toBe(0);
+      },
+    );
+
+    it.each(["k1Active", "k2Rotated"] as const)(
+      "FINAL19-P1-03 (%s): legacy unbound customer-account collection token lacking a persisted request row fails closed after reassignment (reviews_app)",
+      async (mode) => {
+        const shopDomain = `final19-03-${mode.toLowerCase()}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+
+        const k1Bytes = new Uint8Array(32).fill(121);
+        const k2Bytes = new Uint8Array(32).fill(122);
+        const keyringK1 = derivedKeyring({ k1: k1Bytes }, "k1");
+        const keyringK1K2 = derivedKeyring({ k1: k1Bytes, k2: k2Bytes }, "k2");
+
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+        const mail = new CaptureMailProvider();
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        // 1. Create A's order WITHOUT a persisted `request` row.
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-f19-03",
+          customerId: "91931",
+          email: "f19-legacy-a@example.com",
+          displayName: "Customer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 2. Mint a valid legacy-format unbound token (no `boundIdentity`, synthetic request UUID).
+        const legacyUnboundToken = mintCollectionLinkToken(
+          keyringK1,
+          { tenantId: tenantId!, requestId: randomUUID(), orderId: "oa-f19-03" },
+          Math.floor(w.clock.now().getTime() / 1000),
+        );
+
+        const activeKeyring = mode === "k2Rotated" ? keyringK1K2 : keyringK1;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const activeCollection = createCollectionService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+        });
+
+        // 3. Reassign order to B with different customerId and email.
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa-f19-03",
+          customerId: "91932",
+          email: "f19-legacy-b@example.com",
+          displayName: "Customer B",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r2", title: "Bowl", imageUrl: null }],
+        });
+
+        // 4. Legacy unbound token lacking persisted request authority MUST fail closed everywhere!
+        await expect(activeCollection.assertLinkActive(legacyUnboundToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(activeCollection.loadFormByToken(legacyUnboundToken)).rejects.toMatchObject({
+          code: "not_found",
+        });
+        await expect(
+          activeCollection.resolveVerifiedBuyerByToken(legacyUnboundToken),
+        ).rejects.toMatchObject({ code: "not_found" });
+        await expect(
+          activeCollection.submitByToken(legacyUnboundToken, {
+            productId: "prod-r2",
+            rating: 5,
+            title: "Legacy unbound submit",
+            body: "Must never transfer authority to B.",
+          }),
+        ).rejects.toMatchObject({ code: "not_found" });
+
+        const reviewCount = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{ n: number }>(
+            `select count(*)::int as n from review where tenant_id = $1 and order_id = 'oa-f19-03'`,
+            [tenantId],
+          ),
+        );
+        expect(reviewCount.rows[0]!.n).toBe(0);
+      },
+    );
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
@@ -9938,7 +11640,12 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       });
       const link = mintCollectionLinkToken(
         keyring,
-        { tenantId, requestId: randomUUID(), orderId: "ord-p2-06" },
+        {
+          tenantId,
+          requestId: randomUUID(),
+          orderId: "ord-p2-06",
+          boundIdentity: { customerId: "cust-p2-06", emailHmac: null },
+        },
         Math.floor(w.clock.now().getTime() / 1000),
       );
       const { reviewId } = await collection.submitByToken(link, {
