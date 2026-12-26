@@ -21,12 +21,16 @@ function importService(pool: pg.Pool, clock: Clock) {
   });
 }
 
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating"] as const)(
-  "bounds parent visits before ANALYZE on %s connections",
+it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyzed"] as const)(
+  "bounds parent visits for the %s import fixture",
   async (mode) => {
     const w = await createWorld();
     const pools = [await reviewsAppPool(w.pool, 1)];
     try {
+      if (mode === "analyzed") {
+        await seedDecidedReviews(w.pool, (await w.tenant()).id, w.clock.now(), 3000);
+        await w.pool.query("analyze public.review");
+      }
       if (mode === "alternating") {
         pools.push(await reviewsAppPool(w.pool, 1));
         const earlier = await w.tenant();
@@ -56,24 +60,26 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating"] as cons
 
       const visits: number[] = [];
       const backends: number[] = [];
+      const plans: string[] = [];
       for (const pool of pools) {
         const client = await pool.connect();
-        const pid = (await client.query("select pg_backend_pid() as pid")).rows[0].pid;
         const query = client.query.bind(client);
         // Count both sequential and index visits on the parent within the same transaction.
         async function reviewVisits() {
-          const result = await query<{ visits: number }>(`
-            select (pg_stat_get_xact_tuples_returned('public.review'::regclass)
+          const result = await query<{ pid: number; plan: string; visits: number }>(`
+            select pg_backend_pid() as pid, current_setting('plan_cache_mode') as plan,
+              (pg_stat_get_xact_tuples_returned('public.review'::regclass)
               + sum(pg_stat_get_xact_tuples_returned(indexrelid)))::int as visits
             from pg_index where indrelid='public.review'::regclass`);
-          return result.rows[0]!.visits;
+          return result.rows[0]!;
         }
         client.query = (async (sql: string, params?: unknown[]) => {
           if (!/insert into outbox\s*\(/i.test(sql)) return query(sql, params);
-          backends.push(pid);
           const before = await reviewVisits();
+          backends.push(before.pid);
+          plans.push(before.plan);
           const result = await query(sql, params);
-          visits.push((await reviewVisits()) - before);
+          visits.push((await reviewVisits()).visits - before.visits);
           return result;
         }) as typeof client.query;
         client.release();
@@ -110,9 +116,15 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating"] as cons
         }
       }
       if (process.env.REVIEWS_COLD_WRITE_PROFILE === "1")
-        console.info(JSON.stringify({ mode, count, elapsedMs, visits, backends }));
+        console.info(JSON.stringify({ mode, count, elapsedMs, visits, backends, plans }));
       expect(visits).toHaveLength(count / 500);
       expect(new Set(backends).size).toBe(pools.length);
+      if (mode === "alternating") {
+        expect(backends.slice(2)).toEqual(backends.slice(0, 2));
+      } else {
+        // Avoid repeated planning on a fresh backend or a table with statistics.
+        for (const plan of plans.slice(mode === "fresh" ? 1 : 0)) expect(plan).toBe("auto");
+      }
       // The first slice can scan its own 500 parents. Later slices should take
       // at most a handful of parent visits per job, regardless of tenant size.
       for (const n of visits.slice(1)) {
