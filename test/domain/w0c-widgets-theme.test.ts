@@ -207,6 +207,18 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(liquid).toContain("review_count > 0 and show_product_jsonld");
   });
 
+  it("keeps translated text and its original independent of the theme direction", () => {
+    const liquid = read("blocks", "reviews.liquid");
+    expect(
+      liquid.split(
+        `{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}`,
+      ),
+    ).toHaveLength(3);
+    expect(liquid).toContain(
+      `{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}`,
+    );
+  });
+
   it("isolates untranslated buyer text in RTL theme sections", () => {
     const liquid = read("blocks", "reviews.liquid");
     for (const field of ["title", "body"]) {

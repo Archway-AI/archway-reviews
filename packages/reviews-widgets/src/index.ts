@@ -301,12 +301,13 @@ export interface ReviewListOptions {
 }
 
 /** ` lang="xx"` (plus `dir="rtl"` for Arabic and Hebrew) for a language tag, or "" if malformed. */
-function langAttrs(tag: string | undefined): string {
+function langAttrs(tag: string | undefined, locale: WidgetLocale): string {
   if (tag === undefined || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "";
   // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
   const primary = tag.split("-")[0]!.toLowerCase();
-  const rtl = widgetDirection(primary) === "rtl" ? ` dir="rtl"` : "";
-  return ` lang="${escapeHtml(tag)}"${rtl}`;
+  const direction = widgetDirection(primary);
+  const explicit = direction === "rtl" || widgetDirection(locale) === "rtl";
+  return ` lang="${escapeHtml(tag)}"${explicit ? ` dir="${direction}"` : ""}`;
 }
 
 /**
@@ -329,7 +330,7 @@ function renderTranslationNotice(
   const notice = `<p class="archway-review-translation"${fromAttr}>${parts.join(" · ")}</p>`;
   if (typeof r.originalBody !== "string") return notice;
   const originalTitle = r.originalTitle ? `<h3>${escapeHtml(r.originalTitle)}</h3>` : "";
-  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from)}>${originalTitle}<p>${escapeHtml(r.originalBody)}</p></div></details>`;
+  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from, locale)}>${originalTitle}<p>${escapeHtml(r.originalBody)}</p></div></details>`;
 }
 
 /**
@@ -373,7 +374,7 @@ function renderReviewList(
       const safeId = escapeHtml(r.id);
       const author = escapeHtml(r.authorName?.trim() || s.anonymous);
       const translated = r.isTranslated === true;
-      const textLang = translated ? langAttrs(r.translatedTo) : buyerDirection;
+      const textLang = translated ? langAttrs(r.translatedTo, locale) : buyerDirection;
       const title = r.title ? `<h3${textLang}>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p${textLang}>${escapeHtml(r.body)}</p>`;
       const notice = translated ? renderTranslationNotice(r, locale, s) : "";

@@ -390,7 +390,21 @@ describe("localized rendering", () => {
     expect(translated).toContain(
       `<h3 lang="${locale}" dir="rtl">Great</h3><p lang="${locale}" dir="rtl">Works well.</p>`,
     );
+    expect(translated).toContain('<div lang="en" dir="ltr"><p>Original.</p></div>');
     expect(translated).not.toContain('dir="auto"');
+    const toEnglish = renderReviewListHtml(
+      [
+        review({
+          isTranslated: true,
+          translatedTo: "en-US",
+          translatedFrom: locale,
+          originalBody: "מקור.",
+        }),
+      ],
+      { locale },
+    );
+    expect(toEnglish).toContain('<p lang="en-US" dir="ltr">Works well.</p>');
+    expect(toEnglish).toContain(`<div lang="${locale}" dir="rtl">`);
   });
 
   it.each(NON_ENGLISH)("%s renders no English chrome in the section", (locale) => {

@@ -101,6 +101,24 @@ try {
       ],
       config: { showVerifiedBadge, showPhotos: true },
     });
+    const originals =
+      host === "headless" && language === "ar"
+        ? renderReviewListHtml(
+            [
+              {
+                ...reviews[1],
+                id: "translated",
+                isTranslated: true,
+                translatedFrom: "en",
+                translatedTo: "ar",
+                title: null,
+                originalTitle: "A tall hat.",
+                originalBody: "Fits well.",
+              },
+            ],
+            { locale, showVerifiedBadge },
+          )
+        : "";
     const html = `<!doctype html><html lang="${language}" dir="${language === "ar" ? "rtl" : "ltr"}"><meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <body style="font-family:sans-serif;color-scheme:${theme};background:Canvas;color:CanvasText">
@@ -108,7 +126,7 @@ try {
   <archway-reviews product-id="hat" public-key="demo" api-origin="${origin}" theme="${theme}" telemetry="false"
     show-qa="false" show-media-strip="false" show-group="false" show-ai-summary="false" star-style="${language === "fr" ? "heart" : "star"}">
   </archway-reviews><script src="/archway-reviews.js"></script>
-  ${host === "headless" ? renderReviewListHtml(reviews, { locale, showVerifiedBadge }) : ""}`;
+  ${host === "headless" ? renderReviewListHtml(reviews, { locale, showVerifiedBadge }) : ""}${originals}`;
     const requests = [];
     await page.route("**/*", async (route) => {
       const req = route.request(),
@@ -150,6 +168,13 @@ try {
     });
     const count = requests.length;
     if (host === "headless" && language === "ar") {
+      const original = page.locator("#review-translated .archway-review-original");
+      await original.locator("summary").focus();
+      await page.keyboard.press("Enter");
+      await original.locator("div").waitFor();
+      assert.ok(await endsOnRight(original.locator("h3")), "English original title inherited RTL");
+      assert.ok(await endsOnRight(original.locator("p")), "English original body inherited RTL");
+      await page.keyboard.press("Enter");
       const plain = page.locator(".archway-reviews-list #review-plain");
       assert.ok(await endsOnRight(plain.locator("h3")));
       assert.ok(!(await endsOnRight(plain.locator("p"))));

@@ -257,14 +257,14 @@
           {%- endif -%}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
-        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
-        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.body | escape }}</p>
+        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
+        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.body | escape }}</p>
         {% if rev.isTranslated %}
           <p class="archway-review-translation" data-translated-from="{{ rev.translatedFrom | escape }}">{{ 'reviews.translation.translated_from' | t: language: tl_from_name }} · {{ 'reviews.translation.machine_translated' | t }}</p>
           {% if rev.originalBody != blank %}
             <details class="archway-review-original">
               <summary>{{ 'reviews.translation.view_original' | t }}</summary>
-              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}>
+              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}>
                 {% if rev.originalTitle != blank %}<h3>{{ rev.originalTitle | escape }}</h3>{% endif %}
                 <p>{{ rev.originalBody | escape }}</p>
               </div>
