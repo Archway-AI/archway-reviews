@@ -263,6 +263,28 @@ describe("streaming CSV", () => {
     expect(row!.record["constructor"]).toBe("y");
   });
 
+  it("keeps independent rows with repeated and special headers across a short record", async () => {
+    const csv = "ID,Body,__proto__,body,constructor,1\n1,first,x,last,c,y\n2,second";
+    const [full, short] = await collect([csv]);
+    expect(Object.keys(full!.record)).toEqual(["1", "id", "body", "__proto__", "constructor"]);
+    expect(Object.values(full!.record)).toEqual(["y", "1", "last", "x", "c"]);
+    expect(Object.values(short!.record)).toEqual(["", "2", "", "", ""]);
+    expect(Object.getPrototypeOf(short!.record)).toBe(Object.prototype);
+    await expect(collect([csv], { strictColumns: true })).rejects.toMatchObject({
+      detail: { reason: "csv_duplicate_columns" },
+    });
+  });
+
+  it("counts a non-BMP field as four bytes even across the text slice boundary", async () => {
+    const padding = "a".repeat(16 * 1024 - 3);
+    const csv = "h\n" + padding + "🍵";
+    const maxFieldBytes = padding.length + 4;
+    expect((await collect([csv], { maxFieldBytes }))[0]!.record.h).toBe(padding + "🍵");
+    await expect(collect([csv], { maxFieldBytes: maxFieldBytes - 1 })).rejects.toMatchObject({
+      detail: { reason: "csv_field_too_large" },
+    });
+  });
+
   it("enforces the default column, field-byte, and row-byte caps", async () => {
     const field = "é".repeat(64 * 1024);
     const headers = Array.from({ length: 256 }, (_, index) => `h${index}`).join(",");
