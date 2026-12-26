@@ -37,7 +37,7 @@ const correction =
   /\b(?:correction|i\s+was\s+(?:wrong|mistaken)|i\s+(?:retract|withdraw)|(?:i\s+am|i['’]m)\s+(?:wrong|mistaken|retracting|withdrawing))\b/i;
 const takeBack = /\b(?:i\s+(?:take|took)|(?:i\s+am|i['’]m)\s+taking)\s+(?:that|it)\s+back\b/i;
 const disregard =
-  /\b(?:disregard|ignore|(?:take|taking|took)\s+back|retract(?:ing|ed)?|withdraw(?:ing|n)?)\s+(?:that|this|it|what\s+i\s+said|(?:my|the)\s+(?:(?:previous|earlier|last|original)\s+)?(?:review|comment|statement|feedback|above))\b/i;
+  /\b(?:disregard|ignore|(?:take|taking|took)\s+back|retract(?:ing|ed)?|withdraw(?:ing|n)?)\s+(?:(?:that|this|it)(?=\s*(?:$|[.,!?;:]))|what\s+i\s+said|(?:my|the|this|that)\s+(?:(?:previous|earlier|last|original)\s+)?(?:review|comment|statement|feedback|above))\b/i;
 
 // Skip postal cues and unexplained digits. A clearly marked shoe size can still be useful.
 function privateDetails(quote: string): boolean {

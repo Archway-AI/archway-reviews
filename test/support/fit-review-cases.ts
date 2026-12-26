@@ -46,4 +46,9 @@ export const fitReviewCases: readonly (readonly [string, readonly FitSignal[]])[
   ["Runs narrow. I take back that statement.", []],
   ["Runs narrow. Ignore my earlier feedback.", []],
   ["Runs narrow. Retracting my previous review.", []],
+  ["The toe box is cramped. I have to take back this pair.", ["narrow"]],
+  ["The toe box is cramped. I can’t ignore this problem.", ["narrow"]],
+  ["The toe box is cramped. I have to take back that pair.", ["narrow"]],
+  ["The toe box is cramped. Disregard it.", []],
+  ["The toe box is cramped. Ignore this.", []],
 ];
