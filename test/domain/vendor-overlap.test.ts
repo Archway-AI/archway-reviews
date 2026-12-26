@@ -3,6 +3,22 @@ import { expect, it } from "vitest";
 import { compareReviewExports } from "../../scripts/compare-review-exports.ts";
 import { compareYotpoExports } from "../../scripts/compare-yotpo-exports.ts";
 
+import { normalizeOkendoRecord, normalizeYotpoRecord } from "../../src/domain/csv-vendors.ts";
+
+it("never treats a foreign permission column as consent or ignores a private veto", () => {
+  const okendo = { rating: "4", body: "Example", reply: "Private" };
+  const yotpo = { rating: "4", body: "Example", comment_content: "Private" };
+  expect(normalizeOkendoRecord({ ...okendo, reply_public: "true" })?.replyIsPublic).toBe(false);
+  expect(
+    normalizeOkendoRecord({ ...okendo, replyispublic: "true", reply_public: "false" })
+      ?.replyIsPublic,
+  ).toBe(false);
+  expect(
+    normalizeYotpoRecord({ ...yotpo, comment_public: "true", reply_is_public: "false" })
+      ?.replyIsPublic,
+  ).toBe(false);
+});
+
 const cases = [
   { vendor: "judgeme", header: "id,product_id,rating,body,status,curated,reply,reply_is_public" },
   { vendor: "okendo", header: "reviewId,productId,rating,body,status,id,reply,replyIsPublic" },
