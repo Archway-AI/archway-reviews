@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareInbox } from "../../scripts/inbox-tail.ts";
+import { compareInbox, completeReport } from "../../scripts/inbox-tail.ts";
 
 const pairs = Array.from({ length: 125 }, (_, i) => i);
 const old = pairs.map((pair) => [pair, 30, 2, 4, 6, 2, 2, 2, 2]);
@@ -35,6 +35,24 @@ describe("paired inbox latency reports", () => {
         pairedBaselineMs: 30,
       },
     ]);
+  });
+  it("requires the run header and both page sizes for every tenant and traffic mode", () => {
+    const header = JSON.stringify({ sizes: [10000, 40000], repeats: 125 });
+    const workload = [25, 100].flatMap((limit) =>
+      [
+        [0, false],
+        [0, true],
+        [1, true],
+      ].flatMap(([tenant, concurrent]) => [
+        JSON.stringify({ tenant, limit, concurrent, side: "baseline", rawMs: old }),
+        JSON.stringify({ tenant, limit, concurrent, side: "candidate", rawMs: next }),
+      ]),
+    );
+    expect(completeReport([header, ...workload])).toHaveLength(6);
+    expect(() => completeReport(workload)).toThrow();
+    expect(() => completeReport([header, header, ...workload])).toThrow();
+    expect(() => completeReport([header, ...workload.slice(2)])).toThrow();
+    expect(() => completeReport([header.replace("125", "1000"), ...workload])).toThrow();
   });
   it("rejects skipped pairs, duplicate reports and impossible durations", () => {
     for (const input of [

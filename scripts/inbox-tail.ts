@@ -100,7 +100,25 @@ export function compareInbox(lines: readonly string[]) {
   });
 }
 
+/** Only a complete run can be used for the cross-workload release report. */
+export function completeReport(lines: readonly string[]) {
+  const headers = lines.filter(
+    (line) => line.startsWith("{") && line.includes('"sizes"') && line.includes('"repeats"'),
+  );
+  assert.equal(headers.length, 1, "Expected one benchmark header");
+  const { sizes, repeats } = JSON.parse(headers[0]!) as Record<string, unknown>;
+  assert.deepEqual(sizes, [10000, 40000], "Unexpected fixture sizes");
+  const report = compareInbox(lines);
+  // Duplicate keys are rejected during parsing. The large tenant is only in the concurrent pair.
+  assert(
+    report.length === 6 &&
+      report.every((row) => row.n === repeats && (row.tenant === 0 || row.concurrent)),
+    "Incomplete benchmark",
+  );
+  return report;
+}
+
 if (import.meta.main) {
   const lines = readFileSync(0, "utf8").split(/\r?\n/);
-  console.log(JSON.stringify(compareInbox(lines), null, 2));
+  console.log(JSON.stringify(completeReport(lines), null, 2));
 }
