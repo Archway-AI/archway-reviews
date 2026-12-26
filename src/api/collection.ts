@@ -492,9 +492,23 @@ const FORM_SCRIPT = `(function () {
       var xhr = new XMLHttpRequest();
       xhr.open("POST", cfg.mediaBase + "/" + encodeURIComponent(reviewId) + "/media");
       xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
-      xhr.upload.onprogress = function (e) { if (e.lengthComputable) bar.value = e.loaded / e.total; };
-      xhr.onload = function () { resolve(xhr.status); };
-      xhr.onerror = xhr.onabort = function () { resolve(0); };
+      var timer;
+      function watch() {
+        clearTimeout(timer);
+        timer = setTimeout(function () { xhr.abort(); }, 30000);
+      }
+      function finish(status) {
+        clearTimeout(timer);
+        resolve(status);
+      }
+      xhr.timeout = 300000;
+      xhr.upload.onprogress = function (e) {
+        watch();
+        if (e.lengthComputable) bar.value = e.loaded / e.total;
+      };
+      xhr.onload = function () { finish(xhr.status); };
+      xhr.onerror = xhr.onabort = xhr.ontimeout = function () { finish(0); };
+      watch();
       xhr.send(file);
     });
   }
@@ -733,8 +747,13 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   const style = `:root{--accent:${accent};--accent-ink:${ink};--selection-light:${selectionLight};--selection-dark:${selectionDark}}${FORM_STYLE}`;
   // The collection service already selects one eligible line per product.
   const items = view.items;
-  const selected = pickProductId(items, query.get("productId"));
-  const rating = pickRating(query.get("rating"));
+  const requested = query.getAll("productId");
+  const selected = pickProductId(items, requested[0] ?? null);
+  // A stale invitation must never carry a rating over to the fallback product.
+  const rating =
+    requested.length === 0 || (requested.length === 1 && requested[0] === selected)
+      ? pickRating(query.get("rating"))
+      : null;
   const storeName = view.storeName?.trim() || null;
   const reward = view.incentiveDisclosure?.trim() || null;
   const maxVideos = view.allowVideo ? MAX_VIDEOS_PER_REVIEW : 0;

@@ -98,6 +98,36 @@ it.each(["shopify", "commerce"] as const)(
       await expect(
         form.submitByToken(token, { productId: "excluded", rating: 4, body: "I bought this." }),
       ).rejects.toMatchObject({ code: "invalid_subject" });
+      const swapVariant = async () => {
+        await request.recordOrderCreated(id, {
+          ...order,
+          items: order.items.map((item) =>
+            item.productId === "socks" ? { ...item, variantId: "456" } : item,
+          ),
+        });
+      };
+      const racing = createCollectionService({
+        ...deps,
+        core: {
+          ...deps.core,
+          async submitReview(...args) {
+            await swapVariant();
+            return deps.core.submitReview(...args);
+          },
+        },
+      });
+      const socks = { productId: "socks", rating: 4 as const, body: "I bought these." };
+      await expect(racing.submitByToken(token, socks)).rejects.toMatchObject({
+        code: "invalid_subject",
+      });
+      expect(
+        (
+          await w.pool.query("select id from review where tenant_id=$1 and product_id='socks'", [
+            id,
+          ])
+        ).rows,
+      ).toEqual([]);
+      await request.recordOrderCreated(id, order);
       for (const [productId, rating] of [
         ["boots", 1],
         ["socks", 5],
@@ -122,6 +152,14 @@ it.each(["shopify", "commerce"] as const)(
         expect((await forVariant("small")).reviews).toHaveLength(0);
         expect((await forVariant("large")).reviews).toHaveLength(0);
         expect((await forVariant("large")).summary.count).toBe(1);
+        if (productId === "socks") {
+          await swapVariant();
+          await expect(form.submitByToken(token, socks)).rejects.toMatchObject({
+            code: "invalid_subject",
+          });
+          expect((await forVariant("123")).reviews).toHaveLength(1);
+          expect((await forVariant("456")).reviews).toHaveLength(0);
+        }
         await w.core.eraseReview(id, reviewId);
         expect((await reads.productPage(id, productId, {})).summary.count).toBe(0);
       }

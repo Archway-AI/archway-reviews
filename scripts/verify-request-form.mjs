@@ -165,6 +165,24 @@ async function verify(width, scheme) {
     await browser("click", "label[for=rating-5]");
     await browser("fill", "#body", "The kettle heats quickly.");
     await browser("click", ".cq input[value=Large]");
+    // Stall only the kettle attachment. Accelerate its idle watchdog while leaving
+    // the mug's real loopback upload and all other browser timers intact.
+    await inspect(`(() => {
+      const data = new DataTransfer();
+      const bytes = Uint8Array.from(atob("${png}"), c => c.charCodeAt(0));
+      data.items.add(new File([bytes],"stalled.png",{type:"image/png"}));
+      const input = document.querySelector("#media-input");
+      input.files = data.files;
+      input.dispatchEvent(new Event("change"));
+      const timer = window.setTimeout;
+      window.setTimeout = (callback,ms,...args) => timer(callback,ms===30000?100:ms,...args);
+      const send=XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function(file){
+        if (file.name !== "stalled.png") return send.call(this,file);
+        window.stalledTimeout=this.timeout;
+        this.abort=()=>{window.stalledAborted=true; this.onabort();};
+      };
+    })()`);
     const kettle = await state();
     await inspect("document.querySelector('[name=productId]:checked').focus()");
     await browser("press", "ArrowLeft");
@@ -176,6 +194,9 @@ async function verify(width, scheme) {
     await inspect("document.querySelector('[name=productId][value=p0]').click()");
     assert.deepEqual(await state(), { ...kettle, disabled: 2 });
     gate.resolve();
+    await browser("wait", "#uploads [data-tone=error]");
+    assert.equal(await inspect("window.stalledAborted"), true);
+    assert.equal(await inspect("window.stalledTimeout"), 300000);
     await browser("wait", "#next-btn:not([hidden]):enabled");
     await browser("click", "#next-btn");
     assert.deepEqual(await state(), mug);

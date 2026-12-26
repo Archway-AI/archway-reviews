@@ -395,6 +395,15 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(checkedValue(picked, "rating")).toBe("5");
     expect(picked).toContain('data-show="5"');
 
+    for (const product of ["unavailable", "prod-mug&productId=another"]) {
+      const stale = await (
+        await handler(htmlGet(`${APP}/v1/collect/${token}?productId=${product}&rating=5`))
+      ).text();
+      expect(checkedValue(stale, "productId")).not.toBeNull();
+      expect(checkedValue(stale, "rating")).toBeNull();
+      expect(stale).toContain('data-show=""');
+    }
+
     // With the program off the page carries no disclosure and no reward note.
     await enableIncentive(tenantId, { enabled: false });
     const off = await (await handler(htmlGet(`${APP}/v1/collect/${token}`))).text();
