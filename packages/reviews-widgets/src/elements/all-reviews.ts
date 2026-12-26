@@ -3,9 +3,10 @@
 // holds the small helpers the other list widgets share (scope, page loading, card actions, the
 // rating head).
 
+import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
-import { CARD_CSS, moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
+import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
 import { h, plural, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
@@ -94,17 +95,7 @@ export function cardActions(
   };
 }
 
-export const SUMMARY_CSS = `
-.ar-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:1.25rem 2.5rem;align-items:center;padding:1.25rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-sum{display:flex;align-items:center;gap:.75rem}
-.ar-avg{font-size:2.5rem;font-weight:700;line-height:1}
-.ar-sum-meta{display:grid;gap:.15rem}
-.ar-hist{display:grid;gap:.35rem;margin:0;padding:0;list-style:none}
-.ar-hrow{display:grid;grid-template-columns:4.5rem minmax(0,1fr) 2.5rem;gap:.6rem;align-items:center;font-size:.85rem}
-.ar-bar{height:8px;border-radius:99px;background:var(--_surface);overflow:hidden}
-.ar-bar>span{display:block;height:100%;background:var(--_star)}
-@media (max-width:600px){.ar-head{grid-template-columns:minmax(0,1fr);padding:1rem}}
-`;
+export { SUMMARY_CSS } from "./styles.ts";
 
 /** A bar track filled to `pct` percent. */
 export function bar(pct: number): HTMLSpanElement {
@@ -187,19 +178,6 @@ export function ratingHead(
   );
 }
 
-const CSS = `
-.ar-all{display:grid;gap:1rem}
-.ar-h{margin:0;font-size:1.5rem}
-.ar-filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}
-.ar-chip{min-height:36px;padding:.3rem .9rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg)}
-.ar-chip[aria-pressed=true]{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
-.ar-sort{min-height:36px;padding:.3rem .6rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:.75rem}
-.ar-list>.ar-empty,.ar-list>.ar-error{grid-column:1/-1}
-.ar-more{display:flex;justify-content:center}
-@media (max-width:600px){.ar-h{font-size:1.25rem}}
-`;
-
 interface Shell {
   readonly list: HTMLElement;
   readonly more: HTMLButtonElement;
@@ -208,7 +186,7 @@ interface Shell {
 
 export class ArchwayAllReviews extends ArchwayElement {
   static readonly observedAttributes = ["page-size", "heading", "scope", "product-id"];
-  protected readonly css = CARD_CSS + SUMMARY_CSS + CSS;
+  protected readonly css = CARD_CSS + SUMMARY_CSS + ALL_REVIEWS_CSS;
 
   #run = 0;
   #query: ReviewQuery = DEFAULT_QUERY;

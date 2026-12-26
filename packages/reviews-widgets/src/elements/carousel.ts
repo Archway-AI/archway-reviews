@@ -2,8 +2,9 @@
 // Previous / Next and the arrow keys move one card; the number of visible cards follows the
 // host width (1 / 2 / 3 / 4) and never exceeds `per-view`.
 
+import { CARD_CSS, CAROUSEL_CSS } from "./styles.ts";
 import { ArchwayElement, boolAttr, intAttr, starShape } from "./base.ts";
-import { CARD_CSS, reviewCard } from "./card.ts";
+import { reviewCard } from "./card.ts";
 import { h, icon, ICONS } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { cardActions, loadPage, once, resolveScope } from "./all-reviews.ts";
@@ -11,17 +12,6 @@ import { DEFAULT_QUERY, type ReviewPage, type Scope } from "./types.ts";
 import type { ReviewsApi } from "./api.ts";
 
 export const CAROUSEL_TAG = "archway-reviews-carousel";
-
-const CSS = `
-.ar-car{display:grid;gap:.75rem}
-.ar-top{display:flex;align-items:center;gap:.75rem}
-.ar-h{margin:0;font-size:1.25rem}
-.ar-nav{display:flex;gap:.4rem;margin-inline-start:auto}
-.ar-track{display:flex;gap:1rem;overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px}
-.ar-track::-webkit-scrollbar{display:none}
-.ar-slide{flex:0 0 calc((100% + 1rem) / var(--pv) - 1rem);min-width:0;display:grid;scroll-snap-align:start}
-.ar-icon-btn:disabled{opacity:.4;cursor:default}
-`;
 
 export class ArchwayReviewsCarousel extends ArchwayElement {
   static readonly observedAttributes = [
@@ -32,7 +22,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     "limit",
     "heading",
   ];
-  protected readonly css = CARD_CSS + CSS;
+  protected readonly css = CARD_CSS + CAROUSEL_CSS;
 
   #run = 0;
   #slides: HTMLElement[] = [];

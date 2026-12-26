@@ -3,8 +3,9 @@
 // to the element that opened it. Video plays MP4 directly, or HLS where the browser supports it
 // natively (Safari, iOS); other browsers fall back to the MP4 source.
 
+import { CARD_CSS, LIGHTBOX_CSS } from "./styles.ts";
 import { ArchwayElement, define } from "./base.ts";
-import { CARD_CSS, authorName, disclosureBadges, profileLine } from "./card.ts";
+import { authorName, disclosureBadges, profileLine } from "./card.ts";
 import { activeIn, append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
@@ -16,31 +17,6 @@ export interface LightboxOptions {
   /** Gets focus back on close. Defaults to the focused element, looking inside shadow roots. */
   readonly opener?: HTMLElement;
 }
-
-const CSS = `
-:host{display:contents}
-.ar-lb{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,32px);background:var(--_overlay)}
-.ar-lb-panel{position:relative;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);width:min(1100px,100%);max-height:100%;overflow:hidden;border-radius:var(--_radius);background:var(--_bg);color:var(--_text)}
-.ar-lb-stage{position:relative;display:grid;place-items:center;min-height:320px;background:#000}
-.ar-lb-stage img,.ar-lb-stage video{display:block;max-width:100%;max-height:min(82vh,820px);object-fit:contain}
-.ar-lb-c{display:contents}
-.ar-lb-side{display:grid;align-content:start;gap:.6rem;padding:1.25rem;overflow:auto;max-height:min(86vh,860px)}
-.ar-lb-close{position:absolute;top:.6rem;right:.6rem;z-index:2}
-.ar-lb-nav{position:absolute;top:50%;transform:translateY(-50%);z-index:1;background:rgba(255,255,255,.92);color:#111;border:0}
-.ar-lb-prev{left:.6rem}.ar-lb-next{right:.6rem}
-.ar-lb-count{font-size:.8rem;color:var(--_muted)}
-.ar-lb-head{display:flex;flex-wrap:wrap;gap:.4rem .6rem;align-items:center}
-.ar-lb-body{margin:0;white-space:pre-line;overflow-wrap:anywhere}
-.ar-lb-title{margin:0;font-size:1.05rem}
-.ar-lb-product a{color:var(--_accent)}
-@media (max-width:760px){
-  .ar-lb{padding:0;place-items:stretch}
-  .ar-lb-panel{grid-template-columns:1fr;grid-template-rows:auto 1fr;border-radius:0;height:100%}
-  .ar-lb-stage{min-height:0}
-  .ar-lb-stage img,.ar-lb-stage video{max-height:56vh}
-  .ar-lb-side{max-height:none}
-}
-`;
 
 /** The focused element, looking through open shadow roots (the page sees only the outer host). */
 function deepActive(doc: Document): HTMLElement | null {
@@ -67,7 +43,7 @@ interface View {
 }
 
 export class ArchwayMediaLightbox extends ArchwayElement {
-  protected readonly css = CARD_CSS + CSS;
+  protected readonly css = CARD_CSS + LIGHTBOX_CSS;
   #items: readonly MediaItem[] = [];
   #index = 0;
   #options: LightboxOptions = {};
