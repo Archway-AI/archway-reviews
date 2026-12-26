@@ -115,7 +115,13 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Compare independent star counts")).toContain(
       "test/service/migration-cutover.test.ts",
     );
-    expect(files("Withhold after a review during dispatch")).toEqual(
+    expect(files("Withhold after a review during dispatch")).toContain(
+      "test/service/request-early-receipt.test.ts",
+    );
+    expect(files("Stop on completion")).toContain("test/service/request-early-receipt.test.ts");
+    expect(files("Pin and reorder")).toContain("scripts/check-studio-inbox.mjs");
+    expect(files("Set a default")).toContain("apps/admin/test/review-migration.test.tsx");
+    expect(files("Cancel an order")).toEqual(
       shopify ? ["test/service/r4-c-request-fencing.test.ts"] : [],
     );
     expect(files("Opt out of SMS")).toEqual(

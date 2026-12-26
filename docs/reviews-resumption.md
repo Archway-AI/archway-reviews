@@ -2,6 +2,8 @@
 
 **Hold pilot and production.** Work started from `402ddd3b66b5e27dd889b0a5afa505b0116fe569` on 25 December 2026. The 33-file recovery patch applied cleanly in isolation. Its SHA-256 was `b1b1c1723f43a015c488b40da83a97c03fc3f594633c02defd9d2003b7ced5fb`. Both initial TS18046 errors reproduced. The [workspace regression](../test/service/review-workspace.test.ts) now verifies the JSON array and each ID at runtime before checking field names, order and revisions.
 
+The follow-up covers [mixed-load inbox results and request reports](inbox-tail-and-request-outcomes.md), [cold import planning](cold-import-followup.md), [recovery, reminder and delivery evidence](collection-evidence.md) and [recurring fit reports](reviews-intelligence-followup.md). Keep the original measurements for comparison.
+
 See [the 26 December verification](#verification-on-26-december-2026) for the latest combined run, publication checks and longer inbox comparison. Earlier measurements below are retained against their original revisions.
 
 ## Comparison register

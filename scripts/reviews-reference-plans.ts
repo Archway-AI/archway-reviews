@@ -136,11 +136,18 @@ export const localChecks: LocalCheck[] = [
     tasks: [
       "Save a personal view",
       "Share a team view",
+      "Pin and reorder",
+      "Edit and delete",
+      "Set a default",
       "Detect conflicting saves",
       "Verify store isolation",
     ],
     scope: "Versioned per-operator filters with opt-in team sharing. Excludes search text.",
-    files: ["test/service/review-workspace.test.ts", "apps/admin/test/review-migration.test.tsx"],
+    files: [
+      "test/service/review-workspace.test.ts",
+      "apps/admin/test/review-migration.test.tsx",
+      "scripts/check-studio-inbox.mjs",
+    ],
   },
   {
     id: "R02",
@@ -202,11 +209,18 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C01",
-    tasks: ["Cancel an order", "Withhold after a review during dispatch"],
+    tasks: ["Cancel an order"],
     scope:
       "Email eligibility after a durable claim and before transport on a simulated Shopify order.",
     host: "Shopify Plus",
     files: ["test/service/r4-c-request-fencing.test.ts"],
+  },
+  {
+    id: "C01",
+    tasks: ["Withhold after a review during dispatch"],
+    scope:
+      "Synthetic email claim and delayed provider acknowledgement with a signed review outside the invitation product limit.",
+    files: ["test/service/request-early-receipt.test.ts"],
   },
   {
     id: "C01",
@@ -219,7 +233,19 @@ export const localChecks: LocalCheck[] = [
     host: "Shopify Plus",
     tasks: ["Change a reminder", "Stop on completion"],
     scope: "Reduced caps on queued SMS and email, submission before dispatch.",
-    files: ["test/service/w0a-reminders.test.ts", "test/service/sms-requests.test.ts"],
+    files: [
+      "test/service/w0a-reminders.test.ts",
+      "test/service/sms-requests.test.ts",
+      "test/service/request-early-receipt.test.ts",
+    ],
+  },
+  {
+    id: "C02",
+    host: "Archway Commerce",
+    tasks: ["Stop on completion"],
+    scope:
+      "Delayed acknowledgement of the first email after signed-link acceptance. Synthetic capture only.",
+    files: ["test/service/request-early-receipt.test.ts"],
   },
   {
     id: "C03",
@@ -307,6 +333,7 @@ export const localChecks: LocalCheck[] = [
     files: [
       "test/service/analytics.test.ts",
       "test/store/request-cohort.test.ts",
+      "test/service/request-bounce.test.ts",
       "apps/admin/test/analytics-view.test.tsx",
       "scripts/check-studio-inbox.mjs",
     ],

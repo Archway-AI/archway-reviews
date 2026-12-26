@@ -162,6 +162,21 @@ A later run on `10a7a16` used the new final review check. Each of 600 timed synt
 
 The query-count check guards against per-line queries. It includes transaction control and workflow bookkeeping. It counts calls to `pg.Client.query`, which can differ from network round trips. Peak RSS is the cumulative process high-water mark. The run used a shared Mac Studio, Node 24.22.2 and local PostgreSQL 18.4 with test durability settings. The host groups ran sequentially under changing load. These figures cannot establish a host advantage, tail-latency objective or production capacity.
 
+## When review acceptance races dispatch
+
+The [early receipt fixture](../test/service/request-early-receipt.test.ts) pauses the synthetic sender before transport and again after the provider begins accepting a request. It covers both Shopify and Commerce. There is no live account or delivery claim in these checks.
+
+- A signed-link acceptance on a claimed first request can stamp its earliest submission time while it stays scheduled. Only a confirmed sender result can advance that invitation. Refusal clears provisional attribution. Cancellation remains terminal even after the provider has accepted a message.
+- The final checks for email and SMS now consider a signed-link review of another eligible product on this order, including one outside the rendered product limit. A review from a different tenant or an erased review cannot satisfy this condition. Neither channel gains permission to send.
+- The paired reminder and order tests used one permitted product in the message and a second eligible product on the form. Before the correction, the email or next SMS could still go out. The revised capture checks held them back. The synthetic delivery benchmark still observed 149 application database calls at one, seven and 500 lines for each host.
+
+```sh
+unset TEST_DATABASE_URL
+pnpm test --maxWorkers=1 --silent=false test/service/request-early-receipt.test.ts \
+  test/service/sms-requests.test.ts test/service/request-delivery-scale.test.ts \
+  test/service/request-bounce.test.ts test/service/r4-c-request-fencing.test.ts
+```
+
 ## Remaining evidence
 
 - Profile the 149 calls by workflow step, transaction overhead, lock wait and transport cost on a controlled worker. Test mixed-tenant contention and compare changes against an interleaved baseline.
