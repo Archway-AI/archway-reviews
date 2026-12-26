@@ -183,6 +183,52 @@ it.each(scenarios)(
   },
 );
 
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "holds earlier private copies at the stream limit and refuses to evict them",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "shopify")!;
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "private-copy.example.org",
+      });
+      const csv = [
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public",
+        ...Array.from({ length: 150_000 }, (_, i) => "r" + i + ",42,5,1,Wrong,false,Private,false"),
+        ...Array.from(
+          { length: 500 },
+          (_, i) => "r" + i + ",42,4,4,Valid " + i + ",true,Private,true",
+        ),
+        "last,42,1,5,Wrong,false,Private,false",
+      ].join("\n");
+      await measure(vendor, "reply-restriction-limit", 150_501, () =>
+        expect(
+          svc.importCsvStream(id, {
+            source: vendor.source,
+            ...csvImportHashes(vendor.source, csv),
+            chunks: [csv],
+          }),
+        ).rejects.toMatchObject({
+          code: "invalid_content",
+          detail: { reason: "too_many_reply_restrictions" },
+        }),
+      );
+      const { rows } = await w.pool.query(
+        `select count(*)::int as saved, count(*) filter(where shown_on_site or emailed)::int as released
+          from reply where tenant_id=$1`,
+        [id],
+      );
+      expect(rows).toEqual([{ saved: 500, released: 0 }]);
+      expect((await svc.listImports(id)).map((run) => run.status)).toEqual(["failed"]);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+  120_000,
+);
+
 // Opt in on a disposable Postgres instance. No customer file or provider calls.
 it
   .runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)
