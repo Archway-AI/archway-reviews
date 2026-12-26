@@ -156,14 +156,14 @@ it.each(["shopify", "commerce"] as const)(
         );
         expect(legacy.rows[0].reviews).toMatchObject([{ id: reviewId, attributes: [] }]);
         expect(bundle.reviews).toEqual([expect.objectContaining({ id: reviewId, attributes: [] })]);
-        const page = await reads.productPage(id, "boots", {
+        const filtered = await reads.productPage(id, "boots", {
           filters: {
             verifiedOnly: false,
             withMedia: false,
             attribute: { key: "width", value: "Wide" },
           },
         });
-        expect(page.reviews).toHaveLength(0);
+        expect(filtered.reviews).toHaveLength(0);
       }
       await expectNoProductDisclosure();
       await questions.update(id, created.id, { variantIds: ["medium"] }, lead);

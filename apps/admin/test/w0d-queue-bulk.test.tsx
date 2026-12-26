@@ -62,22 +62,23 @@ const outcome = (
     failed: failed.map((failure) => ({ ...failure, code: "stale_revision" })),
   }) as unknown as AdminBulkDecideResult;
 
+const queueForTenant = (tenantId: string) => (
+  <TenantContext
+    value={{
+      state: "verified",
+      tenantId,
+      store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
+    }}
+  >
+    <QueueTab />
+  </TenantContext>
+);
+
 describe("W0d bulk moderation: selection", () => {
   it("never displays the previous store's rows or alerts while the next store loads or fails", async () => {
-    const render = (tenantId: string) => (
-      <TenantContext
-        value={{
-          state: "verified",
-          tenantId,
-          store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
-        }}
-      >
-        <QueueTab />
-      </TenantContext>
-    );
     const queue = deferred<Awaited<ReturnType<ReviewsAdminClient["getModerationQueue"]>>>();
     const alerts = deferred<Awaited<ReturnType<ReviewsAdminClient["getModerationAlerts"]>>>();
-    const view = mount(render("A"), {
+    const view = mount(queueForTenant("A"), {
       client: {
         ...sample,
         getModerationQueue: vi
@@ -94,7 +95,7 @@ describe("W0d bulk moderation: selection", () => {
     await settle();
     expect(view.container.textContent).toContain("Buyer 1");
     expect(view.container.querySelector("[data-alert-kind]")).not.toBeNull();
-    view.rerender(render("B"));
+    view.rerender(queueForTenant("B"));
     await settle();
     const checkEmpty = () => {
       expect(view.container.textContent).not.toContain("Buyer 1");
@@ -109,15 +110,9 @@ describe("W0d bulk moderation: selection", () => {
     checkEmpty();
   });
   it("never carries a selection or an unconfirmed retry to another authenticated store", async () => {
-    const store = { name: "Fieldwork Goods", domain: "fieldworkgoods.example.com", timezone: null };
-    const render = (tenantId: string) => (
-      <TenantContext value={{ state: "verified", tenantId, store }}>
-        <QueueTab />
-      </TenantContext>
-    );
     const items = await queueOf(1);
     const bulkDecide = vi.fn().mockRejectedValue(new Error("Interrupted"));
-    const view = mount(render("A"), {
+    const view = mount(queueForTenant("A"), {
       client: { ...sample, getModerationQueue: async () => items, bulkDecide },
     });
     mounted.push(view);
@@ -126,7 +121,7 @@ describe("W0d bulk moderation: selection", () => {
     click(byText(view.container, "button", "Publish selected (1)"));
     await settle();
     expect(view.container.textContent).toContain("Retry publishing (1)");
-    view.rerender(render("B"));
+    view.rerender(queueForTenant("B"));
     await settle();
     expect(view.container.querySelector("[data-bulk-outcome]")).toBeNull();
     expect(view.container.textContent).not.toContain("Publish selected");

@@ -39,28 +39,29 @@ const alertRows = (container: HTMLElement) => [
 const statusCount = (container: HTMLElement, status: string) =>
   alertRows(container).filter((row) => row.textContent?.includes(status)).length;
 
+const activityForTenant = (tenantId: string) => (
+  <TenantContext
+    value={{
+      state: "verified",
+      tenantId,
+      store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
+    }}
+  >
+    <ActivityView />
+  </TenantContext>
+);
+
 describe("R7 P2-02 Activity reads alert status from one full-history query", () => {
   it("does not show another store's moderation history on a failed request", async () => {
-    const render = (tenantId: string) => (
-      <TenantContext
-        value={{
-          state: "verified",
-          tenantId,
-          store: { name: tenantId, domain: `${tenantId}.example.com`, timezone: null },
-        }}
-      >
-        <ActivityView />
-      </TenantContext>
-    );
     const getModerationAlerts = vi
       .fn()
       .mockResolvedValueOnce([await sampleAlert()])
       .mockRejectedValue(new Error("Offline"));
-    const view = mount(render("A"), { client: { ...sample, getModerationAlerts } });
+    const view = mount(activityForTenant("A"), { client: { ...sample, getModerationAlerts } });
     mounted.push(view);
     await settle();
     expect(alertRows(view.container)).toHaveLength(1);
-    view.rerender(render("B"));
+    view.rerender(activityForTenant("B"));
     expect(alertRows(view.container)).toHaveLength(0);
     await settle();
     expect(getModerationAlerts).toHaveBeenCalledTimes(2);

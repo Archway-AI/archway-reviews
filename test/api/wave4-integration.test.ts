@@ -84,7 +84,7 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
           visibility: "public",
           createdAt: "2025-03-02T01:00:00.000Z",
           body: "可以用它来泡茶吗？",
-          answers: Array.from({ length: 5 }, (_, j) => ({
+          answers: Array.from({ length: 5 }, (_reply, j) => ({
             id: String(i * 5 + j + 1),
             visibility: "public",
             authorKind: "merchant",
