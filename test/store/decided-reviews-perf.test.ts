@@ -527,4 +527,30 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
     // 8 s request timeout; the plan and revision-row assertions above stay strict.
     expect(ms[2]).toBeLessThan(250);
   });
+
+  it("keeps an empty inbox bounded after a pending-only import", async () => {
+    const { id } = await w.tenant();
+    const pending = 2_000;
+    await w.pool.query(
+      `with imported as (
+         insert into review (
+           tenant_id, subject_kind, source, collection_method, app_verification_status,
+           verification_method, state, current_revision, submitted_at, created_at, updated_at)
+         select $1, 'store', 'api', 'unsolicited', 'unverified', 'none', 'pending', 1, $2, $2, $2
+         from generate_series(1, $3::int) returning id
+       )
+       insert into review_revision (tenant_id, review_id, n, rating, body, body_hash, submitted_at)
+       select $1, id, 1, 3, 'Pending', md5(id::text), $2 from imported`,
+      [id, w.clock.now(), pending],
+    );
+    await w.pool.query("analyze review");
+    const result = await withRepeatableReadTenantTransaction(appPool, id, (db) =>
+      decidedReviewPage(db, id, page),
+    );
+    expect(result).toEqual({ ...page, total: 0, items: [] });
+    const [count] = await explainPage(page, id);
+    expect(count!.plan["Shared Hit Blocks"] + count!.plan["Shared Read Blocks"]).toBeLessThan(
+      pending / 2,
+    );
+  });
 });

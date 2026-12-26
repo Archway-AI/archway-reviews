@@ -181,9 +181,10 @@ const PUBLISHED_BY_RATING = `from review_revision v
   where v.tenant_id = $1 and ${DECIDED_REVIEW}`;
 
 /**
- * Bound the decision scan by the tenant's first and last decided review
- * IDs. Remove only exact (review, decision) reversal targets, then count
- * the distinct surviving review IDs that are still in a decided state.
+ * Start the partial decision index at this tenant's lowest review ID.
+ * Filtering the lower bound by state can scan a pending-only store.
+ * EXCEPT removes exact reversal targets. INTERSECT counts each decided
+ * review with a surviving decision once.
  */
 const COUNT_INBOX = `select count(*)::int as total from (
   select r.id from review r where ${DECIDED_REVIEW}
@@ -191,9 +192,7 @@ const COUNT_INBOX = `select count(*)::int as total from (
   select review_id from (
     select d.review_id, d.id from decision d
     where d.tenant_id = $1 and ${REVIEW_DECISION}
-      and d.review_id between
-        (select id from review r where ${DECIDED_REVIEW} order by id limit 1) and
-        (select id from review r where ${DECIDED_REVIEW} order by id desc limit 1)
+      and d.review_id >= (select id from review where tenant_id = $1 order by id limit 1)
     except
     select review_id, reverts_decision_id from decision
     where tenant_id = $1 and reverts_decision_id is not null
