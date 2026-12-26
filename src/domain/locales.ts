@@ -263,6 +263,9 @@ export interface FormClientStrings {
   readonly chooseRating: string;
   readonly writeBody: string;
   readonly sending: string;
+  readonly checkReceipt: string;
+  readonly pendingReceipt: string;
+  readonly recovered: string;
   readonly waiting: string;
   readonly uploading: string;
   readonly added: string;
@@ -658,7 +661,7 @@ const FORM_EN: FormStrings = {
       "404": "This order can no longer be reviewed.",
       "410": "This review link has expired.",
       "429": "You have sent this review several times today. Please try again tomorrow.",
-      "0": "We couldn’t confirm your review. No files were sent. Copy your draft and reopen your link later to check this item.",
+      "0": "We couldn’t confirm your review. No files were sent. Copy your draft before leaving this page.",
       other: "We could not send your review. Please try again.",
     },
     uploadErrors: {
@@ -674,6 +677,9 @@ const FORM_EN: FormStrings = {
     chooseRating: "Choose a star rating.",
     writeBody: "Write a few words about this item.",
     sending: "Sending your review…",
+    checkReceipt: "Check review status",
+    pendingReceipt: "We can’t confirm this review yet. Check again later.",
+    recovered: "No files were sent with this submission.",
     waiting: "Waiting…",
     uploading: "Uploading…",
     added: "Added",
@@ -779,7 +785,7 @@ const FORM_ES: FormStrings = {
       "404": "Este pedido ya no se puede valorar.",
       "410": "Este enlace de valoración ha caducado.",
       "429": "Has enviado esta opinión varias veces hoy. Inténtalo de nuevo mañana.",
-      "0": "No pudimos confirmar el envío de tu opinión. No se enviaron archivos. Copia tu borrador y vuelve a abrir el enlace más tarde para comprobar este artículo.",
+      "0": "No pudimos confirmar el envío de tu opinión. No se enviaron archivos. Copia tu borrador antes de salir de esta página.",
       other: "No hemos podido enviar tu opinión. Inténtalo de nuevo.",
     },
     uploadErrors: {
@@ -795,6 +801,9 @@ const FORM_ES: FormStrings = {
     chooseRating: "Elige una valoración con estrellas.",
     writeBody: "Escribe unas palabras sobre este artículo.",
     sending: "Enviando tu opinión…",
+    checkReceipt: "Comprobar el estado de la opinión",
+    pendingReceipt: "Aún no podemos confirmar tu opinión. Vuelve a comprobarlo más tarde.",
+    recovered: "No se enviaron archivos con esta opinión.",
     waiting: "Esperando…",
     uploading: "Subiendo…",
     added: "Añadido",
@@ -901,7 +910,7 @@ const FORM_FR: FormStrings = {
       "404": "Cette commande ne peut plus être évaluée.",
       "410": "Ce lien d'évaluation a expiré.",
       "429": "Vous avez envoyé cet avis plusieurs fois aujourd'hui. Veuillez réessayer demain.",
-      "0": "Nous n’avons pas pu confirmer l’envoi de votre avis. Aucun fichier n’a été envoyé. Copiez votre brouillon et rouvrez le lien plus tard pour vérifier cet article.",
+      "0": "Nous n’avons pas pu confirmer l’envoi de votre avis. Aucun fichier n’a été envoyé. Copiez votre brouillon avant de quitter cette page.",
       other: "Impossible d'envoyer votre avis. Veuillez réessayer.",
     },
     uploadErrors: {
@@ -917,6 +926,10 @@ const FORM_FR: FormStrings = {
     chooseRating: "Choisissez un nombre d'étoiles.",
     writeBody: "Écrivez quelques mots sur cet article.",
     sending: "Envoi de votre avis…",
+    checkReceipt: "Vérifier le statut de l’avis",
+    pendingReceipt:
+      "Nous ne pouvons pas encore confirmer la réception de votre avis. Réessayez plus tard.",
+    recovered: "Aucun fichier n’a été envoyé avec cet avis.",
     waiting: "En attente…",
     uploading: "Envoi en cours…",
     added: "Ajouté",
@@ -1024,7 +1037,7 @@ const FORM_IT: FormStrings = {
       "404": "Questo ordine non può più essere recensito.",
       "410": "Questo link per la recensione è scaduto.",
       "429": "Hai inviato questa recensione più volte oggi. Riprova domani.",
-      "0": "Non abbiamo potuto confermare l’invio della recensione. Nessun file è stato inviato. Copia la bozza e riapri il link più tardi per controllare questo articolo.",
+      "0": "Non abbiamo potuto confermare l’invio della recensione. Nessun file è stato inviato. Copia la bozza prima di lasciare questa pagina.",
       other: "Impossibile inviare la tua recensione. Riprova.",
     },
     uploadErrors: {
@@ -1040,6 +1053,10 @@ const FORM_IT: FormStrings = {
     chooseRating: "Scegli una valutazione in stelle.",
     writeBody: "Scrivi qualche parola su questo articolo.",
     sending: "Invio della recensione…",
+    checkReceipt: "Verifica lo stato della recensione",
+    pendingReceipt:
+      "Non possiamo ancora confermare la ricezione della recensione. Riprova più tardi.",
+    recovered: "Nessun file è stato inviato con questa recensione.",
     waiting: "In attesa…",
     uploading: "Caricamento…",
     added: "Aggiunto",
@@ -1148,7 +1165,7 @@ const FORM_SV: FormStrings = {
       "404": "Den här beställningen kan inte längre recenseras.",
       "410": "Länken till recensionen har gått ut.",
       "429": "Du har skickat den här recensionen flera gånger i dag. Försök igen i morgon.",
-      "0": "Vi kunde inte bekräfta att ditt omdöme kom fram. Inga filer skickades. Kopiera utkastet och öppna länken igen senare för att kontrollera varan.",
+      "0": "Vi kunde inte bekräfta att ditt omdöme kom fram. Inga filer skickades. Kopiera utkastet innan du lämnar sidan.",
       other: "Vi kunde inte skicka din recension. Försök igen.",
     },
     uploadErrors: {
@@ -1164,6 +1181,9 @@ const FORM_SV: FormStrings = {
     chooseRating: "Välj ett betyg med stjärnorna.",
     writeBody: "Skriv några ord om produkten.",
     sending: "Skickar din recension…",
+    checkReceipt: "Kontrollera omdömets status",
+    pendingReceipt: "Vi kan inte bekräfta ditt omdöme än. Kontrollera igen senare.",
+    recovered: "Inga filer skickades med omdömet.",
     waiting: "Väntar…",
     uploading: "Laddar upp…",
     added: "Tillagd",
@@ -1271,7 +1291,7 @@ const FORM_DA: FormStrings = {
       "404": "Denne ordre kan ikke længere anmeldes.",
       "410": "Dette anmeldelseslink er udløbet.",
       "429": "Du har sendt denne anmeldelse flere gange i dag. Prøv igen i morgen.",
-      "0": "Vi kunne ikke bekræfte, at din anmeldelse nåede frem. Ingen filer blev sendt. Kopiér din kladde, og åbn linket igen senere for at tjekke varen.",
+      "0": "Vi kunne ikke bekræfte, at din anmeldelse nåede frem. Ingen filer blev sendt. Kopiér din kladde, før du forlader siden.",
       other: "Vi kunne ikke sende din anmeldelse. Prøv igen.",
     },
     uploadErrors: {
@@ -1287,6 +1307,9 @@ const FORM_DA: FormStrings = {
     chooseRating: "Vælg et antal stjerner.",
     writeBody: "Skriv et par ord om varen.",
     sending: "Sender din anmeldelse…",
+    checkReceipt: "Tjek anmeldelsens status",
+    pendingReceipt: "Vi kan endnu ikke bekræfte din anmeldelse. Tjek igen senere.",
+    recovered: "Der blev ikke sendt filer med anmeldelsen.",
     waiting: "Venter…",
     uploading: "Uploader…",
     added: "Tilføjet",
@@ -1392,7 +1415,7 @@ const FORM_NO: FormStrings = {
       "404": "Denne bestillingen kan ikke lenger vurderes.",
       "410": "Lenken til omtalen har utløpt.",
       "429": "Du har sendt denne omtalen flere ganger i dag. Prøv igjen i morgen.",
-      "0": "Vi kunne ikke bekrefte at omtalen kom frem. Ingen filer ble sendt. Kopier utkastet og åpne lenken igjen senere for å sjekke varen.",
+      "0": "Vi kunne ikke bekrefte at omtalen kom frem. Ingen filer ble sendt. Kopier utkastet før du forlater siden.",
       other: "Vi kunne ikke sende omtalen din. Prøv igjen.",
     },
     uploadErrors: {
@@ -1408,6 +1431,9 @@ const FORM_NO: FormStrings = {
     chooseRating: "Velg antall stjerner.",
     writeBody: "Skriv noen ord om varen.",
     sending: "Sender omtalen din…",
+    checkReceipt: "Sjekk status for omtalen",
+    pendingReceipt: "Vi kan ikke bekrefte omtalen ennå. Sjekk igjen senere.",
+    recovered: "Ingen filer ble sendt med omtalen.",
     waiting: "Venter…",
     uploading: "Laster opp…",
     added: "Lagt til",
@@ -1506,7 +1532,7 @@ const FORM_JA: FormStrings = {
       "404": "このご注文はレビューできなくなりました。",
       "410": "このレビューリンクの有効期限が切れています。",
       "429": "本日このレビューは何度も送信されています。明日もう一度お試しください。",
-      "0": "レビューの送信を確認できませんでした。ファイルは送信されていません。下書きをコピーし、後でもう一度リンクを開いてこの商品をご確認ください。",
+      "0": "レビューの送信を確認できませんでした。ファイルは送信されていません。このページを離れる前に下書きをコピーしてください。",
       other: "レビューを送信できませんでした。もう一度お試しください。",
     },
     uploadErrors: {
@@ -1522,6 +1548,9 @@ const FORM_JA: FormStrings = {
     chooseRating: "星評価を選んでください。",
     writeBody: "この商品について簡単にご感想をお書きください。",
     sending: "レビューを送信中…",
+    checkReceipt: "レビューの送信状況を確認",
+    pendingReceipt: "レビューの受信をまだ確認できません。後でもう一度ご確認ください。",
+    recovered: "今回の送信にファイルは含まれていません。",
     waiting: "待機中…",
     uploading: "アップロード中…",
     added: "追加済み",
@@ -1613,7 +1642,7 @@ const FORM_KO: FormStrings = {
       "404": "이 주문은 더 이상 리뷰할 수 없어요.",
       "410": "리뷰 링크가 만료되었어요.",
       "429": "오늘 이 리뷰를 여러 번 보내셨어요. 내일 다시 시도해 주세요.",
-      "0": "리뷰가 접수됐는지 확인할 수 없어요. 파일은 전송되지 않았어요. 초안을 복사하고 나중에 링크를 다시 열어 이 상품을 확인해 주세요.",
+      "0": "리뷰가 접수됐는지 확인할 수 없어요. 파일은 전송되지 않았어요. 이 페이지를 떠나기 전에 초안을 복사해 주세요.",
       other: "리뷰를 보내지 못했어요. 다시 시도해 주세요.",
     },
     uploadErrors: {
@@ -1629,6 +1658,9 @@ const FORM_KO: FormStrings = {
     chooseRating: "별점을 선택해 주세요.",
     writeBody: "이 상품에 대한 후기를 간단히 적어 주세요.",
     sending: "리뷰를 보내는 중…",
+    checkReceipt: "리뷰 접수 상태 확인",
+    pendingReceipt: "아직 리뷰 접수 여부를 확인할 수 없어요. 나중에 다시 확인해 주세요.",
+    recovered: "이번 리뷰와 함께 전송된 파일은 없어요.",
     waiting: "대기 중…",
     uploading: "업로드 중…",
     added: "추가됨",
@@ -1720,7 +1752,7 @@ const FORM_ZH: FormStrings = {
       "404": "此订单已无法评价。",
       "410": "此评价链接已过期。",
       "429": "您今天已多次提交此评价，请明天再试。",
-      "0": "无法确认评价是否提交成功。未发送任何文件。请复制草稿，稍后重新打开链接查看此商品。",
+      "0": "无法确认评价是否提交成功。未发送任何文件。离开此页面前，请复制草稿。",
       other: "评价提交失败，请重试。",
     },
     uploadErrors: {
@@ -1736,6 +1768,9 @@ const FORM_ZH: FormStrings = {
     chooseRating: "请选择星级评分。",
     writeBody: "请简单写几句对此商品的评价。",
     sending: "正在提交评价…",
+    checkReceipt: "查看评价状态",
+    pendingReceipt: "暂时无法确认是否已收到评价。请稍后再查看。",
+    recovered: "本次提交未发送任何文件。",
     waiting: "请稍候…",
     uploading: "正在上传…",
     added: "已添加",
@@ -1838,7 +1873,7 @@ const FORM_DE: FormStrings = {
       "410": "Dieser Bewertungslink ist abgelaufen.",
       "429":
         "Sie haben diese Bewertung heute schon mehrmals gesendet. Bitte versuchen Sie es morgen erneut.",
-      "0": "Wir konnten den Eingang Ihrer Bewertung nicht bestätigen. Es wurden keine Dateien gesendet. Kopieren Sie Ihren Entwurf und öffnen Sie den Link später erneut, um diesen Artikel zu überprüfen.",
+      "0": "Wir konnten den Eingang Ihrer Bewertung nicht bestätigen. Es wurden keine Dateien gesendet. Kopieren Sie Ihren Entwurf, bevor Sie diese Seite verlassen.",
       other: "Ihre Bewertung konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
     },
     uploadErrors: {
@@ -1854,6 +1889,10 @@ const FORM_DE: FormStrings = {
     chooseRating: "Wählen Sie eine Sternebewertung.",
     writeBody: "Schreiben Sie ein paar Worte zu diesem Artikel.",
     sending: "Ihre Bewertung wird gesendet…",
+    checkReceipt: "Status der Bewertung prüfen",
+    pendingReceipt:
+      "Wir können den Eingang der Bewertung noch nicht bestätigen. Prüfen Sie den Status später erneut.",
+    recovered: "Bei dieser Übermittlung wurden keine Dateien gesendet.",
     waiting: "Bitte warten…",
     uploading: "Wird hochgeladen…",
     added: "Hinzugefügt",
@@ -1961,7 +2000,7 @@ const FORM_NL: FormStrings = {
       "404": "Deze bestelling kan niet meer worden beoordeeld.",
       "410": "Deze reviewlink is verlopen.",
       "429": "Je hebt deze review vandaag al meerdere keren verstuurd. Probeer het morgen opnieuw.",
-      "0": "We konden de ontvangst van je review niet bevestigen. Er zijn geen bestanden verzonden. Kopieer je concept en open de link later opnieuw om dit artikel te controleren.",
+      "0": "We konden de ontvangst van je review niet bevestigen. Er zijn geen bestanden verzonden. Kopieer je concept voordat je deze pagina verlaat.",
       other: "We konden je review niet versturen. Probeer het opnieuw.",
     },
     uploadErrors: {
@@ -1977,6 +2016,10 @@ const FORM_NL: FormStrings = {
     chooseRating: "Kies een aantal sterren.",
     writeBody: "Schrijf een paar woorden over dit artikel.",
     sending: "Je review wordt verstuurd…",
+    checkReceipt: "Reviewstatus controleren",
+    pendingReceipt:
+      "We kunnen de ontvangst van je review nog niet bevestigen. Controleer het later opnieuw.",
+    recovered: "Er zijn geen bestanden meegestuurd met deze review.",
     waiting: "Wachten…",
     uploading: "Uploaden…",
     added: "Toegevoegd",
@@ -2083,7 +2126,7 @@ const FORM_PT: FormStrings = {
       "404": "Este pedido não pode mais ser avaliado.",
       "410": "Este link de avaliação expirou.",
       "429": "Você já enviou esta avaliação várias vezes hoje. Tente novamente amanhã.",
-      "0": "Não foi possível confirmar o envio da sua avaliação. Nenhum arquivo foi enviado. Copie o rascunho e abra o link novamente mais tarde para conferir este item.",
+      "0": "Não foi possível confirmar o envio da sua avaliação. Nenhum arquivo foi enviado. Copie o rascunho antes de sair desta página.",
       other: "Não foi possível enviar sua avaliação. Tente novamente.",
     },
     uploadErrors: {
@@ -2099,6 +2142,10 @@ const FORM_PT: FormStrings = {
     chooseRating: "Escolha uma nota.",
     writeBody: "Escreva algumas palavras sobre este produto.",
     sending: "Enviando sua avaliação…",
+    checkReceipt: "Verificar o status da avaliação",
+    pendingReceipt:
+      "Ainda não podemos confirmar o recebimento da avaliação. Verifique novamente mais tarde.",
+    recovered: "Nenhum arquivo foi enviado com esta avaliação.",
     waiting: "Aguardando…",
     uploading: "Enviando…",
     added: "Adicionado",
@@ -2217,7 +2264,7 @@ const FORM_AR: FormStrings = {
       "404": "لم يعد بالإمكان تقييم هذا الطلب.",
       "410": "انتهت صلاحية رابط المراجعة هذا.",
       "429": "لقد أرسلت هذه المراجعة عدة مرات اليوم. يرجى المحاولة مرة أخرى غدًا.",
-      "0": "تعذّر تأكيد استلام مراجعتك. لم تُرسل أي ملفات. انسخ مسودتك وافتح الرابط مرة أخرى لاحقًا للتحقق من هذا المنتج.",
+      "0": "تعذّر تأكيد استلام مراجعتك. لم تُرسل أي ملفات. انسخ مسودتك قبل مغادرة هذه الصفحة.",
       other: "تعذّر إرسال مراجعتك. يرجى المحاولة مرة أخرى.",
     },
     uploadErrors: {
@@ -2233,6 +2280,9 @@ const FORM_AR: FormStrings = {
     chooseRating: "اختر تقييمًا بالنجوم.",
     writeBody: "اكتب بضع كلمات عن هذا المنتج.",
     sending: "جارٍ إرسال مراجعتك…",
+    checkReceipt: "التحقق من حالة المراجعة",
+    pendingReceipt: "لم نتمكن بعد من تأكيد استلام مراجعتك. تحقق مرة أخرى لاحقًا.",
+    recovered: "لم تُرسل أي ملفات مع هذه المراجعة.",
     waiting: "في الانتظار…",
     uploading: "جارٍ الرفع…",
     added: "تمت الإضافة",
@@ -2349,7 +2399,7 @@ const FORM_HE: FormStrings = {
       "404": "כבר לא ניתן לכתוב חוות דעת על ההזמנה הזו.",
       "410": "תוקף הקישור לחוות הדעת פג.",
       "429": "שלחתם את חוות הדעת הזו כמה פעמים היום. נסו שוב מחר.",
-      "0": "לא הצלחנו לאשר שהביקורת התקבלה. לא נשלחו קבצים. העתיקו את הטיוטה ופתחו את הקישור שוב מאוחר יותר כדי לבדוק את הפריט הזה.",
+      "0": "לא הצלחנו לאשר שהביקורת התקבלה. לא נשלחו קבצים. העתיקו את הטיוטה לפני שתעזבו את הדף.",
       other: "לא הצלחנו לשלוח את חוות הדעת. נסו שוב.",
     },
     uploadErrors: {
@@ -2365,6 +2415,9 @@ const FORM_HE: FormStrings = {
     chooseRating: "בחרו דירוג כוכבים.",
     writeBody: "כתבו כמה מילים על המוצר.",
     sending: "שולחים את חוות הדעת…",
+    checkReceipt: "בדיקת מצב הביקורת",
+    pendingReceipt: "עדיין לא ניתן לאשר את קבלת הביקורת. בדקו שוב מאוחר יותר.",
+    recovered: "לא נשלחו קבצים עם הביקורת הזו.",
     waiting: "ממתינים…",
     uploading: "מעלים…",
     added: "נוסף",
@@ -2472,7 +2525,7 @@ const FORM_FI: FormStrings = {
       "404": "Tätä tilausta ei voi enää arvioida.",
       "410": "Tämä arviolinkki on vanhentunut.",
       "429": "Olet lähettänyt tämän arvion jo useita kertoja tänään. Yritä uudelleen huomenna.",
-      "0": "Emme voineet vahvistaa arvostelusi vastaanottoa. Tiedostoja ei lähetetty. Kopioi luonnos ja avaa linkki myöhemmin uudelleen tarkistaaksesi tämän tuotteen.",
+      "0": "Emme voineet vahvistaa arvostelusi vastaanottoa. Tiedostoja ei lähetetty. Kopioi luonnos ennen kuin poistut tältä sivulta.",
       other: "Arviota ei voitu lähettää. Yritä uudelleen.",
     },
     uploadErrors: {
@@ -2488,6 +2541,10 @@ const FORM_FI: FormStrings = {
     chooseRating: "Valitse tähtiarvosana.",
     writeBody: "Kirjoita muutama sana tästä tuotteesta.",
     sending: "Lähetetään arviota…",
+    checkReceipt: "Tarkista arvostelun tila",
+    pendingReceipt:
+      "Emme voi vielä vahvistaa arvostelun vastaanottoa. Tarkista myöhemmin uudelleen.",
+    recovered: "Tämän arvostelun mukana ei lähetetty tiedostoja.",
     waiting: "Odotetaan…",
     uploading: "Ladataan…",
     added: "Lisätty",
@@ -2603,7 +2660,7 @@ const FORM_PL: FormStrings = {
       "404": "Tego zamówienia nie można już ocenić.",
       "410": "Ten link do opinii wygasł.",
       "429": "Ta opinia została dziś wysłana już kilka razy. Spróbuj ponownie jutro.",
-      "0": "Nie udało się potwierdzić odbioru opinii. Nie wysłano żadnych plików. Skopiuj wersję roboczą i otwórz link ponownie później, aby sprawdzić ten produkt.",
+      "0": "Nie udało się potwierdzić odbioru opinii. Nie wysłano żadnych plików. Skopiuj wersję roboczą przed opuszczeniem strony.",
       other: "Nie udało się wysłać opinii. Spróbuj ponownie.",
     },
     uploadErrors: {
@@ -2619,6 +2676,9 @@ const FORM_PL: FormStrings = {
     chooseRating: "Wybierz liczbę gwiazdek.",
     writeBody: "Napisz kilka słów o tym produkcie.",
     sending: "Wysyłanie opinii…",
+    checkReceipt: "Sprawdź status opinii",
+    pendingReceipt: "Nie możemy jeszcze potwierdzić odbioru opinii. Sprawdź ponownie później.",
+    recovered: "Z tą opinią nie wysłano żadnych plików.",
     waiting: "Oczekiwanie…",
     uploading: "Przesyłanie…",
     added: "Dodano",
@@ -2730,7 +2790,7 @@ const FORM_TR: FormStrings = {
       "404": "Bu sipariş artık değerlendirilemez.",
       "410": "Bu değerlendirme bağlantısının süresi doldu.",
       "429": "Bu değerlendirmeyi bugün birkaç kez gönderdiniz. Lütfen yarın tekrar deneyin.",
-      "0": "Yorumunuzun alındığını doğrulayamadık. Hiçbir dosya gönderilmedi. Taslağınızı kopyalayın ve bu ürünü kontrol etmek için bağlantıyı daha sonra tekrar açın.",
+      "0": "Yorumunuzun alındığını doğrulayamadık. Hiçbir dosya gönderilmedi. Bu sayfadan ayrılmadan önce taslağınızı kopyalayın.",
       other: "Değerlendirmeniz gönderilemedi. Lütfen tekrar deneyin.",
     },
     uploadErrors: {
@@ -2746,6 +2806,9 @@ const FORM_TR: FormStrings = {
     chooseRating: "Bir yıldız puanı seçin.",
     writeBody: "Bu ürün hakkında birkaç kelime yazın.",
     sending: "Değerlendirmeniz gönderiliyor…",
+    checkReceipt: "Yorumun durumunu kontrol et",
+    pendingReceipt: "Yorumun alındığını henüz doğrulayamıyoruz. Daha sonra tekrar kontrol edin.",
+    recovered: "Bu gönderiyle birlikte dosya gönderilmedi.",
     waiting: "Bekleniyor…",
     uploading: "Yükleniyor…",
     added: "Eklendi",

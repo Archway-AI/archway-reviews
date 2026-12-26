@@ -533,6 +533,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       const edit = randomUUID();
       const created = await post(first);
       expect(created.status).toBe(201);
+      expect(created.headers.get("idempotency-key")).toBe(first);
       const { reviewId } = (await created.json()) as { reviewId: string };
       expect((await post(first, token, "prod-mug", "Another draft")).status).toBe(409);
       expect((await post(first, token, "prod-kettle")).status).toBe(409);
@@ -540,6 +541,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       expect((await receipt("bad")).status).toBe(400);
       const positive = await receipt(first);
       expect(positive.status).toBe(200);
+      expect(positive.headers.get("idempotency-key")).toBe(first);
       expect(positive.headers.get("cache-control")).toBe("no-store");
       expect(await positive.json()).toEqual({ confirmed: true });
       expect(await (await receipt(edit)).json()).toEqual({ confirmed: false });

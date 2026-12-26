@@ -726,7 +726,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const answers = answerHooks(claims.tenantId, input);
       const hooks = {
         assertInTx,
-        async writeInTx(db: Db, reviewId: string) {
+        async writeInTx(db: Db, savedReviewId: string) {
           if (commandId) {
             // Concurrent callers can both pass preflight. Only the winning transaction
             // may commit its revision, screening, custom answers and downstream events.
@@ -737,13 +737,13 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 claims.tenantId,
                 commandId,
                 receiptDigest(token, context.matchedItem, context.variantId),
-                reviewId,
+                savedReviewId,
               ],
             );
             if (!saved.rowCount)
               throw new ReviewError("command_conflict", { reason: "duplicate_submission" });
           }
-          await answers.writeInTx?.(db, reviewId);
+          await answers.writeInTx?.(db, savedReviewId);
         },
       };
       const reviseExisting = async (existingId: string, variantId: string | null) => {

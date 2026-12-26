@@ -81,8 +81,11 @@ const NO_REFERRER_HEADERS = {
   "x-content-type-options": "nosniff",
 } as const;
 
-function respond(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: NO_REFERRER_HEADERS });
+function respond(status: number, body: unknown, commandId?: string): Response {
+  const headers = commandId
+    ? { ...NO_REFERRER_HEADERS, "idempotency-key": commandId }
+    : NO_REFERRER_HEADERS;
+  return new Response(JSON.stringify(body), { status, headers });
 }
 
 const HTML_HEADERS = {
@@ -243,6 +246,7 @@ const FORM_SCRIPT = `(function () {
   var doneView = byId("done-view");
   var uploads = byId("uploads");
   var nextBtn = byId("next-btn");
+  var checkBtn = byId("check-btn");
   var nextTitle = byId("next-title");
   var allDone = byId("all-done");
   var rewardMediaNote = byId("reward-media-note");
@@ -263,8 +267,22 @@ const FORM_SCRIPT = `(function () {
   }
   var picked = [];
   var reviewed = Object.create(null);
-  // Resubmitting the same order and product creates a revision.
-  var unconfirmed = new Set();
+  // Persist only an opaque scope and command ID in this navigation entry, before dispatch.
+  // A reload may race the commit. Missing confirmation must never trigger a second POST.
+  var unconfirmed = new Map();
+  function saveAttempt(product, id) {
+    var state = Object.assign({}, history.state);
+    var attempts = Object.assign({}, state.reviewAttempts);
+    if (id) attempts[product.dataset.scope] = id;
+    else delete attempts[product.dataset.scope];
+    state.reviewAttempts = attempts;
+    history.replaceState(state, "");
+  }
+  function clearAttempt(product) {
+    unconfirmed.delete(product);
+    // A blocked history update can only leave a stale, read-only check on reload.
+    try { saveAttempt(product, null); } catch {}
+  }
   var drafts = new Map();
   var currentProduct = selectedProduct();
   var busy = false;
@@ -463,7 +481,7 @@ const FORM_SCRIPT = `(function () {
     questions.forEach(limitChoices);
     showQuestions();
     setBusy(false);
-    if (unconfirmed.has(product)) say(SUBMIT_ERRORS[0], "error");
+    if (unconfirmed.has(product)) say(body.value ? SUBMIT_ERRORS[0] : msg.pendingReceipt, "error");
   }
   function nextUnreviewed(from) {
     var start = products.indexOf(from);
@@ -481,13 +499,14 @@ const FORM_SCRIPT = `(function () {
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
   }
-  function showDone(product) {
+  function showDone(product, recovered) {
+    byId("recovery-note").hidden = !recovered;
     byId("done-product").textContent = product.dataset.title;
     var next = nextUnreviewed(product);
     nextBtn.hidden = !next;
     nextTitle.textContent = next ? next.dataset.title : "";
     allDone.hidden = Boolean(next) || products.length < 2;
-    if (rewardMediaNote) rewardMediaNote.hidden = true;
+    if (rewardMediaNote) rewardMediaNote.hidden = !recovered;
     formView.hidden = true;
     doneView.hidden = false;
     window.scrollTo(0, 0);
@@ -566,28 +585,33 @@ const FORM_SCRIPT = `(function () {
     each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = locked; });
     form.querySelector(".products").disabled = nextBtn.disabled = busy;
     headline.readOnly = body.readOnly = displayName.readOnly = fileInput.disabled = locked;
+    checkBtn.hidden = !unconfirmed.has(currentProduct);
+    checkBtn.disabled = busy;
+    byId("submit-btn").hidden = !checkBtn.hidden;
     if (cfg.preview === "1") byId("submit-btn").disabled = true;
   }
-  async function postReview(payload) {
+  async function requestJson(url, commandId, payload) {
     // Keep the deadline active through the JSON body, even after headers arrive.
     var controller = new AbortController();
     var timer = setTimeout(function () { controller.abort(); }, 30000);
     try {
-      var res = await fetch(cfg.submitUrl, {
-        method: "POST",
+      var res = await fetch(url, {
+        method: payload ? "POST" : "GET",
+        cache: "no-store",
         credentials: "omit",
         redirect: "error",
         signal: controller.signal,
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(payload)
+        headers: { "content-type": "application/json", accept: "application/json", "idempotency-key": commandId },
+        body: payload ? JSON.stringify(payload) : undefined
       });
+      // Never attach files or acknowledge an earlier attempt's successful response.
+      if (res.ok && res.headers.get("idempotency-key") !== commandId) throw new Error();
       return { status: res.status, data: await res.json() };
     } finally {
       clearTimeout(timer);
     }
   }
-  function keepDraft(product) {
-    unconfirmed.add(product);
+  function keepDraft() {
     say(SUBMIT_ERRORS[0], "error");
     status.focus();
   }
@@ -610,11 +634,21 @@ const FORM_SCRIPT = `(function () {
     if (collected.missing) { say(msg.answerSummary, "error"); focusQuestion(collected.missing); return; }
     var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value, customAnswers: collected.answers };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
+    var commandId;
+    try {
+      commandId = crypto.randomUUID();
+      saveAttempt(product, commandId);
+    } catch {
+      say(SUBMIT_ERRORS.other, "error");
+      return status.focus();
+    }
+    unconfirmed.set(product, commandId);
     setBusy(true);
     say(msg.sending);
-    postReview(payload).then(function (res) {
+    requestJson(cfg.submitUrl, commandId, payload).then(function (res) {
       var data = res.data;
       if ([400, 401, 404, 410, 429].includes(res.status) && data && typeof data.error === "string") {
+        clearAttempt(product);
         if (data.error === "invalid_custom_answers") {
           setBusy(false);
           var first = showAnswerIssues(data.issues);
@@ -625,17 +659,56 @@ const FORM_SCRIPT = `(function () {
         say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
         return;
       }
-      if (!confirmedReview(res.status, data)) return keepDraft(product);
+      if (!confirmedReview(res.status, data)) return keepDraft();
+      clearAttempt(product);
       say("");
       markReviewed(product);
       showDone(product);
       return uploadAll(data.reviewId);
-    }, function () {
-      keepDraft(product);
-    }).finally(function () {
+    }, keepDraft).finally(function () {
       setBusy(false);
     });
   });
+
+  checkBtn.addEventListener("click", async function () {
+    var product = currentProduct;
+    var id = unconfirmed.get(product);
+    if (busy || !id || cfg.preview === "1") return;
+    setBusy(true);
+    say(msg.waiting);
+    try {
+      var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
+      if (res.status === 200 && res.data && res.data.confirmed === true) {
+        clearAttempt(product);
+        picked.forEach(function (m) { URL.revokeObjectURL(m.url); });
+        picked = [];
+        renderMedia();
+        say("");
+        markReviewed(product);
+        showDone(product, true);
+        return;
+      }
+    } catch {
+      // Unknown outcome. Keep the same command for another explicit status check.
+    } finally {
+      setBusy(false);
+    }
+    say(msg.pendingReceipt, "error");
+    status.focus();
+  });
+
+  var saved = history.state && history.state.reviewAttempts;
+  if (saved && cfg.preview !== "1") {
+    products.forEach(function (product) {
+      var id = saved[product.dataset.scope];
+      if (typeof id === "string" && id) unconfirmed.set(product, id);
+    });
+    var pending = products.find(function (product) { return unconfirmed.has(product); });
+    if (pending) {
+      pending.checked = true;
+      restoreProduct(pending);
+    }
+  }
 
   nextBtn.addEventListener("click", function () {
     var next = nextUnreviewed(selectedProduct());
@@ -655,7 +728,11 @@ const FORM_SCRIPT_HASH = cspHash(FORM_SCRIPT);
 /** Null endpoints render the preview: same page, submissions off. */
 interface HostedFormPage {
   readonly view: Omit<CollectionFormView, "orderId">;
-  readonly endpoints: { readonly submit: string; readonly mediaBase: string } | null;
+  readonly endpoints: {
+    readonly submit: string;
+    readonly receipt: string;
+    readonly mediaBase: string;
+  } | null;
   readonly query: URLSearchParams;
   readonly locale: Locale;
 }
@@ -802,7 +879,10 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const thumb = item.imageUrl
         ? `<img class="thumb" src="${escapeHtml(item.imageUrl)}" alt="" width="56" height="56">`
         : `<span class="thumb thumb-empty" aria-hidden="true">${escapeHtml([...item.title.trim()][0]?.toUpperCase() ?? "?")}</span>`;
-      return `<label class="product"><input class="vh" type="radio" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      const scope = createHash("sha256")
+        .update(JSON.stringify([endpoints?.submit, item.productId]))
+        .digest("base64url");
+      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
     })
     .join("\n");
 
@@ -866,7 +946,7 @@ ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` :
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-<form id="review-form" novalidate data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
+<form id="review-form" novalidate autocomplete="off" data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}
@@ -899,11 +979,12 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 </div>
 <div class="field">
 <label class="label" for="display-name">${escapeHtml(s.displayNameLabel)} <span class="opt">${escapeHtml(s.optional)}</span></label>
-<input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="nickname">
+<input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="off">
 <p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
 ${rewardBanner}
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
+<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
 <noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
@@ -912,6 +993,7 @@ ${rewardBanner}
 <div class="tick" aria-hidden="true">&#10003;</div>
 <h2 id="done-title">${escapeHtml(s.doneTitle)}</h2>
 <p class="lede">${withSlot(s.doneBody, "product", `<strong id="done-product"></strong>`)}</p>
+<p class="note" id="recovery-note" hidden>${escapeHtml(s.client.recovered)}</p>
 <ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 ${rewardNotes}
 <button class="submit" type="button" id="next-btn" hidden>${withSlot(s.nextItem, "title", `<span id="next-title"></span>`)}</button>
@@ -1247,7 +1329,11 @@ export function createCollectionHandler(
             200,
             renderHostedForm({
               view,
-              endpoints: { submit: `${base}/submit`, mediaBase: `${base}/reviews` },
+              endpoints: {
+                submit: `${base}/submit`,
+                receipt: `${base}/receipt`,
+                mediaBase: `${base}/reviews`,
+              },
               query: url.searchParams,
               locale: pageLocale(request, url, view.defaultLocale),
             }),
@@ -1274,7 +1360,7 @@ export function createCollectionHandler(
           product[0],
           commandId,
         );
-        return respond(200, { confirmed });
+        return respond(200, { confirmed }, commandId);
       }
 
       // POST /v1/collect/:token/submit
@@ -1316,7 +1402,7 @@ export function createCollectionHandler(
           },
           commandId,
         );
-        return respond(res.created ? 201 : 200, res);
+        return respond(res.created ? 201 : 200, res, commandId);
       }
 
       // POST /v1/collect/:token/questions/:questionId/answers (verified-buyer Q&A answer)

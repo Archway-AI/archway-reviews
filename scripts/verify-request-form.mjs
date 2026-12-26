@@ -11,6 +11,8 @@ import { FORM_STRINGS } from "../src/domain/locales.ts";
 
 const submissions = [];
 const uploads = [];
+const checks = [];
+let receiptGate;
 let gate;
 let failNextSubmit = false;
 let interruption;
@@ -47,13 +49,26 @@ const handler = createCollectionHandler({
         ],
       };
     },
-    async submitByToken(token, input) {
+    async hasSubmissionReceipt(token, productId, commandId) {
+      checks.push({ token, productId, commandId });
+      if (receiptGate) {
+        await receiptGate.promise;
+        return false;
+      }
+      return submissions.some(
+        (entry) =>
+          entry.token === token &&
+          entry.input.productId === productId &&
+          entry.commandId === commandId,
+      );
+    },
+    async submitByToken(token, input, commandId) {
       if (failNextSubmit) {
         failNextSubmit = false;
         throw new ReviewError("invalid_content");
       }
       const reviewId = randomUUID();
-      submissions.push({ input, reviewId });
+      submissions.push({ input, reviewId, token, commandId });
       await gate?.promise;
       if (token === "revision" && input.productId === "p0") {
         return { reviewId, created: false, revision: 2 };
@@ -87,8 +102,16 @@ const server = createServer(async (req, res) => {
       res.writeHead(500, { "content-type": "application/json" });
       return res.end('{"error":"internal_error"}');
     }
+    if (mode === "stale-receipt") {
+      const previous = submissions.at(-2);
+      res.writeHead(201, {
+        "content-type": "application/json",
+        "idempotency-key": previous.commandId,
+      });
+      return res.end(JSON.stringify({ reviewId: previous.reviewId, created: true, revision: 1 }));
+    }
     if (mode === "invalid-receipt") {
-      res.writeHead(response.status, { "content-type": "application/json" });
+      res.writeHead(response.status, Object.fromEntries(response.headers));
       return res.end(JSON.stringify({ reviewId: submissions.at(-1).reviewId }));
     }
     if (mode === "body") {
@@ -270,7 +293,10 @@ async function verify(width, scheme) {
       JSON.stringify({ width, scheme, submissions: submissions.length, uploads: uploads.length }),
     );
     const locale = width === 390 ? "es" : "en";
-    const modes = width === 390 ? ["headers", "server-error"] : ["body", "invalid-receipt"];
+    const modes =
+      width === 390
+        ? ["headers", "server-error", "stale-receipt"]
+        : ["body", "invalid-receipt", "reload-in-flight"];
     for (const mode of [...modes, "valid-edit"]) {
       const before = submissions.length;
       const filesBefore = uploads.length;
@@ -314,6 +340,39 @@ async function verify(width, scheme) {
           console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 1, uploads: 1 }));
           continue;
         }
+        if (mode === "reload-in-flight") {
+          // If history is unavailable, do not dispatch an untrackable review.
+          await inspect(`history.replaceState = () => { throw new Error("unavailable"); }`);
+          await browser("click", "#submit-btn");
+          await browser("wait", "#status[data-tone=error]");
+          assert.equal(submissions.length, before);
+          await inspect("delete history.replaceState");
+          interruption = { mode, resume };
+          await browser("click", "#submit-btn");
+          await browser("wait", "#check-btn:not([hidden]):disabled");
+          assert.equal(submissions.length, before + 1);
+          await browser("reload");
+          await browser("wait", "#check-btn:not([hidden]):enabled");
+          assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
+          await browser("click", "#check-btn");
+          await browser("wait", "#done-view:not([hidden])");
+          resume.resolve();
+          assert.equal(submissions.length, before + 1);
+          assert.equal(uploads.length, filesBefore);
+          console.info(
+            JSON.stringify({
+              width,
+              scheme,
+              locale,
+              mode,
+              submissions: 1,
+              uploads: 0,
+              reload: true,
+              checks: 1,
+            }),
+          );
+          continue;
+        }
         interruption = { mode, resume };
         await browser("click", "#submit-btn");
         await browser("wait", "#status[data-tone=error]");
@@ -348,15 +407,87 @@ async function verify(width, scheme) {
           ["p0", "p1"],
         );
         assert.equal(uploads.length, filesBefore);
+        const checksBefore = checks.length;
+        const attempt = submissions[before];
+        const marker = await inspect("history.state.reviewAttempts");
+        assert.equal(Object.keys(marker).length, 1);
+        assert.match(Object.keys(marker)[0], /^[A-Za-z0-9_-]{43}$/);
+        assert.deepEqual(Object.values(marker), [attempt.commandId]);
+        assert.match(attempt.commandId, /^[0-9a-f-]{36}$/);
+        assert.equal(await inspect("localStorage.length + sessionStorage.length"), 0);
         await browser("reload");
+        assert.deepEqual(await inspect("history.state"), { reviewAttempts: marker });
+        assert.equal(checks.length, checksBefore, "No automatic status check");
+        assert.deepEqual(await state(), {
+          product: "p0",
+          rating: "",
+          title: "",
+          text: "",
+          author: "",
+          photos: 0,
+          answer: "",
+          disabled: 2,
+        });
         assert.equal(
           await inspect("document.querySelector('#submit-btn').disabled"),
           true,
           "Reload must not enable a duplicate",
         );
-        console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 2, uploads: 0 }));
+        const messages = FORM_STRINGS[locale].client;
+        assert.equal(
+          await inspect("document.querySelector('#check-btn').textContent"),
+          messages.checkReceipt,
+        );
+        assert.equal(
+          await inspect("document.querySelector('#status').textContent"),
+          messages.pendingReceipt,
+        );
+        assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
+        receiptGate = Promise.withResolvers();
+        await browser("click", "#check-btn");
+        await inspect(`(() => {
+          document.querySelector('#check-btn').click();
+          document.querySelector('[name=productId][value=p1]').click();
+          document.querySelector('form').requestSubmit();
+        })()`);
+        assert.equal((await state()).product, "p0");
+        receiptGate.resolve();
+        await browser("wait", "#status[data-tone=error]");
+        receiptGate = undefined;
+        assert.equal(await inspect("document.activeElement.id"), "status");
+        assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
+        assert.deepEqual(await inspect("history.state.reviewAttempts"), marker);
+        assert.equal(checks.length, checksBefore + 1);
+        await inspect("document.querySelector('#check-btn').focus()");
+        await browser("press", "Enter");
+        await browser("wait", "#done-view:not([hidden])");
+        assert.equal(await inspect("document.activeElement.id"), "done-view");
+        assert.equal(
+          await inspect("document.querySelector('#done-product').textContent"),
+          "Stoneware mug",
+        );
+        assert.equal(await inspect("document.querySelector('#recovery-note').hidden"), false);
+        assert.deepEqual(await inspect("history.state.reviewAttempts"), {});
+        const check = { token: attempt.token, productId: "p0", commandId: attempt.commandId };
+        assert.deepEqual(checks.slice(checksBefore), [check, check]);
+        assert.equal(submissions.length, before + 2);
+        assert.equal(uploads.length, filesBefore);
+        console.info(
+          JSON.stringify({
+            width,
+            scheme,
+            locale,
+            mode,
+            submissions: 2,
+            uploads: 0,
+            reload: true,
+            checks: 2,
+          }),
+        );
       } finally {
         resume.resolve();
+        receiptGate?.resolve();
+        receiptGate = undefined;
         interruption = undefined;
       }
     }
@@ -374,7 +505,8 @@ try {
   } else {
     await verify(390, "light");
     await verify(1440, "dark");
-    assert.equal(submissions.length, 14);
+    assert.equal(submissions.length, 17);
+    assert.equal(checks.length, 11);
     assert.equal(uploads.length, 4);
   }
 } finally {

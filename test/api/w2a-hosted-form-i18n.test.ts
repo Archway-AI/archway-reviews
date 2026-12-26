@@ -87,7 +87,12 @@ describe("hosted review form language", () => {
     const warnings = new Set<string>();
     for (const locale of SUPPORTED_LOCALES) {
       const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
-      const { submitErrors } = JSON.parse(blobOf(html));
+      const { submitErrors, checkReceipt, pendingReceipt, recovered } = JSON.parse(blobOf(html));
+      expect(checkReceipt, locale).toBe(FORM_STRINGS[locale].client.checkReceipt);
+      expect(pendingReceipt, locale).toBe(FORM_STRINGS[locale].client.pendingReceipt);
+      expect(recovered, locale).toBe(FORM_STRINGS[locale].client.recovered);
+      expect(html, locale).toContain(`id="check-btn" hidden>${checkReceipt}</button>`);
+      expect(html, locale).toContain(`id="recovery-note" hidden>${recovered}</p>`);
       expect(submitErrors[0], locale).toBe(FORM_STRINGS[locale].client.submitErrors[0]);
       expect(submitErrors[0], locale).not.toBe(submitErrors[400]);
       warnings.add(submitErrors[0]);
