@@ -671,6 +671,11 @@ export function describeError(error: unknown): ErrorCopy {
         title: "Check the highlighted fields",
         description: "Some values were not accepted.",
       };
+    if (error.status === 503 && error.code === "busy")
+      return {
+        title: "Another change is still being saved",
+        description: "This decision was not saved. Wait a moment, then try again.",
+      };
     if (error.status === 429)
       return { title: "Too many requests", description: "Wait a moment and try again." };
     return {

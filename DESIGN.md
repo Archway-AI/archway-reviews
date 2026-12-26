@@ -18,6 +18,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - On Overview, stores with published reviews or shadow mode collapse the `Finish setup` card into a single-line active summary strip with an expandable `View setup` toggle.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
 - Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
+- The request schedule includes a local sample-order preview with product exclusions, marketing consent, opt-out and cancellation scenarios. The published review drawer can compare product width mentions in the latest two 28-day periods on demand. Show the denominator, opposing evidence, and sparse-data fallback.
 - Requests has an Email template tab. It edits the request email, previews it in a sandboxed frame at desktop and mobile widths, and sends a test email.
 - Collect has a QR codes section that previews and downloads printable SVG codes for the store or a product.
 

@@ -528,6 +528,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
    `requestPolicy.senderAdapter = "capture"` until mail is verified.
 2. Export reviews from the previous vendor. Record independent source totals by product, visibility and star rating before relying on the file. For Yotpo, collect Q&A separately and plan a final overlapping export at least 24 hours after the last source submission. For Judge.me, split exports at the 100,000-review file limit. For Okendo, compare attributes, incentives, variants and video separately.
 3. In Catalog & feeds → Import, check the preview against those totals. Resolve missing publication flags, private reply visibility, unreadable records, dates and omitted disclosures before sending data. The preview is advisory. It cannot validate product matches, tombstones, remote media or prior imports. Log aggregate discrepancies only.
+   Select **Check against store** and save the row report. Compare all parts against the independent source total. A repeated item across parts can merge at import. Resolve ambiguous product IDs and validate variant mappings first. Rating-only rows remain outside the publishable corpus. Stop if any discrepancy is unexplained.
 4. Import at `/v1/admin/imports`.
    The Studio copies the pictures of a CSV file afterwards, through `/v1/admin/imports/pictures`. Keep
    its browser tab open until the page shows the result. Do this while the previous vendor still
@@ -536,8 +537,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 **Verify.**
 
-- The import report's `counts.total` equals the vendor export's row count. Investigate any
-  `unmapped` or `conflicts`.
+- Count the preview records against every nonblank source row. The write report counts normalized records, so rating-only and unreadable records can be absent from that count. Explain all differences, including unmapped rows and conflicts. Run the [rating comparison](reviews-integration.md#compare-independent-ratings) against independent snapshots.
 - Compare published counts and each 1–5 star bucket for every product and store reviews, before and after grouping. Explain every difference, including merges and erasures. On 10 representative product pages verify the displayed average and count, replies, badges and media.
 - Before switching, complete the [migration checks](reviews-parity.md#1-switch-a-store-safely). Record any unresolved items and keep the original service available for rollback.
 - On Shopify, `product_rating_sync_state.synced_value` is set for every product with a published

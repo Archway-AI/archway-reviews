@@ -746,6 +746,10 @@ export function createAdminModerationHandler(
       }
       return jsonResponse(404, { error: "not_found" });
     } catch (error) {
+      // Only a single decision is atomic. Multipart imports and bulk commands can
+      // already have committed earlier work when a later lock times out.
+      if (route === "POST moderation/items/:id/decide" && isRecord(error) && error.code === "55P03")
+        return jsonResponse(503, { error: "busy" });
       if (error instanceof BulkReasonRefusal) {
         return jsonResponse(400, { error: error.code, detail: error.detail });
       }
