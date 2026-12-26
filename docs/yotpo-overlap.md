@@ -80,16 +80,29 @@ source reference, product mapping, supplied variant and exact reply text.
 It can hide an unchanged imported reply in that transaction, including a
 reply from another row in the same slice. It never emails the reply or
 replaces an operator edit. A rejected row cannot create a review, a reference
-or a reply. A withdrawal without a matching reference cannot constrain a
-future import. Resolve contradictory permissions across parts and exports
-before importing. A missing or erased review cannot supply a match.
+or a reply.
+
+If the rejected copy comes first, the importer keeps a digest of the
+restriction for the rest of that stream. A matching public copy cannot
+release the reply in a later transaction, even when adding a first reply
+to an existing review. The importer stops after 150,000 distinct restrictions
+per stream instead of forgetting earlier permissions. The failed transaction
+rolls back. Check earlier committed slices and correct the source before
+replaying the full stream.
+
+A future transaction cannot reverse past exposure. Keep the storefront and
+downstream writers paused throughout reconciliation. Resolve contradictory
+permissions across separate parts and exports before importing. Restrictions
+without a matching reference expire when the stream ends. An erased review
+cannot supply a match.
 
 ## Repeat the local measurements
 
 ```sh
 unset TEST_DATABASE_URL
 REVIEWS_OVERLAP_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/domain/yotpo-overlap.test.ts test/domain/vendor-overlap.test.ts
-pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts
+pnpm test --maxWorkers=1 test/service/yotpo-delta.test.ts test/service/review-workspace.test.ts
+REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/large-migration.test.ts -t 'stream limit'
 ```
 
 On 26 December 2026, three earlier Yotpo-only runs without the ledger each compared two generated files of 100,001 reviews. All counted 50,001 changes and 50,000 unchanged rows. Elapsed times were 1,329, 1,314 and 1,377 ms. Median throughput was 150,466 input rows/s and median Node CPU time was 1,470 ms. Peak process RSS reached 265,008 KiB including the test runner. Timings include generation of input chunks for the comparison and exclude receipt preparation, disk, database and network time. These observations cannot estimate tail latency.

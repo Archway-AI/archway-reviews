@@ -80,6 +80,8 @@ const IMPORT_ROWS_PER_TICK = 100;
 const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
+// One distinct restriction per row of the largest supported overlap comparison.
+const MAX_STREAM_REPLY_RESTRICTIONS = 150_000;
 
 export const CSV_IMPORT_FORMATS = {
   judgeme_csv: {
@@ -467,6 +469,12 @@ function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): Ma
   return { row: { ...row, replyBody }, resolvedProductId, keyCandidates: [] };
 }
 
+function replyRestrictionKey({ row, resolvedProductId }: MatchInput, variantId: string | null) {
+  return sha256Hex(
+    JSON.stringify([row.source, row.sourceId, resolvedProductId, variantId, row.replyBody]),
+  );
+}
+
 async function loadImportMatches(
   db: pg.PoolClient,
   tenantId: string,
@@ -676,6 +684,18 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const publishedTargetState: PublicationState = pubStep.to;
     const pendingTargetState: PublicationState = pendStep.to;
 
+    // An earlier rejected row may have no review to lock yet. Carry only its
+    // exact reply restriction until the stream ends, never its content.
+    const restrictedReplies = new Set<string>();
+    function canShowReply(prep: PreparedRow, variantId: string | null) {
+      if (!prep.row.replyIsPublic) return false;
+      if (!restrictedReplies.size || !prep.row.sourceId) return true;
+      return (
+        !restrictedReplies.has(replyRestrictionKey(prep, null)) &&
+        (variantId === null || !restrictedReplies.has(replyRestrictionKey(prep, variantId)))
+      );
+    }
+
     async function processSlice(slice: readonly NormalizedImportRow[]): Promise<void> {
       const prepared: PreparedRow[] = [];
       const vetoes: MatchInput[] = [];
@@ -807,6 +827,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           ({ row }) => !hits.refs.has(`${row.source}\0${row.sourceId}`),
         );
         if (live.length === 0 && !activeVetoes.length) return;
+        for (const veto of activeVetoes) {
+          restrictedReplies.add(replyRestrictionKey(veto, veto.row.variantId ?? null));
+          if (restrictedReplies.size > MAX_STREAM_REPLY_RESTRICTIONS)
+            throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
+        }
 
         const { existingByRef, existingByKey } = await loadImportMatches(
           db,
@@ -1090,7 +1115,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [
                 tenantId,
                 withReply.map((p) => p.reviewId),
-                withReply.map((p) => p.prep.row.replyIsPublic),
+                withReply.map(({ prep }) => canShowReply(prep, prep.row.variantId ?? null)),
                 withReply.map((p) => p.prep.row.replyBody),
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
@@ -1374,7 +1399,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               if (row.replyBody && !hasReplySet.has(matched.id)) {
                 hasReplySet.add(matched.id);
                 const shownOnSite =
-                  row.replyIsPublic && !privateBodies.get(matched.id)?.has(row.replyBody);
+                  canShowReply(prep, matched.variantId) &&
+                  !privateBodies.get(matched.id)?.has(row.replyBody);
                 repliesToInsert.push({
                   reviewId: matched.id,
                   shownOnSite,

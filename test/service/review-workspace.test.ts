@@ -4,7 +4,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { parseReviewContent } from "../../src/domain/content.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
-import { createImportService } from "../../src/service/importers.ts";
+import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { replyTemplates } from "../../src/service/reply-templates.ts";
 import { reviewWorkspace } from "../../src/service/review-workspace.ts";
 import { createWorld, lead, moderator, agent, type World } from "../support/world.ts";
@@ -262,6 +262,72 @@ describe("Review migrations and operator views", () => {
           )
         ).rows[0].n,
       ).toBe(0);
+    },
+  );
+  it.each(["shopify", "commerce"] as const)(
+    "does not release a withheld reply across transaction boundaries on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "stream-permissions.example.org" });
+      const app = await reviewsAppPool(w.pool);
+      try {
+        const service = createImportService({
+          pool: app,
+          core: w.core,
+          clock: w.clock,
+          keyring,
+          resolveProductId: ({ productId }) => productId,
+        });
+        const csv = [
+          "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Variant ID",
+          "create,42,1,5,Wrong,false,Thanks,false,22",
+          "merge,43,5,1,Wrong,false,Thanks,false,",
+          "variant,44,1,5,Wrong,false,Thanks,false,22",
+          "body,45,1,5,Wrong,false,Private,false,",
+          "product,46,1,5,Wrong,false,Thanks,false,",
+          "other,48,1,5,Wrong,false,Thanks,false,",
+          "create,42,4,4,Original,true,Thanks,true,22",
+          "merge,43,1,1,No answer yet,true,,,23",
+          "merge,43,1,1,No answer yet,true,Thanks,true,23",
+          "variant,44,3,3,Variant,true,Thanks,true,23",
+          "body,45,4,4,Body,true,Thanks,true,",
+          "product,47,4,4,Product,true,Thanks,true,",
+          "reference,48,4,4,Reference,true,Thanks,true,",
+        ].join("\n");
+        const result = await service.importCsvStream(id, {
+          source: "yotpo_csv",
+          ...csvImportHashes("yotpo_csv", csv),
+          chunks: [csv],
+          batchSize: 1,
+        });
+        expect(result.counts).toMatchObject({
+          total: 13,
+          created: 6,
+          merged: 1,
+          unmapped: 6,
+          publishedOnImport: 6,
+        });
+        const replies = await withTenantTransaction(
+          app,
+          id,
+          async (db) =>
+            (
+              await db.query(
+                `select r.product_id,p.shown_on_site,p.emailed from review r join reply p
+            on r.tenant_id=p.tenant_id and r.id=p.review_id where r.tenant_id=$1 order by r.product_id`,
+                [id],
+              )
+            ).rows,
+        );
+        expect(replies).toEqual(
+          ["42", "43", "44", "45", "47", "48"].map((product_id) => ({
+            product_id,
+            shown_on_site: product_id !== "42" && product_id !== "43",
+            emailed: false,
+          })),
+        );
+      } finally {
+        await app.end();
+      }
     },
   );
   it("shares verification within a slice and honors a later private reply before commit", async () => {
