@@ -4,7 +4,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 `DESIGN.md` in `archway-console` lists the agreed drawings. This app's are 4.4 Reviews with Commerce and 4.2 Reviews inside Shopify.
 
-## Today, 24 December 2026
+## Today, 25 December 2026
 
 - In its own window, every page is in the shared frame, with or without Console. Without Console the frame gets `console="none"`.
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
@@ -12,7 +12,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - The setup list has only steps the merchant can finish. "Schedule review requests" is left out where the deployment has no mail provider.
 - Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
 - Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
-- On `/reviews`, the page defaults to the `Decided` tab when the moderation queue is empty and published reviews exist, with locale-formatted counts on tabs, navigation badges, and KPIs.
+- Reviews opens on All reviews. The inbox offers shortcuts for published reviews without replies and store reviews. Save view keeps the applied filters and layout in memory for the signed-in store session. Reloading or signing out clears these views. Needs review stays separate and rating-blind.
+- In Catalog & feeds → Import, selecting or pasting a Yotpo, Judge.me or Okendo CSV starts an advisory local preview. Show counts, rating distributions and row numbers only. Clear stale results on source changes. Run import remains a separate action.
+- [Reviews parity and release criteria](docs/reviews-parity.md) compares the candidate with merchant workflows and records what still needs proof.
 - On Overview, stores with published reviews or shadow mode collapse the `Finish setup` card into a single-line active summary strip with an expandable `View setup` toggle.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
 - Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
