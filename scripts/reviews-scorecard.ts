@@ -1,4 +1,5 @@
-// Generate a clean scorecard for one reference account. Never accept raw review exports.
+// Every account gets the same checklist, including tasks with unknown entitlement.
+import { comparisons, hosts, localChecks, plans } from "./reviews-reference-plans.ts";
 import { readFileSync } from "node:fs";
 const tasks: Record<string, string> = {
   M01: "Parse translated headers|Match multiline records|Account for rating-only rows|Preserve source dates|Resolve conflicting visibility",
@@ -19,7 +20,7 @@ const tasks: Record<string, string> = {
   R06: "Tag a review|Assign a teammate|Leave a private note|Open the linked support case",
   R07: "Draft in the buyer language|Review claims against evidence|Approve a draft manually",
   R08: "Invite a buyer|Moderate an answer|Notify a subscriber|Test anonymous display",
-  C01: "Replay partial delivery|Cancel an order|Refund a purchase|Skip excluded items|Respect an unsubscribe",
+  C01: "Replay partial delivery|Cancel an order|Refund a purchase|Skip excluded items|Respect an unsubscribe|Withhold after a review during dispatch",
   C02: "Change a reminder|Preview by order|Set product order|Change templates|Backfill eligible orders|Stop on completion",
   C03: "Review multiple items|Review the store|Complete in email|Use hosted fallback|Save and resume",
   C04: "Show category questions|Show variant questions|Edit answers|Compare distributions",
@@ -44,59 +45,106 @@ const tasks: Record<string, string> = {
   A06: "Check delegated roles|Sign in with SSO|Switch stores|Export audit data|Offboard",
   A07: "Compare plan limits|Compare languages|Verify onboarding|Verify support commitments",
 };
-const names = { Y: "Yotpo", J: "Judge.me", O: "Okendo" };
-const [vendor, plan, region, host, build] = process.argv.slice(2);
-if (
-  !vendor ||
-  !Object.values(names).includes(vendor) ||
-  !plan?.trim() ||
-  !region?.trim() ||
-  !host ||
-  !["Shopify Plus", "Archway Commerce"].includes(host) ||
-  !build ||
-  !/^[0-9a-f]{40}$/.test(build)
-) {
-  throw new Error(
-    "Provide vendor (Yotpo, Judge.me, Okendo), plan, region, host (Shopify Plus, Archway Commerce) and a full build SHA.",
-  );
-}
 const audit = readFileSync(new URL("../docs/reviews-parity.md", import.meta.url), "utf8");
-const groups = [...audit.matchAll(/^\| ([MRCSA]\d\d)\s*\|([^|]+)\|[^|]+\|([^|]+)\|/gm)];
-if (groups.length !== Object.keys(tasks).length || groups.some((g) => !tasks[g[1]!]))
+const groups = [...audit.matchAll(/^\| ([MRCSA]\d\d)\s*\|[^|]+\|([^|]+)\|([^|]+)\|/gm)];
+if (
+  groups.length !== Object.keys(tasks).length ||
+  new Set(groups.map((g) => g[1])).size !== groups.length ||
+  groups.some((g) => !tasks[g[1]!])
+)
   throw new Error("Update the task list to match the audit.");
-const rows = groups.flatMap((g) => {
-  const id = g[1]!;
-  if (
-    !g[2]!
-      .trim()
-      .split(/\s+/)
-      .some((k) => names[k as keyof typeof names] === vendor)
-  )
-    return [];
-  return tasks[id]!.split("|").flatMap((task) => {
-    const lifecycle =
-      (id === "S07" && task !== "Validate structured data") || id === "S08"
-        ? ["Acceptance", "Correction", "Removal"]
-        : id === "A04"
-          ? ["Delivery", "Retry", "Disconnect"]
-          : [""];
-    return lifecycle.map((stage) => ({
-      id,
-      task,
-      stage,
-      vendor,
-      plan,
-      region,
-      host,
-      build,
-      fixture: null,
-      expected: g[3]!.trim(),
-      observed: null,
-      owner: null,
-      date: null,
-      evidence: null,
-      status: "Unverified",
-    }));
+
+function scorecard(vendor: string, plan: string, region: string, host: string, build: string) {
+  return groups.flatMap((g) => {
+    const id = g[1]!;
+    return tasks[id]!.split("|").flatMap((task) => {
+      const lifecycle =
+        (id === "S07" && task !== "Validate structured data") || id === "S08"
+          ? ["Acceptance", "Correction", "Removal"]
+          : id === "A04"
+            ? ["Delivery", "Retry", "Disconnect"]
+            : [""];
+      return lifecycle.map((stage) => ({
+        id,
+        task,
+        stage,
+        vendor,
+        plan,
+        region,
+        host,
+        build,
+        fixture: null,
+        expected: g[3]!.trim(),
+        observed: null,
+        owner: null,
+        date: null,
+        evidence: null,
+        status: "Unverified",
+      }));
+    });
   });
-});
-console.log(JSON.stringify(rows, null, 2));
+}
+const args = process.argv.slice(2);
+if (args[0] === "--matrix") {
+  const [, region, build] = args;
+  if (args.length !== 3 || !region?.trim() || !build || !/^[0-9a-f]{40}$/.test(build))
+    throw new Error("Provide --matrix REGION FULL_BUILD_SHA.");
+  const rows = [];
+  for (const combo of comparisons()) {
+    if (combo.groups.some((id) => !tasks[id])) throw new Error("Unknown plan feature group");
+    const fixtures = new Map<string, (typeof localChecks)[number]>();
+    for (const check of localChecks) {
+      if (check.vendor && check.vendor !== combo.vendor) continue;
+      if (check.host && check.host !== combo.host) continue;
+      for (const task of check.tasks) {
+        const key = check.id + "/" + task;
+        if (!tasks[check.id]?.split("|").includes(task) || fixtures.has(key))
+          throw new Error("Stale or duplicate local check " + key);
+        fixtures.set(key, check);
+      }
+    }
+    for (const row of scorecard(combo.vendor, combo.plan, region, combo.host, build)) {
+      const local = fixtures.get(row.id + "/" + row.task);
+      const group = groups.find((g) => g[1] === row.id)!;
+      rows.push({
+        ...row,
+        vendorReference: {
+          date: "2026-12-25",
+          planSource: combo.source,
+          featureSource: combo.specification,
+          family: combo.groups.includes(row.id) ? "Mentioned" : "Unconfirmed",
+          entitlement: "Unverified",
+        },
+        implementation: group[2]!.trim(),
+        implementationSource: "docs/reviews-parity.md",
+        localScope: local?.scope ?? null,
+        regressionFiles: local?.files ?? [],
+        localTest: null,
+        independentVerification: null,
+        status: "Blocked",
+        blocker:
+          "Requires licensed reference workflow, regional entitlement and authorized host comparison.",
+      });
+    }
+  }
+  console.log(JSON.stringify(rows));
+} else {
+  const [vendor, plan, region, host, build] = args;
+  if (
+    args.length !== 5 ||
+    !vendor ||
+    !plans.some((p) => p.vendor === vendor) ||
+    !plan?.trim() ||
+    !region?.trim() ||
+    !host ||
+    !hosts.some((h) => h === host) ||
+    !build ||
+    !/^[0-9a-f]{40}$/.test(build)
+  ) {
+    throw new Error(
+      "Provide vendor (Yotpo, Judge.me, Okendo), plan, region, host (Shopify Plus, Archway Commerce) and a full build SHA.",
+    );
+  }
+
+  console.log(JSON.stringify(scorecard(vendor, plan, region, host, build), null, 2));
+}
