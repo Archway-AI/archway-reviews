@@ -215,6 +215,12 @@ async function expectedPage(
   };
 }
 
+function revisionVisits({ plan }: Explained): number {
+  return executedNodes(plan)
+    .filter((node) => node["Relation Name"] === "review_revision")
+    .reduce((sum, node) => sum + node["Actual Rows"] * node["Actual Loops"], 0);
+}
+
 describe(`decided review list over ${REVIEWS} reviews`, () => {
   let w: World;
   let tenantId: string;
@@ -372,15 +378,33 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
   it("reads revisions only of the listed reviews for the default first page", async () => {
     const [count, ...rest] = await explainPage(page);
     expect(rest).toHaveLength(2);
-    const revisionRows = (plans: readonly Explained[]) =>
-      plans
-        .flatMap((e) => executedNodes(e.plan))
-        .filter((n) => n["Relation Name"] === "review_revision")
-        .reduce((sum, n) => sum + n["Actual Rows"] * n["Actual Loops"], 0);
-    expect(revisionRows([count!])).toBe(0);
+    expect(revisionVisits(count!)).toBe(0);
     // Each seeded review has at most two revisions.
-    expect(revisionRows(rest)).toBeLessThanOrEqual(2 * page.limit);
+    expect(rest.reduce((sum, entry) => sum + revisionVisits(entry), 0)).toBeLessThanOrEqual(
+      2 * page.limit,
+    );
   });
+
+  it.each([{ search: "mug" }, { rating: 5 } as const])(
+    "reads matched revisions once before loading a filtered page for %j",
+    async (criteria) => {
+      const filter = { ...page, ...criteria, offset: 125 };
+      const plans = await explainPage(filter);
+      const work = plans.map(revisionVisits);
+      if (process.env.REVIEWS_INBOX_MIXED_BASELINE)
+        console.info(JSON.stringify({ criteria, work, ms: plans.map((p) => p.executionMs) }));
+      // 17 out of every 20 fixture rows have a decided revision.
+      expect(work[0]).toBe((REVIEWS / 20) * 17);
+      expect(work.slice(1).reduce((total, n) => total + n, 0)).toBeLessThanOrEqual(page.limit * 2);
+      const result = await decidedReviewPage(w.pool, tenantId, filter);
+      const expected = await expectedPage(w.pool, tenantId, filter);
+      expect(result.total).toBe(expected.total);
+      expect(result.items).toEqual(expected.items);
+      const beyond = await decidedReviewPage(w.pool, tenantId, { ...filter, offset: REVIEWS });
+      expect(beyond.items).toEqual([]);
+      expect(beyond.total).toBe(expected.total);
+    },
+  );
 
   it("serves the default first page in under 250 ms of database time", async () => {
     await explainPage(page);

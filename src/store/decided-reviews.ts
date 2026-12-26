@@ -300,6 +300,7 @@ export async function followUpSelection(
   return rows;
 }
 
+/** Keep ID selection, hydration and flags in the same repeatable-read tenant transaction. */
 export async function decidedReviewPage(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -309,10 +310,23 @@ export async function decidedReviewPage(
   const filters = filterSql(filter, params);
   const matched =
     (filters.readsRevision ? DECIDED_FROM_REVISIONS : DECIDED_FROM_REVIEWS) + filters.sql;
-  const { rows: counted } = await db.query<{ total: number }>(
-    `select count(*)::int as total ${matched}`,
-    params,
+  const pageOrder = `order by r.submitted_at desc, r.id desc
+    limit $${params.length + 1} offset $${params.length + 2}`;
+  const pageParams = [...params, filter.limit, filter.offset];
+  // Search and rating already read every matching revision to count the result.
+  // Retain only IDs and timestamps in PostgreSQL, then hydrate the selected IDs.
+  const { rows: counted } = await db.query<{ total: number; ids?: string[] }>(
+    filters.readsRevision
+      ? `with matches as materialized (select r.id, r.submitted_at ${matched})
+          select count(*)::int as total, array(select r.id from matches r ${pageOrder}) as ids
+          from matches`
+      : `select count(*)::int as total ${matched}`,
+    filters.readsRevision ? pageParams : params,
   );
+  const ids = counted[0]?.ids;
+  const selection = ids
+    ? "unnest($2::uuid[]) page(id)"
+    : `(select r.id ${matched} ${pageOrder}) page`;
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
        r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
@@ -337,11 +351,7 @@ export async function decidedReviewPage(
          where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
        (select count(*)::int from review_media m
          where m.tenant_id = r.tenant_id and m.review_id = r.id) as "mediaCount"
-     from (
-       select r.id ${matched}
-       order by r.submitted_at desc, r.id desc
-       limit $${params.length + 1} offset $${params.length + 2}
-     ) page
+     from ${selection}
      join review r on r.tenant_id = $1 and r.id = page.id
      left join review_follow_up f on f.tenant_id=r.tenant_id and f.review_id=r.id
      ${EFFECTIVE_DECISION}
@@ -352,7 +362,7 @@ export async function decidedReviewPage(
        order by p.posted_at desc,p.id desc limit 1
      ) latest on true
      order by r.submitted_at desc, r.id desc`,
-    [...params, filter.limit, filter.offset],
+    ids ? [tenantId, ids] : pageParams,
   );
   // A repeatable-read page can be short if a chosen revision is missing.
   // Reject it before byte budgeting. Refilling from later IDs would duplicate
