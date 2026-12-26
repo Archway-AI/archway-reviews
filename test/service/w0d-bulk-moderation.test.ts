@@ -22,8 +22,8 @@ describe("bulk decide", () => {
   });
   afterAll(() => w.close());
 
-  const submit = async (body = "Keeps my tea warm for an hour.") =>
-    (await w.core.submitReview(tenantId, reviewInput({ content: { body, rating: 1 } }))).reviewId;
+  const submit = async (body = "Keeps my tea warm for an hour.", rating: 1 | 5 = 1) =>
+    (await w.core.submitReview(tenantId, reviewInput({ content: { body, rating } }))).reviewId;
   const flagged = () => submit(`Arrived broken. Write to ${EMAIL} about it.`);
   const decisions = async () =>
     (
@@ -114,6 +114,74 @@ describe("bulk decide", () => {
     );
     expect(await decisions()).toHaveLength(before + 2);
   });
+
+  it.each([1, 5] as const)(
+    "recovers a lost rejection and undoes only that decision once with a %i-star review",
+    async (rating) => {
+      const first = await submit(
+        `Arrived broken. Write to ${EMAIL} about it.`,
+        rating === 1 ? 5 : 1,
+      );
+      const lost = await submit(`Excellent mug. Questions? Write to ${EMAIL}.`, rating);
+      const clean = await submit(undefined, rating);
+      const before = (await decisions()).length;
+      const command = {
+        action: "reject",
+        reason: "personal_info",
+        commandId: "bulk-partial-recovery",
+        items: items([first, lost, clean]),
+      };
+      const result = await bulkDecide(
+        {
+          moderationItem: w.core.moderationItem,
+          async decide(...args) {
+            const saved = await w.core.decide(...args);
+            if (args[1] === lost) throw new Error("Response lost after commit");
+            return saved;
+          },
+        },
+        tenantId,
+        command,
+        moderator,
+      );
+      expect(result.succeeded.map((row) => row.reviewId)).toEqual([first]);
+      expect(result.failed).toMatchObject([
+        { reviewId: lost, code: "internal_error" },
+        { reviewId: clean, code: "evidence_required" },
+      ]);
+      expect(await decisions()).toHaveLength(before + 2);
+      const retry = { ...command, items: items([lost]) };
+      const recovered = await run(retry);
+      expect(recovered.failed).toEqual([]);
+      const target = recovered.succeeded[0]!.decision;
+      expect(target.reviewId).toBe(lost);
+      expect(await decisions()).toHaveLength(before + 2);
+
+      const undo = (id = `undo-bulk:${target.id}`) =>
+        w.core.decide(tenantId, lost, { action: "revert", decisionId: target.id }, moderator, id);
+      const reverted = await undo();
+      expect(await undo()).toMatchObject({ id: reverted.id });
+      expect((await run(retry)).succeeded[0]!.decision.id).toBe(target.id);
+      expect(await decisions()).toHaveLength(before + 3);
+      expect(await stateOf(first)).toBe("rejected");
+      expect(await stateOf(lost)).toBe("pending");
+      expect(await stateOf(clean)).toBe("pending");
+
+      expect((await run({ ...retry, commandId: "later-rejection" })).failed).toEqual([]);
+      await expect(undo("stale-revert")).rejects.toMatchObject({ code: "decision_not_revertable" });
+      expect(await stateOf(lost)).toBe("rejected");
+      expect(await decisions()).toHaveLength(before + 4);
+
+      const publication = await run({
+        action: "publish",
+        commandId: "publish-clean",
+        items: items([clean]),
+      });
+      expect(publication.failed).toEqual([]);
+      expect(await stateOf(clean)).toBe("published");
+      expect(await decisions()).toHaveLength(before + 5);
+    },
+  );
 
   it("fails a review with no usable flag as evidence_required and decides the rest", async () => {
     const clean = await submit();
