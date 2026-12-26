@@ -150,10 +150,13 @@ export const localChecks: LocalCheck[] = [
       "Filter by tag",
       "Select multiple products",
     ],
-    scope: "Combined review filters in the decided list and sample Studio.",
+    scope:
+      "Combined review filters in the decided list and sample Studio. Separate checks compare concurrent pages and retain the same published revision throughout one read.",
     files: [
       "test/service/review-workspace.test.ts",
       "test/store/decided-reviews-perf.test.ts",
+      "test/store/inbox-mixed.test.ts",
+      "test/service/r1-decided-flags-and-qa-all.test.ts",
       "scripts/check-studio-inbox.mjs",
     ],
   },
@@ -222,8 +225,12 @@ export const localChecks: LocalCheck[] = [
     id: "C03",
     tasks: ["Review multiple items", "Use hosted fallback"],
     scope:
-      "Synthetic hosted link. Product-specific drafts and selected files last until page close.",
-    files: ["scripts/verify-request-form.mjs", "test/service/request-parity.test.ts"],
+      "Synthetic hosted form with per-product drafts and acceptance checks after reload. Drafts and files do not survive reload.",
+    files: [
+      "scripts/verify-request-form.mjs",
+      "test/service/request-parity.test.ts",
+      "test/api/hosted-review-form.test.ts",
+    ],
   },
   {
     id: "C07",
@@ -293,10 +300,29 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/fit-evidence.test.ts"],
   },
   {
+    id: "A01",
+    tasks: ["Reconcile sends to publication", "Explain exclusions", "Export the same cohort"],
+    scope:
+      "First-due and first-send orders with two reminders, current published request reviews, aggregate CSV and synthetic Studio. No provider completeness, product breakdown or attribution claim.",
+    files: [
+      "test/service/analytics.test.ts",
+      "test/store/request-cohort.test.ts",
+      "apps/admin/test/analytics-view.test.tsx",
+      "scripts/check-studio-inbox.mjs",
+    ],
+  },
+  {
     id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
-    scope: "English width signals in paired 28-day windows. No causal claim or inferred rating.",
-    files: ["test/service/fit-evidence.test.ts", "scripts/fit-evidence-benchmark.ts"],
+    scope:
+      "English width signals in paired 28-day windows. Merchant variant recurrence requires complete samples. No causal claim or inferred rating.",
+    files: [
+      "test/service/fit-evidence.test.ts",
+      "scripts/fit-evidence-benchmark.ts",
+      "test/service/fit-variants.test.ts",
+      "apps/admin/test/fit-variants.test.tsx",
+      "scripts/check-fit-variants.mjs",
+    ],
   },
   {
     id: "A05",

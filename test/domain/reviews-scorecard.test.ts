@@ -107,6 +107,10 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Withdraw restricted replies")).toContain(
       "test/service/migration-cutover.test.ts",
     );
+    expect(files("Inspect variant evidence")).toContain("scripts/check-fit-variants.mjs");
+    expect(files("Export the same cohort")).toContain("test/store/request-cohort.test.ts");
+    expect(files("Use hosted fallback")).toContain("test/api/hosted-review-form.test.ts");
+    expect(files("Save and resume")).toEqual([]);
     expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
     expect(files("Compare independent star counts")).toContain(
       "test/service/migration-cutover.test.ts",
