@@ -76,7 +76,7 @@ The operator who collects the exports records the approved host, tenant, install
 | `inventory`                       | One lowercase SHA-256 hex digest                                                                         |
 | `source`, `candidate`             | Arrays of lowercase SHA-256 hex digests, one per file in command order on each side                      |
 
-Keep the receipt at or below 16 KiB of UTF-8 without a byte order mark. Include exactly these fields. The receipt contains no paths. Supply the initial file of each side first, then the inventory and receipt, then additional parts. This example uses two candidate parts.
+Keep the receipt at or below 16 KiB of UTF-8 without a byte order mark. Include each field exactly once. An escaped spelling of a field name counts as the same name. The receipt contains no paths. Supply the initial file of each side first, then the inventory and receipt, then additional parts. This example uses two candidate parts.
 
 ```sh
 tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --candidate-part second.json
@@ -84,4 +84,4 @@ tools/reviews-ratings/target/release/reviews-ratings source.json first.json --in
 
 The same arguments work after `node scripts/reconcile-ratings.ts`. Require the exact approved digest in `receiptSha256` on the completed report. A mismatched or incomplete receipt, a changed file, or a different part order exits 2 without comparison output. A correctly bound report with rating differences exits 1. Treat both outcomes as a hold. Never remove the receipt flag to obtain a pass. The report includes subject keys, so retain it privately.
 
-Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for the three synthetic bound comparisons. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.
+Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for five synthetic bound comparisons covering agreement, sparse changes and dense changes. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.

@@ -31,9 +31,12 @@ fn tenant_id(id: &str) -> bool {
 impl Receipt {
     pub fn read(path: &Path, pin: &str) -> Option<Self> {
         let bytes = read_file(path, 16_384, Some(pin))?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        value.as_object()?;
-        let r: Self = serde_json::from_value(value).ok()?;
+        // Derived structs also accept positional arrays. Require an object and
+        // decode it directly so duplicate field names remain visible to serde.
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        let r: Self = serde_json::from_slice(&bytes).ok()?;
         let generation = &r.lifecycle_generation;
         (r.schema == "archway.reviews.rating-files.v1"
             && matches!(r.host.as_str(), "shopify" | "commerce")

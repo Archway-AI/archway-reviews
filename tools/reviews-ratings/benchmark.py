@@ -17,6 +17,7 @@ NATIVE = ROOT / "tools/reviews-ratings/target/release/reviews-ratings"
 
 
 def fixture(directory, count, case):
+    approved = case in ("approved", "approved-match", "approved-dense")
     rows = [
         dict(scope="store" if not i else "group" if i % 5 == 0 else "product",
              id=f"gid://shopify/Product/{12000000+i}" if i else "site",
@@ -26,7 +27,7 @@ def fixture(directory, count, case):
     random.Random(59).shuffle(rows)
     candidate, changes = [], []
     for i, row in enumerate(reversed(rows)):
-        if case == "dense" or (case != "match" and i % 17 == 1):
+        if case in ("dense", "approved-dense") or (case not in ("match", "approved-match") and i % 17 == 1):
             stars = row["stars"].copy()
             stars[3] += 1
             candidate.append(dict(row, stars=stars))
@@ -42,14 +43,14 @@ def fixture(directory, count, case):
         path.write_text(json.dumps(records, separators=(",", ":")), encoding="utf8")
         return str(path)
 
-    if case in ("inventory","approved"):
+    if case == "inventory" or approved:
         catalog = [dict(scope=r["scope"], id=r["id"]) for r in rows]
         args = [write("source", rows), write("candidate", candidate[:10000]),
                 "--inventory", write("catalog", catalog)]
         for i in range(10000, count, 10000):
             args.extend(["--candidate-part", write(str(i), candidate[i:i+10000])])
         expected["inventory"] = dict(subjects=count, missingFromBoth=[], unexpected=[])
-        if case == "approved":
+        if approved:
             def sha(path):
                 return hashlib.sha256(Path(path).read_bytes()).hexdigest()
             receipt = write("receipt", dict(schema="archway.reviews.rating-files.v1",
@@ -61,7 +62,7 @@ def fixture(directory, count, case):
             args[4:4] = ["--receipt", receipt, sha(receipt)]
     else:
         args = [write("source", rows), write("candidate", candidate)]
-    assert (case == "approved") == ("--receipt" in args and "receiptSha256" in expected)
+    assert approved == ("--receipt" in args and "receiptSha256" in expected)
     return args, int(bool(changes)), (json.dumps(expected, indent=2) + "\n").encode()
 
 
@@ -113,6 +114,7 @@ def main():
              (100001,"match"), (100001,"sparse"), (100001,"inventory")]
     if options.receipts:
         cases = [(size, "approved") for size in (7, 10000, 100001)]
+        cases.extend([(10000, "approved-dense"), (100001, "approved-match")])
     for count, case in cases:
         with tempfile.TemporaryDirectory() as directory:
             args, code, expected = fixture(Path(directory), count, case)

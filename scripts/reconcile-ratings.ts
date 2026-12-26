@@ -31,15 +31,28 @@ const isDigest = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9
 const isList = (x: unknown): x is string[] =>
   Array.isArray(x) && x.length > 0 && x.length <= 64 && x.every(isDigest);
 
+// This schema is flat, with arrays of strings only. On valid JSON, each
+// unquoted colon counts one field, including any repetition JSON.parse hid.
+function receiptFieldCount(json: string) {
+  let quoted = false;
+  let count = 0;
+  for (let i = 0; i < json.length; i++) {
+    if (json[i] === "\\") i++;
+    else if (json[i] === '"') quoted = !quoted;
+    else if (!quoted && json[i] === ":") count++;
+  }
+  return count;
+}
+
 function receipt(path: string | undefined, pin: string | undefined) {
   if (!path || !isDigest(pin)) throw new Error("Missing receipt");
   const bytes = readBounded(path, 16384, pin);
-  const r: unknown = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
-  );
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const r: unknown = JSON.parse(json);
   if (
     !isRecord(r) ||
     Object.keys(r).length !== 11 ||
+    receiptFieldCount(json) !== 11 ||
     r.schema !== "archway.reviews.rating-files.v1" ||
     (r.host !== "shopify" && r.host !== "commerce") ||
     (r.vendor !== "yotpo" && r.vendor !== "judgeme" && r.vendor !== "okendo") ||

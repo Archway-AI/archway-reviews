@@ -357,3 +357,21 @@ it("accepts escaped keys and exact JSON numbers but requires objects and complet
   for (const stars of [null, false, {}, [1, 0, 1, 0], [1, 0, 1, 0, 0, 0], [1, false, 1, 0, 0]])
     compare([a, file("bad-counts", [{ ...row, stars }])], 2);
 });
+
+it("rejects ambiguous receipt fields even if the approved bytes include both values", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  for (const field of [
+    '"account":"different"',
+    String.raw`"acc\u006funt":"different"`,
+    '"source":[]',
+    '"host":"commerce"',
+  ]) {
+    writeFileSync(manifest, "{" + field + "," + JSON.stringify(receipt).slice(1));
+    compare(args.with(6, fingerprint(manifest)), 2);
+  }
+  writeFileSync(manifest, JSON.stringify(Object.values(receipt)));
+  compare(args.with(6, fingerprint(manifest)), 2);
+  const valid = { ...receipt, account: "merchant:42", store: "store:demo" };
+  writeFileSync(manifest, JSON.stringify(valid, null, 2));
+  compare(args.with(6, fingerprint(manifest)), 0);
+});
