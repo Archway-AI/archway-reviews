@@ -341,7 +341,9 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       const none = { kind: "none", disclosed: false };
       if (state === "points") expect(incentiveVersion).toMatch(/^[a-zA-Z0-9_-]{43}$/);
       const expected =
-        state === "points" ? { kind: "points", disclosed: true, offerRef: incentiveVersion } : none;
+        state === "points"
+          ? { kind: "points", disclosed: true, offerRef: incentiveVersion }
+          : { ...none, awardBlocked: true };
       expect(await stored(onsite.reviewId)).toEqual(none);
       expect(await stored(reviewId)).toEqual(expected);
       // A later program change cannot rewrite the original offer on edit.

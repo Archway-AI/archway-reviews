@@ -534,6 +534,35 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     expect(coupon[0]!.text).toContain(coupons.issued[0]!.code);
   });
 
+  it.each([true, false])(
+    "ignores a newly enabled program when a link carried no terms and the submission had no offer (media=%s)",
+    async (requireMedia) => {
+      const { app, capture, coupons, tenantId } = await emailedBuyer("legacy-none-" + requireMedia);
+      const token = app.requests.mintLinkForOrder(tenantId, "ord-e2e")!;
+      await app.incentives.upsertProgram(tenantId, { ...PROGRAM, enabled: false }, lead);
+      const review = await app.collection.submitByToken(token, {
+        productId: "prod-e2e",
+        rating: 5,
+        body: "A sturdy everyday mug.",
+      });
+      expect(review).toMatchObject({ created: true, incentiveStatus: "unavailable" });
+      await app.incentives.upsertProgram(
+        tenantId,
+        { ...PROGRAM, enabled: true, requireMedia },
+        lead,
+      );
+      await app.incentiveAutomation.processDueJobs("submit");
+      await app.collection.uploadMediaByToken(token, review.reviewId, minimalPng());
+      await app.incentiveAutomation.processDueJobs("photo");
+      expect(coupons.issued).toHaveLength(0);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(0);
+      expect(await app.incentives.issueForReview(tenantId, review.reviewId)).toEqual({
+        issued: false,
+        reason: "offer_changed",
+      });
+    },
+  );
+
   it.each([10, 25])(
     "pins the submission-time offer for a link without terms when the photo worker sees %i percent",
     async (rewardValue) => {

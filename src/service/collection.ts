@@ -848,7 +848,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 kind: original?.kind ?? "none",
                 disclosed: original !== null,
                 ...(original ? { offerRef: original.ref } : {}),
-                ...(claims.offer !== undefined && !offer ? { awardBlocked: true } : {}),
+                ...(!offer ? { awardBlocked: true } : {}),
               },
               source: "request_email",
               collectionMethod: "post_fulfillment",
