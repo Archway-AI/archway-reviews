@@ -27,7 +27,7 @@ For a host without the tool, use the repository's Node 24 command directly.
 node scripts/reconcile-ratings.ts source.json first.json --inventory catalog.json --candidate-part second.json
 ```
 
-Both inventory commands accept up to 64 regular files per side, one inventory file, 64 MiB per side and another 64 MiB for inventory. Each side and the inventory may have up to 300,000 subjects. The native two-file mode keeps those bounds. The original TypeScript two-file mode retains its historical behavior without these caps. Neither two-file mode can detect a subject omitted on both sides. Do not retry a rejected export through a more permissive path.
+Both inventory commands accept up to 64 regular files per side, up to 64 inventory files, 64 MiB per side and another 64 MiB for inventory. Each side and the inventory may have up to 300,000 subjects. The native two-file mode keeps those bounds. The original TypeScript two-file mode retains its historical behavior without these caps. Neither two-file mode can detect a subject omitted on both sides. Do not retry a rejected export through a more permissive path.
 
 | Exit | Action                                                                                                                                                                                                                 |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -85,6 +85,19 @@ tools/reviews-ratings/target/release/reviews-ratings source.json first.json --in
 The same arguments work after `node scripts/reconcile-ratings.ts`. Require the exact approved digest in `receiptSha256` on the completed report. A mismatched or incomplete receipt, a changed file, or a different part order exits 2 without comparison output. A correctly bound report with rating differences exits 1. Treat both outcomes as a hold. Never remove the receipt flag to obtain a pass. The report includes subject keys, so retain it privately.
 
 Run `python3 tools/reviews-ratings/benchmark.py --receipts --pairs 101` for five synthetic bound comparisons covering agreement, sparse changes and dense changes. The harness constructs expected results separately and times all file reads, verification and report output. Use `--baseline-native /path/to/previous/reviews-ratings` to compare a trusted older build sharing the same command format. Earlier builds without receipt support can run the original six unbound cases only.
+
+## Reconcile paginated inventories
+
+If the approved catalog spans pages, pass its first page after `--inventory` and each remaining page after `--inventory-part`. Every page is a nonempty JSON array. A subject may appear only once across all catalog pages, including subjects absent from both snapshots. The whole catalog shares the 64 MiB and 300,000-subject cap.
+
+Use receipt schema `archway.reviews.rating-files.v2` for a list of one to 64 inventory digests in page order. All other fields, approval process and size limits remain as in v1 above. A v1 receipt requires a single digest string. A v2 receipt requires an array. Neither form silently upgrades the other.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog1.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --inventory-part catalog2.json --candidate-part second.json
+python3 tools/reviews-ratings/benchmark.py --paged --pairs 21
+```
+
+The benchmark checks exact output and exit status against an independent result for 100,001 subjects, including a separate entirely disjoint catalog, and 300,000 subjects. Use the same CLI arguments with Node for operators without a native build. Keep the approved files immutable and never bypass a rejection with another command.
 
 ## Pinned file measurements
 

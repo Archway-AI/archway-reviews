@@ -539,6 +539,7 @@ export const localChecks: LocalCheck[] = [
       "Reopen the original valid hosted invitation for the submitted order line, attach media for moderation and keep the original review text. Local requests only.",
     files: [
       "test/api/media-upload-hardening.test.ts",
+      "test/api/w2a-hosted-form-i18n.test.ts",
       "test/service/w0a-auto-coupons.test.ts",
       "scripts/verify-request-form.mjs",
     ],
