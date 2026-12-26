@@ -85,6 +85,7 @@ export function deliveryRetryAfter(values?: readonly string[]): RetryAfter | und
   const value = values[0]!.trim();
   if (/^\d+$/.test(value))
     return { seconds: Math.min(Number(value), WEBHOOK_RETRY_BACKOFF_SECONDS.at(-1)!) };
+  if (value.length !== 29) return;
   const date = new Date(value);
   if (Number.isFinite(date.getTime()) && date.toUTCString() === value)
     return { atMs: date.getTime() };
@@ -98,7 +99,7 @@ export function nextWebhookRetryAt(
   attempts: number,
   now: Date,
   status?: number | null,
-  retryAfter?: RetryAfter,
+  retryAfter?: unknown,
 ): Date | null {
   if (!Number.isSafeInteger(attempts) || attempts < 1) {
     return new Date(now.getTime() + WEBHOOK_RETRY_BACKOFF_SECONDS[0] * 1000);
@@ -109,11 +110,12 @@ export function nextWebhookRetryAt(
       Math.min(attempts - 1, WEBHOOK_RETRY_BACKOFF_SECONDS.length - 1)
     ]!;
   const backoff = now.getTime() + delay * 1000;
-  if (!retryAfter || (status !== 429 && status !== 503)) return new Date(backoff);
-  const value = "seconds" in retryAfter ? retryAfter.seconds : retryAfter.atMs;
-  if (!Number.isSafeInteger(value)) return new Date(backoff);
-  const requested =
-    "seconds" in retryAfter ? now.getTime() + retryAfter.seconds * 1000 : retryAfter.atMs;
+  if ((status !== 429 && status !== 503) || !isRecord(retryAfter)) return new Date(backoff);
+  const hasSeconds = Object.hasOwn(retryAfter, "seconds");
+  if (hasSeconds === Object.hasOwn(retryAfter, "atMs")) return new Date(backoff);
+  const value = hasSeconds ? retryAfter.seconds : retryAfter.atMs;
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return new Date(backoff);
+  const requested = hasSeconds ? now.getTime() + value * 1000 : value;
   const ceiling = now.getTime() + WEBHOOK_RETRY_BACKOFF_SECONDS.at(-1)! * 1000;
   return new Date(Math.max(backoff, Math.min(requested, ceiling)));
 }

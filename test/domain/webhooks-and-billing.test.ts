@@ -215,6 +215,10 @@ describe("outbound webhook domain", () => {
     const normal = nextWebhookRetryAt(1, now);
     for (const status of [null, 408, 500, 502])
       expect(nextWebhookRetryAt(1, now, status, { seconds: 3600 })).toEqual(normal);
+    // JS transport adapters may return values outside the declared contract.
+    for (const hint of ["120", 120, [], {}, { seconds: 120, atMs: now.getTime() }]) {
+      expect(nextWebhookRetryAt(1, now, 429, hint)).toEqual(normal);
+    }
     for (const status of [429, 503]) {
       expect(nextWebhookRetryAt(1, now, status, { seconds: NaN })).toEqual(normal);
       expect(nextWebhookRetryAt(1, now, status, { atMs: Infinity })).toEqual(normal);
@@ -244,6 +248,7 @@ describe("outbound webhook domain", () => {
       ["99.99"],
       ["Mon, 30 Nov 2026 00:00:00 GMT"],
       ["2027-01-01"],
+      ["Sat, 01 Jan 10000 00:00:00 GMT"],
       ["Mon, 01 Dec 2026 00:05:00 GMT"],
     ])
       expect(due(values)).toBe("2026-12-01T00:01:00.000Z");
