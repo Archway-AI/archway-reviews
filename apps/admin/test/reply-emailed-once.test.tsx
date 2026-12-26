@@ -24,12 +24,13 @@ describe("an emailed reply that is not on the site", () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
     const first = page.items[0];
     if (!first) throw new Error("sample has no published review");
-    const item = { ...first, replyCount: 2 };
+    const item = { ...first, replyCount: 3 };
 
     const at = new Date("2026-11-30T12:00:00Z");
     const replies: Reply[] = [
       { id: "site", body: "Thanks.", shownOnSite: true, emailed: false, createdAt: at },
       { id: "mail", body: "Sorry.", shownOnSite: false, emailed: true, createdAt: at },
+      { id: "older", body: "We can help.", shownOnSite: false, emailed: true, createdAt: at },
     ];
     const listReviewReplies = async () => ({
       items: replies.map((reply) => ({ ...reply })),
@@ -45,9 +46,11 @@ describe("an emailed reply that is not on the site", () => {
       notice: NOTICE,
     }));
     const showReply = vi.fn(async (reviewId: string, replyId: string) => {
-      replies[1] = { ...replies[1]!, shownOnSite: true };
+      const index = replies.findIndex((reply) => reply.id === replyId);
+      if (index < 0) throw new Error("Unknown reply");
+      replies[index] = { ...replies[index]!, shownOnSite: true };
       return {
-        ...replies[1],
+        ...replies[index],
         reviewId,
         id: replyId,
         authorId: "person",
@@ -81,7 +84,7 @@ describe("an emailed reply that is not on the site", () => {
       recipientEmail: "sam@example.com",
       commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
-    expect(container.querySelector("[data-reply-notice]")?.textContent).toBe(NOTICE);
+    expect(container.querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
     expect(runtime.notify).not.toHaveBeenCalledWith({ tone: "ok", title: "Reply sent" });
     expect(row("site").textContent).not.toContain("Show on site");
 
@@ -96,11 +99,19 @@ describe("an emailed reply that is not on the site", () => {
     await settle();
     expect(showReply).not.toHaveBeenCalled();
 
+    click(byText(row("older"), "button", "Show on site"));
+    click(byText(row("older"), "button", "Yes, show it"));
+    await settle();
+    expect(showReply).toHaveBeenCalledExactlyOnceWith(item.id, "older");
+    expect(row("older").textContent).toContain("Shown on site");
+    expect(container.querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
+
     click(byText(row("mail"), "button", "Show on site"));
     click(byText(row("mail"), "button", "Yes, show it"));
     await settle();
 
-    expect(showReply).toHaveBeenCalledExactlyOnceWith(item.id, "mail");
+    expect(showReply).toHaveBeenCalledTimes(2);
+    expect(showReply).toHaveBeenLastCalledWith(item.id, "mail");
     expect(postReply).toHaveBeenCalledOnce();
     expect(row("mail").textContent).toContain("Shown on site · Emailed to buyer");
     expect(row("mail").textContent).not.toContain("Show on site");
