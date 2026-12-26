@@ -313,15 +313,13 @@ describe("recovering decisions outside the loaded page", () => {
 
   it("routes a server refusal after a concurrent upload back to the queue", async () => {
     const { view, missing, getModerationItem, bulkDecide, check } = await interrupted(1);
-    getModerationItem
-      .mockResolvedValueOnce(missing)
-      .mockResolvedValue({
-        ...missing,
-        review: {
-          ...missing.review,
-          media: [{ id: "late", kind: "video", status: "pending", width: null, height: null }],
-        },
-      });
+    getModerationItem.mockResolvedValueOnce(missing).mockResolvedValue({
+      ...missing,
+      review: {
+        ...missing.review,
+        media: [{ id: "late", kind: "video", status: "pending", width: null, height: null }],
+      },
+    });
     check();
     await settle();
     bulkDecide.mockResolvedValueOnce({
