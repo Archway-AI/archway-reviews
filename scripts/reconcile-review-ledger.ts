@@ -1,0 +1,304 @@
+/** Caller supplies a private offline snapshot. No connection or writes on module load. */
+import type pg from "pg";
+import { withRepeatableReadTenantTransaction, type Db } from "../src/store/db.ts";
+import {
+  check,
+  checkedLedger,
+  type Batch,
+  type ExportFile,
+  type LedgerScope,
+  type SourceRow,
+} from "./review-ledger-source.ts";
+
+const maxReferences = 300_000;
+const countKeys = [
+  "total",
+  "created",
+  "merged",
+  "publishedOnImport",
+  "queuedForModeration",
+  "tombstoneSkipped",
+  "unmapped",
+  "conflicts",
+  "remoderationOpened",
+] as const;
+type Counts = Record<(typeof countKeys)[number], number>;
+type Receipt = {
+  hash: string;
+  status: string;
+  counts: Counts & { part?: { offset: number; rows: number; of: number } };
+};
+
+async function receipts(db: Db, tenant: string, source: string, expected: Batch[]) {
+  const hashes = [...new Set(expected.map((p) => p.hash))];
+  check(hashes.length <= 256);
+  const { rows } = await db.query<Receipt>(
+    `select file_hash as hash,status,counts from import_batch
+     where tenant_id=$1 and source=$2 and file_hash=any($3::text[]) limit 1025`,
+    [tenant, source, hashes],
+  );
+  check(rows.length <= 1024);
+  const completed = new Map<string, Receipt["counts"]>();
+  let incomplete = 0;
+  for (const receipt of rows) {
+    if (receipt.status !== "completed") {
+      incomplete++;
+      continue;
+    }
+    const c = receipt.counts;
+    check(
+      !completed.has(receipt.hash) &&
+        countKeys.every((k) => Number.isSafeInteger(c[k]) && c[k] >= 0 && c[k] <= 150000),
+    );
+    check(
+      c.total === c.created + c.merged + c.unmapped + c.tombstoneSkipped &&
+        c.created === c.publishedOnImport + c.queuedForModeration &&
+        c.remoderationOpened <= c.merged,
+    );
+    completed.set(receipt.hash, c);
+  }
+  const used = new Set<string>();
+  function summarize(parts: Batch[]) {
+    const totals: Counts = {
+      total: 0,
+      created: 0,
+      merged: 0,
+      publishedOnImport: 0,
+      queuedForModeration: 0,
+      tombstoneSkipped: 0,
+      unmapped: 0,
+      conflicts: 0,
+      remoderationOpened: 0,
+    };
+    let matchedParts = 0,
+      missingRows = 0,
+      excessRows = 0,
+      reusedParts = 0;
+    for (const part of parts) {
+      const c = completed.get(part.hash);
+      if (
+        !c ||
+        (part.multipart
+          ? c.part?.offset !== part.offset || c.part.rows !== part.rows || c.part.of !== part.of
+          : c.part !== undefined)
+      ) {
+        missingRows += part.rows;
+        continue;
+      }
+      if (used.has(part.hash)) reusedParts++;
+      used.add(part.hash);
+      matchedParts++;
+      missingRows += Math.max(0, part.rows - c.total);
+      excessRows += Math.max(0, c.total - part.rows);
+      for (const k of countKeys) totals[k] += c[k];
+    }
+    return {
+      expectedParts: parts.length,
+      matchedParts,
+      reusedParts,
+      missingRows,
+      excessRows,
+      ...totals,
+    };
+  }
+  return { incomplete, summarize };
+}
+
+type Observation = {
+  key: string;
+  state: string;
+  hold: string | null;
+  shared: boolean;
+  origin: string;
+  content: string | null;
+  subject: string | null;
+  rating: number | null;
+  time: Date;
+  projection: number | null;
+  tombstone: boolean;
+};
+
+// Fetch bounded pages from one snapshot. Only hashed identifiers, text and
+// product keys cross the database boundary. Never fetch erased text.
+async function* observations(db: Db, tenant: string, source: string) {
+  await db.query(
+    `declare ledger_refs no scroll cursor for
+    with refs as materialized (
+      select source_id,review_id,false as tombstone from review_external_ref
+        where tenant_id=$1 and source=$2
+      union all
+      select source_id,review_id,true from erasure_tombstone
+        where tenant_id=$1 and source=$2
+      limit ${maxReferences + 1}
+    )
+    select encode(sha256(convert_to(f.source_id,'UTF8')),'hex') as key,
+           count(*) over(partition by f.review_id)>1 as shared,f.tombstone,
+           r.state,r.held_back_as as hold,r.source as origin,r.submitted_at as time,
+           r.published_rating as projection,v.rating,
+           encode(sha256(convert_to(v.body,'UTF8') || decode('00','hex') ||
+                  convert_to(coalesce(v.title,''),'UTF8')),'hex') as content,
+           encode(sha256(convert_to(coalesce(r.product_id,''),'UTF8') || decode('00','hex') ||
+                  convert_to(coalesce(r.variant_id,''),'UTF8')),'hex') as subject
+    from refs f
+    join review r on r.tenant_id=$1 and r.id=f.review_id
+    left join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id
+      and not f.tombstone and r.state<>'erased'
+      and v.n=case when r.state='published' then r.published_revision else r.current_revision end`,
+    [tenant, source],
+  );
+  let read = 0;
+  while (true) {
+    const { rows } = await db.query<Observation>("fetch forward 2048 from ledger_refs");
+    read += rows.length;
+    check(read <= maxReferences);
+    yield* rows;
+    if (rows.length < 2048) break;
+  }
+  await db.query("close ledger_refs");
+}
+
+async function compareSnapshot(
+  db: Db,
+  tenant: string,
+  source: string,
+  expected: Map<string, SourceRow>,
+) {
+  const status = {
+    identities: expected.size,
+    linked: 0,
+    missing: 0,
+    erased: 0,
+    outsideLedger: 0,
+    sharedTargets: 0,
+    otherOrigin: 0,
+    sourceHeld: 0,
+    observedHeld: 0,
+    visibilityDifferences: 0,
+    holdDifferences: 0,
+    contentDifferences: 0,
+    ratingDifferences: 0,
+    mappingDifferences: 0,
+    timestampDifferences: 0,
+    uncomparable: 0,
+    unavailableRevisions: 0,
+    matchedFields: 0,
+  };
+  type Example = { before: number | null; after: number | null; reason: string };
+  const examples: Example[] = [];
+  function example(row: SourceRow, reason: string) {
+    if (examples.length < 25)
+      examples.push({ before: row.pair.before, after: row.pair.after, reason });
+  }
+  for (const row of expected.values()) if (!row.published) status.sourceHeld++;
+  for await (const actual of observations(db, tenant, source)) {
+    const row = expected.get(actual.key);
+    if (!row) {
+      status.outsideLedger++;
+      continue;
+    }
+    expected.delete(actual.key);
+    if (actual.tombstone || actual.state === "erased") {
+      status.erased++;
+      example(row, "erased");
+      continue;
+    }
+    status.linked++;
+    const published = actual.state === "published";
+    if (!published) status.observedHeld++;
+    let mismatch = false;
+    const flag = (key: keyof typeof status) => {
+      status[key]++;
+      if (!mismatch) example(row, key);
+      mismatch = true;
+    };
+    if (actual.shared) flag("sharedTargets");
+    if (actual.origin !== source) flag("otherOrigin");
+    if (published !== row.published) flag("visibilityDifferences");
+    if (row.hold && actual.state === "pending" && actual.hold !== row.hold) flag("holdDifferences");
+    if (!row.comparable || row.time <= 0) flag("uncomparable");
+    if (row.time > 0 && actual.time.getTime() !== row.time) flag("timestampDifferences");
+    if (actual.rating === null || actual.content === null) flag("unavailableRevisions");
+    if (row.comparable) {
+      if (actual.content !== row.content) flag("contentDifferences");
+      if (actual.rating !== row.rating || (published && actual.projection !== actual.rating))
+        flag("ratingDifferences");
+      if (actual.subject !== row.subject) flag("mappingDifferences");
+    }
+    if (!mismatch) {
+      status.matchedFields++;
+      if (row.pair.reason !== "unchanged") example(row, row.pair.reason);
+      else if (!published) example(row, "held");
+      else if (row.pair.beforeIssues || row.pair.afterIssues) example(row, "sourceIssue");
+    }
+  }
+  status.missing = expected.size;
+  for (const row of expected.values()) example(row, "missing");
+  return { status, examples };
+}
+
+export async function reconcileReviewLedger(
+  pool: pg.Pool,
+  approved: LedgerScope,
+  baseline: ExportFile,
+  final: ExportFile,
+) {
+  try {
+    const scope = { ...approved };
+    const ledger = await checkedLedger(scope, baseline, final);
+    const source = "import_" + scope.vendor;
+    const tenant = scope.tenantId;
+    return await withRepeatableReadTenantTransaction(pool, tenant, async (db) => {
+      const active = await db.query(
+        `select 1 from tenant where id=$1 and host=$2 and shop_key=$3 and lifecycle_generation=$4
+          and uninstalled_at is null and redacted_at is null and redact_requested_at is null
+          and current_user='reviews_app' and current_setting('transaction_read_only')='on'
+          and row_security_active('review'::regclass)`,
+        [tenant, scope.host, scope.store, scope.lifecycleGeneration],
+      );
+      check(active.rowCount === 1);
+      const saved = await receipts(db, tenant, source, [...ledger.baseline, ...ledger.final]);
+      const first = saved.summarize(ledger.baseline);
+      const last = saved.summarize(ledger.final);
+      const { status, examples } = await compareSnapshot(db, tenant, source, ledger.rows);
+      const gaps = [first, last].some(
+        (b) =>
+          b.missingRows ||
+          b.excessRows ||
+          b.reusedParts ||
+          b.queuedForModeration ||
+          b.tombstoneSkipped ||
+          b.unmapped ||
+          b.conflicts ||
+          b.remoderationOpened,
+      );
+      const changes = ledger.source;
+      return {
+        scope: "Current tenant snapshot and completed CSV counts only",
+        coverageVerified: false,
+        sourceAccountVerified: false,
+        historicalRowOutcomesVerified: false,
+        needsReview: !!(
+          gaps ||
+          saved.incomplete ||
+          status.matchedFields !== status.identities ||
+          status.outsideLedger ||
+          status.sourceHeld ||
+          changes.changed ||
+          changes.onlyInFinal ||
+          changes.onlyInBaseline ||
+          changes.unresolvedRows ||
+          changes.deletionLabels
+        ),
+        source: changes,
+        batches: { baseline: first, final: last, incompleteAttempts: saved.incomplete },
+        snapshot: status,
+        examples,
+      };
+    });
+  } catch {
+    // Driver and CSV diagnostics can include private input. Never forward them.
+    throw new Error(
+      "Unable to reconcile. Check approved scope, receipts, comparison, bounds and offline snapshot.",
+    );
+  }
+}
