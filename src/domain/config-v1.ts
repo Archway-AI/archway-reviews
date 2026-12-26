@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { SUPPORTED_LOCALES, type Locale } from "./locales.ts";
 import {
   assertConfigDocumentWithinLimits,
   assertSafeJsonStructure,
@@ -23,6 +24,7 @@ import {
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
   type IncentiveProgramInput,
@@ -75,6 +77,33 @@ import {
   type ReviewsProfileV1,
   type WidgetsConfig,
 } from "./reviews-profile.ts";
+import { EMAIL_TEXT_FIELDS, type EmailTemplateConfig } from "./email-template.ts";
+import {
+  SMS_PROVIDERS,
+  SMS_TEMPLATE_MAX,
+  SMS_TIME_ZONE_MAX,
+  type SmsRequestSettings,
+} from "./sms-settings.ts";
+import {
+  FLOATING_TAB_POSITIONS,
+  WIDGET_COLOR_SCHEMES,
+  WIDGET_FONT_FAMILIES,
+  WIDGET_LAYOUTS,
+  WIDGET_MAX_RADIUS_PX,
+  WIDGET_STAR_STYLES,
+  type WidgetThemeConfig,
+} from "./widget-theme.ts";
+import {
+  HELPDESK_TRIGGERS,
+  INTEGRATION_KINDS,
+  INTEGRATION_SETTINGS_V1_KEYS,
+  LOYALTY_PROVIDERS,
+  integrationSettingsFromV1,
+  integrationSettingsToV1,
+  isIntegrationKind,
+  parseIntegrationSettings,
+  type IntegrationKind,
+} from "./ecosystem-integrations.ts";
 import { FLAG_CHECKS } from "./screening.ts";
 import { SYNDICATION_CHANNELS, type SyndicationChannel } from "./syndication-feed.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
@@ -270,6 +299,200 @@ export interface RequestPolicyConfigV1 {
   readonly sender_domain: string | null;
   readonly postal_address: string | null;
   readonly sender_adapter: RequestPolicyConfig["senderAdapter"];
+  readonly email_template?: EmailTemplateConfigV1;
+  readonly sms?: SmsSettingsConfigV1;
+}
+
+export interface EmailTemplateConfigV1 {
+  readonly subject_template: string;
+  readonly reminder_subject_template: string;
+  readonly heading: string;
+  readonly intro_body: string;
+  readonly cta_label: string;
+  readonly logo_url: string | null;
+  readonly accent_color: EmailTemplateConfig["accentColor"];
+  readonly show_product_thumbnails: boolean;
+  readonly show_quick_star_links: boolean;
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.email_template`. */
+const EMAIL_TEMPLATE_V1_KEYS = {
+  subjectTemplate: "subject_template",
+  reminderSubjectTemplate: "reminder_subject_template",
+  heading: "heading",
+  introBody: "intro_body",
+  ctaLabel: "cta_label",
+  logoUrl: "logo_url",
+  accentColor: "accent_color",
+  showProductThumbnails: "show_product_thumbnails",
+  showQuickStarLinks: "show_quick_star_links",
+} as const satisfies Record<keyof EmailTemplateConfig, keyof EmailTemplateConfigV1>;
+
+export function emailTemplateToV1(t: EmailTemplateConfig): EmailTemplateConfigV1 {
+  return {
+    subject_template: t.subjectTemplate,
+    reminder_subject_template: t.reminderSubjectTemplate,
+    heading: t.heading,
+    intro_body: t.introBody,
+    cta_label: t.ctaLabel,
+    logo_url: t.logoUrl,
+    accent_color: t.accentColor,
+    show_product_thumbnails: t.showProductThumbnails,
+    show_quick_star_links: t.showQuickStarLinks,
+  };
+}
+
+export function emailTemplateFromV1(t: EmailTemplateConfigV1): EmailTemplateConfig {
+  return {
+    subjectTemplate: t.subject_template,
+    reminderSubjectTemplate: t.reminder_subject_template,
+    heading: t.heading,
+    introBody: t.intro_body,
+    ctaLabel: t.cta_label,
+    logoUrl: t.logo_url,
+    accentColor: t.accent_color,
+    showProductThumbnails: t.show_product_thumbnails,
+    showQuickStarLinks: t.show_quick_star_links,
+  };
+}
+
+/**
+ * Reports every key of `raw` that is not one of `v1Keys`' snake_case keys (a camelCase key too) and
+ * renames only the known ones, so an unknown key never reaches the profile parser as a valid one.
+ */
+function v1KeysToProfile(
+  raw: unknown,
+  v1Keys: Readonly<Record<string, string>>,
+  path: string,
+  issues: ConfigValidationIssue[],
+): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const toCamel = new Map(Object.entries(v1Keys).map(([camel, snake]) => [snake, camel]));
+  checkAllowedKeys(raw, new Set(toCamel.keys()), path, issues);
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([key, v]) => {
+      const camel = toCamel.get(key);
+      return camel ? [[camel, v]] : [];
+    }),
+  );
+}
+
+export interface SmsSettingsConfigV1 {
+  readonly enabled: boolean;
+  readonly provider: SmsRequestSettings["provider"];
+  readonly sender_number: string | null;
+  readonly quiet_hours_start: string;
+  readonly quiet_hours_end: string;
+  readonly time_zone: string;
+  readonly message_template: string;
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.sms`. */
+const SMS_SETTINGS_V1_KEYS = {
+  enabled: "enabled",
+  provider: "provider",
+  senderNumber: "sender_number",
+  quietHoursStart: "quiet_hours_start",
+  quietHoursEnd: "quiet_hours_end",
+  timeZone: "time_zone",
+  messageTemplate: "message_template",
+} as const satisfies Record<keyof SmsRequestSettings, keyof SmsSettingsConfigV1>;
+
+export function smsSettingsToV1(s: SmsRequestSettings): SmsSettingsConfigV1 {
+  return {
+    enabled: s.enabled,
+    provider: s.provider,
+    sender_number: s.senderNumber,
+    quiet_hours_start: s.quietHoursStart,
+    quiet_hours_end: s.quietHoursEnd,
+    time_zone: s.timeZone,
+    message_template: s.messageTemplate,
+  };
+}
+
+export function smsSettingsFromV1(s: SmsSettingsConfigV1): SmsRequestSettings {
+  return {
+    enabled: s.enabled,
+    provider: s.provider,
+    senderNumber: s.sender_number,
+    quietHoursStart: s.quiet_hours_start,
+    quietHoursEnd: s.quiet_hours_end,
+    timeZone: s.time_zone,
+    messageTemplate: s.message_template,
+  };
+}
+
+export interface WidgetThemeConfigV1 {
+  readonly accent_color: WidgetThemeConfig["accentColor"];
+  readonly star_color: WidgetThemeConfig["starColor"];
+  readonly star_style: WidgetThemeConfig["starStyle"];
+  readonly layout: WidgetThemeConfig["layout"];
+  readonly color_scheme: WidgetThemeConfig["colorScheme"];
+  readonly font_family: WidgetThemeConfig["fontFamily"];
+  readonly border_radius_px: number;
+  readonly show_histogram: boolean;
+  readonly show_ai_summary: boolean;
+  readonly show_attributes: boolean;
+  readonly show_qa: boolean;
+  readonly show_media_strip: boolean;
+  readonly floating_tab_enabled: boolean;
+  readonly floating_tab_position: WidgetThemeConfig["floatingTabPosition"];
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `widgets.theme`. */
+const WIDGET_THEME_V1_KEYS = {
+  accentColor: "accent_color",
+  starColor: "star_color",
+  starStyle: "star_style",
+  layout: "layout",
+  colorScheme: "color_scheme",
+  fontFamily: "font_family",
+  borderRadiusPx: "border_radius_px",
+  showHistogram: "show_histogram",
+  showAiSummary: "show_ai_summary",
+  showAttributes: "show_attributes",
+  showQa: "show_qa",
+  showMediaStrip: "show_media_strip",
+  floatingTabEnabled: "floating_tab_enabled",
+  floatingTabPosition: "floating_tab_position",
+} as const satisfies Record<keyof WidgetThemeConfig, keyof WidgetThemeConfigV1>;
+
+export function widgetThemeToV1(t: WidgetThemeConfig): WidgetThemeConfigV1 {
+  return {
+    accent_color: t.accentColor,
+    star_color: t.starColor,
+    star_style: t.starStyle,
+    layout: t.layout,
+    color_scheme: t.colorScheme,
+    font_family: t.fontFamily,
+    border_radius_px: t.borderRadiusPx,
+    show_histogram: t.showHistogram,
+    show_ai_summary: t.showAiSummary,
+    show_attributes: t.showAttributes,
+    show_qa: t.showQa,
+    show_media_strip: t.showMediaStrip,
+    floating_tab_enabled: t.floatingTabEnabled,
+    floating_tab_position: t.floatingTabPosition,
+  };
+}
+
+export function widgetThemeFromV1(t: WidgetThemeConfigV1): WidgetThemeConfig {
+  return {
+    accentColor: t.accent_color,
+    starColor: t.star_color,
+    starStyle: t.star_style,
+    layout: t.layout,
+    colorScheme: t.color_scheme,
+    fontFamily: t.font_family,
+    borderRadiusPx: t.border_radius_px,
+    showHistogram: t.show_histogram,
+    showAiSummary: t.show_ai_summary,
+    showAttributes: t.show_attributes,
+    showQa: t.show_qa,
+    showMediaStrip: t.show_media_strip,
+    floatingTabEnabled: t.floating_tab_enabled,
+    floatingTabPosition: t.floating_tab_position,
+  };
 }
 
 export interface WidgetsConfigV1 {
@@ -280,6 +503,9 @@ export interface WidgetsConfigV1 {
   readonly rich_snippets_product_json_ld: boolean;
   readonly rich_snippets_store_reviews_json_ld: false;
   readonly metafield_sync_enabled: boolean;
+  readonly theme?: WidgetThemeConfigV1;
+  readonly auto_translate?: boolean;
+  readonly default_locale?: Locale;
 }
 
 export interface IncentiveProgramConfigV1 {
@@ -325,6 +551,14 @@ export interface RetailSyndicationTargetConfigV1 {
   readonly enabled: boolean;
 }
 
+export interface EcosystemIntegrationConfigV1 {
+  readonly kind: IntegrationKind;
+  readonly enabled: boolean;
+  /** snake_case keys of `INTEGRATION_SETTINGS_V1_KEYS[kind]`. */
+  readonly settings: Readonly<Record<string, unknown>>;
+  readonly credential_ref: SecretRef | null;
+}
+
 export interface ReviewsConfigResourcesV1 {
   readonly host: HostConfigV1;
   readonly publish_policy: PublishPolicyConfig;
@@ -335,6 +569,7 @@ export interface ReviewsConfigResourcesV1 {
   readonly product_review_groups: readonly ProductReviewGroupConfigV1[];
   readonly outbound_webhooks: readonly OutboundWebhookConfigV1[];
   readonly retail_syndication_targets: readonly RetailSyndicationTargetConfigV1[];
+  readonly ecosystem_integrations: readonly EcosystemIntegrationConfigV1[];
 }
 
 export interface ReviewsConfigDocumentV1 {
@@ -356,6 +591,7 @@ export const REVIEWS_CONFIG_RESOURCE_SECTIONS: readonly ReviewsConfigResourceSec
   "product_review_groups",
   "outbound_webhooks",
   "retail_syndication_targets",
+  "ecosystem_integrations",
 ] as const;
 
 export interface ConfigValidationIssue {
@@ -429,6 +665,10 @@ export const DEFAULT_INCENTIVE_PROGRAM_V1: IncentiveProgramConfigV1 = {
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareIntegrationKinds(a: IntegrationKind, b: IntegrationKind): number {
+  return INTEGRATION_KINDS.indexOf(a) - INTEGRATION_KINDS.indexOf(b);
 }
 
 export function sha256Hex(text: string): string {
@@ -624,6 +864,8 @@ export function requestPolicyFromProfile(rp: RequestPolicyConfig): RequestPolicy
     sender_domain: rp.senderDomain,
     postal_address: rp.postalAddress,
     sender_adapter: rp.senderAdapter,
+    ...(rp.emailTemplate ? { email_template: emailTemplateToV1(rp.emailTemplate) } : {}),
+    ...(rp.sms ? { sms: smsSettingsToV1(rp.sms) } : {}),
   };
 }
 
@@ -643,6 +885,8 @@ export function requestPolicyToProfile(rp: RequestPolicyConfigV1): RequestPolicy
     senderDomain: rp.sender_domain,
     postalAddress: rp.postal_address,
     senderAdapter: rp.sender_adapter,
+    ...(rp.email_template ? { emailTemplate: emailTemplateFromV1(rp.email_template) } : {}),
+    ...(rp.sms ? { sms: smsSettingsFromV1(rp.sms) } : {}),
   };
 }
 
@@ -655,6 +899,9 @@ export function widgetsFromProfile(w: WidgetsConfig): WidgetsConfigV1 {
     rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
     rich_snippets_store_reviews_json_ld: w.richSnippetsStoreReviewsJsonLd,
     metafield_sync_enabled: w.metafieldSyncEnabled,
+    ...(w.theme ? { theme: widgetThemeToV1(w.theme) } : {}),
+    ...(w.autoTranslate !== undefined ? { auto_translate: w.autoTranslate } : {}),
+    ...(w.defaultLocale !== undefined ? { default_locale: w.defaultLocale } : {}),
   };
 }
 
@@ -667,6 +914,9 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
     richSnippetsProductJsonLd: w.rich_snippets_product_json_ld,
     richSnippetsStoreReviewsJsonLd: w.rich_snippets_store_reviews_json_ld,
     metafieldSyncEnabled: w.metafield_sync_enabled,
+    ...(w.theme ? { theme: widgetThemeFromV1(w.theme) } : {}),
+    ...(w.auto_translate !== undefined ? { autoTranslate: w.auto_translate } : {}),
+    ...(w.default_locale !== undefined ? { defaultLocale: w.default_locale } : {}),
   };
 }
 
@@ -711,6 +961,7 @@ export function defaultReviewsConfigResources(
     product_review_groups: [],
     outbound_webhooks: [],
     retail_syndication_targets: [],
+    ecosystem_integrations: [],
   };
 }
 
@@ -760,6 +1011,14 @@ export function buildReviewsConfigDocument(
         enabled: t.enabled,
       }))
       .toSorted((a, b) => compareCodeUnits(a.partner, b.partner)),
+    ecosystem_integrations: [...resources.ecosystem_integrations]
+      .map((e) => ({
+        kind: e.kind,
+        enabled: e.enabled,
+        settings: { ...e.settings },
+        credential_ref: e.credential_ref ? { $secretRef: e.credential_ref.$secretRef } : null,
+      }))
+      .toSorted((a, b) => compareIntegrationKinds(a.kind, b.kind)),
   };
   return {
     schema: REVIEWS_CONFIG_SCHEMA_ID,
@@ -795,6 +1054,7 @@ export function fromReviewsProfileV1(
       | "product_review_groups"
       | "outbound_webhooks"
       | "retail_syndication_targets"
+      | "ecosystem_integrations"
     >
   > & {
     readonly hostSecretRefs?: Partial<Record<keyof HostSecretsConfigV1, string | null>> | null;
@@ -810,6 +1070,7 @@ export function fromReviewsProfileV1(
     product_review_groups: extras?.product_review_groups ?? [],
     outbound_webhooks: extras?.outbound_webhooks ?? [],
     retail_syndication_targets: extras?.retail_syndication_targets ?? [],
+    ecosystem_integrations: extras?.ecosystem_integrations ?? [],
   });
 }
 
@@ -1237,6 +1498,8 @@ const REQUEST_POLICY_SNAKE_TO_CAMEL: Readonly<Record<string, keyof RequestPolicy
   sender_domain: "senderDomain",
   postal_address: "postalAddress",
   sender_adapter: "senderAdapter",
+  email_template: "emailTemplate",
+  sms: "sms",
 };
 
 function parseRequestPolicyV1(
@@ -1258,6 +1521,8 @@ function parseRequestPolicyV1(
     "sender_domain",
     "postal_address",
     "excluded_product_ids",
+    "email_template",
+    "sms",
   ]);
   const forbidden = findForbiddenSignals(
     Object.fromEntries(
@@ -1284,7 +1549,22 @@ function parseRequestPolicyV1(
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(REQUEST_POLICY_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
-      camel[camelKey] = raw[snake];
+      camel[camelKey] =
+        camelKey === "emailTemplate"
+          ? v1KeysToProfile(
+              raw[snake],
+              EMAIL_TEMPLATE_V1_KEYS,
+              "resources.request_policy.email_template",
+              issues,
+            )
+          : camelKey === "sms"
+            ? v1KeysToProfile(
+                raw[snake],
+                SMS_SETTINGS_V1_KEYS,
+                "resources.request_policy.sms",
+                issues,
+              )
+            : raw[snake];
     }
   }
   try {
@@ -1328,6 +1608,9 @@ const WIDGETS_SNAKE_TO_CAMEL: Readonly<Record<string, keyof WidgetsConfig>> = {
   rich_snippets_product_json_ld: "richSnippetsProductJsonLd",
   rich_snippets_store_reviews_json_ld: "richSnippetsStoreReviewsJsonLd",
   metafield_sync_enabled: "metafieldSyncEnabled",
+  theme: "theme",
+  auto_translate: "autoTranslate",
+  default_locale: "defaultLocale",
 };
 
 function parseWidgetsV1(
@@ -1348,7 +1631,10 @@ function parseWidgetsV1(
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(WIDGETS_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
-      camel[camelKey] = raw[snake];
+      camel[camelKey] =
+        camelKey === "theme"
+          ? v1KeysToProfile(raw[snake], WIDGET_THEME_V1_KEYS, "resources.widgets.theme", issues)
+          : raw[snake];
     }
   }
   try {
@@ -1540,7 +1826,15 @@ function parseIncentiveProgramV1(
     if (error instanceof ReviewError) {
       const detail = isRecord(error.detail) ? error.detail : undefined;
       const reason = typeof detail?.reason === "string" ? detail.reason : undefined;
-      const field = typeof detail?.field === "string" ? detail.field : undefined;
+      const camelField = typeof detail?.field === "string" ? detail.field : undefined;
+      const field = camelField
+        ? (Object.entries(INCENTIVE_SNAKE_TO_CAMEL).find(([, c]) => c === camelField)?.[0] ??
+          camelField)
+        : undefined;
+      // A partial section inherits the current terms, so switching to points must clear them.
+      const mustBeNullForPoints =
+        mergedSnake.reward_type === "loyalty_points" &&
+        (field === "min_order_cents" || field === "currency_code");
       issues.push({
         path: field ? `resources.incentive_program.${field}` : "resources.incentive_program",
         code:
@@ -1550,7 +1844,9 @@ function parseIncentiveProgramV1(
         message:
           reason === "rating_gated_incentive_forbidden"
             ? "FTC 16 CFR 465 forbids rating- or sentiment-gated incentives"
-            : `Invalid incentive_program field (${field ?? error.code})`,
+            : mustBeNullForPoints
+              ? `incentive_program.${field} must be null for loyalty_points; send "${field}": null to clear the current value`
+              : `Invalid incentive_program field (${field ?? error.code})`,
       });
       return base;
     }
@@ -1808,6 +2104,14 @@ function parseRetailSyndicationTargetsV1(
       issues,
     );
     if (issues.length > before) continue;
+    if (item.transport === "sftp_direct") {
+      issues.push({
+        path: `${p}.transport`,
+        code: "INVALID_SYNDICATION_TARGET",
+        message: `${p}.transport "sftp_direct" is managed through the admin API only, not config`,
+      });
+      continue;
+    }
 
     const validated = validateSyndicationTargetInput({
       partner: item.partner,
@@ -1875,6 +2179,104 @@ function parseRetailSyndicationTargetsV1(
     });
   }
   return out.toSorted((a, b) => compareCodeUnits(a.partner, b.partner));
+}
+
+/** `settings.endpointUrl` (thrown by `parseIntegrationSettings`) as its config v1 path. */
+function integrationSettingsIssuePath(kind: IntegrationKind, field: unknown, p: string): string {
+  if (typeof field !== "string" || !field.startsWith("settings.")) return `${p}.settings`;
+  const camel = field.slice("settings.".length);
+  const keys: Readonly<Record<string, string>> = INTEGRATION_SETTINGS_V1_KEYS[kind];
+  return `${p}.settings.${keys[camel] ?? camel}`;
+}
+
+function parseEcosystemIntegrationsV1(
+  raw: unknown,
+  base: readonly EcosystemIntegrationConfigV1[],
+  issues: ConfigValidationIssue[],
+): readonly EcosystemIntegrationConfigV1[] {
+  const section = "resources.ecosystem_integrations";
+  if (raw === undefined) return base;
+  if (!Array.isArray(raw)) {
+    issues.push({ path: section, code: "INVALID_TYPE", message: `${section} must be an array` });
+    return base;
+  }
+  if (raw.length > INTEGRATION_KINDS.length) {
+    issues.push({
+      path: section,
+      code: "CONNECTOR_LIMIT_EXCEEDED",
+      message: `At most ${INTEGRATION_KINDS.length} ecosystem integrations are allowed, one per kind`,
+    });
+    return base;
+  }
+  const seenKinds = new Set<IntegrationKind>();
+  const out: EcosystemIntegrationConfigV1[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const p = `${section}[${i}]`;
+    if (!isPlainObject(item)) {
+      issues.push({ path: p, code: "INVALID_TYPE", message: `${p} must be an object` });
+      continue;
+    }
+    const before = issues.length;
+    checkAllowedKeys(item, new Set(["kind", "enabled", "settings", "credential_ref"]), p, issues);
+    if (issues.length > before) continue;
+
+    const kind = item.kind;
+    if (!isIntegrationKind(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "INVALID_INTEGRATION_KIND",
+        message: `${p}.kind must be one of ${INTEGRATION_KINDS.join(", ")}`,
+      });
+      continue;
+    }
+    if (seenKinds.has(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "DUPLICATE_KEY",
+        message: `Duplicate ecosystem_integrations kind "${kind}"`,
+      });
+      continue;
+    }
+    seenKinds.add(kind);
+
+    if (typeof item.enabled !== "boolean") {
+      issues.push({
+        path: `${p}.enabled`,
+        code: "INVALID_TYPE",
+        message: `${p}.enabled must be a boolean`,
+      });
+      continue;
+    }
+    // Settings keys are strictly the snake_case ones: a camelCase or mixed object is refused.
+    if (isPlainObject(item.settings)) {
+      const snakeKeys: readonly string[] = Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]);
+      const beforeSettings = issues.length;
+      checkAllowedKeys(item.settings, new Set(snakeKeys), `${p}.settings`, issues);
+      if (issues.length > beforeSettings) continue;
+    }
+    let settings: Readonly<Record<string, unknown>>;
+    try {
+      const parsed = parseIntegrationSettings(kind, integrationSettingsFromV1(kind, item.settings));
+      settings = integrationSettingsToV1(kind, parsed);
+    } catch (error) {
+      if (!(error instanceof ReviewError)) throw error;
+      const field = isRecord(error.detail) ? error.detail.field : undefined;
+      const path = integrationSettingsIssuePath(kind, field, p);
+      issues.push({
+        path,
+        code: "INVALID_INTEGRATION_SETTINGS",
+        message: `${path} is missing or invalid for the ${kind} integration`,
+      });
+      continue;
+    }
+    const credentialRef =
+      item.credential_ref === undefined
+        ? null
+        : parseNullableSecretRef(item.credential_ref, `${p}.credential_ref`, issues);
+    out.push({ kind, enabled: item.enabled, settings, credential_ref: credentialRef });
+  }
+  return out.toSorted((a, b) => compareIntegrationKinds(a.kind, b.kind));
 }
 
 function adaptLegacyInput(
@@ -2203,6 +2605,11 @@ export function validateReviewsConfigV1(
       base.retail_syndication_targets,
       issues,
     ),
+    ecosystem_integrations: parseEcosystemIntegrationsV1(
+      rawResources.ecosystem_integrations,
+      base.ecosystem_integrations,
+      issues,
+    ),
   };
 
   if (issues.length > 0) {
@@ -2294,6 +2701,9 @@ function resourceMapForDoc(doc: ReviewsConfigDocumentV1): Map<string, unknown> {
   for (const target of r.retail_syndication_targets) {
     map.set(`retail_syndication_targets:${target.partner}`, target);
   }
+  for (const integration of r.ecosystem_integrations) {
+    map.set(`ecosystem_integrations:${integration.kind}`, integration);
+  }
   return map;
 }
 
@@ -2343,8 +2753,17 @@ function buildEffectiveDesired(
       (t) => t.partner,
       "retail_syndication_targets",
     ),
+    ecosystem_integrations: mergeByKey(
+      current.resources.ecosystem_integrations,
+      desired.resources.ecosystem_integrations,
+      (e) => e.kind,
+      "ecosystem_integrations",
+    ),
   });
 }
+
+/** A points award above this needs a second look; points have no currency to compare. */
+const LARGE_LOYALTY_POINTS_REWARD = 10_000;
 
 function assessDiffRisk(
   current: ReviewsConfigDocumentV1,
@@ -2406,6 +2825,13 @@ function assessDiffRisk(
   ) {
     elevate("medium", "retail_syndication_targets endpoints modified");
   }
+  if (
+    operations.some(
+      (op) => op.resource.startsWith("ecosystem_integrations:") && op.action !== "unchanged",
+    )
+  ) {
+    elevate("medium", "ecosystem_integrations connectors or credentials modified");
+  }
   if (!current.resources.request_policy.enabled && effective.resources.request_policy.enabled) {
     elevate("medium", "request_policy enables automated review request delivery");
   }
@@ -2454,6 +2880,16 @@ function assessDiffRisk(
       elevate(
         "high",
         `incentive_program offers a large ${nextIncentive.reward_type} reward (${nextIncentive.reward_value})`,
+      );
+    }
+    if (
+      rewardTermsSet &&
+      nextIncentive.reward_type === "loyalty_points" &&
+      nextIncentive.reward_value > LARGE_LOYALTY_POINTS_REWARD
+    ) {
+      elevate(
+        "medium",
+        `incentive_program awards a large loyalty_points reward (${nextIncentive.reward_value} points)`,
       );
     }
     if (curIncentive.require_media && !nextIncentive.require_media) {
@@ -2648,6 +3084,23 @@ export function diffReviewsConfigV1(
   };
 }
 
+const SUBDOMAIN_SCHEMA = {
+  type: "string",
+  pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+} as const;
+
+/** JSON Schema of each snake_case settings field; one entry per key of `INTEGRATION_SETTINGS_V1_KEYS`. */
+const INTEGRATION_SETTING_V1_SCHEMAS: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
+  {
+    sync_profile_attributes: { type: "boolean" },
+    trigger_on: { type: "string", enum: [...HELPDESK_TRIGGERS] },
+    endpoint_url: { type: "string", format: "uri", pattern: "^https://", maxLength: 2048 },
+    account: SUBDOMAIN_SCHEMA,
+    subdomain: SUBDOMAIN_SCHEMA,
+    api_user_email: { type: "string", format: "email", maxLength: 254 },
+    provider: { type: "string", enum: [...LOYALTY_PROVIDERS] },
+  };
+
 export function getReviewsConfigJsonSchema() {
   return {
     $schema: "https://json-schema.org/draft/2020-12/schema" as const,
@@ -2731,6 +3184,72 @@ export function getReviewsConfigJsonSchema() {
                 type: "string",
                 enum: ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"],
               },
+              email_template: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "Branded review request email. Omit or set null for the defaults. Copy may use {{storeName}} and {{productTitle}} and must never ask for or reward a particular rating.",
+                properties: {
+                  subject_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.subjectTemplate.max,
+                  },
+                  reminder_subject_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.reminderSubjectTemplate.max,
+                  },
+                  heading: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.heading.max,
+                  },
+                  intro_body: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.introBody.max,
+                  },
+                  cta_label: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.ctaLabel.max,
+                  },
+                  logo_url: { type: ["string", "null"], format: "uri", pattern: "^https://" },
+                  accent_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  show_product_thumbnails: { type: "boolean" },
+                  show_quick_star_links: { type: "boolean" },
+                },
+              },
+              sms: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "SMS review requests. Omit or set null for the defaults (off). Quiet hours must cover 21:00 through 08:00. The opt-out line is added automatically. Provider credentials come from environment variables, never from this config.",
+                properties: {
+                  enabled: { type: "boolean" },
+                  provider: { type: "string", enum: [...SMS_PROVIDERS] },
+                  sender_number: {
+                    type: ["string", "null"],
+                    pattern: "^\\+[1-9][0-9]{6,14}$",
+                  },
+                  quiet_hours_start: {
+                    type: "string",
+                    pattern: "^(1[89]|20):[0-5][0-9]$|^21:00$",
+                  },
+                  quiet_hours_end: {
+                    type: "string",
+                    pattern: "^0[89]:[0-5][0-9]$|^10:00$",
+                  },
+                  time_zone: { type: "string", minLength: 1, maxLength: SMS_TIME_ZONE_MAX },
+                  message_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: SMS_TEMPLATE_MAX,
+                    description: "May use {{storeName}} and {{link}}. {{link}} is required.",
+                  },
+                },
+              },
             },
           },
           widgets: {
@@ -2744,6 +3263,34 @@ export function getReviewsConfigJsonSchema() {
               rich_snippets_product_json_ld: { type: "boolean" },
               rich_snippets_store_reviews_json_ld: { const: false },
               metafield_sync_enabled: { type: "boolean" },
+              theme: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "Storefront widget look. Omit or set null for the defaults. Colors are #RRGGBB.",
+                properties: {
+                  accent_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  star_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  star_style: { type: "string", enum: [...WIDGET_STAR_STYLES] },
+                  layout: { type: "string", enum: [...WIDGET_LAYOUTS] },
+                  color_scheme: { type: "string", enum: [...WIDGET_COLOR_SCHEMES] },
+                  font_family: { type: "string", enum: [...WIDGET_FONT_FAMILIES] },
+                  border_radius_px: {
+                    type: "integer",
+                    minimum: 0,
+                    maximum: WIDGET_MAX_RADIUS_PX,
+                  },
+                  show_histogram: { type: "boolean" },
+                  show_ai_summary: { type: "boolean" },
+                  show_attributes: { type: "boolean" },
+                  show_qa: { type: "boolean" },
+                  show_media_strip: { type: "boolean" },
+                  floating_tab_enabled: { type: "boolean" },
+                  floating_tab_position: { type: "string", enum: [...FLOATING_TAB_POSITIONS] },
+                },
+              },
+              auto_translate: { type: "boolean" },
+              default_locale: { enum: [...SUPPORTED_LOCALES] },
             },
           },
           checkout_cro: {
@@ -2820,9 +3367,9 @@ export function getReviewsConfigJsonSchema() {
               enabled: { type: "boolean" },
               reward_type: {
                 type: "string",
-                enum: ["percentage_off", "fixed_amount_off", "free_shipping"],
+                enum: ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"],
               },
-              reward_value: { type: "integer", minimum: 0, maximum: MAX_FIXED_AMOUNT_OFF_CENTS },
+              reward_value: { type: "integer", minimum: 0, maximum: MAX_LOYALTY_POINTS },
               currency_code: { type: ["string", "null"], pattern: "^[A-Z]{3}$" },
               min_order_cents: { type: ["integer", "null"], minimum: 0 },
               code_prefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
@@ -2830,12 +3377,40 @@ export function getReviewsConfigJsonSchema() {
               require_media: { type: "boolean" },
               disclosure_text: { type: "string", minLength: 8, maxLength: 240 },
             },
-            if: {
-              required: ["reward_type"],
-              properties: { reward_type: { const: "percentage_off" } },
-            },
-            // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
-            then: { properties: { reward_value: { maximum: MAX_PERCENTAGE_OFF } } },
+            allOf: [
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "percentage_off" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: { properties: { reward_value: { maximum: MAX_PERCENTAGE_OFF } } },
+              },
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "fixed_amount_off" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: { properties: { reward_value: { maximum: MAX_FIXED_AMOUNT_OFF_CENTS } } },
+              },
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "loyalty_points" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: {
+                  description:
+                    "Points awarded through the loyalty integration. A partial incentive_program keeps the current currency_code and min_order_cents, so send both as null when switching to loyalty_points.",
+                  properties: {
+                    reward_value: { minimum: 1 },
+                    currency_code: { type: "null" },
+                    min_order_cents: { type: "null" },
+                  },
+                },
+              },
+            ],
           },
           product_review_groups: {
             type: "array",
@@ -2892,13 +3467,50 @@ export function getReviewsConfigJsonSchema() {
               properties: {
                 partner: { type: "string", enum: [...RETAIL_SYNDICATION_PARTNERS] },
                 channel: { type: "string", enum: [...SYNDICATION_CHANNELS] },
-                transport: { type: "string", enum: [...SYNDICATION_TRANSPORTS] },
+                transport: {
+                  type: "string",
+                  enum: SYNDICATION_TRANSPORTS.filter((t) => t !== "sftp_direct"),
+                },
                 endpoint_url: { type: "string", format: "uri", maxLength: 2048 },
                 partner_account_id: { type: ["string", "null"], maxLength: 200 },
                 auth_header_name: { type: "string", pattern: "^[a-z0-9-]{1,64}$" },
                 auth_secret_ref: { $ref: "#/$defs/NullableSecretRef" },
                 enabled: { type: "boolean" },
               },
+            },
+          },
+          ecosystem_integrations: {
+            type: "array",
+            maxItems: INTEGRATION_KINDS.length,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["kind", "enabled", "settings"],
+              properties: {
+                kind: { type: "string", enum: [...INTEGRATION_KINDS] },
+                enabled: { type: "boolean" },
+                settings: { type: "object" },
+                credential_ref: { $ref: "#/$defs/NullableSecretRef" },
+              },
+              allOf: INTEGRATION_KINDS.map((kind) => {
+                const keys: readonly string[] = Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]);
+                return {
+                  if: { required: ["kind"], properties: { kind: { const: kind } } },
+                  // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                  then: {
+                    properties: {
+                      settings: {
+                        type: "object",
+                        additionalProperties: false,
+                        required: [...keys],
+                        properties: Object.fromEntries(
+                          keys.map((key) => [key, INTEGRATION_SETTING_V1_SCHEMAS[key]]),
+                        ),
+                      },
+                    },
+                  },
+                };
+              }),
             },
           },
         },

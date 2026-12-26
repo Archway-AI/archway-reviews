@@ -43,7 +43,11 @@ import {
 } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
-import { lockTenantStateWithGeneration, readTenantStateWithGeneration } from "../store/tenants.ts";
+import {
+  lockTenantLifecycle,
+  lockTenantStateWithGeneration,
+  readTenantStateWithGeneration,
+} from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export interface OrderAttributionInput {
@@ -578,6 +582,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       if (!experiments.length) return { recorded: 0 };
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return [];
         const exposures = await readCheckoutAssignments(db, tenantId, experiments, candidateTokens);
         if (exposures.length === 0) return [];
         const byExperiment = new Map<string, Map<string, string>>();
@@ -641,8 +646,10 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
     async refreshDailyRollups(tenantId, options) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      const upsertedRows = await withTenantTransaction(pool, tenantId, (db) =>
-        refreshDailyRollupsSql(db, tenantId, clock.now(), options),
+      const upsertedRows = await withTenantTransaction(pool, tenantId, async (db) =>
+        (await lockTenantLifecycle(db, tenantId)) === "active"
+          ? refreshDailyRollupsSql(db, tenantId, clock.now(), options)
+          : 0,
       );
       return { upsertedRows };
     },
@@ -678,6 +685,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async refreshStoreSummary(tenantId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: an ended shop's summary is not rewritten.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return;
         await refreshStoreRatingSummary(db, tenantId, clock.now());
       });
     },

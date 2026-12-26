@@ -212,6 +212,22 @@ describe("a review that the old app held back", () => {
     });
   });
 
+  it("stays offline on an edit even when auto_publish_clean is enabled", async () => {
+    const { id: tenantId } = await w.tenant();
+    const current = (await w.core.activePolicy(tenantId)).config;
+    await w.core.publishPolicy(tenantId, { ...current, auto_publish_clean: true }, lead);
+    await source(tenantId, { status: "rejected" });
+    const { id } = await review(tenantId);
+
+    await w.core.submitRevision(tenantId, id, { body: RATTLES, rating: 4 });
+
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      live: null,
+      waiting: [{ body: RATTLES, heldBackAs: "rejected", published: null }],
+    });
+  });
+
   it("cannot be published with its mark, which a release before the mark would do", async () => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, { status: "spam" });

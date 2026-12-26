@@ -10,6 +10,7 @@ import type { CanonicalCroEvent } from "../../src/domain/checkout-cro.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { detectLanguage } from "../../src/domain/locales.ts";
 import {
   MODERATION_ALERT_TOPIC_BY_KIND,
   type ModerationAlertRecord,
@@ -496,6 +497,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         verifiedBuyer: boolean;
         authorEmailHmac: string | null;
         authorEmailKeyId: string | null;
+        language: string | null;
         editedAt: Date | null;
         heldBackAs: string | null;
       }>(
@@ -503,7 +505,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
            published_revision as "publishedRevision", published_rating as "publishedRating",
            (app_verification_status = 'verified_buyer') as "verifiedBuyer",
            author_email_hmac as "authorEmailHmac", author_email_key_id as "authorEmailKeyId",
-           edited_at as "editedAt", held_back_as as "heldBackAs"
+           language, edited_at as "editedAt", held_back_as as "heldBackAs"
          from review where tenant_id = $1 order by import_key`,
         [tenantId],
       );
@@ -517,6 +519,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         publishedRevision: 2,
         publishedRating: 3,
         verifiedBuyer: true,
+        language: detectLanguage("First draft\nInitial published body."),
         heldBackAs: null,
       });
       expect(intra.authorEmailHmac).toBe(emailHmac(keyring, tenantId, "keepme@example.com").hmac);
@@ -531,13 +534,14 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       );
       expect(intraDecisions.rows.map((d) => d.revisionN)).toEqual([1, 2]);
 
-      // B. intra-sparse: rev 1 erased, rev 2 live and published.
+      // B. intra-sparse: rev 1 erased, rev 2 live and published (language stayed null from sparse create).
       const sparse = byKey.get("okendo:intra-sparse")!;
       expect(sparse).toMatchObject({
         state: "published",
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 4,
+        language: null,
       });
       const sparseRevs = await w.pool.query<{
         n: number;
@@ -790,6 +794,10 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
 
   describe("3. sweepModerationAlerts & outboundWebhooks.enqueueEventsInTx", () => {
     it("executes O(1) queries across 2 vs 25 flagged reviews (4 vs 50 alerts) with fan-out to 2 endpoints", async () => {
+      const setupApp = composeReviewsApp(w.pool, runtimeConfig, w.clock, {
+        outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
+        outboundWebhookTransport: async () => ({ status: 200 }),
+      });
       const counter = createQueryCounter(w.pool);
       const app = composeReviewsApp(counter.pool, runtimeConfig, w.clock, {
         outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
@@ -797,24 +805,24 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       });
 
       const setupTenant = async (shopKey: string, reviewCount: number) => {
-        const tenant = await app.core.createTenant({ host: "shopify", shopKey });
-        await app.billing.recordSubscriptionUpdate(tenant.id, {
+        const tenant = await setupApp.core.createTenant({ host: "shopify", shopKey });
+        await setupApp.billing.recordSubscriptionUpdate(tenant.id, {
           planTier: "growth",
           status: "ACTIVE",
         });
         const topics = Object.values(MODERATION_ALERT_TOPIC_BY_KIND);
-        await app.outboundWebhooks.createEndpoint(
+        await setupApp.outboundWebhooks.createEndpoint(
           tenant.id,
           { url: `https://hook-a-${shopKey}/alerts`, topics },
           lead,
         );
-        await app.outboundWebhooks.createEndpoint(
+        await setupApp.outboundWebhooks.createEndpoint(
           tenant.id,
           { url: `https://hook-b-${shopKey}/alerts`, topics },
           lead,
         );
         for (let i = 0; i < reviewCount; i++) {
-          await app.core.submitReview(
+          await setupApp.core.submitReview(
             tenant.id,
             reviewInput({
               subject: { kind: "product", productId: `prod-${i % 3}` },
@@ -1007,7 +1015,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
   });
 
   describe("4. checkout-cro.ts: recordOrderAttribution", () => {
-    it("executes O(1) queries (2 SQL statements) across 2 vs 25 experiments × 4 candidate tokens", async () => {
+    it("executes O(1) queries (3 SQL statements including lifecycle fence) across 2 vs 25 experiments × 4 candidate tokens", async () => {
       const counter = createQueryCounter(rlsPool);
       const cro = createCheckoutCroService({
         pool: counter.pool,
@@ -1057,8 +1065,8 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
 
       expect(res2.result).toEqual({ recorded: 2 });
       expect(res25.result).toEqual({ recorded: 25 });
-      expect(res2.queries).toBe(2);
-      expect(res25.queries).toBe(2);
+      expect(res2.queries).toBe(3);
+      expect(res25.queries).toBe(3);
     });
 
     it("enforces exact candidateTokens precedence, experiments order for onEvent, and partial-conflict idempotency", async () => {
@@ -1153,6 +1161,23 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         { experimentId: "exp-2", variantKey: "v_alt2", cartToken: "tok-alt-2" },
         { experimentId: "exp-3", variantKey: "v_alt1_high", cartToken: "tok-alt-1" },
       ]);
+
+      // Inactive (uninstalled) tenant must not record attributions or emit conversion events.
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenant.id,
+        w.clock.now(),
+      ]);
+      events.length = 0;
+      const inactive = await cro.recordOrderAttribution(tenant.id, {
+        orderId: "ord-prio-after-uninstall",
+        cartToken: "tok-primary",
+        alternateCartTokens: ["tok-alt-1", "tok-alt-2"],
+        totalCents: 6000,
+        currencyCode: "USD",
+        checkoutExperiments: { "exp-1": "hint", "exp-3": "hint" },
+      });
+      expect(inactive).toEqual({ recorded: 0 });
+      expect(events).toEqual([]);
     });
   });
 });

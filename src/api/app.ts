@@ -1,12 +1,17 @@
+import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import type { AttributionService } from "../service/attribution.ts";
 import type { CanonicalImportService } from "../service/canonical-import.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
+import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { HelpfulnessService } from "../service/helpfulness.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
+import type { IntegrationDeliveryService } from "../service/integration-delivery.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
@@ -17,8 +22,10 @@ import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
 import type { AnalyticsService } from "../service/analytics.ts";
+import { createStoreReviews } from "../service/store-reviews.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
@@ -33,20 +40,27 @@ import {
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
+import { createAdminIntegrationsHandler } from "./ecosystem-integrations.ts";
+import { FLOW_ACTIONS_PATH_PREFIX } from "./shopify-flow-actions.ts";
 import { applyAdminResponseHeaders, UNAUTHORIZED, type AdminAuthResult } from "./console-auth.ts";
 import { createConfigV1HttpHandler } from "./config-v1.ts";
+import { createCustomQuestionsHandler } from "./custom-questions.ts";
 import {
   createCustomerAccountReviewsHandler,
   type CustomerAccountReviewsHandlerDeps,
 } from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
+import { createAdminHelpfulnessHandler, createHelpfulnessHandler } from "./helpfulness.ts";
 import type { createHostOAuthHandler } from "./host-oauth.ts";
+import { createAdminEmailTemplatesHandler, type SenderAdapterCheck } from "./email-templates.ts";
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
+import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
+import { createAdminSamplingHandler, createPublicSamplingHandler } from "./sampling.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import {
@@ -55,7 +69,9 @@ import {
   publicReadRateGate,
   type SharedRateLimit,
 } from "./rate-limit.ts";
+import { createStoreReviewsHandler } from "./store-reviews.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
+import { createAdminAttributionHandler, createPublicTelemetryHandler } from "./telemetry.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
@@ -69,6 +85,11 @@ export interface ReviewsAppRouterDeps {
   readonly collection: CollectionService;
   readonly feed: GoogleFeedService;
   readonly mcp: ReviewsMcpServer;
+  /**
+   * Enables the widget beacon `POST /v1/:publicKey/telemetry` and
+   * `GET /v1/admin/attribution/summary`.
+   */
+  readonly attribution?: AttributionService;
   /** Enables canonical Estate Config-as-Code routes (`/v1/config/*`). */
   readonly configV1?: ReviewsConfigService;
   readonly authenticateAdmin: ((request: Request) => Promise<AdminAuthContext | null>) & {
@@ -106,12 +127,35 @@ export interface ReviewsAppRouterDeps {
     readonly clientSecret: string;
     readonly allowedOrigins?: readonly string[];
   };
+  /**
+   * Enables `POST /v1/:publicKey/reviews/:reviewId/vote`, `POST .../report` and
+   * `GET /v1/admin/reviews/:reviewId/reports`.
+   */
+  readonly helpfulness?: HelpfulnessService;
   /** Enables Product Q&A, custom buyer attributes, and governed AI summary/draft routes. */
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  /**
+   * Enables `/v1/admin/custom-questions*`, the public `custom-questions` and `attribute-summary`
+   * reads, and `POST /v1/collect/:token/reviews/:reviewId/attributes`.
+   */
+  readonly customQuestions?: CustomQuestionService;
+  /** Cached AI review translation. Present only when an AI provider is configured. */
+  readonly translations?: TranslationService;
   readonly incentives?: IncentiveService;
+  /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
+  readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
+  /** Enables `/v1/admin/sampling/*` and the public `/v1/sample/:token` form and submit. */
+  readonly sampling?: SamplingService;
   readonly outboundWebhooks?: OutboundWebhookService;
+  /** Enables `/v1/admin/integrations*` (Klaviyo, helpdesks, loyalty, Flow action runs). */
+  readonly integrations?: IntegrationDeliveryService;
+  /**
+   * Enables `POST /v1/shopify/flow/actions/:handle`. The handler checks the Shopify HMAC itself,
+   * so the route is public.
+   */
+  readonly shopifyFlowActions?: (request: Request) => Promise<Response>;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
   /** Holds per-IP public limits across worker processes. Default: per process. */
@@ -182,6 +226,7 @@ export function isAdminSurface(method: string, pathname: string): boolean {
 
 type PublicEndpointFamily =
   | "collect"
+  | "sample"
   | "unsubscribe"
   | "feeds"
   | "auth"
@@ -191,6 +236,7 @@ type PublicEndpointFamily =
 
 const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
   "collect",
+  "sample",
   "unsubscribe",
   "feeds",
   "auth",
@@ -201,6 +247,7 @@ const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
 
 function publicEndpointFamily(path: string): PublicEndpointFamily | null {
   if (path.startsWith("/v1/collect/")) return "collect";
+  if (path.startsWith("/v1/sample/")) return "sample";
   if (path.startsWith("/v1/unsubscribe/")) return "unsubscribe";
   if (path.startsWith("/v1/feeds/")) return "feeds";
   if (path.startsWith("/v1/auth/")) return "auth";
@@ -212,7 +259,11 @@ function publicEndpointFamily(path: string): PublicEndpointFamily | null {
     return "checkout-render";
   }
   if (path.startsWith("/v1/customer-account/orders/")) return "customer-account";
-  if (path.startsWith("/v1/webhooks/") || path.startsWith("/v1/host/shopify/shell/")) {
+  if (
+    path.startsWith("/v1/webhooks/") ||
+    path.startsWith("/v1/host/shopify/shell/") ||
+    path.startsWith(FLOW_ACTIONS_PATH_PREFIX)
+  ) {
     return "webhooks";
   }
   return null;
@@ -269,6 +320,7 @@ export function createReviewsAppHandler(
   const publicReads = createPublicReads(deps.pool, {
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
     now: () => deps.clock.now().getTime(),
+    ...(deps.translations ? { translations: deps.translations } : {}),
   });
   const resolveCachedActiveTenant = async (
     publicKey: string,
@@ -287,6 +339,36 @@ export function createReviewsAppHandler(
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
       : {}),
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+    clock: deps.clock,
+    ...rateLimited,
+  });
+  const publicHelpfulness = deps.helpfulness
+    ? createHelpfulnessHandler({
+        reads: publicReads,
+        helpfulness: deps.helpfulness,
+        clock: deps.clock,
+        ...rateLimited,
+      })
+    : null;
+  const adminHelpfulness = deps.helpfulness
+    ? createAdminHelpfulnessHandler({
+        helpfulness: deps.helpfulness,
+        authenticate: authenticateAdmin,
+      })
+    : null;
+  const storeReviews = createStoreReviewsHandler({
+    reads: publicReads,
+    storeReviews: createStoreReviews(deps.pool, deps.core, {
+      videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+      ...(deps.translations ? { translations: deps.translations } : {}),
+      autoTranslate: async (tenantId) =>
+        (await publicReads.widgets(tenantId)).autoTranslate === true,
+    }),
+    publicIpRateLimitPerMinute: deps.publicWriteIpRateLimitPerMinute ?? 30,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    clock: deps.clock,
+    ...readLimited,
+    ...rateLimited,
   });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,
@@ -398,13 +480,74 @@ export function createReviewsAppHandler(
         authenticate: authenticateAdmin,
         ...(deps.aiSummarizeProvider ? { summarizeProvider: deps.aiSummarizeProvider } : {}),
         ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
+        ...(deps.translations ? { translations: deps.translations } : {}),
         ...entitled,
+      })
+    : null;
+  const customQuestions = deps.customQuestions
+    ? createCustomQuestionsHandler({
+        pool: deps.pool,
+        customQuestions: deps.customQuestions,
+        authenticate: authenticateAdmin,
+        resolveActiveTenant: resolveCachedActiveTenant,
+        ...readLimited,
+      })
+    : null;
+  const publicTelemetry = deps.attribution
+    ? createPublicTelemetryHandler({
+        attribution: deps.attribution,
+        tenantForKey: (publicKey) => publicReads.tenantForKey(publicKey),
+        clock: deps.clock,
+        ...rateLimited,
+      })
+    : null;
+  const adminAttribution = deps.attribution
+    ? createAdminAttributionHandler({
+        attribution: deps.attribution,
+        authenticate: authenticateAdmin,
+      })
+    : null;
+  const adminIntegrations = deps.integrations
+    ? createAdminIntegrationsHandler({
+        integrations: deps.integrations,
+        authenticate: authenticateAdmin,
       })
     : null;
   const adminIncentives = deps.incentives
     ? createAdminIncentivesHandler({
         incentives: deps.incentives,
         authenticate: authenticateAdmin,
+      })
+    : null;
+  const adminEmailTemplates = createAdminEmailTemplatesHandler({
+    pool: deps.pool,
+    core: deps.core,
+    sender: deps.requests.sender,
+    authenticate: authenticateAdmin,
+    ...entitled,
+    ...rateLimited,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    ...(deps.checkTestSendAdapter ? { checkSenderAdapter: deps.checkTestSendAdapter } : {}),
+  });
+  const adminQr = createAdminQrHandler({
+    pool: deps.pool,
+    authenticate: authenticateAdmin,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+  });
+  const publicQr = createPublicQrHandler({
+    pool: deps.pool,
+    // Uncached, like collection: the key lookup is the redirect's only active-tenant gate.
+    resolveActiveTenant: (publicKey) => findActiveTenantByPublicKey(deps.pool, publicKey),
+    ...readLimited,
+  });
+  const adminSampling = deps.sampling
+    ? createAdminSamplingHandler({ sampling: deps.sampling, authenticate: authenticateAdmin })
+    : null;
+  const publicSampling = deps.sampling
+    ? createPublicSamplingHandler({
+        sampling: deps.sampling,
+        ...writeIpLimited,
+        ...rateLimited,
       })
     : null;
   const adminWebhooksAndBilling =
@@ -513,9 +656,24 @@ export function createReviewsAppHandler(
     }
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
+    if (
+      adminIntegrations &&
+      (path === "/v1/admin/integrations" || path.startsWith("/v1/admin/integrations/"))
+    ) {
+      return adminIntegrations(request);
+    }
+    if (deps.shopifyFlowActions && path.startsWith(FLOW_ACTIONS_PATH_PREFIX)) {
+      return deps.shopifyFlowActions(request);
+    }
     if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {
       return adminIncentives(request);
     }
+    if (path === "/v1/admin/requests/email-preview" || path === "/v1/admin/requests/test-send") {
+      return adminEmailTemplates(request);
+    }
+    if (path.startsWith("/v1/admin/qr/")) return adminQr(request);
+    if (adminSampling && path.startsWith("/v1/admin/sampling/")) return adminSampling(request);
+    if (publicSampling && path.startsWith("/v1/sample/")) return publicSampling(request);
     if (
       adminWebhooksAndBilling &&
       (path === "/v1/admin/outbound-webhooks" ||
@@ -538,6 +696,23 @@ export function createReviewsAppHandler(
     ) {
       return adminQaAndAi(request);
     }
+    if (adminHelpfulness && /^\/v1\/admin\/reviews\/[^/]+\/reports$/.test(path)) {
+      return adminHelpfulness(request);
+    }
+    if (
+      customQuestions &&
+      (path === "/v1/admin/custom-questions" ||
+        path.startsWith("/v1/admin/custom-questions/") ||
+        /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:custom-questions|attribute-summary)$/.test(
+          path,
+        ) ||
+        /^\/v1\/collect\/[^/]+\/reviews\/[^/]+\/attributes$/.test(path))
+    ) {
+      return customQuestions(request);
+    }
+    if (adminAttribution && path === "/v1/admin/attribution/summary") {
+      return adminAttribution(request);
+    }
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);
     }
@@ -557,7 +732,9 @@ export function createReviewsAppHandler(
     }
     if (
       publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai)$/.test(path)
+      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics)$/.test(
+        path,
+      )
     ) {
       return publicQaAndAi(request);
     }
@@ -582,13 +759,22 @@ export function createReviewsAppHandler(
       return deps.shopifyShellBridge(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
+    if (publicHelpfulness && /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)$/.test(path)) {
+      return publicHelpfulness(request);
+    }
+    if (publicTelemetry && /^\/v1\/(?!admin\/)[^/]+\/telemetry$/.test(path)) {
+      return publicTelemetry(request);
+    }
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||
-      (request.method === "POST" && /^\/v1\/[^/]+\/reviews$/.test(path))
+      (request.method === "POST" &&
+        /^\/v1\/(?!admin\/)[^/]+\/reviews(?:\/[^/]+\/media)?$/.test(path))
     ) {
       return collection(request);
     }
+    if (/^\/v1\/[^/]+\/store-reviews$/.test(path)) return storeReviews(request);
+    if (PUBLIC_QR_ROUTE.test(path)) return publicQr(request);
     return publicRead(request);
   }
 

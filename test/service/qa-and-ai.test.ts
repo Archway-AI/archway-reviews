@@ -58,7 +58,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     }
     for (const attrs of [
       [fit, fit],
-      [{ ...fit, attributeKey: "1fit" }],
+      [{ ...fit, attributeKey: "-fit" }],
       [{ ...fit, numericScale: 1.5 }],
       [{ ...fit, numericScale: 6 }],
       [{ ...fit, valueText: " " }],

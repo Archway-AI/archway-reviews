@@ -143,6 +143,8 @@ export async function postAdminGraphql<T>(
   query: string,
   variables: Record<string, unknown>,
   timeoutMs = DEFAULT_HOST_TIMEOUT_MS,
+  /** Aborts the request early, for a caller with its own deadline. */
+  signal?: AbortSignal,
 ): Promise<T> {
   if (!/^\d{4}-\d{2}$/.test(apiVersion)) {
     throw new HostAdapterError("invalid_api_version", "Invalid Admin API version");
@@ -154,7 +156,9 @@ export async function postAdminGraphql<T>(
   const response = await fetchImpl(endpoint.href, {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs),
     headers: {
       "content-type": "application/json",
       accept: "application/json",

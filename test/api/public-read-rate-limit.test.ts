@@ -500,7 +500,7 @@ describe("public read limit across every public storefront read route", () => {
     },
   );
 
-  it("asks the gate only for the three legacy read shapes, and before the tenant lookup", async () => {
+  it("asks the gate only for the public read shapes, and before the tenant lookup", async () => {
     const gated: string[] = [];
     const pool = {
       query: () => Promise.reject(new Error("no database read is expected")),
@@ -514,6 +514,14 @@ describe("public read limit across every public storefront read route", () => {
       },
     });
     const statuses: Record<string, number> = {};
+    statuses["POST /v1/pk_unknown/products/ratings-batch"] = (
+      await handler(
+        new Request(`${APP}/v1/pk_unknown/products/ratings-batch`, { method: "POST", body: "{}" }),
+      )
+    ).status;
+    statuses["POST /v1/pk_unknown/reviews"] = (
+      await handler(new Request(`${APP}/v1/pk_unknown/reviews`, { method: "POST", body: "{}" }))
+    ).status;
     for (const path of [
       "/v1/pk_unknown/media/m1",
       "/v1/pk_unknown/reviews/r1",
@@ -528,20 +536,24 @@ describe("public read limit across every public storefront read route", () => {
       statuses[path] = (await handler(new Request(APP + path))).status;
     }
     expect(statuses).toEqual({
+      "POST /v1/pk_unknown/products/ratings-batch": 429,
+      "POST /v1/pk_unknown/reviews": 404,
       "/v1/pk_unknown/media/m1": 429,
       "/v1/pk_unknown/reviews/r1": 429,
       "/v1/pk_unknown/products/p1/reviews": 429,
       "/v1/admin/unknown/path": 404,
       "/v1/checkout-blocks/unknown/path": 404,
       "/v1/pk_unknown/products/p1/other": 404,
-      "/v1/pk_unknown/reviews": 404,
+      "/v1/pk_unknown/reviews": 429,
       "/v1/pk_unknown/reviews/r1/extra": 404,
       "/v2/pk_unknown/reviews/r1": 404,
     });
     expect(gated).toEqual([
+      "/v1/pk_unknown/products/ratings-batch",
       "/v1/pk_unknown/media/m1",
       "/v1/pk_unknown/reviews/r1",
       "/v1/pk_unknown/products/p1/reviews",
+      "/v1/pk_unknown/reviews",
     ]);
   });
 

@@ -8,6 +8,8 @@ import {
   type GoogleFeedReviewItem,
 } from "./google-feed.ts";
 
+import { specificIncentiveDisclosure } from "./incentive-disclosure.ts";
+
 export const SYNDICATION_CHANNELS = [
   "google_v2_4",
   "meta_commerce",
@@ -61,6 +63,12 @@ export function insiderLabel(affiliation: "none" | "employee" | "affiliated"): s
   return null;
 }
 
+/** The visible incentive disclosure as one JSON key, or nothing when the review has none. */
+function incentiveField(key: string, r: SyndicationReviewRecord): Record<string, string> {
+  const text = specificIncentiveDisclosure(r.incentiveDisclosure);
+  return text ? { [key]: text } : {};
+}
+
 function reviewerName(r: SyndicationReviewRecord): string {
   return r.reviewerName?.trim() || "Anonymous";
 }
@@ -93,6 +101,7 @@ export const metaCommerceExporter: SyndicationFeedExporter = {
         reviewer: { name: reviewerName(r), is_anonymous: !r.reviewerName?.trim() },
         has_verified_purchase: r.isVerifiedPurchase,
         incentivized: r.isIncentivized,
+        ...incentiveField("incentive_disclosure", r),
         material_connection: r.insiderLabel ?? null,
         merchant_response: r.merchantReply
           ? { content: r.merchantReply.body, created_at: r.merchantReply.atIso }
@@ -127,6 +136,7 @@ export const tiktokShopExporter: SyndicationFeedExporter = {
         reviewer_nickname: reviewerName(r),
         is_verified_purchase: r.isVerifiedPurchase,
         is_incentivized: r.isIncentivized,
+        ...incentiveField("incentive_disclosure", r),
         disclosure: r.insiderLabel ?? null,
         seller_reply: r.merchantReply
           ? {
@@ -176,6 +186,11 @@ export const retailSyndicationExporter: SyndicationFeedExporter = {
         `        <verified_purchase>${r.isVerifiedPurchase ? "true" : "false"}</verified_purchase>`,
         `        <incentivized>${r.isIncentivized ? "true" : "false"}</incentivized>`,
         "      </badges>",
+        ...(specificIncentiveDisclosure(r.incentiveDisclosure)
+          ? [
+              `      <disclosure type="incentive">${escapeXml(specificIncentiveDisclosure(r.incentiveDisclosure)!)}</disclosure>`,
+            ]
+          : []),
         ...(r.insiderLabel
           ? [`      <disclosure type="insider">${escapeXml(r.insiderLabel)}</disclosure>`]
           : []),

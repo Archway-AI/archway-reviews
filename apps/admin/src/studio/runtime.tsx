@@ -288,6 +288,12 @@ export function useStudio(): StudioState {
   return studio;
 }
 
+/** Store-wide counts from setup status (the numbers the menu shows), or null until they load. */
+export function useSetupCounts(): AdminSetupStatus["counts"] | null {
+  const { setup } = useStudio();
+  return setup.status === "ready" ? setup.data.counts : null;
+}
+
 export function StudioProvider(props: {
   readonly runtime: StudioRuntime;
   /** Seeds resources by key, so server renders and tests show data without effects. */

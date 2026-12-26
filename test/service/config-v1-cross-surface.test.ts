@@ -76,6 +76,7 @@ describe("Committed agent-pack/ verification and 4-surface Estate Config-as-Code
     expect(example.resources.product_review_groups.length).toBeGreaterThan(0);
     expect(example.resources.outbound_webhooks.length).toBeGreaterThan(0);
     expect(example.resources.retail_syndication_targets.length).toBeGreaterThan(0);
+    expect(example.resources.ecosystem_integrations.length).toBeGreaterThan(0);
     expect(example.resources.checkout_cro.blocks.length).toBeGreaterThan(0);
   });
 

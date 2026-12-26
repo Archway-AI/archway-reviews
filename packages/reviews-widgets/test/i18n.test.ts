@@ -1,0 +1,236 @@
+// @vitest-environment happy-dom
+// Storefront chrome strings come from the theme locale files: the `reviews-core` app embed writes
+// `<script type="application/json" data-archway-i18n>` and the elements read it through `t()`.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ArchwayElement, define } from "../src/elements/base.ts";
+import { resetVotes } from "../src/elements/card.ts";
+import { t } from "../src/elements/i18n.ts";
+import { I18N_KEYS } from "../src/locales.ts";
+import { createMockApi, type MockReview } from "../src/elements/mock-api.ts";
+import { ArchwayReviews, REVIEWS_TAG } from "../src/elements/reviews.ts";
+import { ArchwayStarBadge, STAR_BADGE_TAG } from "../src/elements/star-badge.ts";
+
+const FR = {
+  reviews: "Avis",
+  questions: "Questions et réponses",
+  write_review: "Rédiger un avis",
+  ask_question: "Poser une question",
+  verified_buyer: "Acheteur vérifié",
+  helpful: "Utile ?",
+  report: "Signaler",
+  show_original: "Voir l'original",
+  translate: "Voir la traduction",
+  ai_topics: "Sujets suggérés par l'IA :",
+  ai_summary: "Résumé des avis par l'IA",
+  show_more: "Plus d'avis",
+  search_placeholder: "Rechercher dans les avis",
+  with_media: "Avec photos et vidéos",
+  verified_only: "Acheteurs vérifiés",
+  free_product: "Avis incité",
+  store_response: "Réponse de la boutique",
+  no_reviews: "Aucun avis pour le moment",
+};
+
+const ES = {
+  reviews: "Reseñas",
+  no_reviews: "Aún no hay reseñas",
+  write_review: "Escribir una reseña",
+};
+const AR = { reviews: "التقييمات", questions: "الأسئلة والأجوبة", write_review: "اكتب تقييمًا" };
+
+function dictionary(text: string): void {
+  document.head.querySelector("script[data-archway-i18n]")?.remove();
+  const script = document.createElement("script");
+  script.type = "application/json";
+  script.setAttribute("data-archway-i18n", "");
+  script.textContent = text;
+  document.head.append(script);
+}
+
+const wait = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+async function until(check: () => boolean, label = "condition"): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (check()) return;
+    await wait(10);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function review(id: string, overrides: Partial<MockReview> = {}): MockReview {
+  return {
+    id,
+    subjectKind: "product",
+    productId: "p1",
+    rating: 5,
+    title: `Title ${id}`,
+    body: `Body ${id}`,
+    authorName: "Sam",
+    verifiedBuyer: true,
+    insiderLabel: null,
+    incentiveDisclosed: false,
+    submittedAt: "2026-12-01T10:00:00.000Z",
+    replies: [{ body: "Thanks!", postedAt: "2026-12-02T10:00:00.000Z" }],
+    media: [],
+    ...overrides,
+  };
+}
+
+function setup(reviews: MockReview[]): void {
+  const mock = createMockApi({ publicKey: "pk_test", reviews });
+  ArchwayElement.defaults = {
+    publicKey: "pk_test",
+    apiOrigin: "https://api.test",
+    fetchImpl: mock.fetch,
+  };
+}
+
+async function hub(attrs: Record<string, string> = {}): Promise<ShadowRoot> {
+  const el = document.createElement(REVIEWS_TAG);
+  el.setAttribute("product-id", "p1");
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  document.body.append(el);
+  await until(() => !!el.shadowRoot?.querySelector(".ar-hub"), "first load");
+  return el.shadowRoot!;
+}
+
+const tabs = (root: ShadowRoot) =>
+  Array.from(root.querySelectorAll("[role=tab]"), (tab) => tab.textContent?.trim());
+
+beforeEach(() => {
+  define(REVIEWS_TAG, ArchwayReviews);
+  define(STAR_BADGE_TAG, ArchwayStarBadge);
+});
+
+afterEach(() => {
+  document.head.querySelector("script[data-archway-i18n]")?.remove();
+  document.body.replaceChildren();
+  resetVotes();
+});
+
+describe("t()", () => {
+  it("returns the fallback when the page has no dictionary", () => {
+    expect(t("reviews", "Reviews")).toBe("Reviews");
+  });
+
+  it("returns the theme string for a known key", () => {
+    dictionary(JSON.stringify(FR));
+    expect(t("reviews", "Reviews")).toBe("Avis");
+    expect(t("write_review", "Write a review")).toBe("Rédiger un avis");
+  });
+
+  it("reads the dictionary again when the page replaces it", () => {
+    dictionary(JSON.stringify(FR));
+    expect(t("reviews", "Reviews")).toBe("Avis");
+    dictionary(JSON.stringify(ES));
+    expect(t("reviews", "Reviews")).toBe("Reseñas");
+  });
+
+  it.each(["{not json", "", "null", "42", '"Avis"', '["Avis"]'])(
+    "returns the fallback for a malformed dictionary %j",
+    (text) => {
+      dictionary(text);
+      expect(t("reviews", "Reviews")).toBe("Reviews");
+    },
+  );
+
+  it("ignores prototype keys, non-string and empty values", () => {
+    dictionary(
+      '{"__proto__":{"reviews":"Pwned"},"constructor":{"reviews":"Pwned"},"helpful":5,"report":["x"],"show_more":""}',
+    );
+    expect(t("reviews", "Reviews")).toBe("Reviews");
+    expect(t("helpful", "Helpful?")).toBe("Helpful?");
+    expect(t("report", "Report")).toBe("Report");
+    expect(t("show_more", "Show more reviews")).toBe("Show more reviews");
+    expect(({} as Record<string, unknown>).reviews).toBeUndefined();
+  });
+
+  it("has exactly the 18 keys the theme app embed writes", () => {
+    expect(I18N_KEYS.toSorted()).toEqual(Object.keys(FR).toSorted());
+  });
+});
+
+describe("translated storefront chrome", () => {
+  it("renders French chrome from the dictionary", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([review("r1"), review("r2", { verifiedBuyer: false })]);
+    const root = await hub({ locale: "fr", "show-qa": "true" });
+    expect(tabs(root)).toEqual(["Avis (2)", "Questions et réponses (0)"]);
+    expect(root.querySelector("[part=write-review]")?.textContent).toBe("Rédiger un avis");
+    const search = root.querySelector<HTMLInputElement>("input[type=search]")!;
+    expect(search.placeholder).toBe("Rechercher dans les avis");
+    expect(search.getAttribute("aria-label")).toBe("Rechercher dans les avis");
+    const text = root.textContent ?? "";
+    for (const s of [
+      "Acheteur vérifié",
+      "Utile ?",
+      "Signaler",
+      "Réponse de la boutique",
+      "Avec photos et vidéos",
+      "Acheteurs vérifiés",
+    ]) {
+      expect(text).toContain(s);
+    }
+    expect(text).not.toContain("Verified Buyer");
+    expect(text).not.toContain("Write a review");
+    expect(root.querySelector(".ar-hub[role=region]")?.getAttribute("dir")).toBe("ltr");
+  });
+
+  it("renders Spanish chrome and keeps English for keys the dictionary lacks", async () => {
+    dictionary(JSON.stringify(ES));
+    setup([review("r1")]);
+    const root = await hub({ locale: "es" });
+    expect(tabs(root)[0]).toBe("Reseñas (1)");
+    expect(root.querySelector("[part=write-review]")?.textContent).toBe("Escribir una reseña");
+    expect(root.textContent).toContain("Verified Buyer");
+  });
+
+  it("renders Arabic chrome right to left", async () => {
+    dictionary(JSON.stringify(AR));
+    setup([review("r1")]);
+    const root = await hub({ locale: "ar", "show-qa": "true" });
+    expect(tabs(root)).toEqual(["التقييمات (1)", "الأسئلة والأجوبة (0)"]);
+    expect(root.querySelector("[part=write-review]")?.textContent).toBe("اكتب تقييمًا");
+    expect(root.querySelector(".ar-hub[role=region]")?.getAttribute("dir")).toBe("rtl");
+  });
+
+  it("falls back to English when the dictionary is missing or malformed", async () => {
+    setup([review("r1")]);
+    let root = await hub();
+    expect(tabs(root)[0]).toBe("Reviews (1)");
+    document.body.replaceChildren();
+
+    dictionary("{oops");
+    root = await hub();
+    expect(tabs(root)[0]).toBe("Reviews (1)");
+    expect(root.querySelector("[part=write-review]")?.textContent).toBe("Write a review");
+  });
+
+  it("writes dictionary strings as text, never as markup", async () => {
+    dictionary(JSON.stringify({ reviews: "<img src=x onerror=alert(1)>" }));
+    setup([review("r1")]);
+    const root = await hub();
+    expect(root.querySelector("img[onerror]")).toBeNull();
+    expect(tabs(root)[0]).toBe("<img src=x onerror=alert(1)> (1)");
+  });
+
+  it("translates the empty star badge", async () => {
+    dictionary(JSON.stringify(ES));
+    setup([]);
+    const el = document.createElement(STAR_BADGE_TAG);
+    el.setAttribute("product-id", "p1");
+    document.body.append(el);
+    await until(() => !!el.shadowRoot?.querySelector("[part=badge]"), "badge");
+    const badge = el.shadowRoot!.querySelector("[part=badge]")!;
+    expect(badge.textContent).toContain("Aún no hay reseñas");
+    expect(badge.getAttribute("aria-label")).toBe("Aún no hay reseñas");
+  });
+
+  it("translates the write-a-review form heading in the forms code", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([review("r1")]);
+    const root = await hub();
+    root.querySelector<HTMLButtonElement>("[part=write-review]")!.click();
+    await until(() => !!root.querySelector("[role=dialog]"), "dialog");
+    expect(root.querySelector("#ar-wr-h")?.textContent).toBe("Rédiger un avis");
+  });
+});

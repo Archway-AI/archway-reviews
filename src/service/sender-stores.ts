@@ -9,8 +9,10 @@ import {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import { tenantInactiveError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantState } from "../store/tenants.ts";
 
 function parseScopedWorkspaceId(scopedKey: string): string {
   const sep = scopedKey.indexOf(":");
@@ -38,6 +40,15 @@ function parseFeedbackWorkspaceId(dedupeKey: string): string {
     throw new Error("Feedback dedupe store requires a UUID workspaceId");
   }
   return parsed[0];
+}
+
+/**
+ * Locks the tenant row before any sender row, the order shop/redact uses. False once shop/redact
+ * has begun: it erases these rows, so a later write would bring one back. An uninstall keeps them.
+ */
+async function lockUnredactedTenant(db: Db, tenantId: string): Promise<boolean> {
+  const state = await lockTenantState(db, tenantId);
+  return state !== undefined && state !== "redacting";
 }
 
 function toUnknownRecord(current: SendIdempotencyRecord): SendIdempotencyRecord {
@@ -134,6 +145,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
               eventTemplate,
             };
             const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
+              if (!(await lockUnredactedTenant(db, tenantId))) throw tenantInactiveError();
               const { rowCount } = await db.query(
                 `insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
                  values ($1, $2, $3::jsonb, $4)
@@ -148,6 +160,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           },
           async markDispatchUnknown() {
             await withTenantTransaction(pool, tenantId, async (db) => {
+              if (!(await lockUnredactedTenant(db, tenantId))) return;
               const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
                 `select record
                  from mail_send_idempotency
@@ -167,6 +180,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           },
           async recordResult(result, options) {
             await withTenantTransaction(pool, tenantId, async (db) => {
+              if (!(await lockUnredactedTenant(db, tenantId))) return;
               const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
                 `select record
                  from mail_send_idempotency
@@ -211,6 +225,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           },
           async markSentRecorded() {
             await withTenantTransaction(pool, tenantId, async (db) => {
+              if (!(await lockUnredactedTenant(db, tenantId))) return;
               await db.query(
                 `update mail_send_idempotency
                  set record = jsonb_set(record, '{sentRecorded}', 'true'::jsonb, true),
@@ -224,6 +239,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           },
           async markEventPublished() {
             await withTenantTransaction(pool, tenantId, async (db) => {
+              if (!(await lockUnredactedTenant(db, tenantId))) return;
               await db.query(
                 `update mail_send_idempotency
                  set record = (record - 'pendingEvent') || '{"eventPublished":true}'::jsonb,
@@ -292,6 +308,7 @@ export function createPgFeedbackDedupeStore(
           pool,
           tenantId,
           async (db): Promise<FeedbackClaimOutcome> => {
+            if (!(await lockUnredactedTenant(db, tenantId))) throw tenantInactiveError();
             const initial: StoredFeedbackRow = {
               state: "processing",
               leaseExpiresAtMs: leaseUntil,
@@ -376,6 +393,7 @@ export function createPgFeedbackDedupeStore(
                 ...(!eventPublished ? { publishLeaseExpiresAtMs: leaseUntil } : {}),
               };
               await withTenantTransaction(pool, tenantId, async (db) => {
+                if (!(await lockUnredactedTenant(db, tenantId))) return;
                 await db.query(
                   `insert into mail_feedback_dedupe (tenant_id, dedupe_key, record, updated_at)
                    values ($1, $2, $3::jsonb, $4)
@@ -389,6 +407,7 @@ export function createPgFeedbackDedupeStore(
             },
             async markEventPublished() {
               await withTenantTransaction(pool, tenantId, async (db) => {
+                if (!(await lockUnredactedTenant(db, tenantId))) return;
                 await db.query(
                   `update mail_feedback_dedupe
                    set record = (record - 'publishLeaseExpiresAtMs') || '{"eventPublished":true}'::jsonb,
@@ -401,6 +420,7 @@ export function createPgFeedbackDedupeStore(
           });
         } catch (err) {
           await withTenantTransaction(pool, tenantId, async (db) => {
+            if (!(await lockUnredactedTenant(db, tenantId))) return;
             if (!recorded) {
               await db.query(
                 `delete from mail_feedback_dedupe

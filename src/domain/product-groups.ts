@@ -89,8 +89,13 @@ export interface SharedProductReviewItem {
    * "Employee of this brand", "Affiliated with this brand", or null.
    */
   readonly insiderLabel: string | null;
-  /** True when the reviewer received a disclosed incentive; shown with the review. */
+  /** True when the review has an incentive disclosure. A free product always has one. */
   readonly incentiveDisclosed: boolean;
+  /**
+   * FTC 16 CFR 465.5: the visible incentive label, worded as on direct product reads ("Received
+   * free product in exchange for an honest review", "Incentivized review"), or null.
+   */
+  readonly incentiveDisclosure: string | null;
   readonly publishedAt: Date | null;
 }
 

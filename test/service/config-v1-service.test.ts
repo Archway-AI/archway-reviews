@@ -760,6 +760,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     expect(mcpAgentExport.result.structuredContent.redacted_sections).toEqual([
       "outbound_webhooks",
       "retail_syndication_targets",
+      "ecosystem_integrations",
     ]);
     expect(mcpAgentExport.result.structuredContent.config.resources.outbound_webhooks).toEqual([]);
     expect(

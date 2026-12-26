@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "고객 리뷰",
+    "count": {
+      "one": "리뷰 {{ count }}개",
+      "other": "리뷰 {{ count }}개"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "아직 리뷰가 없습니다.",
+    "stars_label": "5점 만점에 {{ rating }}점",
+    "anonymous": "익명",
+    "verified_buyer": "구매 인증",
+    "incentivized": "혜택을 받고 작성한 리뷰",
+    "video": "동영상",
+    "photo_alt": "고객 리뷰 사진",
+    "histogram": {
+      "heading": "평점 분포",
+      "stars": {
+        "one": "별 {{ count }}개",
+        "other": "별 {{ count }}개"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI 리뷰 요약",
+      "basis": {
+        "one": "리뷰 {{ count }}개 · {{ low }}–{{ high }}★",
+        "other": "리뷰 {{ count }}개 · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "긍정적인 주제",
+      "critical_themes": "부정적인 주제",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "구매자 특성",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "질문과 답변",
+      "merchant": "판매자"
+    },
+    "translation": {
+      "translated_from": "{{ language }}에서 번역됨",
+      "view_original": "원문 보기",
+      "machine_translated": "AI 기계 번역"
+    }
+  },
+  "design_mode": {
+    "reviews": "Archway 리뷰 미리보기입니다. 이 상품에는 아직 리뷰가 없습니다. 리뷰는 실제 스토어에서 여기에 표시됩니다.",
+    "star_rating": "Archway 별점 미리보기입니다. 이 상품에 리뷰가 등록되면 실제 스토어에 표시됩니다.",
+    "reviews_carousel": "Archway 리뷰 캐러셀 미리보기입니다. 공개 키를 설정하고 리뷰가 있으면 실제 스토어에 표시됩니다.",
+    "ugc_gallery": "Archway 포토 갤러리 미리보기입니다. 공개 키를 설정하고 사진이 포함된 리뷰가 있으면 실제 스토어에 표시됩니다.",
+    "all_reviews": "Archway 전체 리뷰 미리보기입니다. 공개 키를 설정하면 실제 스토어에 표시됩니다.",
+    "floating_tab": "Archway 플로팅 리뷰 탭 미리보기입니다. 공개 키를 설정하면 실제 스토어에서 탭이 페이지 가장자리에 고정되어 표시됩니다."
+  },
+  "star_rating": {
+    "stars_label": "{{ scale }}점 만점에 {{ rating }}점",
+    "no_reviews": "아직 리뷰가 없습니다"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "리뷰",
+      "questions": "질문과 답변",
+      "write_review": "리뷰 작성",
+      "ask_question": "질문하기",
+      "verified_buyer": "구매 인증",
+      "helpful": "도움이 되었나요?",
+      "report": "신고",
+      "show_original": "원문 보기",
+      "translate": "번역 보기",
+      "ai_topics": "AI 추천 주제:",
+      "ai_summary": "AI 리뷰 요약",
+      "show_more": "리뷰 더 보기",
+      "search_placeholder": "리뷰 검색",
+      "with_media": "사진 및 동영상 포함",
+      "verified_only": "구매 인증 고객만",
+      "free_product": "혜택을 받고 작성한 리뷰",
+      "store_response": "스토어 답변",
+      "no_reviews": "아직 리뷰가 없습니다"
+    }
+  }
+}

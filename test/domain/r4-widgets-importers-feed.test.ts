@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import {
   renderGoogleProductReviewsFeedV24,
   stripXmlInvalidChars,
@@ -445,12 +446,12 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(existsSync(join(ext, "locales", "en.default.json"))).toBe(true);
     expect(read("blocks", "reviews-core.liquid")).toMatch(/"target":\s*"head"/);
 
-    const reviews = read("blocks", "reviews.liquid");
+    const reviews = withRenderedSnippets(read("blocks", "reviews.liquid"));
     expect(reviews).toContain(
       'width="{{ img_width | escape }}" height="{{ img_height | escape }}"',
     );
     expect(reviews).toMatch(
-      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">Incentivized review<\/span>\{% endif %\}/,
+      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">\{\{ 'reviews\.incentivized' \| t \}\}<\/span>\{% endif %\}/,
     );
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");
@@ -471,9 +472,11 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
 
     const stars = read("blocks", "star-rating.liquid");
     expect(stars).not.toContain("rating_obj.value");
-    expect(stars).toContain("rating_obj.rating | round");
+    // W1-D: the rating is coerced to a number before it is rounded into filled stars.
+    expect(stars).toContain("label_rating = rating_obj.rating | default: 0 | plus: 0");
+    expect(stars).toContain("filled_stars = label_rating | round");
     expect(stars).not.toContain("★★★★★");
     expect(stars).toMatch(/for star in \(1\.\.scale_max\)/);
-    expect(stars).toContain("{% if rating_count == 1 %}review{% else %}reviews{% endif %}");
+    expect(stars).toContain("{{ 'reviews.count' | t: count: rating_count }}");
   });
 });

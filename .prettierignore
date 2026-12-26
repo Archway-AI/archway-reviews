@@ -3,3 +3,6 @@ pnpm-lock.yaml
 dist
 .shopify
 extensions/*/manifest.json
+extensions/theme-app-extension/assets/archway-reviews.js
+extensions/theme-app-extension/assets/archway-reviews-forms.js
+examples/widgets-showcase.html

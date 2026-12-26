@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Kundeanmeldelser",
+    "count": {
+      "one": "{{ count }} anmeldelse",
+      "other": "{{ count }} anmeldelser"
+    },
+    "average": "{{ average }} ud af 5",
+    "empty": "Ingen anmeldelser endnu.",
+    "stars_label": "{{ rating }} ud af 5 stjerner",
+    "anonymous": "Anonym",
+    "verified_buyer": "Verificeret køber",
+    "incentivized": "Anmeldelse mod belønning",
+    "video": "Video",
+    "photo_alt": "Kundens anmeldelsesbillede",
+    "histogram": {
+      "heading": "Fordeling af vurderinger",
+      "stars": {
+        "one": "{{ count }} stjerne",
+        "other": "{{ count }} stjerner"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI-resumé af anmeldelser",
+      "basis": {
+        "one": "{{ count }} anmeldelse · {{ low }}–{{ high }}★",
+        "other": "{{ count }} anmeldelser · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positive temaer",
+      "critical_themes": "Kritiske temaer",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Køberattributter",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Spørgsmål og svar",
+      "merchant": "Forhandler"
+    },
+    "translation": {
+      "translated_from": "Oversat fra {{ language }}",
+      "view_original": "Se original",
+      "machine_translated": "Maskinoversat af AI"
+    }
+  },
+  "design_mode": {
+    "reviews": "Forhåndsvisning af Archway-anmeldelser. Dette produkt har endnu ingen anmeldelser. Anmeldelser vises her i din live butik.",
+    "star_rating": "Forhåndsvisning af Archway-stjernebedømmelse. Den vises i din live butik, når dette produkt har anmeldelser.",
+    "reviews_carousel": "Forhåndsvisning af Archway-anmeldelseskarusellen. Den vises i din live butik, når din offentlige nøgle er angivet, og der er anmeldelser.",
+    "ugc_gallery": "Forhåndsvisning af Archway-fotogalleriet. Det vises i din live butik, når din offentlige nøgle er angivet, og anmeldelser har billeder.",
+    "all_reviews": "Forhåndsvisning af Archway alle anmeldelser. Den vises i din live butik, når din offentlige nøgle er angivet.",
+    "floating_tab": "Forhåndsvisning af Archways svævende anmeldelsesfane. Fanen sidder fast i kanten af siden i din live butik, når din offentlige nøgle er angivet."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} ud af {{ scale }} stjerner",
+    "no_reviews": "Ingen anmeldelser endnu"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Anmeldelser",
+      "questions": "Spørgsmål og svar",
+      "write_review": "Skriv en anmeldelse",
+      "ask_question": "Stil et spørgsmål",
+      "verified_buyer": "Verificeret køber",
+      "helpful": "Nyttig?",
+      "report": "Anmeld",
+      "show_original": "Se original",
+      "translate": "Se oversættelse",
+      "ai_topics": "AI-foreslåede emner:",
+      "ai_summary": "AI-resumé af anmeldelser",
+      "show_more": "Vis flere anmeldelser",
+      "search_placeholder": "Søg i anmeldelser",
+      "with_media": "Med billeder og video",
+      "verified_only": "Verificerede købere",
+      "free_product": "Anmeldelse mod belønning",
+      "store_response": "Svar fra butikken",
+      "no_reviews": "Ingen anmeldelser endnu"
+    }
+  }
+}

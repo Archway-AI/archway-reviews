@@ -1,10 +1,25 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { requireCapability, type TenantEntitlements } from "../domain/billing.ts";
-import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
+import { allowsCapability, requireCapability, type TenantEntitlements } from "../domain/billing.ts";
+import {
+  verifyCollectionLinkToken,
+  type CollectionLinkIdentityBinding,
+} from "../domain/collection-link.ts";
+import {
+  isApplicable,
+  parseAnswers,
+  toPublicQuestion,
+  type PublicQuestion,
+} from "../domain/custom-questions.ts";
 import type { Clock } from "../domain/deadline.ts";
+import {
+  resolveEmailTemplate,
+  safeHttpsUrl,
+  type EmailAccentColor,
+} from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import type { Locale } from "../domain/locales.ts";
 import {
   MAX_IMAGES_PER_REVIEW,
   MAX_VIDEOS_PER_REVIEW,
@@ -14,36 +29,70 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
+import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
 import { isUuid } from "../domain/uuid.ts";
+import {
+  countOtherAttributes,
+  listCustomQuestions,
+  replaceQuestionAttributes,
+} from "../store/custom-questions.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
+import { getProgram } from "../store/incentives.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   countMediaForReview,
   findRequestById,
   findReviewByOrderAndProduct,
+  findReviewsByOrderAndProducts,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
   markRequestEngagement,
-  readRequestOrder,
+  readAuthorizedOrderForToken,
   updateRequestState,
   type OrderLineItemMeta,
-  type ReviewRequestOrderRow,
 } from "../store/requests.ts";
-import { findActiveTenantByPublicKey } from "../store/tenants.ts";
-import { discardMediaBlob } from "./media-storage.ts";
+import { findActiveTenantByPublicKey, lockTenantLifecycle } from "../store/tenants.ts";
+import {
+  clearMediaUploadIntentInTx,
+  discardMediaBlob,
+  reserveMediaUploadIntent,
+} from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 
+export interface CollectionFormItem {
+  readonly lineItemId: string;
+  readonly productId: string;
+  readonly title: string;
+  /** `https:` only; anything else is null. */
+  readonly imageUrl: string | null;
+  /** A non-erased review already exists for this order and product. Submitting revises it. */
+  readonly alreadyReviewed: boolean;
+}
+
+/** What the hosted form shows. Holds no tenant id, customer data or email. */
 export interface CollectionFormView {
   readonly orderId: string;
-  readonly items: readonly {
-    readonly lineItemId: string;
-    readonly productId: string;
-    readonly title: string;
-    readonly imageUrl: string | null;
-  }[];
+  /** The request policy's sender name. */
+  readonly storeName: string | null;
+  readonly accentColor: EmailAccentColor;
+  readonly logoUrl: string | null;
+  /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
+  readonly incentiveDisclosure: string | null;
+  /** The reward needs a photo or video. False whenever no reward is offered. */
+  readonly incentiveRequiresMedia: boolean;
+  readonly allowVideo: boolean;
+  /** The tenant's `widgets.defaultLocale`; absent means English. */
+  readonly defaultLocale?: Locale;
+  readonly items: readonly CollectionFormItem[];
+  /** Enabled custom questions in display order, each with the order's products it is asked on. */
+  readonly questions: readonly CollectionFormQuestion[];
 }
+
+export type CollectionFormQuestion = PublicQuestion & { readonly forProductIds: readonly string[] };
 
 export interface CollectionSubmitInput {
   readonly productId: string;
@@ -51,7 +100,23 @@ export interface CollectionSubmitInput {
   readonly title?: string | null;
   readonly body: string;
   readonly authorDisplayName?: string;
+  /** Answers by attribute key. Absent leaves the review's answers alone and skips validation. */
+  readonly customAnswers?: Readonly<Record<string, unknown>>;
+  /** The review text's language as the client sent it, already normalized (2-letter code). */
+  readonly language?: string;
 }
+
+type UploadedMedia = {
+  readonly mediaId: string;
+  readonly kind: "image" | "video";
+  readonly storageKey: string;
+  readonly mimeType: AllowedMediaMime;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly strippedMetadata: boolean;
+  /** Set for a video when provider processing is wired. `failed` keeps the stored upload. */
+  readonly videoProcessing?: "processing" | "failed";
+};
 
 export interface CollectionServiceDeps {
   readonly pool: pg.Pool;
@@ -104,42 +169,44 @@ export interface CollectionService {
     token: string,
     input: CollectionSubmitInput,
   ): Promise<{ readonly reviewId: string; readonly revision: number; readonly created: boolean }>;
-  uploadMediaByToken(
-    token: string,
-    reviewId: string,
-    bytes: Uint8Array,
-  ): Promise<{
-    readonly mediaId: string;
-    readonly kind: "image" | "video";
-    readonly storageKey: string;
-    readonly mimeType: AllowedMediaMime;
-    readonly width: number | null;
-    readonly height: number | null;
-    readonly strippedMetadata: boolean;
-    /** Set for a video when provider processing is wired. `failed` keeps the stored upload. */
-    readonly videoProcessing?: "processing" | "failed";
-  }>;
+  uploadMediaByToken(token: string, reviewId: string, bytes: Uint8Array): Promise<UploadedMedia>;
+  /** `uploadToken` lets the reviewer attach media to this one review for 30 minutes. */
   submitOnsite(
     publicKey: string,
     input: CollectionSubmitInput & { readonly email?: string },
-  ): Promise<{ readonly reviewId: string }>;
+  ): Promise<{
+    readonly reviewId: string;
+    readonly state: "pending" | "published";
+    readonly uploadToken: string;
+  }>;
+  /**
+   * `preflightMediaUpload` for an on-site review: the upload token names this review and the
+   * public key's active tenant, and the review is still pending or published.
+   */
+  preflightOnsiteMediaUpload(
+    publicKey: string,
+    uploadToken: string,
+    reviewId: string,
+    kind: "image" | "video" | "any",
+  ): Promise<{ readonly tenantId: string }>;
+  uploadOnsiteMedia(
+    publicKey: string,
+    uploadToken: string,
+    reviewId: string,
+    bytes: Uint8Array,
+  ): Promise<UploadedMedia>;
 }
 
 function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
-async function readLiveOrder(
-  db: Pick<Db, "query">,
-  tenantId: string,
-  orderId: string,
-  lock?: "share",
-): Promise<ReviewRequestOrderRow> {
-  const order = await readRequestOrder(db, tenantId, orderId, lock);
-  if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
-    throw new ReviewError("not_found");
-  }
-  return order;
+/**
+ * A signed link outlives the shop that issued it. Locks the tenant row first, as every writer
+ * does, and answers `not_found` for an uninstalled or redacting shop, as for a revoked order.
+ */
+async function lockActiveTenant(db: Db, tenantId: string): Promise<void> {
+  if ((await lockTenantLifecycle(db, tenantId)) !== "active") throw new ReviewError("not_found");
 }
 
 const SIGNED_LINK_UNIQUE_INDEX = "review_signed_link_order_product_uniq";
@@ -151,23 +218,45 @@ function isSignedLinkDuplicate(error: unknown): boolean {
   );
 }
 
+/** Who may attach media: a collection link's order, or an upload token (no order). */
+interface MediaScope {
+  readonly tenantId: string;
+  readonly orderId: string | null;
+  readonly requestId?: string;
+  readonly boundIdentity?: CollectionLinkIdentityBinding;
+}
+
 async function assertMediaUploadAllowed(
   db: Db,
-  claims: { readonly tenantId: string; readonly orderId: string },
+  claims: MediaScope,
   reviewId: string,
   kind: "image" | "video" | "any",
   lock: boolean,
 ): Promise<void> {
-  await readLiveOrder(db, claims.tenantId, claims.orderId);
+  await lockActiveTenant(db, claims.tenantId);
+  if (claims.orderId !== null) {
+    await readAuthorizedOrderForToken(
+      db,
+      {
+        tenantId: claims.tenantId,
+        requestId: claims.requestId ?? "",
+        orderId: claims.orderId,
+        ...(claims.boundIdentity ? { boundIdentity: claims.boundIdentity } : {}),
+      },
+      lock ? "share" : undefined,
+    );
+  }
   if (!isUuid(reviewId)) throw new ReviewError("not_found");
   const owner = await db.query<{ state: string }>(
-    `select state from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'${
-      lock ? " for update" : ""
-    }`,
+    `select state from review where tenant_id = $1 and id = $2 and state <> 'erased'
+       and ($3::text is null or order_id = $3)${lock ? " for update" : ""}`,
     [claims.tenantId, reviewId, claims.orderId],
   );
   if (!owner.rows[0]) throw new ReviewError("not_found");
-  if (owner.rows[0].state !== "pending") throw new ReviewError("illegal_transition");
+  // A review that auto_publish_clean published still takes the buyer's photo. The media is stored
+  // pending, and the moderation queue holds the review until someone decides on it.
+  const { state } = owner.rows[0];
+  if (state !== "pending" && state !== "published") throw new ReviewError("illegal_transition");
 
   const images = await countMediaForReview(db, claims.tenantId, reviewId, "image");
   const videos = await countMediaForReview(db, claims.tenantId, reviewId, "video");
@@ -198,28 +287,226 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     return res;
   }
 
+  /**
+   * Validates `answers` against the questions asked on `productId` and replaces the review's
+   * answers, inside the review's own transaction so a refusal rolls the review back too.
+   */
+  async function writeCustomAnswers(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+    productId: string,
+    answers: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    const questions = await listCustomQuestions(db, tenantId);
+    const keys = questions.map((question) => question.attributeKey);
+    const parsed = parseAnswers(
+      questions.filter((question) => isApplicable(question, productId)),
+      answers,
+      await countOtherAttributes(db, tenantId, reviewId, keys),
+    );
+    if (!parsed.ok) {
+      throw new ReviewError("invalid_content", {
+        reason: "invalid_custom_answers",
+        issues: parsed.error,
+      });
+    }
+    await replaceQuestionAttributes(db, tenantId, reviewId, keys, parsed.value, clock.now());
+  }
+
+  function answerHooks(tenantId: string, input: CollectionSubmitInput) {
+    const answers = input.customAnswers;
+    if (answers === undefined) return {};
+    return {
+      writeInTx: (db: Db, reviewId: string) =>
+        writeCustomAnswers(db, tenantId, reviewId, input.productId, answers),
+    };
+  }
+
+  async function onsiteScope(
+    publicKey: string,
+    uploadToken: string,
+    reviewId: string,
+  ): Promise<MediaScope> {
+    const nowSec = Math.floor(clock.now().getTime() / 1000);
+    const claims = verifyUploadToken(keyring, uploadToken, reviewId, nowSec);
+    if (!claims) throw new ReviewError("actor_not_allowed", { reason: "invalid_upload_token" });
+    const tenant = await findActiveTenantByPublicKey(pool, publicKey);
+    if (!tenant) throw new ReviewError("not_found");
+    if (tenant.id !== claims.tenantId) {
+      throw new ReviewError("actor_not_allowed", { reason: "invalid_upload_token" });
+    }
+    return { tenantId: tenant.id, orderId: null };
+  }
+
+  async function preflight(
+    scope: MediaScope,
+    reviewId: string,
+    kind: "image" | "video" | "any",
+  ): Promise<{ readonly tenantId: string }> {
+    await withTenantTransaction(pool, scope.tenantId, (db) =>
+      assertMediaUploadAllowed(db, scope, reviewId, kind, false),
+    );
+    return { tenantId: scope.tenantId };
+  }
+
+  async function uploadMedia(
+    claims: MediaScope,
+    reviewId: string,
+    bytes: Uint8Array,
+  ): Promise<UploadedMedia> {
+    const detected = detectMediaKind(bytes);
+    let kind: "image" | "video";
+    let extension: string;
+    let mimeType: AllowedMediaMime;
+    let width: number | null = null;
+    let height: number | null = null;
+    let uploadBytes: Uint8Array;
+    let sha256: string;
+    let strippedMetadata = false;
+
+    if (detected === "video") {
+      requireCapability(await getEntitlements?.(claims.tenantId), "videoReviews");
+      const checked = inspectVideoUpload(bytes);
+      if (!checked.ok) {
+        throw new ReviewError("invalid_content", { reason: checked.error });
+      }
+      kind = "video";
+      extension = checked.extension;
+      mimeType = checked.mimeType;
+      uploadBytes = bytes;
+      sha256 = checked.sha256;
+    } else {
+      const checked = inspectAndSanitizeImage(bytes);
+      if (!checked.ok) {
+        throw new ReviewError("invalid_content", { reason: checked.error });
+      }
+      kind = "image";
+      extension = checked.extension;
+      mimeType = checked.mimeType;
+      width = checked.width;
+      height = checked.height;
+      uploadBytes = checked.sanitizedBytes;
+      sha256 = checked.sha256;
+      strippedMetadata = checked.strippedMetadata;
+    }
+
+    const now = clock.now();
+    const storageKey = `media/${claims.tenantId}/${randomUUID()}.${extension}`;
+
+    await withTenantTransaction(pool, claims.tenantId, (db) =>
+      assertMediaUploadAllowed(db, claims, reviewId, kind, false),
+    );
+
+    let reservedGeneration: string | null = null;
+    if (putMediaBlob) {
+      const reserved = await reserveMediaUploadIntent(deps, claims.tenantId, storageKey);
+      if (!reserved) throw new ReviewError("not_found");
+      reservedGeneration = reserved.lifecycleGeneration;
+      try {
+        await putMediaBlob({ tenantId: claims.tenantId, storageKey, mimeType, bytes: uploadBytes });
+      } catch (error) {
+        await discardMediaBlob(deps, claims.tenantId, storageKey);
+        throw error;
+      }
+    }
+
+    let saved: { readonly mediaId: string; readonly storageKey: string };
+    try {
+      saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await assertMediaUploadAllowed(db, claims, reviewId, kind, true);
+        if (reservedGeneration !== null) {
+          const { rows: genRows } = await db.query<{ generation: string }>(
+            `select lifecycle_generation::text as generation from tenant where id = $1`,
+            [claims.tenantId],
+          );
+          if (genRows[0]?.generation !== reservedGeneration) throw new ReviewError("not_found");
+          // Claim the live upload intent BEFORE inserting `review_media`: if the intent expired or
+          // was reconciled into `media_deletion_outbox`, abort so the review never points to a blob
+          // already scheduled for deletion.
+          const intentClaimed = await clearMediaUploadIntentInTx(
+            db,
+            claims.tenantId,
+            storageKey,
+            clock.now(),
+          );
+          if (!intentClaimed) {
+            throw new ReviewError("illegal_transition", { reason: "upload_intent_expired" });
+          }
+        }
+        const inserted = await insertSanitizedMedia(db, {
+          tenantId: claims.tenantId,
+          reviewId,
+          kind,
+          storageKey,
+          mimeType,
+          byteLength: uploadBytes.byteLength,
+          sha256,
+          width,
+          height,
+          now,
+        });
+        return inserted;
+      });
+    } catch (error) {
+      if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);
+      throw error;
+    }
+
+    let processing: "processing" | "failed" | undefined;
+    if (kind === "video" && videoProcessing) {
+      processing = await videoProcessing
+        .submitMediaForProcessing(claims.tenantId, {
+          reviewId,
+          mediaId: saved.mediaId,
+          bytes: uploadBytes,
+          mimeType,
+        })
+        .then(
+          () => "processing" as const,
+          () => "failed" as const,
+        );
+    }
+
+    return {
+      mediaId: saved.mediaId,
+      kind,
+      storageKey: saved.storageKey,
+      mimeType,
+      width,
+      height,
+      strippedMetadata,
+      ...(processing ? { videoProcessing: processing } : {}),
+    };
+  }
   return {
     async preflightMediaUpload(token, reviewId, kind) {
-      const claims = verifyToken(token);
-      await withTenantTransaction(pool, claims.tenantId, (db) =>
-        assertMediaUploadAllowed(db, claims, reviewId, kind, false),
-      );
-      return { tenantId: claims.tenantId };
+      return preflight(verifyToken(token), reviewId, kind);
+    },
+
+    async preflightOnsiteMediaUpload(publicKey, uploadToken, reviewId, kind) {
+      return preflight(await onsiteScope(publicKey, uploadToken, reviewId), reviewId, kind);
+    },
+
+    async uploadOnsiteMedia(publicKey, uploadToken, reviewId, bytes) {
+      return uploadMedia(await onsiteScope(publicKey, uploadToken, reviewId), reviewId, bytes);
     },
 
     async assertLinkActive(token) {
       const claims = verifyToken(token);
-      await withTenantTransaction(pool, claims.tenantId, (db) =>
-        readLiveOrder(db, claims.tenantId, claims.orderId),
-      );
+      await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
+        await readAuthorizedOrderForToken(db, claims);
+      });
       return { tenantId: claims.tenantId };
     },
 
     async resolveVerifiedBuyerByToken(token) {
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
-        if (order.cancelledAt !== null || order.isTestOrder || !order.customerId?.trim()) {
+        await lockActiveTenant(db, claims.tenantId);
+        const order = await readAuthorizedOrderForToken(db, claims);
+        if (!order.customerId?.trim()) {
           throw new ReviewError("not_found");
         }
         return {
@@ -232,20 +519,60 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async loadFormByToken(token) {
-      const { tenantId, orderId } = verifyToken(token);
-      const view = await withTenantTransaction(pool, tenantId, async (db) => {
-        const order = await readLiveOrder(db, tenantId, orderId);
-        return {
-          orderId: order.orderId,
-          items: order.items.map((item: OrderLineItemMeta) => ({
-            lineItemId: item.lineItemId,
-            productId: item.productId,
-            title: item.title,
-            imageUrl: item.imageUrl,
-          })),
-        };
-      });
-      // A reminder goes only to a customer who came this far. The form does not wait for this note.
+      const claims = verifyToken(token);
+      const { tenantId, orderId } = claims;
+      const { order, policy, defaultLocale, program, reviewed, questions } =
+        await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockActiveTenant(db, tenantId);
+          const live = await readAuthorizedOrderForToken(db, claims);
+          const profile = (await activeProfileRevision(db, tenantId))?.profile;
+          return {
+            order: live,
+            policy:
+              (await activeRequestPolicy(db, tenantId))?.config ??
+              profile?.requestPolicy ??
+              DEFAULT_REQUEST_POLICY,
+            defaultLocale: profile?.widgets.defaultLocale,
+            program: await getProgram(db, tenantId),
+            reviewed: await findReviewsByOrderAndProducts(
+              db,
+              tenantId,
+              orderId,
+              live.items.map((item) => item.productId),
+            ),
+            questions: await listCustomQuestions(db, tenantId),
+          };
+        });
+      const productIds = [...new Set(order.items.map((item) => item.productId))];
+      // Outside the transaction: the resolver may take its own pool connection.
+      const entitlements = await getEntitlements?.(tenantId);
+      const incentive =
+        program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
+      const template = resolveEmailTemplate(policy.emailTemplate);
+      const view = {
+        orderId: order.orderId,
+        storeName: policy.senderName,
+        accentColor: template.accentColor,
+        logoUrl: template.logoUrl,
+        incentiveDisclosure: incentive?.disclosureText ?? null,
+        incentiveRequiresMedia: incentive?.requireMedia ?? false,
+        allowVideo: allowsCapability(entitlements, "videoReviews"),
+        ...(defaultLocale ? { defaultLocale } : {}),
+        items: order.items.map((item: OrderLineItemMeta) => ({
+          lineItemId: item.lineItemId,
+          productId: item.productId,
+          title: item.title,
+          imageUrl: safeHttpsUrl(item.imageUrl),
+          alreadyReviewed: reviewed.has(item.productId),
+        })),
+        questions: questions
+          .map((question) => ({
+            ...toPublicQuestion(question),
+            forProductIds: productIds.filter((id) => isApplicable(question, id)),
+          }))
+          .filter((question) => question.forProductIds.length > 0),
+      };
+      // Opening the form counts as a click on the first request. The form does not wait for this note.
       void withTenantTransaction(pool, tenantId, (db) =>
         markRequestEngagement(db, tenantId, orderId, "clicked", clock.now()),
       ).catch(() => console.error("The click on a review request could not be recorded"));
@@ -257,11 +584,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const now = clock.now();
 
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
         await db.query(
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
         );
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+        const order = await readAuthorizedOrderForToken(db, claims);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -305,7 +633,13 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         rating: input.rating,
       };
       const assertInTx = async (db: Db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        const order = await readAuthorizedOrderForToken(db, claims, "share");
+        if (
+          order.customerId !== context.order.customerId ||
+          order.emailHmac !== context.order.emailHmac
+        ) {
+          throw new ReviewError("not_found");
+        }
         const bound = order.items.some(
           (item) =>
             item.productId === input.productId &&
@@ -313,10 +647,9 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         );
         if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
       };
+      const hooks = { assertInTx, ...answerHooks(claims.tenantId, input) };
       const reviseExisting = async (existingId: string) => {
-        const rev = await core.submitRevision(claims.tenantId, existingId, content, {
-          assertInTx,
-        });
+        const rev = await core.submitRevision(claims.tenantId, existingId, content, hooks);
         reviewId = existingId;
         revision = rev.revision;
         created = false;
@@ -345,6 +678,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 orderId: context.order.orderId,
                 lineItemId: context.matchedItem.lineItemId,
               },
+              ...(input.language ? { language: input.language } : {}),
               source: "request_email",
               collectionMethod: "post_fulfillment",
               verification: {
@@ -353,7 +687,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 verifiedAt: now,
               },
             },
-            { assertInTx },
+            hooks,
           )
           .catch(async (error: unknown) => {
             if (!isSignedLinkDuplicate(error)) throw error;
@@ -392,119 +726,38 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async uploadMediaByToken(token, reviewId, bytes) {
-      const claims = verifyToken(token);
-      const detected = detectMediaKind(bytes);
-      let kind: "image" | "video";
-      let extension: string;
-      let mimeType: AllowedMediaMime;
-      let width: number | null = null;
-      let height: number | null = null;
-      let uploadBytes: Uint8Array;
-      let sha256: string;
-      let strippedMetadata = false;
-
-      if (detected === "video") {
-        requireCapability(await getEntitlements?.(claims.tenantId), "videoReviews");
-        const checked = inspectVideoUpload(bytes);
-        if (!checked.ok) {
-          throw new ReviewError("invalid_content", { reason: checked.error });
-        }
-        kind = "video";
-        extension = checked.extension;
-        mimeType = checked.mimeType;
-        uploadBytes = bytes;
-        sha256 = checked.sha256;
-      } else {
-        const checked = inspectAndSanitizeImage(bytes);
-        if (!checked.ok) {
-          throw new ReviewError("invalid_content", { reason: checked.error });
-        }
-        kind = "image";
-        extension = checked.extension;
-        mimeType = checked.mimeType;
-        width = checked.width;
-        height = checked.height;
-        uploadBytes = checked.sanitizedBytes;
-        sha256 = checked.sha256;
-        strippedMetadata = checked.strippedMetadata;
-      }
-
-      const now = clock.now();
-      const storageKey = `media/${claims.tenantId}/${randomUUID()}.${extension}`;
-
-      await withTenantTransaction(pool, claims.tenantId, (db) =>
-        assertMediaUploadAllowed(db, claims, reviewId, kind, false),
-      );
-
-      await putMediaBlob?.({ tenantId: claims.tenantId, storageKey, mimeType, bytes: uploadBytes });
-
-      let saved: { readonly mediaId: string; readonly storageKey: string };
-      try {
-        saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
-          await assertMediaUploadAllowed(db, claims, reviewId, kind, true);
-          return insertSanitizedMedia(db, {
-            tenantId: claims.tenantId,
-            reviewId,
-            kind,
-            storageKey,
-            mimeType,
-            byteLength: uploadBytes.byteLength,
-            sha256,
-            width,
-            height,
-            now,
-          });
-        });
-      } catch (error) {
-        if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);
-        throw error;
-      }
-
-      let processing: "processing" | "failed" | undefined;
-      if (kind === "video" && videoProcessing) {
-        processing = await videoProcessing
-          .submitMediaForProcessing(claims.tenantId, {
-            reviewId,
-            mediaId: saved.mediaId,
-            bytes: uploadBytes,
-            mimeType,
-          })
-          .then(
-            () => "processing" as const,
-            () => "failed" as const,
-          );
-      }
-
-      return {
-        mediaId: saved.mediaId,
-        kind,
-        storageKey: saved.storageKey,
-        mimeType,
-        width,
-        height,
-        strippedMetadata,
-        ...(processing ? { videoProcessing: processing } : {}),
-      };
+      return uploadMedia(verifyToken(token), reviewId, bytes);
     },
 
     async submitOnsite(publicKey, input) {
       const tenant = await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) throw new ReviewError("not_found");
-      return core.submitReview(tenant.id, {
-        subject: { kind: "product", productId: input.productId },
-        content: {
-          ...(input.title !== undefined ? { title: input.title } : {}),
-          body: input.body,
-          rating: input.rating,
+      const { reviewId, state } = await core.submitReview(
+        tenant.id,
+        {
+          subject: { kind: "product", productId: input.productId },
+          content: {
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            body: input.body,
+            rating: input.rating,
+          },
+          author: {
+            ...(input.authorDisplayName ? { displayName: input.authorDisplayName } : {}),
+            ...(input.email ? { email: input.email } : {}),
+          },
+          ...(input.language ? { language: input.language } : {}),
+          source: "onsite",
+          collectionMethod: "unsolicited",
+          verification: { status: "unverified", method: "none" },
         },
-        author: {
-          ...(input.authorDisplayName ? { displayName: input.authorDisplayName } : {}),
-          ...(input.email ? { email: input.email } : {}),
-        },
-        source: "onsite",
-        collectionMethod: "unsolicited",
-        verification: { status: "unverified", method: "none" },
-      });
+        answerHooks(tenant.id, input),
+      );
+      const nowSec = Math.floor(clock.now().getTime() / 1000);
+      return {
+        reviewId,
+        state,
+        uploadToken: mintUploadToken(keyring, { tenantId: tenant.id, reviewId }, nowSec),
+      };
     },
   };
 }

@@ -140,15 +140,17 @@ export function Page(props: { readonly children: ReactNode; readonly wide?: bool
   );
 }
 
-/** In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. */
+/**
+ * In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. A tab with a
+ * known count in `tabCounts` shows it as a pill; an unknown count shows nothing.
+ */
 export function RouteTabs(props: {
   readonly panels: Readonly<Record<string, ReactNode>>;
-  readonly defaultTab?: string | undefined;
   readonly tabCounts?: Readonly<Record<string, number | null | undefined>> | undefined;
 }) {
   const { location, setTab } = useStudio();
   const route = STUDIO_ROUTES[location.route];
-  const current = location.tab ?? props.defaultTab ?? activeTab(location) ?? "";
+  const current = location.tab ?? activeTab(location) ?? "";
   return (
     <Tabs value={current} onValueChange={setTab} className="min-w-0">
       <div className="-mx-1 overflow-x-auto px-1 pb-1">
@@ -219,6 +221,8 @@ export function Kpi(props: {
   readonly value: number | string | null | undefined;
   readonly caption?: string;
   readonly unavailableLabel?: string;
+  /** A shortcut shown beside the value, such as a button to the list behind the number. */
+  readonly action?: ReactNode;
 }) {
   const missing = props.value === null || props.value === undefined || props.value === "";
   const shown = typeof props.value === "number" ? formatCount(props.value) : (props.value ?? "");
@@ -231,7 +235,12 @@ export function Kpi(props: {
       <span className="text-[0.8125rem] font-medium text-ds-muted [overflow-wrap:anywhere]">
         {props.label}
       </span>
-      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "-" : shown}</span>
+      <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="font-sans text-2xl font-semibold tabular-nums">
+          {missing ? "-" : shown}
+        </span>
+        {props.action}
+      </span>
       <span className="text-xs text-ds-dim [overflow-wrap:anywhere]">
         {missing ? (props.unavailableLabel ?? "Not available yet") : (props.caption ?? " ")}
       </span>

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   CaptureMailProvider,
   InMemoryTenantDeliverabilityStore,
@@ -14,22 +15,39 @@ import {
   type SuppressionRecord,
   type SuppressionStore,
 } from "@archwayai/sender-port";
-import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit";
+import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
-import type { TenantEntitlements } from "../domain/billing.ts";
+import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
+import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
+import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac, isSingleEmailAddress } from "../domain/email.ts";
+import {
+  emailHmac,
+  emailHmacsForAllKeys,
+  emailHmacsForKeys,
+  isSingleEmailAddress,
+} from "../domain/email.ts";
+import { renderReviewRequestEmail } from "../domain/email-template.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
-import { requestTransition, type RequestExitReason } from "../domain/request.ts";
+import {
+  REQUEST_STEPS,
+  nextRequestStep,
+  requestTransition,
+  type RequestExitReason,
+  type RequestStep,
+} from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
+import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
+import { stopTenantIntegrationDeliveries } from "../store/ecosystem-integrations.ts";
+import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   cancelOpenRequestsForEmailOrCustomer,
   cancelOpenRequestsForTenant,
+  captureRedactionTargetsInTx,
   claimRequestSend,
   distinctEmailKeyIdsForRequests,
   findRequestById,
@@ -39,10 +57,13 @@ import {
   insertLegacySuppression,
   insertRequestRow,
   isSuppressedInDb,
+  lockCustomerConsent,
+  lockExistingRequestOrderForUpsert,
   lockInvitationAddress,
-  isTenantUninstalled,
+  listRequestsForOrder,
   markOrderTimestamp,
   markRequestEngagement,
+  markRequestEngagementByMessageId,
   markTenantUninstalled,
   readRequestHealth,
   readRequestOrder,
@@ -53,29 +74,34 @@ import {
   applyCustomerConsentUpdate,
   updateRequestState,
   upsertRequestOrder,
+  withdrawCustomerSmsConsent,
   type OrderLineItemMeta,
+  type RequestEngagement,
 } from "../store/requests.ts";
-import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+  lockTenantState,
+} from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 import { createShadowSinkMailProvider } from "./shadow-fence.ts";
+import {
+  CaptureSmsProvider,
+  createShadowSinkSmsProvider,
+  type SmsProvider,
+} from "./sms-providers.ts";
+import { registerSmsRequestWorkflow, smsIdempotencyKey } from "./sms-requests.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { normalizePhoneE164 } from "../domain/sms.ts";
+import { clearOrderPhone, deleteSmsSendsForOrders } from "../store/sms.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
+
 const DAY_MS = 86_400_000;
 const MAX_CACHED_ORDER_REQUESTS = 4096;
-
-const HTML_ESCAPES: Readonly<Record<string, string>> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
-}
 
 const SUPPRESSION_SEVERITY: Readonly<Record<SuppressionReason, number>> = {
   erased_tombstone: 3,
@@ -117,6 +143,10 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
       if (!isUuid(record.workspaceId)) return false;
       const severity = SUPPRESSION_SEVERITY[record.reason] ?? 1;
       return withTenantTransaction(pool, record.workspaceId, async (db) => {
+        // Tenant row before the address lock, as shop/redact takes it. Once shop/redact begins it
+        // erases suppressions, so a late write would bring one back. An uninstall keeps them.
+        const state = await lockTenantState(db, record.workspaceId);
+        if (!state || state === "redacting") return false;
         await lockInvitationAddress(db, record.workspaceId, record.emailHmac);
         const { rowCount } = await db.query(
           `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
@@ -149,6 +179,10 @@ export interface OrderCreatedInput {
   readonly email?: string | null;
   readonly displayName?: string | null;
   readonly hasMarketingConsent: boolean;
+  /** Raw host phone. Stored only encrypted, only with SMS consent, and only if it normalizes. */
+  readonly phone?: string | null;
+  /** Explicit SMS marketing consent. Email consent never stands in for it. */
+  readonly hasSmsConsent?: boolean;
   readonly isTestOrder: boolean;
   readonly items: readonly OrderLineItemMeta[];
 }
@@ -174,11 +208,49 @@ export interface RequestServiceDeps {
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
   /** Optional billing entitlement resolver enforcing `monthlyOrderLimit` on review requests. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** SMS transport. Default: in-memory capture. Shadow Mode always uses the shadow sink. */
+  readonly smsProvider?: SmsProvider;
+  /** Bypass the tenant `sms.provider` equality check (`SMS_PROVIDER=shadow_sink`). */
+  readonly bypassSmsProviderCheck?: boolean;
+  /** `TWILIO_SENDER_BINDINGS_JSON`: which sender numbers each tenant may use on Twilio. */
+  readonly twilioSenderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
 }
+
+export interface KeyedEmailHmac {
+  readonly hmac: string;
+  readonly keyId: string | null;
+}
+
+export interface CustomerRedactionJobScope {
+  readonly jobId: string;
+  readonly revision: number;
+  readonly emails: readonly string[];
+  readonly emailHmacs: readonly KeyedEmailHmac[];
+  readonly orderIds: readonly string[];
+  readonly reviewIds: readonly string[];
+}
+
+export interface CustomerRedactionJobUpdateResult {
+  readonly jobId: string;
+  readonly revision: number;
+  readonly matchedExpectedRevision: boolean;
+  readonly reopened: boolean;
+  readonly discoveredEmails?: readonly string[];
+  readonly discoveredEmailHmacs?: readonly KeyedEmailHmac[];
+  readonly discoveredOrderIds?: readonly string[];
+}
+
+export type CustomerRedactionJobCompletionResult =
+  | { readonly completed: true }
+  | { readonly completed: false; readonly openJob: CustomerRedactionJobScope };
+
+export type RequestSender = UnifiedSenderService & {
+  readonly forSamplingDispatch: (fence: SamplingDispatchFence) => UnifiedSenderService;
+};
 
 export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
-  readonly sender: UnifiedSenderService;
+  readonly sender: RequestSender;
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
   handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
@@ -189,11 +261,13 @@ export interface RequestService {
     subscribed: boolean,
     consentAt: Date | null,
   ): Promise<void>;
+  /** Clears SMS consent and the stored phone on every order of this customer. */
+  handleCustomerSmsConsentWithdrawn(tenantId: string, customerId: string): Promise<void>;
   /**
    * Revokes every collection link for a redacted customer's orders (and any listed order) and
-   * recovers the recipient emails before `handleCustomerRedact` scrubs them, so email-only reviews
-   * can be erased and the addresses tombstoned. `orderIds` are the orders of every revoked row:
-   * the customer's stored orders as well as the listed ones.
+   * recovers the recipient emails and key-versioned HMACs before `handleCustomerRedact` scrubs
+   * them, so email-only reviews, Q&A, sampling rosters, and suppressions can still be erased even
+   * after contact ciphertext retention expires.
    */
   recoverRedactionTargets(
     tenantId: string,
@@ -202,11 +276,77 @@ export interface RequestService {
   ): Promise<{
     readonly emails: readonly string[];
     readonly emailHmacs: readonly string[];
+    readonly keyedEmailHmacs: readonly KeyedEmailHmac[];
     readonly orderIds: readonly string[];
   }>;
   /**
+   * Persists (or merges into an existing open) tenant-scoped `customer_redaction_job` BEFORE
+   * source records are scrubbed, encrypting plaintext emails under the tenant keyring and keeping
+   * key-versioned HMACs, order IDs, and review IDs durable across mid-redaction crashes.
+   */
+  beginCustomerRedactionJob(
+    tenantId: string,
+    input: {
+      readonly customerId: string;
+      readonly emails: readonly string[];
+      readonly emailHmacs: readonly KeyedEmailHmac[];
+      readonly orderIds: readonly string[];
+      readonly reviewIds: readonly string[];
+    },
+  ): Promise<CustomerRedactionJobScope>;
+  /**
+   * Unions newly discovered emails, orders, reviews, or email HMACs into an open redaction job.
+   * Increments `revision` if any identifier was added and reports whether the DB revision matched
+   * `expectedRevision` before this update so concurrent scope enlargements are never lost.
+   */
+  updateCustomerRedactionJob(
+    tenantId: string,
+    jobId: string,
+    patch: {
+      readonly customerId?: string;
+      readonly emails?: readonly string[];
+      readonly orderIds?: readonly string[];
+      readonly reviewIds?: readonly string[];
+      readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobUpdateResult | null>;
+  /**
+   * Transaction-scoped atomic merge-or-reopen for `customer_redaction_job`. When `patch.customerId`
+   * is supplied and `jobId` was already completed by an overlapping invocation, establishes (or
+   * merges into) a live open recovery job INSIDE the caller's transaction without releasing source
+   * locks or rolling back newly captured identities.
+   */
+  mergeCustomerRedactionJobInTx?(
+    db: Db,
+    tenantId: string,
+    jobId: string,
+    patch: {
+      readonly customerId?: string;
+      readonly emails?: readonly string[];
+      readonly orderIds?: readonly string[];
+      readonly reviewIds?: readonly string[];
+      readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
+    },
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobUpdateResult | null>;
+  /**
+   * Atomically completes and scrubs the redaction job (including `customer_id = null`) ONLY when
+   * its DB `revision` matches `expectedRevision`. If another invocation concurrently enlarged the
+   * open job, returns `{ completed: false, openJob }` with the full merged scope so the caller can
+   * process the newly merged identifiers before retrying completion.
+   */
+  completeCustomerRedactionJob(
+    tenantId: string,
+    jobId: string,
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobCompletionResult>;
+  /**
    * `onOrdersScrubbed` runs inside the scrub transaction with every scrubbed order id. Cleanup
    * keyed by those ids commits with the scrub or not at all, so a retry never loses them.
+   * `emailHmacs` propagates recovered post-retention hashes even when plaintext emails are absent.
    */
   handleCustomerRedact(
     tenantId: string,
@@ -215,18 +355,39 @@ export interface RequestService {
     orderIds?: readonly string[],
     options?: {
       readonly onOrdersScrubbed?: (db: Db, orderIds: readonly string[]) => Promise<void>;
+      readonly emailHmacs?: readonly (string | KeyedEmailHmac)[];
+      /**
+       * Open `customer_redaction_job` to atomically update (or reopen inside this same transaction
+       * if concurrently completed) with any late-arriving order/request emails and HMACs captured
+       * BEFORE source rows are cleared.
+       */
+      readonly jobId?: string | null;
+      readonly expectedJobRevision?: number | undefined;
+      /** Known review IDs to preserve if a closed recovery job must be atomically reopened. */
+      readonly reviewIds?: readonly string[];
     },
   ): Promise<{
     /** Every order scrubbed: the listed ones, the customer's, and guest orders matched by email. */
     readonly scrubbedOrderIds: readonly string[];
+    /** Full plaintext email union discovered before scrub (including late-arriving orders). */
+    readonly discoveredEmails?: readonly string[];
+    /** Full key-versioned email HMAC union discovered before scrub (including late orders). */
+    readonly discoveredEmailHmacs?: readonly KeyedEmailHmac[];
+    /** Revision CAS status if `options.jobId` was updated inside the scrub transaction. */
+    readonly jobUpdate?: CustomerRedactionJobUpdateResult | null;
   }>;
   /** Persists `app/uninstalled` and cancels every pending or scheduled request for the tenant. */
   handleAppUninstalled(tenantId: string): Promise<void>;
-  recordEngagement(
+  recordEngagement(tenantId: string, orderId: string, kind: RequestEngagement): Promise<void>;
+  /**
+   * Records a provider delivery, open or click event against the request email it names, at any
+   * step. Returns false when no request of this tenant carries that provider message id.
+   */
+  recordEngagementByMessageId(
     tenantId: string,
-    orderId: string,
-    kind: "delivered" | "opened" | "clicked",
-  ): Promise<void>;
+    providerMessageId: string,
+    kind: RequestEngagement,
+  ): Promise<boolean>;
   handleOneClickUnsubscribe(
     token: string,
   ): Promise<
@@ -286,29 +447,47 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
-  const sender = new UnifiedSenderService(senderOptions);
-
-  const workflowSql: SqlClient = {
-    async query<R extends Record<string, unknown> = Record<string, unknown>>(
-      sql: string,
-      params?: readonly unknown[],
-    ) {
-      return withTransaction(pool, async (db) => {
-        await db.query("select set_config('app.workflow_worker', 'true', true)");
-        const res = await db.query<R>(sql, params ? [...params] : undefined);
-        return { rows: res.rows, rowCount: res.rowCount };
+  const sender: RequestSender = Object.assign(new UnifiedSenderService(senderOptions), {
+    forSamplingDispatch(fence: SamplingDispatchFence) {
+      return new UnifiedSenderService({
+        ...senderOptions,
+        ...samplingDispatch(pool, fence, transactionalMailProvider, senderOptions.idempotencyStore),
       });
     },
-  };
+  });
 
   const runner = new PostgresWorkflowRunner({
-    sql: workflowSql,
+    sql: workflowSqlClient(pool),
     now: () => clock.now(),
     leaseRenewalIntervalMs: 0,
   });
 
-  const orderFirstRequestId = new Map<string, string>();
-  function cacheOrderFirstRequestId(key: string, value: string): void {
+  const sms = registerSmsRequestWorkflow({
+    pool,
+    clock,
+    keyring,
+    runner,
+    provider: deps.shadowMode
+      ? createShadowSinkSmsProvider({
+          ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+          ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+          ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+          hmacSecret: senderHmacSecret,
+        })
+      : (deps.smsProvider ?? new CaptureSmsProvider()),
+    bypassProviderCheck: Boolean(deps.shadowMode || deps.bypassSmsProviderCheck),
+    senderHmacSecret,
+    appBaseUrl,
+    ...(deps.twilioSenderBindings ? { twilioSenderBindings: deps.twilioSenderBindings } : {}),
+  });
+
+  interface CachedOrderFirstRequest {
+    readonly requestId: string;
+    readonly customerId: string | null;
+    readonly emailHmac: string | null;
+  }
+  const orderFirstRequestId = new Map<string, CachedOrderFirstRequest>();
+  function cacheOrderFirstRequestId(key: string, value: CachedOrderFirstRequest): void {
     if (orderFirstRequestId.has(key)) orderFirstRequestId.delete(key);
     else if (orderFirstRequestId.size >= MAX_CACHED_ORDER_REQUESTS) {
       const oldest = orderFirstRequestId.keys().next().value;
@@ -342,7 +521,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
-      const order = await readRequestOrder(db, tenantId, orderId);
+      // Strict global lock DAG (FINAL20-P1-01):
+      // Level 0:   tenant (FOR SHARE)
+      // Level 0.5: tenant_redaction_gate (SHARED)
+      // Level 2:   review_request_order (FOR UPDATE — acquired BEFORE reading order identity and
+      //            retained through request insertion so a concurrent `recordOrderCreated`
+      //            different-customer replacement can never race between read and insert)
+      // Level 3:   request (INSERT / UPDATE)
+      if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
+      await lockTenantRedactionGateShared(db, tenantId);
+      const order = await readRequestOrder(db, tenantId, orderId, "update");
       if (!order) return null;
 
       await markOrderTimestamp(
@@ -352,6 +540,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         basis === "delivered" ? "delivered_at" : "fulfilled_at",
         now,
       );
+      // A phone no SMS flow will use is not kept, not even encrypted.
+      const smsWanted = sms.wants(config, order);
+      if (!smsWanted) await clearOrderPhone(db, tenantId, orderId);
 
       let req = await findRequestByOrderStep(db, tenantId, orderId, "first");
       if (!req) {
@@ -370,10 +561,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           emailKeyId: order.emailKeyId,
         });
       }
-      cacheOrderFirstRequestId(`${tenantId}:${orderId}`, req.id);
+      cacheOrderFirstRequestId(`${tenantId}:${orderId}`, {
+        requestId: req.id,
+        customerId: order.customerId,
+        emailHmac: order.emailHmac,
+      });
 
       if (req.state === "scheduled" && req.scheduledAt !== null) {
-        return { requestId: req.id, sendAt: req.scheduledAt };
+        return { requestId: req.id, sendAt: req.scheduledAt, smsWanted };
       }
       if (req.state !== "waiting_for_trigger") return null;
 
@@ -386,7 +581,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         exitReason: null,
         scheduledAt: sendAt,
       });
-      return { requestId: req.id, sendAt };
+      return { requestId: req.id, sendAt, smsWanted };
     });
 
     if (!scheduled) return;
@@ -402,26 +597,34 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       },
       runAt: scheduled.sendAt,
     });
+    if (scheduled.smsWanted) await sms.startFirst(tenantId, orderId, scheduled.sendAt);
   }
 
   runner.register<{
     tenantId: string;
     orderId: string;
     requestId: string;
-    step: "first" | "reminder";
+    step: RequestStep;
   }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
     const { tenantId, orderId, requestId, step } = input;
     const now = clock.now();
     const { config: policy } = await loadPolicy(tenantId);
 
     const evaluation = await ctx.step("evaluate_eligibility", async () => {
+      // Before the transaction: the resolver may use its own pool connection.
+      const entitlements =
+        step === "first" && getEntitlements ? await getEntitlements(tenantId) : undefined;
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+        // Level 2 (review_request_order FOR SHARE) -> Level 3 (request).
+        const lifecycle = await lockTenantLifecycle(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
+        const order = await readRequestOrder(db, tenantId, orderId, "share");
+        if (!order) return { action: "skip" as const };
         const req = await findRequestById(db, tenantId, requestId);
         if (!req || (req.state !== "scheduled" && req.state !== "waiting_for_trigger")) {
           return { action: "skip" as const };
         }
-        const order = await readRequestOrder(db, tenantId, orderId);
-        if (!order) return { action: "skip" as const };
 
         const failWith = async (reason: RequestExitReason) => {
           const next = requestTransition(req.state, "eligibility_failed");
@@ -436,11 +639,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { action: "exit" as const, reason };
         };
 
-        if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
+        if (lifecycle !== "active") return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
-        if (step === "first" && getEntitlements) {
-          const entitlements = await getEntitlements(tenantId);
+        if (entitlements) {
           if (!entitlements.active) return failWith("paused");
           if (entitlements.monthlyOrderLimit !== null) {
             const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
@@ -458,6 +660,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
           return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
+        if (order.revokedAt !== null) return failWith("suppressed");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
           return failWith("no_email");
         }
@@ -482,10 +685,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEnc,
         );
         const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, plainEmail);
+        const allKeyHmacs = [
+          ...new Set([
+            order.emailHmac,
+            ...emailHmacsForAllKeys(keyring, tenantId, plainEmail).map((entry) => entry.hmac),
+          ]),
+        ];
         const suppressed = await isSuppressedInDb(
           db,
           tenantId,
-          order.emailHmac,
+          allKeyHmacs,
           order.customerId,
           senderHash,
         );
@@ -516,15 +725,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           if (recent) return failWith("recent_request");
           await claimRequestSend(db, tenantId, requestId, now);
         } else {
-          const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          if (!firstReq || firstReq.state === "submitted") {
-            return failWith("already_reviewed");
-          }
-          if (firstReq.state === "bounced" || firstReq.state === "complained") {
+          // A reminder goes to every buyer who has not reviewed and can still be mailed. Opens
+          // and clicks are never required: privacy proxies (Apple MPP) hide or fake them.
+          const earlier = (await listRequestsForOrder(db, tenantId, orderId)).filter(
+            (row) => REQUEST_STEPS.indexOf(row.step) < REQUEST_STEPS.indexOf(step),
+          );
+          if (!earlier.some((row) => row.step === "first")) return failWith("already_reviewed");
+          if (earlier.some((row) => row.state === "submitted")) return failWith("already_reviewed");
+          if (earlier.some((row) => row.state === "bounced" || row.state === "complained")) {
             return failWith("suppressed");
-          }
-          if (firstReq.openedAt === null && firstReq.clickedAt === null) {
-            return failWith("no_engagement");
           }
         }
 
@@ -541,9 +750,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          if (await isTenantUninstalled(db, tenantId)) return "paused" as const;
+          // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+          // Level 2 (review_request_order FOR SHARE) -> Level 3 (request read).
+          if ((await lockTenantLifecycle(db, tenantId)) !== "active") return "paused" as const;
+          await lockTenantRedactionGateShared(db, tenantId);
+          const order = await readRequestOrder(db, tenantId, orderId, "share");
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          const order = await readRequestOrder(db, tenantId, orderId);
           // A delayed order update can restore stale consent after a customer-keyed opt-out.
           if (order && (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))) {
             if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
@@ -551,27 +763,54 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
             return "suppressed" as const;
           }
-          return { order, firstReq };
+          if (
+            !order ||
+            order.revokedAt !== null ||
+            !order.recipientEmailEnc ||
+            !order.recipientEmailEncKeyId
+          ) {
+            return "no_email" as const;
+          }
+          const toEmail = decryptTenantText(
+            keyring,
+            tenantId,
+            "order_pii",
+            order.recipientEmailEncKeyId,
+            order.recipientEmailEnc,
+          );
+          const allKeyHmacs = [
+            ...new Set([
+              ...(order.emailHmac ? [order.emailHmac] : []),
+              ...emailHmacsForAllKeys(keyring, tenantId, toEmail).map((entry) => entry.hmac),
+            ]),
+          ];
+          if (
+            await isSuppressedInDb(
+              db,
+              tenantId,
+              allKeyHmacs,
+              order.customerId,
+              deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail),
+            )
+          ) {
+            if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
+              return "no_consent" as const;
+            }
+            return "suppressed" as const;
+          }
+          return {
+            order,
+            firstReq,
+            toEmail,
+            allKeyHmacs,
+            program: await getProgram(db, tenantId),
+            locale: (await activeProfileRevision(db, tenantId))?.profile.widgets.defaultLocale,
+          };
         });
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq } = loaded;
-        if (
-          !order ||
-          order.revokedAt !== null ||
-          !order.recipientEmailEnc ||
-          !order.recipientEmailEncKeyId
-        ) {
-          return { ok: false as const, reason: "no_email" as RequestExitReason };
-        }
-        const toEmail = decryptTenantText(
-          keyring,
-          tenantId,
-          "order_pii",
-          order.recipientEmailEncKeyId,
-          order.recipientEmailEnc,
-        );
+        const { order, firstReq, toEmail, allKeyHmacs, program, locale } = loaded;
         if (!isSingleEmailAddress(toEmail)) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
@@ -589,10 +828,20 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const nowSec = Math.floor(now.getTime() / 1000);
         const linkToken = mintCollectionLinkToken(
           keyring,
-          { tenantId, requestId: firstRequestId, orderId },
+          {
+            tenantId,
+            requestId: firstRequestId,
+            orderId,
+            boundIdentity: {
+              customerId: order.customerId,
+              emailHmac: order.emailHmac,
+            },
+          },
           nowSec,
         );
-        const collectUrl = `${trimTrailingSlashes(appBaseUrl)}/v1/collect/${linkToken}`;
+        // The links carry the email's language, so the form and unsubscribe page match the email.
+        const langQuery = locale ? `lang=${locale}` : "";
+        const collectUrl = `${trimTrailingSlashes(appBaseUrl)}/v1/collect/${linkToken}${langQuery && `?${langQuery}`}`;
 
         const workspaceKey = deriveWorkspaceHmacKey(senderHmacSecret, tenantId);
         const senderEmailHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
@@ -603,6 +852,25 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
+        const excluded = new Set(policy.excludedProductIds);
+        const email = renderReviewRequestEmail({
+          template: policy.emailTemplate,
+          step,
+          storeName: fromName,
+          collectUrl,
+          items: order.items
+            .filter((i) => !excluded.has(i.productId))
+            .slice(0, policy.maxProductsPerRequest)
+            .map((i) => ({ productId: i.productId, title: i.title, imageUrl: i.imageUrl })),
+          incentiveDisclosure:
+            program?.enabled &&
+            allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+              ? program.disclosureText
+              : null,
+          postalAddress: policy.postalAddress,
+          unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
+          ...(locale ? { locale } : {}),
+        });
         const invitationSender = new UnifiedSenderService({
           ...senderOptions,
           ...invitationDispatch(
@@ -612,6 +880,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             senderEmailHash,
             mailProvider,
             senderOptions.idempotencyStore,
+            allKeyHmacs,
           ),
         });
         const result = await invitationSender.send({
@@ -623,12 +892,18 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           toEmail,
           fromName,
           fromEmail: `reviews@${fromDomain}`,
-          subject:
-            step === "first"
-              ? `How was your order from ${fromName}?`
-              : `Quick reminder: share your review with ${fromName}`,
-          html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
-          text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
+          subject: email.subject,
+          html: email.html,
+          text: email.text,
+          ...(acceptsArchwayContext(mailProvider)
+            ? {
+                headers: archwayContextHeaders("review_requested", {
+                  collect_url: collectUrl,
+                  order_id: orderId,
+                  step,
+                }),
+              }
+            : {}),
           unsubscribeToken,
           unsubscribeBaseUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe`,
           hasMarketingConsent:
@@ -662,6 +937,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
+        // Level 2 (review_request_order FOR SHARE) -> Level 3 (request update + reminder insert).
+        // Serializes against concurrent `recordOrderCreated` replacement so a reminder row can
+        // never be inserted with a replaced customer's stale `email_hmac`.
+        const state = await lockTenantState(db, tenantId);
+        if (!state || state === "redacting") return null;
+        await lockTenantRedactionGateShared(db, tenantId);
+        const order = await readRequestOrder(db, tenantId, orderId, "share");
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
@@ -693,24 +976,33 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           });
         }
 
-        if (step === "first" && policy.reminders >= 1) {
-          const remStart = requestTransition("none", "create_reminder");
-          if (remStart.ok) {
-            const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
-            const remRow = await insertRequestRow(db, {
-              tenantId,
-              orderId,
-              lineItemIds: req.lineItemIds,
-              policyVersion: req.policyVersion,
-              step: "reminder",
-              state: remStart.to,
-              exitReason: null,
-              scheduledAt: reminderAt,
-              emailHmac: req.emailHmac,
-              emailKeyId: req.emailKeyId,
-            });
-            return { reminderRequestId: remRow.id, reminderAtIso: reminderAt.toISOString() };
-          }
+        const nextStep = nextRequestStep(step, policy.reminders);
+        const remStart = requestTransition("none", "create_reminder");
+        const orderStillMatchesRequest =
+          order !== undefined &&
+          order.revokedAt === null &&
+          order.cancelledAt === null &&
+          req.emailHmac !== null &&
+          (order.emailHmac === req.emailHmac || order.retainedEmailHmacs.includes(req.emailHmac));
+        if (state === "active" && nextStep && remStart.ok && orderStillMatchesRequest) {
+          const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
+          const remRow = await insertRequestRow(db, {
+            tenantId,
+            orderId,
+            lineItemIds: req.lineItemIds,
+            policyVersion: req.policyVersion,
+            step: nextStep,
+            state: remStart.to,
+            exitReason: null,
+            scheduledAt: reminderAt,
+            emailHmac: req.emailHmac,
+            emailKeyId: req.emailKeyId,
+          });
+          return {
+            reminderRequestId: remRow.id,
+            reminderStep: nextStep,
+            reminderAtIso: reminderAt.toISOString(),
+          };
         }
         return null;
       });
@@ -722,12 +1014,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await runner.start({
         workspaceId: tenantId,
         workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
-        idempotencyKey: `req:${reminderToSchedule.reminderRequestId}:reminder`,
+        idempotencyKey: `req:${reminderToSchedule.reminderRequestId}:${reminderToSchedule.reminderStep}`,
         input: {
           tenantId,
           orderId,
           requestId: reminderToSchedule.reminderRequestId,
-          step: "reminder",
+          step: reminderToSchedule.reminderStep,
         },
         runAt: new Date(reminderToSchedule.reminderAtIso),
       });
@@ -735,6 +1027,500 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     return { action: "sent" as const };
   });
+
+  /**
+   * Atomically merges newly discovered emails, keyed HMACs, order IDs, and review IDs into an open
+   * `customer_redaction_job` inside the caller's transaction.
+   *
+   * If `jobId` was already completed by an overlapping invocation AND `patch.customerId` is
+   * provided, atomically merges into any other open job for `(tenantId, customerId)` or inserts a
+   * brand-new open `customer_redaction_job` INSIDE THIS SAME TRANSACTION — preserving all upstream
+   * `FOR UPDATE` row locks on newly captured orders/reviews with zero rollback-to-reopen window
+   * (FINAL2-P1-01).
+   */
+  async function mergeCustomerRedactionJobInTx(
+    db: Db,
+    tenantId: string,
+    jobId: string,
+    patch: {
+      readonly customerId?: string;
+      readonly emails?: readonly string[];
+      readonly orderIds?: readonly string[];
+      readonly reviewIds?: readonly string[];
+      readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
+    },
+    now: Date,
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobUpdateResult | null> {
+    if (!isUuid(tenantId) || !isUuid(jobId)) return null;
+    if (patch.customerId) {
+      await db.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+        [tenantId, patch.customerId],
+      );
+    }
+
+    type OpenJobRow = {
+      id: string;
+      revision: number;
+      emailsEnc: string | null;
+      emailsEncKeyId: string | null;
+      emailHmacs: unknown;
+      orderIds: string[];
+      reviewIds: string[];
+    };
+
+    const { rows } = await db.query<OpenJobRow>(
+      `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+         email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+       from customer_redaction_job
+       where tenant_id = $1 and id = $2 and completed_at is null
+       for update`,
+      [tenantId, jobId],
+    );
+    const current = rows[0];
+    if (current) {
+      const matchedExpectedRevision =
+        expectedRevision === undefined || current.revision === expectedRevision;
+
+      const existingEmails = new Set<string>();
+      if (current.emailsEnc && current.emailsEncKeyId) {
+        try {
+          const parsed: unknown = JSON.parse(
+            decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              current.emailsEncKeyId,
+              current.emailsEnc,
+            ),
+          );
+          if (Array.isArray(parsed)) {
+            for (const addr of parsed) {
+              if (typeof addr === "string" && addr.trim()) {
+                existingEmails.add(addr.trim().toLowerCase());
+              }
+            }
+          }
+        } catch {
+          // Key unavailable: keep existing ciphertext unless new emails expand it.
+        }
+      }
+
+      const hmacMap = new Map<string, string | null>();
+      const addHmac = (hmac: string, keyId: string | null) => {
+        const clean = hmac.trim();
+        if (!clean) return false;
+        const existing = hmacMap.get(clean);
+        if (existing === undefined || (existing === null && keyId !== null)) {
+          hmacMap.set(clean, keyId);
+          return true;
+        }
+        return false;
+      };
+      if (Array.isArray(current.emailHmacs)) {
+        for (const entry of current.emailHmacs) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof (entry as { hmac?: unknown }).hmac === "string"
+          ) {
+            const rawKey = (entry as { keyId?: unknown }).keyId;
+            addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+          }
+        }
+      }
+
+      let changed = false;
+      let emailsChanged = false;
+      for (const addr of patch.emails ?? []) {
+        const normalized = addr.trim().toLowerCase();
+        if (normalized && !existingEmails.has(normalized)) {
+          existingEmails.add(normalized);
+          changed = true;
+          emailsChanged = true;
+        }
+      }
+      for (const entry of patch.emailHmacs ?? []) {
+        if (addHmac(entry.hmac, entry.keyId)) changed = true;
+      }
+      const existingOrders = new Set(current.orderIds ?? []);
+      for (const orderId of patch.orderIds ?? []) {
+        if (orderId && !existingOrders.has(orderId)) {
+          existingOrders.add(orderId);
+          changed = true;
+        }
+      }
+      const existingReviews = new Set(current.reviewIds ?? []);
+      for (const reviewId of patch.reviewIds ?? []) {
+        if (isUuid(reviewId) && !existingReviews.has(reviewId)) {
+          existingReviews.add(reviewId);
+          changed = true;
+        }
+      }
+      if (!changed && !patch.forceBumpRevision) {
+        return {
+          jobId: current.id,
+          revision: current.revision,
+          matchedExpectedRevision,
+          reopened: false,
+        };
+      }
+
+      const nextRevision = current.revision + 1;
+      const mergedHmacs = [...hmacMap.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
+      const encrypted = emailsChanged
+        ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify([...existingEmails]))
+        : null;
+
+      await db.query(
+        `update customer_redaction_job
+         set revision = $3,
+             emails_enc = coalesce($4, emails_enc),
+             emails_enc_key_id = coalesce($5, emails_enc_key_id),
+             email_hmacs = $6::jsonb,
+             order_ids = $7::text[],
+             review_ids = $8::uuid[],
+             updated_at = $9
+         where tenant_id = $1 and id = $2 and completed_at is null`,
+        [
+          tenantId,
+          current.id,
+          nextRevision,
+          encrypted?.ciphertext ?? null,
+          encrypted?.keyId ?? null,
+          JSON.stringify(mergedHmacs),
+          [...existingOrders],
+          [...existingReviews],
+          now,
+        ],
+      );
+      return {
+        jobId: current.id,
+        revision: nextRevision,
+        matchedExpectedRevision,
+        reopened: false,
+      };
+    }
+
+    // Original `jobId` was already completed by an overlapping invocation. Without `customerId` we
+    // cannot establish a replacement job; with `customerId`, atomically merge into any existing
+    // open job or insert a brand-new open job inside this same transaction!
+    if (!patch.customerId) return null;
+
+    const { rows: openJobs } = await db.query<OpenJobRow>(
+      `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+         email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+       from customer_redaction_job
+       where tenant_id = $1 and customer_id = $2 and completed_at is null
+       order by created_at asc, id asc
+       for update`,
+      [tenantId, patch.customerId],
+    );
+
+    const emails = new Set<string>(
+      (patch.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean),
+    );
+    const hmacMap = new Map<string, string | null>();
+    const addHmac = (hmac: string, keyId: string | null) => {
+      const clean = hmac.trim();
+      if (!clean) return;
+      const existing = hmacMap.get(clean);
+      if (existing === undefined || (existing === null && keyId !== null)) {
+        hmacMap.set(clean, keyId);
+      }
+    };
+    for (const entry of patch.emailHmacs ?? []) addHmac(entry.hmac, entry.keyId);
+    const orderIds = new Set<string>((patch.orderIds ?? []).filter(Boolean));
+    const reviewIds = new Set<string>((patch.reviewIds ?? []).filter((id) => isUuid(id)));
+
+    for (const job of openJobs) {
+      if (job.emailsEnc && job.emailsEncKeyId) {
+        try {
+          const parsed: unknown = JSON.parse(
+            decryptTenantText(keyring, tenantId, "order_pii", job.emailsEncKeyId, job.emailsEnc),
+          );
+          if (Array.isArray(parsed)) {
+            for (const addr of parsed) {
+              if (typeof addr === "string" && addr.trim()) {
+                emails.add(addr.trim().toLowerCase());
+              }
+            }
+          }
+        } catch {
+          // Key unavailable: still preserve HMACs, orders, and reviews.
+        }
+      }
+      if (Array.isArray(job.emailHmacs)) {
+        for (const entry of job.emailHmacs) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof (entry as { hmac?: unknown }).hmac === "string"
+          ) {
+            const rawKey = (entry as { keyId?: unknown }).keyId;
+            addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+          }
+        }
+      }
+      for (const orderId of job.orderIds ?? []) {
+        if (orderId) orderIds.add(orderId);
+      }
+      for (const reviewId of job.reviewIds ?? []) {
+        if (isUuid(reviewId)) reviewIds.add(reviewId);
+      }
+    }
+
+    const mergedEmails = [...emails];
+    const mergedHmacs: KeyedEmailHmac[] = [...hmacMap.entries()].map(([hmac, keyId]) => ({
+      hmac,
+      keyId,
+    }));
+    const mergedOrders = [...orderIds];
+    const mergedReviews = [...reviewIds];
+    const encrypted =
+      mergedEmails.length > 0
+        ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify(mergedEmails))
+        : null;
+
+    const existingJob = openJobs[0];
+    if (existingJob) {
+      const nextRevision = existingJob.revision + 1;
+      await db.query(
+        `update customer_redaction_job
+         set revision = $3,
+             emails_enc = $4,
+             emails_enc_key_id = $5,
+             email_hmacs = $6::jsonb,
+             order_ids = $7::text[],
+             review_ids = $8::uuid[],
+             updated_at = $9
+         where tenant_id = $1 and id = $2 and completed_at is null`,
+        [
+          tenantId,
+          existingJob.id,
+          nextRevision,
+          encrypted?.ciphertext ?? null,
+          encrypted?.keyId ?? null,
+          JSON.stringify(mergedHmacs),
+          mergedOrders,
+          mergedReviews,
+          now,
+        ],
+      );
+      if (openJobs.length > 1) {
+        const extraIds = openJobs.slice(1).map((job) => job.id);
+        await db.query(
+          `delete from customer_redaction_job where tenant_id = $1 and id = any($2::uuid[])`,
+          [tenantId, extraIds],
+        );
+      }
+      return {
+        jobId: existingJob.id,
+        revision: nextRevision,
+        matchedExpectedRevision: false,
+        reopened: true,
+      };
+    }
+
+    const newJobId = randomUUID();
+    await db.query(
+      `insert into customer_redaction_job
+         (id, tenant_id, customer_id, revision, emails_enc, emails_enc_key_id, email_hmacs,
+          order_ids, review_ids, created_at, updated_at)
+       values ($1, $2, $3, 1, $4, $5, $6::jsonb, $7::text[], $8::uuid[], $9, $9)`,
+      [
+        newJobId,
+        tenantId,
+        patch.customerId,
+        encrypted?.ciphertext ?? null,
+        encrypted?.keyId ?? null,
+        JSON.stringify(mergedHmacs),
+        mergedOrders,
+        mergedReviews,
+        now,
+      ],
+    );
+    return {
+      jobId: newJobId,
+      revision: 1,
+      matchedExpectedRevision: true,
+      reopened: true,
+    };
+  }
+
+  /**
+   * Locks customer consent and all matching order/request rows inside the caller's transaction
+   * (fixed-point transitive expansion up to 4 passes), decrypting any readable `recipient_email_enc`
+   * and collecting every keyed HMAC, logical order ID scope, and the exact `lockedOrderIds` whose
+   * `review_request_order` rows were locked `FOR UPDATE` in `order_id ASC` order.
+   * Preserves lock order: `tenant -> lockCustomerConsent -> review_request_order -> request`.
+   */
+  async function captureCustomerOrderTargetsInTx(
+    db: Db,
+    tenantId: string,
+    customerId: string,
+    initialEmails: readonly string[],
+    initialOrderIds: readonly string[],
+    initialEmailHmacs: readonly (string | KeyedEmailHmac)[],
+  ): Promise<{
+    readonly allEmails: readonly string[];
+    readonly hashes: readonly KeyedEmailHmac[];
+    readonly capturedOrderIds: readonly string[];
+    readonly lockedOrderIds: readonly string[];
+  }> {
+    const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
+    const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
+    const keyIds = [...new Set([...heldKeyIds, ...storedKeys])];
+
+    const emailSet = new Set<string>();
+    const hashesByHmac = new Map<string, string | null>();
+    const addKeyedHmac = (hmac: string | null | undefined, keyId: string | null | undefined) => {
+      const clean = hmac?.trim();
+      if (!clean) return;
+      const normalizedKey = keyId ?? null;
+      const existing = hashesByHmac.get(clean);
+      if (existing === undefined || (existing === null && normalizedKey !== null)) {
+        hashesByHmac.set(clean, normalizedKey);
+      }
+    };
+    const addEmail = (address: string) => {
+      const clean = address.trim().toLowerCase();
+      if (!clean) return;
+      emailSet.add(clean);
+      for (const keyId of keyIds) {
+        try {
+          const h = emailHmac(keyring, tenantId, clean, keyId);
+          addKeyedHmac(h.hmac, h.keyId);
+        } catch {
+          // Stored key id no longer held by keyring: skip.
+        }
+      }
+    };
+    for (const address of initialEmails) addEmail(address);
+    for (const entry of initialEmailHmacs) {
+      addKeyedHmac(
+        typeof entry === "string" ? entry : entry.hmac,
+        typeof entry === "string" ? null : entry.keyId,
+      );
+    }
+
+    const orderIdSet = new Set<string>(initialOrderIds.filter(Boolean));
+    const lockedOrderIdSet = new Set<string>();
+    let scannedEncryptedOrdersForRotation = false;
+    for (let pass = 0; pass < 4; pass++) {
+      const prevOrders = orderIdSet.size;
+      const prevLocked = lockedOrderIdSet.size;
+      const prevHmacs = hashesByHmac.size;
+      const captured = await captureRedactionTargetsInTx(db, tenantId, customerId, {
+        orderIds: [...orderIdSet],
+        emailHmacs: [...hashesByHmac.keys()],
+      });
+      for (const row of captured.orders) {
+        orderIdSet.add(row.orderId);
+        lockedOrderIdSet.add(row.orderId);
+        addKeyedHmac(row.emailHmac, row.emailKeyId);
+        for (const retained of row.retainedEmailHmacs ?? []) {
+          addKeyedHmac(retained, null);
+        }
+        if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
+          try {
+            const decrypted = decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              row.recipientEmailEncKeyId,
+              row.recipientEmailEnc,
+            );
+            addEmail(decrypted);
+          } catch {
+            // Ciphertext unreadable under current keyring: keyed HMAC is still preserved.
+          }
+        }
+      }
+      for (const req of captured.requestHmacs) {
+        addKeyedHmac(req.emailHmac, req.emailKeyId);
+      }
+      // When key rotation is active and we have at least one HMAC (e.g. a post-retention `k1`
+      // hash without plaintext email), reconcile any existing encrypted order rows (including
+      // revoked orders retaining residual encrypted recipient data from `preserveExistingEmail`,
+      // FINAL11-P1-01) stored under a rotated key (`k2`) before locking them in `order_id ASC`
+      // order on the next pass (zero locks taken during this scan; caller holds L0.5 EXCLUSIVE).
+      if (heldKeyIds.length > 1 && hashesByHmac.size > 0 && !scannedEncryptedOrdersForRotation) {
+        scannedEncryptedOrdersForRotation = true;
+        type EncOrderRow = {
+          orderId: string;
+          emailHmac: string | null;
+          emailKeyId: string | null;
+          recipientEmailEnc: string;
+          recipientEmailEncKeyId: string;
+        };
+        let cursor: string | null = null;
+        for (;;) {
+          const encOrders: readonly EncOrderRow[] = (
+            await db.query<EncOrderRow>(
+              `select
+                 order_id as "orderId",
+                 email_hmac as "emailHmac",
+                 email_key_id as "emailKeyId",
+                 recipient_email_enc as "recipientEmailEnc",
+                 recipient_email_enc_key_id as "recipientEmailEncKeyId"
+               from review_request_order
+               where tenant_id = $1
+                 and recipient_email_enc is not null
+                 and recipient_email_enc_key_id is not null
+                 and ($2::text is null or order_id > $2::text)
+               order by order_id asc
+               limit 500`,
+              [tenantId, cursor],
+            )
+          ).rows;
+          if (encOrders.length === 0) break;
+          cursor = encOrders[encOrders.length - 1]!.orderId;
+          for (const row of encOrders) {
+            if (lockedOrderIdSet.has(row.orderId)) continue;
+            let decrypted: string;
+            try {
+              decrypted = decryptTenantText(
+                keyring,
+                tenantId,
+                "order_pii",
+                row.recipientEmailEncKeyId,
+                row.recipientEmailEnc,
+              )
+                .trim()
+                .toLowerCase();
+            } catch {
+              continue;
+            }
+            if (!decrypted) continue;
+            const derivedAll = emailHmacsForAllKeys(keyring, tenantId, decrypted);
+            if (derivedAll.some((entry) => hashesByHmac.has(entry.hmac))) {
+              orderIdSet.add(row.orderId);
+              addKeyedHmac(row.emailHmac, row.emailKeyId);
+              addEmail(decrypted);
+            }
+          }
+          if (encOrders.length < 500) break;
+        }
+      }
+      if (
+        orderIdSet.size === prevOrders &&
+        lockedOrderIdSet.size === prevLocked &&
+        hashesByHmac.size === prevHmacs
+      ) {
+        break;
+      }
+    }
+
+    return {
+      allEmails: [...emailSet],
+      hashes: [...hashesByHmac.entries()].map(([hmac, keyId]) => ({ hmac, keyId })),
+      capturedOrderIds: [...orderIdSet],
+      lockedOrderIds: [...lockedOrderIdSet],
+    };
+  }
 
   return {
     runner,
@@ -745,26 +1531,485 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const email =
         input.email && isSingleEmailAddress(input.email.trim()) ? input.email.trim() : null;
       const hashed = email ? emailHmac(keyring, tenantId, email) : undefined;
+      const incomingAllKeyedHmacs = email ? emailHmacsForAllKeys(keyring, tenantId, email) : [];
       const encrypted = email
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
+      const hasSmsConsent = input.hasSmsConsent === true;
+      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
+      const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG:
+        // Level 0:   tenant (FOR SHARE via assertTenantActive)
+        // Level 0.5: tenant_redaction_gate (SHARED — 100% concurrent across normal writers;
+        //            blocks all EXCLUSIVE redaction transactions until this write commits)
+        // Level 1:   lockCustomerConsent (when input.customerId is present)
+        // Level 2:   review_request_order(order_id) (FOR UPDATE) + upsert
+        // Level 3:   request(order_id) (when failing closed for delivery on preserved identity)
+        // Level 4-5: advisory(:customer_redact_job:) (customer_id ASC) -> customer_redaction_job
         await assertTenantActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
+
+        const existing = await lockExistingRequestOrderForUpsert(
+          db,
+          tenantId,
+          input.orderId,
+          input.customerId ?? null,
+        );
+        let priorEmail: string | null = null;
+        if (existing?.recipientEmailEnc && existing.recipientEmailEncKeyId) {
+          try {
+            const decrypted = decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              existing.recipientEmailEncKeyId,
+              existing.recipientEmailEnc,
+            )
+              .trim()
+              .toLowerCase();
+            if (decrypted) priorEmail = decrypted;
+          } catch {
+            // Ciphertext unreadable under current keyring: keyed HMAC is still preserved.
+          }
+        }
+        const existingAllKeyedHmacs = priorEmail
+          ? emailHmacsForAllKeys(keyring, tenantId, priorEmail)
+          : [];
+        const existingHmacSet = new Set<string>(
+          [
+            existing?.emailHmac,
+            ...(existing?.retainedEmailHmacs ?? []),
+            ...existingAllKeyedHmacs.map((entry) => entry.hmac),
+          ].filter((h): h is string => typeof h === "string" && h.length > 0),
+        );
+        const incomingHmacSet = new Set<string>(
+          [hashed?.hmac, ...incomingAllKeyedHmacs.map((entry) => entry.hmac)].filter(
+            (h): h is string => typeof h === "string" && h.length > 0,
+          ),
+        );
+        const effectiveCustomerId = input.customerId ?? existing?.customerId ?? null;
+        const sameCustomerId =
+          existing !== undefined &&
+          existing.customerId !== null &&
+          input.customerId != null &&
+          existing.customerId === input.customerId;
+        const sameEmail =
+          existing !== undefined && [...incomingHmacSet].some((h) => existingHmacSet.has(h));
+        const customerIdsConflict =
+          existing !== undefined &&
+          existing.customerId !== null &&
+          input.customerId != null &&
+          existing.customerId !== input.customerId;
+        const emailsDiffer =
+          existing !== undefined &&
+          existingHmacSet.size > 0 &&
+          incomingHmacSet.size > 0 &&
+          !sameEmail;
+        // FINAL15-P1-02: require positive identity linkage (`sameCustomerId || sameEmail` with no
+        // conflict) before treating an incoming update as linked to an existing order's identity.
+        // Incomplete/disjoint transitions (e.g. guest order `{customerId: null, email: A}` +
+        // customer-ID-only replay `{customerId: B, email: null}`, or customer-ID-only order +
+        // email-only replay) are treated as unlinked and protected whenever either side has an
+        // erasure lock or an open redaction job.
+        const incomingPositivelyLinked =
+          existing !== undefined &&
+          !customerIdsConflict &&
+          !emailsDiffer &&
+          (sameCustomerId || sameEmail);
+        const hasExistingIdentity =
+          existing !== undefined && (existing.customerId !== null || existingHmacSet.size > 0);
+        const hasIncomingIdentity = input.customerId != null || incomingHmacSet.size > 0;
+        const identitiesUnlinkedOrDiffer =
+          existing !== undefined &&
+          hasExistingIdentity &&
+          hasIncomingIdentity &&
+          !incomingPositivelyLinked;
+
+        let existingLocked = false;
+        let incomingLocked = false;
+        let existingHasOpenJob = false;
+        let incomingHasOpenJob = false;
+        let preserveExistingEmail = false;
+        if (existing && existing.revokedAt === null && identitiesUnlinkedOrDiffer) {
+          // If either the existing order identity or the differing/unlinked incoming identity
+          // carries an `erasure_locked` GDPR tombstone OR an active open `customer_redaction_job`,
+          // preserve ALL of the existing order's identity columns untouched and fail closed for
+          // delivery (FINAL4-P1-01 / FINAL12-P1-04 / FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-02).
+          const existingHmacList = [...existingHmacSet];
+          const incomingHmacList = [...incomingHmacSet];
+          const locked = await db.query<{
+            existingLocked: boolean;
+            incomingLocked: boolean;
+            existingHasOpenJob: boolean;
+            incomingHasOpenJob: boolean;
+          }>(
+            `select
+               exists (
+                 select 1 from suppression
+                 where tenant_id = $1
+                   and erasure_locked = true
+                   and (
+                     ($2::text is not null and customer_id = $2)
+                     or (cardinality($3::text[]) > 0 and email_hmac = any($3::text[]))
+                   )
+               ) as "existingLocked",
+               exists (
+                 select 1 from suppression
+                 where tenant_id = $1
+                   and erasure_locked = true
+                   and (
+                     ($4::text is not null and customer_id = $4)
+                     or (cardinality($5::text[]) > 0 and email_hmac = any($5::text[]))
+                   )
+               ) as "incomingLocked",
+               exists (
+                 select 1 from customer_redaction_job
+                 where tenant_id = $1
+                   and completed_at is null
+                   and (
+                     ($2::text is not null and customer_id = $2)
+                     or $6 = any(order_ids)
+                     or (
+                       cardinality($3::text[]) > 0
+                       and jsonb_typeof(email_hmacs) = 'array'
+                       and exists (
+                         select 1
+                         from jsonb_array_elements(email_hmacs) as elem
+                         where elem->>'hmac' = any($3::text[])
+                       )
+                     )
+                   )
+               ) as "existingHasOpenJob",
+               exists (
+                 select 1 from customer_redaction_job
+                 where tenant_id = $1
+                   and completed_at is null
+                   and (
+                     ($4::text is not null and customer_id = $4)
+                     or (
+                       cardinality($5::text[]) > 0
+                       and jsonb_typeof(email_hmacs) = 'array'
+                       and exists (
+                         select 1
+                         from jsonb_array_elements(email_hmacs) as elem
+                         where elem->>'hmac' = any($5::text[])
+                       )
+                     )
+                   )
+               ) as "incomingHasOpenJob"`,
+            [
+              tenantId,
+              existing.customerId,
+              existingHmacList,
+              input.customerId ?? null,
+              incomingHmacList,
+              input.orderId,
+            ],
+          );
+          existingLocked = locked.rows[0]?.existingLocked === true;
+          incomingLocked = locked.rows[0]?.incomingLocked === true;
+          existingHasOpenJob = locked.rows[0]?.existingHasOpenJob === true;
+          incomingHasOpenJob = locked.rows[0]?.incomingHasOpenJob === true;
+          if (existingLocked || incomingLocked || existingHasOpenJob || incomingHasOpenJob) {
+            preserveExistingEmail = true;
+          }
+        }
+        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02 / FINAL16-P1-01 /
+        // FINAL18-P1-01:
+        // Classify the order-identity transition strictly so unrelated identities can NEVER be
+        // fused into a mixed row while confirmed same-customer email updates preserve erasure
+        // linkage across the customer's prior and new email addresses:
+        // - `preserve_and_revoke`: erasure lock or open deletion job applies to an unlinked/differing
+        //   replay -> preserve existing identity untouched, fail closed on consent, and revoke.
+        // - `preserve_identity`: disjoint partial replay (e.g. guest order + ID-only replay, or
+        //   ID-only order + email-only replay) or order already holding a review by a different
+        //   author, with no active lock/job -> preserve existing identity & consent untouched.
+        // - `update_same_customer_email`: confirmed same-customer email change (`sameCustomerId &&
+        //   emailsDiffer`, neither side locked/redacting) -> update active email/ciphertext to the
+        //   new address, UNION `retained_email_hmacs` to preserve prior-address erasure linkage,
+        //   keep historical `request.email_hmac`, and keep SMS withdrawal monotonic.
+        // - `replace`: non-preserved different-customer explicit conflict (`!sameCustomerId &&
+        //   (customerIdsConflict || emailsDiffer)`) with no active lock/job -> atomically replace
+        //   all identity columns with EXCLUDED.*, cancel/detach historical `request` rows, and
+        //   invalidate previously issued collection links for this order.
+        // - `merge`: positively linked update (same customerId or same email, zero conflict) or
+        //   single-sided identity -> safely fill missing complementary fields and union retained hashes.
+        const isConfirmedSameCustomerEmailChange = sameCustomerId && emailsDiffer;
+        const isDifferentCustomerConflict =
+          !sameCustomerId && (customerIdsConflict || emailsDiffer);
+        let existingOrderHasDifferentAuthorReview = false;
+        if (isDifferentCustomerConflict && !preserveExistingEmail && existing?.revokedAt === null) {
+          // If an unscrubbed review is already attached to this `order_id` for a different author,
+          // never reassign the order to the incoming identity (otherwise a later redaction of the
+          // incoming identity would erase that review via `order_id` and absorb the original author's
+          // email HMAC into the incoming customer's redaction job).
+          const incomingHmacList = [...incomingHmacSet];
+          const reviewCheck = await db.query<{ exists: boolean }>(
+            `select exists(
+               select 1 from review
+               where tenant_id = $1
+                 and order_id = $2
+                 and scrubbed_at is null
+                 and (
+                   (author_customer_id is not null and ($3::text is null or author_customer_id <> $3::text))
+                   or (
+                     author_customer_id is null
+                     and author_email_hmac is not null
+                     and (cardinality($4::text[]) = 0 or not (author_email_hmac = any($4::text[])))
+                   )
+                 )
+             ) as "exists"`,
+            [tenantId, input.orderId, input.customerId ?? null, incomingHmacList],
+          );
+          existingOrderHasDifferentAuthorReview = reviewCheck.rows[0]?.exists === true;
+        }
+        const isDisjointPartialReplay =
+          (identitiesUnlinkedOrDiffer &&
+            !isConfirmedSameCustomerEmailChange &&
+            !isDifferentCustomerConflict) ||
+          existingOrderHasDifferentAuthorReview;
+        const identityUpdateMode = preserveExistingEmail
+          ? "preserve_and_revoke"
+          : isDisjointPartialReplay
+            ? "preserve_identity"
+            : isConfirmedSameCustomerEmailChange
+              ? "update_same_customer_email"
+              : isDifferentCustomerConflict
+                ? "replace"
+                : "merge";
+        const incomingIdentityRejected =
+          existing !== undefined &&
+          !incomingPositivelyLinked &&
+          (existing.revokedAt !== null ||
+            (identitiesUnlinkedOrDiffer && (preserveExistingEmail || isDisjointPartialReplay)));
+        const upsertRetainedHmacs =
+          identityUpdateMode === "update_same_customer_email"
+            ? [
+                ...new Set([
+                  ...incomingAllKeyedHmacs.map((entry) => entry.hmac),
+                  ...existingAllKeyedHmacs.map((entry) => entry.hmac),
+                ]),
+              ]
+            : incomingAllKeyedHmacs.map((entry) => entry.hmac);
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
           customerId: input.customerId ?? null,
           emailHmac: hashed?.hmac ?? null,
           emailKeyId: hashed?.keyId ?? null,
+          retainedEmailHmacs: upsertRetainedHmacs,
           recipientEmailEnc: encrypted?.ciphertext ?? null,
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
           hasMarketingConsent: input.hasMarketingConsent,
+          recipientPhoneEnc: phoneEnc?.ciphertext ?? null,
+          recipientPhoneEncKeyId: phoneEnc?.keyId ?? null,
+          hasSmsConsent,
           isTestOrder: input.isTestOrder,
           items: input.items,
           now,
+          preserveExistingEmail,
+          identityUpdateMode,
         });
+        if (preserveExistingEmail) {
+          // Fail closed for any already-open review request on this order too.
+          await db.query(
+            `update request set state = 'not_requested', exit_reason = 'suppressed'
+             where tenant_id = $1 and order_id = $2
+               and state in ('waiting_for_trigger', 'scheduled')`,
+            [tenantId, input.orderId],
+          );
+        } else if (identityUpdateMode === "replace" && existing?.revokedAt === null) {
+          // FINAL17-P1-01 / FINAL18-P1-02 / FINAL19-P1-02: on EVERY explicit non-preserved
+          // different-customer replacement (including matching-email customer-ID conflicts!),
+          // unconditionally invalidate ALL prior `request` rows on this `order_id` (cancelling
+          // any open unsent requests and detaching `email_hmac` on all rows) at Level 3 so:
+          // 1. A subsequent redaction of the new order owner can NEVER absorb the replaced
+          //    customer's HMAC via the reused `order_id`.
+          // 2. Every previously delivered collection link bound to those `request` rows is
+          //    permanently invalidated (even across matching-email replacements or replays back).
+          await db.query(
+            `update request
+             set
+               state = case
+                 when state in ('waiting_for_trigger', 'scheduled') then 'not_requested'::request_state
+                 else state
+               end,
+               exit_reason = case
+                 when state in ('waiting_for_trigger', 'scheduled', 'not_requested') then 'suppressed'::request_exit_reason
+                 else exit_reason
+               end,
+               scheduled_at = case
+                 when state in ('waiting_for_trigger', 'scheduled') then null
+                 else scheduled_at
+               end,
+               email_hmac = null,
+               email_key_id = null
+             where tenant_id = $1
+               and order_id = $2`,
+            [tenantId, input.orderId],
+          );
+        }
+
+        // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
+        // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
+        // FINAL15-P1-01: a fully scrubbed revoked order (`revoked_at IS NOT NULL`, no customer_id,
+        // no email_hmac/retained hashes) rejected `upsertRequestOrder` (`WHERE revoked_at IS NULL`)
+        // and carries zero remaining identity — skip replay-driven job expansion unconditionally,
+        // independently of `identitiesUnlinkedOrDiffer`!
+        const skipNoopScrubbedOrder =
+          existing !== undefined &&
+          existing.revokedAt !== null &&
+          existing.customerId === null &&
+          existingHmacSet.size === 0;
+        if (!skipNoopScrubbedOrder) {
+          const openJobCustomerId = incomingIdentityRejected
+            ? (existing?.customerId ?? null)
+            : effectiveCustomerId;
+          const existingMatchCustomerId = existing?.customerId ?? null;
+          const existingMatchHmacs = [...existingHmacSet];
+          const incomingMatchCustomerId = incomingIdentityRejected
+            ? null
+            : (input.customerId ?? null);
+          const incomingMatchHmacs = incomingIdentityRejected ? [] : [...incomingHmacSet];
+          const matchHmacs = incomingIdentityRejected
+            ? existingMatchHmacs
+            : [...new Set([...existingMatchHmacs, ...incomingMatchHmacs])];
+          const { rows: openJobs } = await db.query<{
+            id: string;
+            customerId: string | null;
+            matchedExisting: boolean;
+            matchedIncoming: boolean;
+          }>(
+            `select
+               id,
+               customer_id as "customerId",
+               (
+                 ($7::text is not null and customer_id = $7)
+                 or $3 = any(order_ids)
+                 or (
+                   cardinality($8::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($8::text[])
+                   )
+                 )
+               ) as "matchedExisting",
+               (
+                 ($5::text is not null and customer_id = $5)
+                 or (
+                   cardinality($6::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($6::text[])
+                   )
+                 )
+               ) as "matchedIncoming"
+             from customer_redaction_job
+             where tenant_id = $1
+               and completed_at is null
+               and (
+                 ($2::text is not null and customer_id = $2)
+                 or $3 = any(order_ids)
+                 or (
+                   cardinality($4::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($4::text[])
+                   )
+                 )
+               )
+             order by id asc`,
+            [
+              tenantId,
+              openJobCustomerId,
+              input.orderId,
+              matchHmacs,
+              incomingMatchCustomerId,
+              incomingMatchHmacs,
+              existingMatchCustomerId,
+              existingMatchHmacs,
+            ],
+          );
+
+          if (openJobs.length > 0) {
+            const existingJobEmails: string[] = [];
+            const existingJobHmacs: KeyedEmailHmac[] = [];
+            if (existing?.emailHmac) {
+              existingJobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
+            }
+            for (const retained of existing?.retainedEmailHmacs ?? []) {
+              if (retained) existingJobHmacs.push({ hmac: retained, keyId: null });
+            }
+            for (const entry of existingAllKeyedHmacs) {
+              existingJobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
+            }
+            if (priorEmail) existingJobEmails.push(priorEmail);
+
+            const incomingJobEmails: string[] = [];
+            const incomingJobHmacs: KeyedEmailHmac[] = [];
+            if (!incomingIdentityRejected) {
+              if (email) incomingJobEmails.push(email.toLowerCase());
+              if (hashed) incomingJobHmacs.push({ hmac: hashed.hmac, keyId: hashed.keyId });
+              for (const entry of incomingAllKeyedHmacs) {
+                incomingJobHmacs.push({ hmac: entry.hmac, keyId: entry.keyId });
+              }
+            }
+
+            const advisoryCustomers = [
+              ...new Set(
+                openJobs
+                  .map((job) => job.customerId)
+                  .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+              ),
+            ].sort();
+            for (const advisoryCustomerId of advisoryCustomers) {
+              await db.query(
+                "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+                [tenantId, advisoryCustomerId],
+              );
+            }
+            for (const openJob of openJobs) {
+              // Strictly isolate unlinked/differing identities per matched job:
+              // - When `incomingIdentityRejected` is true, only `existing`-matched jobs were
+              //   fetched and only `existing`'s identity is merged.
+              // - On any unlinked/differing update, a job matching only `existing` gets only
+              //   `existing` and a job matching only `incoming` never absorbs `existing` or
+              //   `input.orderId` without positive identity linkage.
+              const includeExisting =
+                incomingIdentityRejected || !identitiesUnlinkedOrDiffer || openJob.matchedExisting;
+              const includeIncoming =
+                !incomingIdentityRejected &&
+                (!identitiesUnlinkedOrDiffer || openJob.matchedIncoming);
+              await mergeCustomerRedactionJobInTx(
+                db,
+                tenantId,
+                openJob.id,
+                {
+                  emails: [
+                    ...(includeExisting ? existingJobEmails : []),
+                    ...(includeIncoming ? incomingJobEmails : []),
+                  ],
+                  emailHmacs: [
+                    ...(includeExisting ? existingJobHmacs : []),
+                    ...(includeIncoming ? incomingJobHmacs : []),
+                  ],
+                  orderIds: includeExisting || !identitiesUnlinkedOrDiffer ? [input.orderId] : [],
+                  forceBumpRevision: true,
+                },
+                now,
+              );
+            }
+          }
+        }
       });
     },
 
@@ -777,8 +2022,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async handleOrderCancelled(tenantId, orderId) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
-        for (const step of ["first", "reminder"] as const) {
+        // A cancelled order is never texted, so its phone is not kept.
+        await clearOrderPhone(db, tenantId, orderId);
+        for (const step of REQUEST_STEPS) {
           const req = await findRequestByOrderStep(db, tenantId, orderId, step);
           if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
             const next = requestTransition(req.state, "eligibility_failed");
@@ -800,22 +2049,65 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         const state = await lockTenantState(db, tenantId);
         if (state !== "active" && !(state === "uninstalled" && !subscribed)) return;
+        await lockTenantRedactionGateShared(db, tenantId);
         await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now, consentAt);
+      });
+    },
+
+    async handleCustomerSmsConsentWithdrawn(tenantId, customerId) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        const state = await lockTenantState(db, tenantId);
+        if (state !== "active" && state !== "uninstalled") return;
+        await lockTenantRedactionGateShared(db, tenantId);
+        await withdrawCustomerSmsConsent(db, tenantId, customerId, now);
       });
     },
 
     async recoverRedactionTargets(tenantId, customerId, orderIds = []) {
       const now = clock.now();
-      const rows = await withTenantTransaction(pool, tenantId, (db) =>
-        revokeRequestOrdersForRedaction(db, tenantId, customerId, orderIds, now),
-      );
+      const { rows, requestHmacs } = await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+        const orderRows = await revokeRequestOrdersForRedaction(
+          db,
+          tenantId,
+          customerId,
+          orderIds,
+          now,
+        );
+        const matchedOrders = [...new Set([...orderIds, ...orderRows.map((row) => row.orderId)])];
+        const reqRows =
+          matchedOrders.length > 0
+            ? (
+                await db.query<{ emailHmac: string; emailKeyId: string | null }>(
+                  `select distinct email_hmac as "emailHmac", email_key_id as "emailKeyId"
+                   from request
+                   where tenant_id = $1 and order_id = any($2::text[]) and email_hmac is not null`,
+                  [tenantId, matchedOrders],
+                )
+              ).rows
+            : [];
+        return { rows: orderRows, requestHmacs: reqRows };
+      });
       const emails = new Set<string>();
-      const emailHmacs = new Set<string>();
+      const keyedHmacs = new Map<string, string | null>();
+      const addHmac = (hmac: string | null | undefined, keyId: string | null | undefined) => {
+        if (!hmac) return;
+        const normalizedKey = keyId ?? null;
+        const existing = keyedHmacs.get(hmac);
+        if (existing === undefined || (existing === null && normalizedKey !== null)) {
+          keyedHmacs.set(hmac, normalizedKey);
+        }
+      };
       for (const row of rows) {
-        if (row.emailHmac) emailHmacs.add(row.emailHmac);
+        addHmac(row.emailHmac, row.emailKeyId);
+        for (const retained of row.retainedEmailHmacs ?? []) {
+          addHmac(retained, null);
+        }
         if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
-          emails.add(
-            decryptTenantText(
+          try {
+            const decrypted = decryptTenantText(
               keyring,
               tenantId,
               "order_pii",
@@ -823,42 +2115,609 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               row.recipientEmailEnc,
             )
               .trim()
-              .toLowerCase(),
-          );
+              .toLowerCase();
+            if (decrypted) emails.add(decrypted);
+          } catch {
+            // Retired/unreadable key: keyed + retained HMACs are still preserved (FINAL12-P1-03).
+          }
         }
       }
+      for (const req of requestHmacs) {
+        addHmac(req.emailHmac, req.emailKeyId);
+      }
+      const keyedEmailHmacs = [...keyedHmacs.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
       return {
         emails: [...emails],
-        emailHmacs: [...emailHmacs],
+        emailHmacs: keyedEmailHmacs.map((entry) => entry.hmac),
+        keyedEmailHmacs,
         orderIds: [...new Set(rows.map((row) => row.orderId))],
       };
+    },
+
+    async beginCustomerRedactionJob(tenantId, input) {
+      const now = clock.now();
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG:
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE — serializes against concurrent writers and
+        //            other redactions so no uncommitted guest order is invisible and no multi-pass
+        //            capture can cycle against another redaction)
+        // Level 1-3: lockCustomerConsent -> review_request_order (FOR UPDATE, order_id ASC) ->
+        //            revoke collection links + capture orders/requests + read unscrubbed reviews
+        // Level 4-5: advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+
+        // Pre-query unscrubbed reviews (plain SELECT, zero locks) BEFORE locking any
+        // `review_request_order` rows so all discovered order IDs are locked in ONE sorted
+        // `order_id ASC FOR UPDATE` pass (never acquiring a lower order_id after a higher one).
+        const { rows: reviewKeys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
+        );
+        const reviewKeyIds = reviewKeys.map(({ keyId }) => keyId);
+        const queryUnscrubbedReviews = async (
+          emailsToMatch: readonly string[],
+          hmacsToMatch: readonly KeyedEmailHmac[],
+          ordersToMatch: readonly string[],
+        ) => {
+          const searchHmacs = [
+            ...new Set([
+              ...emailsToMatch.flatMap((addr) =>
+                emailHmacsForKeys(keyring, tenantId, addr, reviewKeyIds).map((h) => h.hmac),
+              ),
+              ...hmacsToMatch.map((entry) => entry.hmac),
+            ]),
+          ];
+          const { rows } = await db.query<{
+            id: string;
+            orderId: string | null;
+            emailHmac: string | null;
+            emailKeyId: string | null;
+          }>(
+            `select id, order_id as "orderId", author_email_hmac as "emailHmac",
+               author_email_key_id as "emailKeyId"
+             from review
+             where tenant_id = $1
+               and scrubbed_at is null
+               and (
+                 author_customer_id = $2
+                 or order_id = any($3::text[])
+                 or author_email_hmac = any($4::text[])
+               )`,
+            [tenantId, input.customerId, [...ordersToMatch], searchHmacs],
+          );
+          return rows;
+        };
+
+        const initialReviewRows = await queryUnscrubbedReviews(
+          input.emails,
+          input.emailHmacs,
+          input.orderIds,
+        );
+        const seedOrderIds = new Set<string>(input.orderIds.filter(Boolean));
+        const seedHmacMap = new Map<string, string | null>();
+        const addSeedHmac = (hmac: string | null | undefined, keyId: string | null | undefined) => {
+          const clean = hmac?.trim();
+          if (!clean) return;
+          const normalizedKey = keyId ?? null;
+          const existing = seedHmacMap.get(clean);
+          if (existing === undefined || (existing === null && normalizedKey !== null)) {
+            seedHmacMap.set(clean, normalizedKey);
+          }
+        };
+        for (const entry of input.emailHmacs) addSeedHmac(entry.hmac, entry.keyId);
+        const reviewIds = new Set<string>(input.reviewIds.filter((id) => isUuid(id)));
+        for (const row of initialReviewRows) {
+          reviewIds.add(row.id);
+          if (row.orderId) seedOrderIds.add(row.orderId);
+          addSeedHmac(row.emailHmac, row.emailKeyId);
+        }
+
+        const captured = await captureCustomerOrderTargetsInTx(
+          db,
+          tenantId,
+          input.customerId,
+          input.emails,
+          [...seedOrderIds],
+          [...seedHmacMap.entries()].map(([hmac, keyId]) => ({ hmac, keyId })),
+        );
+        if (captured.lockedOrderIds.length > 0) {
+          await db.query(
+            `update review_request_order
+             set revoked_at = coalesce(revoked_at, $2), updated_at = $2
+             where tenant_id = $1 and order_id = any($3::text[])`,
+            [tenantId, now, [...captured.lockedOrderIds]],
+          );
+        }
+
+        // Plain read-only pass on `review` using newly recovered order emails/HMACs (zero locks;
+        // any newly discovered order IDs are persisted into the job and scrubbed in Pass 1).
+        const followUpReviewRows = await queryUnscrubbedReviews(
+          captured.allEmails,
+          captured.hashes,
+          captured.capturedOrderIds,
+        );
+        const extraOrderIds = new Set<string>(captured.capturedOrderIds);
+        const extraHmacs = new Map<string, string | null>(
+          captured.hashes.map((entry) => [entry.hmac, entry.keyId]),
+        );
+        for (const row of followUpReviewRows) {
+          reviewIds.add(row.id);
+          if (row.orderId) extraOrderIds.add(row.orderId);
+          if (row.emailHmac) {
+            const existingKey = extraHmacs.get(row.emailHmac);
+            if (existingKey === undefined || (existingKey === null && row.emailKeyId !== null)) {
+              extraHmacs.set(row.emailHmac, row.emailKeyId);
+            }
+          }
+        }
+
+        // Terminal leaf (Level 4-5): serialize open-job merges per (tenantId, customerId).
+        await db.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+          [tenantId, input.customerId],
+        );
+        const { rows: openJobs } = await db.query<{
+          id: string;
+          revision: number;
+          emailsEnc: string | null;
+          emailsEncKeyId: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+          reviewIds: string[];
+        }>(
+          `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+             email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job
+           where tenant_id = $1 and customer_id = $2 and completed_at is null
+           order by created_at asc, id asc
+           for update`,
+          [tenantId, input.customerId],
+        );
+
+        const emails = new Set<string>(
+          captured.allEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+        );
+        const hmacMap = new Map<string, string | null>();
+        const addHmac = (hmac: string, keyId: string | null) => {
+          const clean = hmac.trim();
+          if (!clean) return;
+          const existing = hmacMap.get(clean);
+          if (existing === undefined || (existing === null && keyId !== null)) {
+            hmacMap.set(clean, keyId);
+          }
+        };
+        for (const [hmac, keyId] of extraHmacs) addHmac(hmac, keyId);
+        const orderIds = new Set<string>([...extraOrderIds].filter(Boolean));
+
+        for (const job of openJobs) {
+          if (job.emailsEnc && job.emailsEncKeyId) {
+            try {
+              const parsed: unknown = JSON.parse(
+                decryptTenantText(
+                  keyring,
+                  tenantId,
+                  "order_pii",
+                  job.emailsEncKeyId,
+                  job.emailsEnc,
+                ),
+              );
+              if (Array.isArray(parsed)) {
+                for (const addr of parsed) {
+                  if (typeof addr === "string" && addr.trim()) {
+                    emails.add(addr.trim().toLowerCase());
+                  }
+                }
+              }
+            } catch {
+              // Key unavailable or corrupted payload: still preserve HMACs, orders, and reviews.
+            }
+          }
+          if (Array.isArray(job.emailHmacs)) {
+            for (const entry of job.emailHmacs) {
+              if (
+                entry &&
+                typeof entry === "object" &&
+                typeof (entry as { hmac?: unknown }).hmac === "string"
+              ) {
+                const rawKey = (entry as { keyId?: unknown }).keyId;
+                addHmac(
+                  (entry as { hmac: string }).hmac,
+                  typeof rawKey === "string" ? rawKey : null,
+                );
+              }
+            }
+          }
+          for (const orderId of job.orderIds ?? []) {
+            if (orderId) orderIds.add(orderId);
+          }
+          for (const reviewId of job.reviewIds ?? []) {
+            if (isUuid(reviewId)) reviewIds.add(reviewId);
+          }
+        }
+
+        const mergedEmails = [...emails];
+        const mergedHmacs: KeyedEmailHmac[] = [...hmacMap.entries()].map(([hmac, keyId]) => ({
+          hmac,
+          keyId,
+        }));
+        const mergedOrders = [...orderIds];
+        const mergedReviews = [...reviewIds];
+        const encrypted =
+          mergedEmails.length > 0
+            ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify(mergedEmails))
+            : null;
+
+        const existingJob = openJobs[0];
+        let jobId: string;
+        let revision: number;
+        if (existingJob) {
+          jobId = existingJob.id;
+          revision = existingJob.revision + 1;
+          await db.query(
+            `update customer_redaction_job
+             set revision = $3,
+                 emails_enc = $4,
+                 emails_enc_key_id = $5,
+                 email_hmacs = $6::jsonb,
+                 order_ids = $7::text[],
+                 review_ids = $8::uuid[],
+                 updated_at = $9
+             where tenant_id = $1 and id = $2`,
+            [
+              tenantId,
+              jobId,
+              revision,
+              encrypted?.ciphertext ?? null,
+              encrypted?.keyId ?? null,
+              JSON.stringify(mergedHmacs),
+              mergedOrders,
+              mergedReviews,
+              now,
+            ],
+          );
+          if (openJobs.length > 1) {
+            const extraIds = openJobs.slice(1).map((job) => job.id);
+            await db.query(
+              `delete from customer_redaction_job where tenant_id = $1 and id = any($2::uuid[])`,
+              [tenantId, extraIds],
+            );
+          }
+        } else {
+          jobId = randomUUID();
+          revision = 1;
+          await db.query(
+            `insert into customer_redaction_job
+               (id, tenant_id, customer_id, revision, emails_enc, emails_enc_key_id, email_hmacs,
+                order_ids, review_ids, created_at, updated_at)
+             values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::text[], $9::uuid[], $10, $10)`,
+            [
+              jobId,
+              tenantId,
+              input.customerId,
+              revision,
+              encrypted?.ciphertext ?? null,
+              encrypted?.keyId ?? null,
+              JSON.stringify(mergedHmacs),
+              mergedOrders,
+              mergedReviews,
+              now,
+            ],
+          );
+        }
+
+        return {
+          jobId,
+          revision,
+          emails: mergedEmails,
+          emailHmacs: mergedHmacs,
+          orderIds: mergedOrders,
+          reviewIds: mergedReviews,
+        };
+      });
+    },
+
+    async updateCustomerRedactionJob(tenantId, jobId, patch, expectedRevision) {
+      if (!isUuid(tenantId) || !isUuid(jobId)) return null;
+      const now = clock.now();
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+        let mergedPatch = patch;
+        let discoveredEmails: readonly string[] | undefined;
+        let discoveredEmailHmacs: readonly KeyedEmailHmac[] | undefined;
+        let discoveredOrderIds: readonly string[] | undefined;
+        if (patch.customerId) {
+          // Capture any late-arriving unrevoked order/request targets atomically BEFORE merging
+          // or reopening the redaction job so an overlapping `orders/paid` update after reopening
+          // commits can never destroy Order B's email identity.
+          const captured = await captureCustomerOrderTargetsInTx(
+            db,
+            tenantId,
+            patch.customerId,
+            patch.emails ?? [],
+            patch.orderIds ?? [],
+            patch.emailHmacs ?? [],
+          );
+          discoveredEmails = captured.allEmails;
+          discoveredEmailHmacs = captured.hashes;
+          discoveredOrderIds = captured.capturedOrderIds;
+          mergedPatch = {
+            ...patch,
+            emails: captured.allEmails,
+            emailHmacs: captured.hashes,
+            orderIds: captured.capturedOrderIds,
+          };
+        }
+        const result = await mergeCustomerRedactionJobInTx(
+          db,
+          tenantId,
+          jobId,
+          mergedPatch,
+          now,
+          expectedRevision,
+        );
+        if (!result) return null;
+        return {
+          ...result,
+          ...(discoveredEmails ? { discoveredEmails } : {}),
+          ...(discoveredEmailHmacs ? { discoveredEmailHmacs } : {}),
+          ...(discoveredOrderIds ? { discoveredOrderIds } : {}),
+        };
+      });
+    },
+
+    mergeCustomerRedactionJobInTx(db, tenantId, jobId, patch, expectedRevision) {
+      return mergeCustomerRedactionJobInTx(
+        db,
+        tenantId,
+        jobId,
+        patch,
+        clock.now(),
+        expectedRevision,
+      );
+    },
+
+    async completeCustomerRedactionJob(tenantId, jobId, expectedRevision) {
+      if (!isUuid(tenantId) || !isUuid(jobId)) return { completed: true };
+      const now = clock.now();
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG:
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE — guarantees every in-flight SHARED writer
+        //            has committed its rows & merged any newly discovered emails/revision bumps
+        //            BEFORE we inspect unrevoked orders or close the job)
+        // Level 1:   lockCustomerConsent (when open job has customer_id)
+        // Level 2:   review_request_order (revoked_at IS NULL, ORDER BY order_id ASC FOR UPDATE)
+        // Level 4:   advisory(:customer_redact_job:) (when open job has customer_id)
+        // Level 5:   customer_redaction_job (FOR UPDATE)
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+
+        const extractHmacs = (raw: unknown): KeyedEmailHmac[] => {
+          const out: KeyedEmailHmac[] = [];
+          if (!Array.isArray(raw)) return out;
+          for (const entry of raw) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as { hmac?: unknown }).hmac === "string"
+            ) {
+              const rawKey = (entry as { keyId?: unknown }).keyId;
+              out.push({
+                hmac: (entry as { hmac: string }).hmac,
+                keyId: typeof rawKey === "string" ? rawKey : null,
+              });
+            }
+          }
+          return out;
+        };
+
+        // Non-locking snapshot first so Level 1-2 checks run strictly BEFORE Level 4-5.
+        const { rows: snapRows } = await db.query<{
+          customerId: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+        }>(
+          `select customer_id as "customerId", email_hmacs as "emailHmacs", order_ids as "orderIds"
+           from customer_redaction_job
+           where tenant_id = $1 and id = $2 and completed_at is null`,
+          [tenantId, jobId],
+        );
+        const snap = snapRows[0];
+        if (!snap) return { completed: true };
+
+        const snapHmacStrings = extractHmacs(snap.emailHmacs).map((entry) => entry.hmac);
+        const snapOrderIds = (snap.orderIds ?? []).filter(Boolean);
+        if (snap.customerId) {
+          await lockCustomerConsent(db, tenantId, snap.customerId);
+        }
+        const { rows: unrevokedAtL2 } = await db.query<{ orderId: string }>(
+          `select order_id as "orderId"
+           from review_request_order
+           where tenant_id = $1
+             and (
+               revoked_at is null
+               or email_hmac is not null
+               or recipient_email_enc is not null
+               or cardinality(retained_email_hmacs) > 0
+             )
+             and (
+               ($2::text is not null and customer_id = $2)
+               or order_id = any($3::text[])
+               or email_hmac = any($4::text[])
+               or retained_email_hmacs && $4::text[]
+             )
+           order by order_id asc
+           for update`,
+          [tenantId, snap.customerId, snapOrderIds, snapHmacStrings],
+        );
+
+        if (snap.customerId) {
+          await db.query(
+            "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+            [tenantId, snap.customerId],
+          );
+        }
+
+        const { rows } = await db.query<{
+          id: string;
+          customerId: string | null;
+          revision: number;
+          emailsEnc: string | null;
+          emailsEncKeyId: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+          reviewIds: string[];
+        }>(
+          `select id, customer_id as "customerId", revision,
+             emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+             email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job
+           where tenant_id = $1 and id = $2 and completed_at is null
+           for update`,
+          [tenantId, jobId],
+        );
+        const current = rows[0];
+        if (!current) return { completed: true };
+
+        const currentHmacs = extractHmacs(current.emailHmacs);
+        const currentHmacStrings = currentHmacs.map((e) => e.hmac);
+        const currentOrderIds = [...new Set((current.orderIds ?? []).filter(Boolean))];
+        const currentReviewIds = [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))];
+
+        // Plain post-L5 re-checks (zero new locks, under L0.5 EXCLUSIVE): refuse completion if
+        // any unscrubbed matching order OR any un-erased matching review exists.
+        let unrevokedOrders = unrevokedAtL2.map((r) => r.orderId);
+        if (unrevokedOrders.length === 0) {
+          const { rows: lateUnrevoked } = await db.query<{ orderId: string }>(
+            `select order_id as "orderId"
+             from review_request_order
+             where tenant_id = $1
+               and (
+                 revoked_at is null
+                 or email_hmac is not null
+                 or recipient_email_enc is not null
+                 or cardinality(retained_email_hmacs) > 0
+               )
+               and (
+                 ($2::text is not null and customer_id = $2)
+                 or order_id = any($3::text[])
+                 or email_hmac = any($4::text[])
+                 or retained_email_hmacs && $4::text[]
+               )
+             limit 1`,
+            [tenantId, current.customerId, currentOrderIds, currentHmacStrings],
+          );
+          unrevokedOrders = lateUnrevoked.map((r) => r.orderId);
+        }
+
+        const { rows: unerasedReviews } = await db.query<{ id: string }>(
+          `select id
+           from review
+           where tenant_id = $1
+             and state <> 'erased'
+             and (
+               ($2::text is not null and author_customer_id = $2)
+               or order_id = any($3::text[])
+               or author_email_hmac = any($4::text[])
+               or id = any($5::uuid[])
+             )
+           limit 1`,
+          [tenantId, current.customerId, currentOrderIds, currentHmacStrings, currentReviewIds],
+        );
+
+        if (
+          (expectedRevision !== undefined && current.revision !== expectedRevision) ||
+          unrevokedOrders.length > 0 ||
+          unerasedReviews.length > 0
+        ) {
+          const emails: string[] = [];
+          if (current.emailsEnc && current.emailsEncKeyId) {
+            try {
+              const parsed: unknown = JSON.parse(
+                decryptTenantText(
+                  keyring,
+                  tenantId,
+                  "order_pii",
+                  current.emailsEncKeyId,
+                  current.emailsEnc,
+                ),
+              );
+              if (Array.isArray(parsed)) {
+                for (const addr of parsed) {
+                  if (typeof addr === "string" && addr.trim()) {
+                    emails.push(addr.trim().toLowerCase());
+                  }
+                }
+              }
+            } catch {
+              // Key unavailable: still propagate HMACs, orders, and reviews.
+            }
+          }
+          return {
+            completed: false,
+            openJob: {
+              jobId: current.id,
+              revision: current.revision,
+              emails: [...new Set(emails)],
+              emailHmacs: currentHmacs,
+              orderIds: [...new Set([...currentOrderIds, ...unrevokedOrders])],
+              reviewIds: [...new Set([...currentReviewIds, ...unerasedReviews.map((r) => r.id)])],
+            },
+          };
+        }
+
+        await db.query(
+          `update customer_redaction_job
+           set customer_id = null,
+               emails_enc = null,
+               emails_enc_key_id = null,
+               email_hmacs = '[]'::jsonb,
+               order_ids = '{}'::text[],
+               review_ids = '{}'::uuid[],
+               completed_at = $3,
+               updated_at = $3
+           where tenant_id = $1 and id = $2 and completed_at is null and revision = $4`,
+          [tenantId, jobId, now, current.revision],
+        );
+        return { completed: true };
+      });
     },
 
     async handleCustomerRedact(tenantId, customerId, email, orderIds = [], options = {}) {
       const now = clock.now();
       const raw: readonly (string | null | undefined)[] =
         typeof email === "string" || email === null || email === undefined ? [email] : email;
-      const emails = [
+      const initialEmails = [
         ...new Set(raw.filter((e): e is string => !!e).map((e) => e.trim().toLowerCase())),
       ];
-      const senderEmailHashes = emails.map((e) =>
-        deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, e),
-      );
-      const scrubbed = await withTenantTransaction(pool, tenantId, async (db) => {
-        const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
-        const keyIds = [...new Set([keyring.currentKeyId(tenantId), ...storedKeys])];
-        const hashes: { readonly hmac: string; readonly keyId: string }[] = [];
-        const seenHmacs = new Set<string>();
-        for (const address of emails) {
-          for (const keyId of keyIds) {
-            const h = emailHmac(keyring, tenantId, address, keyId);
-            if (!seenHmacs.has(h.hmac)) {
-              seenHmacs.add(h.hmac);
-              hashes.push(h);
-            }
-          }
-        }
+      const txResult = await withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG:
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE)
+        // Level 1-2: lockCustomerConsent -> review_request_order (FOR UPDATE, order_id ASC)
+        // Level 3:   request (FOR UPDATE, id ASC) + order scrub (strictly on lockedOrderIds) +
+        //            suppressions + onOrdersScrubbed
+        // Level 4-5: advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
+        const state = await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+
+        const { allEmails, hashes, capturedOrderIds, lockedOrderIds } =
+          await captureCustomerOrderTargetsInTx(
+            db,
+            tenantId,
+            customerId,
+            initialEmails,
+            orderIds,
+            options.emailHmacs ?? [],
+          );
         const allHmacs = hashes.map((h) => h.hmac);
+        const senderEmailHashes = allEmails.map((e) =>
+          deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, e),
+        );
 
         await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");
         for (const hashed of hashes) {
@@ -870,11 +2729,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           customerId,
           now,
           {
-            orderIds,
-            emailHmacs: allHmacs,
+            onlyOrderIds: lockedOrderIds,
           },
         );
-        const allOrderIds = [...new Set([...orderIds, ...scrubbedOrderIds])];
+        const allOrderIds = [...new Set([...capturedOrderIds, ...scrubbedOrderIds])];
         if (allOrderIds.length > 0) {
           await db.query(
             `update request set state = 'not_requested', exit_reason = 'suppressed'
@@ -887,6 +2745,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           orderIds: allOrderIds,
           emailHmacs: allHmacs,
         });
+        await deleteSmsSendsForOrders(
+          db,
+          tenantId,
+          allOrderIds.flatMap((id) => [
+            smsIdempotencyKey(id, "first"),
+            smsIdempotencyKey(id, "reminder"),
+          ]),
+        );
         if (allOrderIds.length > 0) {
           await db.query(
             `delete from workflow_runs
@@ -918,32 +2784,60 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           );
         }
 
-        if (hashes.length === 0) {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: null,
-            emailKeyId: null,
-            customerId,
-            reason: "host_consent",
-            at: now,
-            erasureLocked: true,
-          });
-        }
-        for (const hashed of hashes) {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: hashed.hmac,
-            emailKeyId: hashed.keyId,
-            customerId,
-            reason: "host_consent",
-            at: now,
-            erasureLocked: true,
-          });
+        // Once shop/redact begins it erases suppressions, so a late write would bring one back.
+        if (state && state !== "redacting") {
+          if (hashes.length === 0) {
+            await insertLegacySuppression(db, {
+              tenantId,
+              emailHmac: null,
+              emailKeyId: null,
+              customerId,
+              reason: "host_consent",
+              at: now,
+              erasureLocked: true,
+            });
+          }
+          for (const hashed of hashes) {
+            await insertLegacySuppression(db, {
+              tenantId,
+              emailHmac: hashed.hmac,
+              emailKeyId: hashed.keyId,
+              customerId,
+              reason: "host_consent",
+              at: now,
+              erasureLocked: true,
+            });
+          }
         }
         await options.onOrdersScrubbed?.(db, allOrderIds);
-        return allOrderIds;
+
+        // Terminal leaf (Level 4-5): persist the full captured scope to `customer_redaction_job`
+        // atomically in this SAME transaction right before COMMIT (zero locks taken afterward).
+        let jobUpdate: CustomerRedactionJobUpdateResult | null = null;
+        if (options.jobId) {
+          jobUpdate = await mergeCustomerRedactionJobInTx(
+            db,
+            tenantId,
+            options.jobId,
+            {
+              customerId,
+              emails: allEmails,
+              emailHmacs: hashes,
+              orderIds: allOrderIds,
+              ...(options.reviewIds ? { reviewIds: options.reviewIds } : {}),
+            },
+            now,
+            options.expectedJobRevision,
+          );
+        }
+        return {
+          scrubbedOrderIds: allOrderIds,
+          discoveredEmails: allEmails,
+          discoveredEmailHmacs: hashes,
+          jobUpdate,
+        };
       });
-      for (const address of emails) {
+      for (const address of txResult.discoveredEmails) {
         await sender.recordSuppression({
           workspaceId: tenantId,
           email: address,
@@ -953,7 +2847,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           occurredAt: now.toISOString(),
         });
       }
-      return { scrubbedOrderIds: scrubbed };
+      return txResult;
     },
 
     async handleAppUninstalled(tenantId) {
@@ -961,6 +2855,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await markTenantUninstalled(db, tenantId, now);
         await cancelOpenRequestsForTenant(db, tenantId, "paused");
+        // Queued Klaviyo, helpdesk and loyalty sends stop with the install.
+        await stopTenantIntegrationDeliveries(db, tenantId, now, "tenant_uninstalled");
       });
     },
 
@@ -968,6 +2864,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, (db) =>
         markRequestEngagement(db, tenantId, orderId, kind, clock.now()),
       );
+    },
+
+    async recordEngagementByMessageId(tenantId, providerMessageId, kind) {
+      if (!isUuid(tenantId) || !providerMessageId.trim()) return false;
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first, as shop/redact takes it before it deletes these request rows.
+        const state = await lockTenantState(db, tenantId);
+        if (!state || state === "redacting") return false;
+        return markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now());
+      });
     },
 
     async handleOneClickUnsubscribe(token) {
@@ -1017,11 +2923,19 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     },
 
     mintLinkForOrder(tenantId, orderId) {
-      const requestId = orderFirstRequestId.get(`${tenantId}:${orderId}`);
-      if (!requestId) return null;
+      const cached = orderFirstRequestId.get(`${tenantId}:${orderId}`);
+      if (!cached) return null;
       return mintCollectionLinkToken(
         keyring,
-        { tenantId, requestId, orderId },
+        {
+          tenantId,
+          requestId: cached.requestId,
+          orderId,
+          boundIdentity: {
+            customerId: cached.customerId,
+            emailHmac: cached.emailHmac,
+          },
+        },
         Math.floor(clock.now().getTime() / 1000),
       );
     },

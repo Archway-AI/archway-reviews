@@ -13,6 +13,19 @@ export const REQUEST_STATES = [
 export type RequestState = (typeof REQUEST_STATES)[number];
 export type RequestFrom = RequestState | "none";
 
+/**
+ * One request row per order per step, sent in this order. `reminder` is the first reminder (its
+ * name predates a second one), and `reminder_2` the second.
+ */
+export const REQUEST_STEPS = ["first", "reminder", "reminder_2"] as const;
+export type RequestStep = (typeof REQUEST_STEPS)[number];
+
+/** The step to schedule after `step` is accepted, or null once `reminders` reminders are used. */
+export function nextRequestStep(step: RequestStep, reminders: number): RequestStep | null {
+  const next = REQUEST_STEPS.indexOf(step) + 1;
+  return next <= reminders ? (REQUEST_STEPS[next] ?? null) : null;
+}
+
 export const REQUEST_EXIT_REASONS = [
   "no_consent",
   "suppressed",
@@ -20,6 +33,7 @@ export const REQUEST_EXIT_REASONS = [
   "already_reviewed",
   "no_email",
   "product_excluded",
+  // Historical only: reminders no longer wait for an open or a click, which privacy proxies hide.
   "no_engagement",
   "order_cancelled",
   "test_order",

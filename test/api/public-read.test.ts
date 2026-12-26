@@ -4,6 +4,11 @@
 // status, headers and body.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
+import {
+  DEFAULT_WIDGET_THEME,
+  publicWidgetTheme,
+  type PublicWidgetTheme,
+} from "../../src/domain/widget-theme.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const review = (key: string, id: string): string => `/v1/${key}/reviews/${id}`;
@@ -116,7 +121,6 @@ describe("public read API", () => {
       review(a.publicKey, "%E0%A4%A"),
       review(a.publicKey, "%zz"),
       `/v1/%/reviews/${ids["published"]}`,
-      `/v1/${a.publicKey}/reviews`,
       "/",
       "/v1",
     ];
@@ -148,8 +152,11 @@ describe("public read API", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { review: Record<string, unknown> };
     expect(Object.keys(body.review).toSorted()).toEqual([
+      "attributes",
       "authorName",
       "body",
+      "helpfulNoCount",
+      "helpfulYesCount",
       "id",
       "incentiveDisclosed",
       "insiderLabel",
@@ -245,6 +252,49 @@ describe("public read API", () => {
     }
     const bad = await get(`/v1/${t.publicKey}/products/p-list/reviews?cursor=garbage`);
     expect(bad.status).toBe(400);
+  });
+
+  it("adds the active profile's widget theme to a product page, cached per tenant", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, reviewInput());
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "theme-1");
+    const page = async (handler = handle) =>
+      (
+        (await (
+          await handler(
+            new Request(`https://reviews.example/v1/${t.publicKey}/products/prod-1/reviews`),
+          )
+        ).json()) as { config: { theme: PublicWidgetTheme }; reviews: unknown[] }
+      ).config.theme;
+
+    expect(await page()).toEqual(publicWidgetTheme(DEFAULT_WIDGET_THEME));
+
+    const current = await w.core.exportProfile(t.id);
+    const proposal = {
+      schemaVersion: current.profile.schemaVersion,
+      widgets: {
+        ...current.profile.widgets,
+        theme: { accentColor: "#0f766e", starStyle: "trustpilot", colorScheme: "auto" },
+      },
+    };
+    const plan = await w.core.planProfile(t.id, proposal);
+    await w.core.applyProfile(
+      t.id,
+      proposal,
+      { tenantId: t.id, baseVersion: current.version, planHash: plan.planHash },
+      lead,
+    );
+
+    const fresh = await page(createPublicReadHandler({ pool: w.pool }));
+    expect(fresh).toMatchObject({
+      accentColor: "#0F766E",
+      starStyle: "trustpilot",
+      colorScheme: "auto",
+      cssVars: { "--ar-accent": "#0F766E" },
+      autoDarkCssVars: { "--ar-bg": "#0F172A" },
+    });
+    // The long-lived handler keeps its cached theme until the TTL runs out.
+    expect((await page()).accentColor).toBe(DEFAULT_WIDGET_THEME.accentColor);
   });
 
   it("shows replies marked shown_on_site and published media only, and labels an insider", async () => {

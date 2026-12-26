@@ -440,4 +440,68 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
       await w.close();
     }
   });
+
+  it("fences every configured AI provider: no live model call from admin or storefront paths", async () => {
+    sinkRequests.length = 0;
+    const w = await createWorld();
+    let liveAiCalls = 0;
+    try {
+      const cfg = parseRuntimeConfig(
+        baseEnv({
+          REVIEWS_SHADOW_MODE: "1",
+          REVIEWS_SHADOW_SINK_URL: sinkUrl,
+          AI_PROVIDER: "anthropic",
+          AI_API_KEY: "sk-ant-shadow-test-not-real",
+          AI_MODEL: "claude-shadow-test",
+        }),
+      );
+      const deps = composeReviewsApp(w.pool, cfg, w.clock, {
+        aiFetch: async () => {
+          liveAiCalls += 1;
+          throw new Error("live_ai_call_must_never_happen_in_shadow_mode");
+        },
+      });
+      const translations = deps.translations;
+      if (!translations) throw new Error("a configured AI provider must enable translations");
+      const { id: tenantId } = await w.tenant();
+      const body = "La taza es muy mala y se rompió el primer día.";
+      const { reviewId } = await w.core.submitReview(
+        tenantId,
+        reviewInput({ content: { title: "Muy mala", body, rating: 1 }, language: "es" }),
+      );
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${reviewId}`);
+
+      // Admin translate, then a mirrored storefront read's background job.
+      await expect(
+        translations.translateReview(tenantId, reviewId, "en", lead),
+      ).rejects.toMatchObject({ code: "ai_unavailable", detail: { reason: "shadow_mode" } });
+      translations.schedule(tenantId, "de", [{ reviewId, revision: 1 }]);
+      await translations.idle();
+      // Admin summary and reply draft.
+      const review = { id: reviewId, revision: 1, rating: 1, title: null, body };
+      await expect(deps.aiSummarizeProvider?.([review])).rejects.toMatchObject({
+        code: "ai_unavailable",
+      });
+      await expect(deps.aiDraftProvider?.(review)).rejects.toMatchObject({
+        code: "ai_unavailable",
+      });
+
+      expect(liveAiCalls).toBe(0);
+      const recorded = sinkRequests.filter(
+        (r) => r.pathname === "/webhook/reviews/ai_provider_call",
+      );
+      expect(new Set(recorded.map((r) => (r.body as { task?: unknown }).task))).toEqual(
+        new Set(["translate", "summarize", "draft_reply"]),
+      );
+      // Sizes only: the sink never sees review text.
+      expect(JSON.stringify(recorded)).not.toContain("muy mala");
+      const { rows } = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_translation where tenant_id = $1",
+        [tenantId],
+      );
+      expect(rows[0]?.n).toBe(0);
+    } finally {
+      await w.close();
+    }
+  });
 });

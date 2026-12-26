@@ -24,6 +24,8 @@ export function pinnedLookup(pinnedIp: string): LookupFunction {
 export interface PinnedHttpsRequest {
   readonly url: URL;
   readonly pinnedIp: string;
+  /** Defaults to POST. A GET sends no body and no content-length. */
+  readonly method?: "GET" | "POST";
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
   readonly timeoutMs: number;
@@ -33,8 +35,9 @@ export type PinnedHttpsTransport = (request: PinnedHttpsRequest) => Promise<{ st
 export function createPinnedHttpsTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
 ): PinnedHttpsTransport {
-  return ({ url, pinnedIp, headers, body, timeoutMs }) => {
+  return ({ url, pinnedIp, method = "POST", headers, body, timeoutMs }) => {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const sendsBody = method === "POST";
     return new Promise((resolve, reject) => {
       const req = requestImpl(
         {
@@ -42,12 +45,12 @@ export function createPinnedHttpsTransport(
           hostname,
           port: url.port ? Number(url.port) : 443,
           path: `${url.pathname}${url.search}`,
-          method: "POST",
+          method,
           ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
           headers: {
             ...headers,
             host: url.host,
-            "content-length": String(Buffer.byteLength(body, "utf8")),
+            ...(sendsBody ? { "content-length": String(Buffer.byteLength(body, "utf8")) } : {}),
           },
           agent: false,
           timeout: timeoutMs,
@@ -62,7 +65,8 @@ export function createPinnedHttpsTransport(
       );
       req.on("timeout", () => req.destroy(new Error("timeout")));
       req.on("error", reject);
-      req.end(body);
+      if (sendsBody) req.end(body);
+      else req.end();
     });
   };
 }

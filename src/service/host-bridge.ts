@@ -21,10 +21,11 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
+import { withTenantTransaction } from "../store/db.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
-import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
+import { executeCustomerRedaction } from "./customer-redaction.ts";
+import type { AttributionService } from "./attribution.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -32,6 +33,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { IncentiveService } from "./incentives.ts";
+import type { SamplingService } from "./sampling.ts";
 import {
   extractCheckoutAttribution,
   extractDeliveredOrderId,
@@ -39,6 +41,8 @@ import {
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
   isOrderPayload,
+  recordReviewAttribution,
+  removeReviewAttribution,
 } from "./order-webhook-payload.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
@@ -102,8 +106,13 @@ export interface HostWebhookBridgeDeps {
   readonly core: ReviewCore;
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
-  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
+  /** Review-influenced revenue attribution for `orders/create`. Its failure never fails the webhook. */
+  readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer"> &
+    Partial<Pick<QaAndAiService, "eraseQaForEmailHmacs">>;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  /** Deletes the sampling roster rows of a redacted customer's addresses. */
+  readonly sampling?: Pick<SamplingService, "eraseForEmails">;
   readonly videoProcessing?: Pick<
     VideoProcessingService,
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
@@ -241,6 +250,7 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  * - `fulfillments/update` (acts ONLY on `shipment_status === 'delivered'`, idempotent)
  * - `fulfillment_events/create` (Shopify delivered trigger)
  * - `customers_email_marketing_consent/update` (updates marketing consent)
+ * - `customers_marketing_consent/update` (an SMS consent withdrawal clears SMS consent and phones)
  * - `customers/redact` (revokes links, erases customer + order-email reviews, scrubs order PII,
  *   writes tombstone suppressions)
  * - `customers/data_request` (compiles reviews export)
@@ -397,91 +407,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       const customerId = hostCustomerId(req.customerId);
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
-        const targets = await deps.requests.recoverRedactionTargets(
+        await executeCustomerRedaction(deps, {
           tenantId,
           customerId,
-          req.ordersToRedact,
-        );
-        const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
-        const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
-        const payloadEmail = deliveryScope.getStore()?.payloadEmail?.trim().toLowerCase();
-        if (payloadEmail) emails.add(payloadEmail);
-
-        let deletedCro = false;
-        const scrubOrderRecords = async (
-          db: Db,
-          redactedOrderIds: readonly string[],
-          reviewIds: readonly string[] = [],
-        ) => {
-          await scrubDeliveriesForErasure(
-            db,
-            tenantId,
-            { reviewIds, customerId, orderIds: redactedOrderIds },
-            deps.clock.now(),
-          );
-          if (redactedOrderIds.length === 0) return;
-          const delAttr = await db.query<{ cartToken: string | null }>(
-            `delete from checkout_cro_order_attribution
-             where tenant_id = $1 and order_id = any($2::text[])
-             returning cart_token as "cartToken"`,
-            [tenantId, [...redactedOrderIds]],
-          );
-          const cartTokens = [
-            ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
-          ];
-          if (cartTokens.length > 0) {
-            await db.query(
-              `delete from checkout_cro_exposure
-               where tenant_id = $1 and cart_token = any($2::text[])`,
-              [tenantId, cartTokens],
-            );
-          }
-          deletedCro ||= (delAttr.rowCount ?? 0) > 0;
-        };
-
-        const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
-          tenantId,
-          customerId,
-          [...emails],
-          orderIds,
-          { onOrdersScrubbed: scrubOrderRecords },
-        );
-        const redactedOrderIds = [
-          ...new Set([
-            ...orderIds,
-            ...scrubbedOrderIds,
-            ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails])),
-          ]),
-        ];
-
-        const erasedReviewIds = new Set<string>();
-        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
-          erasedReviewIds.add(id);
-        }
-        await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
-        for (const email of emails) {
-          for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
-            erasedReviewIds.add(id);
-          }
-          await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
-        }
-        for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
-          erasedReviewIds.add(id);
-        }
-        for (const reviewId of erasedReviewIds) {
-          await deps.incentives?.eraseForReview(tenantId, reviewId);
-          await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
-        }
-        if (erasedReviewIds.size > 0) {
-          await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
-        }
-        await withTenantTransaction(deps.pool, tenantId, (db) =>
-          scrubOrderRecords(db, redactedOrderIds, [...erasedReviewIds]),
-        );
-        if (deletedCro) {
-          await deps.cro.refreshDailyRollups(tenantId);
-        }
-        await deps.core.finalizePendingErasures(tenantId);
+          email: deliveryScope.getStore()?.payloadEmail ?? null,
+          ordersToRedact: req.ordersToRedact,
+        });
       } else {
         const rows = await withTenantTransaction(deps.pool, tenantId, async (db) => {
           const res = await db.query(
@@ -531,6 +462,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (attribution) {
           await deps.cro.recordOrderAttribution(tenantId, attribution);
         }
+        await recordReviewAttribution(deps.attribution, tenantId, body, orderInput.orderId);
       }),
 
       "orders/fulfilled": async (event) => {
@@ -549,6 +481,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleOrderCancelled(tenantId, orderId);
+        await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
 
       "fulfillments/update": async (event) => {
@@ -614,6 +547,23 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           subscribed,
           consentTimestamp(updatedAt),
         );
+      },
+
+      // Shopify's SMS consent topic. Only a withdrawal is acted on, and a withdrawal only takes
+      // texts away, so it needs no Admin read: a body replayed under another shop's header names a
+      // customer that shop does not have (Shopify customer ids are global). An opt-in never
+      // restores a phone; only a new order stores one.
+      "customers_marketing_consent/update": async (event) => {
+        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
+        const body = parseJsonObject(event.rawBody);
+        if (!body || !isRecord(body.sms_marketing_consent)) return;
+        const state = body.sms_marketing_consent.state;
+        if (typeof state !== "string" || state === "subscribed") return;
+        const rawId = body.customer_id ?? body.id;
+        if (typeof rawId !== "string" && !Number.isSafeInteger(rawId)) return;
+        const customerId = hostCustomerId(String(rawId));
+        if (!customerId) return;
+        await deps.requests.handleCustomerSmsConsentWithdrawn(tenantId, customerId);
       },
 
       "app_subscriptions/update": async (event) => {

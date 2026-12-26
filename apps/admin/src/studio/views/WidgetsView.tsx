@@ -1,7 +1,16 @@
 import { Badge, Button, Switch } from "@archwayai/ui";
 import { Camera, Lock, Maximize2, ShieldCheck } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type CSSProperties, type ReactNode, useId, useState, useSyncExternalStore } from "react";
 import type { ProfileExport, WidgetsConfig } from "../../../../../src/domain/reviews-profile.ts";
+import {
+  DEFAULT_WIDGET_THEME,
+  publicWidgetTheme,
+  resolveWidgetTheme,
+  WIDGET_MAX_RADIUS_PX,
+  type WidgetThemeConfig,
+} from "../../../../../src/domain/widget-theme.ts";
+import { DEFAULT_LOCALE, type Locale } from "../../../../../src/domain/locales.ts";
+import { LOCALE_OPTIONS } from "../locale-options.ts";
 import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
 import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
@@ -15,13 +24,19 @@ import {
   inputClass,
   Page,
   PageHeader,
-  RatingStars,
   ResourceView,
   RouteTabs,
   SectionCard,
   TechnicalDetails,
 } from "../ui.tsx";
-import { hasErrors, ProfileApplyFlow, useProfileExport, validateWidgets } from "./profile-edit.tsx";
+import {
+  type FieldErrors,
+  hasErrors,
+  ProfileApplyFlow,
+  useProfileExport,
+  validateWidgets,
+} from "./profile-edit.tsx";
+import { WIDGET_THEME_CHOICE_LABELS } from "./widget-theme-labels.ts";
 
 export const CUSTOMER_ACCOUNT_EXTENSION = "archway-order-reviews";
 
@@ -127,7 +142,62 @@ const PREVIEW_ATTRIBUTES: readonly { readonly label: string; readonly value: str
   { label: "Value", value: "Worth the price" },
 ];
 
+const PREVIEW_QA = {
+  question: "Does the lid lock when you pour?",
+  answer: "It sits snugly but does not lock. Hold the knob for a full kettle.",
+};
+
 const PREVIEW_PRODUCT = "Pour-over kettle";
+
+/** Preview styling read from the `--ar-*` vars, the same vars the storefront stylesheet reads. */
+const THEMED = {
+  surface: {
+    background: "var(--ar-bg)",
+    color: "var(--ar-fg)",
+    fontFamily: "var(--ar-font)",
+  },
+  muted: { color: "var(--ar-muted)" },
+  line: { borderColor: "var(--ar-border)" },
+  pill: {
+    border: "1px solid var(--ar-border)",
+    borderRadius: "var(--ar-radius)",
+    color: "var(--ar-muted)",
+  },
+  tile: { border: "1px solid var(--ar-border)", borderRadius: "var(--ar-radius)" },
+} as const satisfies Record<string, CSSProperties>;
+
+function darkQuery(): MediaQueryList | null {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-color-scheme: dark)")
+    : null;
+}
+
+function subscribeDark(onChange: () => void): () => void {
+  const query = darkQuery();
+  query?.addEventListener("change", onChange);
+  return () => query?.removeEventListener("change", onChange);
+}
+
+/** Whether the Studio itself is drawn dark. An `auto` theme previews the way it would look here. */
+function usePrefersDark(): boolean {
+  return useSyncExternalStore(
+    subscribeDark,
+    () => darkQuery()?.matches ?? false,
+    () => false,
+  );
+}
+
+/**
+ * The inline vars for the preview: exactly `widgetThemeCssVars`, plus the auto dark palette when
+ * the scheme is auto and the Studio is dark, as the storefront media query would apply it.
+ */
+export function previewCssVars(
+  theme: WidgetThemeConfig,
+  prefersDark: boolean,
+): Readonly<Record<string, string>> {
+  const { cssVars, autoDarkCssVars } = publicWidgetTheme(theme);
+  return prefersDark && autoDarkCssVars ? { ...cssVars, ...autoDarkCssVars } : cssVars;
+}
 
 function clampPageSize(value: number): number {
   if (!Number.isFinite(value)) return 10;
@@ -139,99 +209,269 @@ export function previewSummary(): { readonly average: number; readonly count: nu
   return { average: total / PREVIEW_REVIEWS.length, count: PREVIEW_REVIEWS.length };
 }
 
-function StarBadgePreview() {
+/** Five stars in the theme's star style. Classic draws empty stars as ☆; tiles draw every star. */
+export function PreviewStars(props: {
+  readonly rating: number;
+  readonly starStyle: WidgetThemeConfig["starStyle"];
+}) {
+  const rating = Math.max(0, Math.min(5, Math.round(props.rating)));
+  const tile = props.starStyle !== "stars";
+  return (
+    <span
+      role="img"
+      aria-label={`${rating} out of 5 stars`}
+      data-rating={rating}
+      data-preview-stars={props.starStyle}
+      className="inline-flex items-center gap-0.5"
+    >
+      {[1, 2, 3, 4, 5].map((n) => {
+        const filled = n <= rating;
+        return (
+          <span
+            key={n}
+            aria-hidden="true"
+            data-filled={filled ? "true" : "false"}
+            className={
+              tile
+                ? "inline-flex size-4 items-center justify-center text-[0.625rem] leading-none"
+                : "text-sm leading-none"
+            }
+            style={
+              tile
+                ? {
+                    background: filled ? "var(--ar-star)" : "var(--ar-border)",
+                    color: "var(--ar-bg)",
+                    borderRadius: props.starStyle === "rounded" ? "999px" : "2px",
+                  }
+                : { color: filled ? "var(--ar-star)" : "var(--ar-border)" }
+            }
+          >
+            {filled || tile ? "★" : "☆"}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function StarBadgePreview(props: { readonly theme: WidgetThemeConfig }) {
   const { average, count } = previewSummary();
   return (
     <div data-preview-surface="star_badge" className="min-w-0 space-y-3 p-4">
-      <p className="text-base font-semibold text-ds-foreground">{PREVIEW_PRODUCT}</p>
-      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-ds-foreground">
-        <RatingStars rating={average} />
+      <p className="text-base font-semibold">{PREVIEW_PRODUCT}</p>
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+        <PreviewStars rating={average} starStyle={props.theme.starStyle} />
         <span className="font-semibold tabular-nums">{average.toFixed(1)}</span>
-        <span className="text-ds-muted tabular-nums">({count} reviews)</span>
+        <span className="tabular-nums" style={THEMED.muted}>
+          ({count} reviews)
+        </span>
       </div>
-      <p className="text-xs text-ds-dim">Shown under the product title on product pages.</p>
+      <p className="text-xs" style={THEMED.muted}>
+        Shown under the product title on product pages.
+      </p>
     </div>
   );
 }
 
-function ReviewsPreview(props: { readonly widgets: WidgetsConfig }) {
+export function previewHistogram(): readonly { readonly star: number; readonly count: number }[] {
+  return [5, 4, 3, 2, 1].map((star) => ({
+    star,
+    count: PREVIEW_REVIEWS.filter((review) => review.rating === star).length,
+  }));
+}
+
+function HistogramPreview() {
+  const total = PREVIEW_REVIEWS.length;
+  return (
+    <div data-preview-histogram="" className="grid max-w-sm min-w-0 gap-1 text-xs tabular-nums">
+      {previewHistogram().map(({ star, count }) => (
+        <div key={star} className="grid grid-cols-[2.5rem_minmax(0,1fr)_1.5rem] items-center gap-2">
+          <span>{star} ★</span>
+          <span
+            className="h-2 overflow-hidden"
+            style={{ background: "var(--ar-border)", borderRadius: "var(--ar-radius)" }}
+          >
+            <span
+              className="block h-full"
+              style={{
+                width: `${Math.round((count * 100) / total)}%`,
+                background: "var(--ar-star)",
+              }}
+            />
+          </span>
+          <span className="text-right" style={THEMED.muted}>
+            {count}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PhotoTile(props: { readonly size: "sm" | "lg" }) {
+  return (
+    <div
+      role="img"
+      aria-label="Customer photo"
+      className={`flex shrink-0 items-center justify-center ${props.size === "lg" ? "size-16" : "size-14"}`}
+      style={{ ...THEMED.tile, ...THEMED.muted }}
+    >
+      <Camera aria-hidden="true" className="size-5" />
+    </div>
+  );
+}
+
+const LAYOUT_LIST: Readonly<Record<WidgetThemeConfig["layout"], CSSProperties>> = {
+  list: { display: "grid", gap: "0.75rem" },
+  grid: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(auto-fill, minmax(14rem, 1fr))",
+  },
+  cards: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(auto-fill, minmax(14rem, 1fr))",
+  },
+};
+
+const LAYOUT_ITEM: Readonly<Record<WidgetThemeConfig["layout"], CSSProperties>> = {
+  list: { borderTop: "1px solid var(--ar-border)", paddingTop: "0.75rem" },
+  grid: { ...THEMED.tile, padding: "0.75rem" },
+  cards: { ...THEMED.tile, padding: "0.75rem", boxShadow: "0 1px 3px rgba(0, 0, 0, 0.12)" },
+};
+
+function ReviewsPreview(props: {
+  readonly widgets: WidgetsConfig;
+  readonly theme: WidgetThemeConfig;
+}) {
+  const { widgets, theme } = props;
   const { average, count } = previewSummary();
-  const limit = clampPageSize(props.widgets.pageSize);
+  const limit = clampPageSize(widgets.pageSize);
   const shown = PREVIEW_REVIEWS.slice(0, limit);
+  const photos = PREVIEW_REVIEWS.filter((review) => review.photo);
   return (
     <div data-preview-surface="reviews" className="min-w-0 space-y-4 p-4">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <h4 className="text-base font-semibold text-ds-foreground">Customer reviews</h4>
-        <RatingStars rating={average} />
-        <span className="text-sm text-ds-muted tabular-nums">
+        <h4 className="text-base font-semibold">Customer reviews</h4>
+        <PreviewStars rating={average} starStyle={theme.starStyle} />
+        <span className="text-sm tabular-nums" style={THEMED.muted}>
           {average.toFixed(1)} from {count} reviews
         </span>
       </div>
-      <div data-preview-ai="" className="min-w-0 space-y-2 rounded-ds-md bg-ds-subtle p-3 text-sm">
-        <p className="font-medium text-ds-foreground">What reviewers say</p>
-        <div className="flex min-w-0 flex-wrap gap-1.5">
-          {PREVIEW_AI_SUMMARY.positive.map((theme) => (
-            <Badge key={theme} tone="ok">
-              {theme}
-            </Badge>
+      {theme.showHistogram ? <HistogramPreview /> : null}
+      {theme.showAiSummary ? (
+        <div data-preview-ai="" className="min-w-0 space-y-2 p-3 text-sm" style={THEMED.tile}>
+          <p className="font-medium">What reviewers say</p>
+          <div className="flex min-w-0 flex-wrap gap-1.5">
+            {[...PREVIEW_AI_SUMMARY.positive, ...PREVIEW_AI_SUMMARY.critical].map((item) => (
+              <span key={item} className="px-2 py-0.5 text-xs" style={THEMED.pill}>
+                {item}
+              </span>
+            ))}
+          </div>
+          <p className="text-xs" style={THEMED.muted}>
+            Summary written from published reviews. It includes the critical themes too.
+          </p>
+        </div>
+      ) : null}
+      {theme.showAttributes ? (
+        <dl data-preview-attributes="" className="grid min-w-0 gap-2 text-sm sm:grid-cols-3">
+          {PREVIEW_ATTRIBUTES.map((attribute) => (
+            <div key={attribute.label} className="min-w-0 px-2.5 py-1.5" style={THEMED.tile}>
+              <dt className="text-xs" style={THEMED.muted}>
+                {attribute.label}
+              </dt>
+              <dd className="font-medium">{attribute.value}</dd>
+            </div>
           ))}
-          {PREVIEW_AI_SUMMARY.critical.map((theme) => (
-            <Badge key={theme} tone="warn">
-              {theme}
-            </Badge>
+        </dl>
+      ) : null}
+      {theme.showMediaStrip ? (
+        <div data-preview-media-strip="" className="flex min-w-0 gap-2 overflow-x-auto">
+          {photos.map((review) => (
+            <PhotoTile key={review.id} size="sm" />
           ))}
         </div>
-        <p className="text-xs text-ds-muted">
-          Summary written from published reviews. It includes the critical themes too.
-        </p>
-      </div>
-      <dl data-preview-attributes="" className="grid min-w-0 gap-2 text-sm sm:grid-cols-3">
-        {PREVIEW_ATTRIBUTES.map((attribute) => (
-          <div
-            key={attribute.label}
-            className="min-w-0 rounded-ds-sm border border-ds-line px-2.5 py-1.5"
-          >
-            <dt className="text-xs text-ds-muted">{attribute.label}</dt>
-            <dd className="font-medium text-ds-foreground">{attribute.value}</dd>
-          </div>
-        ))}
-      </dl>
-      <ul className="min-w-0 space-y-3">
+      ) : null}
+      <ul data-preview-layout={theme.layout} className="min-w-0" style={LAYOUT_LIST[theme.layout]}>
         {shown.map((review) => (
           <li
             key={review.id}
             data-preview-review=""
-            className="min-w-0 space-y-1.5 border-t border-ds-line pt-3 text-sm"
+            className="min-w-0 space-y-1.5 text-sm"
+            style={LAYOUT_ITEM[theme.layout]}
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <RatingStars rating={review.rating} />
-              <span className="font-medium text-ds-foreground">{review.author}</span>
-              {props.widgets.showVerifiedBadge && review.verified ? (
-                <Badge tone="ok" data-preview-verified="">
+              <PreviewStars rating={review.rating} starStyle={theme.starStyle} />
+              <span className="font-medium">{review.author}</span>
+              {widgets.showVerifiedBadge && review.verified ? (
+                <span
+                  data-preview-verified=""
+                  className="px-1.5 text-xs"
+                  style={{ ...THEMED.pill, color: "var(--ar-accent)" }}
+                >
                   Verified buyer
-                </Badge>
+                </span>
               ) : null}
-              <span className="text-xs text-ds-dim">{review.date}</span>
+              <span className="text-xs" style={THEMED.muted}>
+                {review.date}
+              </span>
             </div>
-            <p className="font-medium text-ds-foreground">{review.title}</p>
-            <p className="text-ds-muted">{review.body}</p>
-            {props.widgets.showPhotos && review.photo ? (
-              <div
-                data-preview-photo=""
-                role="img"
-                aria-label="Customer photo"
-                className="flex size-16 items-center justify-center rounded-ds-sm bg-ds-subtle text-ds-dim"
-              >
-                <Camera aria-hidden="true" className="size-5" />
+            <p className="font-medium">{review.title}</p>
+            <p style={THEMED.muted}>{review.body}</p>
+            {widgets.showPhotos && review.photo ? (
+              <div data-preview-photo="">
+                <PhotoTile size="lg" />
               </div>
             ) : null}
           </li>
         ))}
       </ul>
-      <p className="text-xs text-ds-muted tabular-nums" data-preview-count="">
+      <p className="text-xs tabular-nums" style={THEMED.muted} data-preview-count="">
         Showing {shown.length} of {count} reviews, most recent first
       </p>
+      {theme.showQa ? (
+        <div
+          data-preview-qa=""
+          className="min-w-0 space-y-1.5 border-t pt-3 text-sm"
+          style={THEMED.line}
+        >
+          <p className="font-medium">Questions and answers</p>
+          <p>{PREVIEW_QA.question}</p>
+          <p style={THEMED.muted}>
+            <span className="font-medium" style={{ color: "var(--ar-accent)" }}>
+              Store answer:
+            </span>{" "}
+            {PREVIEW_QA.answer}
+          </p>
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function FloatingTabPreview(props: {
+  readonly position: WidgetThemeConfig["floatingTabPosition"];
+}) {
+  const left = props.position === "left";
+  return (
+    <span
+      data-preview-floating-tab={props.position}
+      className="absolute top-1/2 px-2 py-3 text-xs font-semibold"
+      style={{
+        [props.position]: 0,
+        transform: "translateY(-50%)",
+        writingMode: "vertical-rl",
+        background: "var(--ar-accent)",
+        color: "var(--ar-bg)",
+        borderRadius: left
+          ? "0 var(--ar-radius) var(--ar-radius) 0"
+          : "var(--ar-radius) 0 0 var(--ar-radius)",
+      }}
+    >
+      Reviews
+    </span>
   );
 }
 
@@ -278,13 +518,31 @@ export function WidgetPreview(props: {
   readonly device: PreviewDevice;
   readonly surface: PreviewSurface;
 }) {
+  const prefersDark = usePrefersDark();
+  // A draft can hold a half-typed color; the preview shows the default until it is valid.
+  const theme = resolveWidgetTheme(props.widgets.theme);
+  // The order status prompt is drawn by Shopify's customer account page, so the theme skips it.
   const body =
-    props.surface === "star_badge" ? (
-      <StarBadgePreview />
-    ) : props.surface === "reviews" ? (
-      <ReviewsPreview widgets={props.widgets} />
-    ) : (
+    props.surface === "order_status" ? (
       <OrderStatusPreview />
+    ) : (
+      <div
+        data-preview-theme=""
+        data-layout={theme.layout}
+        data-star-style={theme.starStyle}
+        data-color-scheme={theme.colorScheme}
+        className="relative min-h-full min-w-0"
+        style={{ ...previewCssVars(theme, prefersDark), ...THEMED.surface }}
+      >
+        {props.surface === "star_badge" ? (
+          <StarBadgePreview theme={theme} />
+        ) : (
+          <ReviewsPreview widgets={props.widgets} theme={theme} />
+        )}
+        {props.surface === "reviews" && theme.floatingTabEnabled ? (
+          <FloatingTabPreview position={theme.floatingTabPosition} />
+        ) : null}
+      </div>
     );
   return (
     <div data-widget-preview="" data-device={props.device} className="min-w-0 overflow-hidden">
@@ -373,55 +631,312 @@ export function ComplianceIndicators() {
   );
 }
 
+const HEX_COLOR = /^#[0-9A-F]{6}$/i;
+
+export function validateWidgetTheme(theme: WidgetThemeConfig): FieldErrors<WidgetThemeConfig> {
+  const errors: { -readonly [K in keyof WidgetThemeConfig]?: string } = {};
+  for (const key of ["accentColor", "starColor"] as const) {
+    if (!HEX_COLOR.test(theme[key])) errors[key] = "Enter a hex color like #1A2B3C.";
+  }
+  const radius = theme.borderRadiusPx;
+  if (!Number.isInteger(radius) || radius < 0 || radius > WIDGET_MAX_RADIUS_PX)
+    errors.borderRadiusPx = `Enter a whole number from 0 to ${WIDGET_MAX_RADIUS_PX}.`;
+  return errors;
+}
+
+/** The theme a draft edits. A profile without one starts from the defaults shoppers see now. */
+export function draftTheme(widgets: WidgetsConfig): WidgetThemeConfig {
+  return widgets.theme ?? DEFAULT_WIDGET_THEME;
+}
+
+type ThemeChoiceKey = keyof typeof WIDGET_THEME_CHOICE_LABELS;
+
+function choiceOptions<K extends ThemeChoiceKey>(
+  key: K,
+): readonly { readonly id: WidgetThemeConfig[K]; readonly label: string }[] {
+  return Object.entries(WIDGET_THEME_CHOICE_LABELS[key]).map(([id, label]) => ({
+    id: id as WidgetThemeConfig[K],
+    label: label as string,
+  }));
+}
+
+function ChoiceField<T extends string>(props: {
+  readonly label: string;
+  readonly options: readonly { readonly id: T; readonly label: string }[];
+  readonly value: T;
+  readonly onChange: (value: T) => void;
+}) {
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <p className="text-[0.8125rem] font-medium text-ds-foreground">{props.label}</p>
+      <Segmented {...props} />
+    </div>
+  );
+}
+
+function ColorField(props: {
+  readonly label: string;
+  readonly hint: string;
+  readonly value: string;
+  readonly error: string | null;
+  readonly onChange: (value: `#${string}`) => void;
+}) {
+  const set = (raw: string) =>
+    props.onChange((raw.startsWith("#") ? raw : `#${raw}`).toUpperCase() as `#${string}`);
+  return (
+    <Field label={props.label} hint={props.hint} error={props.error}>
+      {(id) => (
+        <div className="flex min-w-0 gap-2">
+          <input
+            type="color"
+            aria-label={`Pick the ${props.label.toLowerCase()}`}
+            className="h-9 w-12 shrink-0 cursor-pointer rounded-ds-sm border border-ds-line-strong bg-ds-card p-1"
+            value={HEX_COLOR.test(props.value) ? props.value.toLowerCase() : "#000000"}
+            onChange={(event) => set(event.currentTarget.value)}
+          />
+          <input
+            id={id}
+            maxLength={7}
+            autoComplete="off"
+            spellCheck={false}
+            className={`${inputClass} font-mono uppercase`}
+            value={props.value}
+            onChange={(event) => set(event.currentTarget.value)}
+          />
+        </div>
+      )}
+    </Field>
+  );
+}
+
+function NumberField(props: {
+  readonly label: string;
+  readonly hint: string;
+  readonly min: number;
+  readonly max: number;
+  readonly value: number;
+  readonly error: string | null;
+  readonly onChange: (value: number) => void;
+}) {
+  return (
+    <Field label={props.label} hint={props.hint} error={props.error}>
+      {(id) => (
+        <input
+          id={id}
+          type="number"
+          inputMode="numeric"
+          min={props.min}
+          max={props.max}
+          className={`${inputClass} tabular-nums sm:max-w-32`}
+          value={Number.isFinite(props.value) ? props.value : ""}
+          onChange={(event) => props.onChange(event.currentTarget.valueAsNumber)}
+        />
+      )}
+    </Field>
+  );
+}
+
+function EditorGroup(props: { readonly title: string; readonly children: ReactNode }) {
+  return (
+    <fieldset className="min-w-0 space-y-4 border-t border-ds-line pt-4 first:border-t-0 first:pt-0">
+      <legend className="text-xs font-semibold tracking-wide text-ds-muted uppercase">
+        {props.title}
+      </legend>
+      {props.children}
+    </fieldset>
+  );
+}
+
+/**
+ * Which editor groups a tab shows. Theme Builder edits `widgets.theme` (colors, style, layout and
+ * sections); Display edits the rest (page size, badges, rich snippets, sync and language).
+ */
+export type WidgetEditorGroups = "all" | "display" | "theme";
+
 export function WidgetSettingsEditor(props: {
   readonly draft: WidgetsConfig;
   readonly onChange: (next: WidgetsConfig) => void;
   readonly errors: ReturnType<typeof validateWidgets>;
+  readonly themeErrors: FieldErrors<WidgetThemeConfig>;
+  readonly groups?: WidgetEditorGroups;
 }) {
-  const { draft, onChange, errors } = props;
+  const { draft, onChange, errors, themeErrors, groups = "all" } = props;
+  const showTheme = groups !== "display";
+  const showDisplay = groups !== "theme";
+  const theme = draftTheme(draft);
+  const setTheme = <K extends keyof WidgetThemeConfig>(key: K, value: WidgetThemeConfig[K]) =>
+    onChange({ ...draft, theme: { ...theme, [key]: value } });
+  const toggle = (
+    label: string,
+    description: string,
+    key: "showHistogram" | "showAiSummary" | "showAttributes" | "showQa" | "showMediaStrip",
+  ) => (
+    <ToggleRow
+      label={label}
+      description={description}
+      checked={theme[key]}
+      onChange={(checked) => setTheme(key, checked)}
+    />
+  );
   return (
-    <div className="min-w-0 space-y-4">
-      <Field label="Reviews per page" hint="Between 1 and 50." error={errors.pageSize ?? null}>
-        {(id) => (
-          <input
-            id={id}
-            type="number"
-            inputMode="numeric"
-            min={1}
-            max={50}
-            className={`${inputClass} tabular-nums sm:max-w-32`}
-            value={Number.isFinite(draft.pageSize) ? draft.pageSize : ""}
-            onChange={(event) =>
-              onChange({ ...draft, pageSize: event.currentTarget.valueAsNumber })
-            }
+    <div className="min-w-0 space-y-6">
+      {showTheme ? (
+        <EditorGroup title="Colors and style">
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <ColorField
+              label="Accent color"
+              hint="Links, badges and the floating tab."
+              value={theme.accentColor}
+              error={themeErrors.accentColor ?? null}
+              onChange={(value) => setTheme("accentColor", value)}
+            />
+            <ColorField
+              label="Star color"
+              hint="Filled stars and histogram bars."
+              value={theme.starColor}
+              error={themeErrors.starColor ?? null}
+              onChange={(value) => setTheme("starColor", value)}
+            />
+          </div>
+          <ChoiceField
+            label="Star style"
+            options={choiceOptions("starStyle")}
+            value={theme.starStyle}
+            onChange={(value) => setTheme("starStyle", value)}
           />
-        )}
-      </Field>
-      <ToggleRow
-        label="Verified buyer badge"
-        description="Mark reviews from customers who bought the product."
-        checked={draft.showVerifiedBadge}
-        onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
-      />
-      <ToggleRow
-        label="Customer photos"
-        description="Show photos that customers attached to their reviews."
-        checked={draft.showPhotos}
-        onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
-      />
-      <ToggleRow
-        label="Product rich snippets"
-        description="Let Google show star ratings for products in search results."
-        checked={draft.richSnippetsProductJsonLd}
-        onChange={(richSnippetsProductJsonLd) => onChange({ ...draft, richSnippetsProductJsonLd })}
-      />
-      <ToggleRow
-        label="Sync ratings to product metafields"
-        description="Lets your theme and search apps read each product's rating."
-        checked={draft.metafieldSyncEnabled}
-        onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
-      />
-      <ComplianceIndicators />
+          <ChoiceField
+            label="Color scheme"
+            options={choiceOptions("colorScheme")}
+            value={theme.colorScheme}
+            onChange={(value) => setTheme("colorScheme", value)}
+          />
+          <ChoiceField
+            label="Font"
+            options={choiceOptions("fontFamily")}
+            value={theme.fontFamily}
+            onChange={(value) => setTheme("fontFamily", value)}
+          />
+          <ChoiceField
+            label="Layout"
+            options={choiceOptions("layout")}
+            value={theme.layout}
+            onChange={(value) => setTheme("layout", value)}
+          />
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <NumberField
+              label="Corner radius"
+              hint={`In pixels, from 0 to ${WIDGET_MAX_RADIUS_PX}.`}
+              min={0}
+              max={WIDGET_MAX_RADIUS_PX}
+              value={theme.borderRadiusPx}
+              error={themeErrors.borderRadiusPx ?? null}
+              onChange={(value) => setTheme("borderRadiusPx", value)}
+            />
+          </div>
+        </EditorGroup>
+      ) : null}
+      {showTheme ? (
+        <EditorGroup title="Sections">
+          {toggle("Rating histogram", "Bars for how many reviews gave each star.", "showHistogram")}
+          {toggle(
+            "AI summary",
+            "A summary of published reviews, critical themes included.",
+            "showAiSummary",
+          )}
+          {toggle(
+            "Buyer attributes",
+            "Answers such as fit or size that reviewers gave.",
+            "showAttributes",
+          )}
+          {toggle("Product Q&A", "Published questions and their answers.", "showQa")}
+          {toggle("Media strip", "A row of review photos above the list.", "showMediaStrip")}
+          <ToggleRow
+            label="Floating reviews tab"
+            description="A tab on the edge of the page that jumps to the reviews."
+            checked={theme.floatingTabEnabled}
+            onChange={(checked) => setTheme("floatingTabEnabled", checked)}
+          />
+          {theme.floatingTabEnabled ? (
+            <ChoiceField
+              label="Tab side"
+              options={choiceOptions("floatingTabPosition")}
+              value={theme.floatingTabPosition}
+              onChange={(value) => setTheme("floatingTabPosition", value)}
+            />
+          ) : null}
+        </EditorGroup>
+      ) : null}
+      {showDisplay ? (
+        <>
+          <EditorGroup title="Reviews, search and sync">
+            <NumberField
+              label="Reviews per page"
+              hint="Between 1 and 50."
+              min={1}
+              max={50}
+              value={draft.pageSize}
+              error={errors.pageSize ?? null}
+              onChange={(pageSize) => onChange({ ...draft, pageSize })}
+            />
+            <ToggleRow
+              label="Verified buyer badge"
+              description="Mark reviews from customers who bought the product."
+              checked={draft.showVerifiedBadge}
+              onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
+            />
+            <ToggleRow
+              label="Photos and video"
+              description="Show the photos and videos that customers attached to their reviews."
+              checked={draft.showPhotos}
+              onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
+            />
+            <ToggleRow
+              label="Product rich snippets"
+              description="Adds JSON-LD so Google can show star ratings for products in search results."
+              checked={draft.richSnippetsProductJsonLd}
+              onChange={(richSnippetsProductJsonLd) =>
+                onChange({ ...draft, richSnippetsProductJsonLd })
+              }
+            />
+            <ToggleRow
+              label="Sync ratings to product metafields"
+              description="Lets your Shopify theme and search apps read each product's rating."
+              checked={draft.metafieldSyncEnabled}
+              onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
+            />
+            <ComplianceIndicators />
+          </EditorGroup>
+          <EditorGroup title="Language">
+            <ToggleRow
+              label="Translate reviews for shoppers"
+              description="Reviews in other languages are machine-translated with AI and labelled as translated. The original is one click away. Needs an AI provider."
+              checked={draft.autoTranslate ?? false}
+              onChange={(autoTranslate) => onChange({ ...draft, autoTranslate })}
+            />
+            <Field
+              label="Default language"
+              hint="The storefront language shoppers see when their own is not detected."
+            >
+              {(id) => (
+                <select
+                  id={id}
+                  className={`${inputClass} sm:max-w-64`}
+                  value={draft.defaultLocale ?? DEFAULT_LOCALE}
+                  onChange={(event) =>
+                    onChange({ ...draft, defaultLocale: event.currentTarget.value as Locale })
+                  }
+                >
+                  {LOCALE_OPTIONS.map((option) => (
+                    <option key={option.code} value={option.code}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          </EditorGroup>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -663,25 +1178,48 @@ function InstallTab(props: {
   );
 }
 
-function DisplayTab(props: { readonly exported: ProfileExport; readonly device: PreviewDevice }) {
+function DisplayTab(props: {
+  readonly exported: ProfileExport;
+  readonly device: PreviewDevice;
+  readonly groups: Exclude<WidgetEditorGroups, "all">;
+}) {
   const { location } = useStudio();
   const saved = props.exported.profile.widgets;
   const [draft, setDraft] = useState<WidgetsConfig>(saved);
   const [surface, setSurface] = useState<PreviewSurface>("reviews");
   const errors = validateWidgets(draft);
+  const themeErrors = validateWidgetTheme(draftTheme(draft));
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   return (
     <div
       className={`grid min-w-0 gap-6 ${location.focus ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"}`}
     >
       <div className="min-w-0">
-        <SectionCard title="Widget settings" description="Changes show in the preview right away.">
-          <WidgetSettingsEditor draft={draft} onChange={setDraft} errors={errors} />
+        <SectionCard
+          title={props.groups === "theme" ? "Theme" : "Widget settings"}
+          description="Changes show in the preview right away. They reach your storefront after you review and approve them."
+          actions={
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setDraft({ ...draft, theme: DEFAULT_WIDGET_THEME })}
+            >
+              Reset to defaults
+            </Button>
+          }
+        >
+          <WidgetSettingsEditor
+            draft={draft}
+            onChange={setDraft}
+            errors={errors}
+            themeErrors={themeErrors}
+            groups={props.groups}
+          />
           <ProfileApplyFlow
             exported={props.exported}
             section="widgets"
             draft={draft}
-            invalid={hasErrors(errors)}
+            invalid={hasErrors(errors) || hasErrors(themeErrors)}
             dirty={dirty}
             subject="Widget settings"
           />
@@ -718,12 +1256,12 @@ export function WidgetsView() {
   const tab = activeTab(location) ?? "display";
   const pageSize = exported.status === "ready" ? exported.data.profile.widgets.pageSize : 10;
   return (
-    <Page wide={tab === "display"}>
+    <Page wide={tab !== "install"}>
       <PageHeader
         title="Widgets"
         description="Configure storefront widgets, preview changes, and install blocks."
         actions={
-          tab === "display" ? (
+          tab !== "install" ? (
             <>
               <Segmented
                 label="Compare devices"
@@ -748,7 +1286,16 @@ export function WidgetsView() {
         panels={{
           display: (
             <ResourceView resource={exported} label="widget settings">
-              {(data) => <DisplayTab key={data.version} exported={data} device={device} />}
+              {(data) => (
+                <DisplayTab key={data.version} exported={data} device={device} groups="display" />
+              )}
+            </ResourceView>
+          ),
+          theme: (
+            <ResourceView resource={exported} label="widget theme">
+              {(data) => (
+                <DisplayTab key={data.version} exported={data} device={device} groups="theme" />
+              )}
             </ResourceView>
           ),
           install: <InstallTab setup={setup} pageSize={pageSize} />,

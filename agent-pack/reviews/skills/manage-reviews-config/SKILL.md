@@ -1,6 +1,6 @@
 ---
 name: manage-reviews-config
-description: Export, validate, diff, and apply declarative Archway Reviews tenant settings via JSON, CLI, or MCP. Use when auditing drift, promoting staging settings to production, or updating moderation policies, review requests, widgets, Checkout CRO blocks, incentives, product review groups, outbound webhooks, or retail syndication targets. Do not use for individual review moderation decisions or customer data erasure.
+description: Export, validate, diff, and apply declarative Archway Reviews tenant settings via JSON, CLI, or MCP. Use when auditing drift, promoting staging settings to production, or updating moderation policies, review requests, widgets, Checkout CRO blocks, incentives, product review groups, outbound webhooks, retail syndication targets, or ecosystem integrations (Klaviyo, helpdesks, loyalty). Do not use for individual review moderation decisions or customer data erasure.
 allowed-tools: reviews_config_export reviews_config_validate reviews_config_diff reviews_config_apply
 ---
 
@@ -20,3 +20,4 @@ allowed-tools: reviews_config_export reviews_config_validate reviews_config_diff
 
 - Review every deletion in the diff before passing `prune: true`.
 - Review the `high` risk warning with a human lead before weakening moderation checks or enabling `auto_publish_clean`.
+- Give every integration credential as `credential_ref: { "$secretRef": "env:..." }`. Only a person may change `outbound_webhooks`, `retail_syndication_targets` or `ecosystem_integrations`; an agent export shows them as `redacted_sections`.

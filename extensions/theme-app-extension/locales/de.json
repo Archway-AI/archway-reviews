@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Kundenbewertungen",
+    "count": {
+      "one": "{{ count }} Bewertung",
+      "other": "{{ count }} Bewertungen"
+    },
+    "average": "{{ average }} von 5",
+    "empty": "Noch keine Bewertungen.",
+    "stars_label": "{{ rating }} von 5 Sternen",
+    "anonymous": "Anonym",
+    "verified_buyer": "Verifizierter Käufer",
+    "incentivized": "Bewertung mit Gegenleistung",
+    "video": "Video",
+    "photo_alt": "Foto aus der Kundenbewertung",
+    "histogram": {
+      "heading": "Verteilung der Bewertungen",
+      "stars": {
+        "one": "{{ count }} Stern",
+        "other": "{{ count }} Sterne"
+      }
+    },
+    "ai_summary": {
+      "heading": "KI-Zusammenfassung der Bewertungen",
+      "basis": {
+        "one": "{{ count }} Bewertung · {{ low }}–{{ high }}★",
+        "other": "{{ count }} Bewertungen · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positive Themen",
+      "critical_themes": "Kritische Themen",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Käufermerkmale",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Fragen und Antworten",
+      "merchant": "Händler"
+    },
+    "translation": {
+      "translated_from": "Übersetzt aus: {{ language }}",
+      "view_original": "Original anzeigen",
+      "machine_translated": "Maschinell von KI übersetzt"
+    }
+  },
+  "design_mode": {
+    "reviews": "Vorschau der Archway-Bewertungen. Dieses Produkt hat noch keine Bewertungen. Bewertungen werden hier in deinem Live-Shop angezeigt.",
+    "star_rating": "Vorschau der Archway-Sternebewertung. Sie wird in deinem Live-Shop angezeigt, sobald dieses Produkt Bewertungen hat.",
+    "reviews_carousel": "Vorschau des Archway-Bewertungskarussells. Es wird in deinem Live-Shop angezeigt, sobald dein öffentlicher Schlüssel hinterlegt ist und Bewertungen vorhanden sind.",
+    "ugc_gallery": "Vorschau der Archway-Fotogalerie. Sie wird in deinem Live-Shop angezeigt, sobald dein öffentlicher Schlüssel hinterlegt ist und Bewertungen Fotos enthalten.",
+    "all_reviews": "Vorschau von Archway „Alle Bewertungen“. Sie wird in deinem Live-Shop angezeigt, sobald dein öffentlicher Schlüssel hinterlegt ist.",
+    "floating_tab": "Vorschau des schwebenden Archway-Bewertungs-Tabs. Der Tab wird in deinem Live-Shop am Seitenrand angedockt, sobald dein öffentlicher Schlüssel hinterlegt ist."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} von {{ scale }} Sternen",
+    "no_reviews": "Noch keine Bewertungen"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Bewertungen",
+      "questions": "Fragen und Antworten",
+      "write_review": "Bewertung schreiben",
+      "ask_question": "Frage stellen",
+      "verified_buyer": "Verifizierter Käufer",
+      "helpful": "Hilfreich?",
+      "report": "Melden",
+      "show_original": "Original anzeigen",
+      "translate": "Übersetzung anzeigen",
+      "ai_topics": "Von KI vorgeschlagene Themen:",
+      "ai_summary": "KI-Zusammenfassung der Bewertungen",
+      "show_more": "Weitere Bewertungen anzeigen",
+      "search_placeholder": "Bewertungen durchsuchen",
+      "with_media": "Mit Fotos und Videos",
+      "verified_only": "Verifizierte Käufer",
+      "free_product": "Bewertung mit Gegenleistung",
+      "store_response": "Antwort des Shops",
+      "no_reviews": "Noch keine Bewertungen"
+    }
+  }
+}

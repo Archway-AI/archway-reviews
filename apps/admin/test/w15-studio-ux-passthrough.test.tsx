@@ -37,7 +37,6 @@ import {
 } from "../src/studio/session.ts";
 import {
   computeAccountInitials,
-  defaultReviewsTab,
   formatCount,
   isShadowModeActive,
   resolveActiveStoreDisplay,
@@ -493,16 +492,12 @@ function makeRuntime(options: {
 }
 
 describe("Wave 15 /reviews default tab & formatted counts", () => {
-  it("defaults to Decided (published) when Queue is 0 and published reviews exist", () => {
-    expect(defaultReviewsTab({ pendingModeration: 0, publishedReviews: 1250 })).toBe("published");
-    expect(defaultReviewsTab({ pendingModeration: 3, publishedReviews: 1250 })).toBe("queue");
-    expect(defaultReviewsTab({ pendingModeration: 0, publishedReviews: 0 })).toBe("queue");
-    expect(defaultReviewsTab(null)).toBe("queue");
+  it("formats tab counts with Intl.NumberFormat", () => {
     expect(formatCount(1250)).toBe("1,250");
     expect(formatCount(0)).toBe("0");
   });
 
-  it("opens /reviews on Decided with Intl.NumberFormat tab counts when pending === 0 and published > 0", () => {
+  it("opens /reviews on All reviews with Intl.NumberFormat tab counts when pending === 0 and published > 0", () => {
     const emptyQueueStatus: AdminSetupStatus = setupStatus({
       counts: {
         pendingModeration: 0,
@@ -533,7 +528,7 @@ describe("Wave 15 /reviews default tab & formatted counts", () => {
     );
     expect(html).toContain('data-tab="published"');
     expect(html).toContain("4,820");
-    expect(html).toContain("Published reviews");
+    expect(html).toContain("All reviews");
     expect(html).toContain('data-tab-count="queue"');
     expect(html).toMatch(/data-tab-count="published"[^>]*>4,820</);
     expect(html).toContain('data-tab-count="qa"');

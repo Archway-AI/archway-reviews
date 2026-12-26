@@ -114,6 +114,26 @@ describe("Studio HTML shell", () => {
     expect(html).not.toContain("app-bridge.js");
   });
 
+  // The email preview is a sandboxed `srcdoc` iframe, which inherits this policy. Its email HTML
+  // styles every element with a `style` attribute and loads the merchant's https logo and photos.
+  it.each([
+    ["standalone", "/reviews", {}],
+    ["Shopify", `/?shop=${SHOP}&host=${APP_BRIDGE_HOST}`, { SHOPIFY_API_KEY: "client-id-123" }],
+  ] as const)(
+    "%s pages let the email preview keep its inline styles and https images",
+    async (_, path, env) => {
+      const policy = csp(await get(handler(env), path));
+      expect(policy["style-src"]).toBe("'self'");
+      expect(policy["style-src-elem"]).toBe("'self'");
+      expect(policy["style-src-attr"]?.split(" ")).toContain("'unsafe-inline'");
+      expect(policy["img-src"]?.split(" ")).toEqual(
+        expect.arrayContaining(["'self'", "https:", "data:", "blob:"]),
+      );
+      expect(policy["script-src"]).not.toContain("unsafe-inline");
+      expect(policy["default-src"]).toBe("'none'");
+    },
+  );
+
   it("frames Shopify App Bridge 4 only for a valid shop, host and API key", async () => {
     const env = { SHOPIFY_API_KEY: "client-id-123" };
     const response = await get(handler(env), `/?shop=${SHOP}&host=${APP_BRIDGE_HOST}`);
@@ -324,7 +344,85 @@ describe("BFF proxy", () => {
     ])
       expect((await get(h, path)).status, path).toBeGreaterThanOrEqual(400);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect((await get(h, "/api/v1/admin/reviews", { method: "PATCH" })).status).toBe(405);
+    expect((await get(h, "/api/v1/admin/reviews", { method: "OPTIONS" })).status).toBe(405);
+  });
+
+  it("forwards same-origin PATCH edits with their body", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const body = JSON.stringify({ state: "hidden" });
+    const res = await get(h, "/api/v1/admin/qa/answers/a1", {
+      method: "PATCH",
+      body,
+      headers: { "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    });
+    expect(res.status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe("https://api.example.test/base/v1/admin/qa/answers/a1");
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe(body);
+    const cross = await get(h, "/api/v1/admin/qa/answers/a1", {
+      method: "PATCH",
+      body,
+      headers: { origin: "https://evil.example" },
+    });
+    expect(cross.status).toBe(403);
+  });
+
+  it("proxies PATCH only for one answer, reply or custom question, and refuses it elsewhere", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const patch = (path: string) =>
+      get(h, path, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: false }),
+        headers: { authorization: "Bearer session-token", "content-type": "application/json" },
+      });
+    expect((await patch("/api/v1/admin/custom-questions/q1")).status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe("https://api.example.test/base/v1/admin/custom-questions/q1");
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe('{"enabled":false}');
+    for (const path of [
+      "/api/v1/admin/custom-questions",
+      "/api/v1/admin/custom-questions/q1/extra",
+      "/api/v1/admin/reviews/r1",
+    ])
+      expect((await patch(path)).status, path).toBe(405);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect((await patch("/api/v1/admin/reviews/r1/replies/p1")).status).toBe(200);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const crossOrigin = await get(h, "/api/v1/admin/custom-questions/q1", {
+      method: "PATCH",
+      body: "{}",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+    });
+    expect(crossOrigin.status).toBe(403);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("proxies PATCH for one sampling campaign and refuses it for the campaign list and its sub-resources", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const patch = (path: string) =>
+      get(h, path, {
+        method: "PATCH",
+        body: JSON.stringify({ name: "Spring drop" }),
+        headers: { authorization: "Bearer session-token", "content-type": "application/json" },
+      });
+    const id = "6f1c1f0e-3c3b-4b0a-9c55-0e8f6a2f9d11";
+    expect((await patch(`/api/v1/admin/sampling/campaigns/${id}`)).status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe(`https://api.example.test/base/v1/admin/sampling/campaigns/${id}`);
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe('{"name":"Spring drop"}');
+    for (const path of [
+      "/api/v1/admin/sampling/campaigns",
+      `/api/v1/admin/sampling/campaigns/${id}/recipients`,
+      "/api/v1/admin/sampling/roster",
+    ])
+      expect((await patch(path)).status, path).toBe(405);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("never injects a server token and forwards only the caller's bearer", async () => {

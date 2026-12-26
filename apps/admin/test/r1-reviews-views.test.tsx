@@ -131,6 +131,28 @@ describe("P2 #5 revert only for rejected and unpublished reviews", () => {
   });
 });
 
+describe("W2-A translate only published reviews", () => {
+  it("shows the translate control for a published review only", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => FIXED_NOW });
+    const page = await client.listDecidedReviews({ limit: 100 });
+    const html = (state: string) => {
+      const item = page.items.find((i) => i.state === state);
+      expect(item, state).toBeDefined();
+      return renderToStaticMarkup(
+        <StudioProvider runtime={runtime(client)}>
+          <Dialog open>
+            <DrawerBody item={item!} onClose={() => undefined} />
+          </Dialog>
+        </StudioProvider>,
+      );
+    };
+    // The translate endpoint answers 404 for a review that is not published.
+    expect(html("published")).toContain("Translate into");
+    expect(html("rejected")).not.toContain("Translate into");
+    expect(html("unpublished")).not.toContain("Translate into");
+  });
+});
+
 const inspectClient = (result: () => Promise<unknown>) =>
   ({ getModerationItem: vi.fn(result) }) as unknown as Pick<
     ReviewsAdminClient,

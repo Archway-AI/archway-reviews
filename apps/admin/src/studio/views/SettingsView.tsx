@@ -10,7 +10,7 @@ export function SettingsView() {
     <Page>
       <PageHeader
         title="Settings"
-        description="Manage storefront setup, moderation policy, integrations, and billing."
+        description="Manage storefront setup, moderation policy, integrations, billing, and config."
       />
       <RouteTabs
         panels={{

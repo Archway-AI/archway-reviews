@@ -1,5 +1,4 @@
-import { useStudio } from "../runtime.tsx";
-import { defaultReviewsTab } from "../shell-chrome.ts";
+import { useSetupCounts } from "../runtime.tsx";
 import { Page, PageHeader, RouteTabs } from "../ui.tsx";
 import { DecidedTab } from "./reviews/DecidedTab.tsx";
 import { QaTab } from "./reviews/QaTab.tsx";
@@ -31,8 +30,7 @@ export { EvidenceDialog, EvidenceForm } from "./reviews/EvidenceDialog.tsx";
 export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
 export function ReviewsView() {
-  const { setup } = useStudio();
-  const counts = setup.status === "ready" ? setup.data.counts : null;
+  const counts = useSetupCounts();
   const tabCounts = counts
     ? {
         queue: counts.pendingModeration,
@@ -44,10 +42,9 @@ export function ReviewsView() {
     <Page wide>
       <PageHeader
         title="Reviews"
-        description="Decide on new reviews, read and answer published ones, and answer customer questions."
+        description="Manage published reviews, moderate new submissions without star ratings, and answer customer questions."
       />
       <RouteTabs
-        defaultTab={defaultReviewsTab(counts)}
         tabCounts={tabCounts}
         panels={{
           queue: <QueueTab />,

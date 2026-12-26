@@ -1,4 +1,5 @@
 import type {
+  IncentiveDisclosureKind,
   IncentiveIssuance,
   IncentiveProgram,
   IncentiveProgramInput,
@@ -81,14 +82,19 @@ export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string; productId: string | null } | null> {
+): Promise<{ state: string; productId: string | null; incentiveKind: string | null } | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{ state: string; productId: string | null }>(
-    `select id, state, product_id as "productId", app_verification_status from review
+  const { rows } = await db.query<{
+    state: string;
+    productId: string | null;
+    incentiveKind: string | null;
+  }>(
+    `select id, state, product_id as "productId", app_verification_status,
+       incentive ->> 'kind' as "incentiveKind" from review
      where tenant_id = $1 and id = $2 for update`,
     ids,
   );
@@ -157,7 +163,8 @@ export async function reserveIssuance(
 }
 
 /**
- * Finalizes a reserved issuance once the remote provider confirms creation, stamps automatic FTC
+ * Finalizes a reserved issuance once the remote provider confirms creation (or in the reserving
+ * transaction for loyalty points, which have no remote coupon), stamps automatic FTC
  * 16 CFR 465 material-connection disclosure on the review, and enqueues storefront/CDN propagation
  * jobs in the same transaction when the review is already published.
  */
@@ -169,12 +176,20 @@ export async function finalizeIssuance(
     readonly productId: string | null;
     readonly reviewState: string;
     readonly externalDiscountId: string | null;
+    readonly disclosureKind: IncentiveDisclosureKind;
     readonly now: Date;
   },
 ): Promise<IncentiveIssuance> {
+  // 16 CFR 465: a free-product or product review keeps its own kind. Points or a coupon never
+  // overwrite it, and the review stays disclosed either way.
   const { rows } = await db.query<IncentiveIssuance>(
     `with disclosed as (
-       update review set incentive = '{"kind":"coupon","disclosed":true}'::jsonb, updated_at = $4
+       update review set incentive = case
+           when incentive ->> 'kind' in ('product', 'free_product')
+             then incentive || jsonb_build_object('disclosed', true)
+           else jsonb_build_object('kind', $5::text, 'disclosed', true)
+         end,
+         updated_at = $4
        where tenant_id = $1 and id = $2 and state <> 'erased'
        returning tenant_id as r_tenant_id, id as r_id
      )
@@ -190,7 +205,7 @@ export async function finalizeIssuance(
        i.issued_at as "issuedAt", i.expires_at as "expiresAt",
        i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
        i.revocation_pending as "revocationPending"`,
-    [tenantId, input.reviewId, input.externalDiscountId, input.now],
+    [tenantId, input.reviewId, input.externalDiscountId, input.now, input.disclosureKind],
   );
   if (!rows[0]) throw new Error("Failed to disclose incentive on locked review");
   if (input.reviewState === "published") {

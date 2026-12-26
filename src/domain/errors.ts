@@ -19,6 +19,8 @@ export type ReviewErrorCode =
   | "flag_cited"
   | "plan_upgrade_required"
   | "rate_limited"
+  // The AI provider failed, or its output was rejected; nothing was cached or shown.
+  | "ai_unavailable"
   // Decision parse errors (see parseDecisionCommand).
   | "invalid_command"
   | "unknown_action"
@@ -54,4 +56,19 @@ export class ReviewError extends Error {
     this.code = code;
     this.detail = detail;
   }
+}
+
+/** The refusal for a tenant that is uninstalled, redacting or redacted. */
+export function tenantInactiveError(): ReviewError {
+  return new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+}
+
+export function isTenantInactiveError(error: unknown): boolean {
+  return (
+    error instanceof ReviewError &&
+    error.code === "illegal_transition" &&
+    typeof error.detail === "object" &&
+    error.detail !== null &&
+    (error.detail as { reason?: unknown }).reason === "tenant_inactive"
+  );
 }

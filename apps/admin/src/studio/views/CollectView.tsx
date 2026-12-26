@@ -1,25 +1,57 @@
-import { Badge, Switch } from "@archwayai/ui";
+import { Badge, Button, Switch } from "@archwayai/ui";
 import { Scale } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
+import { trimTrailingSlashes } from "../../../../../src/domain/base-url.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  EMAIL_TEXT_FIELDS,
+  type EmailAccentColor,
+  type EmailCopyProblem,
+  emailCopyProblem,
+  type EmailTemplateConfig,
+  type EmailTextField,
+  isEmailAccentColor,
+  PREVIEW_COLLECT_PATH,
+  renderReviewRequestEmail,
+  safeHttpsUrl,
+  SAMPLE_EMAIL_ITEMS,
+} from "../../../../../src/domain/email-template.ts";
 import { disclosureProblem } from "../../../../../src/domain/incentive-disclosure.ts";
 import { isSupportedCurrencyCode } from "../../../../../src/domain/incentive-program.ts";
 import type {
   ProfileExport,
   RequestPolicyConfig,
 } from "../../../../../src/domain/reviews-profile.ts";
-import type {
-  AdminIncentiveIssuance,
-  AdminIncentiveProgram,
-  AdminIncentiveProgramInput,
-  RequestHealthSnapshot,
+import { isStorefrontPath, STOREFRONT_PATH_MAX } from "../../../../../src/domain/qr-link.ts";
+import { isSafeKey } from "../../../../../src/domain/safe-key.ts";
+import {
+  DEFAULT_SMS_SETTINGS,
+  parseSmsSettings,
+  renderSmsRequestText,
+  SMS_TEMPLATE_MAX,
+  type SmsRequestSettings,
+} from "../../../../../src/domain/sms-settings.ts";
+import {
+  type AdminIncentiveIssuance,
+  type AdminIncentiveProgram,
+  type AdminIncentiveProgramInput,
+  type AdminQrCode,
+  type RequestEmailStep,
+  type RequestEmailTestSendResult,
+  type RequestHealthSnapshot,
+  ReviewsAdminApiError,
 } from "../../client.ts";
 import { RequestHealthCard } from "../../index.tsx";
-import { useAction, useResource, useStudio } from "../runtime.tsx";
+import { activeTab } from "../routes.ts";
+import { CustomQuestionsPanel } from "./settings/CustomQuestionsPanel.tsx";
+import { describeError, useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
 import {
   ApplyApproval,
+  CopyField,
   Empty,
   Field,
   inputClass,
+  Mono,
   Page,
   PageHeader,
   ResourceView,
@@ -29,6 +61,7 @@ import {
 } from "../ui.tsx";
 import {
   type FieldErrors,
+  formatValue,
   hasErrors,
   ProfileApplyFlow,
   useProfileExport,
@@ -203,7 +236,7 @@ export function RequestPolicyForm(props: {
         />
         <NumberField
           label="Reminders"
-          hint="0 to 2 follow-up emails. Only for customers who opened the review form."
+          hint="0 to 2 follow-up emails."
           value={draft.reminders}
           min={0}
           max={2}
@@ -340,6 +373,155 @@ function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
   );
 }
 
+const SMS_PROVIDER_OPTIONS = [
+  { value: "capture", label: "Test mode, no texts sent" },
+  { value: "twilio", label: "Twilio" },
+  { value: "campaigns", label: "Archway Campaigns" },
+  { value: "shadow_sink", label: "Shadow mode, recorded only" },
+] as const satisfies readonly {
+  readonly value: SmsRequestSettings["provider"];
+  readonly label: string;
+}[];
+
+/** The parser's message for one SMS field, without its `sms.<field>` prefix. */
+function smsErrors(sms: SmsRequestSettings): Partial<Record<keyof SmsRequestSettings, string>> {
+  const issues: string[] = [];
+  parseSmsSettings(sms, undefined, "sms", issues);
+  const errors: Partial<Record<keyof SmsRequestSettings, string>> = {};
+  for (const issue of issues) {
+    const match = /^sms\.([A-Za-z]+) (.*)$/.exec(issue);
+    const key = match?.[1] as keyof SmsRequestSettings | undefined;
+    if (key && match && !errors[key]) errors[key] = `This ${match[2]}.`;
+  }
+  return errors;
+}
+
+export function SmsPolicyForm(props: {
+  readonly sms: SmsRequestSettings;
+  readonly onChange: (next: SmsRequestSettings) => void;
+}) {
+  const { sms, onChange } = props;
+  const errors = smsErrors(sms);
+  const set = <K extends keyof SmsRequestSettings>(key: K, value: SmsRequestSettings[K]) =>
+    onChange({ ...sms, [key]: value });
+  const text = (
+    key: "quietHoursStart" | "quietHoursEnd" | "timeZone",
+    label: string,
+    hint: string,
+  ) => (
+    <Field label={label} hint={hint} error={errors[key] ?? null}>
+      {(id) => (
+        <input
+          id={id}
+          className={inputClass}
+          autoComplete="off"
+          value={sms[key]}
+          onChange={(event) => set(key, event.currentTarget.value)}
+        />
+      )}
+    </Field>
+  );
+  return (
+    <div className="min-w-0 space-y-4">
+      <ToggleField
+        label="Send review requests by text"
+        description="Only to customers who agreed to texts at checkout. Each text ends with “Reply STOP to opt out.”"
+        checked={sms.enabled}
+        onChange={(enabled) => set("enabled", enabled)}
+      />
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <SelectField
+          label="Sending method"
+          value={sms.provider}
+          options={SMS_PROVIDER_OPTIONS}
+          onChange={(value) => set("provider", value)}
+        />
+        <Field
+          label="Sender number"
+          hint="In international format, for example +15551234567."
+          error={errors.senderNumber ?? null}
+        >
+          {(id) => (
+            <input
+              id={id}
+              className={`${inputClass} font-mono`}
+              inputMode="tel"
+              autoComplete="off"
+              value={sms.senderNumber ?? ""}
+              onChange={(event) =>
+                set(
+                  "senderNumber",
+                  event.currentTarget.value === "" ? null : event.currentTarget.value,
+                )
+              }
+            />
+          )}
+        </Field>
+        {text("quietHoursStart", "Quiet hours start", "24-hour time from 18:00 to 21:00.")}
+        {text("quietHoursEnd", "Quiet hours end", "24-hour time from 08:00 to 10:00.")}
+        {text("timeZone", "Time zone", "For example America/New_York.")}
+      </div>
+      <Field
+        label="Message"
+        hint={`Up to ${SMS_TEMPLATE_MAX} characters. Use {{storeName}} and {{link}}. Invite honest reviews only.`}
+        error={errors.messageTemplate ?? null}
+      >
+        {(id) => (
+          <textarea
+            id={id}
+            rows={3}
+            className={inputClass}
+            value={sms.messageTemplate}
+            onChange={(event) => set("messageTemplate", event.currentTarget.value)}
+          />
+        )}
+      </Field>
+      <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2.5">
+        <p className="text-xs font-medium text-ds-muted">Preview</p>
+        <p className="text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]">
+          {renderSmsRequestText({
+            template: sms.messageTemplate,
+            storeName: "Your store",
+            link: "https://r.example/abc123",
+          })}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function SmsPolicyEditor(props: { readonly exported: ProfileExport }) {
+  const saved = props.exported.profile.requestPolicy;
+  const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
+  const sms = draft.sms ?? DEFAULT_SMS_SETTINGS;
+  const errors = smsErrors(sms);
+  return (
+    <SectionCard
+      title="Text messages"
+      description="Texts follow the email schedule and never arrive during quiet hours. Changes apply to future orders only."
+    >
+      <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })} />
+      <ProfileApplyFlow
+        exported={props.exported}
+        section="requestPolicy"
+        draft={draft}
+        invalid={Object.keys(errors).length > 0}
+        dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+        subject="SMS requests"
+      />
+    </SectionCard>
+  );
+}
+
+function SmsTab() {
+  const exported = useProfileExport();
+  return (
+    <ResourceView resource={exported} label="SMS settings">
+      {(data) => <SmsPolicyEditor key={data.version} exported={data} />}
+    </ResourceView>
+  );
+}
+
 function RequestsTab() {
   const { client } = useStudio();
   const health = useResource<RequestHealthSnapshot>(REQUEST_HEALTH_KEY, () =>
@@ -358,10 +540,461 @@ function RequestsTab() {
   );
 }
 
+export const SAME_FORM_NOTICE = "All five stars open the same review form.";
+
+export const RATING_GATED_COPY =
+  "Every star leads to the same review form, so this text must invite honest reviews only. Don't ask for a particular rating or tie a reward to one.";
+
+const COPY_PROBLEM_COPY: Readonly<Record<Exclude<EmailCopyProblem, "length">, string>> = {
+  control: "Remove hidden characters such as tabs.",
+  markup: "Use plain text without HTML.",
+  placeholder: "Only {{storeName}} and {{productTitle}} can be filled in.",
+  rating_gated: RATING_GATED_COPY,
+};
+
+/** The copy fields in form order. Limits and line handling come from `EMAIL_TEXT_FIELDS`. */
+const COPY_FIELDS: readonly {
+  readonly field: EmailTextField;
+  readonly label: string;
+  readonly hint: string;
+}[] = [
+  { field: "subjectTemplate", label: "Subject", hint: "The subject line of the first email." },
+  {
+    field: "reminderSubjectTemplate",
+    label: "Reminder subject",
+    hint: "The subject line of each reminder.",
+  },
+  { field: "heading", label: "Heading", hint: "The large title at the top of the email." },
+  {
+    field: "introBody",
+    label: "Message",
+    hint: "A short note under the heading. Leave a blank line to start a new paragraph.",
+  },
+  { field: "ctaLabel", label: "Button label", hint: "The text on the main button." },
+];
+
+export function validateEmailTemplate(
+  template: EmailTemplateConfig,
+): FieldErrors<EmailTemplateConfig> {
+  const errors: { -readonly [K in keyof EmailTemplateConfig]?: string } = {};
+  for (const { field } of COPY_FIELDS) {
+    const problem = emailCopyProblem(field, template[field]);
+    if (problem === "length")
+      errors[field] = `Write 1 to ${EMAIL_TEXT_FIELDS[field].max} characters.`;
+    else if (problem) errors[field] = COPY_PROBLEM_COPY[problem];
+  }
+  if (template.logoUrl !== null && safeHttpsUrl(template.logoUrl) === null)
+    errors.logoUrl = "Use an https:// link to an image, without a password or # part.";
+  if (!isEmailAccentColor(template.accentColor))
+    errors.accentColor = "Use a 6-digit hex color such as #1A2B3C.";
+  return errors;
+}
+
+export function SameFormNotice() {
+  return (
+    <div
+      data-same-form=""
+      className="flex min-w-0 items-start gap-2 rounded-ds-md border border-ds-line bg-ds-accent-soft px-3 py-2 text-sm text-ds-foreground"
+    >
+      <Scale aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+      <div className="min-w-0">
+        <p className="font-medium">{SAME_FORM_NOTICE}</p>
+        <p className="text-xs text-ds-muted">
+          A star only pre-fills the rating, and customers can change it. Ask for honest reviews,
+          never a particular rating.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function EmailTemplateForm(props: {
+  readonly draft: EmailTemplateConfig;
+  readonly onChange: (next: EmailTemplateConfig) => void;
+  readonly errors: FieldErrors<EmailTemplateConfig>;
+}) {
+  const { draft, onChange, errors } = props;
+  const set = <K extends keyof EmailTemplateConfig>(key: K, value: EmailTemplateConfig[K]) =>
+    onChange({ ...draft, [key]: value });
+  const setAccent = (value: string) =>
+    set(
+      "accentColor",
+      (value.startsWith("#") ? value : `#${value}`).toUpperCase() as EmailAccentColor,
+    );
+  return (
+    <div className="min-w-0 space-y-4">
+      <p className="text-xs text-ds-muted">
+        Any text can use {"{{storeName}}"} for your sender name and {"{{productTitle}}"} for the
+        first product in the order.
+      </p>
+      {COPY_FIELDS.map(({ field, label, hint }) => {
+        const { max, multiline } = EMAIL_TEXT_FIELDS[field];
+        return (
+          <Field key={field} label={label} hint={hint} error={errors[field] ?? null}>
+            {(id) =>
+              multiline ? (
+                <textarea
+                  id={id}
+                  rows={4}
+                  maxLength={max}
+                  className={inputClass}
+                  value={draft[field]}
+                  onChange={(event) => set(field, event.currentTarget.value)}
+                />
+              ) : (
+                <input
+                  id={id}
+                  maxLength={max}
+                  className={inputClass}
+                  value={draft[field]}
+                  onChange={(event) => set(field, event.currentTarget.value)}
+                />
+              )
+            }
+          </Field>
+        );
+      })}
+      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4 sm:grid-cols-2">
+        <Field
+          label="Logo URL"
+          hint="Optional. An https:// link to your logo. Without one, the email shows your sender name."
+          error={errors.logoUrl ?? null}
+        >
+          {(id) => (
+            <input
+              id={id}
+              type="url"
+              inputMode="url"
+              autoComplete="off"
+              placeholder="https://"
+              className={inputClass}
+              value={draft.logoUrl ?? ""}
+              onChange={(event) =>
+                set("logoUrl", event.currentTarget.value === "" ? null : event.currentTarget.value)
+              }
+            />
+          )}
+        </Field>
+        <Field
+          label="Accent color"
+          hint="Used for the button and the stars. Button text turns black or white to stay readable."
+          error={errors.accentColor ?? null}
+        >
+          {(id) => (
+            <div className="flex min-w-0 gap-2">
+              <input
+                type="color"
+                aria-label="Pick the accent color"
+                className="h-9 w-12 shrink-0 cursor-pointer rounded-ds-sm border border-ds-line-strong bg-ds-card p-1"
+                value={
+                  isEmailAccentColor(draft.accentColor)
+                    ? draft.accentColor.toLowerCase()
+                    : "#000000"
+                }
+                onChange={(event) => setAccent(event.currentTarget.value)}
+              />
+              <input
+                id={id}
+                maxLength={7}
+                autoComplete="off"
+                spellCheck={false}
+                className={`${inputClass} font-mono uppercase`}
+                value={draft.accentColor}
+                onChange={(event) => setAccent(event.currentTarget.value)}
+              />
+            </div>
+          )}
+        </Field>
+      </div>
+      <ToggleField
+        label="Show product images"
+        description="Adds each product's photo next to its name."
+        checked={draft.showProductThumbnails}
+        onChange={(checked) => set("showProductThumbnails", checked)}
+      />
+      <ToggleField
+        label="Show 1-click star links"
+        description="Each product gets five stars. Any star opens the same review form with that rating picked."
+        checked={draft.showQuickStarLinks}
+        onChange={(checked) => set("showQuickStarLinks", checked)}
+      />
+    </div>
+  );
+}
+
+function Segmented<T extends string>(props: {
+  readonly label: string;
+  readonly options: readonly { readonly id: T; readonly label: string }[];
+  readonly value: T;
+  readonly onChange: (value: T) => void;
+}) {
+  return (
+    <div role="group" aria-label={props.label} className="flex min-w-0 flex-wrap gap-1">
+      {props.options.map((option) => (
+        <Button
+          key={option.id}
+          size="sm"
+          variant={props.value === option.id ? "ink" : "secondary"}
+          aria-pressed={props.value === option.id}
+          onClick={() => props.onChange(option.id)}
+        >
+          {option.label}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+type PreviewDevice = "desktop" | "mobile";
+
+const PREVIEW_DEVICES = [
+  { id: "desktop", label: "Desktop" },
+  { id: "mobile", label: "Mobile" },
+] as const satisfies readonly { readonly id: PreviewDevice; readonly label: string }[];
+
+/** Common inbox widths: a 600px desktop email column and a 375px phone screen. */
+const FRAME_WIDTH: Readonly<Record<PreviewDevice, string>> = {
+  desktop: "w-[600px]",
+  mobile: "w-[375px]",
+};
+
+const PREVIEW_STEPS = [
+  { id: "first", label: "First email" },
+  { id: "reminder", label: "Reminder" },
+] as const satisfies readonly { readonly id: RequestEmailStep; readonly label: string }[];
+
+/** The rendered email in a sandboxed frame: no scripts, no same-origin access. */
+function EmailPreview(props: {
+  readonly subject: string;
+  readonly html: string;
+  readonly step: RequestEmailStep;
+  readonly onStep: (step: RequestEmailStep) => void;
+}) {
+  const [device, setDevice] = useState<PreviewDevice>("desktop");
+  return (
+    <SectionCard
+      title="Preview"
+      description="Rendered with the same code that sends the email, using sample products."
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <Segmented
+          label="Which email"
+          options={PREVIEW_STEPS}
+          value={props.step}
+          onChange={props.onStep}
+        />
+        <Segmented
+          label="Screen size"
+          options={PREVIEW_DEVICES}
+          value={device}
+          onChange={setDevice}
+        />
+      </div>
+      <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
+        <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
+          <span className="text-ds-muted">Subject: </span>
+          <span data-email-subject="" className="font-medium text-ds-foreground">
+            {props.subject}
+          </span>
+        </p>
+        <div className="overflow-x-auto p-3">
+          <iframe
+            title="Email preview"
+            sandbox=""
+            srcDoc={props.html}
+            data-preview-device={device}
+            className={`mx-auto block h-[720px] max-w-none shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
+          />
+        </div>
+      </div>
+    </SectionCard>
+  );
+}
+
+const EMAIL_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+interface TestSendOutcome {
+  readonly to: string;
+  readonly result: RequestEmailTestSendResult;
+}
+
+function plainCode(code: string): string {
+  return code.replaceAll("_", " ");
+}
+
+export function testSendMessage(outcome: TestSendOutcome): string {
+  const { to, result } = outcome;
+  if (result.provider === "capture")
+    return `Test mode captured the email to ${to} instead of delivering it. Choose a sending method on the Schedule tab to deliver real emails.`;
+  if (result.sent)
+    return `Sent to ${to} through ${formatValue(result.provider)}. Look for "${result.subject}".`;
+  return `Not sent. ${formatValue(result.provider)} refused it: ${plainCode(result.suppressReason ?? result.status)}.`;
+}
+
+export function testSendError(error: unknown): string {
+  if (error instanceof ReviewsAdminApiError) {
+    if (error.status === 403) return "Only leads and moderators can send test emails.";
+    if (error.status === 429) return "Wait a minute before sending another test.";
+    if (error.status === 400) return "Check the email address and the template, then try again.";
+  }
+  const copy = describeError(error);
+  return `${copy.title}. ${copy.description}`;
+}
+
+function TestSendCard(props: {
+  readonly draft: EmailTemplateConfig;
+  readonly step: RequestEmailStep;
+  readonly invalid: boolean;
+}) {
+  const { client } = useStudio();
+  const [to, setTo] = useState("");
+  const [outcome, setOutcome] = useState<TestSendOutcome | null>(null);
+  const send = useAction(
+    async (input: {
+      readonly to: string;
+      readonly emailTemplate: EmailTemplateConfig;
+      readonly step: RequestEmailStep;
+    }) => ({
+      to: input.to,
+      result: await client.sendTestRequestEmail(input),
+    }),
+    { invalidate: false, onSuccess: setOutcome },
+  );
+  const address = to.trim();
+  return (
+    <SectionCard
+      title="Send a test email"
+      description={`Sends the ${props.step === "first" ? "first email" : "reminder"} shown in the preview, with sample products. The subject starts with [Test].`}
+    >
+      <Field label="Send to" hint="One email address." error={null}>
+        {(id) => (
+          <div className="flex min-w-0 flex-wrap gap-2 sm:flex-nowrap">
+            <input
+              id={id}
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              className={`${inputClass} flex-1`}
+              value={to}
+              onChange={(event) => setTo(event.currentTarget.value)}
+            />
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={props.invalid || !EMAIL_ADDRESS.test(address) || send.disabled}
+              onClick={() => {
+                setOutcome(null);
+                void send.run({ to: address, emailTemplate: props.draft, step: props.step });
+              }}
+            >
+              {send.pending ? "Sending…" : "Send test email"}
+            </Button>
+          </div>
+        )}
+      </Field>
+      {props.invalid ? (
+        <p className="text-xs text-ds-muted">Fix the highlighted fields to send a test.</p>
+      ) : null}
+      {outcome ? (
+        <p
+          role="status"
+          data-test-send-result={outcome.result.sent ? "sent" : "refused"}
+          className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm text-ds-foreground"
+        >
+          {testSendMessage(outcome)}
+        </p>
+      ) : null}
+      {send.error ? (
+        <p
+          role="alert"
+          data-test-send-result="error"
+          className="min-w-0 rounded-ds-md border border-ds-danger bg-ds-card p-3 text-sm text-ds-foreground"
+        >
+          {testSendError(send.error)}
+        </p>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+function EmailTemplateEditor(props: {
+  readonly exported: ProfileExport;
+  readonly incentiveDisclosure: string | null;
+}) {
+  const { session } = useStudio();
+  const policy = props.exported.profile.requestPolicy;
+  const saved = policy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+  const [draft, setDraft] = useState<EmailTemplateConfig>(saved);
+  const [step, setStep] = useState<RequestEmailStep>("first");
+  const errors = validateEmailTemplate(draft);
+  const invalid = hasErrors(errors);
+  const email = renderReviewRequestEmail({
+    template: draft,
+    step,
+    storeName: policy.senderName ?? "Your store",
+    collectUrl: session.publicApiUrl
+      ? `${trimTrailingSlashes(session.publicApiUrl)}${PREVIEW_COLLECT_PATH}`
+      : PREVIEW_COLLECT_PATH,
+    items: SAMPLE_EMAIL_ITEMS,
+    incentiveDisclosure: props.incentiveDisclosure,
+    postalAddress: policy.postalAddress,
+    unsubscribeUrl: null,
+  });
+  return (
+    <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      <div className="min-w-0 space-y-6">
+        <SectionCard
+          title="Email template"
+          description="What customers see in review request emails. Changes apply to emails sent after you save."
+          actions={
+            <Button size="sm" variant="secondary" onClick={() => setDraft(DEFAULT_EMAIL_TEMPLATE)}>
+              Reset to defaults
+            </Button>
+          }
+        >
+          <SameFormNotice />
+          <EmailTemplateForm draft={draft} onChange={setDraft} errors={errors} />
+          <ProfileApplyFlow
+            exported={props.exported}
+            section="requestPolicy"
+            draft={{ ...policy, emailTemplate: draft }}
+            invalid={invalid}
+            dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+            subject="Email template"
+          />
+        </SectionCard>
+        <TestSendCard draft={draft} step={step} invalid={invalid} />
+      </div>
+      <div className="min-w-0 lg:sticky lg:top-4 lg:self-start">
+        <EmailPreview subject={email.subject} html={email.html} step={step} onStep={setStep} />
+      </div>
+    </div>
+  );
+}
+
+function EmailTab() {
+  const { client } = useStudio();
+  const exported = useProfileExport();
+  const program = useResource<AdminIncentiveProgram>(INCENTIVE_PROGRAM_KEY, () =>
+    client.getIncentiveProgram(),
+  );
+  // A program that fails to load previews without a disclosure rather than blocking the editor.
+  const disclosure =
+    program.status === "ready" && program.data.enabled ? program.data.disclosureText : null;
+  return (
+    <ResourceView resource={exported} label="email template">
+      {(data) => (
+        <EmailTemplateEditor key={data.version} exported={data} incentiveDisclosure={disclosure} />
+      )}
+    </ResourceView>
+  );
+}
+
 const CODE_PREFIX = /^[A-Z0-9]{2,12}$/;
 const MAX_PERCENT = 95;
 const MAX_FIXED_CENTS = 100_000;
 const MAX_MIN_ORDER_CENTS = 2_147_483_647;
+const MAX_LOYALTY_POINTS = 1_000_000;
 
 export function validateIncentive(
   input: AdminIncentiveProgramInput,
@@ -383,6 +1016,13 @@ export function validateIncentive(
       errors.rewardValue = "Enter an amount from 0.01 to 1,000.00.";
     if (input.currencyCode === null || !isSupportedCurrencyCode(input.currencyCode))
       errors.currencyCode = "Use a supported 3-letter currency code such as USD.";
+  } else if (input.rewardType === "loyalty_points") {
+    if (
+      !Number.isInteger(input.rewardValue) ||
+      input.rewardValue < 1 ||
+      input.rewardValue > MAX_LOYALTY_POINTS
+    )
+      errors.rewardValue = "Enter a whole number of points from 1 to 1,000,000.";
   }
   if (
     input.minOrderCents !== null &&
@@ -415,6 +1055,9 @@ export function rewardLabel(row: {
 }): string {
   if (row.rewardType === "free_shipping") return "Free shipping";
   if (row.rewardType === "percentage_off") return `${row.rewardValue}% off`;
+  if (row.rewardType === "loyalty_points") {
+    return `${row.rewardValue.toLocaleString("en-US")} ${row.rewardValue === 1 ? "point" : "points"}`;
+  }
   return `${new Intl.NumberFormat("en-US", { style: "currency", currency: row.currencyCode ?? "USD" }).format(row.rewardValue / 100)} off`;
 }
 
@@ -461,8 +1104,16 @@ export function IncentiveForm(props: {
       ...draft,
       rewardType,
       rewardValue:
-        rewardType === "percentage_off" ? 10 : rewardType === "fixed_amount_off" ? 500 : 0,
+        rewardType === "percentage_off"
+          ? 10
+          : rewardType === "fixed_amount_off"
+            ? 500
+            : rewardType === "loyalty_points"
+              ? 100
+              : 0,
       currencyCode: rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null,
+      // A points reward has no order threshold, so the saved program must not keep one.
+      minOrderCents: rewardType === "loyalty_points" ? null : draft.minOrderCents,
     });
   return (
     <div className="min-w-0 space-y-4">
@@ -480,9 +1131,21 @@ export function IncentiveForm(props: {
             { value: "percentage_off", label: "Percent off" },
             { value: "fixed_amount_off", label: "Amount off" },
             { value: "free_shipping", label: "Free shipping" },
+            { value: "loyalty_points", label: "Loyalty points" },
           ]}
           onChange={changeType}
         />
+        {draft.rewardType === "loyalty_points" ? (
+          <NumberField
+            label="Points"
+            hint="1 to 1,000,000. Every reviewer gets the same points, whatever the rating. Needs a loyalty connector under Settings, then Integrations."
+            value={draft.rewardValue}
+            min={1}
+            max={MAX_LOYALTY_POINTS}
+            error={errors.rewardValue}
+            onChange={(value) => set("rewardValue", value)}
+          />
+        ) : null}
         {draft.rewardType === "percentage_off" ? (
           <NumberField
             label="Percent off"
@@ -531,21 +1194,25 @@ export function IncentiveForm(props: {
             </Field>
           </>
         ) : null}
-        <Field
-          label="Minimum order"
-          hint="Optional. Leave empty for no minimum."
-          error={errors.minOrderCents ?? null}
-        >
-          {(id) => (
-            <input
-              id={id}
-              inputMode="decimal"
-              className={`${inputClass} tabular-nums`}
-              defaultValue={centsToDollars(draft.minOrderCents)}
-              onChange={(event) => set("minOrderCents", dollarsToCents(event.currentTarget.value))}
-            />
-          )}
-        </Field>
+        {draft.rewardType === "loyalty_points" ? null : (
+          <Field
+            label="Minimum order"
+            hint="Optional. Leave empty for no minimum."
+            error={errors.minOrderCents ?? null}
+          >
+            {(id) => (
+              <input
+                id={id}
+                inputMode="decimal"
+                className={`${inputClass} tabular-nums`}
+                defaultValue={centsToDollars(draft.minOrderCents)}
+                onChange={(event) =>
+                  set("minOrderCents", dollarsToCents(event.currentTarget.value))
+                }
+              />
+            )}
+          </Field>
+        )}
         <Field
           label="Coupon prefix"
           hint="Codes start with this, for example THANKS."
@@ -727,14 +1394,197 @@ function IncentivesTab() {
   );
 }
 
-export function CollectView(): ReactNode {
+export const QR_HELPER_COPY = "Print this on packaging or in store. It opens your review page.";
+
+type QrKind = "store" | "product";
+
+const QR_KINDS = [
+  { id: "store", label: "Store" },
+  { id: "product", label: "Product" },
+] as const satisfies readonly { readonly id: QrKind; readonly label: string }[];
+
+/** A data URL for an `<img>`: the SVG never enters the page's DOM, so it cannot run script. */
+export function svgDataUrl(svg: string): string {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(svg)) binary += String.fromCharCode(byte);
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
+}
+
+function downloadSvg(code: AdminQrCode): void {
+  const url = URL.createObjectURL(new Blob([code.svg], { type: "image/svg+xml" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = code.filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+export function qrError(error: unknown): string {
+  if (error instanceof ReviewsAdminApiError) {
+    if (error.status === 409)
+      return "Add your storefront URL or shop domain in Settings first, so the code has a page to open.";
+    if (error.status === 400) return "Check the product ID and page path, then try again.";
+    if (error.status === 422)
+      return "That product ID and page path are too long for a printable code.";
+  }
+  const copy = describeError(error);
+  return `${copy.title}. ${copy.description}`;
+}
+
+function QrTab() {
+  const { client } = useStudio();
+  const [kind, setKind] = useState<QrKind>("store");
+  const [productId, setProductId] = useState("");
+  const [code, setCode] = useState<AdminQrCode | null>(null);
+  const [pagePath, setPagePath] = useState("");
+  const generate = useReadAction(
+    (subject: { readonly kind: QrKind; readonly productId: string; readonly path: string }) =>
+      subject.kind === "store"
+        ? client.getStoreQrCode()
+        : client.getProductQrCode(subject.productId, subject.path || undefined),
+    { onSuccess: setCode },
+  );
+  const id = productId.trim();
+  const idError = kind === "product" && id !== "" && !isSafeKey(id);
+  const path = pagePath.trim();
+  const pathError = kind === "product" && path !== "" && !isStorefrontPath(path);
+  const choose = (next: QrKind) => {
+    setKind(next);
+    setCode(null);
+  };
   return (
-    <Page>
+    <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+      <SectionCard
+        title="QR codes"
+        description="A printable code shoppers scan to share an honest review of your store or a product."
+      >
+        <Segmented label="What the code is for" options={QR_KINDS} value={kind} onChange={choose} />
+        {kind === "product" ? (
+          <Field
+            label="Product ID or SKU"
+            hint="The ID your store uses for the product."
+            error={idError ? "Use up to 128 letters, numbers and _ : . / - only." : null}
+          >
+            {(inputId) => (
+              <input
+                id={inputId}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={128}
+                className={`${inputClass} font-mono`}
+                value={productId}
+                onChange={(event) => {
+                  setProductId(event.currentTarget.value);
+                  setCode(null);
+                }}
+              />
+            )}
+          </Field>
+        ) : null}
+        {kind === "product" ? (
+          <Field
+            label="Product page path"
+            hint="Optional. The product's page on your store, so a scan opens it at the reviews. Without it, a scan opens your home page."
+            error={
+              pathError
+                ? `Start with /, use up to ${STOREFRONT_PATH_MAX} characters, and leave out //, \\, ?, # and spaces.`
+                : null
+            }
+          >
+            {(inputId) => (
+              <input
+                id={inputId}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={STOREFRONT_PATH_MAX}
+                placeholder="/products/your-product"
+                className={`${inputClass} font-mono`}
+                value={pagePath}
+                onChange={(event) => {
+                  setPagePath(event.currentTarget.value);
+                  setCode(null);
+                }}
+              />
+            )}
+          </Field>
+        ) : null}
+        <p className="text-sm text-ds-muted">{QR_HELPER_COPY}</p>
+        <div>
+          <Button
+            variant="ink"
+            size="md"
+            disabled={
+              generate.pending || (kind === "product" && (id === "" || idError || pathError))
+            }
+            onClick={() => {
+              setCode(null);
+              void generate.run({ kind, productId: id, path });
+            }}
+          >
+            {generate.pending ? "Generating…" : "Generate code"}
+          </Button>
+        </div>
+        {generate.error && !code ? (
+          <p
+            role="alert"
+            className="min-w-0 rounded-ds-md border border-ds-danger bg-ds-card p-3 text-sm text-ds-foreground"
+          >
+            {qrError(generate.error)}
+          </p>
+        ) : null}
+      </SectionCard>
+      <SectionCard
+        title="Preview"
+        description="The code links through Archway Reviews, so printed codes keep working if your store's address changes."
+      >
+        {code ? (
+          <div className="min-w-0 space-y-4">
+            <img
+              data-qr-preview=""
+              src={svgDataUrl(code.svg)}
+              alt={kind === "store" ? "QR code for your store" : `QR code for product ${id}`}
+              className="mx-auto block size-56 rounded-ds-sm border border-ds-line bg-white"
+            />
+            <CopyField label="Link in the code" value={code.targetUrl} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Button variant="secondary" size="md" onClick={() => downloadSvg(code)}>
+                Download SVG
+              </Button>
+              <Mono>{code.filename}</Mono>
+            </div>
+          </div>
+        ) : (
+          <Empty
+            title="No code yet"
+            description="Choose the store or a product, then generate a code."
+          />
+        )}
+      </SectionCard>
+    </div>
+  );
+}
+
+export function CollectView(): ReactNode {
+  const { location } = useStudio();
+  // The email editor sits beside a 600px preview, so that tab uses the full width.
+  return (
+    <Page wide={activeTab(location) === "email"}>
       <PageHeader
-        title="Requests"
-        description="Send review requests after delivery and manage thank-you coupons."
+        title="Collect"
+        description="Send review requests after delivery by email or text, manage thank-you coupons, print QR codes, and ask custom questions."
       />
-      <RouteTabs panels={{ requests: <RequestsTab />, incentives: <IncentivesTab /> }} />
+      <RouteTabs
+        panels={{
+          requests: <RequestsTab />,
+          email: <EmailTab />,
+          sms: <SmsTab />,
+          incentives: <IncentivesTab />,
+          qr: <QrTab />,
+          questions: <CustomQuestionsPanel />,
+        }}
+      />
     </Page>
   );
 }

@@ -105,7 +105,13 @@ export interface SummaryOutput {
   readonly modelId: string;
 }
 
-function aiText(
+/** What a provider returns. `topics` is unchecked model output, parsed by `parseModelTopics`. */
+export interface SummaryModelOutput extends SummaryOutput {
+  readonly topics?: unknown;
+}
+
+/** Model text shown to shoppers: trimmed, bounded, with no markup, links or phone numbers. */
+export function aiText(
   raw: unknown,
   min: number,
   max: number,

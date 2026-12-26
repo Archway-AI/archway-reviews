@@ -7,6 +7,18 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
+import { SMS_PROVIDERS, type SmsRequestSettings } from "../../../src/domain/sms-settings.ts";
+import {
+  FLOATING_TAB_POSITIONS,
+  WIDGET_COLOR_SCHEMES,
+  WIDGET_FONT_FAMILIES,
+  WIDGET_LAYOUTS,
+  WIDGET_MAX_RADIUS_PX,
+  WIDGET_STAR_STYLES,
+  type WidgetThemeConfig,
+} from "../../../src/domain/widget-theme.ts";
+import { type Locale, SUPPORTED_LOCALES } from "../../../src/domain/locales.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -63,6 +75,20 @@ import {
   SUBSCRIPTION_STATUSES,
   SYNDICATION_CHANNELS,
 } from "../../../src/domain/billing.ts";
+import {
+  FLOW_ACTION_HANDLES,
+  FLOW_ACTION_RUN_STATUSES,
+  HELPDESK_TRIGGERS,
+  INTEGRATION_ACTIONS,
+  INTEGRATION_DELIVERY_STATUSES,
+  INTEGRATION_KINDS,
+  LOYALTY_PROVIDERS,
+  type FlowActionHandle,
+  type IntegrationAction,
+  type IntegrationDeliveryStatus,
+  type IntegrationKind,
+  type IntegrationSettingsByKind,
+} from "./integrations.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import {
   ANALYTICS_RANGES,
@@ -70,6 +96,13 @@ import {
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
+import {
+  CAMPAIGN_STATUSES,
+  RECIPIENT_STATUSES,
+  type CampaignAction,
+} from "../../../src/domain/sampling.ts";
+import type { CampaignView } from "../../../src/service/sampling.ts";
+import type { RecipientView } from "../../../src/store/sampling.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
@@ -77,7 +110,11 @@ import {
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
-import { isDisplayEvidence, REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import {
+  isDisplayEvidence,
+  REJECTION_REASONS,
+  type RejectionReason,
+} from "../../../src/domain/reasons.ts";
 import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../../src/domain/screening.ts";
 import { sameId } from "../../../src/domain/uuid.ts";
 import { parseStrictIsoTimestamp } from "../../../src/domain/strict-iso-timestamp.ts";
@@ -88,12 +125,14 @@ import {
   isCheckoutCroConfig,
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
+import type { BulkDecideResult } from "../../../src/service/bulk-moderation.ts";
 import type {
   ImportHistoryEntry,
   ImportPart,
   ImportPicturesReport,
   ImportReport,
 } from "../../../src/service/importers.ts";
+import type { ReplyRecord } from "../../../src/service/replies.ts";
 import type {
   ReviewsConfigApplyReceipt,
   ReviewsConfigExportResult,
@@ -106,6 +145,7 @@ import type {
   ReviewAffiliation,
 } from "../../../src/service/review-core.ts";
 import type {
+  SyndicationAnalytics,
   SyndicationDeliveryStatus,
   SyndicationDeliveryView,
   SyndicationDispatchReport,
@@ -118,6 +158,7 @@ import type {
   DecidedReviewPage,
   DecidedReviewReplyPage,
 } from "../../../src/store/decided-reviews.ts";
+import type { AdminAnswer } from "../../../src/store/qa-and-ai.ts";
 import type { OutboundWebhookDelivery } from "../../../src/store/webhooks-and-billing.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
@@ -145,6 +186,41 @@ export interface ReviewsAdminClientConfig {
 export interface RequestHealthSnapshot {
   readonly byState: Readonly<Record<string, number>>;
   readonly byExitReason: Readonly<Record<string, number>>;
+}
+
+export type RequestEmailStep = "first" | "reminder";
+
+export interface RequestEmailPreviewInput {
+  /** Absent keeps the saved template; null previews the defaults. */
+  readonly emailTemplate?: EmailTemplateConfig | null;
+  readonly step?: RequestEmailStep;
+}
+
+export interface RequestEmailPreview {
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+}
+
+export interface RequestEmailTestSendInput extends RequestEmailPreviewInput {
+  readonly to: string;
+}
+
+export interface RequestEmailTestSendResult {
+  readonly sent: boolean;
+  readonly status: string;
+  readonly provider: string;
+  readonly subject: string;
+  /** Why the provider refused the message, when it says. */
+  readonly suppressReason?: string;
+}
+
+/** A printable review QR code. `svg` is a standalone SVG document; never inject it as HTML. */
+export interface AdminQrCode {
+  /** The public short link the code encodes; it redirects to the storefront's review block. */
+  readonly targetUrl: string;
+  readonly svg: string;
+  readonly filename: string;
 }
 
 export interface ReplyResult {
@@ -180,6 +256,10 @@ export interface AdminQaQuestion {
   readonly state: "pending" | "published" | "hidden";
   readonly submittedAt: Date;
   readonly publishedAt: Date | null;
+  /** Listed questions only, oldest first and at most 5. Absent from older servers and from moderate. */
+  readonly answers?: readonly AdminQaListedAnswer[];
+  /** Every answer the question has, including ones `answers` leaves out. */
+  readonly answerCount?: number;
 }
 
 export interface AdminQaAnswer {
@@ -189,6 +269,35 @@ export interface AdminQaAnswer {
   readonly body: string;
   readonly createdAt: Date;
 }
+
+export type AdminQaListedAnswer = AdminAnswer;
+
+/** A review reply after an edit, as `PATCH /v1/admin/reviews/:reviewId/replies/:replyId` returns it. */
+export type AdminReply = ReplyRecord;
+
+export interface AdminBulkDecideItem {
+  readonly reviewId: string;
+  /** The pending revision the moderator saw. A newer one fails that item with `stale_revision`. */
+  readonly expectedRevision: number;
+}
+
+/** Bulk reject cites a flag per review; without `evidence` the server picks the matching one. */
+export type AdminBulkDecideInput =
+  | {
+      readonly action: "publish";
+      readonly commandId: string;
+      readonly items: readonly AdminBulkDecideItem[];
+    }
+  | {
+      readonly action: "reject";
+      readonly reason: RejectionReason;
+      readonly commandId: string;
+      readonly items: readonly (AdminBulkDecideItem & {
+        readonly evidence?: { readonly kind: "flag"; readonly flagId: string };
+      })[];
+    };
+
+export type AdminBulkDecideResult = BulkDecideResult;
 
 export type AdminReviewAttribute = ReviewAttribute;
 
@@ -210,9 +319,36 @@ export interface AdminAiReplyDraft {
   readonly requiresHumanApproval: true;
 }
 
+export interface AdminReviewTranslation {
+  readonly revision: number;
+  readonly isTranslated: true;
+  readonly translatedFrom: string;
+  readonly translatedTo: string;
+  readonly title: string | null;
+  readonly body: string;
+  readonly provider: string;
+  readonly createdAt: Date;
+}
+
+/** A moderator's translation request: a stored or fresh translation, or the review already is in that language. */
+export type AdminTranslateReviewResult =
+  | {
+      readonly reviewId: string;
+      readonly targetLang: Locale;
+      readonly status: "translated";
+      readonly cached: boolean;
+      readonly translation: AdminReviewTranslation;
+    }
+  | {
+      readonly reviewId: string;
+      readonly targetLang: Locale;
+      readonly status: "same_language";
+      readonly sourceLang: string;
+    };
+
 export interface AdminIncentiveProgramInput {
   readonly enabled: boolean;
-  readonly rewardType: "percentage_off" | "fixed_amount_off" | "free_shipping";
+  readonly rewardType: "percentage_off" | "fixed_amount_off" | "free_shipping" | "loyalty_points";
   readonly rewardValue: number;
   readonly currencyCode: string | null;
   readonly minOrderCents: number | null;
@@ -244,6 +380,28 @@ export interface AdminIncentiveIssuance {
   readonly erasedAt: Date | null;
 }
 
+/** A sampling campaign with its funnel metrics. The average rating is display-only. */
+export type AdminSamplingCampaign = CampaignView;
+/** A roster row. It never carries an address. */
+export type AdminSamplingRecipient = RecipientView;
+export interface AdminSamplingCampaignInput {
+  readonly name: string;
+  readonly productIds: readonly string[];
+  readonly disclosureText?: string;
+  readonly inviteDelayDays?: number;
+}
+export interface AdminSamplingRecipientInput {
+  readonly email: string;
+  readonly productId: string;
+  readonly orderReference?: string;
+  readonly shipmentReference?: string;
+}
+export interface AdminSamplingEnrollResult {
+  readonly enrolled: number;
+  readonly duplicates: number;
+  readonly duplicatesInBatch: number;
+}
+
 export interface AdminOutboundWebhookEndpoint {
   readonly id: string;
   readonly url: string;
@@ -253,8 +411,135 @@ export interface AdminOutboundWebhookEndpoint {
   readonly updatedAt: Date;
 }
 
+export type CustomQuestionKind =
+  "scale_1_5" | "single_choice" | "multi_choice" | "profile_attribute";
+
+interface CustomQuestionCommon {
+  readonly attributeKey: string;
+  readonly label: string;
+  readonly helpText: string | null;
+  readonly required: boolean;
+  readonly enabled: boolean;
+  readonly sortOrder: number;
+  readonly scope: "store" | "products";
+  /** Empty when `scope` is "store". */
+  readonly productIds: readonly string[];
+}
+
+interface CustomQuestionRecord {
+  readonly id: string;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
+export type CustomQuestion = CustomQuestionCommon &
+  CustomQuestionRecord &
+  (
+    | {
+        readonly kind: "scale_1_5";
+        readonly lowLabel: string;
+        readonly midLabel: string;
+        readonly highLabel: string;
+      }
+    | { readonly kind: "single_choice"; readonly options: readonly string[] }
+    | {
+        readonly kind: "multi_choice";
+        readonly options: readonly string[];
+        readonly maxSelections: number;
+      }
+    | {
+        readonly kind: "profile_attribute";
+        readonly options: readonly string[];
+        readonly displayOnReviewCard: boolean;
+      }
+  );
+
+/** The create body. Fields the API defaults are optional; any unknown field is refused. */
+export type CustomQuestionInput = Pick<CustomQuestionCommon, "attributeKey" | "label"> &
+  Partial<Omit<CustomQuestionCommon, "attributeKey" | "label">> &
+  (
+    | {
+        readonly kind: "scale_1_5";
+        readonly lowLabel: string;
+        readonly midLabel: string;
+        readonly highLabel: string;
+      }
+    | { readonly kind: "single_choice"; readonly options: readonly string[] }
+    | {
+        readonly kind: "multi_choice";
+        readonly options: readonly string[];
+        readonly maxSelections?: number;
+      }
+    | {
+        readonly kind: "profile_attribute";
+        readonly options: readonly string[];
+        readonly displayOnReviewCard?: boolean;
+      }
+  );
+
+/** Any subset of the mutable fields. `kind`, `attributeKey` and `id` never change after create. */
+export interface CustomQuestionPatch extends Partial<Omit<CustomQuestionCommon, "attributeKey">> {
+  readonly lowLabel?: string;
+  readonly midLabel?: string;
+  readonly highLabel?: string;
+  readonly options?: readonly string[];
+  readonly maxSelections?: number;
+  readonly displayOnReviewCard?: boolean;
+}
+
+/** What a connector holds. The credential itself never comes back, only whether one is saved. */
+export type AdminIntegrationConnector = {
+  readonly [K in IntegrationKind]: {
+    readonly id: string;
+    readonly kind: K;
+    readonly enabled: boolean;
+    readonly settings: IntegrationSettingsByKind[K];
+    readonly credentialSet: boolean;
+    readonly credentialSecretRef: string | null;
+    readonly updatedAt: Date;
+  };
+}[IntegrationKind];
+
+export interface AdminSaveIntegrationInput {
+  readonly enabled: boolean;
+  readonly settings: IntegrationSettingsByKind[IntegrationKind];
+  /** Omitted keeps the saved credential, null clears it, a string replaces it. */
+  readonly credential?: string | null;
+}
+
+export interface AdminIntegrationTestResult {
+  readonly ok: boolean;
+  readonly statusCode: number | null;
+  readonly error: string | null;
+  readonly shadow: boolean;
+}
+
+export interface AdminIntegrationDelivery {
+  readonly id: string;
+  readonly connectorKind: IntegrationKind;
+  readonly action: IntegrationAction;
+  readonly eventId: string;
+  readonly status: IntegrationDeliveryStatus;
+  readonly attempts: number;
+  readonly lastStatusCode: number | null;
+  readonly lastError: string | null;
+  readonly reviewId: string | null;
+  readonly questionId: string | null;
+  readonly createdAt: Date;
+  readonly deliveredAt: Date | null;
+}
+
+export interface AdminFlowActionRun {
+  readonly actionRunId: string;
+  readonly handle: FlowActionHandle;
+  readonly status: (typeof FLOW_ACTION_RUN_STATUSES)[number];
+  readonly result: Readonly<Record<string, unknown>>;
+  readonly createdAt: Date;
+}
+
 export interface AdminBillingSubscription {
-  readonly planTier: "starter" | "growth" | "scale" | "enterprise";
+  readonly planTier: "free" | "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
   readonly status: "trial" | "pending" | "active" | "past_due" | "cancelled" | "frozen";
   readonly externalSubscriptionId: string | null;
@@ -310,6 +595,7 @@ export type AdminSyndicationTarget = SyndicationTargetView;
 export type AdminSyndicationDelivery = SyndicationDeliveryView;
 export type AdminSyndicationDispatchReport = SyndicationDispatchReport;
 export type AdminGsrEligibility = GoogleSellerRatingsEligibility;
+export type AdminSyndicationAnalytics = SyndicationAnalytics;
 export type AdminShopAppIngestSummary = ShopAppIngestSummary;
 export type AdminConfigValidation = ReviewsConfigValidationResult;
 export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
@@ -349,6 +635,41 @@ export interface AdminIntegrityWindow {
   readonly to?: string;
 }
 
+/**
+ * `GET /v1/admin/attribution/summary`: review-influenced revenue over the last `days` days. An order is
+ * influenced when the shopper used the reviews widget for a product they then bought within
+ * `attributionWindowDays`; revenue counts only those products' line items. Rates are `null`
+ * until there is a denominator. Without a single `currencyCode`, read the per-currency list.
+ */
+export interface AdminAttributionSummary {
+  readonly days: number;
+  /** Inclusive UTC dates, `YYYY-MM-DD`. */
+  readonly from: string;
+  readonly to: string;
+  readonly widgetViews: number;
+  readonly viewingSessions: number;
+  readonly interactingSessions: number;
+  readonly interactions: {
+    readonly filterUses: number;
+    readonly mediaOpens: number;
+    readonly qaViews: number;
+    readonly reviewClicks: number;
+  };
+  readonly interactionRate: number | null;
+  readonly influencedOrders: number;
+  /** Orders where the shopper only viewed reviews. Never counted as influenced. */
+  readonly viewOnlyOrders: number;
+  readonly influencedRevenueCents: number | null;
+  readonly currencyCode: string | null;
+  readonly influencedRevenueByCurrency: readonly {
+    readonly currencyCode: string;
+    readonly cents: number;
+  }[];
+  readonly influencedConversionRate: number | null;
+  readonly attributionWindowDays: 7;
+  readonly method: "interaction_within_7_days_engaged_line_items";
+}
+
 export interface AdminProductGroupMembersInput {
   readonly members: readonly ProductGroupMemberInput[];
   readonly preserveExistingRoles?: boolean;
@@ -369,6 +690,16 @@ export interface AdminSyndicationTargetInput {
   readonly partnerAccountId?: string | null;
   /** Omit to keep the stored credential; `null` clears it. It is never returned. */
   readonly credential?: string | null;
+  /**
+   * `sftp_direct` only (and required then, except the port): the pinned destination. There is no
+   * `endpointUrl` for it, and `credential` is the OpenSSH or PEM private key text.
+   */
+  readonly sftpHost?: string;
+  readonly sftpPort?: number;
+  readonly sftpUsername?: string;
+  readonly sftpRemotePath?: string;
+  readonly sftpHostKeySha256?: string;
+  readonly sftpHostPublicKey?: string;
   readonly enabled?: boolean;
   /** ISO `updatedAt` of the target being edited; a concurrent change answers 409 `stale_revision`. */
   readonly expectedUpdatedAt?: string;
@@ -516,6 +847,8 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
   }): Promise<AdminSyndicationDispatchReport>;
   getGsrEligibility(): Promise<AdminGsrEligibility>;
+  /** Partner delivery health and feed pull counts over the last `days` days (1..365, default 30). */
+  getSyndicationAnalytics(days?: number): Promise<AdminSyndicationAnalytics>;
   syncShopApp(input: { readonly productId: string }): Promise<AdminShopAppSyncResult>;
   ingestShopApp(input: {
     readonly reviews: readonly unknown[];
@@ -537,6 +870,8 @@ export interface ReviewsAdminClient {
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
   ): Promise<AdminDecisionRecord>;
+  /** Up to 50 reviews in one call. Resolves 200 with per-review results even when some fail. */
+  bulkDecide(input: AdminBulkDecideInput): Promise<AdminBulkDecideResult>;
   moderateReviewMedia(
     reviewId: string,
     mediaId: string,
@@ -558,6 +893,12 @@ export interface ReviewsAdminClient {
       readonly leadOverride?: boolean;
     },
   ): Promise<ReplyResult>;
+  /** Emailed replies answer 409 `command_conflict` with `detail.reason` "reply_emailed_immutable". */
+  editReply(
+    reviewId: string,
+    replyId: string,
+    input: { readonly body: string; readonly leadOverride?: boolean },
+  ): Promise<AdminReply>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -574,6 +915,11 @@ export interface ReviewsAdminClient {
       readonly leadOverride?: boolean;
     },
   ): Promise<AdminQaAnswer>;
+  /** `body` edits merchant answers only; buyer answers can only be hidden or published. */
+  updateQaAnswer(
+    answerId: string,
+    patch: { readonly body?: string; readonly state?: "published" | "hidden" },
+  ): Promise<AdminQaListedAnswer>;
   setReviewAttributes(
     reviewId: string,
     attributes: readonly AdminReviewAttribute[],
@@ -583,12 +929,34 @@ export interface ReviewsAdminClient {
     options?: { readonly force?: boolean },
   ): Promise<AdminAiSummary>;
   draftAiReply(reviewId: string): Promise<AdminAiReplyDraft>;
+  /** 404 when no AI provider is set up, 402 off-plan, 429 `detail.retryAfterSec`, 502 `ai_unavailable`. */
+  translateReview(reviewId: string, targetLang: Locale): Promise<AdminTranslateReviewResult>;
   getIncentiveProgram(): Promise<AdminIncentiveProgram>;
   updateIncentiveProgram(program: AdminIncentiveProgramInput): Promise<AdminIncentiveProgram>;
   listIncentiveIssuances(options?: {
     readonly limit?: number;
     readonly offset?: number;
   }): Promise<readonly AdminIncentiveIssuance[]>;
+  listSamplingCampaigns(): Promise<readonly AdminSamplingCampaign[]>;
+  getSamplingCampaign(campaignId: string): Promise<AdminSamplingCampaign>;
+  createSamplingCampaign(input: AdminSamplingCampaignInput): Promise<AdminSamplingCampaign>;
+  transitionSamplingCampaign(
+    campaignId: string,
+    action: CampaignAction,
+  ): Promise<AdminSamplingCampaign>;
+  listSamplingRecipients(
+    campaignId: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<readonly AdminSamplingRecipient[]>;
+  enrollSamplingRecipients(
+    campaignId: string,
+    recipients: readonly AdminSamplingRecipientInput[],
+  ): Promise<AdminSamplingEnrollResult>;
+  markSamplingShipped(
+    campaignId: string,
+    input: { readonly recipientIds: readonly string[]; readonly shipmentReference?: string },
+  ): Promise<{ readonly shipped: number; readonly skipped: number }>;
+  optOutSamplingRecipient(campaignId: string, recipientId: string): Promise<void>;
   listOutboundWebhooks(): Promise<readonly AdminOutboundWebhookEndpoint[]>;
   createOutboundWebhook(input: {
     readonly url: string;
@@ -597,6 +965,25 @@ export interface ReviewsAdminClient {
   }): Promise<{ readonly endpoint: AdminOutboundWebhookEndpoint; readonly signingSecret: string }>;
   /** Resolves `null` when a proxy answers 204 No Content. */
   deleteOutboundWebhook(endpointId: string): Promise<{ readonly deleted: true } | null>;
+  listCustomQuestions(): Promise<readonly CustomQuestion[]>;
+  createCustomQuestion(input: CustomQuestionInput): Promise<CustomQuestion>;
+  updateCustomQuestion(questionId: string, patch: CustomQuestionPatch): Promise<CustomQuestion>;
+  deleteCustomQuestion(
+    questionId: string,
+  ): Promise<{ readonly deleted: true; readonly id: string }>;
+  listIntegrations(): Promise<readonly AdminIntegrationConnector[]>;
+  saveIntegration(
+    kind: IntegrationKind,
+    input: AdminSaveIntegrationInput,
+  ): Promise<AdminIntegrationConnector>;
+  /** Resolves `null` when a proxy answers 204 No Content. */
+  deleteIntegration(kind: IntegrationKind): Promise<{ readonly deleted: true } | null>;
+  testIntegration(kind: IntegrationKind): Promise<AdminIntegrationTestResult>;
+  listIntegrationDeliveries(options?: {
+    readonly kind?: IntegrationKind;
+    readonly limit?: number;
+  }): Promise<readonly AdminIntegrationDelivery[]>;
+  listFlowActionRuns(options?: { readonly limit?: number }): Promise<readonly AdminFlowActionRun[]>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
     readonly planTier: AdminBillingSubscription["planTier"];
@@ -609,9 +996,22 @@ export interface ReviewsAdminClient {
     readonly subscription: AdminBillingSubscription;
   }>;
   getRequestHealth(): Promise<RequestHealthSnapshot>;
+  previewRequestEmail(input: RequestEmailPreviewInput): Promise<RequestEmailPreview>;
+  /** 403 unless the caller is a lead or moderator, 429 when rate limited, 400 for a bad address or draft. */
+  sendTestRequestEmail(input: RequestEmailTestSendInput): Promise<RequestEmailTestSendResult>;
+  /** 409 `storefront_not_configured` when the profile has no storefront URL or shop domain. */
+  getStoreQrCode(): Promise<AdminQrCode>;
+  /**
+   * `path` is the storefront product page a scan lands on, such as `/products/mug`. 400 for an ID
+   * with characters a product ID cannot have or a path `isStorefrontPath` refuses; 409 as for the
+   * store code.
+   */
+  getProductQrCode(productId: string, path?: string): Promise<AdminQrCode>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
   getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
+  /** `days` defaults to the backend's own window when omitted. */
+  getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
@@ -709,6 +1109,11 @@ const listOf =
   (key: string, item: Shape): Shape =>
   (value) =>
     isRecord(value) && arrayOf(item)(value[key]);
+const isQrCode = shape<AdminQrCode>({
+  targetUrl: isId,
+  svg: (value) => isString(value) && value.startsWith("<svg "),
+  filename: (value) => isString(value) && /^[A-Za-z0-9_-]+\.svg$/.test(value),
+});
 type Result<K extends keyof ReviewsAdminClient> = NonNullable<
   Awaited<ReturnType<ReviewsAdminClient[K]>>
 >;
@@ -820,6 +1225,7 @@ const isRewardType = memberOf<RewardType>({
   percentage_off: true,
   fixed_amount_off: true,
   free_shipping: true,
+  loyalty_points: true,
 });
 type Flag = AdminDecidedReview["flags"][number];
 const isRejectionReason = nullable(oneOf(...REJECTION_REASONS));
@@ -1026,6 +1432,31 @@ const isReply = shape<ReplyResult>({
   shownOnSite: isBoolean,
   emailed: isBoolean,
 });
+const isEditedReply = shape<AdminReply>({
+  id: isId,
+  reviewId: isId,
+  shownOnSite: isBoolean,
+  emailed: isBoolean,
+  body: isString,
+  authorId: isString,
+  postedAt: isDate,
+  editedAt: nullable(isDate),
+});
+const isBulkResult = shape<AdminBulkDecideResult>({
+  succeeded: arrayOf(
+    shape<AdminBulkDecideResult["succeeded"][number]>({
+      reviewId: isId,
+      decision: isDecisionRecord,
+    }),
+  ),
+  failed: arrayOf(
+    shape<AdminBulkDecideResult["failed"][number]>({
+      reviewId: isId,
+      code: isString,
+      message: isString,
+    }),
+  ),
+});
 const isIssuanceBase = {
   id: isId,
   tenantId: isId,
@@ -1071,6 +1502,9 @@ const isIssueResult = anyOf(
       program_disabled: true,
       media_required: true,
       erased: true,
+      loyalty_connector_missing: true,
+      free_product_review: true,
+      tenant_inactive: true,
     }),
   }),
 );
@@ -1087,6 +1521,47 @@ const isIncentiveProgram = shape<AdminIncentiveProgram>({
   tenantId: isId,
   updatedAt: isDate,
 });
+const isSamplingCampaign = shape<AdminSamplingCampaign>({
+  id: isId,
+  name: isId,
+  productIds: isIdArray,
+  disclosureText: isId,
+  inviteDelayDays: intIn(0, 60),
+  status: oneOf(...CAMPAIGN_STATUSES),
+  createdAt: isDate,
+  updatedAt: isDate,
+  activatedAt: nullable(isDate),
+  completedAt: nullable(isDate),
+  cancelledAt: nullable(isDate),
+  metrics: shape<AdminSamplingCampaign["metrics"]>({
+    enrolled: isCount,
+    shipped: isCount,
+    invited: isCount,
+    submitted: isCount,
+    optedOut: isCount,
+    completionRate: nullable(isNumber),
+    averageRating: nullable(isNumber),
+    averageRatingUse: oneOf("display_only"),
+  }),
+});
+const isSamplingRecipient = shape<AdminSamplingRecipient>({
+  id: isId,
+  campaignId: isId,
+  productId: isId,
+  orderReference: isNullableString,
+  shipmentReference: isNullableString,
+  status: oneOf(...RECIPIENT_STATUSES),
+  enrolledAt: isDate,
+  shippedAt: nullable(isDate),
+  inviteDueAt: nullable(isDate),
+  invitedAt: nullable(isDate),
+  submittedAt: nullable(isDate),
+  optedOutAt: nullable(isDate),
+  reviewId: nullable(isId),
+  inviteAttempts: isCount,
+  lastInviteError: isNullableString,
+  emailScrubbed: isBoolean,
+});
 const isWebhookTopic = memberOf<OutboundWebhookTopic>({
   "review.submitted": true,
   "review.published": true,
@@ -1099,6 +1574,7 @@ const isWebhookTopic = memberOf<OutboundWebhookTopic>({
   "moderation.sla_breached": true,
   "moderation.flagged_day_3": true,
   "moderation.flagged_day_10": true,
+  "moderation.abuse_reported": true,
 });
 const isWebhookDelivery = shape<AdminOutboundWebhookDelivery>({
   id: isId,
@@ -1124,6 +1600,102 @@ const isWebhookEndpoint = shape<AdminOutboundWebhookEndpoint>({
   enabled: isBoolean,
   createdAt: isDate,
   updatedAt: isDate,
+});
+const isOptionList = arrayOf(isString);
+const isCustomQuestion = (() => {
+  const common = {
+    id: isId,
+    attributeKey: isId,
+    label: isString,
+    helpText: isNullableString,
+    required: isBoolean,
+    enabled: isBoolean,
+    sortOrder: intIn(0, 10_000),
+    scope: oneOf("store", "products"),
+    productIds: isIdArray,
+    createdAt: isDate,
+    updatedAt: isDate,
+  } as const;
+  const kind = (name: CustomQuestionKind): Shape => oneOf(name);
+  return anyOf(
+    shape<Extract<CustomQuestion, { kind: "scale_1_5" }>>({
+      ...common,
+      kind: kind("scale_1_5"),
+      lowLabel: isString,
+      midLabel: isString,
+      highLabel: isString,
+    }),
+    shape<Extract<CustomQuestion, { kind: "single_choice" }>>({
+      ...common,
+      kind: kind("single_choice"),
+      options: isOptionList,
+    }),
+    shape<Extract<CustomQuestion, { kind: "multi_choice" }>>({
+      ...common,
+      kind: kind("multi_choice"),
+      options: isOptionList,
+      maxSelections: intIn(1, 5),
+    }),
+    shape<Extract<CustomQuestion, { kind: "profile_attribute" }>>({
+      ...common,
+      kind: kind("profile_attribute"),
+      options: isOptionList,
+      displayOnReviewCard: isBoolean,
+    }),
+  );
+})();
+const isIntegrationKind = oneOf(...INTEGRATION_KINDS);
+const isHelpdeskTrigger = oneOf(...HELPDESK_TRIGGERS);
+const INTEGRATION_SETTINGS_SHAPES: Readonly<Record<IntegrationKind, Shape>> = {
+  klaviyo: shape<IntegrationSettingsByKind["klaviyo"]>({ syncProfileAttributes: isBoolean }),
+  archway_helpdesk: shape<IntegrationSettingsByKind["archway_helpdesk"]>({
+    triggerOn: isHelpdeskTrigger,
+    endpointUrl: isString,
+  }),
+  gorgias: shape<IntegrationSettingsByKind["gorgias"]>({
+    triggerOn: isHelpdeskTrigger,
+    account: isString,
+    apiUserEmail: isString,
+  }),
+  zendesk: shape<IntegrationSettingsByKind["zendesk"]>({
+    triggerOn: isHelpdeskTrigger,
+    subdomain: isString,
+    apiUserEmail: isString,
+  }),
+  loyalty: shape<IntegrationSettingsByKind["loyalty"]>({
+    provider: oneOf(...LOYALTY_PROVIDERS),
+    endpointUrl: isString,
+  }),
+};
+const isIntegrationConnector: Shape = (value) =>
+  hasFields(value, {
+    id: isId,
+    kind: isIntegrationKind,
+    enabled: isBoolean,
+    credentialSet: isBoolean,
+    credentialSecretRef: isNullableString,
+    updatedAt: isDate,
+  }) && INTEGRATION_SETTINGS_SHAPES[value.kind as IntegrationKind](value.settings);
+const isIntegrationDelivery = shape<AdminIntegrationDelivery>({
+  id: isId,
+  connectorKind: isIntegrationKind,
+  action: oneOf(...INTEGRATION_ACTIONS),
+  eventId: isString,
+  status: oneOf(...INTEGRATION_DELIVERY_STATUSES),
+  attempts: isCount,
+  lastStatusCode: nullable(isCount),
+  lastError: isNullableString,
+  reviewId: nullable(isId),
+  questionId: nullable(isId),
+  createdAt: isDate,
+  deliveredAt: nullable(isDate),
+});
+const isFlowActionRun = shape<AdminFlowActionRun>({
+  actionRunId: isId,
+  handle: oneOf(...FLOW_ACTION_HANDLES),
+  status: oneOf(...FLOW_ACTION_RUN_STATUSES),
+  result: isRecord,
+  createdAt: isDate,
 });
 const isSubscription = shape<AdminBillingSubscription>({
   planTier: oneOf(...PLAN_TIERS),
@@ -1202,16 +1774,69 @@ const isSyndicationTarget = shape<AdminSyndicationTarget>({
     https_push: true,
     signed_put: true,
     sftp_manifest: true,
+    sftp_direct: true,
   }),
   endpointUrl: isString,
   partnerAccountId: isNullableString,
   authHeaderName: isString,
   hasCredential: isBoolean,
+  sftp: nullable(
+    shape<NonNullable<AdminSyndicationTarget["sftp"]>>({
+      host: isId,
+      port: intIn(1, 65535),
+      username: isId,
+      remotePath: isString,
+      hostKeySha256: isId,
+    }),
+  ),
   enabled: isBoolean,
   createdAt: isDate,
   updatedAt: isDate,
 });
 const isTargetEnvelope = shape<{ readonly target: unknown }>({ target: isSyndicationTarget });
+const isSyndicationAnalytics = shape<AdminSyndicationAnalytics>({
+  windowDays: intIn(1, 365),
+  generatedAt: isDate,
+  partners: arrayOf(
+    shape<AdminSyndicationAnalytics["partners"][number]>({
+      targetId: isId,
+      partner: memberOf<RetailSyndicationPartner>({
+        walmart: true,
+        target: true,
+        bazaarvoice: true,
+        powerreviews: true,
+        google_seller_ratings: true,
+        shop_app: true,
+      }),
+      channel: isSyndicationChannelValue,
+      transport: memberOf<SyndicationTransport>({
+        https_push: true,
+        signed_put: true,
+        sftp_manifest: true,
+        sftp_direct: true,
+      }),
+      enabled: isBoolean,
+      deliveries: shape<AdminSyndicationAnalytics["partners"][number]["deliveries"]>({
+        delivered: isCount,
+        failed: isCount,
+        deadLetter: isCount,
+        pending: isCount,
+      }),
+      successRate: nullable(isNumber),
+      reviewsSyndicated: nullable(isCount),
+      removalBatchesDelivered: isCount,
+      lastSuccessfulSyncAt: nullable(isDate),
+    }),
+  ),
+  feeds: arrayOf(
+    shape<AdminSyndicationAnalytics["feeds"][number]>({
+      channel: isSyndicationChannelValue,
+      pullCount: isCount,
+      reviewsLastPull: nullable(isCount),
+      lastPulledAt: nullable(isDate),
+    }),
+  ),
+});
 const isSyndicationDelivery = shape<AdminSyndicationDelivery>({
   id: isId,
   targetId: isId,
@@ -1244,9 +1869,14 @@ const isConfigSection = memberOf<ReviewsConfigResourceSection>({
   product_review_groups: true,
   outbound_webhooks: true,
   retail_syndication_targets: true,
+  ecosystem_integrations: true,
 });
 const isSha256Hex: Shape = (value) => isString(value) && SHA256_HEX_PATTERN.test(value);
-const isRedactedConfigSection = oneOf("outbound_webhooks", "retail_syndication_targets");
+const isRedactedConfigSection = oneOf(
+  "outbound_webhooks",
+  "retail_syndication_targets",
+  "ecosystem_integrations",
+);
 const isConfigResources: Shape = (value) =>
   isRecord(value) && Object.keys(value).every((key) => isConfigSection(key));
 const isConfigDocument = shape<ReviewsConfigDocumentV1>({
@@ -1369,6 +1999,35 @@ const isLiftReport = shape<ExperimentLiftReport>({
     }),
   ),
 });
+const isDay: Shape = (value) => isString(value) && /^\d{4}-\d{2}-\d{2}$/.test(value);
+const isAttributionSummary = shape<AdminAttributionSummary>({
+  days: isVersion,
+  from: isDay,
+  to: isDay,
+  widgetViews: isCount,
+  viewingSessions: isCount,
+  interactingSessions: isCount,
+  interactions: shape<AdminAttributionSummary["interactions"]>({
+    filterUses: isCount,
+    mediaOpens: isCount,
+    qaViews: isCount,
+    reviewClicks: isCount,
+  }),
+  interactionRate: nullableNumber,
+  influencedOrders: isCount,
+  viewOnlyOrders: isCount,
+  influencedRevenueCents: nullable(isCount),
+  currencyCode: nullable(isId),
+  influencedRevenueByCurrency: arrayOf(
+    shape<AdminAttributionSummary["influencedRevenueByCurrency"][number]>({
+      currencyCode: isId,
+      cents: isCount,
+    }),
+  ),
+  influencedConversionRate: nullableNumber,
+  attributionWindowDays: oneOf(7),
+  method: oneOf("interaction_within_7_days_engaged_line_items"),
+});
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
 const isImportCounts = shape<ImportReport["counts"]>({
   total: isCount,
@@ -1426,6 +2085,19 @@ const isImportHistoryEntry = shape<ImportHistoryEntry>({
   startedAt: isDate,
   finishedAt: nullable(isDate),
 });
+const isAnswerAuthorKind = memberOf<AdminQaAnswer["authorKind"]>({
+  merchant: true,
+  verified_buyer: true,
+});
+const isListedAnswer = shape<AdminQaListedAnswer>({
+  id: isId,
+  questionId: isId,
+  authorKind: isAnswerAuthorKind,
+  authorDisplayName: isNullableString,
+  body: isString,
+  state: memberOf<AdminQaListedAnswer["state"]>({ published: true, hidden: true, erased: true }),
+  createdAt: isDate,
+});
 const isQuestion = shape<AdminQaQuestion>({
   id: isId,
   productId: isId,
@@ -1434,7 +2106,17 @@ const isQuestion = shape<AdminQaQuestion>({
   state: memberOf<AdminQaQuestion["state"]>({ pending: true, published: true, hidden: true }),
   submittedAt: isDate,
   publishedAt: nullable(isDate),
+  answers: optional(arrayOf(isListedAnswer)),
+  answerCount: optional(isCount),
 });
+/** Answers and their total come together, belong to the question, and never exceed the total. */
+function isListedQuestion(value: unknown): boolean {
+  if (!isQuestion(value)) return false;
+  const { id, answers, answerCount } = value as AdminQaQuestion;
+  if (answers === undefined || answerCount === undefined)
+    return answers === undefined && answerCount === undefined;
+  return answerCount >= answers.length && answers.every((answer) => sameId(answer.questionId, id));
+}
 const isAttribute = shape<AdminReviewAttribute>({
   attributeKey: isId,
   attributeLabel: isString,
@@ -1497,6 +2179,30 @@ const isProfile = shape<ReviewsProfileV1>({
     senderDomain: isNullableString,
     postalAddress: isNullableString,
     senderAdapter: isSenderAdapter,
+    emailTemplate: optional(
+      shape<EmailTemplateConfig>({
+        subjectTemplate: isString,
+        reminderSubjectTemplate: isString,
+        heading: isString,
+        introBody: isString,
+        ctaLabel: isString,
+        logoUrl: isNullableString,
+        accentColor: isString,
+        showProductThumbnails: isBoolean,
+        showQuickStarLinks: isBoolean,
+      }),
+    ),
+    sms: optional(
+      shape<SmsRequestSettings>({
+        enabled: isBoolean,
+        provider: oneOf(...SMS_PROVIDERS),
+        senderNumber: isNullableString,
+        quietHoursStart: isString,
+        quietHoursEnd: isString,
+        timeZone: isString,
+        messageTemplate: isString,
+      }),
+    ),
   }),
   widgets: shape<ReviewsProfileV1["widgets"]>({
     defaultSort: oneOf("most_recent" satisfies ReviewsProfileV1["widgets"]["defaultSort"]),
@@ -1508,6 +2214,26 @@ const isProfile = shape<ReviewsProfileV1>({
       false satisfies ReviewsProfileV1["widgets"]["richSnippetsStoreReviewsJsonLd"],
     ),
     metafieldSyncEnabled: isBoolean,
+    theme: optional(
+      shape<WidgetThemeConfig>({
+        accentColor: isString,
+        starColor: isString,
+        starStyle: oneOf(...WIDGET_STAR_STYLES),
+        layout: oneOf(...WIDGET_LAYOUTS),
+        colorScheme: oneOf(...WIDGET_COLOR_SCHEMES),
+        fontFamily: oneOf(...WIDGET_FONT_FAMILIES),
+        borderRadiusPx: intIn(0, WIDGET_MAX_RADIUS_PX),
+        showHistogram: isBoolean,
+        showAiSummary: isBoolean,
+        showAttributes: isBoolean,
+        showQa: isBoolean,
+        showMediaStrip: isBoolean,
+        floatingTabEnabled: isBoolean,
+        floatingTabPosition: oneOf(...FLOATING_TAB_POSITIONS),
+      }),
+    ),
+    autoTranslate: optional(isBoolean),
+    defaultLocale: optional(oneOf(...SUPPORTED_LOCALES)),
   }),
   checkoutCro: isCheckoutCroConfig,
 });
@@ -1522,6 +2248,27 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
     );
   }
   return value;
+}
+
+/** Rejects a bulk result that reports a review the request did not send, or a mismatched decision. */
+function sameBulkReviews(
+  items: readonly AdminBulkDecideItem[],
+  result: AdminBulkDecideResult,
+): AdminBulkDecideResult {
+  const sent = (reviewId: string) => items.some((item) => sameId(item.reviewId, reviewId));
+  const reported = [
+    ...result.succeeded.map(({ reviewId, decision }) => [reviewId, decision.reviewId]),
+    ...result.failed.map(({ reviewId }) => [reviewId, reviewId]),
+  ];
+  if (
+    reported.some(([reviewId = "", decided = ""]) => !sent(reviewId) || !sameId(decided, reviewId))
+  )
+    throw new ReviewsAdminApiError(
+      200,
+      "invalid_response",
+      "The API reported a review that was not in the request.",
+    );
+  return result;
 }
 
 function query(
@@ -1544,7 +2291,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
    * accepted only with `allowNoContent`, and then resolves `null`.
    */
   async function call<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     valid: Shape,
     body?: unknown,
@@ -1826,6 +2573,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           issues: isStringArray,
         }),
       ),
+    getSyndicationAnalytics: (days) =>
+      call("GET", `/v1/admin/syndication/analytics${query({ days })}`, isSyndicationAnalytics),
     syncShopApp: (input) =>
       call(
         "POST",
@@ -1959,6 +2708,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       ),
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, isDecisionRecord, input),
+    bulkDecide: async (input) =>
+      sameBulkReviews(
+        input.items,
+        await call<AdminBulkDecideResult>(
+          "POST",
+          "/v1/admin/moderation/bulk-decide",
+          isBulkResult,
+          input,
+        ),
+      ),
     moderateReviewMedia: (reviewId, mediaId, action) =>
       call(
         "POST",
@@ -2003,8 +2762,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     },
     postReply: (reviewId, input) =>
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, isReply, input),
+    editReply: async (reviewId, replyId, input) =>
+      sameReview(
+        reviewId,
+        await call<AdminReply>(
+          "PATCH",
+          `/v1/admin/reviews/${seg(reviewId)}/replies/${seg(replyId)}`,
+          (value) => isEditedReply(value) && sameId((value as AdminReply).id, replyId),
+          input,
+        ),
+        (reply) => [reply.reviewId],
+      ),
     listQaQueue: (options) =>
-      call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isQuestion)),
+      call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),
     moderateQuestion: (questionId, state) =>
       call("POST", `/v1/admin/qa/questions/${seg(questionId)}/moderate`, isQuestion, { state }),
     answerQuestion: (questionId, input) =>
@@ -2013,15 +2783,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/qa/questions/${seg(questionId)}/answers`,
         shape<AdminQaAnswer>({
           id: isId,
-          authorKind: memberOf<AdminQaAnswer["authorKind"]>({
-            merchant: true,
-            verified_buyer: true,
-          }),
+          authorKind: isAnswerAuthorKind,
           authorDisplayName: isNullableString,
           body: isString,
           createdAt: isDate,
         }),
         input,
+      ),
+    updateQaAnswer: (answerId, patch) =>
+      call(
+        "PATCH",
+        `/v1/admin/qa/answers/${seg(answerId)}`,
+        (value) => isListedAnswer(value) && sameId((value as AdminQaListedAnswer).id, answerId),
+        patch,
       ),
     setReviewAttributes: (reviewId, attributes) =>
       call("PUT", `/v1/admin/reviews/${seg(reviewId)}/attributes`, arrayOf(isAttribute), {
@@ -2060,6 +2834,36 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           requiresHumanApproval: oneOf(true),
         }),
       ),
+    translateReview: (reviewId, targetLang) =>
+      call(
+        "POST",
+        `/v1/admin/ai/reviews/${seg(reviewId)}/translate`,
+        anyOf(
+          shape<Extract<AdminTranslateReviewResult, { status: "translated" }>>({
+            reviewId: isId,
+            targetLang: oneOf(...SUPPORTED_LOCALES),
+            status: oneOf("translated"),
+            cached: isBoolean,
+            translation: shape<AdminReviewTranslation>({
+              revision: isCount,
+              isTranslated: oneOf(true),
+              translatedFrom: isId,
+              translatedTo: isId,
+              title: isNullableString,
+              body: isString,
+              provider: isString,
+              createdAt: isDate,
+            }),
+          }),
+          shape<Extract<AdminTranslateReviewResult, { status: "same_language" }>>({
+            reviewId: isId,
+            targetLang: oneOf(...SUPPORTED_LOCALES),
+            status: oneOf("same_language"),
+            sourceLang: isId,
+          }),
+        ),
+        { targetLang },
+      ),
     getIncentiveProgram: () => call("GET", "/v1/admin/incentives/program", isIncentiveProgram),
     updateIncentiveProgram: (program) =>
       call("PUT", "/v1/admin/incentives/program", isIncentiveProgram, program),
@@ -2070,6 +2874,57 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         listOf("issuances", isListedIssuance),
       );
       return res.issuances;
+    },
+    async listSamplingCampaigns() {
+      const res = await call<{ readonly campaigns: readonly AdminSamplingCampaign[] }>(
+        "GET",
+        "/v1/admin/sampling/campaigns",
+        listOf("campaigns", isSamplingCampaign),
+      );
+      return res.campaigns;
+    },
+    getSamplingCampaign: (campaignId) =>
+      call("GET", `/v1/admin/sampling/campaigns/${seg(campaignId)}`, isSamplingCampaign),
+    createSamplingCampaign: (input) =>
+      call("POST", "/v1/admin/sampling/campaigns", isSamplingCampaign, input),
+    transitionSamplingCampaign: (campaignId, action) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/${seg(action)}`,
+        isSamplingCampaign,
+      ),
+    async listSamplingRecipients(campaignId, options) {
+      const res = await call<{ readonly recipients: readonly AdminSamplingRecipient[] }>(
+        "GET",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients${query(options)}`,
+        listOf("recipients", isSamplingRecipient),
+      );
+      return res.recipients;
+    },
+    enrollSamplingRecipients: (campaignId, recipients) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients`,
+        shape<AdminSamplingEnrollResult>({
+          enrolled: isCount,
+          duplicates: isCount,
+          duplicatesInBatch: isCount,
+        }),
+        { recipients },
+      ),
+    markSamplingShipped: (campaignId, input) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/ship`,
+        shape<Result<"markSamplingShipped">>({ shipped: isCount, skipped: isCount }),
+        input,
+      ),
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      await call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/${seg(recipientId)}/opt-out`,
+        shape<{ readonly ok: true }>({ ok: oneOf(true) }),
+      );
     },
     async listOutboundWebhooks() {
       const res = await call<{ readonly endpoints: readonly AdminOutboundWebhookEndpoint[] }>(
@@ -2097,6 +2952,76 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         undefined,
         { allowNoContent: true },
       ),
+    async listCustomQuestions() {
+      const res = await call<{ readonly questions: readonly CustomQuestion[] }>(
+        "GET",
+        "/v1/admin/custom-questions",
+        listOf("questions", isCustomQuestion),
+      );
+      return res.questions;
+    },
+    createCustomQuestion: (input) =>
+      call("POST", "/v1/admin/custom-questions", isCustomQuestion, input),
+    updateCustomQuestion: (questionId, patch) =>
+      call("PATCH", `/v1/admin/custom-questions/${seg(questionId)}`, isCustomQuestion, patch),
+    deleteCustomQuestion: (questionId) =>
+      call(
+        "DELETE",
+        `/v1/admin/custom-questions/${seg(questionId)}`,
+        shape<Result<"deleteCustomQuestion">>({ deleted: oneOf(true), id: isId }),
+      ),
+    async listIntegrations() {
+      const res = await call<{ readonly connectors: readonly AdminIntegrationConnector[] }>(
+        "GET",
+        "/v1/admin/integrations",
+        listOf("connectors", isIntegrationConnector),
+      );
+      return res.connectors;
+    },
+    async saveIntegration(kind, input) {
+      const res = await call<{ readonly connector: AdminIntegrationConnector }>(
+        "PUT",
+        `/v1/admin/integrations/${seg(kind)}`,
+        shape<{ readonly connector: unknown }>({ connector: isIntegrationConnector }),
+        input,
+      );
+      return res.connector;
+    },
+    deleteIntegration: (kind) =>
+      call(
+        "DELETE",
+        `/v1/admin/integrations/${seg(kind)}`,
+        shape<Result<"deleteIntegration">>({ deleted: oneOf(true) }),
+        undefined,
+        { allowNoContent: true },
+      ),
+    testIntegration: (kind) =>
+      call(
+        "POST",
+        `/v1/admin/integrations/${seg(kind)}/test`,
+        shape<AdminIntegrationTestResult>({
+          ok: isBoolean,
+          statusCode: nullable(isCount),
+          error: isNullableString,
+          shadow: isBoolean,
+        }),
+      ),
+    async listIntegrationDeliveries(options = {}) {
+      const res = await call<{ readonly deliveries: readonly AdminIntegrationDelivery[] }>(
+        "GET",
+        `/v1/admin/integrations/deliveries${query({ kind: options.kind, limit: options.limit })}`,
+        listOf("deliveries", isIntegrationDelivery),
+      );
+      return res.deliveries;
+    },
+    async listFlowActionRuns(options = {}) {
+      const res = await call<{ readonly runs: readonly AdminFlowActionRun[] }>(
+        "GET",
+        `/v1/admin/integrations/flow-action-runs${query({ limit: options.limit })}`,
+        listOf("runs", isFlowActionRun),
+      );
+      return res.runs;
+    },
     getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription", isBillingSnapshot),
     createBillingSubscription: (input) =>
       call(
@@ -2117,6 +3042,29 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           byExitReason: recordOf(isCount),
         }),
       ),
+    previewRequestEmail: (input) =>
+      call(
+        "POST",
+        "/v1/admin/requests/email-preview",
+        shape<RequestEmailPreview>({ subject: isString, html: isString, text: isString }),
+        input,
+      ),
+    sendTestRequestEmail: (input) =>
+      call(
+        "POST",
+        "/v1/admin/requests/test-send",
+        shape<RequestEmailTestSendResult>({
+          sent: isBoolean,
+          status: isString,
+          provider: isString,
+          subject: isString,
+          suppressReason: optional(isString),
+        }),
+        input,
+      ),
+    getStoreQrCode: () => call("GET", "/v1/admin/qr/store", isQrCode),
+    getProductQrCode: (productId, path) =>
+      call("GET", `/v1/admin/qr/products/${seg(productId)}${query({ path })}`, isQrCode),
     async listExperiments() {
       const res = await call<{ readonly experiments: readonly CheckoutCroExperimentConfig[] }>(
         "GET",
@@ -2133,6 +3081,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         "POST",
         "/v1/admin/experiments/rollup",
         shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
+      ),
+    getAttributionSummary: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/attribution/summary${query({ days: options.days })}`,
+        isAttributionSummary,
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     copyImportPictures: (input) =>

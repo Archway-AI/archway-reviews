@@ -1,3 +1,4 @@
+import { detectLanguage } from "../domain/locales.ts";
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import {
@@ -442,6 +443,7 @@ export function createCanonicalImportService(
         authorDisplayName: string | null;
         authorEmailHmac: string | null;
         authorEmailKeyId: string | null;
+        readonly language: string | null;
         readonly source: "import_okendo";
         verificationStatus: "verified_buyer" | "unverified";
         verificationMethod: "order_match" | "none";
@@ -584,6 +586,10 @@ export function createCanonicalImportService(
               authorDisplayName: item.authorDisplayName,
               authorEmailHmac: hashedEmail?.hmac ?? null,
               authorEmailKeyId: hashedEmail?.keyId ?? null,
+              language:
+                item.content === null
+                  ? null
+                  : detectLanguage(`${item.content.title ?? ""}\n${item.content.body}`),
               source: item.reviewSource,
               verificationStatus: item.verifiedBuyer ? "verified_buyer" : "unverified",
               verificationMethod: item.verifiedBuyer ? "order_match" : "none",
@@ -1013,7 +1019,7 @@ export function createCanonicalImportService(
              select
                u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
                u.author_display_name, u.author_email_hmac, u.author_email_key_id, null, null,
-               null, u.source::review_source, 'unsolicited'::collection_method,
+               u.language, u.source::review_source, 'unsolicited'::collection_method,
                u.verification_status::verification_status, u.verification_method::verification_method,
                u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                u.state::publication_state, u.current_revision, u.published_revision,
@@ -1029,26 +1035,27 @@ export function createCanonicalImportService(
                $8::text[],
                $9::text[],
                $10::text[],
-               $11::timestamptz[],
-               $12::text[],
-               $13::int[],
+               $11::text[],
+               $12::timestamptz[],
+               $13::text[],
                $14::int[],
-               $15::smallint[],
-               $16::timestamptz[],
+               $15::int[],
+               $16::smallint[],
                $17::timestamptz[],
                $18::timestamptz[],
-               $19::text[],
-               $20::timestamptz[],
+               $19::timestamptz[],
+               $20::text[],
                $21::timestamptz[],
                $22::timestamptz[],
                $23::timestamptz[],
-               $24::text[]
+               $24::timestamptz[],
+               $25::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
-               author_email_key_id, source, verification_status, verification_method, verified_at,
-               state, current_revision, published_revision, published_rating, submitted_at,
-               edited_at, published_at, import_key, created_at, updated_at, source_updated_at,
-               source_deleted_at, held_back_as
+               author_email_key_id, language, source, verification_status, verification_method,
+               verified_at, state, current_revision, published_revision, published_rating,
+               submitted_at, edited_at, published_at, import_key, created_at, updated_at,
+               source_updated_at, source_deleted_at, held_back_as
              )`,
             [
               tenantId,
@@ -1058,6 +1065,7 @@ export function createCanonicalImportService(
               rows.map((r) => r.authorDisplayName),
               rows.map((r) => r.authorEmailHmac),
               rows.map((r) => r.authorEmailKeyId),
+              rows.map((r) => r.language),
               rows.map((r) => r.source),
               rows.map((r) => r.verificationStatus),
               rows.map((r) => r.verificationMethod),

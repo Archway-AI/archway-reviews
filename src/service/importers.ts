@@ -1,3 +1,4 @@
+import { detectLanguage } from "../domain/locales.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import type pg from "pg";
@@ -27,6 +28,7 @@ import {
   parseYotpoCsv,
   productMatchKeys,
   type CsvRecordNormalizer,
+  withRecordLanguage,
   type ImportRowChunkStream,
   type ImportSource,
   type NormalizedImportRow,
@@ -730,7 +732,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
              select
                u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
                u.author_display_name, u.author_email_hmac, u.author_email_key_id, u.order_id, null,
-               null, u.source::review_source, 'unsolicited'::collection_method,
+               u.language, u.source::review_source, 'unsolicited'::collection_method,
                u.verification_status::verification_status, u.verification_method::verification_method,
                u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                u.state::publication_state, 1, u.published_revision, u.published_rating,
@@ -754,12 +756,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $17::timestamptz[],
                $18::text[],
                $19::text[],
-               $20::text[]
+               $20::text[],
+               $21::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
                state, published_revision, published_rating, submitted_at, published_at, import_key,
-               order_id, held_back_as
+               order_id, language, held_back_as
              )`,
             [
               tenantId,
@@ -781,6 +784,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.publishedAt),
               newPlans.map((p) => p.prep.importKey),
               newPlans.map((p) => p.prep.row.orderId ?? null),
+              newPlans.map(
+                (p) =>
+                  p.prep.row.language ??
+                  detectLanguage(`${p.prep.row.title ?? ""}\n${p.prep.row.body}`),
+              ),
               newPlans.map((p) => heldBackAs(p.prep.row.sourceStatus)),
             ],
           );
@@ -1285,7 +1293,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       const { normalize } = format;
       async function* normalized(): AsyncGenerator<NormalizedImportRow> {
         for await (const { record } of streamCsvRecords(input.chunks)) {
-          const row = normalize(record);
+          const row = withRecordLanguage(normalize(record), record);
           if (row) yield row;
         }
       }

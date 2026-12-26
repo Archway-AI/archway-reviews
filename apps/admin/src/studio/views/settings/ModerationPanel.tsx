@@ -316,13 +316,13 @@ export function IntegrityReportView(props: { readonly report: AdminIntegrityRepo
   if (report.countsRedacted)
     return (
       <p className="text-sm text-ds-muted">
-        Not enough decided reviews in this period to compare groups. Pick a longer period or check
+        Not enough moderated reviews in this period to compare groups. Pick a longer period or check
         back later.
       </p>
     );
   const rows = [
     {
-      label: "Reviews decided",
+      label: "Reviews moderated",
       low: String(report.low.decided),
       high: String(report.high.decided),
     },
@@ -349,7 +349,7 @@ export function IntegrityReportView(props: { readonly report: AdminIntegrityRepo
           <thead>
             <tr className="text-xs text-ds-muted">
               <th scope="col" className="py-1 pr-3 font-medium">
-                Decided reviews
+                Moderated reviews
               </th>
               <th scope="col" className="py-1 pr-3 font-medium">
                 1 to 3 stars

@@ -6,6 +6,7 @@ import type {
   ProductGroupShare,
   SharedProductReviewItem,
 } from "../domain/product-groups.ts";
+import { incentiveDisclosureLabel } from "../domain/incentive-disclosure.ts";
 import { rollupFromCounts } from "../domain/product-groups.ts";
 import type { Db } from "./db.ts";
 
@@ -282,7 +283,13 @@ export async function querySharedProductReviews(
   options: { readonly limit?: number; readonly offset?: number } = {},
 ): Promise<{ reviews: readonly SharedProductReviewItem[]; groupIds: readonly string[] }> {
   const { rows } = await db.query<
-    ({ id: null } | SharedProductReviewItem) & { groupIds: string[] }
+    (
+      | { id: null }
+      | (Omit<SharedProductReviewItem, "incentiveDisclosed" | "incentiveDisclosure"> & {
+          incentiveDisclosed: boolean;
+          incentive: { readonly kind?: unknown; readonly disclosed?: unknown } | null;
+        })
+    ) & { groupIds: string[] }
   >("select * from public.fetch_shared_product_reviews($1, $2, $3, $4)", [
     tenantId,
     productId,
@@ -290,9 +297,12 @@ export async function querySharedProductReviews(
     options.offset ?? 0,
   ]);
   return {
-    reviews: rows.flatMap(({ groupIds: _groupIds, ...review }) =>
-      review.id === null ? [] : [review],
-    ),
+    reviews: rows.flatMap(({ groupIds: _groupIds, ...row }): SharedProductReviewItem[] => {
+      if (row.id === null) return [];
+      const { incentive, incentiveDisclosed: _stored, ...review } = row;
+      const incentiveDisclosure = incentiveDisclosureLabel(incentive);
+      return [{ ...review, incentiveDisclosed: incentiveDisclosure !== null, incentiveDisclosure }];
+    }),
     groupIds: rows[0]?.groupIds ?? [],
   };
 }

@@ -1,0 +1,158 @@
+import { describe, expect, it } from "vitest";
+import {
+  createReviewsAdminClient,
+  ReviewsAdminApiError,
+  type AdminIntegrationConnector,
+} from "../src/client.ts";
+
+const ISO = "2026-03-04T05:06:07.000Z";
+const CONNECTOR = {
+  id: "c1",
+  kind: "gorgias",
+  enabled: true,
+  settings: { triggerOn: "low_rating_published", account: "acme", apiUserEmail: "a@acme.com" },
+  credentialSet: true,
+  credentialSecretRef: null,
+  updatedAt: ISO,
+};
+const DELIVERY = {
+  id: "d1",
+  connectorKind: "klaviyo",
+  action: "klaviyo.event",
+  eventId: "review.published:r1",
+  status: "dead_letter",
+  attempts: 6,
+  lastStatusCode: 500,
+  lastError: "boom",
+  reviewId: "r1",
+  questionId: null,
+  createdAt: ISO,
+  deliveredAt: null,
+};
+const RUN = {
+  actionRunId: "run-1",
+  handle: "refresh-ai-summary",
+  status: "accepted",
+  result: {},
+  createdAt: ISO,
+};
+
+function harness(status: number, body: unknown) {
+  const calls: { method: string; url: string; body: unknown }[] = [];
+  const client = createReviewsAdminClient({
+    baseUrl: "https://api.example.test",
+    fetchImpl: async (input, init) => {
+      calls.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+      });
+      return new Response(body === null ? null : JSON.stringify(body), { status });
+    },
+  });
+  return { client, calls };
+}
+
+function bad(label: string, run: () => Promise<unknown>) {
+  it(`rejects ${label}`, async () => {
+    await expect(run()).rejects.toBeInstanceOf(ReviewsAdminApiError);
+  });
+}
+
+describe("W2-C integrations client", () => {
+  it("lists connectors and revives updatedAt", async () => {
+    const { client, calls } = harness(200, { connectors: [CONNECTOR] });
+    const [connector] = await client.listIntegrations();
+    expect(calls[0]).toMatchObject({
+      method: "GET",
+      url: "https://api.example.test/v1/admin/integrations",
+    });
+    expect(connector?.updatedAt).toBeInstanceOf(Date);
+    expect(connector?.credentialSet).toBe(true);
+  });
+
+  it("never exposes a credential on the connector type", () => {
+    const connector = {} as AdminIntegrationConnector;
+    // @ts-expect-error The credential is write-only, so the type has no such field.
+    void connector.credential;
+    expect(Object.keys(CONNECTOR)).not.toContain("credential");
+  });
+
+  it("saves with PUT and sends the credential only when one is given", async () => {
+    const { client, calls } = harness(200, { connector: CONNECTOR });
+    const settings = {
+      triggerOn: "all_published",
+      account: "acme",
+      apiUserEmail: "a@acme.com",
+    } as const;
+    await client.saveIntegration("gorgias", { enabled: true, settings });
+    await client.saveIntegration("gorgias", { enabled: true, settings, credential: "key-1" });
+    await client.saveIntegration("gorgias", { enabled: true, settings, credential: null });
+    expect(calls.map((call) => [call.method, call.url])).toEqual(
+      Array.from({ length: 3 }, () => [
+        "PUT",
+        "https://api.example.test/v1/admin/integrations/gorgias",
+      ]),
+    );
+    expect(calls[0]?.body).toEqual({ enabled: true, settings });
+    expect(calls[1]?.body).toEqual({ enabled: true, settings, credential: "key-1" });
+    expect(calls[2]?.body).toEqual({ enabled: true, settings, credential: null });
+  });
+
+  it("tests, deletes and lists the logs on the contract routes", async () => {
+    const test = harness(200, { ok: false, statusCode: 401, error: "refused", shadow: false });
+    expect(await test.client.testIntegration("klaviyo")).toEqual({
+      ok: false,
+      statusCode: 401,
+      error: "refused",
+      shadow: false,
+    });
+    expect(test.calls[0]).toMatchObject({
+      method: "POST",
+      url: "https://api.example.test/v1/admin/integrations/klaviyo/test",
+    });
+
+    const del = harness(200, { deleted: true, kind: "klaviyo" });
+    expect(await del.client.deleteIntegration("klaviyo")).toMatchObject({ deleted: true });
+    expect(del.calls[0]).toMatchObject({ method: "DELETE" });
+    expect(await harness(204, null).client.deleteIntegration("klaviyo")).toBeNull();
+
+    const log = harness(200, { deliveries: [DELIVERY] });
+    const [delivery] = await log.client.listIntegrationDeliveries({ kind: "klaviyo", limit: 25 });
+    expect(log.calls[0]?.url).toBe(
+      "https://api.example.test/v1/admin/integrations/deliveries?kind=klaviyo&limit=25",
+    );
+    expect(delivery?.createdAt).toBeInstanceOf(Date);
+
+    const runs = harness(200, { runs: [RUN] });
+    expect(await runs.client.listFlowActionRuns({ limit: 10 })).toHaveLength(1);
+    expect(runs.calls[0]?.url).toBe(
+      "https://api.example.test/v1/admin/integrations/flow-action-runs?limit=10",
+    );
+  });
+
+  bad("an unknown connector kind", () =>
+    harness(200, { connectors: [{ ...CONNECTOR, kind: "mailchimp" }] }).client.listIntegrations(),
+  );
+  bad("settings that do not fit the kind", () =>
+    harness(200, {
+      connectors: [{ ...CONNECTOR, settings: { syncProfileAttributes: true } }],
+    }).client.listIntegrations(),
+  );
+  bad("a connector without credentialSet", () =>
+    harness(200, {
+      connectors: [{ ...CONNECTOR, credentialSet: undefined }],
+    }).client.listIntegrations(),
+  );
+  bad("a delivery with an unknown status", () =>
+    harness(200, {
+      deliveries: [{ ...DELIVERY, status: "failed" }],
+    }).client.listIntegrationDeliveries(),
+  );
+  bad("a flow run with an unknown handle", () =>
+    harness(200, { runs: [{ ...RUN, handle: "delete-everything" }] }).client.listFlowActionRuns(),
+  );
+  bad("a test result without shadow", () =>
+    harness(200, { ok: true, statusCode: null, error: null }).client.testIntegration("klaviyo"),
+  );
+});
