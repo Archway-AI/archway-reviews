@@ -14,6 +14,7 @@ import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
 const checkout = process.env.REVIEWS_INBOX_BASELINE;
+const mode = process.env.REVIEWS_INBOX_ARRIVALS;
 const tasks = [
   { name: "first", tenant: 0, offset: 0 },
   { name: "large", tenant: 1, offset: 0 },
@@ -61,17 +62,22 @@ it("keeps small samples out of tail comparisons and counts the slowest reads", (
   });
 });
 
-it.runIf(
-  !!checkout && !process.env.TEST_DATABASE_URL && process.env.REVIEWS_INBOX_ARRIVALS === "1",
-)(
+it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && (mode === "1" || mode === "count"))(
   "compares scheduled arrivals under bounded tenant and pool admission",
   async () => {
     const baseline = cleanRevision(checkout!);
-    assert.equal(baseline, "402ddd3b66b5e27dd889b0a5afa505b0116fe569");
+    const compareCount = mode === "count";
+    assert.equal(
+      baseline,
+      compareCount
+        ? "a68244a4b035ca4f0c3f3591bb019c7ae5df8358"
+        : "402ddd3b66b5e27dd889b0a5afa505b0116fe569",
+    );
     console.info(
       JSON.stringify({
         arrivals: "config",
         baseline,
+        baselineStatements: compareCount ? 3 : 6,
         candidate: cleanRevision(process.cwd()),
         node: process.version,
       }),
@@ -115,7 +121,7 @@ it.runIf(
         return methods[side](timedDb, tenant, { limit: 25, offset: task.offset });
       });
       const end = now();
-      assert.equal(phases.length, side === "baseline" ? 6 : 3);
+      assert.equal(phases.length, side === "baseline" && !compareCount ? 6 : 3);
       assert.equal(page.total, task.tenant === 0 ? 8500 : 34000);
       assert.equal(page.items.length, 25);
       if (!pages.has(task.name)) pages.set(task.name, page);
