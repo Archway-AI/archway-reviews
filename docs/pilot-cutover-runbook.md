@@ -438,10 +438,10 @@ serves traffic. It grants the sequence to `reviews_app` when the role exists, an
 `REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks `usage` on the sequence. A
 previous-release process can still save a summary, but it does not order its saves.
 
-### Rehearse the current candidate through 0057
+### Rehearse the current candidate through 0058
 
 Use an isolated PostgreSQL 18 database with the intended starting ledger. The current checkout
-includes 0047 through 0057 beyond the historical procedure below. Do not mix the migration
+includes 0047 through 0058 beyond the historical procedure below. Do not mix the migration
 runner from one revision with the grants or processes from another.
 
 1. Verify a restorable backup and compare the migration ledger with the checkout. Pause imports,
@@ -451,11 +451,12 @@ runner from one revision with the grants or processes from another.
 2. Follow the [answer inventory and rollback rules](collection-and-queue-upgrade.md#rollout-and-rollback)
    and the [private reply upgrade procedure](yotpo-overlap.md#upgrade-and-recovery). Preserve
    evidence for previously rejected exports and unknown historical permissions.
-3. Use the authorized migration owner to run the existing runner in order through 0057.
+3. Use the authorized migration owner to run the existing runner in order through 0058.
    Apply the matching [application grants](../scripts/grant-app-role.sql) only after the final
    migration. Check the restricted runtime role, including the reply and collection commands
    and private reply permissions. Follow the [checkout upgrade](checkout-measurement.md). Verify readiness and both public read paths before resuming.
 4. Upgrade workers, API, hosted pages and Studio together. On failure keep affected paths paused.
+   Keep [separate approval for later media](later-media.md) active on all moderation writers.
    Earlier readers may disclose protected answers and earlier writers may ignore reply restrictions.
    Keep the ledger and use a compatible forward correction. Reversing [writer ownership](#rollback)
    is a separate operation. A clean local replay alone cannot qualify a populated production upgrade.

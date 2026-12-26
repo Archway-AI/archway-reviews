@@ -986,7 +986,7 @@ async function applyDecision(
       });
   }
 
-  // Neither the automatic rule nor the guarded recovery dialog approves attachments.
+  // Later uploads require a decision by media ID, even on an ordinary publish or revert.
   if (
     guard !== "no_pending_media" &&
     !(actor.kind === "rule" && actor.name === "auto_publish") &&
@@ -996,7 +996,7 @@ async function applyDecision(
   ) {
     await db.query(
       `update review_media set status = 'published'
-       where tenant_id = $1 and review_id = $2 and status = 'pending'`,
+       where tenant_id = $1 and review_id = $2 and status = 'pending' and not requires_media_approval`,
       [review.tenantId, review.id],
     );
   }

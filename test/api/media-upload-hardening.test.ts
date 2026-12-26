@@ -8,6 +8,7 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import { bulkDecide } from "../../src/service/bulk-moderation.ts";
 import { createCollectionService, type CollectionService } from "../../src/service/collection.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
@@ -164,6 +165,61 @@ describe("media upload pipeline hardening", () => {
       return { state, response };
     };
     return { ...fixture, reopen, attach };
+  }
+
+  for (const host of ["shopify", "commerce"] as const) {
+    for (const mode of ["single", "bulk", "recovery"]) {
+      it(`keeps later media pending when a stale ${host} ${mode} decision arrives`, async () => {
+        const { tenantId, reviewId, attach, reopen } = await returningBuyer(
+          `late-${host}-${mode}`,
+          {},
+          host,
+        );
+        const before = await w.core.moderationItem(tenantId, reviewId);
+        expect(before.review.media ?? []).toHaveLength(0);
+        const revision = before.review.pending.n;
+        const binding = await reopen();
+        assert(binding);
+        expect((await attach(binding).response).status).toBe(201);
+        if (mode === "single")
+          await w.core.decide(
+            tenantId,
+            reviewId,
+            { action: "publish", revision },
+            lead,
+            randomUUID(),
+          );
+        else {
+          const result = await bulkDecide(
+            w.core,
+            tenantId,
+            {
+              action: "publish",
+              commandId: randomUUID(),
+              items: [{ reviewId, expectedRevision: revision }],
+              ...(mode === "recovery" ? { requireNoPendingMedia: true } : {}),
+            },
+            lead,
+          );
+          if (mode === "recovery")
+            expect(result.failed).toMatchObject([{ reviewId, code: "pending_media" }]);
+          else expect(result.succeeded).toHaveLength(1);
+        }
+        const after = await w.core.moderationItem(tenantId, reviewId);
+        expect(after.review.media).toMatchObject([{ status: "pending" }]);
+        if (mode !== "recovery") {
+          const mediaId = after.review.media![0]!.id;
+          const approved = await w.core.moderateMedia(
+            tenantId,
+            reviewId,
+            mediaId,
+            { action: "restore" },
+            lead,
+          );
+          expect(approved.status).toBe("published");
+        }
+      });
+    }
   }
 
   it.each(["shopify", "commerce"] as const)(

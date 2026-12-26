@@ -14,7 +14,7 @@ If confirmation is lost, reopen the same valid link and reselect the file. Ident
 
 ## Rollout and proof
 
-No new schema change. Keep [the collection receipt table](../migrations/0051_collection_command.sql), existing grants and all later migrations. Roll the handler, service and runtime together. An older handler cannot accept these files. On rollback preserve attachments, receipts, pending moderation work, incentive jobs and storage recovery records.
+Pause collection and moderation while the migration owner applies [0058](../migrations/0058_later_media_approval.sql). Deploy every review decision writer before reopening uploads. Review-level publication or reversal cannot approve these later attachments. After the text is published, approve or reject individual pending attachments from the queue by media ID. Do not roll back to a moderation writer that ignores the flag. Keep [the collection receipt table](../migrations/0051_collection_command.sql), existing grants and all later migrations. Roll the handler, service and runtime together. An older handler cannot accept these files. On rollback preserve attachments, receipts, pending moderation work, incentive jobs and storage recovery records.
 
 Use disposable PostgreSQL 18 and the repository's Node and pnpm versions. The browser verifier uses a loopback server, the real handler and a synthetic collection service.
 

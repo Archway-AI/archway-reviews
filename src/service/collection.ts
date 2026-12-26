@@ -545,6 +545,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           }
         }
         const inserted = await insertSanitizedMedia(db, {
+          requiresMediaApproval: typeof target !== "string",
           tenantId: claims.tenantId,
           reviewId,
           kind,
