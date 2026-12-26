@@ -1,10 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import {
   createIntegrationDeliveryService,
   INTEGRATION_LEASE_MS,
 } from "../../src/service/integration-delivery.ts";
+import { createDispatchLookup } from "../../src/service/pinned-https.ts";
 import {
   createBillingService,
   createMemoryBillingProvider,
@@ -15,6 +16,37 @@ import { createWorld, lead, MINUTE, type World } from "../support/world.ts";
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(9) }, "k1");
 const address = ["93.184.216.34"];
 const settings = { syncProfileAttributes: false };
+
+it("forgets answers, failures and timeouts before another wave in the same batch", async () => {
+  vi.useFakeTimers();
+  try {
+    const host = "test.example.com";
+    let finishLate: ((ips: readonly string[]) => void) | undefined;
+    const resolver = vi
+      .fn<() => Promise<readonly string[]>>()
+      .mockResolvedValueOnce(address)
+      .mockRejectedValueOnce(new Error("temporary"))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishLate = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(["93.184.216.35"]);
+    const lookup = createDispatchLookup(resolver, 10);
+    expect(await Promise.all([lookup(host), lookup(host)])).toEqual([address, address]);
+    await expect(lookup(host)).rejects.toThrow("temporary");
+    const expired = expect(lookup(host)).rejects.toThrow("timeout");
+    await vi.advanceTimersByTimeAsync(10);
+    await expired;
+    finishLate?.(address);
+    expect(await lookup(host)).toEqual(["93.184.216.35"]);
+    expect(resolver).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 describe("delivery while resolving the destination", () => {
   let w: World;
