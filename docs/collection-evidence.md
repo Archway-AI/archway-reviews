@@ -106,6 +106,33 @@ The local test uses the application role and a single pooled connection. The fir
 
 The read path used nine database client calls in every case. The high variation at p99 needs an isolated, repeated load test before setting any latency target.
 
+## Attributing authenticated email bounces
+
+The Resend and SES webhook handlers first verify the report, resolve the tenant and process sender feedback for every recipient. At `9cda8de`, hard and soft bounces can also stamp `request.bounced_at` for one recipient. The first matched report sets the local observation time. Later reports leave that timestamp alone. A bounce can coexist with a submission or a delivery event. Attribution does not change request state, trigger a send or decide suppression. The sender still owns suppression and telemetry.
+
+The lookup requires an active tenant, exactly one request for the provider message ID in that tenant, a sent invitation with a retained recipient, the original policy version and the corresponding completed send record. It checks the provider, message ID and recipient HMAC against that record. The policy distinguishes direct Resend sends from Campaigns and Klaviyo, which use the same transport label. No new customer data or schema is needed.
+
+An early report without a committed mapping, multiple recipients, ambiguous IDs, an unavailable historical policy, a missing send record or an erased recipient leave the timestamp empty. A verified retry can fill an earlier gap after the mapping commits. There is no automatic replay or historical backfill. Counts cover matched invitations only. Live provider verification remains open.
+
+Reproduce the local application-role run on disposable PostgreSQL 18 with
+
+```sh
+REVIEWS_BOUNCE_BENCH=1 pnpm exec vitest run --maxWorkers=1 --silent=false \
+  test/service/request-bounce.test.ts test/service/w0a-reminders.test.ts \
+  test/service/r5-a-mail-sender-fencing.test.ts test/api/app.test.ts
+```
+
+All 65 tests passed. The fixture uses synthetic provider dispatch, signed bodies, a test tenant resolver and the real webhook handlers. Shopify and Commerce tenants share an email and provider message ID. Tests cover invalid signatures, early and repeated reports, a prior submission, wrong transport and recipient, ambiguous and erased sends, and unchanged suppression and event counts.
+
+Each benchmark row measures 100 sequential duplicates of a recorded hard bounce, alternating between sender feedback alone and the complete handler. One untimed request per row counts PostgreSQL client calls. Timing includes signing, in-process request construction and processing, without provider or HTTP network latency. RSS is the process high-water mark. The additional transaction rechecks tenant, redaction and attribution on retries because sender deduplication can precede request bookkeeping. It adds six database client calls. The shared machine and small samples limit conclusions about tail latency.
+
+| Provider | Handler          | PG client calls | p50 ms | p95 ms | p99 ms | Reports/s | Node CPU ms per 100 | Node peak RSS KiB |
+| -------- | ---------------- | --------------: | -----: | -----: | -----: | --------: | ------------------: | ----------------: |
+| Resend   | Sender only      |               6 |   2.63 |  21.67 |  30.15 |    197.63 |              106.21 |            125024 |
+| Resend   | With attribution |              12 |   5.32 |  26.21 |  59.71 |    101.72 |              178.28 |            125040 |
+| SES      | Sender only      |               6 |   2.26 |  11.23 |  19.09 |    267.15 |               86.71 |            128240 |
+| SES      | With attribution |              12 |   4.96 |  18.79 |  20.86 |    143.33 |              138.61 |            128240 |
+
 ## Request benchmark
 
 The harness measures order creation, delivery trigger and a due-job pass through the in-memory capture adapter, using one application connection. Each size has one untimed query-count sample and 100 timed unique orders. Each iteration checks one captured invitation, the intended recipient, a single sent row and at most seven selected lines. Timings exclude the final assertions. Both host values exercise the shared request service.
