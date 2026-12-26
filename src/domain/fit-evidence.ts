@@ -15,9 +15,20 @@ const product =
 const predicate = /^(?:runs?|fits?|felt|feels?|is|are|was|were) /;
 const degree = /^(?:(?:a bit|a little|quite|slightly|very) (?:too )?|too )/;
 const uncertain =
-  /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|my feet|narrow feet|wide feet|other shoes|used to|said|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
+  /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|other shoes|used to|said|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
 
-function clauseSignal(clause: string): FitSignal | null {
+// Skip postal cues and unexplained digits. A clearly marked shoe size can still be useful.
+function privateDetails(quote: string): boolean {
+  if (
+    /[?#]|\bp\.o\.|\b(?:order|invoice|contact|receipt|tracking|address|postcode|apartment|postal|po box|i live at|deliver to)\b/i.test(
+      quote,
+    )
+  )
+    return true;
+  return /\p{Nd}/u.test(quote) && /\p{Nd}/u.test(quote.replace(/\bsize \d{1,2}(?:\.\d)?\b/gi, ""));
+}
+
+function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
   if (
     /^(?:the )?width (?:is|was|feels?|felt) (?:perfect|just right|normal|standard)\b/.test(clause)
   )
@@ -43,9 +54,14 @@ function clauseSignal(clause: string): FitSignal | null {
   )
     return "narrow";
   if (/^roomy (?:fit|toe[ -]?box)\b/.test(description)) return "wide";
-  if (description !== subjectless) {
-    if (/^narrow\b/.test(description)) return "narrow";
-    if (/^wide\b/.test(description)) return "wide";
+  // A detached adjective after a conjunction may describe a different subject. Require the
+  // product again. A following noun ("wide selection") also changes what the adjective means.
+  if (description !== subjectless && (!continuation || product.test(clause))) {
+    const width =
+      /^(narrow|wide)(?=$|[.!]| (?:at|on|in|for|across|around|through|near|towards?|especially|only)\b)/.exec(
+        description,
+      )?.[1];
+    if (width === "narrow" || width === "wide") return width;
     if (/^(?:the |my )?toe[ -]?box /.test(clause)) {
       if (/^cramped\b/.test(description)) return "narrow";
       if (/^roomy\b/.test(description)) return "wide";
@@ -61,23 +77,18 @@ export function fitExcerpts(body: string) {
   if (!/\b(?:narrow|wide|width|roomy|toes|toe[ -]?box|forefoot|room)\b/i.test(body)) return found;
   // A sentence about a previous pair can look conclusive when detached from its correction.
   if (
-    /\b(?:wrong (?:item|product|pair)|(?:a |the )?(?:other|different) (?:item|product|pair)|i take (?:that|it) back)\b/i.test(
+    /\b(?:wrong (?:item|product|pair|size)|(?:old|previous|other|different) (?:item|product|pair|shoes|boots)|i take (?:that|it) back)\b/i.test(
       body,
     )
   )
     return found;
   for (const sentence of body.split(/(?<=[.!?])\s+/u)) {
     const quote = sentence.trim();
-    if (
-      !quote ||
-      quote.length > 240 ||
-      /[?#]|\b(?:order|invoice|contact|receipt|tracking)\b/i.test(quote) ||
-      uncertain.test(quote)
-    )
-      continue;
+    if (!quote || quote.length > 240 || privateDetails(quote) || uncertain.test(quote)) continue;
     let checked = false;
-    for (const clause of quote.toLowerCase().split(/[,;:]\s*|\b(?:but|and|yet)\s+/)) {
-      const signal = clauseSignal(clause.trim());
+    const clauses = quote.toLowerCase().split(/[,;:]\s*|\b(?:but|and|yet)\s+/);
+    for (const [index, clause] of clauses.entries()) {
+      const signal = clauseSignal(clause.trim(), index > 0);
       if (!signal || found.has(signal)) continue;
       if (!checked && !isSafeAiExcerpt(quote)) break;
       checked = true;

@@ -7,6 +7,20 @@ import {
   fitWindow,
 } from "../../src/domain/fit-evidence.ts";
 import { widthLabels } from "../support/fit-labels.ts";
+import { fitReviewCases } from "../support/fit-review-cases.ts";
+
+it.each(fitReviewCases)("keeps only supported directions in %s", (body, signals) => {
+  const excerpts = fitExcerpts(body);
+  expect([...excerpts.keys()]).toEqual(signals);
+  for (const quote of excerpts.values()) expect(body).toContain(quote);
+});
+
+it.each(["The boots are narrow in size 8.5.", "I ordered size 8 but these shoes are narrow."])(
+  "keeps the shoe size in %s",
+  (text) => {
+    expect([...fitExcerpts(text)]).toEqual([["narrow", text]]);
+  },
+);
 
 it.each(widthLabels)("returns only the labeled fit evidence for %s", (body, signal) => {
   expect([...fitExcerpts(body)]).toEqual(signal ? [[signal, body]] : []);
@@ -19,6 +33,14 @@ it.each([
   "Runs narrow, see [photo](/somewhere).",
   "Runs narrow, see www.example.org.",
   "Runs narrow, tracking 123A.",
+  "Runs narrow, I live at 18 Oak Ave",
+  "Runs narrow, I live at One Oak Avenue.",
+  "Runs narrow in size 9, 12 Poplar Blvd.",
+  "Runs narrow, my address is on file.",
+  "Runs narrow, P.O. Box 17.",
+  "Runs narrow, please deliver to 42 West Lake Road.",
+  "Runs narrow, I moved to 123 Main St.",
+  "Runs narrow, apartment 8B.",
   "Runs narrow, Ava＠example.org.",
   "Runs narrow, " + "x".repeat(228),
 ])("skips a risky or oversized quotation and still cites the next sentence", (risky) => {

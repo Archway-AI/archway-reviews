@@ -12,6 +12,12 @@ import {
   fitWindow,
 } from "../src/domain/fit-evidence.ts";
 import { widthLabels } from "../test/support/fit-labels.ts";
+import { fitReviewCases } from "../test/support/fit-review-cases.ts";
+
+const matchingReviews = fitReviewCases.filter(([body, expected]) => {
+  const found = fitExcerpts(body);
+  return found.size === expected.length && expected.every((signal) => found.has(signal));
+}).length;
 
 let correct = 0;
 let supported = 0;
@@ -52,6 +58,8 @@ console.log(
     supported,
     unsupported,
     missedOpposing,
+    additionalReviewCases: fitReviewCases.length,
+    matchingReviews,
     rowsPerComparison: rows.length,
     comparisons: elapsed.length,
     wallMs,
