@@ -445,7 +445,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
           status: "approved",
           rating: 5,
           title: "First draft",
-          body: "Initial published body.",
+          body: "Me gusta mucho el sabor de este producto.",
           verified_buyer: false,
         }),
         canonicalRecord({
@@ -493,7 +493,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
           status: "approved",
           rating: 4,
           title: "Restored",
-          body: "Restored review content.",
+          body: "I love this tea and the taste is great.",
         }),
         // C. Pre-existing review updated twice: 1st sets new email + edits body, 2nd sends null email + same body.
         canonicalRecord({
@@ -599,6 +599,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         verifiedBuyer: boolean;
         authorEmailHmac: string | null;
         authorEmailKeyId: string | null;
+        language: string | null;
         editedAt: Date | null;
         heldBackAs: string | null;
       }>(
@@ -606,13 +607,13 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
            published_revision as "publishedRevision", published_rating as "publishedRating",
            (app_verification_status = 'verified_buyer') as "verifiedBuyer",
            author_email_hmac as "authorEmailHmac", author_email_key_id as "authorEmailKeyId",
-           edited_at as "editedAt", held_back_as as "heldBackAs"
+           language, edited_at as "editedAt", held_back_as as "heldBackAs"
          from review where tenant_id = $1 order by import_key`,
         [tenantId],
       );
       const byKey = new Map(reviewRows.map((r) => [r.importKey, r]));
 
-      // A. intra-create-upd: rev 2, rating 3, verified true, email preserved, edited_at sticky at 2026-10-02T09:00:00Z.
+      // A. Later updates in this batch preserve the language detected at creation.
       const intra = byKey.get("okendo:intra-create-upd")!;
       expect(intra).toMatchObject({
         state: "published",
@@ -620,6 +621,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         publishedRevision: 2,
         publishedRating: 3,
         verifiedBuyer: false,
+        language: "es",
         heldBackAs: null,
       });
       expect(intra.authorEmailHmac).toBe(emailHmac(keyring, tenantId, "keepme@example.com").hmac);
@@ -641,6 +643,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         currentRevision: 2,
         publishedRevision: 2,
         publishedRating: 4,
+        language: null,
       });
       const sparseRevs = await w.pool.query<{
         n: number;
@@ -655,7 +658,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
       expect(sparseRevs.rows[0]?.erasedAt).toBeInstanceOf(Date);
       expect(sparseRevs.rows[1]).toMatchObject({
         n: 2,
-        body: "Restored review content.",
+        body: "I love this tea and the taste is great.",
         erasedAt: null,
       });
 
@@ -1258,6 +1261,27 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         { experimentId: "exp-2", variantKey: "v_alt2", cartToken: "tok-alt-2" },
         { experimentId: "exp-3", variantKey: "v_alt1_high", cartToken: "tok-alt-1" },
       ]);
+
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenant.id,
+        w.clock.now(),
+      ]);
+      events.length = 0;
+      const inactive = await cro.recordOrderAttribution(tenant.id, {
+        orderId: "ord-prio-after-uninstall",
+        cartToken: "tok-primary",
+        alternateCartTokens: ["tok-alt-1", "tok-alt-2"],
+        totalCents: 6000,
+        currencyCode: "USD",
+        checkoutExperiments: { "exp-1": "hint", "exp-3": "hint" },
+      });
+      expect(inactive).toEqual({ recorded: 0 });
+      expect(events).toEqual([]);
+      const afterUninstall = await w.pool.query(
+        "select 1 from checkout_cro_order_attribution where tenant_id = $1 and order_id = $2",
+        [tenant.id, "ord-prio-after-uninstall"],
+      );
+      expect(afterUninstall.rows).toEqual([]);
     });
   });
 });
