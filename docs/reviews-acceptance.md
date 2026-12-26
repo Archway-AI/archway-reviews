@@ -1,0 +1,46 @@
+# Rehearse recovery, publication and withdrawal
+
+Use a clean checkout with Node 24, pnpm 10.34.7 and local PostgreSQL 18. Use only the generated fixtures and capture adapters. None of these tests authorizes a merchant cutover. Follow the [pilot runbook](pilot-cutover-runbook.md) for writer ownership and approval.
+
+## Recover an interrupted Yotpo overlap
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_SWITCH_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/migration-switch-recovery.test.ts
+```
+
+The [rehearsal](../test/service/migration-switch-recovery.test.ts) skips an externally supplied database because it changes the outbox constraint to inject a write failure. The fixture owner refreshes statistics and measures that cost separately. The import and reconciliation use the restricted application role. Without the scale flag each host uses 101 records. At scale the baseline has 90,000 records. The second file overlaps 5,000 and reaches 100,001 distinct identities.
+
+On 26 December 2026 both fixture hosts preserved 95,000 committed identities and decisions. Retry merged 10,000 rows and created 5,001. The independent checks found 94,118 public reviews, 5,883 held reviews, matching five-star distributions and 376,472 distinct open publication jobs per store. No request, email, SMS or reply command was recorded. A cold verification read was cancelled after 126 seconds on the first Mini attempt. After a separate 233–440 ms statistics refresh, checking the preserved rows took 1.05–1.26 seconds on PostgreSQL 18.7.
+
+The test captures one Shopify rating write, pauses the writer during its next confirmation, resumes seven products manually and pauses again. Commerce has no Shopify writer. The open jobs remain queued. The operator must reconcile those jobs, prove a single writer and restore the prior provider in an authorized environment. A pause cannot reverse an earlier publication.
+
+## Check a two-product order
+
+```sh
+REVIEWS_JOURNEY_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/api/multi-product-journey.test.ts
+```
+
+The [journey](../test/api/multi-product-journey.test.ts) runs both hosts through the application role. Duplicate delivery and worker retries must produce one captured invitation. The two signed submissions give one and five stars. Verify the incentive label on first publication, before the award worker runs, and again after equal coupon issuance. Compare individual reviews, public pages, rendered HTML, structured data and product feed XML at each withdrawal. The last replay must issue no extra award or invitation.
+
+The offer is the enabled, entitled program at first submission preflight. A required photo can delay the award. The disclosure remains visible during that delay. Neither an edit nor a later retry should replace the original label. The invitation and form do not persist earlier program versions. Before a pilot, resolve changes between invitation, form and submission and verify entitlement, provider delivery and withdrawal receipts separately. Timings cover local page calls and rendering.
+
+## Compare concurrent inbox reads
+
+Use a second clean checkout of this repository with frozen dependencies at `496619706fb5d25715ef9aeb67c7b63c8648a321`. Both revisions perform three page statements. The [published filter](../src/store/decided-reviews.ts) now matches tenant revisions by rating and checks the published revision pointer before searching for active decisions. The cached published rating can drift. Pending edits remain excluded. Text search and other states retain the existing path.
+
+```sh
+unset TEST_DATABASE_URL
+REVIEWS_INBOX_MIXED_BASELINE=/path/to/clean/49661970 REVIEWS_INBOX_RATING_SCALE=1 \
+  pnpm test --maxWorkers=1 --silent=false test/store/inbox-mixed.test.ts
+```
+
+The [comparison](../test/store/inbox-mixed.test.ts) rotates eight reads across two connections while a third connection edits an internal note. Removing the scale flag preserves the [six-task run](inbox-count.md). The 26 December Mini run at `7eef3d8a` matched 2,000 measured pages across 125 pairs of bursts with 256 confirmed edits including warmups. Values below are nearest-rank wall milliseconds including queueing.
+
+| Task                         | Previous p50 / p95 / p99 | Revised p50 / p95 / p99  |
+| ---------------------------- | ------------------------ | ------------------------ |
+| 40,000 reviews, one star     | 140.57 / 281.23 / 304.14 | 109.76 / 234.94 / 259.07 |
+| 40,000 reviews, five stars   | 138.72 / 259.99 / 280.15 | 87.53 / 193.44 / 235.63  |
+| 10,000 reviews, offset 4,000 | 157.74 / 236.20 / 265.46 | 128.20 / 195.77 / 276.77 |
+
+Seven of eight p99 values fell. The deep page rose. A separate four-reader experiment also found higher tails for some unmodified queries. Giving the small store earlier access displaced a large-store read and raised the slowest delayed burst. Keep the existing pool settings and qualify sustained traffic on representative infrastructure before setting a service objective.
