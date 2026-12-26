@@ -97,6 +97,22 @@ export const localChecks: LocalCheck[] = [
     files: ["test/domain/expanded-importers.test.ts"],
   },
   {
+    id: "M01",
+    vendor: "Judge.me",
+    tasks: ["Match multiline records", "Preserve source dates"],
+    scope:
+      "Quoted multiline bodies and original instants through Studio split files, including held records with a separate moderation clock.",
+    files: ["test/service/judgeme-split-rehearsal.test.ts"],
+  },
+  {
+    id: "M01",
+    vendor: "Okendo",
+    tasks: ["Resolve conflicting visibility"],
+    scope:
+      "A conflicting Published column triggers operator review in a local CSV comparison. No live resolution verified.",
+    files: ["test/domain/vendor-overlap.test.ts"],
+  },
+  {
     id: "M02",
     tasks: ["Repeat a baseline"],
     scope: "Duplicate completed file and resumption after a failed slice on each synthetic host.",
@@ -138,6 +154,30 @@ export const localChecks: LocalCheck[] = [
     scope:
       "Declared 24-hour overlap and synthetic visibility changes. No vendor completeness, live edits, automatic deletion or Q&A coverage.",
     files: ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"],
+  },
+  {
+    id: "M08",
+    vendor: "Judge.me",
+    tasks: ["Reconcile the final 24 hours", "Compare hides and deletes"],
+    scope:
+      "Two declared export windows, a full UTC overlap, removal labels and a stale import after erasure. No proof of source completeness.",
+    files: ["test/domain/vendor-overlap.test.ts", "test/service/judgeme-split-rehearsal.test.ts"],
+  },
+  {
+    id: "M08",
+    vendor: "Okendo",
+    tasks: ["Reconcile the final 24 hours", "Compare hides and deletes"],
+    scope:
+      "Two synthetic CSV windows with 24 hours of declared overlap, hidden reviews and a removal label. No independent vendor clock or live changes.",
+    files: ["test/domain/vendor-overlap.test.ts"],
+  },
+  {
+    id: "M09",
+    vendor: "Judge.me",
+    tasks: ["Check boundary dates"],
+    scope:
+      "Synthetic UTC day with tied instants and explicit offsets through Studio multipart imports and PostgreSQL.",
+    files: ["test/service/judgeme-split-rehearsal.test.ts"],
   },
   {
     id: "M09",
@@ -378,8 +418,12 @@ export const localChecks: LocalCheck[] = [
   {
     id: "S05",
     tasks: ["Navigate by keyboard", "Read right to left"],
-    scope: "Intercepted English, French and Arabic browser sessions.",
-    files: ["packages/reviews-widgets/scripts/verify-filters.mjs"],
+    scope:
+      "Local English, French, Hebrew and Arabic Chromium sessions, including carousel keyboard and horizontal wheel navigation. No physical touch device.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-filters.mjs",
+      "packages/reviews-widgets/scripts/verify-carousel.mjs",
+    ],
   },
   {
     id: "S05",
