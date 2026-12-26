@@ -45,7 +45,7 @@ import {
   validateProfilePlainText,
 } from "../../../../src/domain/config-preconditions.ts";
 import { ReviewError } from "../../../../src/domain/errors.ts";
-import type { ExperimentLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
+import type { CheckoutLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
   type EmailTemplateConfig,
@@ -2815,11 +2815,12 @@ function attributionSummary(now: Date, days: number): AdminAttributionSummary {
   };
 }
 
-function experimentLift(experimentId: string): ExperimentLiftReport {
+function experimentLift(experimentId: string): CheckoutLiftReport {
   const totals = EXPERIMENT_TOTALS[experimentId] ?? fail(404, "not_found");
   const control = totals[0] ?? fail(404, "not_found");
   return {
     experimentId,
+    currencyCode: "USD",
     controlVariantKey: control.variantKey,
     variants: totals.map((row) =>
       row === control

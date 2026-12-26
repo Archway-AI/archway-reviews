@@ -36,7 +36,7 @@ import type {
   ReviewsConfigValidationResult,
 } from "../../../src/domain/config-v1.ts";
 import type {
-  ExperimentLiftReport,
+  CheckoutLiftReport,
   VariantLiftComparison,
   VariantLiftMetrics,
 } from "../../../src/domain/cro-stats.ts";
@@ -1049,7 +1049,7 @@ export interface ReviewsAdminClient {
    */
   getProductQrCode(productId: string, path?: string): Promise<AdminQrCode>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
-  getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
+  getExperimentLift(experimentId: string): Promise<CheckoutLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
   /** `days` defaults to the backend's own window when omitted. */
   getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
@@ -2090,26 +2090,27 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   );
 }
 
-const isLiftReport = shape<ExperimentLiftReport>({
+const isLiftReport = shape<CheckoutLiftReport>({
   experimentId: isId,
+  currencyCode: optional(isNullableString),
   controlVariantKey: isNullableString,
   variants: arrayOf(
-    shape<VariantLiftMetrics>({
+    shape<VariantLiftMetrics<number | null>>({
       variantKey: isId,
       sessions: isCount,
       orders: isCount,
-      revenueCents: isNumber,
+      revenueCents: nullableNumber,
       completionRate: isNumber,
-      revenuePerSessionCents: isNumber,
-      aovCents: isNumber,
+      revenuePerSessionCents: nullableNumber,
+      aovCents: nullableNumber,
       liftVsControl: nullable(
-        shape<VariantLiftComparison>({
+        shape<VariantLiftComparison<number | null>>({
           completionRateRelative: nullableNumber,
           completionRateAbsolute: isNumber,
           rpsRelative: nullableNumber,
-          rpsDeltaCents: isNumber,
+          rpsDeltaCents: nullableNumber,
           aovRelative: nullableNumber,
-          aovDeltaCents: isNumber,
+          aovDeltaCents: nullableNumber,
           completionZScore: nullableNumber,
           completionPValue: nullableNumber,
           rpsZScore: nullableNumber,

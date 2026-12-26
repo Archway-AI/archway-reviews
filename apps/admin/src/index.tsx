@@ -15,7 +15,8 @@ import {
   type ArchwayShellNavItem,
 } from "@archwayai/ui";
 import { type ComponentProps, type ReactNode, useId, useState } from "react";
-import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
+import { formatMoney } from "./studio/money.ts";
+import type { CheckoutLiftReport } from "../../../src/domain/cro-stats.ts";
 import type { ModerationAlertKind } from "../../../src/domain/moderation-alerts.ts";
 import type { ProductGroupScope } from "../../../src/domain/product-groups.ts";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
@@ -436,15 +437,14 @@ function fmtPct(value: number | null): string {
   return `${sign}${(value * 100).toFixed(1)}%`;
 }
 
-function fmtUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
-
 /** Checkout CRO Experiments & Server-Truthful Lift Dashboard (Unit R3). */
 export function CheckoutCroLiftDashboard(props: {
-  readonly report: ExperimentLiftReport;
+  readonly report: CheckoutLiftReport;
   readonly onRefreshRollups?: () => void;
 }) {
+  const { currencyCode } = props.report;
+  const money = (value: number | null) =>
+    currencyCode && value !== null ? formatMoney(value, currencyCode) : "—";
   const control = props.report.variants.find(
     (v) => v.variantKey === props.report.controlVariantKey,
   );
@@ -461,8 +461,13 @@ export function CheckoutCroLiftDashboard(props: {
               <span className="font-mono break-all">{props.report.experimentId}</span>
             </CardTitle>
             <CardDescription className="[overflow-wrap:anywhere]">
-              Server-truthful attribution from orders/create · Control:{" "}
-              {props.report.controlVariantKey ?? "none"}
+              Completion counts each cart once. Average order value counts each order. Control{" "}
+              {props.report.controlVariantKey ?? "unavailable"}.
+              {currencyCode
+                ? ` Amounts in ${currencyCode}.`
+                : currencyCode === null
+                  ? " Revenue is hidden because the order amounts cannot be compared in a single currency."
+                  : " Revenue needs orders with a confirmed currency."}
             </CardDescription>
           </div>
           {props.onRefreshRollups ? (
@@ -497,14 +502,15 @@ export function CheckoutCroLiftDashboard(props: {
                     {v.sessions ? `${(v.completionRate * 100).toFixed(1)}%` : "—"}
                   </td>
                   <td className="px-2 py-2">
-                    {v.sessions ? fmtUsd(v.revenuePerSessionCents) : "—"}
+                    {v.sessions ? money(v.revenuePerSessionCents) : "—"}
                   </td>
-                  <td className="px-2 py-2">{v.orders ? fmtUsd(v.aovCents) : "—"}</td>
+                  <td className="px-2 py-2">{v.orders ? money(v.aovCents) : "—"}</td>
                   <td className="px-2 py-2">
                     {v === control
                       ? "Baseline"
                       : v.sessions && control?.sessions && v.liftVsControl
-                        ? `${fmtPct(v.liftVsControl.completionRateRelative)} CR · ${fmtPct(v.liftVsControl.rpsRelative)} RPS`
+                        ? `${fmtPct(v.liftVsControl.completionRateRelative)} CR` +
+                          (currencyCode ? ` · ${fmtPct(v.liftVsControl.rpsRelative)} RPS` : "")
                         : "—"}
                   </td>
                   <td className="px-2 py-2">
@@ -1349,7 +1355,7 @@ export interface ReviewsAdminWorkspaceProps {
     readonly byState: Readonly<Record<string, number>>;
     readonly byExitReason: Readonly<Record<string, number>>;
   };
-  readonly croReport?: ExperimentLiftReport;
+  readonly croReport?: CheckoutLiftReport;
   readonly importReport?: ImportReport;
   readonly profilePlan?: {
     readonly baseVersion: number;
