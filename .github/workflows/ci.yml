@@ -27,14 +27,23 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm boundaries:check
-      - run: pnpm build:admin
+      - name: Check types and boundaries alongside lint and the admin build
+        shell: bash
+        run: |
+          (pnpm typecheck && pnpm boundaries:check) & types=$!
+          (pnpm lint && pnpm build:admin) & admin=$!
+          status=0
+          wait "$types" || status=1
+          wait "$admin" || status=1
+          exit "$status"
       - run: pnpm test:admin
 
   verify-test:
-    name: Core and Postgres 18 tests
+    name: Core and Postgres 18 tests (${{ matrix.shard }}/3)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -63,7 +72,7 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test
+      - run: pnpm test --shard=${{ matrix.shard }}/3
 
   verify:
     name: verify
