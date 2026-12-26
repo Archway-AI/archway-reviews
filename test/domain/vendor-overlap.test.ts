@@ -181,3 +181,64 @@ for (const { vendor, header } of cases) {
     60000,
   );
 }
+
+it.each([
+  ["judgeme", "id,rating,body,status,reply,reply_is_public,reply_public"],
+  ["okendo", "reviewId,rating,body,status,reply,replyIsPublic,reply_is_public"],
+  [
+    "yotpo",
+    "Review ID,Review Score,Review Content,Review Status,Comment Content,Comment Public,Comment Is Public",
+  ],
+])("requires consistent %s reply permissions across identical inputs", async (vendor, header) => {
+  for (const [flags, unresolved] of [
+    ["true,false", 2],
+    ["false,true", 2],
+    ["yes,", 2],
+    ["private,false", 0],
+    ["yes,public", 0],
+    ["?,?", 2],
+    [",", 2],
+  ] as const) {
+    const chunks = [Buffer.from(header + "\na,5,Good,published,Private reply," + flags + "\n")];
+    const result = await compareReviewExports(
+      describeFile(vendor, "shopify", false, 1, chunks),
+      chunks,
+      describeFile(vendor, "shopify", true, 1, chunks),
+      chunks,
+    );
+    expect(result).toMatchObject({
+      unchanged: 1,
+      unresolvedRows: unresolved,
+      needsReview: unresolved > 0,
+    });
+    expect(JSON.stringify(result)).not.toContain("Private reply");
+  }
+});
+it("flags conflicting or invalid Yotpo scores without treating number formatting as a difference", async () => {
+  for (const [alias, unresolved] of [
+    ["1.0", 0],
+    ["5", 2],
+    ["1x", 2],
+    ["1e0", 2],
+    ["", 0],
+  ] as const) {
+    const chunks = [
+      Buffer.from(
+        "Review ID,Review Score,rating,Review Content,Review Status\na,1," +
+          alias +
+          ",Good,published\n",
+      ),
+    ];
+    const result = await compareReviewExports(
+      describeFile("yotpo", "commerce", false, 1, chunks),
+      chunks,
+      describeFile("yotpo", "commerce", true, 1, chunks),
+      chunks,
+    );
+    expect(result).toMatchObject({
+      unchanged: 1,
+      unresolvedRows: unresolved,
+      needsReview: unresolved > 0,
+    });
+  }
+});
