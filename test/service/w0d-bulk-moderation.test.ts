@@ -71,6 +71,69 @@ describe("bulk decide", () => {
     expect(await decisions()).toHaveLength(before + 3);
   });
 
+  it("refuses a recovery after an upload wins the review lock without changing the text revision", async () => {
+    const id = await submit();
+    const before = (await decisions()).length;
+    const command = { action: "publish", commandId: "recovery-upload-race", items: items([id]) };
+    const recovery = { ...command, requireNoPendingMedia: true };
+    expect((await w.core.moderationItem(tenantId, id)).review.media ?? []).toHaveLength(0);
+    const upload = await w.pool.connect();
+    let retry: ReturnType<typeof run> | undefined;
+    try {
+      await upload.query("begin");
+      // Collection takes this row lock before attaching the sanitized image or video.
+      await upload.query("select id from review where tenant_id=$1 and id=$2 for update", [
+        tenantId,
+        id,
+      ]);
+      await upload.query(
+        "insert into review_media (tenant_id,review_id,kind,storage_key,status) values ($1,$2,'video','pending-video','pending')",
+        [tenantId, id],
+      );
+      retry = run(recovery);
+      await expect
+        .poll(
+          async () =>
+            (
+              await upload.query(
+                "select 1 from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
+              )
+            ).rowCount,
+        )
+        .toBe(1);
+      await upload.query("commit");
+    } finally {
+      upload.release(true);
+    }
+    expect(await retry).toMatchObject({
+      succeeded: [],
+      failed: [{ reviewId: id, code: "pending_media" }],
+    });
+    expect(await stateOf(id)).toBe("pending");
+    expect((await w.core.moderationItem(tenantId, id)).review.media).toMatchObject([
+      { status: "pending" },
+    ]);
+    expect(await decisions()).toHaveLength(before);
+    const ordinary = await run(command);
+    expect(ordinary.succeeded).toHaveLength(1);
+    expect(
+      (await w.pool.query("select status from review_media where review_id=$1", [id])).rows,
+    ).toEqual([{ status: "published" }]);
+    await w.pool.query(
+      "insert into review_media (tenant_id,review_id,kind,storage_key,status) values ($1,$2,'image','late-photo','pending')",
+      [tenantId, id],
+    );
+    expect(await run(recovery)).toEqual(ordinary);
+    expect(
+      (
+        await w.pool.query("select status from review_media where review_id=$1 and kind='image'", [
+          id,
+        ])
+      ).rows,
+    ).toEqual([{ status: "pending" }]);
+    expect(await decisions()).toHaveLength(before + 1);
+  });
+
   it("rejects with a bulk reason, citing an upheld flag over an open one, and replays on retry", async () => {
     const twoFlags = await submit(`Broken. Mail ${EMAIL} or call 415-555-0134 please.`);
     const oneFlag = await flagged();

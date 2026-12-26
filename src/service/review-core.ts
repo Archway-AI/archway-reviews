@@ -476,6 +476,7 @@ export interface ReviewCore {
     command: unknown,
     actor: DecideActor,
     commandId: string,
+    guard?: "no_pending_media",
   ): Promise<DecisionRecord>;
   resolveFlag(tenantId: string, flagId: string, event: FlagEvent, actor: Actor): Promise<void>;
   setReviewAffiliation(
@@ -862,6 +863,7 @@ async function applyDecision(
   actor: Actor,
   commandId: string,
   now: Date,
+  guard?: "no_pending_media",
 ): Promise<{ readonly record: DecisionRecord; readonly replayed: boolean }> {
   if (review.state === "erased") throw new ReviewError("illegal_transition");
   const replay = await decisionByCommandId(db, review.tenantId, commandId);
@@ -915,6 +917,16 @@ async function applyDecision(
         current: covered,
       });
     }
+  }
+
+  // Collection and import lock this same tenant/review before attaching media. A text
+  // revision alone cannot tell us whether a new upload arrived since the moderator read it.
+  if (command.action === "publish" && guard === "no_pending_media") {
+    const pending = await db.query(
+      "select 1 from review_media where tenant_id = $1 and review_id = $2 and status = 'pending' limit 1",
+      [review.tenantId, review.id],
+    );
+    if (pending.rows.length > 0) throw new ReviewError("pending_media");
   }
 
   let revisionN = review.currentRevision;
@@ -973,8 +985,9 @@ async function applyDecision(
       });
   }
 
-  // The auto_publish rule screens text only. A photo nobody has looked at keeps waiting.
+  // Neither the automatic rule nor the guarded recovery dialog approves attachments.
   if (
+    guard !== "no_pending_media" &&
     !(actor.kind === "rule" && actor.name === "auto_publish") &&
     (event === "publish" ||
       event === "publish_revision" ||
@@ -1799,7 +1812,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async decide(tenantId, reviewId, rawCommand, actor, commandId) {
+    async decide(tenantId, reviewId, rawCommand, actor, commandId, guard) {
       const parsed = parseDecisionCommand(rawCommand);
       if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
       if ((actor as Actor).kind === "rule") throw new ReviewError("actor_not_allowed");
@@ -1813,7 +1826,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const { record: decision, replayed } =
             command.action === "change_reason"
               ? await applyChangeReason(db, review, command, actor, commandId, clock.now())
-              : await applyDecision(db, review, command, actor, commandId, clock.now());
+              : await applyDecision(db, review, command, actor, commandId, clock.now(), guard);
           let meta:
             | {
                 customerId: string | null;

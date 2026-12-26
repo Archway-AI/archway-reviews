@@ -116,6 +116,39 @@ describe("bulk decide and reply edit over HTTP and MCP", () => {
       expect(await decisionCount()).toBe(before + 2);
     });
 
+    it("accepts the no-pending-media precondition only on a single publish", async () => {
+      const id = await submit();
+      const request = {
+        action: "publish",
+        commandId: "http-recovery",
+        requireNoPendingMedia: true,
+        items: items([id]),
+      };
+      const before = await decisionCount();
+      for (const invalid of [
+        { ...request, requireNoPendingMedia: false },
+        { ...request, requireNoPendingMedia: "true" },
+        { ...request, action: "reject", reason: "personal_info" },
+        { ...request, items: items([id, await submit()]) },
+      ])
+        expect((await bulk(moderator, invalid)).status).toBe(400);
+      expect(await decisionCount()).toBe(before);
+      const result = await bulk(moderator, request);
+      expect(result.status).toBe(200);
+      const original = await result.json();
+      expect(original).toMatchObject({ succeeded: [{ reviewId: id }], failed: [] });
+      expect(
+        await (
+          await bulk(moderator, {
+            action: "publish",
+            commandId: request.commandId,
+            items: request.items,
+          })
+        ).json(),
+      ).toEqual(original);
+      expect(await decisionCount()).toBe(before + 1);
+    });
+
     it("refuses a non-bulk reason with 400 and the bulk reasons, writing nothing", async () => {
       const id = await submit();
       const before = await decisionCount();
