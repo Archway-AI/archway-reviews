@@ -13,6 +13,7 @@ const submissions = [];
 const uploads = [];
 const checks = [];
 let receiptGate;
+let expired = false;
 let gate;
 let failNextSubmit = false;
 let interruption;
@@ -24,8 +25,8 @@ const handler = createCollectionHandler({
         storeName: "Fieldwork Goods",
         accentColor: "#0F766E",
         logoUrl: null,
-        incentiveDisclosure: null,
-        incentiveRequiresMedia: false,
+        incentiveDisclosure: token === "revision" ? "Synthetic thank-you" : null,
+        incentiveRequiresMedia: token === "revision",
         allowVideo: false,
         items: ["Stoneware mug", "Copper kettle"].map((title, i) => ({
           productId: "p" + i,
@@ -51,6 +52,7 @@ const handler = createCollectionHandler({
     },
     async hasSubmissionReceipt(token, productId, commandId) {
       checks.push({ token, productId, commandId });
+      if (expired) throw new ReviewError("stale_revision");
       if (receiptGate) {
         await receiptGate.promise;
         return false;
@@ -303,7 +305,9 @@ async function verify(width, scheme) {
       const resume = Promise.withResolvers();
       try {
         const editing = mode === "invalid-receipt" || mode === "valid-edit";
-        const target = editing ? origin + "/v1/collect/revision" : url;
+        // Each scenario gets its own invitation. Reopening the same URL can retain
+        // the current history entry, including the deliberately expired marker.
+        const target = editing ? origin + "/v1/collect/revision" : url + "-" + mode;
         await browser("open", target + "?productId=p0&lang=" + locale);
         await browser("click", "#submit-btn");
         assert.equal(await inspect("document.activeElement.name"), "rating");
@@ -330,6 +334,14 @@ async function verify(width, scheme) {
         const draft = await state();
         assert.equal(draft.photos, 1);
         if (mode === "valid-edit") {
+          // The review and the upload can succeed even when history cleanup fails.
+          await inspect(`(() => {
+            const replace = history.replaceState.bind(history);
+            history.replaceState = (state, title) => {
+              if (!Object.keys(state.reviewAttempts).length) throw new Error("cleanup blocked");
+              replace(state, title);
+            };
+          })()`);
           await browser("click", "#submit-btn");
           await browser("wait", "#uploads [data-tone=ok]");
           assert.equal(submissions.length, before + 1);
@@ -337,7 +349,30 @@ async function verify(width, scheme) {
           assert.equal(uploads.at(-1).reviewId, submissions.at(-1).reviewId);
           assert.equal(submissions.at(-1).input.productId, "p0");
           assert.equal(await inspect("document.querySelector('#next-btn').hidden"), false);
-          console.info(JSON.stringify({ width, scheme, locale, mode, submissions: 1, uploads: 1 }));
+          assert.equal(await inspect("document.querySelector('#reward-sent-note').hidden"), false);
+          await browser("reload");
+          await browser("click", "#check-btn");
+          await browser("wait", "#done-view:not([hidden])");
+          assert.equal(await inspect("document.querySelector('#reward-sent-note').hidden"), true);
+          assert.equal(await inspect("document.querySelector('#reward-media-note').hidden"), true);
+          assert.equal(
+            await inspect("document.querySelector('#recovery-note').textContent"),
+            FORM_STRINGS[locale].client.recovered,
+          );
+          assert.equal(submissions.length, before + 1);
+          assert.equal(uploads.length, filesBefore + 1);
+          console.info(
+            JSON.stringify({
+              width,
+              scheme,
+              locale,
+              mode,
+              submissions: 1,
+              uploads: 1,
+              reload: true,
+              checks: 1,
+            }),
+          );
           continue;
         }
         if (mode === "reload-in-flight") {
@@ -458,8 +493,34 @@ async function verify(width, scheme) {
         assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
         assert.deepEqual(await inspect("history.state.reviewAttempts"), marker);
         assert.equal(checks.length, checksBefore + 1);
+        expired = mode === "server-error";
         await inspect("document.querySelector('#check-btn').focus()");
         await browser("press", "Enter");
+        if (expired) {
+          await browser("wait", "#status[data-tone=error]");
+          assert.equal(
+            await inspect("document.querySelector('#status').textContent"),
+            messages.submitErrors[410],
+          );
+          assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), true);
+          assert.deepEqual(await inspect("history.state.reviewAttempts"), marker);
+          assert.equal(submissions.length, before + 2);
+          assert.equal(uploads.length, filesBefore);
+          console.info(
+            JSON.stringify({
+              width,
+              scheme,
+              locale,
+              mode,
+              submissions: 2,
+              uploads: 0,
+              reload: true,
+              checks: 2,
+              expired: true,
+            }),
+          );
+          continue;
+        }
         await browser("wait", "#done-view:not([hidden])");
         assert.equal(await inspect("document.activeElement.id"), "done-view");
         assert.equal(
@@ -489,6 +550,7 @@ async function verify(width, scheme) {
         receiptGate?.resolve();
         receiptGate = undefined;
         interruption = undefined;
+        expired = false;
       }
     }
   } finally {
@@ -506,7 +568,7 @@ try {
     await verify(390, "light");
     await verify(1440, "dark");
     assert.equal(submissions.length, 17);
-    assert.equal(checks.length, 11);
+    assert.equal(checks.length, 13);
     assert.equal(uploads.length, 4);
   }
 } finally {

@@ -250,6 +250,7 @@ const FORM_SCRIPT = `(function () {
   var nextTitle = byId("next-title");
   var allDone = byId("all-done");
   var rewardMediaNote = byId("reward-media-note");
+  var rewardSentNote = byId("reward-sent-note");
   var accepted = fileInput.accept.split(",");
   var limits = {
     image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes) },
@@ -506,7 +507,8 @@ const FORM_SCRIPT = `(function () {
     nextBtn.hidden = !next;
     nextTitle.textContent = next ? next.dataset.title : "";
     allDone.hidden = Boolean(next) || products.length < 2;
-    if (rewardMediaNote) rewardMediaNote.hidden = !recovered;
+    if (rewardSentNote) rewardSentNote.hidden = Boolean(recovered);
+    if (rewardMediaNote) rewardMediaNote.hidden = true;
     formView.hidden = true;
     doneView.hidden = false;
     window.scrollTo(0, 0);
@@ -678,6 +680,10 @@ const FORM_SCRIPT = `(function () {
     say(msg.waiting);
     try {
       var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
+      if ([401, 404, 410].includes(res.status)) {
+        say(SUBMIT_ERRORS[res.status], "error");
+        return status.focus();
+      }
       if (res.status === 200 && res.data && res.data.confirmed === true) {
         clearAttempt(product);
         picked.forEach(function (m) { URL.revokeObjectURL(m.url); });
@@ -922,7 +928,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       }</aside>`
     : "";
   const rewardNotes = reward
-    ? `<p class="note">${escapeHtml(s.rewardSent)}</p>${
+    ? `<p class="note" id="reward-sent-note">${escapeHtml(s.rewardSent)}</p>${
         view.incentiveRequiresMedia
           ? `<p class="note" id="reward-media-note" data-tone="error" hidden>${escapeHtml(s.rewardMediaMissing)}</p>`
           : ""
