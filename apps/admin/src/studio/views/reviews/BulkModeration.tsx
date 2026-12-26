@@ -14,14 +14,15 @@ import {
   type RejectionReason,
 } from "../../../../../../src/domain/reasons.ts";
 import type { ModerationItem } from "../../../../../../src/domain/views.ts";
-import { canonicalId } from "../../../../../../src/domain/uuid.ts";
+import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
 import {
   ReviewsAdminApiError,
   type AdminBulkDecideItem,
   type AdminBulkDecideResult,
   type ReviewsAdminClient,
 } from "../../../client.ts";
-import { Field, inputClass } from "../../ui.tsx";
+import { useAction, useStudio } from "../../runtime.tsx";
+import { Field, inputClass, Mono } from "../../ui.tsx";
 import { FLAG_CHECK_LABELS, REASON_LABELS, selectableFlags } from "./evidence.ts";
 
 /** Mirrors MAX_BULK_ITEMS in src/service/bulk-moderation.ts (kept local so the browser bundle skips server code). */
@@ -39,11 +40,13 @@ export interface BulkTarget extends AdminBulkDecideItem {
   readonly label: string;
 }
 
+type Rejection = BulkTarget & { readonly decisionId: string };
+
 /** What one bulk submit did, with each refused review named the way its queue row names it. */
 export interface BulkOutcome {
   readonly intent: BulkIntent;
   readonly commandId: string;
-  readonly succeeded: AdminBulkDecideResult["succeeded"];
+  readonly succeeded: readonly (BulkTarget & { readonly decisionId: string | null })[];
   readonly failed: readonly (BulkTarget & { readonly code: string; readonly message: string })[];
 }
 
@@ -56,7 +59,7 @@ export async function submitBulk(
   intent: BulkIntent,
   targets: readonly BulkTarget[],
   previous?: BulkOutcome,
-): Promise<BulkOutcome> {
+): Promise<{ outcome: BulkOutcome; decided: ReadonlySet<string> }> {
   const commandId = previous?.commandId ?? crypto.randomUUID();
   const sent = new Map(targets.map((row) => [canonicalId(row.reviewId), row]));
   let result: AdminBulkDecideResult;
@@ -75,17 +78,33 @@ export async function submitBulk(
     };
   }
   return {
-    intent,
-    commandId,
-    succeeded: [...(previous?.succeeded ?? []), ...result.succeeded],
-    failed: [
-      ...(previous?.failed.filter((row) => !sent.has(canonicalId(row.reviewId))) ?? []),
-      ...result.failed.map(({ reviewId, code, message }) => ({
-        ...sent.get(canonicalId(reviewId))!,
-        code,
-        message,
-      })),
-    ],
+    decided: new Set(result.succeeded.map(({ reviewId }) => canonicalId(reviewId))),
+    outcome: {
+      intent,
+      commandId,
+      succeeded: [
+        ...(previous?.succeeded ?? []),
+        ...result.succeeded.map(({ reviewId, decision }) => ({
+          ...sent.get(canonicalId(reviewId))!,
+          decisionId:
+            intent.action === "reject" &&
+            decision.action === "reject" &&
+            decision.scope === "review" &&
+            decision.stateBefore === "pending" &&
+            decision.stateAfter === "rejected"
+              ? decision.id
+              : null,
+        })),
+      ],
+      failed: [
+        ...(previous?.failed.filter((row) => !sent.has(canonicalId(row.reviewId))) ?? []),
+        ...result.failed.map(({ reviewId, code, message }) => ({
+          ...sent.get(canonicalId(reviewId))!,
+          code,
+          message,
+        })),
+      ],
+    },
   };
 }
 
@@ -163,6 +182,9 @@ export function BulkOutcomeNotice(props: {
   readonly onDismiss: () => void;
 }) {
   const { intent, succeeded, failed } = props.outcome;
+  const [target, setTarget] = useState<Rejection>();
+  const [undone, setUndone] = useState<ReadonlySet<string>>(new Set());
+  const rejections = succeeded.filter((row): row is Rejection => row.decisionId !== null);
   const unknown = failed.filter(({ code }) => unconfirmed(code)).length;
   const refused = failed.length - unknown;
   const retryIds = new Set(props.retry.map((row) => row.reviewId));
@@ -177,6 +199,7 @@ export function BulkOutcomeNotice(props: {
           {succeeded.length} {intent.action === "publish" ? "published" : "rejected"}
           {refused > 0 ? `, ${refused} not applied` : ""}
           {unknown > 0 ? `, ${unknown} unconfirmed` : ""}
+          {undone.size > 0 ? `, ${undone.size} undone` : ""}
         </p>
         <Button size="sm" variant="ghost" disabled={props.disabled} onClick={props.onDismiss}>
           Dismiss
@@ -211,7 +234,129 @@ export function BulkOutcomeNotice(props: {
           ) : null}
         </>
       ) : null}
+      {rejections.length > 0 ? (
+        <details>
+          <summary className="cursor-pointer font-medium">Review rejections</summary>
+          <ul className="mt-2 space-y-2">
+            {rejections.map((row) => (
+              <li
+                key={row.decisionId}
+                className="flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="min-w-0">
+                  {row.label} · <Mono>{row.reviewId}</Mono>
+                </span>
+                {undone.has(row.decisionId) ? (
+                  <span>Rejection undone</span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={props.disabled}
+                    aria-label={`Undo rejection for ${row.label}, ${row.reviewId}`}
+                    onClick={() => setTarget(row)}
+                  >
+                    Undo rejection
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {target ? (
+        <UndoRejection
+          target={target}
+          disabled={props.disabled}
+          onCancel={() => setTarget(undefined)}
+          onUndo={() => {
+            setUndone((current) => new Set(current).add(target.decisionId));
+            setTarget(undefined);
+          }}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function UndoRejection({
+  target,
+  disabled,
+  onCancel,
+  onUndo,
+}: {
+  target: Rejection;
+  disabled: boolean;
+  onCancel: () => void;
+  onUndo: () => void;
+}) {
+  const { client } = useStudio();
+  const undo = useAction(
+    async () => {
+      const commandId = `undo-bulk:${target.decisionId}`;
+      const result = await client.decideReview(target.reviewId, {
+        decision: { action: "revert", decisionId: target.decisionId },
+        commandId,
+      });
+      if (
+        result.action !== "revert" ||
+        result.commandId !== commandId ||
+        !sameId(result.reviewId, target.reviewId) ||
+        result.revertsDecisionId !== target.decisionId ||
+        result.revisionN !== target.expectedRevision ||
+        result.stateBefore !== "rejected" ||
+        result.stateAfter !== "pending"
+      ) {
+        throw new ReviewsAdminApiError(
+          200,
+          "invalid_response",
+          "Could not confirm that the rejection was undone.",
+        );
+      }
+    },
+    { onSuccess: onUndo },
+  );
+  const changed =
+    undo.error instanceof ReviewsAdminApiError && [404, 409].includes(undo.error.status);
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !undo.pending) onCancel();
+      }}
+    >
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto [overflow-wrap:anywhere]">
+        <DialogHeader>
+          <DialogTitle>Undo this rejection?</DialogTitle>
+          <DialogDescription>
+            {target.label} returns to Needs review. The review may publish automatically if its
+            deadline has passed.
+          </DialogDescription>
+        </DialogHeader>
+        <p className="text-sm text-ds-muted">
+          Review <Mono>{target.reviewId}</Mono>
+        </p>
+        {undo.error ? (
+          <p role="alert" className="text-sm">
+            {changed
+              ? "This decision is no longer available. Check All reviews."
+              : "Could not confirm the undo. Check the queue or try again."}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" disabled={undo.pending} onClick={onCancel}>
+            {undo.error ? "Close" : "Keep rejection"}
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={disabled || undo.disabled || changed}
+            onClick={() => void undo.run()}
+          >
+            {undo.pending ? "Saving…" : "Return to queue"}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 

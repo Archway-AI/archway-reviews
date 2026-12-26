@@ -912,9 +912,8 @@ function StoreQueue() {
         previous,
       ),
     {
-      onSuccess: (outcome) => {
+      onSuccess: ({ outcome, decided }) => {
         setBulkOutcome(outcome);
-        const decided = new Set(outcome.succeeded.map(({ reviewId }) => canonicalId(reviewId)));
         setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
         setBulkRejectOpen(false);
@@ -979,6 +978,7 @@ function StoreQueue() {
         ) : null}
         {bulkOutcome ? (
           <BulkOutcomeNotice
+            key={bulkOutcome.commandId}
             outcome={bulkOutcome}
             retry={retry}
             disabled={bulkBlocked || bulk.pending}

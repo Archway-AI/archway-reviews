@@ -141,6 +141,45 @@ try {
       await byKey(button("Save changes"));
       await button("Clear default view After hours").waitFor();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.goto(origin + "/reviews?tab=queue");
+      const checkbox = (author) =>
+        page.getByRole("checkbox", { name: "Select review by " + author, exact: true });
+      const dana = checkbox("Dana R.");
+      const marcus = checkbox("Marcus T.");
+      await dana.waitFor();
+      const html = page.locator("html");
+      if (colorScheme === "dark" && (await html.getAttribute("data-ds-mode")) !== "dark")
+        await byKey(button("Switch to dark mode"));
+      assert.equal((await html.getAttribute("data-ds-mode")) ?? "light", colorScheme);
+      for (const row of [dana, marcus]) {
+        await row.focus();
+        await page.keyboard.press("Space");
+      }
+      const dialog = page.getByRole("dialog");
+      await byKey(button("Reject selected (2)"));
+      await dialog.locator("select").selectOption("personal_info");
+      const startReject = performance.now();
+      await byKey(button("Reject 2 reviews"));
+      await page.getByText("1 rejected, 1 not applied", { exact: true }).waitFor();
+      await marcus.waitFor({ state: "hidden" });
+      const rejectMs = performance.now() - startReject;
+      assert(await dana.isChecked());
+      await byKey(page.locator("[data-bulk-outcome] summary"));
+      const undo = page.getByRole("button", { name: /^Undo rejection for Marcus/ });
+      await byKey(undo);
+      await dialog.getByText(/may publish automatically/).waitFor();
+      assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await byKey(button("Keep rejection"));
+      await dialog.waitFor({ state: "hidden" });
+      await byKey(undo);
+      const startUndo = performance.now();
+      await byKey(button("Return to queue"));
+      await page.getByText("Rejection undone", { exact: true }).waitFor();
+      await marcus.waitFor();
+      const undoMs = performance.now() - startUndo;
+      assert(!(await marcus.isChecked()));
+      assert(await dana.isChecked());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.goto(origin + "/analytics");
       for (const [range, sent, submitted] of [
         ["30d", 78, 17],
@@ -211,6 +250,8 @@ try {
           downloadRecovery: true,
           requestExports: 6,
           reorders,
+          rejectMs,
+          undoMs,
         }),
       );
       await page.close();

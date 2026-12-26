@@ -155,6 +155,90 @@ describe("W0d bulk moderation: selection", () => {
 });
 
 describe("W0d bulk moderation: submit", () => {
+  it("undoes only the named rejection after confirmation and replays a lost undo receipt", async () => {
+    const store = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
+    const items = (await store.getModerationQueue()).filter((item) =>
+      ["rev-q-101", "rev-q-102"].includes(item.review.id),
+    );
+    const decideReview = vi
+      .fn<ReviewsAdminClient["decideReview"]>()
+      .mockImplementationOnce(async (id, input) => {
+        await store.decideReview(id, input);
+        throw new Error("Response lost");
+      })
+      .mockImplementation(store.decideReview);
+    const { view, allBox, barButton } = await mountQueue(items, {
+      bulkDecide: store.bulkDecide,
+      decideReview,
+    });
+    click(allBox());
+    click(barButton(/Reject selected/) as HTMLButtonElement);
+    const open = dialog()!;
+    selectValue(open.querySelector("select")!, "personal_info");
+    click(byText(open, "button", "Reject 2 reviews"));
+    await settle();
+    const rejection = (await store.getDecidedReview("rev-q-102")).decision;
+    const notice = view.container.querySelector("[data-bulk-outcome]")!;
+    expect(notice.textContent).toContain("1 rejected, 1 not applied");
+    const undo = byText(notice, "button", "Undo rejection");
+    click(undo);
+    expect(dialog()?.textContent).toContain("Marcus T.");
+    expect(dialog()?.textContent).toContain("publish automatically");
+    click(byText(dialog()!, "button", "Keep rejection"));
+    expect(decideReview).not.toHaveBeenCalled();
+    click(undo);
+    click(byText(dialog()!, "button", "Return to queue"));
+    await settle();
+    expect(dialog()?.textContent).toContain("Could not confirm");
+    expect(notice.textContent).not.toContain("1 undone");
+    click(byText(dialog()!, "button", "Return to queue"));
+    await settle();
+    expect(decideReview).toHaveBeenCalledTimes(2);
+    expect(decideReview.mock.calls[0]).toEqual([
+      "rev-q-102",
+      { commandId: expect.any(String), decision: { action: "revert", decisionId: rejection.id } },
+    ]);
+    expect(decideReview.mock.calls[1]).toEqual(decideReview.mock.calls[0]);
+    expect(dialog()).toBeNull();
+    expect(notice.textContent).toContain("1 undone");
+    expect(notice.textContent).not.toContain("Undo rejection");
+    const events = (await store.getReviewTimeline("rev-q-102")).entries.filter(
+      (entry) => entry.kind === "decision",
+    );
+    expect(events.map((event) => event.decision.action)).toEqual(["reject", "revert"]);
+    expect((await store.getModerationQueue()).some((item) => item.review.id === "rev-q-102")).toBe(
+      true,
+    );
+  });
+
+  it("never offers an undo that would expose an older published revision", async () => {
+    const items = await queueOf(1);
+    const bulkDecide = vi.fn().mockResolvedValue({
+      succeeded: [
+        {
+          reviewId: "rev-bulk-1",
+          decision: {
+            id: "d",
+            action: "reject",
+            scope: "revision",
+            stateBefore: "published",
+            stateAfter: "published",
+          },
+        },
+      ],
+      failed: [],
+    });
+    const { view, allBox, barButton } = await mountQueue(items, { bulkDecide });
+    click(allBox());
+    click(barButton(/Reject selected/) as HTMLButtonElement);
+    const open = dialog()!;
+    selectValue(open.querySelector("select")!, "personal_info");
+    click(byText(open, "button", "Reject 1 review"));
+    await settle();
+    expect(view.container.textContent).toContain("1 rejected");
+    expect(view.container.textContent).not.toContain("Undo rejection");
+  });
+
   it("drops a selected revision after refresh instead of publishing its replacement", async () => {
     const items = await queueOf(2);
     const bulkDecide = vi.fn(async () => outcome(["rev-bulk-2"], []));
@@ -191,9 +275,11 @@ describe("W0d bulk moderation: submit", () => {
     click(barButton(/Publish selected/) as HTMLButtonElement);
     await settle();
     items[3] = withRevision(items[3]!, 2);
+    items[0] = withRevision(items[0]!, 2);
     Object.assign(view.runtime, { revision: 1 });
     view.rerender(<QueueTab />);
     await settle();
+    click(rowBox("rev-bulk-1"));
     click(rowBox("rev-bulk-5"));
     click(byText(view.container, "button", "Retry publishing (1)"));
     await settle();
@@ -209,6 +295,7 @@ describe("W0d bulk moderation: submit", () => {
     expect(notice.textContent).toContain("2 published");
     expect(notice.textContent).toContain("Missing flag.");
     expect(notice.querySelector('[data-bulk-failed="rev-bulk-3"]')).toBeNull();
+    expect(rowBox("rev-bulk-1").getAttribute("aria-checked")).toBe("true");
     expect(rowBox("rev-bulk-5").getAttribute("aria-checked")).toBe("false");
     expect(rowBox("rev-bulk-4").getAttribute("aria-checked")).toBe("false");
   });
