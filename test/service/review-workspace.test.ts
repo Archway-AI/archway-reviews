@@ -228,6 +228,7 @@ describe("Review migrations and operator views", () => {
       verifyOrderMatch.mockClear();
       if (order === "separate") {
         await importRows(published);
+        await svc.importYotpoCsv(id, header + ",Variant ID\n" + withheld + ",123");
         await importRows(
           withheld.replace("copy,42", "other,42"),
           withheld.replace("copy,42", "copy,43"),
