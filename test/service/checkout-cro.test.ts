@@ -1,4 +1,11 @@
-import { assignCheckoutVariant, refreshStoreRatingSummary } from "../../src/store/checkout-cro.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { lockTenantState } from "../../src/store/tenants.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import {
+  assignCheckoutVariant,
+  refreshStoreRatingSummary,
+  removeCheckoutOrders,
+} from "../../src/store/checkout-cro.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
@@ -579,6 +586,85 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     },
     60000,
   );
+
+  it("waits for a cancellation or erasure to commit before taking a fresh attribution or daily snapshot", async () => {
+    const { id } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "checkout-locks.example.com",
+    });
+    const pool = await reviewsAppPool(w.pool);
+    const cro = createCheckoutCroService({
+      pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "test",
+    });
+    try {
+      const now = w.clock.now();
+      await w.pool.query(
+        `insert into checkout_cro_exposure
+        (tenant_id,experiment_id,cart_token,variant_key,slot,currency_code,subtotal_cents,exposed_at)
+        values ($1,'exp','cart','control','before_express_checkout','USD',100,$2)`,
+        [id, now],
+      );
+      await w.pool.query(
+        `insert into review_request_order(tenant_id,order_id,created_at,updated_at) values ($1,'first',$2,$2)`,
+        [id, now],
+      );
+      const record = (orderId: string) =>
+        cro.recordOrderAttribution(id, {
+          orderId,
+          cartToken: "cart",
+          totalCents: 100,
+          currencyCode: "USD",
+          checkoutExperiments: { exp: "control" },
+        });
+      expect(await record("second")).toEqual({ recorded: 1 });
+      await cro.refreshDailyRollups(id);
+      for (const reason of ["cancelled", "erased"] as const) {
+        let pending: Promise<unknown> | undefined;
+        await withTenantTransaction(pool, id, async (db) => {
+          await lockTenantState(db, id);
+          if (reason === "cancelled")
+            await db.query(
+              "update review_request_order set cancelled_at=$2 where tenant_id=$1 and order_id='first'",
+              [id, now],
+            );
+          await removeCheckoutOrders(
+            db,
+            id,
+            [reason === "cancelled" ? "first" : "second"],
+            reason,
+            now,
+          );
+          pending =
+            reason === "cancelled"
+              ? record("first")
+              : cro.refreshDailyRollups(id, { fullBackfill: true });
+          await expect
+            .poll(
+              async () =>
+                (
+                  await db.query(
+                    "select 1 from pg_locks where not granted and locktype='advisory' and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
+                  )
+                ).rowCount,
+            )
+            .toBe(1);
+        });
+        expect(await pending).toEqual(
+          reason === "cancelled" ? { recorded: 0 } : { upsertedRows: 0 },
+        );
+      }
+      expect((await cro.experimentLiftReport(id, "exp")).variants).toEqual([]);
+      expect(
+        (await w.pool.query("select 1 from checkout_cro_daily_rollup where tenant_id=$1", [id]))
+          .rowCount,
+      ).toBe(0);
+    } finally {
+      await pool.end();
+    }
+  });
 
   it("replaces a stored variant that is no longer valid, and reports a new exposure only when it writes", async () => {
     const { id: tenantId } = await w.core.createTenant({

@@ -27,6 +27,7 @@ import type {
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import {
   assignCheckoutVariant,
+  beginCheckoutWrite,
   findTopPublishedQuote,
   lockStoreRatingSummary,
   quoteKey,
@@ -582,7 +583,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       if (!experiments.length) return { recorded: 0 };
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
-        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return [];
+        if (!(await beginCheckoutWrite(db, tenantId))) return [];
         const exposures = await readCheckoutAssignments(db, tenantId, experiments, candidateTokens);
         if (exposures.length === 0) return [];
         const byExperiment = new Map<string, Map<string, string>>();
@@ -647,7 +648,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async refreshDailyRollups(tenantId, options) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const upsertedRows = await withTenantTransaction(pool, tenantId, async (db) =>
-        (await lockTenantLifecycle(db, tenantId)) === "active"
+        (await beginCheckoutWrite(db, tenantId))
           ? refreshDailyRollupsSql(db, tenantId, clock.now(), options)
           : 0,
       );

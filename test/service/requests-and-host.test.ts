@@ -351,6 +351,10 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 1, revenue_cents: "5900" }]);
     w.clock.advance(25 * DAY);
 
+    await requests.handleOrderCancelled(tenantId, "9001");
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
+    await cro.refreshDailyRollups(tenantId, { fullBackfill: true });
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
     // 2. Seed a review for customer 501, then send signed customers/redact -> erases review & scrubs order email!
     const { reviewId } = await w.core.submitReview(tenantId, {
       subject: { kind: "product", productId: "777" },

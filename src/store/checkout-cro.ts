@@ -607,7 +607,25 @@ export async function recordCheckoutOrderAttributions(
   return rows;
 }
 
-/** Called under the same tenant lock as attribution writes and rollup refreshes. */
+const checkoutLock = "hashtextextended('reviews.checkout_orders:' || $1::uuid::text, 0)";
+
+// Lock the lifecycle first. A shared checkout lock allows ordinary orders and
+// refreshes in parallel. Start the actual read in the *next* statement so it
+// sees any cancellation or erasure that committed during the wait.
+export async function beginCheckoutWrite(db: Db, tenantId: string) {
+  const { rowCount } = await db.query(
+    `with live as materialized (
+       select id from tenant
+       where id = $1 and uninstalled_at is null and redact_requested_at is null and redacted_at is null
+       for share
+     )
+     select pg_advisory_xact_lock_shared(${checkoutLock}) from live`,
+    [tenantId],
+  );
+  return rowCount === 1;
+}
+
+/** Called with the tenant lifecycle locked, before rebuilding affected days. */
 export async function removeCheckoutOrders(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -616,25 +634,37 @@ export async function removeCheckoutOrders(
   now: Date,
 ) {
   if (!orderIds.length) return;
-  const { rows } = await db.query<{ day: string }>(
-    `
-    with removed as (
-      delete from checkout_cro_order_attribution
-      where tenant_id = $1 and order_id = any($2::text[])
-      returning cart_token, attributed_at
-    ), exposures as (
-      delete from checkout_cro_exposure
-      where tenant_id = $1 and $3::boolean and cart_token in (select cart_token from removed)
-      returning exposed_at
-    )
-    select (attributed_at at time zone 'UTC')::date::text as day from removed
-    union
-    select (exposed_at at time zone 'UTC')::date::text from exposures
-  `,
-    [tenantId, orderIds, reason === "erased"],
-  );
+  await db.query(`select pg_advisory_xact_lock(${checkoutLock})`, [tenantId]);
+  // Cancellation must retain the order-to-cart link for later customer erasure.
+  const { rows } =
+    reason === "cancelled"
+      ? await db.query<{ day: string }>(
+          `
+      update checkout_cro_order_attribution set cancelled_at=$3
+      where tenant_id=$1 and order_id=any($2::text[]) and cancelled_at is null
+      returning (attributed_at at time zone 'UTC')::date::text as day
+    `,
+          [tenantId, orderIds, now],
+        )
+      : await db.query<{ day: string }>(
+          `
+      with removed as (
+        delete from checkout_cro_order_attribution
+        where tenant_id = $1 and order_id = any($2::text[])
+        returning cart_token, attributed_at
+      ), exposures as (
+        delete from checkout_cro_exposure
+        where tenant_id = $1 and cart_token in (select cart_token from removed)
+        returning exposed_at
+      )
+      select (attributed_at at time zone 'UTC')::date::text as day from removed
+      union
+      select (exposed_at at time zone 'UTC')::date::text from exposures
+    `,
+          [tenantId, orderIds],
+        );
   if (!rows.length) return;
-  const days = rows.map((r) => r.day).sort();
+  const days = [...new Set(rows.map((r) => r.day))].toSorted();
   // A day can now be empty. Clear its derived records in this transaction
   // before recomputing the remaining variants, even outside the rolling window.
   await db.query(
@@ -677,7 +707,7 @@ export async function refreshDailyRollupsSql(
               min(currency_code) as first_code, max(currency_code) as last_code,
               sum(order_total_cents) as total
        from checkout_cro_order_attribution
-       where tenant_id = $1 and ${range("attributed_at")}
+       where tenant_id = $1 and cancelled_at is null and ${range("attributed_at")}
        group by experiment_id, variant_key, (attributed_at at time zone 'UTC')::date, cart_token
      ),
      ord_days as (
@@ -750,7 +780,7 @@ export async function readExperimentAggregates(
               min(currency_code) as first_code, max(currency_code) as last_code,
               sum(order_total_cents) as total
        from checkout_cro_order_attribution
-       where tenant_id = $1 and experiment_id = $2
+       where tenant_id = $1 and experiment_id = $2 and cancelled_at is null
        group by variant_key, cart_token
      ),
      ord_agg as (
