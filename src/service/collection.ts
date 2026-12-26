@@ -319,9 +319,14 @@ async function assertMediaUploadAllowed(
   kind: "image" | "video" | "any",
   lock: boolean,
   sha256?: string,
-): Promise<{ reviewId: string; duplicate?: { mediaId: string; storageKey: string } }> {
+): Promise<{
+  reviewId: string;
+  requiresMediaApproval: boolean;
+  duplicate?: { mediaId: string; storageKey: string };
+}> {
   await lockActiveTenant(db, claims.tenantId);
   let reviewId: string;
+  let requiresMediaApproval = true;
   if (typeof target !== "string") {
     if (claims.orderId === null) throw new ReviewError("not_found");
     const current = await reviewableOrder(db, claims, lock ? "share" : undefined);
@@ -330,33 +335,39 @@ async function assertMediaUploadAllowed(
     const match = eligible.get(target.productId);
     if (!match || target.binding !== match.binding) throw new ReviewError("not_found");
     reviewId = match.reviewId;
-    if (sha256) {
-      const { rows } = await db.query<{ mediaId: string; storageKey: string; status: string }>(
-        `select m.id as "mediaId", m.storage_key as "storageKey", m.status
-           from review_media m join review_media_blob b
-             on b.tenant_id=m.tenant_id and b.media_id=m.id
-          where m.tenant_id=$1 and m.review_id=$2 and m.kind=$3 and b.sha256=$4
-          order by m.status='rejected' limit 1`,
-        [claims.tenantId, reviewId, kind, sha256],
-      );
-      const duplicate = rows[0];
-      if (duplicate?.status === "rejected") throw new ReviewError("illegal_transition");
-      if (duplicate) return { reviewId, duplicate };
-    }
   } else {
     reviewId = target;
     if (claims.orderId !== null) {
       await readAuthorizedOrderForToken(db, claims, lock ? "share" : undefined);
     }
     if (!isUuid(reviewId)) throw new ReviewError("not_found");
-    const owner = await db.query<{ state: string }>(
-      `select state from review where tenant_id = $1 and id = $2 and state <> 'erased'
+    const owner = await db.query<{ state: string; receipted: boolean }>(
+      `select state, exists (
+          select 1 from collection_command where tenant_id=$1 and review_id=$2
+        ) as receipted from review where tenant_id = $1 and id = $2 and state <> 'erased'
          and ($3::text is null or order_id = $3)${lock ? " for update" : ""}`,
       [claims.tenantId, reviewId, claims.orderId],
     );
     if (!owner.rows[0]) throw new ReviewError("not_found");
-    const { state } = owner.rows[0];
+    // Either endpoint may win the review lock for a receipted submission.
+    // Use the same approval and retry rules regardless of arrival order.
+    const { state, receipted } = owner.rows[0];
+    requiresMediaApproval = receipted;
     if (state !== "pending" && state !== "published") throw new ReviewError("illegal_transition");
+  }
+
+  if (requiresMediaApproval && sha256) {
+    const { rows } = await db.query<{ mediaId: string; storageKey: string; status: string }>(
+      `select m.id as "mediaId", m.storage_key as "storageKey", m.status
+           from review_media m join review_media_blob b
+             on b.tenant_id=m.tenant_id and b.media_id=m.id
+          where m.tenant_id=$1 and m.review_id=$2 and m.kind=$3 and b.sha256=$4
+          order by m.status='rejected' limit 1`,
+      [claims.tenantId, reviewId, kind, sha256],
+    );
+    const duplicate = rows[0];
+    if (duplicate?.status === "rejected") throw new ReviewError("illegal_transition");
+    if (duplicate) return { reviewId, requiresMediaApproval, duplicate };
   }
 
   if (kind === "any") {
@@ -373,7 +384,7 @@ async function assertMediaUploadAllowed(
         reason: kind === "image" ? "max_images_exceeded" : "max_videos_exceeded",
       });
   }
-  return { reviewId };
+  return { reviewId, requiresMediaApproval };
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
@@ -545,7 +556,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           }
         }
         const inserted = await insertSanitizedMedia(db, {
-          requiresMediaApproval: typeof target !== "string",
+          requiresMediaApproval: final.requiresMediaApproval,
           tenantId: claims.tenantId,
           reviewId,
           kind,

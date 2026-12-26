@@ -168,6 +168,66 @@ describe("media upload pipeline hardening", () => {
   }
 
   for (const host of ["shopify", "commerce"] as const) {
+    it(`keeps a single pending file when the initial ${host} upload finishes after a later retry`, async () => {
+      const paused = deferred(),
+        resume = deferred();
+      const stored: string[] = [],
+        discarded: string[] = [];
+      const { tenantId, reviewId, handler, upload, attach, reopen } = await returningBuyer(
+        `retry-${host}`,
+        {
+          async putMediaBlob({ storageKey }) {
+            stored.push(storageKey);
+            if (stored.length === 1) {
+              paused.resolve();
+              await resume.promise;
+            }
+          },
+          async deleteMediaBlob(key) {
+            discarded.push(key);
+          },
+        },
+        host,
+      );
+      const first = handler(upload(countingBody([minimalJpeg()]).stream));
+      await paused.promise;
+      try {
+        const binding = await reopen();
+        assert(binding);
+        expect((await attach(binding).response).status).toBe(201);
+      } finally {
+        resume.resolve();
+      }
+      expect((await first).status).toBe(201);
+      const media = await w.pool.query(
+        "select status,storage_key from review_media where tenant_id=$1 and review_id=$2",
+        [tenantId, reviewId],
+      );
+      expect(media.rows).toEqual([{ status: "pending", storage_key: stored[1] }]);
+      expect(discarded).toEqual([stored[0]]);
+    });
+
+    it(`deduplicates an earlier ${host} submission file and requires its separate approval`, async () => {
+      const { tenantId, reviewId, handler, upload, attach, reopen } = await returningBuyer(
+        `earlier-${host}`,
+        {},
+        host,
+      );
+      expect((await handler(upload(countingBody([minimalJpeg()]).stream))).status).toBe(201);
+      const binding = await reopen();
+      assert(binding);
+      expect((await attach(binding).response).status).toBe(201);
+      await w.core.decide(
+        tenantId,
+        reviewId,
+        { action: "publish", revision: 1 },
+        lead,
+        randomUUID(),
+      );
+      const after = await w.core.moderationItem(tenantId, reviewId);
+      expect(after.review.media).toMatchObject([{ status: "pending" }]);
+    });
+
     for (const mode of ["single", "bulk", "recovery"]) {
       it(`keeps later media pending when a stale ${host} ${mode} decision arrives`, async () => {
         const { tenantId, reviewId, attach, reopen } = await returningBuyer(
