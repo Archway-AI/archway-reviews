@@ -116,7 +116,7 @@ export function ReplyHistory(props: {
   readonly reviewId: string;
   readonly replyCount: number;
   readonly reviewPublished: boolean;
-  readonly onShown?: () => void;
+  readonly onShown?: (replyId: string) => void;
 }) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
@@ -175,7 +175,7 @@ export function ReplyHistory(props: {
                                 replyId={reply.id}
                                 onShown={() => {
                                   replies.reload();
-                                  props.onShown?.();
+                                  props.onShown?.(reply.id);
                                 }}
                               />
                             )}
@@ -378,7 +378,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiDraft, setAiDraft] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ replyId: string; message: string } | null>(null);
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -416,7 +416,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       success: (reply) =>
         reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
       onSuccess: (reply) => {
-        setNotice(reply.notice ?? null);
+        setNotice(reply.notice ? { replyId: reply.id, message: reply.notice } : null);
         commandId.current = null;
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
@@ -462,7 +462,9 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
           reviewPublished={props.item.state === "published"}
-          onShown={() => setNotice(null)}
+          onShown={(replyId) =>
+            setNotice((current) => (current?.replyId === replyId ? null : current))
+          }
         />
       ) : null}
 
@@ -581,8 +583,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       ) : null}
 
       {notice ? (
-        <p role="alert" data-reply-notice="" className="text-sm text-ds-warning">
-          {notice}
+        <p role="alert" data-reply-notice={notice.replyId} className="text-sm text-ds-warning">
+          {notice.message}
         </p>
       ) : null}
 
