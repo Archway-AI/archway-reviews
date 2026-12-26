@@ -268,7 +268,8 @@ export interface FormClientStrings {
     readonly skip: string;
     readonly feature: string;
     readonly duration: string;
-    readonly durationTerms: readonly string[];
+    /** Language-specific cues, not positional translations. */
+    readonly durationTerms: readonly [string, ...string[]];
   };
   readonly checkReceipt: string;
   readonly pendingReceipt: string;
