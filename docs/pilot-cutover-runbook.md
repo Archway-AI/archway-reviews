@@ -450,7 +450,8 @@ keeps working while 0036 to 0046 run. No test has upgraded a filled database.
    `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`. It lists 0036 to 0046. Without
    `BYPASSRLS`, 0041 silently leaves old language values, and later changes to those reviews fail.
 4. As the owner, run `scripts/grant-app-role.sql` from the same checkout. The image does not hold
-   it. The release starts without these grants and then fails on the new tables.
+   it. The migrations already grant their own tables and functions to `reviews_app`. The script
+   sets the full list again, so a grant that went missing earlier comes back.
 5. Run the privilege check under **Verify** above.
 6. Start this release. Check `/readyz`, the start log, a product page and a shared product page.
 
