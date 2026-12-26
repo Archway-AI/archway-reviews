@@ -6,24 +6,31 @@ export interface RatingSnapshot {
   id: string;
   stars: readonly number[];
 }
-function index(input: unknown) {
+
+function subjectKey(row: Pick<RatingSnapshot, "scope" | "id">, fields: number) {
+  if (
+    !row ||
+    typeof row !== "object" ||
+    Object.keys(row).length !== fields ||
+    !["store", "product", "group"].includes(row.scope) ||
+    typeof row.id !== "string" ||
+    !isSafeKey(row.id)
+  )
+    throw new TypeError("Expected a known scope and a catalog ID");
+  return row.scope + "/" + row.id;
+}
+
+function index(input: unknown, result = new Map<string, RatingSnapshot>()) {
   if (!Array.isArray(input) || input.length === 0)
     throw new TypeError("Expected nonempty rating snapshots");
-  const result = new Map<string, RatingSnapshot>();
   for (const row of input as RatingSnapshot[]) {
+    const key = subjectKey(row, 3);
     if (
-      !row ||
-      typeof row !== "object" ||
-      Object.keys(row).length !== 3 ||
-      !["store", "product", "group"].includes(row.scope) ||
-      typeof row.id !== "string" ||
-      !isSafeKey(row.id) ||
       !Array.isArray(row.stars) ||
       row.stars.length !== 5 ||
       row.stars.some((x) => !Number.isSafeInteger(x) || x < 0)
     )
       throw new TypeError("Expected scope, catalog ID and five nonnegative integer counts");
-    const key = row.scope + "/" + row.id;
     if (result.has(key)) throw new TypeError("Duplicate subject in snapshot");
     result.set(key, row);
   }
@@ -44,8 +51,10 @@ export function isRatingSnapshotList(value: unknown): value is RatingSnapshot[] 
 
 /** Never cancel differences across products, across groups or across ratings. */
 export function reconcileRatings(reference: unknown, candidate: unknown) {
-  const before = index(reference),
-    after = index(candidate);
+  return compare(index(reference), index(candidate));
+}
+
+function compare(before: Map<string, RatingSnapshot>, after: Map<string, RatingSnapshot>) {
   const differences: { subject: string; reason: string; byStar: number[] | null }[] = [];
   for (const [subject, left] of before) {
     const right = after.get(subject);
@@ -61,6 +70,50 @@ export function reconcileRatings(reference: unknown, candidate: unknown) {
   for (const subject of after.keys()) {
     differences.push({ subject, reason: "only_in_candidate", byStar: null });
   }
-  differences.sort((a, b) => (a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0));
-  return { matched: differences.length === 0, subjects: before.size + after.size, differences };
+  return {
+    matched: differences.length === 0,
+    subjects: before.size + after.size,
+    differences: differences.toSorted((a, b) =>
+      a.subject < b.subject ? -1 : a.subject > b.subject ? 1 : 0,
+    ),
+  };
+}
+
+function indexParts(parts: Iterable<unknown>) {
+  const result = new Map<string, RatingSnapshot>();
+  for (const part of parts) {
+    index(part, result);
+    if (result.size > 300_000) throw new RangeError("Too many subjects");
+  }
+  if (!result.size) throw new TypeError("Missing snapshot");
+  return result;
+}
+
+/** Require a separate catalog so the same omission on both sides cannot pass. */
+export function reconcileRatingParts(
+  source: Iterable<unknown>,
+  candidate: Iterable<unknown>,
+  inventory: unknown,
+) {
+  if (!Array.isArray(inventory) || !inventory.length || inventory.length > 300_000)
+    throw new TypeError("Invalid inventory");
+  const expected = new Set<string>();
+  for (const row of inventory) {
+    const key = subjectKey(row, 2);
+    if (expected.has(key)) throw new TypeError("Duplicate inventory subject");
+    expected.add(key);
+  }
+  const before = indexParts(source),
+    after = indexParts(candidate);
+  const unexpected: string[] = [];
+  for (const key of before.keys()) if (!expected.delete(key)) unexpected.push(key);
+  for (const key of after.keys())
+    if (!before.has(key) && !expected.delete(key)) unexpected.push(key);
+  const result = compare(before, after);
+  const missingFromBoth = [...expected].toSorted();
+  return {
+    ...result,
+    matched: result.matched && !unexpected.length && !missingFromBoth.length,
+    inventory: { subjects: inventory.length, missingFromBoth, unexpected: unexpected.toSorted() },
+  };
 }

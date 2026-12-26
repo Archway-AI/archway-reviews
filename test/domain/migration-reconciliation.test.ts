@@ -37,8 +37,9 @@ describe("Independent rating checks", () => {
   });
 });
 
+const row = (id: string, n = 0) => ({ scope: "product", id, stars: [0, 0, 0, 0, n] });
+
 it("orders only discrepancies by the full case-sensitive key and counts matching subjects once", () => {
-  const row = (id: string, n = 0) => ({ scope: "product", id, stars: [0, 0, 0, 0, n] });
   const reference = [row("Z"), row("a", Number.MAX_SAFE_INTEGER), row("same")];
   const candidate = [row("same"), row("A"), row("a")];
   const expected = {
