@@ -130,6 +130,17 @@ alone cannot establish who wrote a response or its edit history.
   reply. Unexpected public text and multiple imports with any visible reply
   also trigger investigation. This models visibility in the snapshot.
   Confirm the actual storefront and any cached responses separately.
+- `restrictedPublicReplies` counts single imported replies marked for display
+  that conflict with a saved restriction on the same text and product. The
+  check includes linked aliases across vendors, product-wide restrictions
+  and the current variant. It also checks held reviews before they could
+  go live. Multiple imported replies and shared targets already require
+  manual investigation and skip this single-reply check. The offline
+  cursor groups linked aliases across the tenant before filtering to one
+  vendor. Allow for a tenant-wide sort on the offline database.
+  Check unlinked identities separately. A new public CSV never clears an
+  earlier privacy decision. Keep the switch paused and investigate the source
+  of the conflict. The comparison does not change visibility.
 
 The generation check applies to the current tenant. `import_batch` has no
 lifecycle generation column, so a matching batch may predate a reinstall.

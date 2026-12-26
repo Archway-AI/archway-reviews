@@ -121,20 +121,30 @@ type Observation = {
   shown: boolean;
   emailed: boolean;
   posted: Date | null;
+  restricted: boolean;
 };
 
 // Fetch bounded pages from one snapshot. Only hashed identifiers, text and
 // product keys cross the database boundary. Never fetch erased text.
 // Drive both unique lookups from refs. With fresh imports and stale statistics,
 // an unrestricted join can rescan every tenant revision once per reference.
+// Collect aliases before narrowing to the vendor. Shared targets already fail
+// reconciliation. Do not repeat their entire alias set for every source ID.
 async function* observations(db: Db, tenant: string, source: string) {
   await db.query(
     `declare ledger_refs no scroll cursor for
     with refs as materialized (
-      select source_id,review_id,false as tombstone from review_external_ref
-        where tenant_id=$1 and source=$2
+      select source_id,review_id,false as tombstone,aliases
+      from (
+        select source_id,source,review_id,
+               case when count(*) filter(where source=$2) over links=1
+                    then array_agg(import_reply_reference(tenant_id,source,source_id)) over links
+               end as aliases
+        from review_external_ref where tenant_id=$1
+        window links as (partition by review_id)
+      ) linked where source=$2
       union all
-      select source_id,review_id,true from erasure_tombstone
+      select source_id,review_id,true,null from erasure_tombstone
         where tenant_id=$1 and source=$2
       limit ${maxReferences + 1}
     )
@@ -143,6 +153,18 @@ async function* observations(db: Db, tenant: string, source: string) {
            r.state,r.held_back_as as hold,r.source as origin,r.submitted_at as time,
            r.published_rating as projection,v.rating,
            p.copies,p.reply,p.shown,p.emailed,p.posted,
+           case when p.shown and p.copies=1 then exists (
+             select 1
+             from unnest(f.aliases) alias_key(ref)
+             join lateral (
+               select 1 from import_reply_restriction h
+               where h.tenant_id=$1 and h.reference_digest=alias_key.ref
+                 and h.product_digest=import_reply_permission(alias_key.ref,r.product_id,null,decode(p.reply,'hex'))
+                 and (h.permission_digest=h.product_digest
+                      or h.permission_digest=import_reply_permission(alias_key.ref,r.product_id,r.variant_id,decode(p.reply,'hex')))
+               limit 1
+             ) veto on true
+           ) else false end as restricted,
            encode(sha256(convert_to(v.body,'UTF8') || decode('00','hex') ||
                   convert_to(coalesce(v.title,''),'UTF8')),'hex') as content,
            encode(sha256(convert_to(coalesce(r.product_id,''),'UTF8') || decode('00','hex') ||
@@ -208,6 +230,7 @@ async function compareSnapshot(
     missingReplies: 0,
     unexpectedReplies: 0,
     multipleReplies: 0,
+    restrictedPublicReplies: 0,
     emailedReplies: 0,
     replyContentDifferences: 0,
     replyPermissionDifferences: 0,
@@ -253,6 +276,9 @@ async function compareSnapshot(
       (observedPublic && (actual.copies !== 1 || actual.reply !== row.reply?.digest))
     )
       flag("replyExposureDifferences");
+    // A historical privacy decision can predate both exports or use another alias.
+    // Match only this stored reply and product, including any all-variant veto.
+    if (actual.restricted) flag("restrictedPublicReplies");
     if (actual.emailed) flag("emailedReplies");
     if (actual.copies > 1) flag("multipleReplies");
     if (!row.reply && actual.copies) flag("unexpectedReplies");

@@ -8,7 +8,8 @@ import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
-import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
+import { saveReplyRestrictions } from "../../src/store/import-reply-restrictions.ts";
+import { withRepeatableReadTenantTransaction, withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, type World } from "../support/world.ts";
@@ -182,6 +183,47 @@ it.each(cases)(
 
 const withReply = (id: string, reply: string, shown: string, status = "published") =>
   [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
+
+it("holds a public import when an earlier private restriction survives under another alias", async () => {
+  const rows = [
+    withReply("open", "Reviewed reply", "yes"),
+    withReply("two", "Different reply", "yes"),
+  ];
+  const { a, b, pin, id, receive } = await fixture("yotpo", "shopify", rows, rows.toReversed(), {
+    replies: true,
+  });
+  await receive(a);
+  await receive(b);
+  const read = () => reconcileReviewLedger(pool, pin, a, b);
+  await world.pool.query(
+    `insert into review_external_ref(tenant_id,review_id,source,source_id)
+     select tenant_id,review_id,'import_okendo','prior-' || source_id from review_external_ref
+     where tenant_id=$1 and source='import_yotpo'`,
+    [id],
+  );
+  const restrict = async (sourceId: string, productId: string, variantId: string | null) =>
+    withTenantTransaction(pool, id, (db) =>
+      saveReplyRestrictions(db, id, [
+        { source: "import_okendo", sourceId, productId, variantId, digest: sha("Reviewed reply") },
+      ]),
+    );
+  await restrict("prior-two", "17", null);
+  await restrict("prior-open", "18", null);
+  await restrict("prior-open", "17", "other-variant");
+  expect((await read()).needsReview).toBe(false);
+  await restrict("prior-open", "17", null);
+  const report = await read();
+  expect(report.needsReview).toBe(true);
+  expect(report.snapshot).toMatchObject({
+    linked: 2,
+    matchedFields: 1,
+    restrictedPublicReplies: 1,
+    replyPermissionDifferences: 0,
+    replyExposureDifferences: 0,
+  });
+  expect(JSON.stringify(report)).not.toContain("Reviewed reply");
+  expect(await read()).toEqual(report);
+});
 
 it.each(cases)(
   "checks the imported reply on $vendor / $host without disclosing private text or repairing it",
