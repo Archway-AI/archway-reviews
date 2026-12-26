@@ -836,7 +836,10 @@ export interface ReviewsAdminClient {
     reviewId: string,
     page?: { readonly limit?: number; readonly offset?: number },
   ): Promise<AdminReviewReplyPage>;
-  getReviewTimeline(reviewId: string): Promise<AdminReviewTimeline>;
+  getReviewTimeline(
+    reviewId: string,
+    options?: { readonly decisionId: string; readonly signal?: AbortSignal },
+  ): Promise<AdminReviewTimeline>;
   setReviewAffiliation(
     reviewId: string,
     input: AdminReviewAffiliationInput,
@@ -2705,13 +2708,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/reviews/${seg(reviewId)}/replies${query(page)}`,
         pageOf(isReviewReply, REPLY_PAGE),
       ),
-    getReviewTimeline: async (reviewId) =>
+    getReviewTimeline: async (reviewId, options) =>
       sameReview(
         reviewId,
         await call<AdminReviewTimeline>(
           "GET",
-          `/v1/admin/reviews/${seg(reviewId)}/timeline`,
+          `/v1/admin/reviews/${seg(reviewId)}/timeline${query({ decisionId: options?.decisionId })}`,
           isTimeline,
+          undefined,
+          options,
         ),
         (timeline) => [
           timeline.reviewId,

@@ -106,6 +106,36 @@ describe("W0d bulkDecide", () => {
     expect(retry.calls[0]?.body).toEqual(guarded);
   });
 
+  it("scopes history to the chosen decision and forwards cancellation", async () => {
+    const controller = new AbortController();
+    const client = createReviewsAdminClient({
+      baseUrl: "https://api.example.test",
+      fetchImpl: async (url, init) => {
+        expect(init?.method).toBe("GET");
+        expect(init?.signal).toBe(controller.signal);
+        expect(String(url)).toBe(
+          "https://api.example.test/v1/admin/reviews/r1/timeline?decisionId=d1",
+        );
+        return new Response(
+          JSON.stringify({
+            reviewId: "r1",
+            entries: [
+              {
+                kind: "decision",
+                at: ISO,
+                decision: { ...DECISION, actor: { ...DECISION.actor, id: null } },
+              },
+            ],
+          }),
+        );
+      },
+    });
+    expect(
+      (await client.getReviewTimeline("r1", { decisionId: "d1", signal: controller.signal }))
+        .entries,
+    ).toMatchObject([{ kind: "decision", decision: { id: "d1", actor: { id: null } } }]);
+  });
+
   it("posts the command and decodes a partial result", async () => {
     const result = {
       succeeded: [{ reviewId: "r1", decision: DECISION }],

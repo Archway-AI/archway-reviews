@@ -23,6 +23,7 @@ import {
 } from "../../../client.ts";
 import { useAction, useStudio } from "../../runtime.tsx";
 import { Field, inputClass, Mono } from "../../ui.tsx";
+import { BulkHistory } from "./BulkHistory.tsx";
 import { FLAG_CHECK_LABELS, REASON_LABELS, selectableFlags } from "./evidence.ts";
 
 /** Mirrors MAX_BULK_ITEMS in src/service/bulk-moderation.ts (kept local so the browser bundle skips server code). */
@@ -40,17 +41,17 @@ export interface BulkTarget extends AdminBulkDecideItem {
   readonly label: string;
 }
 
-type Success = BulkTarget & {
-  readonly decisionId: string | null;
+export type BulkReceipt = BulkTarget & {
+  readonly decisionId: string;
+  readonly canUndo: boolean;
   readonly returned?: "undone" | "queued";
 };
-type Rejection = Success & { readonly decisionId: string };
 
 /** What one bulk submit did, with each refused review named the way its queue row names it. */
 export interface BulkOutcome {
   readonly intent: BulkIntent;
   readonly commandId: string;
-  readonly succeeded: readonly Success[];
+  readonly succeeded: readonly BulkReceipt[];
   readonly failed: readonly (BulkTarget & { readonly code: string; readonly message: string })[];
 }
 
@@ -94,14 +95,13 @@ export async function submitBulk(
         ...(previous?.succeeded ?? []),
         ...result.succeeded.map(({ reviewId, decision }) => ({
           ...sent.get(canonicalId(reviewId))!,
-          decisionId:
+          decisionId: decision.id,
+          canUndo:
             intent.action === "reject" &&
             decision.action === "reject" &&
             decision.scope === "review" &&
             decision.stateBefore === "pending" &&
-            decision.stateAfter === "rejected"
-              ? decision.id
-              : null,
+            decision.stateAfter === "rejected",
         })),
       ],
       failed: [
@@ -195,9 +195,11 @@ export function BulkOutcomeNotice(props: {
 }) {
   const { intent, succeeded, failed } = props.outcome;
   const [targetId, setTargetId] = useState<string>();
-  const rejections = succeeded.filter((row): row is Rejection => row.decisionId !== null);
-  const target = rejections.find((row) => row.decisionId === targetId && !row.returned);
-  const undone = rejections.filter((row) => row.returned === "undone").length;
+  const [history, setHistory] = useState<{ row: BulkReceipt; trigger: HTMLButtonElement }>();
+  const target = succeeded.find(
+    (row) => row.canUndo && row.decisionId === targetId && !row.returned,
+  );
+  const undone = succeeded.filter((row) => row.returned === "undone").length;
   const unknown = failed.filter(({ code }) => unconfirmed(code)).length;
   const refused = failed.length - unknown;
   const retryIds = new Set(props.retry.map((row) => row.reviewId));
@@ -273,35 +275,52 @@ export function BulkOutcomeNotice(props: {
           ) : null}
         </>
       ) : null}
-      {rejections.length > 0 ? (
+      {succeeded.length > 0 ? (
         <details>
-          <summary className="cursor-pointer font-medium">Review rejections</summary>
+          <summary className="cursor-pointer font-medium">
+            {intent.action === "reject" ? "Review rejections" : "Review publications"}
+          </summary>
           <ul className="mt-2 space-y-2">
-            {rejections.map((row) => (
-              <li
-                key={row.decisionId}
-                className="flex flex-wrap items-center justify-between gap-2"
-              >
+            {succeeded.map((row) => (
+              <li key={row.reviewId} className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0">
                   {row.label} · <Mono>{row.reviewId}</Mono>
                 </span>
-                {row.returned ? (
-                  <span>{row.returned === "undone" ? "Rejection undone" : "Back in queue"}</span>
-                ) : (
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={props.disabled}
-                    aria-label={`Undo rejection for ${row.label}, ${row.reviewId}`}
-                    onClick={() => setTargetId(row.decisionId)}
+                    aria-label={`Check history for ${row.label}, ${row.reviewId}`}
+                    onClick={(event) => setHistory({ row, trigger: event.currentTarget })}
                   >
-                    Undo rejection
+                    Check history
                   </Button>
-                )}
+                  {row.returned ? (
+                    <span>{row.returned === "undone" ? "Rejection undone" : "Back in queue"}</span>
+                  ) : row.canUndo ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={props.disabled}
+                      aria-label={`Undo rejection for ${row.label}, ${row.reviewId}`}
+                      onClick={() => setTargetId(row.decisionId)}
+                    >
+                      Undo rejection
+                    </Button>
+                  ) : null}
+                </div>
               </li>
             ))}
           </ul>
         </details>
+      ) : null}
+      {history ? (
+        <BulkHistory
+          {...history}
+          commandId={props.outcome.commandId}
+          intent={intent}
+          onClose={() => setHistory(undefined)}
+        />
       ) : null}
       {target ? (
         <UndoRejection
@@ -324,7 +343,7 @@ function UndoRejection({
   onCancel,
   onUndo,
 }: {
-  target: Rejection;
+  target: BulkReceipt;
   disabled: boolean;
   onCancel: () => void;
   onUndo: () => void;

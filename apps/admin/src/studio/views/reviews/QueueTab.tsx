@@ -1026,7 +1026,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
       queueData.map(({ review }) => [canonicalId(review.id), review.pending.n]),
     );
     const succeeded = bulkOutcome.succeeded.map((row) =>
-      row.decisionId &&
+      row.canUndo &&
       !row.returned &&
       pending.get(canonicalId(row.reviewId)) === row.expectedRevision
         ? { ...row, returned: "queued" as const }

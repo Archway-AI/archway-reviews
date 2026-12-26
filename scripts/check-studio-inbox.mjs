@@ -165,6 +165,27 @@ try {
       const rejectMs = performance.now() - startReject;
       assert(await dana.isChecked());
       await byKey(page.locator("[data-bulk-outcome] summary"));
+      const historyMs = [];
+      const checkHistory = async (name, action, reversed) => {
+        const trigger = page.getByRole("button", { name });
+        const start = performance.now();
+        await byKey(trigger);
+        await dialog.getByText(action, { exact: true }).waitFor();
+        historyMs.push(Math.round(performance.now() - start));
+        assert.equal(
+          await dialog.getByText("Decision reversed", { exact: true }).count(),
+          reversed ? 1 : 0,
+        );
+        assert.equal(await dialog.locator("li").count(), reversed ? 2 : 1);
+        assert.doesNotMatch(await dialog.innerText(), /rating|flagId|person-sample-owner/);
+        assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "hidden" });
+        await page.locator("[data-bulk-outcome] button:focus").waitFor();
+        assert(await trigger.evaluate((el) => el === document.activeElement));
+      };
+      const rejection = /^Check history for Marcus/;
+      await checkHistory(rejection, "Rejected · Personal information", false);
       const undo = page.getByRole("button", { name: /^Undo rejection for Marcus/ });
       await byKey(undo);
       await dialog.getByText(/may publish automatically/).waitFor();
@@ -179,6 +200,11 @@ try {
       const undoMs = performance.now() - startUndo;
       assert(!(await marcus.isChecked()));
       assert(await dana.isChecked());
+      await checkHistory(rejection, "Rejected · Personal information", true);
+      await byKey(button("Publish selected (1)"));
+      await page.locator("[data-bulk-outcome]").getByText("1 published", { exact: true }).waitFor();
+      await byKey(page.locator("[data-bulk-outcome] summary"));
+      await checkHistory(/^Check history for Dana/, "Published", false);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.goto(origin + "/analytics");
       for (const [range, sent, submitted] of [
@@ -266,6 +292,7 @@ try {
           reorders,
           rejectMs,
           undoMs,
+          historyMs,
         }),
       );
       await page.close();

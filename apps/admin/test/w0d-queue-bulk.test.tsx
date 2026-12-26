@@ -128,6 +128,54 @@ describe("W0d bulk moderation: selection", () => {
     expect(view.container.textContent).not.toContain("Publish selected");
     expect(bulkDecide).toHaveBeenCalledTimes(1);
   });
+  it("reads just the selected receipt in a 50-row batch and cancels the read when stores change", async () => {
+    const items = await queueOf(50);
+    const store = createSampleReviewsAdminClient();
+    const decision = (await store.getDecidedReview("rev-d-201")).decision;
+    const pending = deferred<Awaited<ReturnType<ReviewsAdminClient["getReviewTimeline"]>>>();
+    const getReviewTimeline = vi
+      .fn<ReviewsAdminClient["getReviewTimeline"]>()
+      .mockReturnValue(pending.promise);
+    const view = mount(queueForTenant("A"), {
+      client: {
+        ...store,
+        getModerationQueue: async () => items,
+        bulkDecide: async ({ commandId, items }) => ({
+          succeeded: items.map(({ reviewId }) => ({
+            reviewId,
+            decision: {
+              ...decision,
+              reviewId,
+              id: "d-" + reviewId,
+              commandId: commandId + ":" + reviewId,
+            },
+          })),
+          failed: [],
+        }),
+        getReviewTimeline,
+      },
+    });
+    mounted.push(view);
+    await settle();
+    click(view.container.querySelector('[data-bulk-bar] [role="checkbox"]')!);
+    click(byText(view.container, "button", "Publish selected (50)"));
+    await settle();
+    expect(getReviewTimeline).not.toHaveBeenCalled();
+    click(view.container.querySelector('[aria-label^="Check history for Buyer 50 "]')!);
+    await settle();
+    expect(getReviewTimeline).toHaveBeenCalledTimes(1);
+    expect(getReviewTimeline.mock.calls[0]![0]).toBe("rev-bulk-50");
+    const { signal, decisionId } = getReviewTimeline.mock.calls[0]![1]!;
+    expect(decisionId).toBe("d-rev-bulk-50");
+    expect(signal?.aborted).toBe(false);
+    view.rerender(queueForTenant("B"));
+    await settle();
+    expect(signal?.aborted).toBe(true);
+    pending.resolve({ reviewId: "rev-bulk-50", entries: [] });
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(view.container.querySelector("[data-bulk-outcome]")).toBeNull();
+  });
   it("forgets the rejection draft and selection when the review leaves and returns", async () => {
     const items = await queueOf(1);
     const { view, allBox, barButton } = await mountQueue(items, {});
@@ -467,6 +515,7 @@ describe("W0d bulk moderation: submit", () => {
       .mockImplementation(store.decideReview);
     const { view, allBox, barButton } = await mountQueue(items, {
       bulkDecide: store.bulkDecide,
+      getReviewTimeline: store.getReviewTimeline,
       getModerationQueue: async () =>
         (await store.getModerationQueue()).filter(({ review }) =>
           items.some((item) => item.review.id === review.id),
@@ -512,9 +561,88 @@ describe("W0d bulk moderation: submit", () => {
       (entry) => entry.kind === "decision",
     );
     expect(events.map((event) => event.decision.action)).toEqual(["reject", "revert"]);
+    expect(notice.querySelectorAll('[aria-label^="Check history for"]')).toHaveLength(1);
+    click(byText(notice, "button", "Check history"));
+    await settle();
+    expect(dialog()?.textContent).toContain("Rejected");
+    expect(dialog()?.textContent).toContain("Personal information");
+    expect(dialog()?.textContent).toContain("Decision reversed");
+    expect(dialog()?.textContent).not.toMatch(/rating|flagId|person-sample-owner/);
+    expect(decideReview).toHaveBeenCalledTimes(2);
     expect((await store.getModerationQueue()).some((item) => item.review.id === "rev-q-102")).toBe(
       true,
     );
+  });
+
+  it("checks a publication on demand and never substitutes other events or a cached read", async () => {
+    const store = createSampleReviewsAdminClient();
+    const items = (await store.getModerationQueue()).slice(0, 2);
+    const bulkDecide = vi.fn(store.bulkDecide);
+    const getReviewTimeline = vi.fn(store.getReviewTimeline);
+    const { view, allBox, barButton } = await mountQueue(items, { bulkDecide, getReviewTimeline });
+    click(allBox());
+    click(barButton(/Publish selected/) as HTMLButtonElement);
+    await settle();
+    expect(getReviewTimeline).not.toHaveBeenCalled();
+    const history = view.container.querySelectorAll<HTMLButtonElement>(
+      '[aria-label^="Check history for"]',
+    );
+    expect(history.length).toBe(2);
+    const trigger = history[1]!;
+    const reviewId = items[1]!.review.id;
+    const decision = (await store.getDecidedReview(reviewId)).decision;
+    click(trigger);
+    await settle();
+    expect(getReviewTimeline).toHaveBeenCalledWith(reviewId, {
+      decisionId: decision.id,
+      signal: expect.anything(),
+    });
+    expect(dialog()?.textContent).toContain(decision.id);
+    expect(dialog()?.textContent).toContain("Published");
+    expect(dialog()?.textContent).not.toMatch(/rating|person-sample-owner|Undo rejection/);
+    click(byText(dialog()!, "button", "Done"));
+    const read = await store.getReviewTimeline(reviewId, { decisionId: decision.id });
+    for (const change of [
+      { id: "different" },
+      { revisionN: 42 },
+      { commandId: "another batch" },
+      { reviewId: "different" },
+    ]) {
+      getReviewTimeline.mockResolvedValueOnce({
+        reviewId,
+        entries: [
+          {
+            kind: "decision",
+            at: decision.at,
+            decision: {
+              ...decision,
+              evidence: null,
+              actor: { ...decision.actor, id: null },
+              ...change,
+            },
+          },
+        ],
+      });
+      click(trigger);
+      await settle();
+      expect(dialog()?.textContent).toContain("We couldn’t confirm");
+      expect(dialog()?.textContent).not.toContain("Published");
+      click(byText(dialog()!, "button", "Done"));
+    }
+    const pending = deferred<typeof read>();
+    getReviewTimeline.mockReturnValueOnce(pending.promise);
+    click(trigger);
+    await settle();
+    expect(dialog()?.textContent).toContain("Checking");
+    click(byText(dialog()!, "button", "Done"));
+    expect(getReviewTimeline.mock.calls.at(-1)?.[1]?.signal?.aborted).toBe(true);
+    getReviewTimeline.mockRejectedValueOnce(new Error("unavailable"));
+    click(trigger);
+    pending.resolve(read);
+    await settle();
+    expect(dialog()?.textContent).toContain("We couldn’t confirm");
+    expect(dialog()?.textContent).not.toContain("Published");
+    expect(bulkDecide).toHaveBeenCalledTimes(1);
   });
 
   it("never offers an undo that would expose an older published revision", async () => {

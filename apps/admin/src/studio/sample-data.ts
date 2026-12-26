@@ -6872,8 +6872,26 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         offset,
       });
     },
-    async getReviewTimeline(reviewId) {
+    async getReviewTimeline(reviewId, options) {
       const review = requireReview(state, reviewId);
+      if (options) {
+        const records = review.decisions.filter(
+          (row) =>
+            row.actor.kind === "person" &&
+            ((row.id === options.decisionId &&
+              (row.action === "publish" || row.action === "reject")) ||
+              row.revertsDecisionId === options.decisionId),
+        );
+        if (records[0]?.id !== options.decisionId) return fail(404, "not_found");
+        return out({
+          reviewId,
+          entries: records.map((row): AdminAuditEntry => ({
+            kind: "decision",
+            at: row.at,
+            decision: { ...row, evidence: null, actor: { ...row.actor, id: null } },
+          })),
+        });
+      }
       const entries = review.timeline.toSorted((a, b) => a.at.getTime() - b.at.getTime());
       return out({ reviewId, entries });
     },
