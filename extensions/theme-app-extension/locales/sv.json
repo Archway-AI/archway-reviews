@@ -1,0 +1,81 @@
+{
+  "reviews": {
+    "heading": "Kundrecensioner",
+    "count": {
+      "one": "{{ count }} recension",
+      "other": "{{ count }} recensioner"
+    },
+    "average": "{{ average }} av 5",
+    "empty": "Inga recensioner än.",
+    "stars_label": "{{ rating }} av 5 stjärnor",
+    "anonymous": "Anonym",
+    "verified_buyer": "Verifierad köpare",
+    "incentivized": "Recension mot belöning",
+    "video": "Video",
+    "photo_alt": "Kundens recensionsbild",
+    "histogram": {
+      "heading": "Betygsfördelning",
+      "stars": {
+        "one": "{{ count }} stjärna",
+        "other": "{{ count }} stjärnor"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI-sammanfattning av recensioner",
+      "basis": {
+        "one": "{{ count }} recension · {{ low }}–{{ high }}★",
+        "other": "{{ count }} recensioner · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positiva teman",
+      "critical_themes": "Kritiska teman",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Köparattribut",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Frågor och svar",
+      "merchant": "Säljare"
+    },
+    "translation": {
+      "translated_from": "Översatt från {{ language }}",
+      "view_original": "Visa original",
+      "machine_translated": "Maskinöversatt av AI"
+    }
+  },
+  "design_mode": {
+    "reviews": "Förhandsvisning av Archway-recensioner. Den här produkten har inga recensioner än. Recensioner visas här i din livebutik.",
+    "star_rating": "Förhandsvisning av Archway-stjärnbetyg. Det visas i din livebutik när den här produkten har recensioner.",
+    "reviews_carousel": "Förhandsvisning av Archway-recensionskarusellen. Den visas i din livebutik när din publika nyckel är inställd och det finns recensioner.",
+    "ugc_gallery": "Förhandsvisning av Archway-fotogalleriet. Det visas i din livebutik när din publika nyckel är inställd och recensionerna har foton.",
+    "all_reviews": "Förhandsvisning av Archway alla recensioner. Den visas i din livebutik när din publika nyckel är inställd.",
+    "floating_tab": "Förhandsvisning av Archways flytande recensionsflik. Fliken fästs vid sidans kant i din livebutik när din publika nyckel är inställd."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} av {{ scale }} stjärnor",
+    "no_reviews": "Inga recensioner än"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Recensioner",
+      "questions": "Frågor och svar",
+      "write_review": "Skriv en recension",
+      "ask_question": "Ställ en fråga",
+      "verified_buyer": "Verifierad köpare",
+      "helpful": "Hjälpsam?",
+      "report": "Anmäl",
+      "show_original": "Visa original",
+      "translate": "Visa översättning",
+      "ai_topics": "AI-föreslagna ämnen:",
+      "ai_summary": "AI-sammanfattning av recensioner",
+      "show_more": "Visa fler recensioner",
+      "search_placeholder": "Sök bland recensioner",
+      "with_media": "Med foton och video",
+      "verified_only": "Verifierade köpare",
+      "free_product": "Recension mot belöning",
+      "store_response": "Svar från butiken",
+      "no_reviews": "Inga recensioner än"
+    }
+  }
+}

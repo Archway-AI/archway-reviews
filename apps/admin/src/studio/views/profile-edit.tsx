@@ -9,6 +9,7 @@ import type {
 import { ReviewsAdminApiError } from "../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
 import { ApplyApproval, Mono, TechnicalDetails } from "../ui.tsx";
+import { widgetThemePlanChanges } from "./widget-theme-labels.ts";
 import { Button } from "@archwayai/ui";
 
 export const PROFILE_EXPORT_KEY = "exportProfile";
@@ -44,11 +45,13 @@ export function isConflict(error: unknown): boolean {
 const PATH_LABELS: Readonly<Record<string, string>> = {
   "widgets.pageSize": "Reviews per page",
   "widgets.showVerifiedBadge": "Verified buyer badge",
-  "widgets.showPhotos": "Customer photos",
+  "widgets.showPhotos": "Photos and video",
   "widgets.richSnippetsProductJsonLd": "Product rich snippets",
   "widgets.richSnippetsStoreReviewsJsonLd": "Store review rich snippets",
   "widgets.metafieldSyncEnabled": "Sync ratings to product metafields",
   "widgets.defaultSort": "Default sort order",
+  "widgets.autoTranslate": "Translate reviews for shoppers",
+  "widgets.defaultLocale": "Default language",
   "requestPolicy.enabled": "Review requests",
   "requestPolicy.delayBasis": "Send timing is counted from",
   "requestPolicy.delayDays": "Days before the first email",
@@ -63,6 +66,39 @@ const PATH_LABELS: Readonly<Record<string, string>> = {
   "requestPolicy.senderDomain": "Sender domain",
   "requestPolicy.postalAddress": "Postal address",
   "requestPolicy.excludedProductIds": "Products left out",
+  "requestPolicy.emailTemplate": "Email template",
+  "requestPolicy.emailTemplate.subjectTemplate": "Email subject",
+  "requestPolicy.emailTemplate.reminderSubjectTemplate": "Reminder subject",
+  "requestPolicy.emailTemplate.heading": "Email heading",
+  "requestPolicy.emailTemplate.introBody": "Email message",
+  "requestPolicy.emailTemplate.ctaLabel": "Button label",
+  "requestPolicy.emailTemplate.logoUrl": "Logo",
+  "requestPolicy.emailTemplate.accentColor": "Accent color",
+  "requestPolicy.emailTemplate.showProductThumbnails": "Product images in the email",
+  "requestPolicy.emailTemplate.showQuickStarLinks": "Star links in the email",
+  "requestPolicy.sms": "SMS requests",
+  "requestPolicy.sms.enabled": "SMS requests on",
+  "requestPolicy.sms.provider": "SMS provider",
+  "requestPolicy.sms.senderNumber": "SMS sender number",
+  "requestPolicy.sms.quietHoursStart": "Quiet hours start",
+  "requestPolicy.sms.quietHoursEnd": "Quiet hours end",
+  "requestPolicy.sms.timeZone": "SMS time zone",
+  "requestPolicy.sms.messageTemplate": "SMS message",
+  "widgets.theme": "Widget theme",
+  "widgets.theme.accentColor": "Widget accent color",
+  "widgets.theme.starColor": "Star color",
+  "widgets.theme.starStyle": "Star style",
+  "widgets.theme.layout": "Widget layout",
+  "widgets.theme.colorScheme": "Color scheme",
+  "widgets.theme.fontFamily": "Widget font",
+  "widgets.theme.borderRadiusPx": "Corner radius",
+  "widgets.theme.showHistogram": "Rating histogram",
+  "widgets.theme.showAiSummary": "AI summary",
+  "widgets.theme.showAttributes": "Buyer attributes",
+  "widgets.theme.showQa": "Product Q&A",
+  "widgets.theme.showMediaStrip": "Media strip",
+  "widgets.theme.floatingTabEnabled": "Floating reviews tab",
+  "widgets.theme.floatingTabPosition": "Floating tab position",
 };
 
 const VALUE_LABELS: Readonly<Record<string, string>> = {
@@ -75,6 +111,8 @@ const VALUE_LABELS: Readonly<Record<string, string>> = {
   ses_tenant: "Amazon SES",
   resend: "Resend",
   klaviyo_event: "Klaviyo event",
+  twilio: "Twilio",
+  shadow_sink: "Shadow sink, nothing delivered",
   most_recent: "Most recent",
 };
 
@@ -170,7 +208,7 @@ export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
     );
   return (
     <ul data-plan-changes="" className="min-w-0 space-y-2 text-sm">
-      {props.plan.changes.map((change) => {
+      {props.plan.changes.flatMap(widgetThemePlanChanges).map((change) => {
         const plain = describeChange(change);
         return (
           <li

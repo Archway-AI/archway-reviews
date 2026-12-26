@@ -490,23 +490,23 @@ describe("outbound webhooks and billing", () => {
       externalSubscriptionId: "gid://shopify/AppSubscription/9",
       currentPeriodEnd: "2027-12-01T00:00:00Z",
     });
-    expect(growth.subscription).toMatchObject({
+    expect(growth?.subscription).toMatchObject({
       planTier: "growth",
       billingInterval: "annual",
       status: "active",
       monthlyOrderLimit: 15000,
     });
-    expect(growth.entitlements.capabilities.checkoutCro).toBe(true);
+    expect(growth?.entitlements.capabilities.checkoutCro).toBe(true);
     const frozen = await billing.recordSubscriptionUpdate(id, {
       planTier: "growth",
       status: "FROZEN",
     });
-    expect(frozen.entitlements).toMatchObject({ active: false, monthlyOrderLimit: 0 });
+    expect(frozen?.entitlements).toMatchObject({ active: false, monthlyOrderLimit: 0 });
     const scale = await billing.recordSubscriptionUpdate(id, {
       planTier: "scale",
       status: "active",
     });
-    expect(scale.subscription.monthlyOrderLimit).toBeNull();
+    expect(scale?.subscription.monthlyOrderLimit).toBeNull();
     expect((await billing.getSubscription(id)).subscription.planTier).toBe("scale");
     await expect(
       billing.recordSubscriptionUpdate(id, { planTier: "gold", status: "active" }),
@@ -558,8 +558,8 @@ describe("outbound webhooks and billing", () => {
       status: "PENDING",
       externalSubscriptionId: "gid://shopify/AppSubscription/pending-1",
     });
-    expect(pendingRes.subscription.planTier).toBe("starter");
-    expect(pendingRes.entitlements.capabilities.mcpAccess).toBe(false);
+    expect(pendingRes?.subscription.planTier).toBe("starter");
+    expect(pendingRes?.entitlements.capabilities.mcpAccess).toBe(false);
 
     await billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "CANCELLED" });
     const locked = await billing.createSubscriptionCheckout(
@@ -581,7 +581,7 @@ describe("outbound webhooks and billing", () => {
       status: "CANCELLED",
       externalSubscriptionId: "gid://shopify/AppSubscription/old-1",
     });
-    expect(afterObsolete.subscription).toMatchObject({
+    expect(afterObsolete?.subscription).toMatchObject({
       planTier: "growth",
       status: "active",
       externalSubscriptionId: "gid://shopify/AppSubscription/new-2",

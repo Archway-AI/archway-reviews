@@ -6,6 +6,7 @@ import {
   type AdminDecidedReview,
   type AdminDecidedReviewPage,
   type AdminDecisionRecord,
+  type CustomQuestion,
   type AdminModerationAlert,
   type AdminOutboundWebhookDelivery,
   type AdminOutboundWebhookEndpoint,
@@ -221,6 +222,7 @@ const TARGET: AdminSyndicationTarget = {
   partnerAccountId: null,
   authHeaderName: "authorization",
   hasCredential: false,
+  sftp: null,
   enabled: true,
   createdAt: DATE,
   updatedAt: DATE,
@@ -252,6 +254,23 @@ const WEBHOOK_DELIVERY: AdminOutboundWebhookDelivery = {
   lastError: null,
   createdAt: DATE,
   deliveredAt: null,
+};
+const QUESTION: CustomQuestion = {
+  id: "cq-1",
+  kind: "scale_1_5",
+  attributeKey: "fit",
+  label: "Fit",
+  helpText: "How did it fit?",
+  required: false,
+  enabled: true,
+  sortOrder: 0,
+  scope: "store",
+  productIds: [],
+  createdAt: DATE,
+  updatedAt: DATE,
+  lowLabel: "Runs Small",
+  midLabel: "True to Size",
+  highLabel: "Runs Large",
 };
 const WEBHOOK_ENDPOINT: AdminOutboundWebhookEndpoint = {
   id: "e1",
@@ -318,6 +337,22 @@ const APPLY_RECEIPT = (applied: boolean) => ({
   config: CONFIG_DOC,
   rollback_snapshot: CONFIG_DOC,
 });
+const TRANSLATED: Out<"translateReview"> = {
+  reviewId: "r/1",
+  targetLang: "de",
+  status: "translated",
+  cached: false,
+  translation: {
+    revision: 1,
+    isTranslated: true,
+    translatedFrom: "en",
+    translatedTo: "de",
+    title: "Toll",
+    body: "Sehr gut.",
+    provider: "p",
+    createdAt: DATE,
+  },
+};
 const SUMMARY: Out<"generateAiSummary"> = {
   summaryText: "Buyers like it.",
   positiveThemes: ["warmth"],
@@ -342,8 +377,61 @@ const CHECKOUT: Out<"createBillingSubscription"> = {
     updatedAt: DATE,
   },
 };
+const ATTRIBUTION: Out<"getAttributionSummary"> = {
+  days: 30,
+  from: "2026-02-03",
+  to: "2026-03-04",
+  widgetViews: 4820,
+  viewingSessions: 3110,
+  interactingSessions: 742,
+  interactions: { filterUses: 318, mediaOpens: 402, qaViews: 190, reviewClicks: 655 },
+  interactionRate: 0.2386,
+  influencedOrders: 64,
+  viewOnlyOrders: 38,
+  influencedRevenueCents: 523_400,
+  currencyCode: "USD",
+  influencedRevenueByCurrency: [{ currencyCode: "USD", cents: 523_400 }],
+  influencedConversionRate: 0.0863,
+  attributionWindowDays: 7,
+  method: "interaction_within_7_days_engaged_line_items",
+};
+/** A brand-new store: no sessions, so every rate and the revenue are null. */
+const ATTRIBUTION_EMPTY: Out<"getAttributionSummary"> = {
+  ...ATTRIBUTION,
+  widgetViews: 0,
+  viewingSessions: 0,
+  interactingSessions: 0,
+  interactions: { filterUses: 0, mediaOpens: 0, qaViews: 0, reviewClicks: 0 },
+  interactionRate: null,
+  influencedOrders: 0,
+  viewOnlyOrders: 0,
+  influencedRevenueCents: null,
+  currencyCode: null,
+  influencedRevenueByCurrency: [],
+  influencedConversionRate: null,
+};
+
+const QR_CODE = {
+  targetUrl: "https://reviews.example.test/v1/pk_1/qr/store?utm_source=qr&utm_medium=packaging",
+  svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+  filename: "archway-reviews-qr-store.svg",
+};
 
 const rows: readonly Row[] = [
+  {
+    name: "getStoreQrCode",
+    run: (c) => c.getStoreQrCode(),
+    method: "GET",
+    path: "/v1/admin/qr/store",
+    respond: QR_CODE,
+  },
+  {
+    name: "getProductQrCode (encodes the ID as one segment)",
+    run: (c) => c.getProductQrCode(ID),
+    method: "GET",
+    path: `/v1/admin/qr/products/${ID_SEG}`,
+    respond: QR_CODE,
+  },
   {
     name: "getModerationItem",
     run: (c) => c.getModerationItem("r"),
@@ -445,6 +533,42 @@ const rows: readonly Row[] = [
     respond: INTEGRITY,
   },
   {
+    name: "getAttributionSummary (days)",
+    run: (c) => c.getAttributionSummary({ days: 30 }),
+    method: "GET",
+    path: "/v1/admin/attribution/summary?days=30",
+    respond: ATTRIBUTION,
+  },
+  {
+    name: "getAttributionSummary (default)",
+    run: (c) => c.getAttributionSummary(),
+    method: "GET",
+    path: "/v1/admin/attribution/summary",
+    respond: ATTRIBUTION,
+  },
+  {
+    name: "getAttributionSummary (null rates and revenue)",
+    run: (c) => c.getAttributionSummary({ days: 30 }),
+    method: "GET",
+    path: "/v1/admin/attribution/summary?days=30",
+    respond: ATTRIBUTION_EMPTY,
+  },
+  {
+    name: "getAttributionSummary (several currencies)",
+    run: (c) => c.getAttributionSummary(),
+    method: "GET",
+    path: "/v1/admin/attribution/summary",
+    respond: {
+      ...ATTRIBUTION,
+      influencedRevenueCents: null,
+      currencyCode: null,
+      influencedRevenueByCurrency: [
+        { currencyCode: "USD", cents: 1000 },
+        { currencyCode: "EUR", cents: 500 },
+      ],
+    },
+  },
+  {
     name: "getSetupStatus",
     run: (c) => c.getSetupStatus(),
     method: "GET",
@@ -474,6 +598,54 @@ const rows: readonly Row[] = [
     path: "/v1/admin/outbound-webhooks/deliveries?endpointId=e+1&limit=5",
     respond: wire({ deliveries: [WEBHOOK_DELIVERY] }),
     result: [WEBHOOK_DELIVERY],
+  },
+  {
+    name: "listCustomQuestions",
+    run: (c) => c.listCustomQuestions(),
+    method: "GET",
+    path: "/v1/admin/custom-questions",
+    respond: wire({ questions: [QUESTION] }),
+    result: [QUESTION],
+  },
+  {
+    name: "createCustomQuestion",
+    run: (c) =>
+      c.createCustomQuestion({
+        kind: "scale_1_5",
+        attributeKey: "fit",
+        label: "Fit",
+        lowLabel: "Runs Small",
+        midLabel: "True to Size",
+        highLabel: "Runs Large",
+      }),
+    method: "POST",
+    path: "/v1/admin/custom-questions",
+    body: {
+      kind: "scale_1_5",
+      attributeKey: "fit",
+      label: "Fit",
+      lowLabel: "Runs Small",
+      midLabel: "True to Size",
+      highLabel: "Runs Large",
+    },
+    respond: wire(QUESTION),
+    result: QUESTION,
+  },
+  {
+    name: "updateCustomQuestion",
+    run: (c) => c.updateCustomQuestion("q/1", { enabled: false, sortOrder: 3 }),
+    method: "PATCH",
+    path: "/v1/admin/custom-questions/q%2F1",
+    body: { enabled: false, sortOrder: 3 },
+    respond: wire({ ...QUESTION, enabled: false, sortOrder: 3 }),
+    result: { ...QUESTION, enabled: false, sortOrder: 3 },
+  },
+  {
+    name: "deleteCustomQuestion",
+    run: (c) => c.deleteCustomQuestion("q/1"),
+    method: "DELETE",
+    path: "/v1/admin/custom-questions/q%2F1",
+    respond: { deleted: true, id: "q/1" },
   },
   {
     name: "addProductGroupMember",
@@ -618,6 +790,50 @@ const rows: readonly Row[] = [
     respond: { eligible: false, reviewCount12m: 0, averageRating: null, issues: ["x"] },
   },
   {
+    name: "getSyndicationAnalytics",
+    run: (c) => c.getSyndicationAnalytics(7),
+    method: "GET",
+    path: "/v1/admin/syndication/analytics?days=7",
+    respond: {
+      windowDays: 7,
+      generatedAt: ISO,
+      partners: [
+        {
+          targetId: "t1",
+          partner: "walmart",
+          channel: "retail_syndication",
+          transport: "sftp_direct",
+          enabled: true,
+          deliveries: { delivered: 2, failed: 1, deadLetter: 0, pending: 0 },
+          successRate: 2 / 3,
+          reviewsSyndicated: 12,
+          removalBatchesDelivered: 0,
+          lastSuccessfulSyncAt: ISO,
+        },
+      ],
+      feeds: [{ channel: "google_v2_4", pullCount: 0, reviewsLastPull: null, lastPulledAt: null }],
+    },
+    result: {
+      windowDays: 7,
+      generatedAt: DATE,
+      partners: [
+        {
+          targetId: "t1",
+          partner: "walmart",
+          channel: "retail_syndication",
+          transport: "sftp_direct",
+          enabled: true,
+          deliveries: { delivered: 2, failed: 1, deadLetter: 0, pending: 0 },
+          successRate: 2 / 3,
+          reviewsSyndicated: 12,
+          removalBatchesDelivered: 0,
+          lastSuccessfulSyncAt: DATE,
+        },
+      ],
+      feeds: [{ channel: "google_v2_4", pullCount: 0, reviewsLastPull: null, lastPulledAt: null }],
+    },
+  },
+  {
     name: "syncShopApp",
     run: (c) => c.syncShopApp({ productId: "p1" }),
     method: "POST",
@@ -741,6 +957,23 @@ const rows: readonly Row[] = [
     body: { productId: "p1" },
     respond: wire(SUMMARY),
     result: SUMMARY,
+  },
+  {
+    name: "translateReview (translated)",
+    run: (c) => c.translateReview("r/1", "de"),
+    method: "POST",
+    path: "/v1/admin/ai/reviews/r%2F1/translate",
+    body: { targetLang: "de" },
+    respond: wire(TRANSLATED),
+    result: TRANSLATED,
+  },
+  {
+    name: "translateReview (same language)",
+    run: (c) => c.translateReview("r1", "en"),
+    method: "POST",
+    path: "/v1/admin/ai/reviews/r1/translate",
+    body: { targetLang: "en" },
+    respond: { reviewId: "r1", targetLang: "en", status: "same_language", sourceLang: "en" },
   },
   {
     name: "createBillingSubscription (trialDays)",
@@ -867,6 +1100,16 @@ const MALFORMED = [
     (c: ReviewsAdminClient) => c.listExperiments(),
     { experiments: [null] },
   ],
+  [
+    "getStoreQrCode with HTML instead of SVG",
+    (c: ReviewsAdminClient) => c.getStoreQrCode(),
+    { ...QR_CODE, svg: "<img src=x onerror=alert(1)>" },
+  ],
+  [
+    "getProductQrCode with a path in the filename",
+    (c: ReviewsAdminClient) => c.getProductQrCode(ID),
+    { ...QR_CODE, filename: "../evil.svg" },
+  ],
 ] as const;
 
 describe("admin client malformed 200 bodies", () => {
@@ -879,6 +1122,43 @@ describe("admin client malformed 200 bodies", () => {
 
 const invalid = { status: 200, code: "invalid_response" };
 const queueItem = moderationItem(ISO);
+
+describe("W2B attribution summary validation", () => {
+  const bad: readonly (readonly [string, object])[] = [
+    ["a negative order count", { influencedOrders: -1 }],
+    ["a fractional view count", { widgetViews: 1.5 }],
+    ["a rate that is a string", { interactionRate: "0.2" }],
+    ["a rate that is undefined", { influencedConversionRate: undefined }],
+    ["revenue as a string", { influencedRevenueCents: "100" }],
+    ["fractional revenue", { influencedRevenueCents: 10.5 }],
+    ["an empty currency code", { currencyCode: "" }],
+    ["a malformed day", { from: "03/04/2026" }],
+    ["zero days", { days: 0 }],
+    ["a missing interactions block", { interactions: undefined }],
+    ["a bad interaction count", { interactions: { ...ATTRIBUTION.interactions, qaViews: -2 } }],
+    ["a bad currency row", { influencedRevenueByCurrency: [{ currencyCode: "USD" }] }],
+    ["another window", { attributionWindowDays: 14 }],
+    ["another method", { method: "last_click" }],
+  ];
+
+  it.each(bad)("rejects %s", async (_name, patch) => {
+    const error = await failure((c) => c.getAttributionSummary(), 200, {
+      ...ATTRIBUTION,
+      ...patch,
+    });
+    expect(error).toMatchObject(invalid);
+  });
+
+  it("rejects an empty object and a list", async () => {
+    expect(await failure((c) => c.getAttributionSummary(), 200, {})).toMatchObject(invalid);
+    expect(await failure((c) => c.getAttributionSummary(), 200, [])).toMatchObject(invalid);
+  });
+
+  it("surfaces a plan error with its code", async () => {
+    const error = await failure((c) => c.getAttributionSummary(), 402, { error: "plan_required" });
+    expect(error).toMatchObject({ status: 402, code: "plan_required" });
+  });
+});
 
 describe("R7 P2-04 decided review list and detail decisions", () => {
   it("accepts a detail decision as a DecisionRecord with action", async () => {
@@ -1046,6 +1326,7 @@ const EVERY_JSON_CALL = {
   enqueueSyndicationDelivery: (c) => c.enqueueSyndicationDelivery({ targetId: "t", batchKey: "b" }),
   dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries(),
   getGsrEligibility: (c) => c.getGsrEligibility(),
+  getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(),
   syncShopApp: (c) => c.syncShopApp({ productId: "p" }),
   ingestShopApp: (c) => c.ingestShopApp({ reviews: [] }),
   getConfigSchema: (c) => c.getConfigSchema(),
@@ -1056,14 +1337,23 @@ const EVERY_JSON_CALL = {
   applyConfigV1: (c) => c.applyConfigV1({ config: {} }),
   getModerationAlerts: (c) => c.getModerationAlerts(),
   decideReview: (c) => c.decideReview("r", { decision: {}, commandId: "c" }),
+  bulkDecide: (c) =>
+    c.bulkDecide({
+      action: "publish",
+      commandId: "c",
+      items: [{ reviewId: "r", expectedRevision: 1 }],
+    }),
   moderateReviewMedia: (c) => c.moderateReviewMedia("r", "m", "reject"),
   postReply: (c) => c.postReply("r", { body: "b", shownOnSite: true, emailed: false }),
+  editReply: (c) => c.editReply("r", "p", { body: "b" }),
   listQaQueue: (c) => c.listQaQueue(),
   moderateQuestion: (c) => c.moderateQuestion("q", "published"),
   answerQuestion: (c) => c.answerQuestion("q", { body: "b" }),
+  updateQaAnswer: (c) => c.updateQaAnswer("a", { state: "hidden" }),
   setReviewAttributes: (c) => c.setReviewAttributes("r", []),
   generateAiSummary: (c) => c.generateAiSummary("p"),
   draftAiReply: (c) => c.draftAiReply("r"),
+  translateReview: (c) => c.translateReview("r", "de"),
   getIncentiveProgram: (c) => c.getIncentiveProgram(),
   updateIncentiveProgram: (c) =>
     c.updateIncentiveProgram({
@@ -1078,9 +1368,30 @@ const EVERY_JSON_CALL = {
       disclosureText: "d",
     }),
   listIncentiveIssuances: (c) => c.listIncentiveIssuances(),
+  listSamplingCampaigns: (c) => c.listSamplingCampaigns(),
+  getSamplingCampaign: (c) => c.getSamplingCampaign("c"),
+  createSamplingCampaign: (c) => c.createSamplingCampaign({ name: "n", productIds: ["p"] }),
+  transitionSamplingCampaign: (c) => c.transitionSamplingCampaign("c", "activate"),
+  listSamplingRecipients: (c) => c.listSamplingRecipients("c"),
+  enrollSamplingRecipients: (c) =>
+    c.enrollSamplingRecipients("c", [{ email: "a@example.com", productId: "p" }]),
+  markSamplingShipped: (c) => c.markSamplingShipped("c", { recipientIds: ["r"] }),
+  optOutSamplingRecipient: (c) => c.optOutSamplingRecipient("c", "r"),
   listOutboundWebhooks: (c) => c.listOutboundWebhooks(),
   createOutboundWebhook: (c) => c.createOutboundWebhook({ url: "https://h.test", topics: [] }),
   deleteOutboundWebhook: (c) => c.deleteOutboundWebhook("e"),
+  listCustomQuestions: (c) => c.listCustomQuestions(),
+  createCustomQuestion: (c) =>
+    c.createCustomQuestion({ kind: "single_choice", attributeKey: "k", label: "K", options: [] }),
+  updateCustomQuestion: (c) => c.updateCustomQuestion("q", { enabled: true }),
+  deleteCustomQuestion: (c) => c.deleteCustomQuestion("q"),
+  listIntegrations: (c) => c.listIntegrations(),
+  saveIntegration: (c) =>
+    c.saveIntegration("klaviyo", { enabled: true, settings: { syncProfileAttributes: true } }),
+  deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
+  testIntegration: (c) => c.testIntegration("klaviyo"),
+  listIntegrationDeliveries: (c) => c.listIntegrationDeliveries(),
+  listFlowActionRuns: (c) => c.listFlowActionRuns(),
   getBillingSubscription: (c) => c.getBillingSubscription(),
   createBillingSubscription: (c) =>
     c.createBillingSubscription({
@@ -1090,9 +1401,14 @@ const EVERY_JSON_CALL = {
     }),
   getAnalytics: (c) => c.getAnalytics("30d"),
   getRequestHealth: (c) => c.getRequestHealth(),
+  previewRequestEmail: (c) => c.previewRequestEmail({}),
+  sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "a@b.test" }),
+  getStoreQrCode: (c) => c.getStoreQrCode(),
+  getProductQrCode: (c) => c.getProductQrCode("p"),
   listExperiments: (c) => c.listExperiments(),
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
+  getAttributionSummary: (c) => c.getAttributionSummary(),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
   copyImportPictures: (c) => c.copyImportPictures({ format: "judgeme", payload: "", from: 0 }),
   listImports: (c) => c.listImports(),
@@ -1114,14 +1430,13 @@ describe("R7 P2-06 empty successes never bypass validation", () => {
     expect(await failure(run, 200, {})).toMatchObject(invalid);
   });
 
-  it.each(JSON_CALLS.filter(([name]) => name !== "deleteOutboundWebhook"))(
-    "%s rejects HTTP 204",
-    async (_name, run) => {
-      const error = await failure(run, 204, null);
-      expect(error).toBeInstanceOf(ReviewsAdminApiError);
-      expect(error).toMatchObject({ status: 204, code: "invalid_response" });
-    },
-  );
+  it.each(
+    JSON_CALLS.filter(([name]) => name !== "deleteOutboundWebhook" && name !== "deleteIntegration"),
+  )("%s rejects HTTP 204", async (_name, run) => {
+    const error = await failure(run, 204, null);
+    expect(error).toBeInstanceOf(ReviewsAdminApiError);
+    expect(error).toMatchObject({ status: 204, code: "invalid_response" });
+  });
 
   it("lets only the void deleteOutboundWebhook resolve null for HTTP 204", async () => {
     expect(await harness(204, null).client.deleteOutboundWebhook("e1")).toBeNull();

@@ -5,7 +5,7 @@ import { ACTOR_KINDS, RULE_NAMES } from "../../src/domain/actor.ts";
 import { FEED_STATES } from "../../src/domain/feed.ts";
 import { PUBLICATION_STATES } from "../../src/domain/publication.ts";
 import { REJECTION_REASONS } from "../../src/domain/reasons.ts";
-import { REQUEST_EXIT_REASONS, REQUEST_STATES } from "../../src/domain/request.ts";
+import { REQUEST_EXIT_REASONS, REQUEST_STATES, REQUEST_STEPS } from "../../src/domain/request.ts";
 import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../src/domain/screening.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
 
@@ -26,6 +26,7 @@ describe("database enums match the domain lists", () => {
     ["feed_state", FEED_STATES],
     ["request_state", REQUEST_STATES],
     ["request_exit_reason", REQUEST_EXIT_REASONS],
+    ["request_step", REQUEST_STEPS],
     ["rejection_reason", REJECTION_REASONS],
     ["rule_name", RULE_NAMES],
     // Decisions are written by a person, a rule or the importer; an agent only proposes (R7a).

@@ -1,0 +1,219 @@
+// A coupon issuance spans a remote call, and the automation emails it in a later step. A shop that
+// uninstalls or asks for shop/redact in either gap gets no finalized coupon and no email.
+import { randomUUID } from "node:crypto";
+import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
+import type pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import {
+  createIncentiveAutomation,
+  createIncentiveService,
+  createMemoryCouponProvider,
+} from "../../src/service/incentives.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const SENDER_SECRET = "inactive-coupon-sender-32bytes!!";
+
+const PROGRAM = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  minOrderCents: null,
+  codePrefix: "THANKS",
+  expiresInDays: 30,
+  requireMedia: false,
+  disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+} as const;
+
+class BodyCapture extends CaptureMailProvider {
+  readonly payloads: MailProviderSendPayload[] = [];
+  override async sendRaw(payload: MailProviderSendPayload) {
+    this.payloads.push(payload);
+    return super.sendRaw(payload);
+  }
+}
+
+async function waitForLockWaiter(pool: pg.Pool): Promise<void> {
+  for (let attempt = 0; attempt < 250; attempt++) {
+    const { rows } = await pool.query<{ n: number }>(
+      `select count(*)::int as n from pg_stat_activity
+       where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`,
+    );
+    if (rows[0]!.n > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("no backend ever waited on a lock");
+}
+
+const UNINSTALL = "update tenant set uninstalled_at = now() where id = $1";
+const SHOP_REDACT =
+  "update tenant set uninstalled_at = now(), redact_requested_at = now() where id = $1";
+
+describe("incentive coupons on a shop that ends mid-issuance", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function shop(couponProvider = createMemoryCouponProvider()) {
+    const { id } = await w.tenant();
+    const proposal = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: {
+        enabled: true,
+        senderName: "Mug Store",
+        postalAddress: "100 Main St, Austin, TX 78701",
+        senderAdapter: "capture",
+      },
+    } as const;
+    await w.core.applyProfile(id, proposal, await w.core.planProfile(id, proposal), lead);
+    const capture = new BodyCapture();
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: capture,
+      senderHmacSecret: SENDER_SECRET,
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const incentives = createIncentiveService({ pool: w.pool, clock: w.clock, couponProvider });
+    await incentives.upsertProgram(id, PROGRAM, lead);
+    const n = randomUUID();
+    const email = `buyer-${n}@example.com`;
+    await requests.recordOrderCreated(id, {
+      orderId: `ord-${n}`,
+      customerId: `cust-${n}`,
+      email,
+      displayName: "Buyer",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: `li-${n}`, productId: `prod-${n}`, title: "Mug", imageUrl: null }],
+    });
+    const { reviewId } = await w.core.submitReview(
+      id,
+      reviewInput({
+        subject: { kind: "product", productId: `prod-${n}` },
+        author: { customerId: `cust-${n}`, displayName: "Buyer", email },
+        order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
+        verification: { status: "verified_buyer", method: "signed_link" },
+      }),
+    );
+    const issuance = async () => {
+      const { rows } = await w.pool.query<{
+        state: string;
+        couponCode: string | null;
+        emailedAt: Date | null;
+      }>(
+        `select state, coupon_code as "couponCode", emailed_at as "emailedAt"
+         from incentive_issuance where tenant_id = $1 and review_id = $2`,
+        [id, reviewId],
+      );
+      return rows[0];
+    };
+    return { id, reviewId, email, requests, incentives, capture, issuance };
+  }
+
+  describe("issueForReview step 3", () => {
+    it.each([
+      ["uninstall", UNINSTALL],
+      ["shop/redact", SHOP_REDACT],
+    ])(
+      "locks the tenant before the review and issuance, and finalizes nothing after %s during the remote call",
+      async (_, end) => {
+        const memory = createMemoryCouponProvider();
+        const holder = await w.pool.connect();
+        let tenantId = "";
+        let reviewId = "";
+        let ended: Promise<void> | undefined;
+        const couponProvider = {
+          ...memory,
+          async createSingleUseCoupon(input: Parameters<typeof memory.createSingleUseCoupon>[0]) {
+            const created = await memory.createSingleUseCoupon(input);
+            // The shop ends while step 3 is about to start: hold the tenant row, as an uninstall
+            // or shop/redact does, and let step 3 queue behind it.
+            await holder.query("begin");
+            await holder.query("select 1 from tenant where id = $1 for update", [tenantId]);
+            ended = (async () => {
+              await waitForLockWaiter(w.pool);
+              // Step 3 waits on the tenant and holds neither row yet.
+              await holder.query(
+                "select 1 from review where tenant_id = $1 and id = $2 for update nowait",
+                [tenantId, reviewId],
+              );
+              await holder.query(
+                `select 1 from incentive_issuance where tenant_id = $1 and review_id = $2
+                 for update nowait`,
+                [tenantId, reviewId],
+              );
+              await holder.query(end, [tenantId]);
+              await holder.query("commit");
+            })();
+            return created;
+          },
+        };
+        try {
+          const t = await shop(couponProvider);
+          tenantId = t.id;
+          reviewId = t.reviewId;
+
+          const result = await t.incentives.issueForReview(t.id, t.reviewId);
+          await ended;
+
+          expect(result).toEqual({ issued: false, reason: "tenant_inactive" });
+          expect(await t.issuance()).toMatchObject({ state: "erased", couponCode: null });
+          expect(memory.revoked).toHaveLength(1);
+          const { rows } = await w.pool.query<{ n: number }>(
+            "select count(*)::int as n from outbox where tenant_id = $1 and review_id = $2",
+            [t.id, t.reviewId],
+          );
+          expect(rows[0]!.n).toBe(0);
+        } finally {
+          await holder.query("rollback").catch(() => {});
+          holder.release();
+        }
+      },
+    );
+  });
+
+  describe("automation email step", () => {
+    it.each([
+      ["uninstall", UNINSTALL],
+      ["shop/redact", SHOP_REDACT],
+    ])("sends no email after %s between the issue and email steps", async (_, end) => {
+      const t = await shop();
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives: {
+          issueForReview: async (tenantId, reviewId) => {
+            const issued = await t.incentives.issueForReview(tenantId, reviewId);
+            await w.pool.query(end, [tenantId]);
+            return issued;
+          },
+        },
+        sender: t.requests.sender,
+      });
+
+      await automation.enqueue(t.id, t.reviewId, "submitted");
+      expect(await automation.processDueJobs("w")).toBe(1);
+
+      expect(t.capture.payloads.filter((p) => p.toEmail === t.email)).toEqual([]);
+      expect(await t.issuance()).toMatchObject({ state: "issued", emailedAt: null });
+      const { rows } = await w.pool.query<{ output: unknown }>(
+        `select output_json as output from workflow_runs
+         where workspace_id = $1 and workflow_name = 'reviews.issue_incentive'`,
+        [t.id],
+      );
+      expect(rows.map((row) => row.output)).toEqual([
+        expect.objectContaining({ issued: true, emailed: false, reason: "tenant_inactive" }),
+      ]);
+    });
+  });
+});

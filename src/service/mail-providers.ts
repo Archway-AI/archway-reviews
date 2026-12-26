@@ -1,5 +1,5 @@
 import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { signAwsV4Request } from "../domain/aws-sigv4.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
@@ -7,6 +7,12 @@ import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { canonicalUuid } from "../domain/uuid.ts";
 import { parseWebEndpoint } from "./host-rating-adapters.ts";
+import {
+  createPinnedHttpsTransport,
+  defaultResolveHostIps,
+  selectPinnedIp,
+  type PinnedHttpsTransport,
+} from "./pinned-https.ts";
 
 const RESERVED_HEADERS = new Set([
   "from",
@@ -333,4 +339,173 @@ export function createSesMailProvider(options: {
       return dispatch(fetchImpl, url, headers, body, "MessageId", timeoutMs);
     },
   };
+}
+
+/**
+ * Structured context for senders that start a flow instead of delivering the rendered email
+ * (Klaviyo). Only those providers ever receive these headers; SMTP-style providers never do.
+ */
+export type ArchwayMailEvent =
+  "review_requested" | "coupon_issued" | "reply_posted" | "sampling_invited";
+const EVENT_HEADER = "x-archway-event";
+const PROPERTY_HEADER_PREFIX = "x-archway-prop-";
+const contextProviders = new WeakSet<MailProviderDispatch>();
+
+/** Whether `provider` reads `archwayContextHeaders`. Every other provider must not be sent them. */
+export function acceptsArchwayContext(provider: MailProviderDispatch | undefined): boolean {
+  return provider !== undefined && contextProviders.has(provider);
+}
+
+/** Headers carrying `event` and `properties` (keys in snake_case) to a context-reading provider. */
+export function archwayContextHeaders(
+  event: ArchwayMailEvent,
+  properties: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const headers: Record<string, string> = { [EVENT_HEADER]: event };
+  for (const [key, value] of Object.entries(properties)) {
+    headers[PROPERTY_HEADER_PREFIX + key.replaceAll("_", "-")] = clean(value);
+  }
+  return headers;
+}
+
+const KLAVIYO_METRICS: Readonly<Record<ArchwayMailEvent, string>> = {
+  review_requested: "Archway Review Requested",
+  coupon_issued: "Archway Review Coupon Issued",
+  reply_posted: "Archway Review Reply Posted",
+  sampling_invited: "Archway Review Sampling Invited",
+};
+export const KLAVIYO_API_REVISION = "2024-10-15";
+const DEFAULT_KLAVIYO_ORIGIN = "https://a.klaviyo.com";
+
+/** A refused Klaviyo event. `retryable` is true for 429, 5xx and transport failures. */
+export class KlaviyoEventError extends Error {
+  readonly status: number | null;
+  readonly retryable: boolean;
+
+  constructor(message: string, status: number | null, retryable: boolean) {
+    super(message);
+    this.name = "KlaviyoEventError";
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+function klaviyoContext(payload: MailProviderSendPayload) {
+  let event: string | undefined;
+  let unsubscribeUrl: string | undefined;
+  const properties: Record<string, string> = {};
+  for (const [name, value] of Object.entries(payload.headers)) {
+    const lower = name.toLowerCase();
+    if (lower === EVENT_HEADER) event = value;
+    else if (lower === "list-unsubscribe") unsubscribeUrl = /^<([^>]+)>$/.exec(value.trim())?.[1];
+    else if (lower.startsWith(PROPERTY_HEADER_PREFIX)) {
+      properties[lower.slice(PROPERTY_HEADER_PREFIX.length).replaceAll("-", "_")] = value;
+    }
+  }
+  const metric =
+    event !== undefined && Object.hasOwn(KLAVIYO_METRICS, event)
+      ? KLAVIYO_METRICS[event as ArchwayMailEvent]
+      : undefined;
+  return {
+    metric,
+    properties: {
+      ...properties,
+      from_name: clean(payload.fromName),
+      subject: clean(payload.subject),
+      ...(unsubscribeUrl ? { unsubscribe_url: unsubscribeUrl } : {}),
+      source_app: "reviews",
+    },
+  };
+}
+
+/**
+ * The `klaviyo_event` sender adapter. Instead of mailing the rendered email, it records an event
+ * on the buyer's Klaviyo profile (`POST /api/events/`) and the merchant's Klaviyo flow sends it.
+ * Calls go over DNS-pinned HTTPS to a public address only. `unique_id` is a hash of the sender's
+ * idempotency key, so a retried send records one event. 429, 5xx and transport failures retry up
+ * to `maxAttempts` times; any other status fails at once.
+ */
+export function createKlaviyoEventMailProvider(options: {
+  apiKey: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  transport?: PinnedHttpsTransport;
+  resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
+  sleep?: (ms: number) => Promise<void>;
+}): MailProviderDispatch {
+  const {
+    apiKey,
+    baseUrl = DEFAULT_KLAVIYO_ORIGIN,
+    timeoutMs = DEFAULT_MAIL_TIMEOUT_MS,
+    maxAttempts = 3,
+    retryDelayMs = 500,
+    transport = createPinnedHttpsTransport(),
+    resolveHostIps = defaultResolveHostIps,
+    sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  } = options;
+  const checked = validateHttpsMediaUrl(baseUrl);
+  if (!checked.ok || checked.url.href !== `${checked.url.origin}/`) {
+    throw new Error("Invalid Klaviyo API origin");
+  }
+  if (!apiKey.trim() || clean(apiKey) !== apiKey) throw new Error("Invalid Klaviyo API key");
+  const url = new URL("/api/events/", checked.url.origin);
+  const headers = {
+    authorization: `Klaviyo-API-Key ${apiKey}`,
+    revision: KLAVIYO_API_REVISION,
+    accept: "application/vnd.api+json",
+    "content-type": "application/vnd.api+json",
+  };
+
+  const provider: MailProviderDispatch = {
+    // sender-port names three transports. Klaviyo is an HTTPS API like Resend, and the tenant
+    // gate compares `senderAdapter` with "klaviyo_event", not with this name.
+    provider: "resend",
+    async sendRaw(payload) {
+      validateAddresses(payload);
+      const { metric, properties } = klaviyoContext(payload);
+      if (!metric) throw new KlaviyoEventError("Message has no Klaviyo event", null, false);
+      const uniqueId = createHash("sha256").update(payload.idempotencyKey).digest("hex");
+      const body = JSON.stringify({
+        data: {
+          type: "event",
+          attributes: {
+            properties,
+            metric: { data: { type: "metric", attributes: { name: metric } } },
+            profile: { data: { type: "profile", attributes: { email: payload.toEmail } } },
+            unique_id: uniqueId,
+          },
+        },
+      });
+      const ips = await resolveHostIps(url.hostname).catch(() => []);
+      const pinnedIp = selectPinnedIp(ips);
+      if (!pinnedIp) throw new KlaviyoEventError("Klaviyo host is not public", null, false);
+
+      let lastStatus: number | null = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (attempt > 1) await sleep(retryDelayMs * 2 ** (attempt - 2));
+        let status: number;
+        try {
+          ({ status } = await transport({ url, pinnedIp, headers, body, timeoutMs }));
+        } catch {
+          lastStatus = null;
+          continue;
+        }
+        if (status >= 200 && status < 300) return { providerMessageId: `klaviyo:${uniqueId}` };
+        lastStatus = status;
+        if (status !== 429 && status < 500) {
+          throw new KlaviyoEventError(`Klaviyo refused the event (${status})`, status, false);
+        }
+      }
+      const suffix = lastStatus === null ? "" : ` (${lastStatus})`;
+      throw new KlaviyoEventError(
+        `Klaviyo event failed after ${maxAttempts} attempts${suffix}`,
+        lastStatus,
+        true,
+      );
+    },
+  };
+  contextProviders.add(provider);
+  return provider;
 }

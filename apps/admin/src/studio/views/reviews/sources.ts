@@ -3,6 +3,7 @@ export const SOURCE_LABELS: Readonly<Record<string, string>> = {
   request_email: "From a review request",
   onsite: "Written on your site",
   api: "Sent by another system",
+  sampling: "From a sampling campaign",
   shop_app: "From the Shop app",
   import_judgeme: "Imported from Judge.me",
   import_okendo: "Imported from Okendo",

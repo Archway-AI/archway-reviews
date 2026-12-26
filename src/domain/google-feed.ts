@@ -2,6 +2,8 @@
 // First-party merchant feed (no <aggregator> element, D11). Includes low-star reviews
 // and marks Machine 3 `sent_as_spam` entries with <is_spam>true</is_spam>.
 
+import { specificIncentiveDisclosure } from "./incentive-disclosure.ts";
+
 export interface GoogleFeedReviewItem {
   readonly reviewId: string;
   readonly reviewerName: string | null;
@@ -19,6 +21,8 @@ export interface GoogleFeedReviewItem {
   readonly collectionMethod: "post_fulfillment" | "unsolicited";
   readonly transactionId?: string | null;
   readonly isIncentivized: boolean;
+  /** The visible incentive disclosure (for example the free-product text). Null or absent: none. */
+  readonly incentiveDisclosure?: string | null;
   readonly isSpam: boolean;
   readonly insiderLabel?: string | null;
 }
@@ -76,13 +80,22 @@ export function renderGoogleProductReviewsFeedV24(input: {
       if (r.sku) idParts.push(`<skus>${tag("sku", r.sku)}</skus>`);
       if (r.brand) idParts.push(`<brands>${tag("brand", r.brand)}</brands>`);
 
+      // The v2.4 schema has no disclosure element, so the visible text rides in the content, as the
+      // insider disclosure does. A plain coupon review keeps its flag only.
+      const incentiveText = specificIncentiveDisclosure(r.incentiveDisclosure);
+      const content = [
+        r.insiderLabel ? `[Disclosure: ${r.insiderLabel}] ` : "",
+        incentiveText ? `[${incentiveText}] ` : "",
+        r.content,
+      ].join("");
+
       return [
         "    <review>",
         `      ${tag("review_id", r.reviewId)}`,
         `      <reviewer>${tag("name", r.reviewerName?.trim() || "Anonymous")}</reviewer>`,
         `      ${tag("review_timestamp", r.timestampIso)}`,
         ...(r.title ? [`      ${tag("title", r.title)}`] : []),
-        `      ${tag("content", r.insiderLabel ? `[Disclosure: ${r.insiderLabel}] ${r.content}` : r.content)}`,
+        `      ${tag("content", content)}`,
         `      <review_url type="group">${escapeXml(reviewUrl(r))}</review_url>`,
         `      <ratings><overall min="1" max="5">${r.rating}</overall></ratings>`,
         "      <products>",

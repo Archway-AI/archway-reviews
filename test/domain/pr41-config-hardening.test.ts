@@ -230,7 +230,10 @@ function conforms(schema: Schema, value: unknown): boolean {
         case "if":
           return !conforms(rule as Schema, value) || conforms(schema.then as Schema, value);
         case "then":
+        case "description":
           return true;
+        case "allOf":
+          return (rule as Schema[]).every((sub) => conforms(sub, value));
         default:
           throw new Error(`unsupported keyword ${keyword}`);
       }
@@ -258,6 +261,42 @@ describe("published incentive reward caps", () => {
     [{ reward_type: "fixed_amount_off", reward_value: 100_000, currency_code: "USD" }, true],
     [{ reward_type: "fixed_amount_off", reward_value: 100_001, currency_code: "USD" }, false],
     [{ reward_value: 500 }, true],
+    [
+      {
+        reward_type: "loyalty_points",
+        reward_value: 1_000_000,
+        currency_code: null,
+        min_order_cents: null,
+      },
+      true,
+    ],
+    [
+      {
+        reward_type: "loyalty_points",
+        reward_value: 1_000_001,
+        currency_code: null,
+        min_order_cents: null,
+      },
+      false,
+    ],
+    [
+      {
+        reward_type: "loyalty_points",
+        reward_value: 0,
+        currency_code: null,
+        min_order_cents: null,
+      },
+      false,
+    ],
+    [
+      {
+        reward_type: "loyalty_points",
+        reward_value: 500,
+        currency_code: "USD",
+        min_order_cents: null,
+      },
+      false,
+    ],
   ])("agrees with the runtime on %j", (program, valid) => {
     expect(conforms(incentiveSchema, program)).toBe(valid);
     expect(runtimeValid(program)).toBe(valid);

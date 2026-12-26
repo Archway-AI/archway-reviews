@@ -1,1 +1,81 @@
-{}
+{
+  "reviews": {
+    "heading": "Customer reviews",
+    "count": {
+      "one": "{{ count }} review",
+      "other": "{{ count }} reviews"
+    },
+    "average": "{{ average }} out of 5",
+    "empty": "No reviews yet.",
+    "stars_label": "{{ rating }} out of 5 stars",
+    "anonymous": "Anonymous",
+    "verified_buyer": "Verified Buyer",
+    "incentivized": "Incentivized review",
+    "video": "Video",
+    "photo_alt": "Customer review photo",
+    "histogram": {
+      "heading": "Rating breakdown",
+      "stars": {
+        "one": "{{ count }} star",
+        "other": "{{ count }} stars"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI review summary",
+      "basis": {
+        "one": "{{ count }} review · {{ low }}–{{ high }}★",
+        "other": "{{ count }} reviews · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positive themes",
+      "critical_themes": "Critical themes",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Buyer attributes",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Questions and answers",
+      "merchant": "Merchant"
+    },
+    "translation": {
+      "translated_from": "Translated from {{ language }}",
+      "view_original": "View original",
+      "machine_translated": "Machine-translated by AI"
+    }
+  },
+  "design_mode": {
+    "reviews": "Archway reviews preview. This product has no reviews yet. Reviews show here on your live store.",
+    "star_rating": "Archway star rating preview. It shows on your live store once this product has reviews.",
+    "reviews_carousel": "Archway reviews carousel preview. It shows on your live store once your public key is set and there are reviews.",
+    "ugc_gallery": "Archway photo gallery preview. It shows on your live store once your public key is set and reviews have photos.",
+    "all_reviews": "Archway all reviews preview. It shows on your live store once your public key is set.",
+    "floating_tab": "Archway floating reviews tab preview. The tab docks to the page edge on your live store once your public key is set."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} out of {{ scale }} stars",
+    "no_reviews": "No reviews yet"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "Reviews",
+      "questions": "Questions & Answers",
+      "write_review": "Write a review",
+      "ask_question": "Ask a question",
+      "verified_buyer": "Verified Buyer",
+      "helpful": "Helpful?",
+      "report": "Report",
+      "show_original": "Show original",
+      "translate": "Show translation",
+      "ai_topics": "AI-suggested topics:",
+      "ai_summary": "AI review summary",
+      "show_more": "Show more reviews",
+      "search_placeholder": "Search reviews",
+      "with_media": "With photos & video",
+      "verified_only": "Verified buyers",
+      "free_product": "Incentivized Review",
+      "store_response": "Response from the store",
+      "no_reviews": "No reviews yet"
+    }
+  }
+}

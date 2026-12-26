@@ -1,10 +1,20 @@
 {
   "name": "@archwayai/reviews-widgets",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "Apache-2.0",
-  "description": "Headless storefront review widgets, SSR renderers, Web Components, and XSS-safe Product JSON-LD for Archway Commerce and Shopify Hydrogen",
+  "description": "Headless storefront review widgets, SSR renderers, Shadow-DOM Web Components, and XSS-safe Product JSON-LD for Archway Commerce and Shopify Hydrogen",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./elements": "./src/elements/index.ts"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "happy-dom": "21.0.4",
+    "typescript": "5.9.3"
   }
 }

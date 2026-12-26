@@ -251,6 +251,7 @@ describe("Overview", () => {
     );
     for (const label of ["Open queue", "Open questions", "See all reviews", "See analytics"])
       expect(html).toContain(label);
+    expect(html).not.toContain("font-mono");
   });
 
   it("names no decision target that lies after the deadline", () => {
@@ -279,6 +280,8 @@ describe("Settings", () => {
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
     for (const label of ["Setup", "Moderation", "Integrations", "Billing", "Config"])
       expect(html).toContain(label);
+    // Custom questions moved to Collect.
+    expect(html).not.toContain("Custom questions");
     expect(html).toContain("fieldwork-goods.myshopify.com");
     expect(html).toContain("Connected store");
     expect(html).not.toContain("Go to Setup");
@@ -327,7 +330,7 @@ describe("Settings", () => {
 describe("Integrations", () => {
   it("keeps the webhook topic list equal to the backend catalog", () => {
     expect([...WEBHOOK_TOPICS]).toEqual([...OUTBOUND_WEBHOOK_TOPICS]);
-    expect(WEBHOOK_TOPICS).toHaveLength(11);
+    expect(WEBHOOK_TOPICS).toHaveLength(12);
   });
 
   it("validates endpoint addresses inline", () => {

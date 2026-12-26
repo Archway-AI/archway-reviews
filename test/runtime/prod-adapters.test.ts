@@ -2196,6 +2196,7 @@ describe("database role preflight", () => {
   it("names a bypassing role and each missing lookup grant, and refuses to start when strict", async () => {
     const hotReads = [
       "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+      "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)",
       "product_feeding_groups(uuid, text)",
       "fetch_product_group_rollup(uuid, text)",
       "fetch_shared_product_reviews(uuid, text, int, int)",

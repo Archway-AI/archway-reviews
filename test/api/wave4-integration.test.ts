@@ -411,6 +411,7 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
           tenantId: tenant.id,
           orderId: "9001",
           requestId: "req-buyer-qa",
+          boundIdentity: { customerId: "777", emailHmac: null },
         },
         Math.floor(w.clock.now().getTime() / 1000),
       );

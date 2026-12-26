@@ -287,6 +287,8 @@ describe("Wave 2 storefront widgets", () => {
     expect(count).toBe(1);
     expect(urls).toEqual([
       "https://reviews.example.com/v1/pk%201/products/prod%2F1/reviews?limit=2",
+      // The hydrator asks for the product's topic chips beside the first page.
+      "https://reviews.example.com/v1/public/pk%201/products/prod%2F1/topics",
     ]);
     expect(good.innerHTML).toContain("archway-reviews-list");
     expect(good.innerHTML).not.toContain('<section class="archway-reviews-widget"');

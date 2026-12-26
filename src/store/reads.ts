@@ -31,6 +31,47 @@ export interface QueueRow {
   // No published rating: the decision screen for an edit shows the old text for context only (J5).
 }
 
+// Text waiting for a decision: a pending review, or a published review with an edit nobody has
+// rejected. Only this text can be published at the deadline.
+export const TEXT_AWAITING = `(r.state = 'pending' or (r.state = 'published'
+    and r.current_revision > r.published_revision
+    and not exists (select 1 from decision d where d.review_id = r.id
+      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
+
+// Waiting for a decision: text waiting, or a published review with media nobody has moderated yet.
+export const AWAITING = `(${TEXT_AWAITING} or (r.state = 'published' and exists (
+    select 1 from review_media pm
+    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')))`;
+
+// The earliest upload of a review's media nobody has moderated yet, or null.
+const PENDING_MEDIA_SINCE = `(select min(pb.created_at) from review_media pm
+    join review_media_blob pb on pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
+    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')`;
+
+/**
+ * When the wait of an `AWAITING` review began: the waiting revision's submission, or for a
+ * published review that waits only on media, the earliest upload of that media.
+ */
+export const AWAITING_SINCE = `(case when ${TEXT_AWAITING} then cur.submitted_at
+  else coalesce(${PENDING_MEDIA_SINCE}, cur.submitted_at) end)`;
+
+/**
+ * Whether moderation alert `a` belongs to the current wait of its review `r`: the same revision
+ * still waits (not held back by the old app), or, for a wait on media only, the alert was timed
+ * from that wait (every delay is positive, so its due time is after the upload). An alert that
+ * fired while the text waited stays inactive after the text is decided and a photo arrives.
+ */
+export const ALERT_ACTIVE = `(a.revision_n = r.current_revision and r.held_back_as is null and (${TEXT_AWAITING}
+  or (${AWAITING} and a.due_at > coalesce(${PENDING_MEDIA_SINCE}, '-infinity'::timestamptz))))`;
+
+/** Waits for a decision that falls due. What another app held back waits for a person instead. */
+export const ON_THE_CLOCK = `(${AWAITING} and r.held_back_as is null)`;
+
+/** Text waiting on the deadline clock. Pending media alone and held-back reviews never fall due. */
+export const TEXT_ON_THE_CLOCK = `(${TEXT_AWAITING} and r.held_back_as is null)`;
+
+// The revision a moderator decides: the current one while text waits, else the published one,
+// so a wait on media alone shows the live text and never a rejected edit.
 const QUEUE_SELECT = `
   select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
@@ -40,15 +81,17 @@ const QUEUE_SELECT = `
     coalesce(md.media, '[]'::jsonb) as media,
     pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
-  join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-  left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
+  join review_revision cur on cur.review_id = r.id and cur.n =
+    (case when ${TEXT_AWAITING} then r.current_revision
+      else coalesce(r.published_revision, r.current_revision) end)
+  left join screening_result sr on sr.review_id = r.id and sr.revision_n = cur.n
   left join lateral (
     select jsonb_agg(
       jsonb_build_object('id', f.id, 'check', f.check_kind, 'span', f.span, 'status', f.status)
       order by f.created_at, f.id
     ) as flags
     from screening_flag f
-    where f.review_id = r.id and f.revision_n = r.current_revision
+    where f.review_id = r.id and f.revision_n = cur.n
   ) fl on true
   left join lateral (
     select jsonb_agg(
@@ -60,15 +103,6 @@ const QUEUE_SELECT = `
   ) md on true
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision
     and r.state = 'published'`;
-
-// Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.
-export const AWAITING = `(r.state = 'pending' or (r.state = 'published'
-    and r.current_revision > r.published_revision
-    and not exists (select 1 from decision d where d.review_id = r.id
-      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
-
-/** Waits for a decision that falls due. What another app held back waits for a person instead. */
-export const ON_THE_CLOCK = `(${AWAITING} and r.held_back_as is null)`;
 
 export async function queueRows(
   db: Pick<Db, "query">,
@@ -109,13 +143,16 @@ export function takeWithinByteBudget<T>(
   return out;
 }
 
+/** `textOnly` skips a review that waits only on media, for a caller that decides text. */
 export async function queueRow(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
+  options: { readonly textOnly?: boolean } = {},
 ): Promise<QueueRow | undefined> {
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2 and ${AWAITING}`,
+    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2
+       and ${options.textOnly ? TEXT_AWAITING : AWAITING}`,
     [tenantId, reviewId],
   );
   return rows[0];
@@ -156,7 +193,8 @@ export async function adminMediaBlobRef(
 /**
  * Reviews a deadline sweep must look at: pending reviews and unrejected edits whose waiting
  * revision was submitted at or before the cutoff. The same clock as `deadlineSince` in
- * src/domain/deadline.ts (DEADLINE_CLOCK).
+ * src/domain/deadline.ts (DEADLINE_CLOCK). Pending media alone never qualifies: a moderator
+ * decides it, and the deadline never publishes it.
  */
 export async function overdueCandidates(
   db: Pick<Db, "query">,
@@ -166,7 +204,7 @@ export async function overdueCandidates(
   const { rows } = await db.query<{ id: string }>(
     `select r.id from review r
      join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-     where r.tenant_id = $1 and ${ON_THE_CLOCK}
+     where r.tenant_id = $1 and ${TEXT_ON_THE_CLOCK}
        and cur.submitted_at <= $2
      order by cur.submitted_at, r.id limit 200`,
     [tenantId, cutoff],

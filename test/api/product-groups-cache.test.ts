@@ -34,7 +34,17 @@ it("reads one bounded review page and keeps group tags on an empty page", async 
     query.mock.calls.filter(([sql]) => String(sql).includes("fetch_shared_product_reviews("));
 
   for (const [offset, reviews] of [
-    [1, [{ id: review.id, sourceProductId: review.sourceProductId }]],
+    [
+      1,
+      [
+        {
+          id: review.id,
+          sourceProductId: review.sourceProductId,
+          incentiveDisclosed: false,
+          incentiveDisclosure: null,
+        },
+      ],
+    ],
     [2, []],
   ] as const) {
     query.mockClear();

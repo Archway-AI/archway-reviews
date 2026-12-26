@@ -1,5 +1,4 @@
 import type { ConsoleFrameStore } from "@archwayai/console-kit/frame";
-import type { AdminSetupStatus } from "../client.ts";
 import { extractOidcDisplayName, readJwtDisplayClaims } from "./auth.ts";
 import type { ConsoleFrameState } from "./console-frame.ts";
 import type { TenantBinding } from "./runtime.tsx";
@@ -189,18 +188,6 @@ export function isShadowModeActive(input: {
   const matched = findMatchedConsoleStore(input.consoleFrame, input.storeId);
   if (matched && hasShadowFlag(asRecord(matched))) return true;
   return false;
-}
-
-/**
- * Picks the default `/reviews` tab when no explicit `?tab=` query is present:
- * opens on `Decided` (`published`) when the moderation queue is empty and published reviews exist.
- */
-export function defaultReviewsTab(
-  counts:
-    Pick<AdminSetupStatus["counts"], "pendingModeration" | "publishedReviews"> | null | undefined,
-): "queue" | "published" {
-  if (!counts) return "queue";
-  return counts.pendingModeration === 0 && counts.publishedReviews > 0 ? "published" : "queue";
 }
 
 /**

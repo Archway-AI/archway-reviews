@@ -2,11 +2,18 @@ import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { foldForChecks } from "./text-fold.ts";
 
+/**
+ * The one rule for `review_attribute` rows, whoever writes them. Custom questions (W1-C) build
+ * their limits from these, so every answer they store passes the admin attribute PUT unchanged.
+ */
 export const REVIEW_ATTRIBUTE_LIMITS = {
   maxCount: 10,
   maxLabelLength: 60,
   maxValueLength: 80,
-  keyPattern: /^[a-z][a-z0-9_]{0,39}$/,
+  keyPattern: /^[a-z0-9][a-z0-9_-]{0,48}$/,
+  /** A choice list value (see `choiceListText`) holds up to this many choices of this length. */
+  maxChoices: 5,
+  maxChoiceLength: 40,
 } as const;
 
 export function isEmailToken(token: string): boolean {
@@ -79,6 +86,47 @@ export interface ReviewAttribute {
   readonly numericScale?: number;
 }
 
+/** `value_text` for several picked choices (a multi_choice answer): a JSON array of them. */
+export function choiceListText(choices: readonly string[]): string {
+  return JSON.stringify(choices);
+}
+
+/**
+ * A value `choiceListText` wrote: 1 to `maxChoices` distinct choices, each valid text of at most
+ * `maxChoiceLength`. It may be longer than `maxValueLength`, and the JSON quoting may look like
+ * an email across two choices, so it is checked choice by choice.
+ */
+export function isChoiceList(text: string): boolean {
+  let choices: unknown;
+  try {
+    choices = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (
+    !Array.isArray(choices) ||
+    choices.length === 0 ||
+    choices.length > REVIEW_ATTRIBUTE_LIMITS.maxChoices ||
+    new Set(choices).size !== choices.length
+  ) {
+    return false;
+  }
+  try {
+    const checked = choices.map((choice: unknown) =>
+      safeText(choice, 1, REVIEW_ATTRIBUTE_LIMITS.maxChoiceLength),
+    );
+    return choiceListText(checked) === text;
+  } catch {
+    return false;
+  }
+}
+
+function readValueText(raw: unknown): string {
+  return typeof raw === "string" && isChoiceList(raw)
+    ? raw
+    : safeText(raw, 1, REVIEW_ATTRIBUTE_LIMITS.maxValueLength);
+}
+
 export function validateReviewAttributes(attrs: unknown): ReviewAttribute[] {
   if (!Array.isArray(attrs) || attrs.length > REVIEW_ATTRIBUTE_LIMITS.maxCount) {
     invalid("invalid_attributes");
@@ -107,7 +155,7 @@ export function validateReviewAttributes(attrs: unknown): ReviewAttribute[] {
     return {
       attributeKey,
       attributeLabel: safeText(attr.attributeLabel, 1, REVIEW_ATTRIBUTE_LIMITS.maxLabelLength),
-      valueText: safeText(attr.valueText, 1, REVIEW_ATTRIBUTE_LIMITS.maxValueLength),
+      valueText: readValueText(attr.valueText),
       ...(numericScale === undefined ? {} : { numericScale }),
     };
   });

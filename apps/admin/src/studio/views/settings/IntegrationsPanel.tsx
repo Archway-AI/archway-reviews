@@ -1,10 +1,32 @@
 import { Badge, Button, Switch } from "@archwayai/ui";
-import { useState } from "react";
+import { useId, useState } from "react";
 import type {
+  AdminFlowActionRun,
+  AdminIntegrationConnector,
+  AdminIntegrationDelivery,
+  AdminIntegrationTestResult,
   AdminMcpManifest,
   AdminOutboundWebhookDelivery,
   AdminOutboundWebhookEndpoint,
+  AdminSaveIntegrationInput,
 } from "../../../client.ts";
+import {
+  FLOW_ACTION_HANDLES,
+  HELPDESK_FTC_REMINDER,
+  HELPDESK_KINDS,
+  HELPDESK_TRIGGERS,
+  INTEGRATION_CREDENTIAL_LABELS,
+  INTEGRATION_KINDS,
+  LOW_RATING_MAX,
+  LOYALTY_PROVIDERS,
+  MAX_INTEGRATION_CREDENTIAL_LENGTH,
+  validateIntegrationSettings,
+  type FlowActionHandle,
+  type HelpdeskKind,
+  type IntegrationAction,
+  type IntegrationDeliveryStatus,
+  type IntegrationKind,
+} from "../../../integrations.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import {
   CopyField,
@@ -30,6 +52,7 @@ export const WEBHOOK_TOPICS = [
   "moderation.sla_breached",
   "moderation.flagged_day_3",
   "moderation.flagged_day_10",
+  "moderation.abuse_reported",
 ] as const;
 
 const TOPIC_LABELS: Readonly<Record<(typeof WEBHOOK_TOPICS)[number], string>> = {
@@ -44,6 +67,7 @@ const TOPIC_LABELS: Readonly<Record<(typeof WEBHOOK_TOPICS)[number], string>> = 
   "moderation.sla_breached": "Decision target missed",
   "moderation.flagged_day_3": "Flagged review waiting 3 days",
   "moderation.flagged_day_10": "Flagged review waiting 10 days",
+  "moderation.abuse_reported": "Shoppers reported a review",
 };
 
 /** Source: extensions/flow-triggers/shopify.extension.toml. None carries a rating or sentiment. */
@@ -362,23 +386,879 @@ function WebhooksCard() {
   );
 }
 
+/** Source: the Flow action handles in extensions/flow-actions. Every action keeps the consent and FTC checks of its own service. */
+export const FLOW_ACTIONS: Readonly<
+  Record<FlowActionHandle, { readonly name: string; readonly description: string }>
+> = {
+  "send-review-request": {
+    name: "Send review request",
+    description:
+      "Schedules a review request for an order. Consent, unsubscribes and duplicate checks still apply.",
+  },
+  "issue-review-incentive": {
+    name: "Issue review incentive",
+    description:
+      "Gives a verified reviewer your thank-you reward. The reward is the same for every rating.",
+  },
+  "refresh-ai-summary": {
+    name: "Refresh AI summary",
+    description: "Rebuilds a product's AI review summary.",
+  },
+};
+
 function FlowCard() {
   return (
     <SectionCard
       title="Shopify Flow"
-      description="Use these triggers in Shopify Flow to automate follow-ups. None of them include a star rating or sentiment, so workflows can't favor happy reviewers."
+      description="Use these triggers and actions in Shopify Flow to automate follow-ups. None of the triggers include a star rating or sentiment, so workflows can't favor happy reviewers."
     >
-      <ul className="min-w-0 space-y-2">
-        {FLOW_TRIGGERS.map((trigger) => (
-          <li
-            key={trigger.name}
-            className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3"
+      <div className="min-w-0 space-y-2">
+        <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Triggers</h3>
+        <ul className="min-w-0 space-y-2">
+          {FLOW_TRIGGERS.map((trigger) => (
+            <li
+              key={trigger.name}
+              className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3"
+            >
+              <p className="text-sm font-medium text-ds-foreground">{trigger.name}</p>
+              <p className="text-sm text-ds-muted">{trigger.description}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div className="min-w-0 space-y-2">
+        <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Actions</h3>
+        <ul className="min-w-0 space-y-2">
+          {FLOW_ACTION_HANDLES.map((handle) => (
+            <li key={handle} className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3">
+              <p className="text-sm font-medium text-ds-foreground">{FLOW_ACTIONS[handle].name}</p>
+              <p className="text-sm text-ds-muted">{FLOW_ACTIONS[handle].description}</p>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </SectionCard>
+  );
+}
+
+const FLOW_RUN_TONE = {
+  running: "neutral",
+  completed: "ok",
+  accepted: "neutral",
+  rejected: "warn",
+} as const;
+const FLOW_RUN_LABEL = {
+  running: "Running",
+  completed: "Completed",
+  accepted: "Accepted",
+  rejected: "Rejected",
+} as const;
+
+export function FlowRunLog(props: { readonly runs: readonly AdminFlowActionRun[] }) {
+  const formatTime = useStoreTime();
+  if (props.runs.length === 0)
+    return (
+      <p className="text-sm text-ds-muted">
+        No runs yet. Actions appear here after a Flow workflow calls them.
+      </p>
+    );
+  return (
+    <div className="min-w-0 overflow-x-auto">
+      <table className="w-full min-w-[28rem] text-left text-sm">
+        <thead>
+          <tr className="text-xs text-ds-muted">
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Action
+            </th>
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Status
+            </th>
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Detail
+            </th>
+            <th scope="col" className="py-1 font-medium">
+              Ran
+            </th>
+          </tr>
+        </thead>
+        <tbody className="tabular-nums">
+          {props.runs.map((run) => (
+            <tr key={run.actionRunId} className="border-t border-ds-line align-top">
+              <td className="py-1.5 pr-3">{FLOW_ACTIONS[run.handle].name}</td>
+              <td className="py-1.5 pr-3 whitespace-nowrap">
+                <Badge className="whitespace-nowrap" tone={FLOW_RUN_TONE[run.status]}>
+                  {FLOW_RUN_LABEL[run.status]}
+                </Badge>
+              </td>
+              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+                {typeof run.result.reason === "string" ? run.result.reason : "-"}
+              </td>
+              <td className="py-1.5">{formatTime(run.createdAt)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function FlowRunsCard() {
+  const { client } = useStudio();
+  const runs = useResource('listFlowActionRuns:{"limit":25}', () =>
+    client.listFlowActionRuns({ limit: 25 }),
+  );
+  return (
+    <SectionCard
+      title="Flow action runs"
+      description="The latest 25 times Shopify Flow ran an action."
+    >
+      <ResourceView resource={runs} label="Flow action runs">
+        {(list) => <FlowRunLog runs={list} />}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ecosystem connectors: Klaviyo, helpdesk routing and the loyalty points hook
+// ---------------------------------------------------------------------------------------------
+
+const CONNECTORS_KEY = "listIntegrations";
+
+function useConnectors() {
+  const { client } = useStudio();
+  return useResource(CONNECTORS_KEY, () => client.listIntegrations());
+}
+
+function connectorOf(
+  list: readonly AdminIntegrationConnector[],
+  kind: IntegrationKind,
+): AdminIntegrationConnector | undefined {
+  return list.find((connector) => connector.kind === kind);
+}
+
+/** A form resets from the server copy after every save or removal, so it never shows stale input. */
+function formKey(kind: IntegrationKind, connector: AdminIntegrationConnector | undefined): string {
+  return `${kind}:${connector?.id ?? "new"}:${connector?.updatedAt.getTime() ?? 0}`;
+}
+
+export const HELPDESK_PROVIDER_LABELS: Readonly<Record<HelpdeskKind, string>> = {
+  archway_helpdesk: "Archway Helpdesk",
+  gorgias: "Gorgias",
+  zendesk: "Zendesk",
+};
+
+export const HELPDESK_TRIGGER_LABELS = {
+  all_published: "All published reviews",
+  low_rating_published: `Published reviews rated ${LOW_RATING_MAX}★ or lower`,
+  new_question: "New questions",
+} as const satisfies Readonly<Record<(typeof HELPDESK_TRIGGERS)[number], string>>;
+
+export const LOYALTY_PROVIDER_LABELS = {
+  loyaltylion: "LoyaltyLion",
+  smile: "Smile",
+  yotpo_loyalty: "Yotpo Loyalty",
+  archway_loyalty: "Archway Loyalty",
+  custom: "Custom endpoint",
+} as const satisfies Readonly<Record<(typeof LOYALTY_PROVIDERS)[number], string>>;
+
+const CONNECTOR_NAMES: Readonly<Record<IntegrationKind, string>> = {
+  klaviyo: "Klaviyo",
+  ...HELPDESK_PROVIDER_LABELS,
+  loyalty: "Loyalty points",
+};
+
+/** Blank is fine: it keeps the saved credential. The server holds the final say. */
+export function credentialError(raw: string): string | null {
+  if (raw === "") return null;
+  if (raw.length > MAX_INTEGRATION_CREDENTIAL_LENGTH) return "That is too long to be a key.";
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x20-\x7e]/.test(raw)) return "Use plain letters, numbers and symbols only.";
+  return null;
+}
+
+function useConnectorActions(kind: IntegrationKind) {
+  const { client } = useStudio();
+  const name = CONNECTOR_NAMES[kind];
+  const [testResult, setTestResult] = useState<AdminIntegrationTestResult | null>(null);
+  // The typed key leaves the page as soon as it is saved; only "Key saved" stays.
+  const [credential, setCredential] = useState("");
+  const save = useAction(
+    (input: AdminSaveIntegrationInput) => client.saveIntegration(kind, input),
+    { success: `${name} saved`, onSuccess: () => setCredential("") },
+  );
+  const test = useAction(() => client.testIntegration(kind), {
+    invalidate: false,
+    onSuccess: setTestResult,
+  });
+  const remove = useAction(() => client.deleteIntegration(kind), {
+    success: `${name} removed`,
+  });
+  return { name, save, test, remove, testResult, credential, setCredential };
+}
+
+function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }) {
+  const { result } = props;
+  return (
+    <div
+      role="status"
+      data-integration-test=""
+      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
+    >
+      <p className="font-medium text-ds-foreground">
+        {result.ok ? "Connection works." : "Connection failed."}
+        {result.statusCode !== null ? ` The service answered ${result.statusCode}.` : ""}
+      </p>
+      {result.error ? <p className="text-ds-muted">{result.error}</p> : null}
+      {result.shadow ? (
+        <p className="text-ds-muted">
+          Shadow mode is on, so this check did not send anything to the service.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function CredentialField(props: {
+  readonly kind: IntegrationKind;
+  readonly saved: boolean;
+  readonly value: string;
+  readonly error: string | null;
+  readonly onChange: (value: string) => void;
+}) {
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <Field
+        label={INTEGRATION_CREDENTIAL_LABELS[props.kind]}
+        hint={
+          props.saved
+            ? "Leave blank to keep the saved key, or paste a new one to replace it."
+            : "Stored encrypted. It is never shown again."
+        }
+        error={props.error}
+      >
+        {(id) => (
+          <input
+            id={id}
+            type="password"
+            autoComplete="new-password"
+            spellCheck={false}
+            className={inputClass}
+            value={props.value}
+            aria-invalid={props.error !== null}
+            onChange={(event) => props.onChange(event.target.value)}
+          />
+        )}
+      </Field>
+      {props.saved ? <Badge tone="ok">Key saved</Badge> : null}
+    </div>
+  );
+}
+
+function ConnectorFooter(props: {
+  readonly connector: AdminIntegrationConnector | undefined;
+  readonly actions: ReturnType<typeof useConnectorActions>;
+}) {
+  const { connector, actions } = props;
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <div className="min-w-0 space-y-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Button type="submit" variant="primary" size="sm" disabled={actions.save.disabled}>
+          {actions.save.pending ? "Saving…" : "Save"}
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={connector === undefined || actions.test.disabled}
+          onClick={() => void actions.test.run()}
+        >
+          {actions.test.pending ? "Testing…" : "Test connection"}
+        </Button>
+        {connector !== undefined && !confirming ? (
+          <Button type="button" variant="secondary" size="sm" onClick={() => setConfirming(true)}>
+            Remove
+          </Button>
+        ) : null}
+      </div>
+      {connector === undefined ? (
+        <p className="text-xs text-ds-muted">Save first, then you can test the connection.</p>
+      ) : null}
+      {confirming ? (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-ds-foreground">
+            Remove {actions.name}? Its saved key is deleted and nothing more is sent.
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="danger"
+            disabled={actions.remove.disabled}
+            onClick={() => void actions.remove.run()}
           >
-            <p className="text-sm font-medium text-ds-foreground">{trigger.name}</p>
-            <p className="text-sm text-ds-muted">{trigger.description}</p>
-          </li>
-        ))}
-      </ul>
+            {actions.remove.pending ? "Removing…" : `Remove ${actions.name}`}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+            Keep it
+          </Button>
+        </div>
+      ) : null}
+      {actions.testResult ? <TestResultNotice result={actions.testResult} /> : null}
+    </div>
+  );
+}
+
+function EnabledSwitch(props: {
+  readonly label: string;
+  readonly checked: boolean;
+  readonly onChange: (value: boolean) => void;
+}) {
+  const id = useId();
+  return (
+    <div className="flex items-center gap-3">
+      <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
+      <label htmlFor={id} className="text-sm text-ds-foreground">
+        {props.label}
+      </label>
+    </div>
+  );
+}
+
+function ConnectorStatusBadge(props: {
+  readonly connector: AdminIntegrationConnector | undefined;
+}) {
+  if (props.connector === undefined) return <Badge tone="neutral">Not set up</Badge>;
+  return (
+    <Badge tone={props.connector.enabled ? "ok" : "neutral"}>
+      {props.connector.enabled ? "On" : "Off"}
+    </Badge>
+  );
+}
+
+/** Builds the save request. A blank credential is left out, so the saved one stays. */
+function saveInput(
+  enabled: boolean,
+  settings: AdminSaveIntegrationInput["settings"],
+  credential: string,
+): AdminSaveIntegrationInput {
+  return credential === "" ? { enabled, settings } : { enabled, settings, credential };
+}
+
+function KlaviyoForm(props: { readonly connector: AdminIntegrationConnector | undefined }) {
+  const { connector } = props;
+  const actions = useConnectorActions("klaviyo");
+  const saved = connector?.kind === "klaviyo" ? connector.settings : null;
+  const [enabled, setEnabled] = useState(connector?.enabled ?? true);
+  const [sync, setSync] = useState(saved?.syncProfileAttributes ?? false);
+  const { credential, setCredential } = actions;
+  const [touched, setTouched] = useState(false);
+  const secret = credential.trim();
+  const secretError = touched ? credentialError(secret) : null;
+  const needsKey = connector?.credentialSet !== true && secret === "";
+  return (
+    <form
+      className="min-w-0 space-y-4"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        setTouched(true);
+        if (needsKey) return;
+        if (credentialError(secret) !== null) return;
+        void actions.save.run(saveInput(enabled, { syncProfileAttributes: sync }, secret));
+      }}
+    >
+      <EnabledSwitch label="Send events to Klaviyo" checked={enabled} onChange={setEnabled} />
+      <EnabledSwitch
+        label="Sync custom buyer attributes to profiles"
+        checked={sync}
+        onChange={setSync}
+      />
+      <CredentialField
+        kind="klaviyo"
+        saved={connector?.credentialSet === true}
+        value={credential}
+        error={secretError ?? (touched && needsKey ? "Paste your Klaviyo private API key." : null)}
+        onChange={setCredential}
+      />
+      <ConnectorFooter connector={connector} actions={actions} />
+    </form>
+  );
+}
+
+function KlaviyoCard() {
+  const connectors = useConnectors();
+  return (
+    <SectionCard
+      title="Klaviyo profile sync"
+      description="Send review and question events to Klaviyo as events on the reviewer's profile. Events never include a star rating, so flows can't favor happy reviewers."
+      badge={
+        connectors.status === "ready" ? (
+          <ConnectorStatusBadge connector={connectorOf(connectors.data, "klaviyo")} />
+        ) : null
+      }
+    >
+      <ResourceView resource={connectors} label="Klaviyo settings">
+        {(list) => {
+          const connector = connectorOf(list, "klaviyo");
+          return <KlaviyoForm key={formKey("klaviyo", connector)} connector={connector} />;
+        }}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
+type HelpdeskValues = {
+  triggerOn: string;
+  endpointUrl: string;
+  account: string;
+  subdomain: string;
+  apiUserEmail: string;
+};
+
+function helpdeskValues(connector: AdminIntegrationConnector | undefined): HelpdeskValues {
+  const values: HelpdeskValues = {
+    triggerOn: "all_published",
+    endpointUrl: "",
+    account: "",
+    subdomain: "",
+    apiUserEmail: "",
+  };
+  if (connector === undefined) return values;
+  switch (connector.kind) {
+    case "archway_helpdesk":
+      return { ...values, ...connector.settings };
+    case "gorgias":
+      return { ...values, ...connector.settings };
+    case "zendesk":
+      return { ...values, ...connector.settings };
+    default:
+      return values;
+  }
+}
+
+const HELPDESK_PICK: Readonly<Record<HelpdeskKind, readonly (keyof HelpdeskValues)[]>> = {
+  archway_helpdesk: ["triggerOn", "endpointUrl"],
+  gorgias: ["triggerOn", "account", "apiUserEmail"],
+  zendesk: ["triggerOn", "subdomain", "apiUserEmail"],
+};
+
+function HelpdeskForm(props: {
+  readonly kind: HelpdeskKind;
+  readonly connector: AdminIntegrationConnector | undefined;
+}) {
+  const { kind, connector } = props;
+  const actions = useConnectorActions(kind);
+  const [enabled, setEnabled] = useState(connector?.enabled ?? true);
+  const [values, setValues] = useState(() => helpdeskValues(connector));
+  const { credential, setCredential } = actions;
+  const [touched, setTouched] = useState(false);
+  const set = (key: keyof HelpdeskValues, value: string) =>
+    setValues((current) => ({ ...current, [key]: value }));
+  const secret = credential.trim();
+  const picked = Object.fromEntries(HELPDESK_PICK[kind].map((key) => [key, values[key]]));
+  const checked = validateIntegrationSettings(kind, picked);
+  const errors = touched && !checked.ok ? checked.errors : {};
+  const secretError = touched ? credentialError(secret) : null;
+  const needsKey = connector?.credentialSet !== true && secret === "";
+  const text = (key: keyof HelpdeskValues, label: string, placeholder: string, hint?: string) => (
+    <Field label={label} hint={hint ?? ""} error={errors[key] ?? null}>
+      {(id) => (
+        <input
+          id={id}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={placeholder}
+          className={inputClass}
+          value={values[key]}
+          aria-invalid={errors[key] !== undefined}
+          onChange={(event) => set(key, event.target.value)}
+        />
+      )}
+    </Field>
+  );
+  return (
+    <form
+      className="min-w-0 space-y-4"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        setTouched(true);
+        if (needsKey) return;
+        if (!checked.ok || credentialError(secret) !== null) return;
+        void actions.save.run(saveInput(enabled, checked.settings, secret));
+      }}
+    >
+      <EnabledSwitch
+        label={`Create tickets in ${HELPDESK_PROVIDER_LABELS[kind]}`}
+        checked={enabled}
+        onChange={setEnabled}
+      />
+      <Field
+        label="Create a ticket for"
+        hint="Tickets are created only after a review is published. They never hold, delay or change the review."
+        error={errors.triggerOn ?? null}
+      >
+        {(id) => (
+          <select
+            id={id}
+            className={inputClass}
+            value={values.triggerOn}
+            onChange={(event) => set("triggerOn", event.target.value)}
+          >
+            {HELPDESK_TRIGGERS.map((trigger) => (
+              <option key={trigger} value={trigger}>
+                {HELPDESK_TRIGGER_LABELS[trigger]}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      {values.triggerOn === "low_rating_published" ? (
+        <p className="text-sm text-ds-muted">
+          A review rated {LOW_RATING_MAX}★ or lower opens a ticket only after it is published.
+          Publication never waits for the ticket, and the ticket never changes the review.
+        </p>
+      ) : null}
+      {kind === "archway_helpdesk"
+        ? text(
+            "endpointUrl",
+            "Endpoint URL",
+            "https://helpdesk.example.com/tickets",
+            "Tickets are sent here as signed HTTPS requests.",
+          )
+        : null}
+      {kind === "gorgias"
+        ? text("account", "Gorgias account", "acme", "The acme of acme.gorgias.com.")
+        : null}
+      {kind === "zendesk"
+        ? text("subdomain", "Zendesk subdomain", "acme", "The acme of acme.zendesk.com.")
+        : null}
+      {kind === "gorgias" || kind === "zendesk"
+        ? text("apiUserEmail", "API user email", "support@example.com")
+        : null}
+      <CredentialField
+        kind={kind}
+        saved={connector?.credentialSet === true}
+        value={credential}
+        error={
+          secretError ??
+          (touched && needsKey ? `Paste your ${INTEGRATION_CREDENTIAL_LABELS[kind]}.` : null)
+        }
+        onChange={setCredential}
+      />
+      <ConnectorFooter connector={connector} actions={actions} />
+    </form>
+  );
+}
+
+function HelpdeskCard() {
+  const connectors = useConnectors();
+  const [picked, setPicked] = useState<HelpdeskKind | null>(null);
+  const providerId = useId();
+  return (
+    <SectionCard
+      title="Helpdesk routing"
+      description="Open a support ticket when a published review or a new question needs a person. Each provider is its own connection."
+      badge={
+        connectors.status === "ready" ? (
+          <ConnectorStatusBadge
+            connector={connectorOf(connectors.data, picked ?? firstHelpdesk(connectors.data))}
+          />
+        ) : null
+      }
+    >
+      <div
+        data-helpdesk-reminder=""
+        className="min-w-0 rounded-ds-md border border-ds-line bg-ds-accent-soft p-3 text-sm text-ds-foreground [overflow-wrap:anywhere]"
+      >
+        <p>{HELPDESK_FTC_REMINDER}</p>
+        <p className="mt-1 text-xs text-ds-muted">
+          This line is printed on every ticket. Each ticket links back to the review in Studio.
+        </p>
+      </div>
+      <ResourceView resource={connectors} label="helpdesk settings">
+        {(list) => {
+          const kind = picked ?? firstHelpdesk(list);
+          const connector = connectorOf(list, kind);
+          return (
+            <div className="min-w-0 space-y-4">
+              <div className="min-w-0 space-y-1.5">
+                <label
+                  htmlFor={providerId}
+                  className="block text-[0.8125rem] font-medium text-ds-foreground"
+                >
+                  Provider
+                </label>
+                <select
+                  id={providerId}
+                  className={inputClass}
+                  value={kind}
+                  onChange={(event) => setPicked(event.target.value as HelpdeskKind)}
+                >
+                  {HELPDESK_KINDS.map((option) => (
+                    <option key={option} value={option}>
+                      {HELPDESK_PROVIDER_LABELS[option]}
+                      {connectorOf(list, option) ? " (set up)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <HelpdeskForm key={formKey(kind, connector)} kind={kind} connector={connector} />
+            </div>
+          );
+        }}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
+function firstHelpdesk(list: readonly AdminIntegrationConnector[]): HelpdeskKind {
+  return HELPDESK_KINDS.find((kind) => connectorOf(list, kind) !== undefined) ?? "archway_helpdesk";
+}
+
+function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | undefined }) {
+  const { connector } = props;
+  const actions = useConnectorActions("loyalty");
+  const saved = connector?.kind === "loyalty" ? connector.settings : null;
+  const [enabled, setEnabled] = useState(connector?.enabled ?? true);
+  const [provider, setProvider] = useState<string>(saved?.provider ?? "loyaltylion");
+  const [endpointUrl, setEndpointUrl] = useState(saved?.endpointUrl ?? "");
+  const { credential, setCredential } = actions;
+  const [touched, setTouched] = useState(false);
+  const secret = credential.trim();
+  const checked = validateIntegrationSettings("loyalty", { provider, endpointUrl });
+  const errors = touched && !checked.ok ? checked.errors : {};
+  const secretError = touched ? credentialError(secret) : null;
+  const needsKey = connector?.credentialSet !== true && secret === "";
+  return (
+    <form
+      className="min-w-0 space-y-4"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        setTouched(true);
+        if (needsKey) return;
+        if (!checked.ok || credentialError(secret) !== null) return;
+        void actions.save.run(saveInput(enabled, checked.settings, secret));
+      }}
+    >
+      <EnabledSwitch label="Award loyalty points" checked={enabled} onChange={setEnabled} />
+      <Field label="Provider" error={errors.provider ?? null}>
+        {(id) => (
+          <select
+            id={id}
+            className={inputClass}
+            value={provider}
+            onChange={(event) => setProvider(event.target.value)}
+          >
+            {LOYALTY_PROVIDERS.map((option) => (
+              <option key={option} value={option}>
+                {LOYALTY_PROVIDER_LABELS[option]}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <Field
+        label="Endpoint URL"
+        hint="Point awards are sent here as signed HTTPS requests."
+        error={errors.endpointUrl ?? null}
+      >
+        {(id) => (
+          <input
+            id={id}
+            type="url"
+            autoComplete="off"
+            placeholder="https://loyalty.example.com/points"
+            className={inputClass}
+            value={endpointUrl}
+            aria-invalid={errors.endpointUrl !== undefined}
+            onChange={(event) => setEndpointUrl(event.target.value)}
+          />
+        )}
+      </Field>
+      <CredentialField
+        kind="loyalty"
+        saved={connector?.credentialSet === true}
+        value={credential}
+        error={
+          secretError ?? (touched && needsKey ? "Paste your loyalty webhook signing secret." : null)
+        }
+        onChange={setCredential}
+      />
+      <ConnectorFooter connector={connector} actions={actions} />
+    </form>
+  );
+}
+
+function LoyaltyCard() {
+  const connectors = useConnectors();
+  return (
+    <SectionCard
+      title="Loyalty points hook"
+      description="Give reviewers points in your loyalty program. Every reviewer gets the same points whatever the rating, and the review shows the incentive disclosure."
+      badge={
+        connectors.status === "ready" ? (
+          <ConnectorStatusBadge connector={connectorOf(connectors.data, "loyalty")} />
+        ) : null
+      }
+    >
+      <p className="text-sm text-ds-muted">
+        To use it, open Requests, then Coupons, and choose &quot;Loyalty points&quot; as the reward.
+      </p>
+      <ResourceView resource={connectors} label="loyalty settings">
+        {(list) => {
+          const connector = connectorOf(list, "loyalty");
+          return <LoyaltyForm key={formKey("loyalty", connector)} connector={connector} />;
+        }}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
+const INTEGRATION_DELIVERY_TONE = {
+  delivered: "ok",
+  pending: "warn",
+  skipped: "neutral",
+  dead_letter: "err",
+} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
+const INTEGRATION_DELIVERY_LABEL = {
+  delivered: "Delivered",
+  pending: "Retrying",
+  skipped: "Skipped",
+  dead_letter: "Failed",
+} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
+const INTEGRATION_ACTION_LABEL = {
+  "klaviyo.event": "Klaviyo event",
+  "klaviyo.profile": "Klaviyo profile",
+  "helpdesk.ticket": "Helpdesk ticket",
+  "loyalty.award": "Loyalty points",
+} as const satisfies Readonly<Record<IntegrationAction, string>>;
+
+export function IntegrationDeliveryLog(props: {
+  readonly deliveries: readonly AdminIntegrationDelivery[];
+}) {
+  const formatTime = useStoreTime();
+  const { session } = useStudio();
+  const base = (session.basePath ?? "").replace(/\/+$/, "");
+  if (props.deliveries.length === 0)
+    return (
+      <p className="text-sm text-ds-muted">
+        No deliveries yet. They appear here once a connector sends something.
+      </p>
+    );
+  return (
+    <div className="min-w-0 overflow-x-auto">
+      <table className="w-full min-w-[36rem] text-left text-sm">
+        <thead>
+          <tr className="text-xs text-ds-muted">
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Connector
+            </th>
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Status
+            </th>
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Attempts
+            </th>
+            <th scope="col" className="py-1 pr-3 font-medium">
+              Response
+            </th>
+            <th scope="col" className="py-1 font-medium">
+              Sent
+            </th>
+          </tr>
+        </thead>
+        <tbody className="tabular-nums">
+          {props.deliveries.map((delivery) => (
+            <tr key={delivery.id} className="border-t border-ds-line align-top">
+              <td className="py-1.5 pr-3">
+                {CONNECTOR_NAMES[delivery.connectorKind]}
+                <span className="block text-xs text-ds-muted">
+                  {INTEGRATION_ACTION_LABEL[delivery.action]}
+                  {delivery.reviewId ? (
+                    <>
+                      {" · "}
+                      <a
+                        className="underline"
+                        href={`${base}/reviews?tab=published&review=${encodeURIComponent(delivery.reviewId)}`}
+                      >
+                        Open review
+                      </a>
+                    </>
+                  ) : null}
+                  {delivery.questionId ? (
+                    <>
+                      {" · "}
+                      <a
+                        className="underline"
+                        href={`${base}/reviews?tab=qa&question=${encodeURIComponent(delivery.questionId)}`}
+                      >
+                        Open question
+                      </a>
+                    </>
+                  ) : null}
+                </span>
+              </td>
+              <td className="py-1.5 pr-3 whitespace-nowrap">
+                <Badge
+                  className="whitespace-nowrap"
+                  tone={INTEGRATION_DELIVERY_TONE[delivery.status]}
+                >
+                  {INTEGRATION_DELIVERY_LABEL[delivery.status]}
+                </Badge>
+              </td>
+              <td className="py-1.5 pr-3">{delivery.attempts}</td>
+              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+                {delivery.lastStatusCode ?? "-"}
+                {delivery.lastError ? (
+                  <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
+                ) : null}
+              </td>
+              <td className="py-1.5">{formatTime(delivery.deliveredAt ?? delivery.createdAt)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function IntegrationDeliveriesCard() {
+  const { client } = useStudio();
+  const [kind, setKind] = useState<IntegrationKind | "">("");
+  const filterId = useId();
+  const options = { limit: 25, ...(kind === "" ? {} : { kind }) };
+  const deliveries = useResource(`listIntegrationDeliveries:${JSON.stringify(options)}`, () =>
+    client.listIntegrationDeliveries(options),
+  );
+  return (
+    <SectionCard
+      title="Connector delivery log"
+      description="The latest 25 attempts to reach Klaviyo, your helpdesk and your loyalty program."
+    >
+      <div className="min-w-0 space-y-1.5">
+        <label htmlFor={filterId} className="block text-[0.8125rem] font-medium text-ds-foreground">
+          Connector
+        </label>
+        <select
+          id={filterId}
+          className={inputClass}
+          value={kind}
+          onChange={(event) => setKind(event.target.value as IntegrationKind | "")}
+        >
+          <option value="">All connectors</option>
+          {INTEGRATION_KINDS.map((option) => (
+            <option key={option} value={option}>
+              {CONNECTOR_NAMES[option]}
+            </option>
+          ))}
+        </select>
+      </div>
+      <ResourceView resource={deliveries} label="connector deliveries">
+        {(list) => <IntegrationDeliveryLog deliveries={list} />}
+      </ResourceView>
     </SectionCard>
   );
 }
@@ -438,8 +1318,13 @@ function McpCard() {
 export function IntegrationsPanel() {
   return (
     <>
+      <KlaviyoCard />
+      <HelpdeskCard />
+      <LoyaltyCard />
+      <IntegrationDeliveriesCard />
       <WebhooksCard />
       <FlowCard />
+      <FlowRunsCard />
       <McpCard />
     </>
   );

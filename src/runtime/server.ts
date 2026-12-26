@@ -1,3 +1,4 @@
+import { createTranslationService, type TranslateProvider } from "../service/translation.ts";
 import {
   SHOPIFY_DEPLOYMENT,
   Secret,
@@ -23,6 +24,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import { createReviewsAppHandler, isAdminSurface, type ReviewsAppRouterDeps } from "../api/app.ts";
+import type { SenderAdapterCheck } from "../api/email-templates.ts";
 import { keyedRateLimiterAll, type SharedRateLimit } from "../api/rate-limit.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import {
@@ -36,14 +38,17 @@ import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
 import { hasCapability } from "../domain/billing.ts";
+import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { abuseAlertEventId } from "../domain/helpfulness.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import {
   MODERATION_ALERT_TOPIC_BY_KIND,
   moderationAlertEventId,
 } from "../domain/moderation-alerts.ts";
-import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
+import { emailHmacsForKeys } from "../domain/email.ts";
+import { DEFAULT_REQUEST_POLICY, DEFAULT_WIDGETS_CONFIG } from "../domain/reviews-profile.ts";
 import {
   ADMIN_SIGNATURE_PATTERN,
   isFreshAdminTimestamp,
@@ -52,10 +57,18 @@ import {
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
 import { createCanonicalImportService } from "../service/canonical-import.ts";
+import {
+  createGraphqlCatalogResolver,
+  type CatalogResolver,
+} from "../service/catalog-and-media-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
+import { createAttributionService } from "../service/attribution.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
+import { createPixelForwarder, type PixelForwarderDeps } from "../service/pixel-forwarder.ts";
 import { createCollectionService } from "../service/collection.ts";
+import { createHelpfulness } from "../service/helpfulness.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
+import { createCustomQuestionService } from "../service/custom-questions.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge, type HostWebhookBridgeDeps } from "../service/host-bridge.ts";
 import {
@@ -65,7 +78,9 @@ import {
   type ResolveShopSession,
 } from "../service/host-rating-adapters.ts";
 import {
+  acceptsArchwayContext,
   createCampaignsMailProvider,
+  createKlaviyoEventMailProvider,
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
@@ -73,6 +88,7 @@ import { createRemoteMediaImporter } from "../service/catalog-and-media-import.t
 import { createImportPictures, PICTURE_FETCH_TIMEOUT_MS } from "../service/import-pictures.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
+  createIncentiveAutomation,
   createIncentiveService,
   createSessionShopifyCouponProvider,
   createUnavailableCouponProvider,
@@ -83,34 +99,47 @@ import { createProductGroupService } from "../service/product-groups.ts";
 import {
   createQaAndAiService,
   type DraftProvider,
+  type QaAndAiService,
   type SummarizeProvider,
 } from "../service/qa-and-ai.ts";
 import { createPublicReads } from "../service/public-reads.ts";
-import { createRatingSyncService } from "../service/rating-sync.ts";
+import { createRatingSyncService, enqueueWidgetRefresh } from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
+import { createSmsProvider, type SmsProvider } from "../service/sms-providers.ts";
 import {
   createRetailSyndicationDeliveryService,
   type RetailSyndicationDeliveryDeps,
   type SyndicationHttpTransport,
 } from "../service/retail-syndication-delivery.ts";
-import { createReviewCore } from "../service/review-core.ts";
+import { createReviewCore, type ReviewCore } from "../service/review-core.ts";
 import {
   SHADOW_RESOLVE_HOST_IPS,
+  createShadowAiProviders,
+  createShadowBillingProvider,
   createShadowCouponProvider,
   createShadowSinkMailProvider,
+  createShadowSftpTransport,
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
+import type { SftpTransportAdapter } from "../service/sftp-transport.ts";
+import { createSamplingService } from "../service/sampling.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createAnalyticsService } from "../service/analytics.ts";
+import { createShopifyFlowActionService } from "../service/shopify-flow-actions.ts";
+import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts";
+import { createIntegrationDeliveryService } from "../service/integration-delivery.ts";
+import { prepareLoyaltyAward } from "../service/loyalty-incentives.ts";
+import type { PinnedHttpsTransport } from "../service/pinned-https.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
   createCloudflareStreamAdapter,
   createMuxAdapter,
+  createShadowVideoAdapter,
   createVideoProcessingService,
   type VideoProcessorAdapter,
 } from "../service/video-processing.ts";
@@ -123,9 +152,11 @@ import {
   type WebhookTransport,
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
+import { resolveInstalledShopifyTenantWithGeneration } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import { emailKeys } from "../store/qa-and-ai.ts";
 import {
   findActiveTenantByPublicKey,
   findTenantByPublicKey,
@@ -231,9 +262,12 @@ function isSingleValueHeader(name: string): boolean {
 }
 
 interface ServerDeps extends ReviewsAppRouterDeps {
+  keyring?: NonNullable<ReviewsWorkerDeps["keyring"]>;
   mediaCacheMaxAgeSec?: number;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
+  incentiveAutomation?: NonNullable<ReviewsWorkerDeps["incentiveAutomation"]>;
+  aiInsights?: NonNullable<ReviewsWorkerDeps["aiInsights"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -386,17 +420,45 @@ async function toRequest(
   });
 }
 
+/**
+ * The `:publicKey` segment of a storefront route. Route families that share the `/v1/<segment>/`
+ * shape are never a public key, so `/v1/admin/*` and friends can never get `Access-Control-Allow-Origin: *`.
+ */
+const STOREFRONT_KEY = String.raw`(?!admin/|auth/|config/|collect/|feeds/|host/|import/|webhooks/|checkout-blocks/|customer-account/|unsubscribe/|public/|mcp(?:/|$))[^/]+`;
+const STOREFRONT_READ = new RegExp(
+  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
+);
+/** Review submission, its photo and video uploads, votes, reports and batch ratings. */
+const STOREFRONT_POST = new RegExp(
+  String.raw`^/v1/${STOREFRONT_KEY}/(?:reviews/?|reviews/[^/]+/(?:vote|report|media)/?|products/ratings-batch/?)$`,
+);
+
 function isPublicStorefrontRead(path: string): boolean {
+  return path.startsWith("/v1/public/") || STOREFRONT_READ.test(path);
+}
+
+/** The storefront routes a browser POSTs to. */
+function isPublicStorefrontPost(path: string): boolean {
   return (
-    path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
-      path,
-    )
+    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) ||
+    STOREFRONT_POST.test(path) ||
+    isPublicTelemetryPost(path)
   );
 }
 
-function isPublicQuestionPost(path: string): boolean {
-  return /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path);
+/** The feed path also takes a review submission; every other POST route is POST only. */
+const STOREFRONT_FEED = new RegExp(String.raw`^/v1/${STOREFRONT_KEY}/reviews/?$`);
+
+function storefrontPreflightMethods(path: string): string {
+  if (!isPublicStorefrontPost(path)) return "GET, OPTIONS";
+  return STOREFRONT_FEED.test(path) ? "GET, POST, OPTIONS" : "POST, OPTIONS";
+}
+
+/** The storefront widget beacon, `POST /v1/:publicKey/telemetry`. */
+function isPublicTelemetryPost(path: string): boolean {
+  return /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|public\/|mcp(?:\/|$))[^/]+\/telemetry\/?$/.test(
+    path,
+  );
 }
 
 function setAdminHeaders(res: ServerResponse) {
@@ -436,15 +498,16 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     return probe;
   }
   async function dispatch(request: Request, path: string) {
-    if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
+    if (
+      request.method === "OPTIONS" &&
+      (isPublicStorefrontRead(path) || isPublicStorefrontPost(path))
+    ) {
       return new Response(null, {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": isPublicQuestionPost(path)
-            ? "POST, OPTIONS"
-            : "GET, OPTIONS",
-          "access-control-allow-headers": "content-type",
+          "access-control-allow-methods": storefrontPreflightMethods(path),
+          "access-control-allow-headers": "content-type, x-upload-token",
           "access-control-max-age": "86400",
         },
       });
@@ -466,7 +529,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       response: await dispatch(request, path),
       allowAnyOrigin:
         (request.method === "GET" && isPublicStorefrontRead(path)) ||
-        (request.method === "POST" && isPublicQuestionPost(path)),
+        (request.method === "POST" && isPublicStorefrontPost(path)),
     };
   }
   function isAdminRequest(req: IncomingMessage): boolean {
@@ -579,20 +642,34 @@ export function createNodeReviewsServer(deps: ServerDeps) {
 interface Adapters {
   mailProvider?: NonNullable<RequestServiceDeps["mailProvider"]>;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
-  webhooks?: Omit<NonNullable<ReviewsAppRouterDeps["webhooks"]>, "emailOptOut">;
+  webhooks?: Omit<NonNullable<ReviewsAppRouterDeps["webhooks"]>, "emailOptOut" | "twilioSms">;
+  /** Replaces the SMS transport that SMS_PROVIDER selects. */
+  smsProvider?: SmsProvider;
+  /** Replaces the DNS-pinned HTTPS transport of the Twilio SMS provider. */
+  twilioFetch?: AiFetch;
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
+  aiTranslateProvider?: TranslateProvider;
   /** Replaces the DNS-pinned HTTPS transport of the configured AI provider. */
   aiFetch?: AiFetch;
   couponProvider?: CouponProvider;
   billingProvider?: BillingProvider;
   resolveShopSession?: ResolveShopSession;
+  /** Replaces the Admin GraphQL catalog resolver the syndication feeds read product data from. */
+  catalog?: CatalogResolver;
   confirmOrderOwnership?: HostWebhookBridgeDeps["confirmOrderOwnership"];
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
+  /** Replaces the DNS-pinned HTTPS transport and resolver of `ARCHWAY_PIXEL_INGEST_URL`. */
+  pixelIngestTransport?: PixelForwarderDeps["transport"];
+  pixelIngestResolveHostIps?: PixelForwarderDeps["resolveHostIps"];
+  /** Replaces the DNS-pinned HTTPS leg of ecosystem integrations (Klaviyo, helpdesks, loyalty). */
+  integrationTransport?: PinnedHttpsTransport;
+  integrationResolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   retailSyndicationTransport?: SyndicationHttpTransport;
+  retailSyndicationSftpTransport?: SftpTransportAdapter;
   retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
   videoAdapter?: VideoProcessorAdapter;
@@ -749,8 +826,23 @@ export function composeReviewsApp(
         ...(adapters.aiFetch ? { fetchImpl: adapters.aiFetch } : {}),
       })
     : undefined;
-  const aiSummarizeProvider = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
-  const aiDraftProvider = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
+  // Shadow mode never calls a model, configured or injected: each provider that would exist is
+  // swapped for one that records the call and fails as `ai_unavailable`.
+  const shadowAi = config.shadowMode
+    ? createShadowAiProviders({
+        ...(config.shadowSinkUrl ? { sinkUrl: config.shadowSinkUrl } : {}),
+        ...(adapters.shadowFetch ? { fetchImpl: adapters.shadowFetch } : {}),
+        ...(adapters.shadowLog ? { log: adapters.shadowLog } : {}),
+      })
+    : undefined;
+  const liveSummarize = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
+  const liveDraft = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
+  const liveTranslate = adapters.aiTranslateProvider ?? configuredAi?.translateProvider;
+  const aiSummarizeProvider =
+    liveSummarize && shadowAi ? shadowAi.summarizeProvider : liveSummarize;
+  const aiDraftProvider = liveDraft && shadowAi ? shadowAi.draftProvider : liveDraft;
+  const aiTranslateProvider =
+    liveTranslate && shadowAi ? shadowAi.translateProvider : liveTranslate;
   const aiProviders = {
     ...(aiSummarizeProvider ? { aiSummarizeProvider } : {}),
     ...(aiDraftProvider ? { aiDraftProvider } : {}),
@@ -919,7 +1011,11 @@ export function composeReviewsApp(
     createHmac("sha256", config.checkoutSigningSecret).update(`cro-bucketing:${id}`).digest("hex");
   const billingProvider =
     adapters.billingProvider ??
-    (shopify ? createShopifyBillingProvider({ resolveShopSession }) : undefined);
+    (shopify
+      ? shadowMode
+        ? createShadowBillingProvider(shadowSinkOptions)
+        : createShopifyBillingProvider({ resolveShopSession })
+      : undefined);
   const billing = createBillingService({
     pool,
     clock,
@@ -946,15 +1042,46 @@ export function composeReviewsApp(
             : {}),
         }),
   });
+  // Klaviyo, helpdesk and loyalty deliveries. Shadow mode swaps in the recording transport and
+  // the synthetic DNS answer inside the service, so no adapter can reach a live endpoint then.
+  const integrations = createIntegrationDeliveryService({
+    pool,
+    clock,
+    keyring,
+    senderHmacSecret,
+    studioBaseUrl: config.studioBaseUrl ?? null,
+    handlers: { "loyalty.award": prepareLoyaltyAward },
+    ...(shadowMode
+      ? shadowServiceFlags
+      : {
+          ...(adapters.integrationTransport
+            ? { transportImpl: adapters.integrationTransport }
+            : {}),
+          ...(adapters.integrationResolveHostIps
+            ? { resolveHostIps: adapters.integrationResolveHostIps }
+            : {}),
+        }),
+  });
+  /** Post-commit only: a failure here is logged and never reaches the caller. */
+  const enqueueIntegrations = (
+    tenantId: string,
+    event: Parameters<typeof integrations.enqueueForEvent>[1],
+  ) => {
+    void integrations
+      .enqueueForEvent(tenantId, event)
+      .catch(() => console.error("Integration delivery enqueue failed"));
+  };
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const { video } = config;
   const videoAdapter =
     adapters.videoAdapter ??
-    (video?.provider === "cloudflare_stream"
-      ? createCloudflareStreamAdapter(video.cloudflareStream)
-      : video?.provider === "mux"
-        ? createMuxAdapter(video.mux)
-        : undefined);
+    (video && shadowMode
+      ? createShadowVideoAdapter(video.provider, shadowSinkOptions)
+      : video?.provider === "cloudflare_stream"
+        ? createCloudflareStreamAdapter(video.cloudflareStream)
+        : video?.provider === "mux"
+          ? createMuxAdapter(video.mux)
+          : undefined);
   const videoWebhookSecrets =
     adapters.videoWebhookSecrets ??
     (video?.webhookSecret ? { [video.provider]: video.webhookSecret } : undefined);
@@ -966,6 +1093,9 @@ export function composeReviewsApp(
         ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
       })
     : undefined;
+  const widgetReads = createPublicReads(pool, {
+    videoProcessorConfigured: Boolean(videoProcessing),
+  });
   const loadWidgetPayload = async (input: {
     readonly tenantId: string;
     readonly productId: string;
@@ -976,8 +1106,7 @@ export function composeReviewsApp(
     );
     const publicKey = rows[0]?.public_key;
     if (!publicKey) throw new Error("Missing tenant public key for widget");
-    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
-    return reads.productPage(input.tenantId, input.productId, {
+    return widgetReads.productWidgetBundle(input.tenantId, input.productId, {
       mediaUrlFor: (id) =>
         `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
     });
@@ -1018,32 +1147,82 @@ export function composeReviewsApp(
     };
     return OUTBOX_KINDS.filter((kind) => !carried[kind]);
   };
-  const core = createReviewCore({
+  /**
+   * Queues a rewrite of the widget metafield of each product in `target`, which runs in the
+   * tenant's transaction. A failure is logged and swallowed: the change that called it has
+   * committed, and the next change or publish rewrites the metafield anyway.
+   */
+  const queueWidgetRefresh = async (
+    tenantId: string,
+    reason: string,
+    target: (db: Db) => Promise<Parameters<typeof enqueueWidgetRefresh>[2]>,
+  ): Promise<void> => {
+    try {
+      await withTenantTransaction(pool, tenantId, async (db) =>
+        enqueueWidgetRefresh(db, tenantId, await target(db), clock.now(), reason),
+      );
+    } catch {
+      console.error("Widget metafield refresh enqueue failed");
+    }
+  };
+  const widgetsOf = async (tenantId: string) =>
+    (await withTenantTransaction(pool, tenantId, (db) => activeProfileRevision(db, tenantId)))
+      ?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+  /**
+   * Runs a change to the tenant's profile. When it changed the widget settings, the reviewed
+   * products get a metafield rewrite, most recently published first and at most 500.
+   */
+  const refreshWidgetsIfChanged = async <T>(
+    tenantId: string,
+    apply: () => Promise<T>,
+  ): Promise<T> => {
+    const before = await widgetsOf(tenantId).then(
+      (widgets) => JSON.stringify(widgets),
+      () => undefined,
+    );
+    const result = await apply();
+    try {
+      if (before !== undefined && JSON.stringify(await widgetsOf(tenantId)) !== before) {
+        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
+          allReviewedProducts: true,
+          limit: 500,
+        }));
+      }
+    } catch {
+      console.error("Widget metafield refresh enqueue failed");
+    }
+    return result;
+  };
+  const baseCore = createReviewCore({
     ...common,
     ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
-    onModerationAlertInTx: async (db, tenantId, alert) => {
-      await outboundWebhooks.enqueueEventInTx(db, tenantId, {
-        eventId: moderationAlertEventId(alert.id),
-        topic: MODERATION_ALERT_TOPIC_BY_KIND[alert.kind],
-        payload: {
-          alertId: alert.id,
-          kind: alert.kind,
-          reviewId: alert.reviewId,
-          revisionN: alert.revisionN,
-          subjectKind: alert.subjectKind,
-          productId: alert.productId,
-          screening: alert.screening,
-          flagChecks: alert.flagChecks,
-          submittedAt: alert.submittedAt.toISOString(),
-          dueAt: alert.dueAt.toISOString(),
-          deadlineAt: alert.deadlineAt.toISOString(),
-          decisionSlaHours: alert.decisionSlaHours,
-          deadlineDays: alert.deadlineDays,
-          policyVersion: alert.policyVersion,
-          triggeredAt: alert.triggeredAt.toISOString(),
-        },
-      });
+    onModerationAlertsInTx: async (db, tenantId, alerts) => {
+      await outboundWebhooks.enqueueEventsInTx(
+        db,
+        tenantId,
+        alerts.map((alert) => ({
+          eventId: moderationAlertEventId(alert.id),
+          topic: MODERATION_ALERT_TOPIC_BY_KIND[alert.kind],
+          payload: {
+            alertId: alert.id,
+            kind: alert.kind,
+            reviewId: alert.reviewId,
+            revisionN: alert.revisionN,
+            subjectKind: alert.subjectKind,
+            productId: alert.productId,
+            screening: alert.screening,
+            flagChecks: alert.flagChecks,
+            submittedAt: alert.submittedAt.toISOString(),
+            dueAt: alert.dueAt.toISOString(),
+            deadlineAt: alert.deadlineAt.toISOString(),
+            decisionSlaHours: alert.decisionSlaHours,
+            deadlineDays: alert.deadlineDays,
+            policyVersion: alert.policyVersion,
+            triggeredAt: alert.triggeredAt.toISOString(),
+          },
+        })),
+      );
     },
     onReviewEvent: async (event) => {
       const eventId =
@@ -1064,6 +1243,32 @@ export function composeReviewsApp(
           },
         })
         .catch(() => {});
+      // Runs after the review commit. Helpdesk tickets go out only for published reviews, and
+      // nothing here can hold, delay or undo the review itself.
+      if (event.kind === "review.submitted") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "review.submitted",
+          reviewId: event.reviewId,
+          productId: event.productId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+        });
+      } else if (event.kind === "review.published") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "review.published",
+          reviewId: event.reviewId,
+          decisionId: event.decisionId,
+          productId: event.productId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+          hasMedia: event.hasMedia,
+        });
+      }
+      if (event.kind === "review.submitted" && event.verifiedBuyer) {
+        await incentiveAutomation
+          .enqueue(event.tenantId, event.reviewId, "submitted")
+          .catch(() => console.error("Incentive issuance enqueue failed"));
+      }
       if (shopifyFlow && event.kind === "review.submitted") {
         void shopifyFlow
           .dispatch(event.tenantId, {
@@ -1090,12 +1295,42 @@ export function composeReviewsApp(
       }
     },
   });
+  // Every consumer below gets this one, so no path that applies a profile skips the refresh.
+  const core: ReviewCore = {
+    ...baseCore,
+    applyConfig: (tenantId, ...rest) =>
+      refreshWidgetsIfChanged(tenantId, () => baseCore.applyConfig(tenantId, ...rest)),
+    applyProfile: (tenantId, ...rest) =>
+      refreshWidgetsIfChanged(tenantId, () => baseCore.applyProfile(tenantId, ...rest)),
+  };
   const services = { ...common, core };
+  // Optional sink for canonical events. In shadow mode it sends nothing.
+  const pixelForwarder = config.pixelIngestUrl
+    ? createPixelForwarder({
+        url: config.pixelIngestUrl,
+        shadowMode,
+        log: (line) => console.warn(line),
+        ...(adapters.pixelIngestTransport ? { transport: adapters.pixelIngestTransport } : {}),
+        ...(adapters.pixelIngestResolveHostIps
+          ? { resolveHostIps: adapters.pixelIngestResolveHostIps }
+          : {}),
+      })
+    : undefined;
+  const attribution = createAttributionService({
+    pool,
+    clock,
+    sessionHashKey: createHmac("sha256", config.checkoutSigningSecret)
+      .update("review-attribution-session")
+      .digest("hex"),
+    ...(pixelForwarder ? { onEvent: (event) => pixelForwarder.forward(event) } : {}),
+  });
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret: croBucketingSecret,
     entitlementsForSubscription: billing.entitlementsForSubscription,
     onEvent: async (event) => {
+      // Every CRO event, `checkout_block_viewed` included, goes to the pixel ingest.
+      pixelForwarder?.forward(event);
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks
           .enqueueEvent(event.tenant_id, {
@@ -1188,8 +1423,20 @@ export function composeReviewsApp(
       case "resend":
         effectiveMailProvider = createResendMailProvider(mail);
         break;
+      case "klaviyo_event":
+        effectiveMailProvider = createKlaviyoEventMailProvider(mail);
+        expectedSenderAdapter = "klaviyo_event";
+        break;
     }
   }
+  const smsProvider =
+    adapters.smsProvider ??
+    createSmsProvider(config.sms, {
+      shadowMode,
+      shadow: shadowSinkOptions,
+      hmacSecret: senderHmacSecret,
+      ...(adapters.twilioFetch ? { twilioFetch: adapters.twilioFetch } : {}),
+    });
   const requests = createRequestService({
     ...services,
     senderHmacSecret,
@@ -1199,7 +1446,56 @@ export function composeReviewsApp(
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
     ...(bypassSenderAdapterCheck ? { bypassSenderAdapterCheck: true } : {}),
+    ...(smsProvider ? { smsProvider } : {}),
+    ...(smsProvider?.name === "shadow_sink" ? { bypassSmsProviderCheck: true } : {}),
+    ...(config.sms?.provider === "twilio"
+      ? { twilioSenderBindings: config.sms.senderBindings }
+      : {}),
     ...shadowServiceFlags,
+  });
+  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
+    ? {
+        async send(req) {
+          if (!bypassSenderAdapterCheck) {
+            const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
+            if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
+              return {
+                ok: false,
+                deliveryId: "capture_blocked",
+                provider: effectiveMailProvider.provider,
+                status: "rejected",
+              };
+            }
+          }
+          return requests.sender.send(req);
+        },
+      }
+    : undefined;
+  const transactionalContextHeaders =
+    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
+  // The invite goes through the request service's fenced sampling sender, so shadow mode sends it
+  // to the sink and the tenant's senderAdapter is checked BOTH before decryption (async prerequisite)
+  // AND atomically inside the pre-transport `samplingDispatch` lock fence.
+  const requiredSamplingAdapter =
+    effectiveMailProvider && !bypassSenderAdapterCheck
+      ? (expectedSenderAdapter ?? effectiveMailProvider.provider)
+      : undefined;
+  const sampling = createSamplingService({
+    pool,
+    clock,
+    keyring,
+    core,
+    sender: requests.sender,
+    appBaseUrl,
+    senderHmacSecret,
+    contextHeaders: transactionalContextHeaders,
+    ...(requiredSamplingAdapter
+      ? {
+          expectedSenderAdapter: requiredSamplingAdapter,
+          checkSenderAdapter: async (tenantId: string) =>
+            (await resolveTenantSenderAdapter(pool, tenantId)) === requiredSamplingAdapter,
+        }
+      : {}),
   });
   const limitAiGeneration = keyedRateLimiterAll(
     [
@@ -1212,7 +1508,20 @@ export function composeReviewsApp(
     adapters.sharedRateLimit,
     () => clock.now().getTime(),
   );
-  const qaAndAi = createQaAndAiService({
+  // Cached review translation: admin on demand, storefront in the background (widgets.autoTranslate).
+  const translations = aiTranslateProvider
+    ? createTranslationService({
+        pool,
+        provider: aiTranslateProvider,
+        ...(limitAiGeneration ? { limitAiGeneration } : {}),
+        now: () => clock.now(),
+        // Storefront translation is AI spend: only plans with `qaAndAi`, like the admin route.
+        allowBackground: async (tenantId) =>
+          hasCapability(await getEntitlements(tenantId), "qaAndAi"),
+        onBackgroundError: () => console.error("Background review translation failed"),
+      })
+    : undefined;
+  const baseQaAndAi = createQaAndAiService({
     ...common,
     ...(limitAiGeneration ? { limitAiGeneration } : {}),
     onQaEvent: async (event) => {
@@ -1237,6 +1546,14 @@ export function composeReviewsApp(
                 },
         })
         .catch(() => {});
+      if (event.kind === "question.submitted") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "question.submitted",
+          questionId: event.questionId,
+          productId: event.productId,
+          ...(event.email !== undefined ? { email: event.email } : {}),
+        });
+      }
       if (shopifyFlow && event.kind === "question.submitted") {
         void shopifyFlow
           .dispatch(event.tenantId, {
@@ -1248,6 +1565,148 @@ export function composeReviewsApp(
       }
     },
   });
+  // What the widget metafield shows (Q&A, attributes, AI summary) changes here, not through a
+  // review decision. Each change that can alter it queues a metafield rewrite for its product.
+  const refreshProducts = (tenantId: string, reason: string, products: readonly string[]) =>
+    queueWidgetRefresh(tenantId, reason, async () => products);
+  const qaAndAi: QaAndAiService = {
+    ...baseQaAndAi,
+    async moderateQuestion(...args) {
+      const question = await baseQaAndAi.moderateQuestion(...args);
+      await refreshProducts(args[0], "question_moderated", [question.productId]);
+      return question;
+    },
+    async answerQuestion(...args) {
+      const answer = await baseQaAndAi.answerQuestion(...args);
+      await queueWidgetRefresh(args[0], "answer_added", async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select product_id as "productId" from product_question where tenant_id = $1 and id = $2`,
+          [args[0], args[1]],
+        );
+        return rows.map((row) => row.productId);
+      });
+      return answer;
+    },
+    async updateAnswer(...args) {
+      const answer = await baseQaAndAi.updateAnswer(...args);
+      await queueWidgetRefresh(args[0], "answer_updated", async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select product_id as "productId" from product_question where tenant_id = $1 and id = $2`,
+          [args[0], answer.questionId],
+        );
+        return rows.map((row) => row.productId);
+      });
+      return answer;
+    },
+    async setReviewAttributes(...args) {
+      const attributes = await baseQaAndAi.setReviewAttributes(...args);
+      await queueWidgetRefresh(args[0], "attributes_changed", async (db) => {
+        const { rows } = await db.query<{ productId: string | null }>(
+          `select product_id as "productId" from review where tenant_id = $1 and id = $2`,
+          [args[0], args[1]],
+        );
+        return rows.flatMap((row) => (row.productId === null ? [] : [row.productId]));
+      });
+      return attributes;
+    },
+    async generateProductSummary(...args) {
+      const summary = await baseQaAndAi.generateProductSummary(...args);
+      await refreshProducts(args[0], "ai_summary_generated", [args[1]]);
+      return summary;
+    },
+    async eraseQaForEmail(tenant, email) {
+      // Read before the erase: afterwards nothing links the questions to the address.
+      const products = await withTenantTransaction(pool, tenant, async (db) => {
+        const hashes = emailHmacsForKeys(
+          keyring,
+          tenant,
+          email,
+          (await emailKeys(db, tenant)).map(({ key }) => key),
+        ).map((h) => h.hmac);
+        const { rows } = await db.query<{ productId: string }>(
+          `select distinct product_id as "productId" from product_question
+           where tenant_id = $1 and state = 'published' and author_email_hmac = any($2::text[])`,
+          [tenant, hashes],
+        );
+        return rows.map((row) => row.productId);
+      });
+      const erased = await baseQaAndAi.eraseQaForEmail(tenant, email);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
+    async eraseQaForEmailHmacs(tenant, emailHmacs) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (hashes.length === 0) return 0;
+      const products = await withTenantTransaction(pool, tenant, async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select distinct product_id as "productId" from product_question
+           where tenant_id = $1 and state = 'published' and author_email_hmac = any($2::text[])`,
+          [tenant, hashes],
+        );
+        return rows.map((row) => row.productId);
+      });
+      const erased = await baseQaAndAi.eraseQaForEmailHmacs(tenant, hashes);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
+    async eraseQaForCustomer(tenant, customerId) {
+      const author = customerId.trim();
+      const products = author
+        ? await withTenantTransaction(pool, tenant, async (db) => {
+            const { rows } = await db.query<{ productId: string }>(
+              `select distinct q.product_id as "productId"
+               from product_answer a
+               join product_question q on q.tenant_id = a.tenant_id and q.id = a.question_id
+               where a.tenant_id = $1 and a.author_kind = 'verified_buyer' and a.author_id = $2
+                 and a.state = 'published' and q.state = 'published'`,
+              [tenant, author],
+            );
+            return rows.map((row) => row.productId);
+          })
+        : [];
+      const erased = await baseQaAndAi.eraseQaForCustomer(tenant, customerId);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
+  };
+  const customQuestions = createCustomQuestionService(common);
+  // The worker's automatic refresh of topics and summaries. Topics need no model, so they refresh
+  // with or without `AI_API_KEY`. Every saved product gets its widget metafield rewritten.
+  const aiInsights: NonNullable<ReviewsWorkerDeps["aiInsights"]> = {
+    async refreshDue(tenantId, { maxModelCalls }) {
+      if (!hasCapability(await getEntitlements(tenantId), "qaAndAi")) {
+        return { refreshed: 0, modelCalls: 0 };
+      }
+      const result = await baseQaAndAi.refreshDueInsights(tenantId, {
+        provider: aiSummarizeProvider ?? null,
+        maxModelCalls,
+      });
+      await refreshProducts(tenantId, "ai_insights_refreshed", result.refreshed);
+      return { refreshed: result.refreshed.length, modelCalls: result.modelCalls };
+    },
+  };
+  // Flow actions are merchant workflows. Each runs through the same service a person would use,
+  // so consent, suppression, the rating-blind incentive rules and the shadow fence still apply.
+  const flowActionsHandler = shopify
+    ? createShopifyFlowActionsHandler({
+        clientSecret: shopify.clientSecret,
+        resolveTenant: async (shopDomain) =>
+          (await resolveInstalledShopifyTenantWithGeneration(pool, shopDomain))?.tenantId ?? null,
+        pool,
+        clock,
+        actions: createShopifyFlowActionService({
+          pool,
+          clock,
+          requests,
+          incentives,
+          qaAndAi,
+          // No model call from an automated workflow while shadow mode is on; the action then
+          // answers `ai_provider_unavailable`.
+          ...(aiSummarizeProvider && !shadowMode ? { summarizeProvider: aiSummarizeProvider } : {}),
+          log: (line) => console.warn(line),
+        }),
+      })
+    : undefined;
   const importMatching: Pick<ImportServiceDeps, "retainedKeyIds" | "resolveProductId"> = {
     retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
@@ -1272,6 +1731,7 @@ export function composeReviewsApp(
           resolveShopSession,
           importer,
           apiVersion: config.shopifyApiVersion,
+          ...shadowServiceFlags,
         })
       : undefined;
   /** Resolves to `false` when `confirmSend` refused the rewrite, so its outbox jobs stay open. */
@@ -1305,6 +1765,7 @@ export function composeReviewsApp(
         pool,
         clock,
         core,
+        ratingScope: config.ratingSyncScope,
         ...shadowServiceFlags,
       });
     }
@@ -1328,6 +1789,7 @@ export function composeReviewsApp(
       pool,
       clock,
       core,
+      ratingScope: config.ratingSyncScope,
       ...host?.toRatingSyncDeps(),
       ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
       ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
@@ -1343,6 +1805,8 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
+    attribution,
+    sampling,
     ...(ratingSync ? { ratingSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     billing,
@@ -1402,6 +1866,14 @@ export function composeReviewsApp(
           },
         }
       : {}),
+    twilioSms: {
+      pool,
+      appBaseUrl,
+      senderHmacSecret,
+      ...(config.sms?.provider === "twilio"
+        ? { authToken: config.sms.authToken, senderBindings: config.sms.senderBindings }
+        : {}),
+    },
   };
   const oauthHosts = {
     ...(hosts.shopify ? { shopify: hosts.shopify } : {}),
@@ -1418,39 +1890,90 @@ export function composeReviewsApp(
           ...(config.shopifyAppRedirectUrl ? { appRedirectUrl: config.shopifyAppRedirectUrl } : {}),
         })
       : undefined;
-  const collection = createCollectionService({
+  const collectionService = createCollectionService({
     ...services,
     putMediaBlob: storage.putMediaBlob,
     deleteMediaBlob: storage.deleteMediaBlob,
     getEntitlements,
     ...(videoProcessing ? { videoProcessing } : {}),
   });
-  const feed = createGoogleFeedService({ ...services, getEntitlements });
-  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
-    ? {
-        async send(req) {
-          if (!bypassSenderAdapterCheck) {
-            const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
-            if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
-              return {
-                ok: false,
-                deliveryId: "capture_blocked",
-                provider: effectiveMailProvider.provider,
-                status: "rejected",
-              };
-            }
-          }
-          return requests.sender.send(req);
-        },
+  const collection: typeof collectionService = {
+    ...collectionService,
+    // A program that asks for a photo or video issues its coupon once the first one is stored.
+    async uploadMediaByToken(token, reviewId, bytes) {
+      const uploaded = await collectionService.uploadMediaByToken(token, reviewId, bytes);
+      const claims = verifyCollectionLinkToken(
+        keyring,
+        token,
+        Math.floor(clock.now().getTime() / 1000),
+      );
+      if (claims.ok) {
+        await incentiveAutomation
+          .enqueue(claims.tenantId, reviewId, "media_attached")
+          .catch(() => console.error("Incentive issuance enqueue failed"));
       }
-    : undefined;
+      return uploaded;
+    },
+  };
+  // Real product title, handle URL, SKU, GTIN, MPN and brand for the feeds. A tenant without a
+  // Shopify install (Commerce) has no session; the feeds then fall back to the product ID.
+  const feedCatalog: CatalogResolver | undefined =
+    !shadowMode && (shopify || adapters.resolveShopSession)
+      ? (adapters.catalog ??
+        createGraphqlCatalogResolver({
+          resolveShopSession,
+          apiVersion: config.shopifyApiVersion,
+          storefrontBaseUrl: async (tenantId) => {
+            const prof = await withTenantTransaction(pool, tenantId, (db) =>
+              activeProfileRevision(db, tenantId),
+            );
+            return (
+              prof?.profile.host.storefrontBaseUrl ||
+              (prof?.profile.host.shopDomain ? `https://${prof.profile.host.shopDomain}` : "") ||
+              appBaseUrl
+            );
+          },
+        }))
+      : undefined;
+  const feedCatalogOptions = feedCatalog
+    ? {
+        catalog: feedCatalog,
+        onCatalogError: () => console.error("Feed catalog lookup failed"),
+      }
+    : {};
+  const feed = createGoogleFeedService({ ...services, getEntitlements, ...feedCatalogOptions });
+  // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
+  // never reaches a live provider. Without a configured provider, requests use a capture provider.
+  const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
+    if (bypassSenderAdapterCheck) return { kind: "send" };
+    const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";
+    const adapter = await resolveTenantSenderAdapter(pool, tenantId);
+    if (adapter === expected) return { kind: "send", contextHeaders: transactionalContextHeaders };
+    if (adapter === "capture") return { kind: "capture" };
+    return { kind: "mismatch", provider: expected };
+  };
+  const incentiveAutomation = createIncentiveAutomation({
+    pool,
+    clock,
+    keyring,
+    senderHmacSecret,
+    incentives,
+    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    contextHeaders: transactionalContextHeaders,
+  });
   const replies = createReplyService({
     ...services,
     senderHmacSecret,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    contextHeaders: transactionalContextHeaders,
   });
   const productGroups = createProductGroupService({ pool, clock });
-  const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
+  const syndicationFeed = createSyndicationFeedService({
+    pool,
+    clock,
+    getEntitlements,
+    ...feedCatalogOptions,
+  });
   const analytics = createAnalyticsService({ pool, clock });
   const setupStatus = createSetupStatusService({
     pool,
@@ -1466,23 +1989,69 @@ export function composeReviewsApp(
     ...(shadowMode
       ? {
           transportImpl: createShadowSyndicationTransport(shadowSinkOptions),
+          sftpTransport: createShadowSftpTransport(shadowSinkOptions),
           resolveHostIps: SHADOW_RESOLVE_HOST_IPS,
         }
       : {
           ...(adapters.retailSyndicationTransport
             ? { transportImpl: adapters.retailSyndicationTransport }
             : {}),
+          ...(adapters.retailSyndicationSftpTransport
+            ? { sftpTransport: adapters.retailSyndicationSftpTransport }
+            : {}),
           ...(adapters.retailSyndicationResolveHostIps
             ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
             : {}),
         }),
   });
-  const configV1 = createReviewsConfigService({
+  const helpfulness = createHelpfulness({
+    pool,
+    clock,
+    keyring,
+    onAbuseAlertInTx: async (db, tenantId, alert) => {
+      await outboundWebhooks.enqueueEventInTx(db, tenantId, {
+        eventId: abuseAlertEventId(alert.id),
+        topic: "moderation.abuse_reported",
+        payload: {
+          alertId: alert.id,
+          reviewId: alert.reviewId,
+          subjectKind: alert.subjectKind,
+          productId: alert.productId,
+          reportCount: alert.reportCount,
+          threshold: alert.threshold,
+          reasons: alert.reasons,
+          triggeredAt: alert.triggeredAt.toISOString(),
+        },
+      });
+    },
+  });
+  const baseConfigV1 = createReviewsConfigService({
     pool,
     clock,
     keyring,
     getEntitlements: (tenantId, db) => billing.entitlementsInTx(db, tenantId),
   });
+  // Also applies a profile revision, so it refreshes the widget metafield like `core.applyProfile`.
+  // The receipt holds the settings before and after, so no extra read or connection is needed.
+  const configV1: typeof baseConfigV1 = {
+    ...baseConfigV1,
+    async applyConfigV1(tenantId, ...rest) {
+      const receipt = await baseConfigV1.applyConfigV1(tenantId, ...rest);
+      if (
+        receipt.applied &&
+        !receipt.dry_run &&
+        !receipt.idempotent_replay &&
+        JSON.stringify(receipt.rollback_snapshot.resources.widgets) !==
+          JSON.stringify(receipt.config.resources.widgets)
+      ) {
+        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
+          allReviewedProducts: true,
+          limit: 500,
+        }));
+      }
+      return receipt;
+    },
+  };
   const mcp = createReviewsMcpServer({
     core,
     cro,
@@ -1492,16 +2061,20 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     qaAndAi,
+    customQuestions,
     incentives,
+    sampling,
     outboundWebhooks,
     billing,
     configV1,
     getEntitlements,
+    attribution,
     ...aiProviders,
   });
   return {
     pool,
     clock,
+    keyring,
     core,
     cro,
     requests,
@@ -1516,8 +2089,17 @@ export function composeReviewsApp(
     setupStatus,
     analytics,
     qaAndAi,
+    helpfulness,
+    customQuestions,
+    aiInsights,
+    attribution,
     incentives,
+    incentiveAutomation,
+    checkTestSendAdapter,
+    sampling,
     outboundWebhooks,
+    integrations,
+    ...(flowActionsHandler ? { shopifyFlowActions: flowActionsHandler } : {}),
     billing,
     getEntitlements,
     ...(adapters.sharedRateLimit ? { sharedRateLimit: adapters.sharedRateLimit } : {}),
@@ -1541,6 +2123,7 @@ export function composeReviewsApp(
     ...("getMediaBlobStream" in storage ? { getMediaBlobStream: storage.getMediaBlobStream } : {}),
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
+    ...(translations ? { translations } : {}),
     ...(shopify
       ? {
           shopifyCheckout: {
@@ -1568,6 +2151,8 @@ export function composeReviewsApp(
             cro,
             qaAndAi,
             incentives,
+            attribution,
+            sampling,
             ...(videoProcessing ? { videoProcessing } : {}),
             ...(ratingSync ? { ratingSync } : {}),
             deleteHostGrant,
@@ -1634,6 +2219,7 @@ const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
 const HOT_PATH_FUNCTIONS = [
   "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)",
   "product_feeding_groups(uuid, text)",
   "fetch_product_group_rollup(uuid, text)",
   "fetch_shared_product_reviews(uuid, text, int, int)",
@@ -1772,6 +2358,24 @@ async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters:
   }
 }
 
+type WorkerSampling = NonNullable<ReviewsWorkerDeps["sampling"]> &
+  NonNullable<ReviewsWorkerDeps["samplingRetention"]>;
+
+/**
+ * Sampling work for the background worker. Invites need mail: without a provider the sender only
+ * captures, so no invite may be marked sent. Retention needs no mail, so the 90-day address scrub
+ * and the 365-day row deletion run for every tenant either way.
+ */
+export function samplingWorkerDeps(
+  sampling: WorkerSampling | undefined,
+  mailConfigured: boolean,
+): Pick<ReviewsWorkerDeps, "sampling" | "samplingRetention"> {
+  if (!sampling) return {};
+  return mailConfigured
+    ? { sampling, samplingRetention: sampling }
+    : { samplingRetention: sampling };
+}
+
 /**
  * Serves from this one process. As a `node:cluster` worker it trusts the primary's database role
  * check, asks the primary for per-IP rate decisions, and leaves the cluster once it has drained.
@@ -1801,15 +2405,21 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       ? createReviewsWorkerRunner({
           pool,
           clock: deps.clock,
+          keyring: deps.keyring,
           core: deps.core,
           cro: deps.cro,
           requests: mailConfigured ? deps.requests : null,
+          incentiveAutomation: deps.incentiveAutomation,
           outboundWebhooks: deps.outboundWebhooks,
+          ...(deps.integrations ? { integrationDeliveries: deps.integrations } : {}),
           incentives: deps.incentives,
+          ...samplingWorkerDeps(deps.sampling, mailConfigured),
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
           deleteHostGrant: deps.deleteHostGrant,
+          aiInsights: deps.aiInsights,
+          ...(deps.attribution ? { attribution: deps.attribution } : {}),
           onError: ({ stage }) => console.error("Maintenance failed", stage),
         })
       : null;
@@ -1838,6 +2448,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       } finally {
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
+        // Running background translations still save through the pool; queued ones are dropped.
+        await deps.translations?.stop();
         await pool.end();
         if (cluster.isWorker) cluster.worker?.disconnect();
       }

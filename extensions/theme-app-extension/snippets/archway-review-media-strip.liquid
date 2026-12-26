@@ -1,0 +1,24 @@
+{%- comment -%}
+  Archway Reviews: the photo strip above the review list, rendered by blocks/reviews.liquid.
+  Takes payload, show_photos and theme. It prints nothing unless a safe image URL is found.
+{%- endcomment -%}
+{% if show_photos and theme.showMediaStrip %}
+      {% assign strip_count = 0 %}
+      {% capture media_strip %}
+        {%- for rev in payload.reviews -%}
+          {%- for media in rev.media -%}
+            {%- if strip_count >= 8 or media.kind != 'image' or media.url == blank -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_encoded = media.url | url_encode -%}
+            {%- if strip_encoded contains '%5C' or strip_encoded contains '%09' or strip_encoded contains '%0A' or strip_encoded contains '%0D' -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_scheme = media.url | slice: 0, 8 | downcase -%}
+            {%- assign strip_first = media.url | slice: 0 -%}
+            {%- assign strip_prefix = media.url | slice: 0, 2 -%}
+            {%- if strip_scheme == 'https://' or strip_first == '/' and strip_prefix != '//' -%}
+              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" width="{{ media.width | default: 160 | escape }}" height="{{ media.height | default: 160 | escape }}" alt="{{ 'reviews.photo_alt' | t | escape }}"></a>
+              {%- assign strip_count = strip_count | plus: 1 -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {% endcapture %}
+      {% if strip_count > 0 %}<div class="archway-media-strip">{{ media_strip }}</div>{% endif %}
+    {% endif -%}

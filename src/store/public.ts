@@ -1,3 +1,5 @@
+import type { FeedScope, ReviewCursor, ReviewFilters, ReviewSort } from "../domain/review-query.ts";
+import { NO_FILTERS, toPrefixTsquery } from "../domain/review-query.ts";
 import type { Db } from "./db.ts";
 
 export interface PublicRow {
@@ -10,17 +12,19 @@ export interface PublicRow {
   readonly authorName: string | null;
   readonly verified: boolean;
   readonly affiliation: "none" | "employee" | "affiliated";
-  readonly incentive: { disclosed?: boolean };
+  readonly incentive: { kind?: string; disclosed?: boolean };
   readonly language: string | null;
+  /** The published revision; a cached translation is keyed by it. */
+  readonly revision: number;
   readonly submittedAt: Date;
 }
 
-const SELECT = `
-  select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
-    r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
-    r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt"
-  from review r join review_revision v on v.review_id = r.id and v.n = r.published_revision
-  where r.tenant_id = $1 and r.state = 'published'`;
+export interface PublicReviewAttribute {
+  readonly key: string;
+  readonly label: string;
+  readonly valueText: string;
+  readonly numericScale: number | null;
+}
 
 export interface PublicRowWithExtras extends PublicRow {
   readonly replies: readonly { readonly body: string; readonly postedAt: string }[];
@@ -34,8 +38,27 @@ export interface PublicRowWithExtras extends PublicRow {
     readonly posterUrl?: string;
     readonly durationMs?: number;
   }[];
+  readonly helpfulYesCount: number;
+  readonly helpfulNoCount: number;
+  readonly attributes: readonly PublicReviewAttribute[];
 }
 
+/** The columns of a published review `r` that do not need its revision. */
+const REVIEW_COLUMNS = `r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+  r.author_display_name as "authorName",
+  (r.app_verification_status = 'verified_buyer') as verified, r.affiliation, r.incentive, r.language,
+  r.published_revision as revision, r.submitted_at as "submittedAt"`;
+
+/** Joins the published revision `v` of `r`, a row with the review's `id` and `published_revision`. */
+const JOIN_REVISION = "join review_revision v on v.review_id = r.id and v.n = r.published_revision";
+
+/** `r` is a published review joined to its published revision `v`. */
+const ROW_COLUMNS = `${REVIEW_COLUMNS}, v.rating, v.title, v.body`;
+
+const EXTRAS_COLUMNS = `rpl.replies, med.media, coalesce(hs.yes_count, 0) as "helpfulYesCount",
+  coalesce(hs.no_count, 0) as "helpfulNoCount", attr.attributes`;
+
+/** Joins `EXTRAS_COLUMNS` onto `r`, a row with the review's `id` and `tenant_id`. */
 const LATERAL_EXTRAS = `
   left join lateral (
     select coalesce(
@@ -64,7 +87,20 @@ const LATERAL_EXTRAS = `
       on va.tenant_id = m.tenant_id and va.media_id = m.id
       and m.kind = 'video' and va.status = 'ready'
     where m.review_id = r.id and m.status = 'published'
-  ) med on true`;
+  ) med on true
+  left join review_helpfulness_summary hs on hs.tenant_id = r.tenant_id and hs.review_id = r.id
+  left join lateral (
+    select coalesce(
+      jsonb_agg(
+        jsonb_build_object('key', a.attribute_key, 'label', a.attribute_label,
+          'valueText', a.value_text, 'numericScale', a.numeric_scale)
+        order by a.attribute_key
+      ),
+      '[]'::jsonb
+    ) as attributes
+    from review_attribute a
+    where a.tenant_id = r.tenant_id and a.review_id = r.id
+  ) attr on true`;
 
 export async function publishedReviewWithExtras(
   db: Pick<Db, "query">,
@@ -72,17 +108,241 @@ export async function publishedReviewWithExtras(
   reviewId: string,
 ): Promise<PublicRowWithExtras | undefined> {
   const { rows } = await db.query<PublicRowWithExtras>(
-    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
-       r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
-       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
-       rpl.replies, med.media
+    `select ${ROW_COLUMNS}, ${EXTRAS_COLUMNS}
      from review r
-     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     ${JOIN_REVISION}
      ${LATERAL_EXTRAS}
-     where r.tenant_id = $1 and r.state = 'published' and r.id = $2`,
+     where r.tenant_id = $1 and r.state = 'published' and r.id = $2 and ${activeTenant("$1")}`,
     [tenantId, reviewId],
   );
   return rows[0];
+}
+
+/** Which published reviews a query reads: one product's, or the tenant's feed. */
+export type ReviewSubject =
+  | { readonly kind: "product"; readonly productId: string }
+  | { readonly kind: "feed"; readonly scope: FeedScope };
+
+const HAS_PUBLISHED_MEDIA = `exists (select 1 from review_media m
+  where m.review_id = r.id and m.status = 'published')`;
+
+/**
+ * Each sort orders by its key, then newest first. `null` is `most_recent`, which has no key. A
+ * key is a whole number, so a cursor carries it exactly.
+ */
+const SORT_KEYS: Record<
+  ReviewSort,
+  { readonly sql: string; readonly direction: "asc" | "desc" } | null
+> = {
+  most_recent: null,
+  most_helpful: {
+    sql: `coalesce((select hs.yes_count from review_helpfulness_summary hs
+        where hs.tenant_id = r.tenant_id and hs.review_id = r.id), 0)`,
+    direction: "desc",
+  },
+  highest_rating: { sql: "r.published_rating", direction: "desc" },
+  lowest_rating: { sql: "r.published_rating", direction: "asc" },
+  with_media: { sql: `(${HAS_PUBLISHED_MEDIA})::int`, direction: "desc" },
+};
+
+/** The same expression `review_revision_search` indexes, so the planner can use it. */
+const SEARCH_DOCUMENT = `to_tsvector('simple'::regconfig, coalesce(v.title, '') || ' ' || coalesce(v.body, ''))`;
+
+class Params {
+  readonly values: unknown[] = [];
+  add(value: unknown): string {
+    this.values.push(value);
+    return `$${this.values.length}`;
+  }
+}
+
+/** Narrowing a public read adds beyond the shopper filters. */
+export interface PublishedScope {
+  /** Only reviews written in this ISO 639-1 language. */
+  readonly language?: string | undefined;
+  /** Only reviews whose title or body matches this `topicPattern` (a case-insensitive regex). */
+  readonly topicPattern?: string | undefined;
+}
+
+/** True when the predicates read the published revision `v`, so the query must join it. */
+function readsRevision(filters: ReviewFilters, scope: PublishedScope): boolean {
+  return filters.searchTerms !== undefined || scope.topicPattern !== undefined;
+}
+
+/**
+ * True only while the tenant at placeholder `ref` is installed and not being redacted. A public
+ * read checks it in the same statement, so a caller that resolved the tenant's key before an
+ * uninstall or a shop/redact still sees nothing.
+ */
+function activeTenant(ref: string): string {
+  return `exists (select 1 from tenant t where t.id = ${ref} and t.uninstalled_at is null
+    and t.redact_requested_at is null and t.redacted_at is null)`;
+}
+
+/**
+ * The predicates on `r`, and on `v` for a search or a topic, that pick the subject's rows the
+ * filters keep. A tenant that is uninstalled or being redacted shows nothing, even to a caller that
+ * resolved its key before the change.
+ */
+function wherePublished(
+  params: Params,
+  tenantId: string,
+  subject: ReviewSubject,
+  filters: ReviewFilters,
+  scope: PublishedScope = {},
+): string {
+  const tenant = params.add(tenantId);
+  const where = [`r.tenant_id = ${tenant}`, "r.state = 'published'", activeTenant(tenant)];
+  if (scope.language !== undefined) where.push(`r.language = ${params.add(scope.language)}`);
+  if (scope.topicPattern !== undefined) {
+    where.push(
+      `(coalesce(v.title, '') || ' ' || coalesce(v.body, '')) ~* ${params.add(scope.topicPattern)}`,
+    );
+  }
+  if (subject.kind === "product") {
+    where.push("r.subject_kind = 'product'", `r.product_id = ${params.add(subject.productId)}`);
+  } else if (subject.scope !== "all") {
+    where.push(`r.subject_kind = ${params.add(subject.scope)}::subject_kind`);
+  }
+  if (filters.rating !== undefined)
+    where.push(`r.published_rating = ${params.add(filters.rating)}`);
+  if (filters.verifiedOnly) where.push("r.app_verification_status = 'verified_buyer'");
+  if (filters.withMedia) where.push(HAS_PUBLISHED_MEDIA);
+  if (filters.searchTerms) {
+    where.push(
+      `${SEARCH_DOCUMENT} @@ to_tsquery('simple'::regconfig, ${params.add(toPrefixTsquery(filters.searchTerms))})`,
+    );
+  }
+  if (filters.attribute) {
+    where.push(`exists (select 1 from review_attribute a
+      where a.tenant_id = r.tenant_id and a.review_id = r.id
+        and a.attribute_key = ${params.add(filters.attribute.key)}
+        and a.value_text = ${params.add(filters.attribute.value)})`);
+  }
+  return where.join(" and ");
+}
+
+export interface QueriedRow extends PublicRowWithExtras {
+  /** The row's sort key, null for `most_recent`. A cursor after this row carries it. */
+  readonly sortKey: number | null;
+}
+
+/**
+ * One page of the subject's published reviews that the filters keep, in the query's sort, after
+ * its cursor. The page is chosen first, then only its rows get their revision's text, replies,
+ * media and attributes. Only a search reads the revision to choose the page.
+ */
+export async function queryPublishedReviews(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  subject: ReviewSubject,
+  query: {
+    readonly sort: ReviewSort;
+    readonly filters: ReviewFilters;
+    readonly limit: number;
+    readonly after?: ReviewCursor | undefined;
+    readonly scope?: PublishedScope;
+  },
+): Promise<QueriedRow[]> {
+  const params = new Params();
+  const scope = query.scope ?? {};
+  const where = [wherePublished(params, tenantId, subject, query.filters, scope)];
+  const key = SORT_KEYS[query.sort];
+  const after = query.after;
+  if (after) {
+    const newer = `(r.submitted_at, r.id) < (${params.add(after.submittedAt)}::timestamptz, ${params.add(after.id)}::uuid)`;
+    if (key === null || after.key === null) {
+      where.push(newer);
+    } else {
+      const at = `${params.add(after.key)}::int`;
+      where.push(
+        `(${key.sql} ${key.direction === "desc" ? "<" : ">"} ${at} or (${key.sql} = ${at} and ${newer}))`,
+      );
+    }
+  }
+  const order = (keyRef: string, prefix: string) =>
+    `${key ? `${keyRef} ${key.direction}, ` : ""}${prefix}submitted_at desc, ${prefix}id desc`;
+  const limit = params.add(query.limit);
+  const { rows } = await db.query<QueriedRow>(
+    `with page as (
+       select r.tenant_id, r.submitted_at, r.published_revision, ${REVIEW_COLUMNS},
+         ${key ? key.sql : "null::int"} as "sortKey"
+       from review r
+       ${readsRevision(query.filters, scope) ? JOIN_REVISION : ""}
+       where ${where.join(" and ")}
+       order by ${order(key?.sql ?? "", "r.")}
+       limit ${limit}
+     )
+     select r.id, r."subjectKind", r."productId", v.rating, v.title, v.body, r."authorName",
+       r.verified, r.affiliation, r.incentive, r.language, r.revision, r."submittedAt", r."sortKey",
+       ${EXTRAS_COLUMNS}
+     from page r
+     ${JOIN_REVISION}
+     ${LATERAL_EXTRAS}
+     order by ${order('r."sortKey"', "r.")}`,
+    params.values,
+  );
+  return rows;
+}
+
+/** How many of the subject's published reviews the filters keep. */
+export async function countPublishedReviews(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  subject: ReviewSubject,
+  filters: ReviewFilters,
+  scope: PublishedScope = {},
+): Promise<number> {
+  const params = new Params();
+  const where = wherePublished(params, tenantId, subject, filters, scope);
+  const { rows } = await db.query<{ count: number }>(
+    `select count(*)::int as count
+     from review r
+     ${readsRevision(filters, scope) ? JOIN_REVISION : ""}
+     where ${where}`,
+    params.values,
+  );
+  return rows[0]?.count ?? 0;
+}
+
+export interface ProductRating {
+  readonly average: number;
+  readonly count: number;
+  readonly verifiedCount: number;
+}
+
+/**
+ * The live rating of each listed product from its `product_rating_summary` row, in one statement.
+ * A product with no published review is absent from the map.
+ */
+export async function productRatings(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  productIds: readonly string[],
+): Promise<Map<string, ProductRating>> {
+  const { rows } = await db.query<{
+    productId: string;
+    count: number;
+    verifiedCount: number;
+    ratingSum: number;
+  }>(
+    `select product_id as "productId", published_count as count,
+       verified_count as "verifiedCount", rating_sum as "ratingSum"
+     from product_rating_summary
+     where tenant_id = $1 and product_id = any($2::text[]) and published_count > 0
+       and ${activeTenant("$1")}`,
+    [tenantId, productIds],
+  );
+  return new Map(
+    rows.map((row) => [
+      row.productId,
+      {
+        average: Math.round((row.ratingSum / row.count) * 100) / 100,
+        count: row.count,
+        verifiedCount: row.verifiedCount,
+      },
+    ]),
+  );
 }
 
 function summaryFromHistogram(histogram: readonly number[] | undefined): RatingSummary {
@@ -104,17 +364,23 @@ export async function productPageBundle(
   db: Pick<Db, "query">,
   tenantId: string,
   productId: string,
-  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+  page: {
+    limit: number;
+    after?: { submittedAt: Date; id: string } | undefined;
+    /** Only reviews written in this ISO 639-1 language. */
+    language?: string | null | undefined;
+  },
 ): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
   const { rows } = await db.query<{
     reviews: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
     histogram: number[];
-  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5)", [
+  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5, $6)", [
     tenantId,
     productId,
     page.after?.submittedAt ?? null,
     page.after?.id ?? null,
     page.limit,
+    page.language ?? null,
   ]);
   const res = rows[0];
   return {
@@ -126,28 +392,56 @@ export async function productPageBundle(
   };
 }
 
-export async function publishedReview(
+/** Every published review of the subject, whatever a shopper filters. One statement. */
+export async function publishedSummary(
   db: Pick<Db, "query">,
   tenantId: string,
-  reviewId: string,
-): Promise<PublicRow | undefined> {
-  const { rows } = await db.query<PublicRow>(`${SELECT} and r.id = $2`, [tenantId, reviewId]);
-  return rows[0];
+  subject: ReviewSubject,
+): Promise<RatingSummary> {
+  const params = new Params();
+  const where = wherePublished(params, tenantId, subject, NO_FILTERS);
+  const { rows } = await db.query<{ histogram: number[] }>(
+    `select array[
+         count(*) filter (where r.published_rating = 1)::int,
+         count(*) filter (where r.published_rating = 2)::int,
+         count(*) filter (where r.published_rating = 3)::int,
+         count(*) filter (where r.published_rating = 4)::int,
+         count(*) filter (where r.published_rating = 5)::int
+       ] as histogram
+     from review r
+     where ${where}`,
+    params.values,
+  );
+  return summaryFromHistogram(rows[0]?.histogram);
 }
 
-export async function publishedForProduct(
+export interface StoreRatingSummary extends RatingSummary {
+  readonly verifiedCount: number;
+}
+
+/**
+ * Published store reviews only. `store_rating_summary` counts every published review, product
+ * ones included, so the store's own rating is counted here.
+ */
+export async function storeSummary(
   db: Pick<Db, "query">,
   tenantId: string,
-  productId: string,
-  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
-): Promise<PublicRow[]> {
-  const { rows } = await db.query<PublicRow>(
-    `${SELECT} and r.subject_kind = 'product' and r.product_id = $2
-       and ($3::timestamptz is null or (r.submitted_at, r.id) < ($3::timestamptz, $4::uuid))
-     order by r.submitted_at desc, r.id desc limit $5`,
-    [tenantId, productId, page.after?.submittedAt ?? null, page.after?.id ?? null, page.limit],
+): Promise<StoreRatingSummary> {
+  const { rows } = await db.query<{ histogram: number[]; verified: number }>(
+    `select array[
+         count(*) filter (where published_rating = 1)::int,
+         count(*) filter (where published_rating = 2)::int,
+         count(*) filter (where published_rating = 3)::int,
+         count(*) filter (where published_rating = 4)::int,
+         count(*) filter (where published_rating = 5)::int
+       ] as histogram,
+       count(*) filter (where app_verification_status = 'verified_buyer')::int as verified
+     from review
+     where tenant_id = $1 and state = 'published' and subject_kind = 'store'
+       and ${activeTenant("$1")}`,
+    [tenantId],
   );
-  return rows;
+  return { ...summaryFromHistogram(rows[0]?.histogram), verifiedCount: rows[0]?.verified ?? 0 };
 }
 
 export interface RatingSummary {
@@ -166,65 +460,11 @@ export async function productSummary(
   productId: string,
 ): Promise<RatingSummary> {
   const { rows } = await db.query<{ histogram: number[] }>(
-    "select histogram from product_rating_summary where tenant_id = $1 and product_id = $2",
+    `select histogram from product_rating_summary
+     where tenant_id = $1 and product_id = $2 and ${activeTenant("$1")}`,
     [tenantId, productId],
   );
   return summaryFromHistogram(rows[0]?.histogram);
-}
-
-export async function shownReplies(
-  db: Pick<Db, "query">,
-  reviewIds: readonly string[],
-): Promise<Map<string, { body: string; postedAt: Date }[]>> {
-  const byReview = new Map<string, { body: string; postedAt: Date }[]>();
-  if (reviewIds.length === 0) return byReview;
-  const { rows } = await db.query<{ reviewId: string; body: string; postedAt: Date }>(
-    `select review_id as "reviewId", body, posted_at as "postedAt" from reply
-     where review_id = any($1::uuid[]) and shown_on_site order by posted_at, id`,
-    [reviewIds],
-  );
-  for (const row of rows) {
-    let list = byReview.get(row.reviewId);
-    if (!list) {
-      list = [];
-      byReview.set(row.reviewId, list);
-    }
-    list.push({ body: row.body, postedAt: row.postedAt });
-  }
-  return byReview;
-}
-
-export async function publishedMedia(
-  db: Pick<Db, "query">,
-  reviewIds: readonly string[],
-): Promise<
-  Map<string, { id: string; kind: string; width: number | null; height: number | null }[]>
-> {
-  const byReview = new Map<
-    string,
-    { id: string; kind: string; width: number | null; height: number | null }[]
-  >();
-  if (reviewIds.length === 0) return byReview;
-  const { rows } = await db.query<{
-    reviewId: string;
-    id: string;
-    kind: string;
-    width: number | null;
-    height: number | null;
-  }>(
-    `select review_id as "reviewId", id, kind, width, height from review_media
-     where review_id = any($1::uuid[]) and status = 'published' order by id`,
-    [reviewIds],
-  );
-  for (const row of rows) {
-    let list = byReview.get(row.reviewId);
-    if (!list) {
-      list = [];
-      byReview.set(row.reviewId, list);
-    }
-    list.push({ id: row.id, kind: row.kind, width: row.width, height: row.height });
-  }
-  return byReview;
 }
 
 export interface PublishedMediaBlobRef {
@@ -237,7 +477,8 @@ export interface PublishedMediaBlobRef {
 
 /**
  * Resolves a single published media item belonging to a published review of `tenantId`.
- * Returns `undefined` for pending, rejected, erased, missing, or cross-tenant media.
+ * Returns `undefined` for pending, rejected, erased, missing, or cross-tenant media, and for a
+ * tenant that is uninstalled or being redacted.
  */
 export async function publishedMediaItem(
   db: Pick<Db, "query">,
@@ -249,7 +490,8 @@ export async function publishedMediaItem(
      from review_media m
      join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
      left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
-     where m.tenant_id = $1 and m.id = $2 and m.status = 'published' and r.state = 'published'`,
+     where m.tenant_id = $1 and m.id = $2 and m.status = 'published' and r.state = 'published'
+       and ${activeTenant("$1")}`,
     [tenantId, mediaId],
   );
   return rows[0];

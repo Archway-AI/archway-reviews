@@ -30,9 +30,9 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/reviews",
     label: "Reviews",
     tabs: [
-      { id: "queue", label: "Queue" },
-      { id: "published", label: "Published" },
-      { id: "qa", label: "Questions" },
+      { id: "published", label: "All reviews" },
+      { id: "queue", label: "Needs review" },
+      { id: "qa", label: "Q&A" },
     ],
   },
   widgets: {
@@ -41,16 +41,21 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     label: "Widgets",
     tabs: [
       { id: "display", label: "Display" },
+      { id: "theme", label: "Theme Builder" },
       { id: "install", label: "Install" },
     ],
   },
   collect: {
     id: "collect",
     path: "/collect",
-    label: "Requests",
+    label: "Collect",
     tabs: [
       { id: "requests", label: "Schedule" },
+      { id: "email", label: "Email template" },
+      { id: "sms", label: "SMS" },
       { id: "incentives", label: "Coupons" },
+      { id: "qr", label: "QR codes" },
+      { id: "questions", label: "Custom questions" },
     ],
   },
   cro: {
@@ -65,11 +70,12 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
   catalog: {
     id: "catalog",
     path: "/catalog",
-    label: "Syndication",
+    label: "Catalog & feeds",
     tabs: [
       { id: "importers", label: "Import" },
       { id: "groups", label: "Product groups" },
       { id: "syndication", label: "Feeds" },
+      { id: "sampling", label: "Sampling" },
     ],
   },
   analytics: { id: "analytics", path: "/analytics", label: "Analytics", tabs: [] },
@@ -119,6 +125,19 @@ export const LEGACY_ROUTE_ALIASES: Readonly<
   feeds: { route: "catalog", tab: "syndication" },
   integrations: { route: "settings", tab: "integrations" },
   profile: { route: "settings", tab: "config" },
+  questions: { route: "collect", tab: "questions" },
+  sms: { route: "collect", tab: "sms" },
+  theme: { route: "widgets", tab: "theme" },
+};
+
+/** Tabs that moved to another route. Old `?tab=` links land on the new home. */
+const MOVED_TABS: Partial<
+  Record<
+    StudioRouteId,
+    Readonly<Record<string, { readonly route: StudioRouteId; readonly tab: string }>>
+  >
+> = {
+  settings: { questions: { route: "collect", tab: "questions" } },
 };
 
 export interface StudioLocation {
@@ -129,11 +148,19 @@ export interface StudioLocation {
   readonly embedded: boolean;
 }
 
+/** Extra `?tab=` values a route accepts, mapped to the canonical tab id. */
+const TAB_ALIASES: Partial<Record<StudioRouteId, Readonly<Record<string, string>>>> = {
+  reviews: { all: "published" },
+};
+
 const ROUTE_BY_PATH = new Map(Object.values(STUDIO_ROUTES).map((r) => [r.path, r.id]));
 
-function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
+/** The canonical tab id for `tab` on `route`, or null when the route has no such tab. */
+export function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
   if (!tab) return null;
-  return STUDIO_ROUTES[route].tabs.some((t) => t.id === tab) ? tab : null;
+  const aliases = TAB_ALIASES[route];
+  const id = aliases && Object.hasOwn(aliases, tab) ? aliases[tab] : tab;
+  return STUDIO_ROUTES[route].tabs.some((t) => t.id === id) ? (id ?? null) : null;
 }
 
 /**
@@ -168,7 +195,11 @@ export function resolveStudioLocation(
         ? LEGACY_ROUTE_ALIASES[fragment]
         : undefined;
     if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
-    return { route: canonical, tab: validTab(canonical, params.get("tab")), focus, embedded };
+    const requested = params.get("tab");
+    const moved = MOVED_TABS[canonical];
+    const target = requested && moved && Object.hasOwn(moved, requested) ? moved[requested] : null;
+    if (target) return { route: target.route, tab: target.tab, focus, embedded };
+    return { route: canonical, tab: validTab(canonical, requested), focus, embedded };
   }
   const alias = Object.hasOwn(LEGACY_ROUTE_ALIASES, path.slice(1))
     ? LEGACY_ROUTE_ALIASES[path.slice(1)]

@@ -1,3 +1,4 @@
+import type { SqlClient } from "@archwayai/workflow-kit";
 import type pg from "pg";
 
 export type Db = pg.PoolClient;
@@ -96,4 +97,20 @@ export async function withRepeatableReadTenantTransaction<T>(
 
 export function isPgError(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
+}
+
+/** The SQL client a `PostgresWorkflowRunner` runs on: one transaction per statement, as the worker. */
+export function workflowSqlClient(pool: pg.Pool): SqlClient {
+  return {
+    async query<R extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ) {
+      return withTransaction(pool, async (db) => {
+        await db.query("select set_config('app.workflow_worker', 'true', true)");
+        const res = await db.query<R>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.rowCount };
+      });
+    },
+  };
 }

@@ -93,7 +93,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     await w.core.applyProfile(tenantId, proposal, plan, lead);
   }
 
-  it("schedules delivered + N days, falls back to fulfilled + M days, enforces 7-day dedup, reminders, no_engagement, and all exit reasons", async () => {
+  it("schedules delivered + N days, falls back to fulfilled + M days, enforces 7-day dedup, reminders without engagement, and all exit reasons", async () => {
     const { id: tenantId } = await w.tenant("req-shop.myshopify.com");
     await enableRequests(tenantId);
 
@@ -109,7 +109,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       appBaseUrl: "https://reviews.example.com",
     });
 
-    // 1. Delivered order -> scheduled at delivered + 7 days, sent via workflow-kit, reminder stops on no_engagement
+    // 1. Delivered order -> scheduled at delivered + 7 days, sent via workflow-kit, reminder sent without engagement
     await requests.recordOrderCreated(tenantId, {
       orderId: "ord-deliv-1",
       customerId: "cust-1",
@@ -157,10 +157,12 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     w.clock.advance(7 * DAY);
     await requests.processDueJobs("worker-1");
 
-    // Reminder for ord-deliv-1 was due at +7 days too, and buyer1 never opened/clicked -> `no_engagement`!
+    // Reminder for ord-deliv-1 was due at +7 days too. buyer1 never opened or clicked (a privacy
+    // proxy hides both), and the reminder still goes out.
     const health = await requests.healthCard(tenantId);
-    expect(health.byState.sent).toBe(1);
-    expect(health.byExitReason.no_engagement).toBe(1);
+    expect(health.byState.sent).toBe(2);
+    expect(health.byExitReason.no_engagement).toBeUndefined();
+    expect(capture.sent.filter((m) => m.toEmail === "buyer1@example.com")).toHaveLength(2);
     expect(health.byExitReason.recent_request).toBe(1);
 
     // 2. Order with no delivery status -> fulfilled fallback (+14 days)
@@ -226,7 +228,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     await requests.handleFulfillmentDelivered(tenantId, "ord-test");
 
-    // Record open engagement on buyer3 so reminder WOULD send, then one-click unsubscribe stops it!
+    // buyer3 opened the first email; a one-click unsubscribe still stops the reminder.
     await requests.recordEngagement(tenantId, "ord-fallback-3", "opened");
     const unsubHeader = capture.sent.find((m) => m.toEmail === "buyer3@example.com")!.headers[
       "List-Unsubscribe"
@@ -667,7 +669,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       requests.recordOrderCreated(tenantId, { ...lateOrder, orderId: "ord-uninst-3" }),
     ).rejects.toMatchObject({ code: "illegal_transition", detail: { reason: "tenant_inactive" } });
 
-    // A request that slipped into `scheduled` after the uninstall is still refused at dispatch.
+    // A fulfillment after the uninstall schedules no request, so nothing is ever dispatched.
     await requests.handleFulfillmentDelivered(tenantId, "ord-uninst-2");
     w.clock.advance(8 * DAY);
     await requests.processDueJobs("worker-uninstall");
@@ -676,7 +678,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       "select exit_reason from request where tenant_id = $1 and order_id = 'ord-uninst-2'",
       [tenantId],
     );
-    expect(late.rows[0]?.exit_reason).toBe("paused");
+    expect(late.rows).toEqual([]);
   });
 
   it("[5.10] a delivered-webhook retry re-enqueues a scheduled request whose workflow enqueue was lost", async () => {
@@ -783,7 +785,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
   });
 
-  it("reminds a customer who opened the review form, and nobody else", async () => {
+  it("records opening the review form as a click without blocking form load, while W0-A reminds unreviewed orders without an engagement gate", async () => {
     const { id: tenantId } = await w.tenant("reminder-click.myshopify.com");
     await enableRequests(tenantId);
     const capture = new HtmlCaptureMailProvider();
@@ -818,18 +820,36 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     await vi.waitFor(() => expect(complaint).toHaveBeenCalledOnce());
     complaint.mockRestore();
 
+    const firstClickAt = w.clock.now();
     await form(w.pool).loadFormByToken(token);
     await vi.waitFor(async () => {
-      const { rowCount } = await w.pool.query(
-        "select 1 from request where tenant_id = $1 and clicked_at is not null",
+      const { rows } = await w.pool.query<{ order_id: string; clicked_at: Date }>(
+        "select order_id, clicked_at from request where tenant_id = $1 and clicked_at is not null",
         [tenantId],
       );
-      expect(rowCount).toBe(1);
+      expect(rows).toEqual([{ order_id: "ord-click", clicked_at: firstClickAt }]);
     });
-    w.clock.advance(7 * DAY);
+
+    // Repeat form opens preserve the first clicked_at timestamp.
+    w.clock.advance(DAY);
+    await form(w.pool).loadFormByToken(token);
+    await vi.waitFor(async () => {
+      const { rows } = await w.pool.query<{ order_id: string; clicked_at: Date }>(
+        "select order_id, clicked_at from request where tenant_id = $1 and clicked_at is not null",
+        [tenantId],
+      );
+      expect(rows).toEqual([{ order_id: "ord-click", clicked_at: firstClickAt }]);
+    });
+
+    w.clock.advance(6 * DAY);
     await requests.processDueJobs("worker-click");
-    expect(sentTo()).toEqual(["opened@example.com", "opened@example.com", "quiet@example.com"]);
-    expect((await requests.healthCard(tenantId)).byExitReason.no_engagement).toBe(1);
+    expect(sentTo()).toEqual([
+      "opened@example.com",
+      "opened@example.com",
+      "quiet@example.com",
+      "quiet@example.com",
+    ]);
+    expect((await requests.healthCard(tenantId)).byExitReason.no_engagement).toBeUndefined();
   });
 
   it("orders one-click acknowledgement against the final reminder decision", async () => {
@@ -1582,5 +1602,79 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       [tenantId, customerId],
     );
     expect(suppressions.rows).toEqual([{ reason: "host_consent" }]);
+  });
+
+  it("drops SMS consent and the stored phone on every order of a customer who withdraws SMS consent", async () => {
+    const shop = "sms-consent.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const bridge = bridgeFor(shop, requests);
+    const customerId = "706405506930370";
+    const otherCustomerId = "706405506930371";
+    for (const [orderId, customer] of [
+      ["sms-a", customerId],
+      ["sms-b", customerId],
+      ["sms-other", otherCustomerId],
+    ] as const) {
+      await requests.recordOrderCreated(tenantId, {
+        orderId,
+        customerId: customer,
+        phone: "+15550100001",
+        hasSmsConsent: true,
+        hasMarketingConsent: false,
+        isTestOrder: false,
+        items: [],
+      });
+    }
+    const state = async () =>
+      (
+        await w.pool.query(
+          `select order_id as "orderId", has_sms_consent as consent,
+             recipient_phone_enc is not null as phone, recipient_phone_enc_key_id is not null as key
+           from review_request_order where tenant_id = $1 order by order_id`,
+          [tenantId],
+        )
+      ).rows;
+    const kept = { consent: true, phone: true, key: true };
+    const dropped = { consent: false, phone: false, key: false };
+    async function deliver(body: Record<string, unknown>) {
+      const delivery = signedWebhook({
+        secret: SHOPIFY_SECRET,
+        topic: "customers_marketing_consent/update",
+        shopDomain: shop,
+        webhookId: randomUUID(),
+        triggeredAt: w.clock.now(),
+        body,
+      });
+      const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+      expect(response.status).toBe(200);
+    }
+
+    // Neither an opt-in nor an email-consent body sent under this topic changes anything.
+    await deliver({ id: Number(customerId), sms_marketing_consent: { state: "subscribed" } });
+    await deliver({ customer_id: customerId, email_marketing_consent: { state: "unsubscribed" } });
+    await deliver({ customer_id: customerId, state: "unsubscribed" });
+    expect(await state()).toEqual([
+      { orderId: "sms-a", ...kept },
+      { orderId: "sms-b", ...kept },
+      { orderId: "sms-other", ...kept },
+    ]);
+
+    await deliver({
+      id: Number(customerId),
+      phone: "+15550100001",
+      sms_marketing_consent: { state: "unsubscribed", opt_in_level: "single_opt_in" },
+    });
+    expect(await state()).toEqual([
+      { orderId: "sms-a", ...dropped },
+      { orderId: "sms-b", ...dropped },
+      { orderId: "sms-other", ...kept },
+    ]);
+
+    await deliver({
+      customer_id: otherCustomerId,
+      sms_marketing_consent: { state: "not_subscribed" },
+    });
+    expect((await state()).at(-1)).toEqual({ orderId: "sms-other", ...dropped });
   });
 });

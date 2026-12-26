@@ -1,19 +1,26 @@
 import { Badge, Button, Checkbox, SelectField, Switch } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import {
+  isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
-import type { ReplyLintRule } from "../../../../../../src/domain/reply-lint.ts";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import {
   type AdminAffiliation,
   type AdminAuditEntry,
   type AdminDecidedReviewPage,
   type AdminReviewAttribute,
+  type AdminTranslateReviewResult,
   ReviewsAdminApiError,
 } from "../../../client.ts";
+import {
+  DEFAULT_LOCALE,
+  languageDisplayName,
+  type Locale,
+} from "../../../../../../src/domain/locales.ts";
+import { LOCALE_OPTIONS } from "../../locale-options.ts";
 import { type MetaWriteOutcome, useAction, useResource, useStudio } from "../../runtime.tsx";
 import {
   CodeBlock,
@@ -24,6 +31,7 @@ import {
   TechnicalDetails,
   useStoreTime,
 } from "../../ui.tsx";
+import { contentErrorCopy, LINT_COPY } from "./content-errors.ts";
 import { REASON_LABELS } from "./evidence.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
 
@@ -36,13 +44,6 @@ export const REPLIES_PAGE_SIZE = 20;
 
 export const reviewRepliesKey = (reviewId: string, offset: number): string =>
   `listReviewReplies:${JSON.stringify({ reviewId, limit: REPLIES_PAGE_SIZE, offset })}`;
-
-export const LINT_COPY: Readonly<Record<ReplyLintRule, string>> = {
-  legal_threat: "This reply mentions legal action. Replies can't threaten a reviewer.",
-  public_accusation: "This reply accuses the reviewer of lying or fraud. Keep it factual.",
-  conditional_incentive:
-    "This reply offers something in return for changing or removing a review. That isn't allowed.",
-};
 
 function describeEntry(entry: AdminAuditEntry): string {
   if (entry.kind === "revision") return `Revision ${entry.n} was submitted.`;
@@ -61,7 +62,7 @@ function describeEntry(entry: AdminAuditEntry): string {
     case "reject":
       return `Rejected by ${who}${why}.`;
     case "unpublish":
-      return `Unpublished by ${who}${why}.`;
+      return `Hidden by ${who}${why}.`;
     case "revert":
       return `A decision was reverted by ${who}.`;
   }
@@ -124,6 +125,7 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
   const previous = () =>
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
+  const [editingId, setEditingId] = useState<string | null>(null);
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
@@ -134,13 +136,40 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
           <>
             <ul className="min-w-0 space-y-2">
               {page.items.map((reply) => (
-                <li key={reply.id} className="min-w-0 rounded-ds-sm bg-ds-subtle p-3 text-sm">
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
-                  <p className="mt-1 text-xs text-ds-muted">
-                    {formatTime(reply.createdAt)} ·{" "}
-                    {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
-                    {reply.emailed ? " · Emailed to buyer" : ""}
-                  </p>
+                <li
+                  key={reply.id}
+                  data-reply={reply.id}
+                  className="min-w-0 space-y-2 rounded-ds-sm bg-ds-subtle p-3 text-sm"
+                >
+                  {editingId === reply.id ? (
+                    <ReplyEditor
+                      reviewId={props.reviewId}
+                      reply={reply}
+                      onClose={() => setEditingId(null)}
+                      onSaved={() => {
+                        setEditingId(null);
+                        replies.reload();
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-ds-muted">
+                          {formatTime(reply.createdAt)} ·{" "}
+                          {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
+                          {reply.emailed ? " · Emailed to buyer" : ""}
+                        </p>
+                        {reply.emailed ? (
+                          <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                        ) : (
+                          <Button size="sm" variant="ghost" onClick={() => setEditingId(reply.id)}>
+                            Edit
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </li>
               ))}
             </ul>
@@ -185,7 +214,87 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
   );
 }
 
-export function ReplyComposer(props: { readonly item: DecidedItem }) {
+function ReplyEditor(props: {
+  readonly reviewId: string;
+  readonly reply: { readonly id: string; readonly body: string };
+  readonly onClose: () => void;
+  readonly onSaved: () => void;
+}) {
+  const { client } = useStudio();
+  const [body, setBody] = useState(props.reply.body);
+  const [override, setOverride] = useState(false);
+  const lint = lintMerchantReply(body);
+  const save = useAction(
+    () =>
+      client.editReply(props.reviewId, props.reply.id, {
+        body: body.trim(),
+        ...(override && !lint.clean ? { leadOverride: true } : {}),
+      }),
+    { success: "Reply updated", onSuccess: props.onSaved },
+  );
+  const refused = contentErrorCopy(save.error);
+  const changed = body.trim() !== "" && body.trim() !== props.reply.body.trim();
+  return (
+    <div className="min-w-0 space-y-2" data-reply-editor="">
+      <Field label="Edit reply">
+        {(id) => (
+          <textarea
+            id={id}
+            rows={4}
+            className={inputClass}
+            value={body}
+            readOnly={save.pending}
+            onChange={(event) => {
+              setBody(event.target.value);
+              setOverride(false);
+            }}
+          />
+        )}
+      </Field>
+      {!lint.clean ? (
+        <div className="min-w-0 space-y-2">
+          {lint.hits.map((hit) => (
+            <p key={hit.rule} className="text-ds-warning">
+              {LINT_COPY[hit.rule]}
+            </p>
+          ))}
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={override}
+              onCheckedChange={(value) => setOverride(value === true)}
+              aria-label="Save anyway"
+            />
+            <span>I reviewed this warning and want to save the reply anyway.</span>
+          </label>
+        </div>
+      ) : null}
+      {refused ? (
+        <div role="alert" data-reply-edit-error="" className="min-w-0 space-y-1">
+          {refused.map((line) => (
+            <p key={line} className="text-ds-danger">
+              {line}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!changed || (!lint.clean && !override) || save.disabled}
+          onClick={() => void save.run()}
+        >
+          {save.pending ? "Saving…" : "Save"}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={save.pending} onClick={props.onClose}>
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function ReplyComposer(props: { readonly item: DecidedItem; readonly autoFocus?: boolean }) {
   const { client } = useStudio();
   const [body, setBody] = useState("");
   const [shownOnSite, setShownOnSite] = useState(true);
@@ -264,6 +373,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem }) {
           <textarea
             id={id}
             rows={5}
+            autoFocus={props.autoFocus === true}
             className={inputClass}
             value={body}
             readOnly={send.pending || draft.pending}
@@ -352,6 +462,131 @@ export function ReplyComposer(props: { readonly item: DecidedItem }) {
           {send.pending ? "Sending…" : "Send reply"}
         </Button>
       </div>
+    </SectionCard>
+  );
+}
+
+type TranslateOutcome =
+  | { readonly kind: "result"; readonly result: AdminTranslateReviewResult }
+  | { readonly kind: "failure"; readonly message: string; readonly final: boolean };
+
+function translateFailure(error: unknown): TranslateOutcome | null {
+  if (!(error instanceof ReviewsAdminApiError)) return null;
+  if (error.status === 404)
+    return { kind: "failure", message: "AI translation is not set up.", final: true };
+  if (error.status === 429) {
+    const seconds =
+      typeof error.detail === "object" && error.detail !== null
+        ? (error.detail as { retryAfterSec?: unknown }).retryAfterSec
+        : undefined;
+    const wait =
+      typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+        ? `Try again in ${Math.ceil(seconds)} ${Math.ceil(seconds) === 1 ? "second" : "seconds"}.`
+        : "Try again in a moment.";
+    return { kind: "failure", message: `Too many translations. ${wait}`, final: false };
+  }
+  if (error.status === 502)
+    return {
+      kind: "failure",
+      message: "Translation failed. Nothing was saved. Try again in a moment.",
+      final: false,
+    };
+  return null;
+}
+
+/** Moderator tool: translate one review into a chosen language. The original stays on screen above. */
+export function TranslateReview(props: { readonly item: DecidedItem }) {
+  const { client } = useStudio();
+  const [targetLang, setTargetLang] = useState<Locale>(DEFAULT_LOCALE);
+  const [outcome, setOutcome] = useState<TranslateOutcome | null>(null);
+  const translate = useAction(
+    async (lang: Locale): Promise<TranslateOutcome> => {
+      try {
+        return { kind: "result", result: await client.translateReview(props.item.id, lang) };
+      } catch (caught) {
+        // Plan, session and network errors fall through to the shared error notice.
+        const known = translateFailure(caught);
+        if (known) return known;
+        throw caught;
+      }
+    },
+    { invalidate: false, onSuccess: setOutcome },
+  );
+  const result = outcome?.kind === "result" ? outcome.result : null;
+  const unavailable = outcome?.kind === "failure" && outcome.final;
+
+  return (
+    <SectionCard
+      title="Translate"
+      description="Read this review in another language. The translation is for you and is labelled as machine-translated."
+    >
+      {unavailable ? (
+        <p role="status" data-translate-status="" className="text-sm text-ds-muted">
+          {outcome.message}
+        </p>
+      ) : (
+        <>
+          <Field label="Translate into">
+            {(id) => (
+              <select
+                id={id}
+                className={`${inputClass} sm:max-w-64`}
+                value={targetLang}
+                disabled={translate.pending}
+                onChange={(event) => setTargetLang(event.currentTarget.value as Locale)}
+              >
+                {LOCALE_OPTIONS.map((option) => (
+                  <option key={option.code} value={option.code}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={translate.disabled}
+              onClick={() => void translate.run(targetLang)}
+            >
+              {translate.pending ? "Translating…" : "Translate"}
+            </Button>
+          </div>
+          {outcome?.kind === "failure" ? (
+            <p role="alert" data-translate-status="" className="text-sm text-ds-warning">
+              {outcome.message}
+            </p>
+          ) : null}
+        </>
+      )}
+      {result?.status === "same_language" ? (
+        <p data-translate-status="" className="text-sm text-ds-muted">
+          This review is already in {languageDisplayName(result.sourceLang, "en")}.
+        </p>
+      ) : null}
+      {result?.status === "translated" ? (
+        <div
+          data-translation=""
+          className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <Badge tone="agent">
+            Machine-translated from {languageDisplayName(result.translation.translatedFrom, "en")}
+          </Badge>
+          {result.translation.title ? (
+            <p className="font-medium text-ds-foreground [overflow-wrap:anywhere]">
+              {result.translation.title}
+            </p>
+          ) : null}
+          <p className="whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+            {result.translation.body}
+          </p>
+          <p className="text-xs text-ds-muted">
+            Translated into {languageDisplayName(result.translation.translatedTo, "en")}. The
+            original review stays above.
+          </p>
+        </div>
+      ) : null}
     </SectionCard>
   );
 }
@@ -607,7 +842,7 @@ export function attributeRowsIssue(rows: readonly AttributeRow[]): string | null
   const seen = new Set<string>();
   for (const row of rows) {
     if (!REVIEW_ATTRIBUTE_LIMITS.keyPattern.test(row.key)) {
-      return "Keys start with a lowercase letter and use only lowercase letters, numbers, and underscores.";
+      return "Keys start with a lowercase letter or number and use only lowercase letters, numbers, hyphens, and underscores.";
     }
     if (seen.has(row.key)) return "Each key can be used once.";
     seen.add(row.key);
@@ -619,7 +854,7 @@ export function attributeRowsIssue(rows: readonly AttributeRow[]): string | null
     if (label.length > REVIEW_ATTRIBUTE_LIMITS.maxLabelLength) {
       return `Labels can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxLabelLength} characters.`;
     }
-    if (value.length > REVIEW_ATTRIBUTE_LIMITS.maxValueLength) {
+    if (value.length > REVIEW_ATTRIBUTE_LIMITS.maxValueLength && !isChoiceList(value)) {
       return `Values can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxValueLength} characters.`;
     }
   }

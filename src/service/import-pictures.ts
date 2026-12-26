@@ -1,6 +1,7 @@
 import type pg from "pg";
 import { bodyHash, parseAuthorDisplayName, parseReviewContent } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { importKeyWindow, productMatchKeys } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW } from "../domain/media-upload.ts";
@@ -23,7 +24,12 @@ import {
   type ImportPicturesReport,
   type ImportServiceDeps,
 } from "./importers.ts";
-import { discardMediaBlob, type DeleteMediaBlob } from "./media-storage.ts";
+import {
+  clearMediaUploadIntentInTx,
+  discardMediaBlob,
+  reserveMediaUploadIntent,
+  type DeleteMediaBlob,
+} from "./media-storage.ts";
 
 /** Pictures fetched at once. Each can take 10 MB of memory. */
 const PICTURES_AT_ONCE = 6;
@@ -167,12 +173,22 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   }
 
   /** Attaches what was fetched, and drops what the review has already or cannot hold. */
-  async function attach(tenantId: string, reviewId: string, pictures: readonly ImportedMedia[]) {
+  async function attach(
+    tenantId: string,
+    reviewId: string,
+    pictures: readonly ImportedMedia[],
+    generations: ReadonlyMap<string, string>,
+  ) {
     const kept = new Set<string>();
     let noRoom = 0;
     try {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        const { rows: tenantRows } = await db.query<{ generation: string }>(
+          `select lifecycle_generation::text as generation from tenant where id = $1`,
+          [tenantId],
+        );
+        const currentGeneration = tenantRows[0]?.generation;
         const { rows } = await db.query<{ state: PublicationState; productId: string | null }>(
           `select state::text, product_id as "productId" from review
            where tenant_id = $1 and id = $2 and state <> 'erased' for update`,
@@ -190,12 +206,27 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const now = clock.now();
         const published = review.state === "published";
         for (const picture of pictures) {
+          const reservedGen = generations.get(picture.storageKey);
+          if (reservedGen !== undefined && reservedGen !== currentGeneration) continue;
           if (known.has(picture.sha256)) continue;
-          known.add(picture.sha256);
           if (have.rows.length + kept.size >= MAX_IMAGES_PER_REVIEW) {
             noRoom++;
             continue;
           }
+          // Atomically claim the live upload intent BEFORE attaching `review_media`: if the intent
+          // already expired or was reconciled into `media_deletion_outbox`, refuse to attach so no
+          // review can reference a blob scheduled for deletion.
+          const intentClaimed = await clearMediaUploadIntentInTx(
+            db,
+            tenantId,
+            picture.storageKey,
+            now,
+          );
+          if (!intentClaimed) {
+            noRoom++;
+            continue;
+          }
+          known.add(picture.sha256);
           await insertSanitizedMedia(db, {
             ...picture,
             tenantId,
@@ -258,11 +289,26 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           held += missing;
           slice.push(row);
         }
+        const generations = new Map<string, string>();
         const fetched = await Promise.all(
           slice.map(async ({ id, wanted }) => ({
             id,
             results: await Promise.allSettled(
-              wanted.map((rawUrl) => media.importFromUrl({ tenantId, rawUrl })),
+              wanted.map((rawUrl) =>
+                media.importFromUrl({
+                  tenantId,
+                  rawUrl,
+                  beforeUpload: async (storageKey) => {
+                    const reserved = await reserveMediaUploadIntent(deps, tenantId, storageKey);
+                    if (!reserved) return false;
+                    generations.set(storageKey, reserved.lifecycleGeneration);
+                    return true;
+                  },
+                  onPutError: async (storageKey) => {
+                    await discardMediaBlob(deps, tenantId, storageKey);
+                  },
+                }),
+              ),
             ),
           })),
         );
@@ -273,6 +319,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             if (result.status === "fulfilled") pictures.push(result.value);
             else if (
               result.reason instanceof MediaImportError &&
+              result.reason.code === "tenant_inactive"
+            )
+              problem ??= {
+                error: new ReviewError("illegal_transition", { reason: "tenant_inactive" }),
+              };
+            else if (
+              result.reason instanceof MediaImportError &&
               result.reason.code === "http_error" &&
               REFUSED.has(result.reason.reason ?? "")
             )
@@ -281,7 +334,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            const { added, noRoom } = await attach(tenantId, id, pictures);
+            const { added, noRoom } = await attach(tenantId, id, pictures, generations);
             report.added += added;
             report.failed += noRoom;
           } catch (error) {

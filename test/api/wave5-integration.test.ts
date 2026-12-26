@@ -151,6 +151,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           tenantId: tenant.id,
           orderId: "9501",
           requestId: "00000000-0000-4000-8000-000000009501",
+          boundIdentity: { customerId: "777", emailHmac: null },
         },
         Math.floor(w.clock.now().getTime() / 1000),
       );
@@ -443,11 +444,12 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       expect(formHtmlRes.status).toBe(200);
       expect(formHtmlRes.headers.get("content-type")).toContain("text/html");
       const formHtml = await formHtmlRes.text();
-      expect(formHtml).toContain('<option value="book-b" selected>');
-      // The buyer picks the rating: no star value is chosen for them.
-      const ratingField = /<select id="rating"[^]*?<\/select>/.exec(formHtml)?.[0] ?? "";
-      expect(ratingField).toContain('<option value="" selected disabled>');
-      expect(ratingField).not.toMatch(/value="[1-5]"[^>]*selected/);
+      expect(formHtml).toMatch(/name="productId" value="book-b"[^>]* checked>/);
+      // The buyer picks the rating: with no `?rating=`, no star value is chosen for them.
+      const ratingField = /<fieldset class="stars"[^]*?<\/fieldset>/.exec(formHtml)?.[0] ?? "";
+      const ratingInputs = ratingField.match(/<input[^>]*name="rating"[^>]*>/g) ?? [];
+      expect(ratingInputs).toHaveLength(5);
+      expect(ratingInputs.filter((input) => / checked\b/.test(input))).toEqual([]);
       // Following the form's submit endpoint submits a verified review for `book-b`!
       const baseCollectUrl = orderStatus.items[1]!.reviewUrl!.split("?")[0]!;
       const caSubmitRes = await app(

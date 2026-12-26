@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
 import { MAX_EVIDENCE_DISPLAY_CHARS } from "../../src/domain/reasons.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -129,6 +130,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       outboundWebhookTransport: async () => ({ status: 200 }),
       retailSyndicationResolveHostIps: async () => [PUBLIC_IP],
       retailSyndicationTransport: async () => ({ status: 200 }),
+      integrationResolveHostIps: async () => [PUBLIC_IP],
+      integrationTransport: async () => ({ status: 200 }),
       aiSummarizeProvider: async () => ({
         summaryText: "Buyers say the mug keeps drinks warm and feels sturdy in hand.",
         positiveThemes: ["warmth"],
@@ -136,6 +139,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
         modelId: "contract-model",
       }),
       aiDraftProvider: async () => "Thank you for sharing how the mug works for you.",
+      aiTranslateProvider: async (input) => ({
+        sourceLang: "en",
+        title: input.title === null ? null : `DE ${input.title}`,
+        body: `DE ${input.body}`,
+        modelId: "contract-model",
+      }),
     });
     app = createReviewsAppHandler(deps);
     const shop = `contract-${randomUUID()}.myshopify.com`;
@@ -299,6 +308,48 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.answerQuestion(ids.question, { body: "Yes, on the top rack." }));
     await same(client.generateAiSummary("mug"));
     await same(client.draftAiReply(ids.published));
+    const first = await same(client.translateReview(ids.published, "de"));
+    expect(first).toMatchObject({ status: "translated", cached: false });
+    expect(await same(client.translateReview(ids.published, "de"))).toMatchObject({
+      status: "translated",
+      cached: true,
+    });
+  });
+
+  it("W0d decodes bulk decide, reply edits and Q&A answer updates", async () => {
+    const reviewId = await submit("cup", "Solid cup for a fair price.");
+    const bulk = await same(
+      client.bulkDecide({
+        action: "publish",
+        commandId: randomUUID(),
+        items: [{ reviewId, expectedRevision: 1 }],
+      }),
+    );
+    expect(bulk).toMatchObject({ succeeded: [{ reviewId }], failed: [] });
+    const posted = await client.postReply(reviewId, {
+      body: "Thanks for the review.",
+      shownOnSite: true,
+      emailed: false,
+    });
+    const edited = await same(
+      client.editReply(reviewId, posted.id, { body: "Thanks so much for the review." }),
+    );
+    expect(edited).toMatchObject({ id: posted.id, body: "Thanks so much for the review." });
+    expect(edited.editedAt).toBeInstanceOf(Date);
+
+    const { id: questionId } = await deps.qaAndAi.submitQuestion(tenantId, {
+      productId: "cup",
+      body: "Can it go in the microwave?",
+    });
+    await client.moderateQuestion(questionId, "published");
+    const answer = await client.answerQuestion(questionId, { body: "Yes, it can." });
+    const listed = await same(client.listQaQueue({ state: "published", productId: "cup" }));
+    expect(listed.find((question) => question.id === questionId)).toMatchObject({
+      answerCount: 1,
+      answers: [{ id: answer.id, questionId, authorKind: "merchant", state: "published" }],
+    });
+    const hidden = await same(client.updateQaAnswer(answer.id, { state: "hidden" }));
+    expect(hidden).toMatchObject({ id: answer.id, state: "hidden" });
   });
 
   it("decodes incentives and outbound webhooks", async () => {
@@ -318,10 +369,47 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.getIncentiveProgram());
     await same(client.issueIncentive(ids.published));
     await same(client.listIncentiveIssuances(), "issuances");
+    const campaign = await same(
+      client.createSamplingCampaign({ name: "Contract seeding", productIds: ["mug"] }),
+    );
+    await same(client.listSamplingCampaigns(), "campaigns");
+    await same(client.transitionSamplingCampaign(campaign.id, "activate"));
+    await same(
+      client.enrollSamplingRecipients(campaign.id, [
+        { email: "first@example.com", productId: "mug" },
+        { email: "second@example.com", productId: "mug" },
+      ]),
+    );
+    const roster = await same(client.listSamplingRecipients(campaign.id), "recipients");
+    expect(roster).toHaveLength(2);
+    await same(client.markSamplingShipped(campaign.id, { recipientIds: [roster[0]!.id] }));
+    await client.optOutSamplingRecipient(campaign.id, roster[1]!.id);
+    await same(client.getSamplingCampaign(campaign.id));
+    await same(client.getSyndicationAnalytics());
     const [endpoint] = await same(client.listOutboundWebhooks(), "endpoints");
     const deliveries = await same(client.listWebhookDeliveries(), "deliveries");
     expect(deliveries.length).toBeGreaterThan(0);
     await same(client.deleteOutboundWebhook(endpoint!.id));
+  });
+
+  it("W2-C decodes integration connectors, the delivery log and Flow action runs", async () => {
+    const saved = await same(
+      client.saveIntegration("klaviyo", {
+        enabled: true,
+        settings: { syncProfileAttributes: true },
+        credential: "pk_contract_fixture",
+      }),
+      "connector",
+    );
+    expect(saved).toMatchObject({ kind: "klaviyo", enabled: true, credentialSet: true });
+    expect(lastBody).not.toContain("pk_contract_fixture");
+    const connectors = await same(client.listIntegrations(), "connectors");
+    expect(connectors.map((connector) => connector.kind)).toEqual(["klaviyo"]);
+    const tested = await same(client.testIntegration("klaviyo"));
+    expect(tested).toMatchObject({ ok: true, statusCode: 200, shadow: false });
+    await same(client.listIntegrationDeliveries({ kind: "klaviyo", limit: 10 }), "deliveries");
+    await same(client.listFlowActionRuns({ limit: 10 }), "runs");
+    await same(client.deleteIntegration("klaviyo"));
   });
 
   it("decodes product groups and cross-store shares on both tenants", async () => {
@@ -375,6 +463,28 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.ingestShopApp({ reviews: [] }));
   });
 
+  it("decodes the request email preview and test send", async () => {
+    const preview = await same(
+      client.previewRequestEmail({
+        emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Review now" },
+      }),
+    );
+    expect(preview.html).toContain("Review now");
+    const sent = await same(
+      client.sendTestRequestEmail({ to: "staff@example.com", step: "reminder" }),
+    );
+    expect(sent.subject.startsWith("[Test] ")).toBe(true);
+  });
+
+  it("decodes the store and product QR codes", async () => {
+    const store = await same(client.getStoreQrCode());
+    expect(store.filename).toBe("archway-reviews-qr-store.svg");
+    expect(store.targetUrl).toMatch(/\/qr\/store\?utm_source=qr&utm_medium=packaging$/);
+    const product = await same(client.getProductQrCode("mug"));
+    expect(product.filename).toBe("archway-reviews-qr-mug.svg");
+    expect(product.svg.startsWith("<svg ")).toBe(true);
+  });
+
   it("decodes config v1, the MCP manifest, the profile, experiments and imports", async () => {
     await same(client.getConfigSchema());
     await same(client.getMcpManifest());
@@ -392,6 +502,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     await same(client.listExperiments(), "experiments");
+    const attribution = await same(client.getAttributionSummary({ days: 30 }));
+    expect(attribution).toMatchObject({ days: 30, influencedOrders: 0, attributionWindowDays: 7 });
     await same(client.getExperimentLift("exp-contract"));
     await same(client.refreshExperimentRollups());
     await same(client.runImport({ format: "judgeme", payload: JUDGEME_CSV }));
@@ -406,6 +518,40 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
         returnUrl: "https://merchant.example/return",
       }),
     );
+  });
+
+  it("decodes custom question create, list, update and delete", async () => {
+    const fit = await same(
+      client.createCustomQuestion({
+        attributeKey: "fit",
+        kind: "scale_1_5",
+        label: "Fit",
+        helpText: "How did it fit?",
+        lowLabel: "Runs Small",
+        midLabel: "True to Size",
+        highLabel: "Runs Large",
+      }),
+    );
+    const skin = await same(
+      client.createCustomQuestion({
+        attributeKey: "skin-type",
+        kind: "profile_attribute",
+        label: "Skin type",
+        options: ["Oily", "Dry", "Combination"],
+        displayOnReviewCard: true,
+        scope: "products",
+        productIds: ["serum"],
+        sortOrder: 1,
+      }),
+    );
+    expect((await same(client.listCustomQuestions(), "questions")).map((q) => q.id)).toEqual([
+      fit.id,
+      skin.id,
+    ]);
+    const disabled = await same(client.updateCustomQuestion(fit.id, { enabled: false }));
+    expect(disabled.enabled).toBe(false);
+    await same(client.deleteCustomQuestion(skin.id));
+    expect((await other.listCustomQuestions()).length).toBe(0);
   });
 
   it("exercised every JSON endpoint of the client", () => {

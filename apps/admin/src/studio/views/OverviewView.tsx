@@ -22,6 +22,7 @@ import {
   useShellDisplay,
   useStoreTime,
 } from "../ui.tsx";
+import { AttributionCard } from "./AttributionCard.tsx";
 import { changeText, stars } from "./analytics/words.ts";
 import { analyticsKey, REQUESTS_HELD_BACK } from "./AnalyticsView.tsx";
 import { DecidedList } from "./reviews/DecidedTab.tsx";
@@ -124,7 +125,7 @@ export function AttentionCard(props: { readonly status: AdminSetupStatus; readon
 export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus }) {
   const { client } = useStudio();
   const { shadowMode } = useShellDisplay();
-  const analytics = useResource(analyticsKey("30d"), () => client.getAnalytics("30d"));
+  const analytics = useResource(analyticsKey("30d"), async () => client.getAnalytics("30d"));
   const data = analytics.status === "ready" ? analytics.data : null;
   const missing = analytics.status === "loading" ? "Loading…" : "Not available yet";
   return (
@@ -168,7 +169,7 @@ const LATEST = 3;
 function LatestReviews({ onOpen }: { readonly onOpen: Open }) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
-  const latest = useResource("listDecidedReviews:latest", () =>
+  const latest = useResource("listDecidedReviews:latest", async () =>
     client.listDecidedReviews({ state: "published", limit: LATEST }),
   );
   return (
@@ -317,6 +318,7 @@ export function OverviewView() {
                 <SetupChecklistCard {...setupActions} />
               )}
               <LatestReviews onOpen={navigate} />
+              <AttributionCard />
             </>
           );
         }}

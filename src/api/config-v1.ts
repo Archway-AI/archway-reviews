@@ -73,7 +73,8 @@ async function readJsonObject(
   let parsed: unknown;
   try {
     parsed = await request.json();
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
     return {
       ok: false,
       response: errorResponse(400, "INVALID_JSON", "Request body must be valid JSON"),
@@ -364,6 +365,8 @@ export function createConfigV1HttpHandler(
       if (error instanceof ConfigV1Error) {
         return errorResponse(error.status, error.code, error.message, error.detail);
       }
+      // The server answers an over-limit body with 413.
+      if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
       if (error instanceof ReviewError && error.code === "plan_upgrade_required") {
         return jsonResponse(402, {
           error: error.code,

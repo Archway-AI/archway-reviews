@@ -11,7 +11,10 @@ export const MAX_DECISION_SLA_HOURS = MAX_DEADLINE_DAYS * 24;
 
 export interface PublishPolicyConfig {
   readonly checks: Readonly<Record<FlagCheck, boolean>>;
-  /** Recorded now; nothing in R1 reads it. R7b turns the auto-publish rule on. */
+  /**
+   * When true, the `auto_publish` rule publishes a submitted review or revision in its submit
+   * transaction if screening raised no flag. It never reads the rating or sentiment (465.7).
+   */
   readonly auto_publish_clean: boolean;
   readonly decision_sla_hours: number;
   readonly deadline_days: number;

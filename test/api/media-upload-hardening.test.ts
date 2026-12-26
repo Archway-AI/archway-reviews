@@ -121,7 +121,12 @@ describe("media upload pipeline hardening", () => {
         "update review set state = 'published', published_revision = current_revision, published_rating = 5 where tenant_id = $1 and id = $2",
         [tenantId, reviewId],
       );
-    return { tenantId, token, reviewId, handler, collection, upload, publish };
+    const unpublish = () =>
+      w.pool.query("update review set state = 'unpublished' where tenant_id = $1 and id = $2", [
+        tenantId,
+        reviewId,
+      ]);
+    return { tenantId, token, reviewId, handler, collection, upload, publish, unpublish };
   }
 
   it("rejects a non-UUID reviewId without reading the body", async () => {
@@ -142,9 +147,23 @@ describe("media upload pipeline hardening", () => {
     expect(state.pulls).toBe(0);
   });
 
-  it("rejects a published review without reading the body", async () => {
-    const { handler, upload, publish } = await setup("mh-published");
+  it("stores a photo for a published review as pending media and queues the review", async () => {
+    const { tenantId, reviewId, handler, upload, publish } = await setup("mh-published");
     await publish();
+    const response = await handler(upload(countingBody([minimalJpeg()]).stream));
+    expect(response.status).toBe(201);
+    const { rows } = await w.pool.query<{ status: string }>(
+      "select status from review_media where tenant_id = $1 and review_id = $2",
+      [tenantId, reviewId],
+    );
+    expect(rows).toEqual([{ status: "pending" }]);
+    const queue = await w.core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.id)).toContain(reviewId);
+  });
+
+  it("rejects an unpublished review without reading the body", async () => {
+    const { handler, upload, unpublish } = await setup("mh-unpublished");
+    await unpublish();
     const { state, stream } = countingBody([minimalJpeg()]);
     const response = await handler(upload(stream));
     expect(response.status).toBeGreaterThanOrEqual(400);
@@ -219,7 +238,7 @@ describe("media upload pipeline hardening", () => {
       onPut?: () => Promise<unknown>;
       target?: { tenantId: string; reviewId: string };
     } = {};
-    const { tenantId, reviewId, token, collection, publish } = await setup(
+    const { tenantId, reviewId, token, collection, unpublish } = await setup(
       "mh-orphan",
       {},
       {
@@ -250,7 +269,7 @@ describe("media upload pipeline hardening", () => {
       },
     );
     hooks.target = { tenantId, reviewId };
-    hooks.onPut = publish;
+    hooks.onPut = unpublish;
 
     await expect(collection.uploadMediaByToken(token, reviewId, minimalJpeg())).rejects.toThrow();
     expect(held).toEqual({ busy: 0, lockable: true });
@@ -263,7 +282,7 @@ describe("media upload pipeline hardening", () => {
   it("queues the orphan blob for durable deletion when the immediate delete fails", async () => {
     const keys: string[] = [];
     const hooks: { onPut?: () => Promise<unknown> } = {};
-    const { tenantId, reviewId, token, collection, publish } = await setup(
+    const { tenantId, reviewId, token, collection, unpublish } = await setup(
       "mh-outbox",
       {},
       {
@@ -276,7 +295,7 @@ describe("media upload pipeline hardening", () => {
         },
       },
     );
-    hooks.onPut = publish;
+    hooks.onPut = unpublish;
     await expect(collection.uploadMediaByToken(token, reviewId, minimalJpeg())).rejects.toThrow();
     const outbox = await w.pool.query<{ storage_key: string }>(
       "select storage_key from media_deletion_outbox where tenant_id = $1",

@@ -1,0 +1,93 @@
+{
+  "reviews": {
+    "heading": "تقييمات العملاء",
+    "count": {
+      "zero": "{{ count }} تقييم",
+      "one": "تقييم واحد",
+      "two": "تقييمان",
+      "few": "{{ count }} تقييمات",
+      "many": "{{ count }} تقييمًا",
+      "other": "{{ count }} تقييم"
+    },
+    "average": "{{ average }} من 5",
+    "empty": "لا توجد تقييمات بعد.",
+    "stars_label": "{{ rating }} من 5 نجوم",
+    "anonymous": "مجهول",
+    "verified_buyer": "مشترٍ موثّق",
+    "incentivized": "تقييم مقابل حافز",
+    "video": "فيديو",
+    "photo_alt": "صورة من تقييم العميل",
+    "histogram": {
+      "heading": "توزيع التقييمات",
+      "stars": {
+        "zero": "{{ count }} نجمة",
+        "one": "نجمة واحدة",
+        "two": "نجمتان",
+        "few": "{{ count }} نجوم",
+        "many": "{{ count }} نجمة",
+        "other": "{{ count }} نجمة"
+      }
+    },
+    "ai_summary": {
+      "heading": "ملخص التقييمات بالذكاء الاصطناعي",
+      "basis": {
+        "zero": "{{ count }} تقييم · {{ low }}–{{ high }}★",
+        "one": "تقييم واحد · {{ low }}–{{ high }}★",
+        "two": "تقييمان · {{ low }}–{{ high }}★",
+        "few": "{{ count }} تقييمات · {{ low }}–{{ high }}★",
+        "many": "{{ count }} تقييمًا · {{ low }}–{{ high }}★",
+        "other": "{{ count }} تقييم · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "المواضيع الإيجابية",
+      "critical_themes": "المواضيع السلبية",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "سمات المشترين",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "الأسئلة والأجوبة",
+      "merchant": "التاجر"
+    },
+    "translation": {
+      "translated_from": "تُرجم من {{ language }}",
+      "view_original": "عرض النص الأصلي",
+      "machine_translated": "ترجمة آلية بالذكاء الاصطناعي"
+    }
+  },
+  "design_mode": {
+    "reviews": "معاينة تقييمات Archway. لا توجد تقييمات لهذا المنتج حتى الآن. ستظهر التقييمات هنا في متجرك المباشر.",
+    "star_rating": "معاينة تقييم النجوم من Archway. سيظهر في متجرك المباشر بمجرد أن تتوفر تقييمات لهذا المنتج.",
+    "reviews_carousel": "معاينة شريط تقييمات Archway المتحرك. سيظهر في متجرك المباشر بعد ضبط المفتاح العام ووجود تقييمات.",
+    "ugc_gallery": "معاينة معرض صور Archway. سيظهر في متجرك المباشر بعد ضبط المفتاح العام ووجود تقييمات تتضمن صورًا.",
+    "all_reviews": "معاينة جميع تقييمات Archway. ستظهر في متجرك المباشر بعد ضبط المفتاح العام.",
+    "floating_tab": "معاينة علامة تبويب التقييمات العائمة من Archway. ستثبت علامة التبويب على حافة الصفحة في متجرك المباشر بعد ضبط المفتاح العام."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} من {{ scale }} نجوم",
+    "no_reviews": "لا توجد تقييمات بعد"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "التقييمات",
+      "questions": "الأسئلة والأجوبة",
+      "write_review": "اكتب تقييمًا",
+      "ask_question": "اطرح سؤالًا",
+      "verified_buyer": "مشترٍ موثّق",
+      "helpful": "هل كان مفيدًا؟",
+      "report": "إبلاغ",
+      "show_original": "عرض النص الأصلي",
+      "translate": "عرض الترجمة",
+      "ai_topics": "موضوعات مقترحة بالذكاء الاصطناعي:",
+      "ai_summary": "ملخص التقييمات بالذكاء الاصطناعي",
+      "show_more": "عرض المزيد من التقييمات",
+      "search_placeholder": "البحث في التقييمات",
+      "with_media": "مع صور وفيديو",
+      "verified_only": "مشترون موثّقون",
+      "free_product": "تقييم مقابل حافز",
+      "store_response": "رد المتجر",
+      "no_reviews": "لا توجد تقييمات بعد"
+    }
+  }
+}

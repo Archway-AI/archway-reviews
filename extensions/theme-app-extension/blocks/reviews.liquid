@@ -1,35 +1,185 @@
 {% comment %}
   Archway Reviews — Product Reviews List + Rich Snippets JSON-LD App Block
-  Renders first page SSR from app-owned $app metafield JSON. Every user-written field passes
-  through `| escape` in HTML and `| json` in JSON-LD (DESIGN-reviews.md §3.1, §3.4).
+  Renders the first page SSR from the app-owned $app metafield JSON. Every user-written field passes
+  through `| escape` in HTML and `| json` (plus the `<` / `>` guard) in JSON-LD (DESIGN-reviews.md §3.1, §3.4).
+  Older payloads carry only reviews, summary and nextCursor. A missing `config` means every toggle is on.
+  The insider label and the "Incentivized review" label are FTC 16 CFR 465 disclosures. No toggle hides them.
+  `payload.config.theme` is the merchant's Studio theme. Its values are validated hex colors,
+  enums and integers. They are still escaped, and a CSS var is written only when its name is one
+  of the exact `--ar-*` names widgetThemeCssVars emits (allowed_vars below) and its value holds
+  none of `;`, `(`, `)`, `{`, `}`. The stylesheet that reads the vars is in reviews-core.liquid.
+  Every checkbox here defaults on, so each is read with `!= false`: an unsaved (nil) setting stays on.
+  The custom element attributes are the strings "true" and "false", never an empty string, because
+  the element reads an empty attribute as true.
+  In the Theme Editor (request.design_mode) the block always renders, with a labelled note when the
+  product has no reviews. `block.shopify_attributes` sits on the outer <archway-reviews> host.
+  Progressive enhancement: the server-rendered section and its JSON-LD sit inside <archway-reviews>. Until
+  the app embed loads archway-reviews.js, the shopper sees this HTML. After it loads, the element replaces
+  it with the interactive widget and keeps the JSON-LD. The element reads the public key and API origin
+  from the app embed's #archway-reviews-config script. We never set `jsonld` here: the SSR prints it.
+  An empty product stays visible while the write-a-review form is on, so the first review can be written.
 {% endcomment %}
-{% assign payload = product.metafields['$app:archway_reviews'].widget_data.value %}
-{% if payload %}
-  <section class="archway-reviews-section" data-product-id="{{ product.id | escape }}">
-    {% if payload.aiSummary %}
+{%- assign payload = product.metafields['$app:archway_reviews'].widget_data.value -%}
+
+{%- assign show_verified = true -%}
+{%- assign show_photos = true -%}
+{%- assign show_product_jsonld = true -%}
+{%- if payload.config.showVerifiedBadge == false -%}{%- assign show_verified = false -%}{%- endif -%}
+{%- if payload.config.showPhotos == false -%}{%- assign show_photos = false -%}{%- endif -%}
+{%- if payload.config.richSnippetsProductJsonLd == false -%}{%- assign show_product_jsonld = false -%}{%- endif -%}
+
+{% assign theme = payload.config.theme %}
+{% assign layout = 'list' %}
+{% if theme.layout == 'grid' or theme.layout == 'cards' %}{% assign layout = theme.layout %}{% endif %}
+{% assign star_style = 'stars' %}
+{% if theme.starStyle == 'rounded' or theme.starStyle == 'trustpilot' %}{% assign star_style = theme.starStyle %}{% endif %}
+{% assign color_scheme = 'light' %}
+{% if theme.colorScheme == 'dark' or theme.colorScheme == 'auto' %}{% assign color_scheme = theme.colorScheme %}{% endif %}
+{%- assign allowed_vars = '--ar-accent,--ar-star,--ar-radius,--ar-font,--ar-bg,--ar-fg,--ar-muted,--ar-border' | split: ',' -%}
+{% capture theme_style %}
+  {%- for pair in theme.cssVars -%}
+    {%- assign var_value = pair[1] | append: '' -%}
+    {%- if allowed_vars contains pair[0] -%}
+      {%- unless var_value contains ';' or var_value contains '(' or var_value contains ')' or var_value contains '{' or var_value contains '}' -%}
+        {{- pair[0] | escape }}: {{ var_value | escape }};
+      {%- endunless -%}
+    {%- endif -%}
+  {%- endfor -%}
+{% endcapture %}
+
+{%- assign review_count = payload.summary.count | default: 0 | plus: 0 -%}
+{%- assign summary_average = payload.summary.average | default: 0 | plus: 0 -%}
+{%- assign has_reviews = false -%}
+{%- if review_count > 0 or payload.reviews.size > 0 -%}{%- assign has_reviews = true -%}{%- endif -%}
+{%- assign published_questions = payload.qa | where: 'state', 'published' -%}
+{%- assign has_content = has_reviews -%}
+{%- if block.settings.show_qa != false and published_questions != blank -%}{%- assign has_content = true -%}{%- endif -%}
+{%- assign write_review_on = false -%}
+{%- if block.settings.show_write_review != false -%}{%- assign write_review_on = true -%}{%- endif -%}
+{%- assign render_block = true -%}
+{%- if has_content == false and block.settings.hide_when_empty != false and request.design_mode != true and write_review_on == false -%}{%- assign render_block = false -%}{%- endif -%}
+
+{%- comment -%}Attribute values for the element: "true" or "false", computed so an unsaved setting is "true".{%- endcomment -%}
+{%- assign attr_histogram = 'true' -%}{%- unless block.settings.show_histogram != false -%}{%- assign attr_histogram = 'false' -%}{%- endunless -%}
+{%- assign attr_ai_summary = 'true' -%}{%- unless block.settings.show_ai_summary != false -%}{%- assign attr_ai_summary = 'false' -%}{%- endunless -%}
+{%- assign attr_attributes = 'true' -%}{%- unless block.settings.show_attributes != false -%}{%- assign attr_attributes = 'false' -%}{%- endunless -%}
+{%- assign attr_qa = 'true' -%}{%- unless block.settings.show_qa != false -%}{%- assign attr_qa = 'false' -%}{%- endunless -%}
+{%- assign attr_media_strip = 'true' -%}{%- unless block.settings.show_media_strip != false -%}{%- assign attr_media_strip = 'false' -%}{%- endunless -%}
+{%- assign attr_write_review = 'true' -%}{%- unless block.settings.show_write_review != false -%}{%- assign attr_write_review = 'false' -%}{%- endunless -%}
+{%- assign attr_group = 'true' -%}{%- unless block.settings.show_group != false -%}{%- assign attr_group = 'false' -%}{%- endunless -%}
+
+{%- if render_block -%}
+  {%- assign default_heading = 'reviews.heading' | t -%}
+  {%- assign heading = block.settings.heading | default: default_heading -%}
+  {%- assign design_note = 'design_mode.reviews' | t -%}
+  {%- comment -%}The section speaks the storefront locale. Arabic and Hebrew lay out right-to-left.{%- endcomment -%}
+  {%- assign ui_primary = request.locale.iso_code | split: "-" | first | downcase -%}
+  {%- capture ui_attrs -%}lang="{{ request.locale.iso_code | escape }}"{% if ui_primary == 'ar' or ui_primary == 'he' %} dir="rtl"{% endif -%}{%- endcapture -%}
+
+  <archway-reviews
+    product-id="{{ product.id | escape }}"
+    product-name="{{ product.title | escape }}"
+    product-url="{{ product.url | escape }}"
+    theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
+    star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+    locale="{{ request.locale.iso_code | escape }}"
+    show-histogram="{{ attr_histogram | escape }}"
+    show-ai-summary="{{ attr_ai_summary | escape }}"
+    show-attributes="{{ attr_attributes | escape }}"
+    show-qa="{{ attr_qa | escape }}"
+    show-media-strip="{{ attr_media_strip | escape }}"
+    show-write-review="{{ attr_write_review | escape }}"
+    show-group="{{ attr_group | escape }}"
+    page-size="{{ block.settings.page_size | default: 10 | escape }}"
+    {{ block.shopify_attributes }}
+  >
+  <section
+    class="archway-reviews-section"
+    id="archway-reviews"
+    data-product-id="{{ product.id | escape }}"
+    data-layout="{{ layout | escape }}"
+    data-star-style="{{ star_style | escape }}"
+    data-color-scheme="{{ color_scheme | escape }}"
+    {{ ui_attrs }}
+    style="{{ theme_style | strip }}{% if block.settings.star_color != blank and block.settings.star_color.alpha != 0 %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank and block.settings.accent_color.alpha != 0 %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
+  >
+    <h2 class="archway-reviews-heading">{{ heading | escape }}</h2>
+
+    {% if review_count > 0 %}
+      <div class="archway-reviews-summary">
+        {% if summary_average >= 1 %}
+          {%- assign average_stars = summary_average | round | at_least: 1 | at_most: 5 -%}
+          <span class="archway-review-stars" aria-label="{{ 'reviews.stars_label' | t: rating: average_stars }}">
+            {%- for i in (1..5) -%}
+              {%- if i <= average_stars -%}★{%- else -%}☆{%- endif -%}
+            {%- endfor -%}
+          </span>
+          <strong class="archway-reviews-average tabular-nums">{{ summary_average | round: 1 }}</strong>
+        {% endif %}
+        <span class="archway-reviews-count tabular-nums">{{ 'reviews.count' | t: count: review_count }}</span>
+      </div>
+    {% endif %}
+
+    {% if block.settings.show_histogram != false and theme.showHistogram != false and review_count > 0 %}
+      {%- assign histogram = payload.summary.histogram -%}
+      {%- assign hist_total = 0 -%}
+      {%- for star in (1..5) -%}
+        {%- assign hist_key = star | append: '' -%}
+        {%- assign hist_n = histogram[hist_key] | default: 0 | plus: 0 | at_least: 0 -%}
+        {%- assign hist_total = hist_total | plus: hist_n -%}
+      {%- endfor -%}
+      {%- if hist_total > 0 -%}
+      <ul class="archway-reviews-histogram tabular-nums" aria-label="{{ 'reviews.histogram.heading' | t }}">
+        {%- for star in (1..5) reversed -%}
+          {%- assign hist_key = star | append: '' -%}
+          {%- assign hist_n = histogram[hist_key] | default: 0 | plus: 0 | at_least: 0 -%}
+          {%- assign hist_pct = 0 -%}
+          {%- if hist_total > 0 -%}
+            {%- assign hist_pct = hist_n | times: 100.0 | divided_by: hist_total | round | at_most: 100 -%}
+          {%- endif -%}
+          <li class="archway-reviews-histogram-row">
+            <span class="archway-reviews-histogram-label">
+              <span aria-hidden="true">{{ star }}★</span>
+              <span class="archway-reviews-sr-only">{{ 'reviews.histogram.stars' | t: count: star }}</span>
+            </span>
+            <span class="archway-reviews-histogram-bar" aria-hidden="true">
+              <span class="archway-reviews-histogram-fill" style="width: {{ hist_pct }}%"></span>
+            </span>
+            <span class="archway-reviews-histogram-count">{{ hist_n }}</span>
+          </li>
+        {%- endfor -%}
+      </ul>
+      {%- endif -%}
+    {% endif %}
+
+    {% if block.settings.show_ai_summary != false and theme.showAiSummary != false and payload.aiSummary %}
       <section class="archway-ai-summary">
-        <h3>AI review summary</h3>
-        <p class="tabular-nums">{{ payload.aiSummary.sourceReviewCount | escape }} reviews · {{ payload.aiSummary.minRatingSeen | escape }}–{{ payload.aiSummary.maxRatingSeen | escape }}★</p>
+        <h3>{{ 'reviews.ai_summary.heading' | t }}</h3>
+        {%- assign ai_count = payload.aiSummary.sourceReviewCount | plus: 0 -%}
+        {%- assign ai_low = payload.aiSummary.minRatingSeen | plus: 0 -%}
+        {%- assign ai_high = payload.aiSummary.maxRatingSeen | plus: 0 -%}
+        <p class="tabular-nums">{{ 'reviews.ai_summary.basis' | t: count: ai_count, low: ai_low, high: ai_high }}</p>
         <p>{{ payload.aiSummary.summaryText | escape }}</p>
-        <h4>Positive themes</h4>
-        {% for theme in payload.aiSummary.positiveThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
-        {% else %}—{% endfor %}
-        <h4>Critical themes</h4>
-        {% for theme in payload.aiSummary.criticalThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
-        {% else %}—{% endfor %}
+        <h4>{{ 'reviews.ai_summary.positive_themes' | t }}</h4>
+        {% for summary_theme in payload.aiSummary.positiveThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
+        {% else %}{{ 'reviews.ai_summary.none' | t }}{% endfor %}
+        <h4>{{ 'reviews.ai_summary.critical_themes' | t }}</h4>
+        {% for summary_theme in payload.aiSummary.criticalThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
+        {% else %}{{ 'reviews.ai_summary.none' | t }}{% endfor %}
       </section>
     {% endif %}
 
-    {% if payload.attributes != blank %}
+    {% if block.settings.show_attributes != false and theme.showAttributes != false and payload.attributes != blank %}
       <section class="archway-attributes tabular-nums">
-        <h3>Buyer attributes</h3>
+        <h3>{{ 'reviews.attributes.heading' | t }}</h3>
         {% for attribute in payload.attributes %}
           <h4>{{ attribute.label | escape }} ({{ attribute.totalResponses | escape }})</h4>
           {% if attribute.averageScale >= 1 and attribute.averageScale <= 5 %}
             <meter min="1" max="5" value="{{ attribute.averageScale | escape }}" aria-label="{{ attribute.label | escape }}"></meter>
-            {{ attribute.averageScale | round: 1 | escape }} / 5
+            {%- assign scale_average = attribute.averageScale | round: 1 -%}
+            {{ 'reviews.attributes.average' | t: average: scale_average }}
           {% endif %}
           <ul>
             {% for entry in attribute.valueCounts %}
@@ -40,81 +190,80 @@
       </section>
     {% endif %}
 
+    {% render 'archway-review-media-strip', payload: payload, show_photos: show_photos, theme: theme %}
+
+    {% if has_reviews == false %}
+      {%- if request.design_mode -%}
+        <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
+      {%- endif -%}
+      <p class="archway-reviews-empty">{{ 'reviews.empty' | t }}</p>
+    {% endif %}
+
     {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
+    <div class="archway-review-list">
     {% for rev in payload.reviews %}
+      {%- assign rating_int = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
+      {%- if rev.isTranslated -%}
+        {%- comment -%}Machine-translated review: title and body hold the translation (FTC 16 CFR 465 disclosure below).{%- endcomment -%}
+        {%- assign tl_to = rev.translatedTo | default: request.locale.iso_code -%}
+        {%- assign tl_to_primary = tl_to | split: "-" | first | downcase -%}
+        {%- assign tl_from_primary = rev.translatedFrom | split: "-" | first | downcase -%}
+        {%- assign tl_from_locale = shop.published_locales | where: 'iso_code', rev.translatedFrom | first -%}
+        {%- if tl_from_locale.name != blank -%}
+          {%- assign tl_from_name = tl_from_locale.name -%}
+        {%- else -%}
+          {%- assign tl_from_name = rev.translatedFrom | slice: 0, 8 | url_encode | upcase -%}
+        {%- endif -%}
+      {%- endif -%}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
-          <span class="archway-review-rating" aria-label="{{ rev.rating | escape }} out of 5 stars">{{ rev.rating | escape }} / 5</span>
-          <strong>{{ rev.authorName | default: 'Anonymous' | escape }}</strong>
-          {% if rev.verifiedBuyer %}<span class="archway-verified">Verified Buyer</span>{% endif %}
+          <span class="archway-review-rating archway-review-stars archway-stars" role="img" aria-label="{{ 'reviews.stars_label' | t: rating: rating_int }}">
+            {%- for i in (1..5) -%}
+              <span class="archway-star{% if i <= rating_int %} is-filled{% endif %}" aria-hidden="true">{% if i <= rating_int or star_style != 'stars' %}★{% else %}☆{% endif %}</span>
+            {%- endfor -%}
+          </span>
+          <strong>{% if rev.authorName != blank %}{{ rev.authorName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
+          {% if rev.verifiedBuyer and show_verified %}<span class="archway-verified">{{ 'reviews.verified_buyer' | t }}</span>{% endif %}
           {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
-          {% if rev.incentiveDisclosed %}<span class="archway-incentive">Incentivized review</span>{% endif %}
+          {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% else %}{% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}{% endif %}
+          {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
-        {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
-        <p>{{ rev.body | escape }}</p>
-        {% for media in rev.media %}
-          {% assign media_src = '' %}
-          {% assign playback = '' %}
-          {% assign poster = '' %}
-          {% for field in media_fields %}
-            {% assign candidate = media[field] %}
-            {% if candidate == blank %}{% continue %}{% endif %}
-            {% assign encoded = candidate | url_encode %}
-            {% if encoded contains '%5C' or encoded contains '%09' or encoded contains '%0A' or encoded contains '%0D' %}
-              {% continue %}
-            {% endif %}
-            {% assign scheme = candidate | slice: 0, 8 | downcase %}
-            {% assign first = candidate | slice: 0 %}
-            {% assign prefix = candidate | slice: 0, 2 %}
-            {% if scheme == 'https://' or first == '/' and prefix != '//' %}
-              {% if field == 'posterUrl' %}
-                {% assign poster = candidate %}
-              {% elsif field == 'playbackUrl' %}
-                {% assign playback = candidate %}
-              {% else %}
-                {% assign media_src = candidate %}
-              {% endif %}
-            {% endif %}
-          {% endfor %}
-          {% if media.kind == 'video' %}
-            <span class="archway-badge-video">Video</span>
-            {% if playback != blank or media_src != blank %}
-              <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
-                {% if playback != blank %}
-                  <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
-                {% endif %}
-                {% if media_src != blank and media_src != playback %}
-                  <source src="{{ media_src | escape }}">
-                {% endif %}
-              </video>
-            {% endif %}
-          {% elsif media.kind == 'image' and media_src != blank %}
-            {% assign img_width = media.width | default: 640 | at_least: 1 %}
-            {% assign img_height = media.height | default: 480 | at_least: 1 %}
-            <img loading="lazy" src="{{ media_src | escape }}" width="{{ img_width | escape }}" height="{{ img_height | escape }}" alt="Customer review photo">
+        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
+        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.body | escape }}</p>
+        {% if rev.isTranslated %}
+          <p class="archway-review-translation" data-translated-from="{{ rev.translatedFrom | escape }}">{{ 'reviews.translation.translated_from' | t: language: tl_from_name }} · {{ 'reviews.translation.machine_translated' | t }}</p>
+          {% if rev.originalBody != blank %}
+            <details class="archway-review-original">
+              <summary>{{ 'reviews.translation.view_original' | t }}</summary>
+              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}>
+                {% if rev.originalTitle != blank %}<h3>{{ rev.originalTitle | escape }}</h3>{% endif %}
+                <p>{{ rev.originalBody | escape }}</p>
+              </div>
+            </details>
           {% endif %}
-        {% endfor %}
+        {% endif %}
+        {% render 'archway-review-media', rev: rev, media_fields: media_fields, show_photos: show_photos %}
         {% for rep in rev.replies %}
           <div class="archway-reply"><p>{{ rep.body | escape }}</p></div>
         {% endfor %}
       </article>
     {% endfor %}
+    </div>
 
-    {% assign published_questions = payload.qa | where: 'state', 'published' %}
-    {% if published_questions != blank %}
+    {% if block.settings.show_qa != false and theme.showQa != false and published_questions != blank %}
       <section class="archway-qa">
-        <h3>Questions and answers</h3>
+        <h3>{{ 'reviews.qa.heading' | t }}</h3>
         {% for question in published_questions %}
           <article id="question-{{ question.id | escape }}">
             <h4>{{ question.body | escape }}</h4>
-            <p>{{ question.authorDisplayName | default: 'Anonymous' | escape }}</p>
+            <p>{% if question.authorDisplayName != blank %}{{ question.authorDisplayName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</p>
             {% for answer in question.answers %}
               <div class="archway-answer">
-                <strong>{{ answer.authorDisplayName | default: 'Anonymous' | escape }}</strong>
+                <strong>{% if answer.authorDisplayName != blank %}{{ answer.authorDisplayName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
                 {% if answer.authorKind == 'merchant' %}
-                  <span class="archway-badge">Merchant</span>
-                {% elsif answer.authorKind == 'verified_buyer' %}
-                  <span class="archway-badge">Verified Buyer</span>
+                  <span class="archway-badge">{{ 'reviews.qa.merchant' | t }}</span>
+                {% elsif answer.authorKind == 'verified_buyer' and show_verified %}
+                  <span class="archway-badge">{{ 'reviews.verified_buyer' | t }}</span>
                 {% endif %}
                 <p>{{ answer.body | escape }}</p>
               </div>
@@ -123,32 +272,122 @@
         {% endfor %}
       </section>
     {% endif %}
+
+    {% if theme.floatingTabEnabled %}
+      {% assign tab_side = 'right' %}
+      {% if theme.floatingTabPosition == 'left' %}{% assign tab_side = 'left' %}{% endif %}
+      <a class="archway-reviews-tab" data-position="{{ tab_side | escape }}" href="#archway-reviews">Reviews</a>
+    {% endif %}
   </section>
 
-  {% if payload.summary.count > 0 %}
-    {% capture json_lt %}\u003c{% endcapture %}
-    <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "Product",
-        "name": {{ product.title | json | replace: '<', json_lt }},
-        "url": {{ shop.url | append: product.url | json | replace: '<', json_lt }},
-        "aggregateRating": {
-          "@type": "AggregateRating",
-          "ratingValue": {{ payload.summary.average | json | replace: '<', json_lt }},
-          "ratingCount": {{ payload.summary.count | json | replace: '<', json_lt }},
-          "bestRating": 5,
-          "worstRating": 1
-        }
-      }
-    </script>
-  {% endif %}
-{% endif %}
+  {%- render 'archway-review-jsonld', payload: payload, review_count: review_count, summary_average: summary_average, show_product_jsonld: show_product_jsonld, published_questions: published_questions, show_qa: block.settings.show_qa, product: product -%}
+  </archway-reviews>
+{%- endif -%}
 
 {% schema %}
 {
-  "name": "Archway Product Reviews",
+  "name": "t:names.reviews",
   "target": "section",
-  "settings": []
+  "settings": [
+    {
+      "type": "text",
+      "id": "heading",
+      "label": "t:settings.heading.label",
+      "info": "t:settings.heading.info"
+    },
+    {
+      "type": "color",
+      "id": "star_color",
+      "label": "t:settings.star_color.label",
+      "default": "#f5a623"
+    },
+    {
+      "type": "color",
+      "id": "accent_color",
+      "label": "t:settings.accent_color.label",
+      "info": "t:settings.accent_color.info",
+      "default": "#2c6ecb"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_histogram",
+      "label": "t:settings.show_histogram.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_ai_summary",
+      "label": "t:settings.show_ai_summary.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_attributes",
+      "label": "t:settings.show_attributes.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_qa",
+      "label": "t:settings.show_qa.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_media_strip",
+      "label": "t:settings.show_media_strip.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_write_review",
+      "label": "t:settings.show_write_review.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_group",
+      "label": "t:settings.show_group.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "hide_when_empty",
+      "label": "t:settings.hide_when_empty.label",
+      "info": "t:settings.hide_when_empty.info",
+      "default": true
+    },
+    {
+      "type": "range",
+      "id": "page_size",
+      "label": "t:settings.page_size.label",
+      "min": 3,
+      "max": 30,
+      "step": 1,
+      "default": 10
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
+    }
+  ]
 }
 {% endschema %}

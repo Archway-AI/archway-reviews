@@ -12,6 +12,7 @@ const TARGET_WIRE = {
   partnerAccountId: null,
   authHeaderName: "authorization",
   hasCredential: false,
+  sftp: null,
   enabled: true,
   createdAt: "2026-06-15T12:00:00.000Z",
   updatedAt: "2026-06-15T12:00:00.000Z",

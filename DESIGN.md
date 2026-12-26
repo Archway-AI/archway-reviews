@@ -15,6 +15,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - On `/reviews`, the page defaults to the `Decided` tab when the moderation queue is empty and published reviews exist, with locale-formatted counts on tabs, navigation badges, and KPIs.
 - On Overview, stores with published reviews or shadow mode collapse the `Finish setup` card into a single-line active summary strip with an expandable `View setup` toggle.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
+- Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
+- Requests has an Email template tab. It edits the request email, previews it in a sandboxed frame at desktop and mobile widths, and sends a test email.
+- Collect has a QR codes section that previews and downloads printable SVG codes for the store or a product.
 
 ## Where it is in the code
 

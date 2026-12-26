@@ -1,12 +1,16 @@
 import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import type { AiProviders } from "./ai-providers.ts";
 import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { CouponProvider } from "./incentives.ts";
+import type { PinnedHttpsTransport } from "./pinned-https.ts";
 import type { RatingSyncServiceDeps } from "./rating-sync.ts";
+import type { SftpTransportAdapter } from "./sftp-transport.ts";
 import type { SyndicationHttpTransport } from "./retail-syndication-delivery.ts";
-import type { WebhookTransport } from "./webhooks-and-billing.ts";
+import type { BillingProvider, WebhookTransport } from "./webhooks-and-billing.ts";
 
 const DEFAULT_SHADOW_SINK_TIMEOUT_MS = 10_000;
 const MAX_SHADOW_RESPONSE_BYTES = 256 * 1024;
@@ -191,6 +195,32 @@ export function createShadowCouponProvider(options: ShadowSinkOptions = {}): Cou
   };
 }
 
+/**
+ * Shadow-fenced BillingProvider. Records the plan checkout and creates no host charge. The
+ * merchant is sent straight back to `returnUrl`, and no approval ever arrives, so the plan stays.
+ */
+export function createShadowBillingProvider(options: ShadowSinkOptions = {}): BillingProvider {
+  return {
+    async createSubscription(request) {
+      const externalSubscriptionId = `shdw_subscription_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      await recordShadowAction({
+        ...options,
+        action: "billing_subscription_create",
+        payload: {
+          tenantId: request.tenantId,
+          planTier: request.planTier,
+          billingInterval: request.billingInterval,
+          priceUsd: request.priceUsd,
+          test: request.test,
+          trialDays: request.trialDays,
+          externalSubscriptionId,
+        },
+      });
+      return { confirmationUrl: request.returnUrl, externalSubscriptionId };
+    },
+  };
+}
+
 /** Shadow-fenced RatingSync callbacks intercepting all Shopify metafields, Shop App sync, CDN purge, and revalidation. */
 export function createShadowRatingSyncCallbacks(
   options: ShadowSinkOptions = {},
@@ -273,6 +303,70 @@ export function createShadowWebhookTransport(options: ShadowSinkOptions = {}): W
       },
     });
     return { status: 200 };
+  };
+}
+
+/**
+ * Shadow-fenced transport for ecosystem integrations (Klaviyo, helpdesks, loyalty). Records only
+ * where the call would go and how big it is: never a header, the body or a credential.
+ */
+export function createShadowIntegrationTransport(
+  options: ShadowSinkOptions = {},
+): PinnedHttpsTransport {
+  return async (request) => {
+    const method = request.method ?? "POST";
+    await recordShadowAction({
+      ...options,
+      action: "ecosystem_integration",
+      payload: {
+        // Origin and path only: a merchant endpoint may carry a token in its query string.
+        intendedUrl: `${request.url.origin}${request.url.pathname}`,
+        method,
+        bodyBytes: method === "POST" ? Buffer.byteLength(request.body, "utf8") : 0,
+      },
+    });
+    return { status: 200 };
+  };
+}
+
+/**
+ * Shadow-fenced AI providers. A call records which task would have gone to the model, with sizes
+ * only (never review text), then fails as `ai_unavailable` with reason `shadow_mode`. No request
+ * reaches Anthropic or OpenAI and nothing is cached or saved.
+ */
+export function createShadowAiProviders(options: ShadowSinkOptions = {}): AiProviders {
+  async function fenced(task: string, payload: Record<string, unknown>): Promise<never> {
+    await recordShadowAction({
+      ...options,
+      action: "ai_provider_call",
+      payload: { task, ...payload },
+    });
+    throw new ReviewError("ai_unavailable", { reason: "shadow_mode" });
+  }
+  return {
+    summarizeProvider: (reviews) => fenced("summarize", { reviewCount: reviews.length }),
+    draftProvider: (review) => fenced("draft_reply", { bodyChars: review.body?.length ?? 0 }),
+    translateProvider: (input) =>
+      fenced("translate", { targetLang: input.targetLang, bodyChars: input.body.length }),
+  };
+}
+
+/** Records an SFTP upload's destination and the payload's size and digest. Never the key or body. */
+export function createShadowSftpTransport(options: ShadowSinkOptions = {}): SftpTransportAdapter {
+  return async (request) => {
+    await recordShadowAction({
+      ...options,
+      action: "retail_syndication_sftp",
+      payload: {
+        hostAlias: request.hostAlias,
+        port: request.port,
+        username: request.username,
+        remoteDir: request.remoteDir,
+        fileName: request.fileName,
+        bodyBytes: Buffer.byteLength(request.body, "utf8"),
+        bodySha256: createHash("sha256").update(request.body, "utf8").digest("hex"),
+      },
+    });
   };
 }
 

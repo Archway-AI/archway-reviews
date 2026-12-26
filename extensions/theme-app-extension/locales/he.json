@@ -1,0 +1,87 @@
+{
+  "reviews": {
+    "heading": "ביקורות לקוחות",
+    "count": {
+      "one": "ביקורת אחת",
+      "two": "{{ count }} ביקורות",
+      "many": "{{ count }} ביקורות",
+      "other": "{{ count }} ביקורות"
+    },
+    "average": "{{ average }} מתוך 5",
+    "empty": "אין ביקורות עדיין.",
+    "stars_label": "{{ rating }} מתוך 5 כוכבים",
+    "anonymous": "אנונימי",
+    "verified_buyer": "קונה מאומת",
+    "incentivized": "ביקורת בתמורה להטבה",
+    "video": "וידאו",
+    "photo_alt": "תמונה מביקורת של לקוח",
+    "histogram": {
+      "heading": "התפלגות הדירוגים",
+      "stars": {
+        "one": "כוכב אחד",
+        "two": "שני כוכבים",
+        "many": "{{ count }} כוכבים",
+        "other": "{{ count }} כוכבים"
+      }
+    },
+    "ai_summary": {
+      "heading": "סיכום ביקורות באמצעות בינה מלאכותית",
+      "basis": {
+        "one": "ביקורת אחת · {{ low }}–{{ high }}★",
+        "two": "{{ count }} ביקורות · {{ low }}–{{ high }}★",
+        "many": "{{ count }} ביקורות · {{ low }}–{{ high }}★",
+        "other": "{{ count }} ביקורות · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "נושאים חיוביים",
+      "critical_themes": "נושאים ביקורתיים",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "מאפייני קונים",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "שאלות ותשובות",
+      "merchant": "מוכר"
+    },
+    "translation": {
+      "translated_from": "תורגם מ־{{ language }}",
+      "view_original": "הצגת המקור",
+      "machine_translated": "תרגום מכונה באמצעות בינה מלאכותית"
+    }
+  },
+  "design_mode": {
+    "reviews": "תצוגה מקדימה של ביקורות Archway. עדיין אין ביקורות על המוצר הזה. הביקורות יוצגו כאן בחנות החיה שלך.",
+    "star_rating": "תצוגה מקדימה של דירוג הכוכבים של Archway. הוא יוצג בחנות החיה שלך ברגע שיהיו ביקורות על המוצר הזה.",
+    "reviews_carousel": "תצוגה מקדימה של קרוסלת הביקורות של Archway. היא תוצג בחנות החיה שלך לאחר הגדרת המפתח הציבורי וכשיהיו ביקורות.",
+    "ugc_gallery": "תצוגה מקדימה של גלריית התמונות של Archway. היא תוצג בחנות החיה שלך לאחר הגדרת המפתח הציבורי וכשיהיו ביקורות עם תמונות.",
+    "all_reviews": "תצוגה מקדימה של כל הביקורות של Archway. היא תוצג בחנות החיה שלך לאחר הגדרת המפתח הציבורי.",
+    "floating_tab": "תצוגה מקדימה של לשונית הביקורות הצפה של Archway. הלשונית תיצמד לקצה העמוד בחנות החיה שלך לאחר הגדרת המפתח הציבורי."
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} מתוך {{ scale }} כוכבים",
+    "no_reviews": "אין ביקורות עדיין"
+  },
+  "archway_reviews": {
+    "widget": {
+      "reviews": "ביקורות",
+      "questions": "שאלות ותשובות",
+      "write_review": "כתיבת ביקורת",
+      "ask_question": "שאילת שאלה",
+      "verified_buyer": "קונה מאומת",
+      "helpful": "מועיל?",
+      "report": "דיווח",
+      "show_original": "הצגת המקור",
+      "translate": "הצגת התרגום",
+      "ai_topics": "נושאים שהוצעו על ידי בינה מלאכותית:",
+      "ai_summary": "סיכום ביקורות באמצעות בינה מלאכותית",
+      "show_more": "הצגת ביקורות נוספות",
+      "search_placeholder": "חיפוש בביקורות",
+      "with_media": "עם תמונות וסרטונים",
+      "verified_only": "קונים מאומתים",
+      "free_product": "ביקורת בתמורה להטבה",
+      "store_response": "תגובת החנות",
+      "no_reviews": "אין ביקורות עדיין"
+    }
+  }
+}

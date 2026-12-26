@@ -1,3 +1,4 @@
+import { normalizeLanguageTag } from "./locales.ts";
 import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
@@ -42,6 +43,24 @@ export interface NormalizedImportRow {
   readonly vendorVerifiedClaim: boolean;
   /** The host's order id, in the form `customers/redact` names it, so the review can be erased by order. */
   readonly orderId?: string | null;
+  /** ISO 639-1 language from the export, when it has one. The importer detects it otherwise. */
+  readonly language?: string | null;
+}
+
+/** Export columns that carry a review's language or locale, checked in this order. */
+const LANGUAGE_COLUMNS = ["language", "review_language", "locale", "lang", "language_code"];
+
+/** Adds the record's language column, normalized, to a row. Any vendor export may carry one. */
+export function withRecordLanguage(
+  row: NormalizedImportRow | null,
+  record: Readonly<Record<string, string>>,
+): NormalizedImportRow | null {
+  if (!row || row.language) return row;
+  for (const column of LANGUAGE_COLUMNS) {
+    const language = normalizeLanguageTag(record[column]);
+    if (language) return { ...row, language };
+  }
+  return row;
 }
 
 /**
@@ -803,7 +822,8 @@ export function parsePowerReviewsXml(xmlText: string): NormalizedImportRow[] {
       },
       false,
     );
-    if (row) rows.push(row);
+    const language = normalizeLanguageTag(xmlChildText(review, "locale", "language"));
+    if (row) rows.push(language ? { ...row, language } : row);
   }
   return rows;
 }

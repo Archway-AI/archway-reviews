@@ -22,9 +22,10 @@ import {
 } from "../domain/video-processing.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { enqueue } from "../store/outbox.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import { readBoundedJson } from "./bounded-response.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { recordShadowAction, type ShadowSinkOptions } from "./shadow-fence.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 interface VideoUpload {
@@ -52,6 +53,50 @@ export interface VideoProcessorAdapter {
   cancelOrDeleteUpload?(externalUploadId: string): Promise<void>;
   /** A provider's HTTP 404 counts as success. */
   deleteAsset(externalAssetId: string): Promise<void>;
+}
+
+/**
+ * Shadow-fenced video adapter for the configured provider. Records sizes only, never the video
+ * bytes, and returns a synthetic asset ID. No provider webhook follows, so it never turns ready.
+ */
+export function createShadowVideoAdapter(
+  provider: VideoProvider,
+  options: ShadowSinkOptions = {},
+): VideoProcessorAdapter {
+  return {
+    provider,
+    async submitUpload(input) {
+      const externalAssetId = `shdw_video_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      await recordShadowAction({
+        ...options,
+        action: "video_upload",
+        payload: {
+          tenantId: input.tenantId,
+          reviewId: input.reviewId,
+          mediaId: input.mediaId,
+          provider,
+          mimeType: input.mimeType,
+          bytes: input.bytes.byteLength,
+          externalAssetId,
+        },
+      });
+      return { externalAssetId };
+    },
+    async cancelOrDeleteUpload(externalUploadId) {
+      await recordShadowAction({
+        ...options,
+        action: "video_upload_cancel",
+        payload: { provider, externalUploadId },
+      });
+    },
+    async deleteAsset(externalAssetId) {
+      await recordShadowAction({
+        ...options,
+        action: "video_asset_delete",
+        payload: { provider, externalAssetId },
+      });
+    },
+  };
 }
 
 const PROVIDER_TIMEOUT_MS = 15_000;
@@ -549,6 +594,9 @@ export function createVideoProcessingService({
   ): Promise<void> {
     const provider = adapter.provider;
     await withTenantTransaction(pool, tenantId, async (db) => {
+      // Cleanup of a provider reference runs for a shop that ended too. The tenant row comes
+      // first, like shop/redact, so this cannot deadlock against it.
+      await lockTenantState(db, tenantId);
       await lockParentReview(db, tenantId, reviewId);
       const now = clock.now();
       if (refKind === "asset" && externalUploadId !== undefined) {
@@ -612,6 +660,7 @@ export function createVideoProcessingService({
         if (state.status === "waiting") continue;
         const now = clock.now();
         const orphan = await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockTenantState(db, tenantId);
           const review = await lockParentReview(db, tenantId, row.reviewId);
           if (state.status !== "asset_created") {
             const { rowCount } = await db.query(
@@ -757,6 +806,10 @@ export function createVideoProcessingService({
       }
 
       await withTenantTransaction(pool, owner.tenantId, async (db) => {
+        // shop/redact deletes the assets: leave them alone. An uninstalled shop may reinstall, so
+        // its asset still records the provider's status, but nothing is published for it.
+        const state = await lockTenantState(db, owner.tenantId);
+        if (!state || state === "redacting") return;
         const review = await lockParentReview(db, owner.tenantId, owner.reviewId);
         if (!review || review.state === "erased") return;
         const {
@@ -792,6 +845,7 @@ export function createVideoProcessingService({
         );
 
         if (
+          state === "active" &&
           event.status === "ready" &&
           review.state === "published" &&
           updated?.mediaStatus === "published"
@@ -848,6 +902,7 @@ export function createVideoProcessingService({
       return withTenantTransaction(pool, tenantId, async (db) => {
         let deleted = 0;
         let pending = 0;
+        await lockTenantState(db, tenantId);
         if (!(await lockParentReview(db, tenantId, reviewId))) return { deleted, pending };
         for (const { row, remoteDeleted } of outcomes) {
           const now = clock.now();

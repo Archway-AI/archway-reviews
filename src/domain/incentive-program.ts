@@ -5,7 +5,19 @@ import { isRecord } from "./policy.ts";
 export const DEFAULT_INCENTIVE_DISCLOSURE_TEXT =
   "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).";
 
-export type RewardType = "percentage_off" | "fixed_amount_off" | "free_shipping";
+/** `loyalty_points` awards points through the `loyalty` connector instead of minting a coupon. */
+export type RewardType = "percentage_off" | "fixed_amount_off" | "free_shipping" | "loyalty_points";
+
+const REWARD_TYPES: ReadonlySet<unknown> = new Set<RewardType>([
+  "percentage_off",
+  "fixed_amount_off",
+  "free_shipping",
+  "loyalty_points",
+]);
+
+function isRewardType(value: unknown): value is RewardType {
+  return REWARD_TYPES.has(value);
+}
 
 export interface IncentiveProgramInput {
   readonly enabled: boolean;
@@ -77,12 +89,107 @@ function integerInRange(value: unknown, min: number, max: number): value is numb
 
 export const MAX_PERCENTAGE_OFF = 95;
 export const MAX_FIXED_AMOUNT_OFF_CENTS = 100_000;
+export const MAX_LOYALTY_POINTS = 1_000_000;
 export const INCENTIVE_PREFIX_PATTERN = /^[A-Z0-9]{2,12}$/;
 
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 
 export function isSupportedCurrencyCode(code: string): boolean {
   return currencies.has(code);
+}
+
+function money(cents: number, currencyCode: string | null): string {
+  if (currencyCode && currencies.has(currencyCode)) {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
+      cents / 100,
+    );
+  }
+  return (cents / 100).toFixed(2);
+}
+
+/** "10% off", "$10.00 off", "Free shipping" or "1,500 points". */
+export function rewardSummary(
+  rewardType: RewardType,
+  rewardValue: number,
+  currencyCode: string | null,
+): string {
+  switch (rewardType) {
+    case "percentage_off":
+      return `${rewardValue}% off`;
+    case "fixed_amount_off":
+      return `${money(rewardValue, currencyCode)} off`;
+    case "free_shipping":
+      return "Free shipping";
+    case "loyalty_points":
+      return `${new Intl.NumberFormat("en-US").format(rewardValue)} ${rewardValue === 1 ? "point" : "points"}`;
+  }
+}
+
+export interface CouponEmailInput {
+  readonly storeName: string;
+  readonly couponCode: string;
+  readonly rewardType: RewardType;
+  readonly rewardValue: number;
+  readonly currencyCode: string | null;
+  readonly minOrderCents: number | null;
+  readonly expiresAt: Date;
+}
+
+export interface CouponEmail {
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+  /** The same facts as plain values, for senders that render their own email (Klaviyo). */
+  readonly properties: Readonly<Record<string, string>>;
+}
+
+const HTML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+
+/**
+ * The thank-you email for an issued coupon. It says the reward is the same for every review,
+ * because it is: nothing about the coupon depends on the rating (16 CFR 465.4).
+ */
+export function couponEmail(input: CouponEmailInput): CouponEmail {
+  const reward = rewardSummary(input.rewardType, input.rewardValue, input.currencyCode);
+  const expires = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "long",
+    timeZone: "UTC",
+  }).format(input.expiresAt);
+  const minimum =
+    input.minOrderCents !== null && input.minOrderCents > 0
+      ? money(input.minOrderCents, input.currencyCode)
+      : null;
+  const facts = [
+    `Reward: ${reward}`,
+    ...(minimum ? [`Minimum order: ${minimum}`] : []),
+    `Expires: ${expires}`,
+  ];
+  const thanks = `Thank you for reviewing your order from ${input.storeName}.`;
+  const same = "Every reviewer gets the same thank-you, whatever their rating.";
+  return {
+    subject: `Your thank-you coupon from ${input.storeName}`,
+    text: [thanks, "", `Your coupon code: ${input.couponCode}`, ...facts, "", same].join("\n"),
+    html: [
+      `<p>${escapeHtml(thanks)}</p>`,
+      `<p>Your coupon code: <strong>${escapeHtml(input.couponCode)}</strong></p>`,
+      `<ul>${facts.map((fact) => `<li>${escapeHtml(fact)}</li>`).join("")}</ul>`,
+      `<p>${escapeHtml(same)}</p>`,
+    ].join(""),
+    properties: {
+      store_name: input.storeName,
+      coupon_code: input.couponCode,
+      reward_summary: reward,
+      ...(minimum ? { minimum_order: minimum } : {}),
+      expires_at: input.expiresAt.toISOString(),
+    },
+  };
 }
 
 export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInput {
@@ -103,12 +210,7 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     disclosureText,
   } = raw;
   if (typeof enabled !== "boolean") invalid("enabled");
-  if (
-    rewardType !== "percentage_off" &&
-    rewardType !== "fixed_amount_off" &&
-    rewardType !== "free_shipping"
-  )
-    invalid("rewardType");
+  if (!isRewardType(rewardType)) invalid("rewardType");
   if (rewardType === "fixed_amount_off") {
     if (!integerInRange(rewardValue, 1, MAX_FIXED_AMOUNT_OFF_CENTS)) invalid("rewardValue");
     if (typeof currencyCode !== "string" || !currencies.has(currencyCode)) invalid("currencyCode");
@@ -116,8 +218,12 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     if (currencyCode !== null) invalid("currencyCode");
     if (rewardType === "percentage_off") {
       if (!integerInRange(rewardValue, 1, MAX_PERCENTAGE_OFF)) invalid("rewardValue");
+    } else if (rewardType === "loyalty_points") {
+      if (!integerInRange(rewardValue, 1, MAX_LOYALTY_POINTS)) invalid("rewardValue");
     } else if (rewardValue !== 0) invalid("rewardValue");
   }
+  // A points award has no checkout, so an order minimum would be a term nobody can meet.
+  if (rewardType === "loyalty_points" && minOrderCents !== null) invalid("minOrderCents");
   if (minOrderCents !== null && !integerInRange(minOrderCents, 0, 2_147_483_647))
     invalid("minOrderCents");
   if (typeof codePrefix !== "string" || !INCENTIVE_PREFIX_PATTERN.test(codePrefix))

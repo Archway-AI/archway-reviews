@@ -18,6 +18,7 @@ import {
   type MetadataFetchGen,
   type MetadataHold,
   ReplyComposer,
+  TranslateReview,
 } from "./DrawerSections.tsx";
 import {
   type DecisionHold,
@@ -25,12 +26,18 @@ import {
   type EvidenceSubmission,
   HoldNotice,
 } from "./EvidenceDialog.tsx";
+import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES } from "./ReviewCard.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 
 const COUPON_REFUSALS = {
   program_disabled: "Incentive coupons are turned off. Turn them on under Collect first.",
   media_required: "This program only rewards reviews with a photo or video.",
   erased: "The reviewer's data was erased, so no coupon can be issued.",
+  loyalty_connector_missing:
+    "Loyalty points are set as the reward, but no loyalty connector is on. Add one under Settings, then Integrations.",
+  free_product_review:
+    "This review was written for a free product. It keeps that disclosure, so no coupon is issued.",
+  tenant_inactive: "The shop was uninstalled while the coupon was made, so it was withdrawn.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";
@@ -95,6 +102,8 @@ export function ReviewDrawer(props: {
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
   readonly onMetaWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
+  /** Focus the reply box when the drawer opens, for the feed's Reply button. */
+  readonly startInReply?: boolean;
   readonly onClose: () => void;
 }) {
   const {
@@ -104,6 +113,7 @@ export function ReviewDrawer(props: {
     listFetchGen,
     onMetaWriteStart,
     onMetaWriteEnd,
+    startInReply = false,
     onClose,
   } = props;
   return (
@@ -121,6 +131,7 @@ export function ReviewDrawer(props: {
             listFetchGen={listFetchGen}
             onMetaWriteStart={onMetaWriteStart}
             onMetaWriteEnd={onMetaWriteEnd}
+            startInReply={startInReply}
             onClose={onClose}
           />
         ) : (
@@ -140,6 +151,7 @@ export function DrawerBody(props: {
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
   readonly onMetaWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
+  readonly startInReply?: boolean;
   readonly onClose: () => void;
 }) {
   const {
@@ -149,6 +161,7 @@ export function DrawerBody(props: {
     listFetchGen,
     onMetaWriteStart,
     onMetaWriteEnd,
+    startInReply = false,
     onClose,
   } = props;
   const { client } = useStudio();
@@ -237,23 +250,14 @@ export function DrawerBody(props: {
           {visibleTitle(item.title, item.rating) ?? "Review"}
         </DialogTitle>
         <DialogDescription>
-          {item.authorDisplayName ?? "Anonymous"} ·{" "}
-          {item.productId ? productLabel(item.productId, item.productName) : "Whole store"} ·{" "}
-          {formatTime(item.submittedAt)}
+          {item.authorDisplayName ?? "Anonymous"} · {productLabel(item.productId, item.productName)}{" "}
+          · {formatTime(item.submittedAt)}
         </DialogDescription>
       </DialogHeader>
 
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <RatingStars rating={item.rating} />
-        <Badge
-          tone={item.state === "published" ? "ok" : item.state === "rejected" ? "err" : "warn"}
-        >
-          {item.state === "published"
-            ? "Published"
-            : item.state === "rejected"
-              ? "Rejected"
-              : "Unpublished"}
-        </Badge>
+        <Badge tone={REVIEW_STATE_TONES[item.state]}>{REVIEW_STATE_LABELS[item.state]}</Badge>
         {item.verifiedBuyer ? <Badge tone="ok">Verified buyer</Badge> : null}
         {item.affiliation !== "none" ? (
           <Badge tone="warn">{item.affiliation === "employee" ? "Employee" : "Affiliated"}</Badge>
@@ -273,7 +277,7 @@ export function DrawerBody(props: {
               disabled={drawerHold !== null}
               onClick={() => openDecision("unpublish")}
             >
-              Unpublish
+              Hide
             </Button>
           ) : null}
           {ELIGIBLE_STATES.change_reason.includes(item.state) ? (
@@ -325,7 +329,9 @@ export function DrawerBody(props: {
       </SectionCard>
 
       <AuditTimeline reviewId={item.id} />
-      <ReplyComposer item={item} />
+      <ReplyComposer item={item} autoFocus={startInReply} />
+      {/* The translate endpoint answers 404 for a review that is not published. */}
+      {item.state === "published" ? <TranslateReview key={item.id} item={item} /> : null}
       <AffiliationForm
         item={item}
         hold={
@@ -377,13 +383,13 @@ export function DrawerBody(props: {
       <EvidenceDialog
         open={nested !== null}
         onOpenChange={(open) => !open && closeDecision()}
-        title={nested === "unpublish" ? "Unpublish this review" : "Change the reason"}
+        title={nested === "unpublish" ? "Hide this review" : "Change the reason"}
         description={
           nested === "unpublish"
             ? "Take it off your site. Pick the reason and show the evidence."
             : "Correct the reason for this decision. Pick the reason and show the evidence."
         }
-        submitLabel={nested === "unpublish" ? "Unpublish review" : "Change reason"}
+        submitLabel={nested === "unpublish" ? "Hide review" : "Change reason"}
         reviewTitle={decision?.target.title ?? null}
         reviewBody={decision?.target.body ?? ""}
         flags={decision?.target.flags ?? []}

@@ -4,10 +4,30 @@ import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/se
 import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
-import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isTenantInactiveError, ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isRecord } from "../domain/policy.ts";
+import { verifyTwilioSignature } from "../domain/sms.ts";
+import { canonicalUuid } from "../domain/uuid.ts";
 import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out.ts";
 import type { RequestService } from "../service/requests.ts";
+import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../service/sms-inbound.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
+
+interface TwilioSmsWebhookDeps {
+  readonly pool: pg.Pool;
+  /** The signed URL is APP_BASE_URL + path + query, never the Host header. */
+  readonly appBaseUrl: string;
+  readonly senderHmacSecret: string;
+  /** Without it every request gets 403. */
+  readonly authToken?: string;
+  /**
+   * Canonical tenant UUID to its numbers on the shared Twilio account. An event whose merchant
+   * number is not bound to the `?t=` tenant gets 403, so one tenant's number cannot write another
+   * tenant's opt-outs. Fails closed: without bindings every event gets 403.
+   */
+  readonly senderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
+}
 
 interface EmailOptOutBinding {
   readonly tenantId: string;
@@ -26,7 +46,9 @@ interface EmailOptOutWebhookDeps {
 export interface WebhooksHandlerDeps {
   readonly shopify?: WebhookReceiver;
   readonly commerce?: WebhookReceiver;
-  readonly requests: Pick<RequestService, "sender">;
+  /** `recordEngagementByMessageId` stamps provider delivery, open and click events on requests. */
+  readonly requests: Pick<RequestService, "sender"> &
+    Partial<Pick<RequestService, "recordEngagementByMessageId">>;
   readonly resendSecrets?: readonly string[];
   readonly resolveMailWorkspaceId?: (
     request: Request,
@@ -36,6 +58,8 @@ export interface WebhooksHandlerDeps {
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
   readonly verifySesFeedback?: (request: Request, rawBody: Uint8Array) => Promise<boolean>;
   readonly emailOptOut?: EmailOptOutWebhookDeps;
+  /** Enables `POST /v1/webhooks/sms/twilio?t=<tenant public key>`. */
+  readonly twilioSms?: TwilioSmsWebhookDeps;
   /** Enables the signed Cloudflare Stream and Mux status webhooks. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
@@ -113,6 +137,68 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: HEADERS });
 }
 
+interface EngagementEvent {
+  readonly kind: "opened" | "clicked";
+  readonly providerMessageId: string;
+}
+
+function jsonObject(rawBody: Uint8Array): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `email.opened` / `email.clicked` from a Resend body whose signature was already verified. */
+function resendEngagement(rawBody: Uint8Array): EngagementEvent | null {
+  const body = jsonObject(rawBody);
+  const kind =
+    body?.type === "email.opened" ? "opened" : body?.type === "email.clicked" ? "clicked" : null;
+  const data = body && isRecord(body.data) ? body.data : null;
+  const id = data?.email_id;
+  return kind && typeof id === "string" && id.length > 0 ? { kind, providerMessageId: id } : null;
+}
+
+/** SES v2 event publishing `Open` / `Click` from an authenticated body. */
+function sesEngagement(rawBody: Uint8Array): EngagementEvent | null {
+  const body = jsonObject(rawBody);
+  const type = body?.eventType ?? body?.notificationType;
+  const kind = type === "Open" ? "opened" : type === "Click" ? "clicked" : null;
+  const mail = body && isRecord(body.mail) ? body.mail : null;
+  const id = mail?.messageId;
+  return kind && typeof id === "string" && id.length > 0 ? { kind, providerMessageId: id } : null;
+}
+
+async function recordEngagement(
+  deps: WebhooksHandlerDeps,
+  tenantId: string,
+  event: EngagementEvent,
+): Promise<Response> {
+  const recorded =
+    (await deps.requests.recordEngagementByMessageId?.(
+      tenantId,
+      event.providerMessageId,
+      event.kind,
+    )) ?? false;
+  return respond(200, { ok: true, kind: event.kind, recorded });
+}
+
+/**
+ * Runs a bounce, complaint or delivery event's feedback. Once shop/redact has begun the feedback
+ * store refuses it before any write: the provider still gets 200, so it stops retrying.
+ */
+async function feedbackResponse(kind: string, handle: () => Promise<void>): Promise<Response> {
+  try {
+    await handle();
+  } catch (error) {
+    if (isTenantInactiveError(error)) return respond(200, { ok: true, skipped: "redacted" });
+    throw error;
+  }
+  return respond(200, { ok: true, kind });
+}
+
 function emailOptOutSignatureValid(
   secret: string,
   rawBody: Uint8Array,
@@ -173,6 +259,77 @@ async function receiveEmailOptOutRequest(
   }
 }
 
+const TWILIO_MAX_BODY_BYTES = 16 * 1024;
+
+function twimlOk(): Response {
+  return new Response("<Response/>", {
+    status: 200,
+    headers: {
+      "content-type": "text/xml; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/**
+ * Twilio inbound messages and status callbacks. Answers an empty TwiML document and never
+ * auto-replies: Twilio sends the STOP confirmation itself.
+ */
+async function receiveTwilioSmsRequest(
+  deps: TwilioSmsWebhookDeps,
+  request: Request,
+  clock: Clock,
+): Promise<Response> {
+  const signature = request.headers.get("x-twilio-signature");
+  if (!deps.authToken || !signature) return respond(403, { error: "invalid_signature" });
+  if (Number(request.headers.get("content-length")) > TWILIO_MAX_BODY_BYTES) {
+    return respond(413, { error: "payload_too_large" });
+  }
+  const contentType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  if (contentType !== "application/x-www-form-urlencoded") {
+    return respond(415, { error: "unsupported_media_type" });
+  }
+  const rawBody = new Uint8Array(await request.arrayBuffer());
+  if (rawBody.byteLength > TWILIO_MAX_BODY_BYTES) {
+    return respond(413, { error: "payload_too_large" });
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(rawBody);
+  } catch {
+    return respond(400, { error: "invalid_body" });
+  }
+  const params: Record<string, string> = Object.create(null);
+  for (const [key, value] of new URLSearchParams(text)) {
+    if (Object.hasOwn(params, key)) return respond(400, { error: "invalid_body" });
+    params[key] = value;
+  }
+  const url = new URL(request.url);
+  const signedUrl = `${trimTrailingSlashes(deps.appBaseUrl)}${url.pathname}${url.search}`;
+  if (!verifyTwilioSignature({ authToken: deps.authToken, url: signedUrl, params, signature })) {
+    return respond(403, { error: "invalid_signature" });
+  }
+  const publicKey = url.searchParams.get("t");
+  const tenant = publicKey ? await findActiveTenantByPublicKey(deps.pool, publicKey) : undefined;
+  if (!tenant) return respond(404, { error: "not_found" });
+  const event = parseTwilioSmsEvent(params);
+  if (!(
+    event.merchantNumber &&
+    deps.senderBindings?.get(canonicalUuid(tenant.id))?.has(event.merchantNumber)
+  )) {
+    return respond(403, { error: "sender_not_bound" });
+  }
+  const applied = await applyTwilioSmsEvent(deps.pool, {
+    tenantId: tenant.id,
+    senderHmacSecret: deps.senderHmacSecret,
+    event,
+    now: clock.now(),
+  });
+  // The tenant went inactive after the lookup: the same 404 as a tenant that was never active.
+  return applied ? twimlOk() : respond(404, { error: "not_found" });
+}
+
 /**
  * Unified HTTP webhook entrypoint:
  *   POST /v1/webhooks/shopify        -> `@archwayai/host-kit` Shopify webhook receiver
@@ -180,8 +337,12 @@ async function receiveEmailOptOutRequest(
  *   POST /v1/webhooks/mail/resend    -> `@archwayai/sender-port` Standard Webhooks feedback parser
  *   POST /v1/webhooks/mail/ses       -> `@archwayai/sender-port` SES v2 feedback parser, after an
  *                                       HMAC `X-Archway-Ses-Signature` or `verifySesFeedback` check
+ *   Both mail routes also stamp delivery, open (`email.opened` / `Open`) and click
+ *   (`email.clicked` / `Click`) times on the request with that provider message id.
  *   POST /v1/webhooks/video/cloudflare_stream, /v1/webhooks/video/mux
  *                                    -> signed video provider status events (`videoProcessing`)
+ *   POST /v1/webhooks/sms/twilio?t=  -> Twilio inbound STOP and status callbacks, after an
+ *                                       `X-Twilio-Signature` check (`twilioSms`)
  */
 export function createWebhooksHandler(
   deps: WebhooksHandlerDeps,
@@ -216,6 +377,10 @@ export function createWebhooksHandler(
       return receiveEmailOptOutRequest(deps.emailOptOut, request, deps.clock ?? systemClock);
     }
 
+    if (path === "/v1/webhooks/sms/twilio" && deps.twilioSms) {
+      return receiveTwilioSmsRequest(deps.twilioSms, request, deps.clock ?? systemClock);
+    }
+
     if (path === "/v1/webhooks/mail/resend" && deps.resendSecrets && deps.resolveMailWorkspaceId) {
       const rawBody = new Uint8Array(await request.arrayBuffer());
       const verified = verifyAndParseResendWebhook({
@@ -224,20 +389,36 @@ export function createWebhooksHandler(
         secrets: deps.resendSecrets,
         ...(deps.clock ? { nowSec: Math.floor(deps.clock.now().getTime() / 1000) } : {}),
       });
-      if (!verified.ok) return respond(401, { error: verified.reason });
+      // sender-port checks the signature before the event type, so `unsupported_event_type` is
+      // only ever returned for a body that passed verification.
+      const engagement =
+        !verified.ok && verified.reason === "unsupported_event_type"
+          ? resendEngagement(rawBody)
+          : null;
+      if (!verified.ok && !engagement) return respond(401, { error: verified.reason });
       const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
       if (!workspaceId) return respond(401, { error: "unknown_workspace" });
-      for (const email of verified.event.recipients) {
-        await deps.requests.sender.handleFeedback({
+      if (!verified.ok) return recordEngagement(deps, workspaceId, engagement!);
+      if (verified.event.kind === "delivery") {
+        await deps.requests.recordEngagementByMessageId?.(
           workspaceId,
-          email,
-          kind: verified.event.kind,
-          provider: "resend",
-          providerMessageId: verified.event.providerMessageId,
-          ...(verified.event.occurredAt ? { occurredAt: verified.event.occurredAt } : {}),
-        });
+          verified.event.providerMessageId,
+          "delivered",
+        );
       }
-      return respond(200, { ok: true, kind: verified.event.kind });
+      const { event } = verified;
+      return feedbackResponse(event.kind, async () => {
+        for (const email of event.recipients) {
+          await deps.requests.sender.handleFeedback({
+            workspaceId,
+            email,
+            kind: event.kind,
+            provider: "resend",
+            providerMessageId: event.providerMessageId,
+            ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
+          });
+        }
+      });
     }
 
     if (path === "/v1/webhooks/mail/ses" && deps.resolveMailWorkspaceId) {
@@ -251,18 +432,32 @@ export function createWebhooksHandler(
       const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
       if (!workspaceId) return respond(401, { error: "unknown_workspace" });
       const parsed = parseSesEventPayload(rawBody);
-      if (!parsed.ok) return respond(400, { error: parsed.reason });
-      for (const email of parsed.event.recipients) {
-        await deps.requests.sender.handleSesFeedback({
-          workspaceId,
-          email,
-          kind: parsed.event.kind,
-          provider: "ses_tenant",
-          providerMessageId: parsed.event.providerMessageId,
-          ...(parsed.event.occurredAt ? { occurredAt: parsed.event.occurredAt } : {}),
-        });
+      if (!parsed.ok) {
+        const engagement =
+          parsed.reason === "unsupported_event_type" ? sesEngagement(rawBody) : null;
+        if (!engagement) return respond(400, { error: parsed.reason });
+        return recordEngagement(deps, workspaceId, engagement);
       }
-      return respond(200, { ok: true, kind: parsed.event.kind });
+      if (parsed.event.kind === "delivery") {
+        await deps.requests.recordEngagementByMessageId?.(
+          workspaceId,
+          parsed.event.providerMessageId,
+          "delivered",
+        );
+      }
+      const { event } = parsed;
+      return feedbackResponse(event.kind, async () => {
+        for (const email of event.recipients) {
+          await deps.requests.sender.handleSesFeedback({
+            workspaceId,
+            email,
+            kind: event.kind,
+            provider: "ses_tenant",
+            providerMessageId: event.providerMessageId,
+            ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
+          });
+        }
+      });
     }
 
     return respond(404, { error: "not_found" });

@@ -14,6 +14,7 @@ export interface ReviewRow {
   readonly currentRevision: number;
   readonly publishedRevision: number | null;
   readonly publishedRating?: number | null;
+  readonly heldBackAs?: HeldBackAs | null;
   readonly submittedAt: Date;
   readonly verified?: boolean;
 }
@@ -21,6 +22,7 @@ export interface ReviewRow {
 const REVIEW_COLUMNS = `id, tenant_id as "tenantId", subject_kind as "subjectKind",
   product_id as "productId", state, current_revision as "currentRevision",
   published_revision as "publishedRevision", published_rating as "publishedRating",
+  held_back_as as "heldBackAs",
   submitted_at as "submittedAt",
   (app_verification_status = 'verified_buyer') as verified`;
 
@@ -107,6 +109,28 @@ export async function holdBack(
      where tenant_id = $1 and id = $2 and held_back_as is null
        and state in ('pending', 'rejected', 'unpublished')`,
     [tenantId, reviewId, as],
+  );
+}
+
+/** Batch version of `holdBack`: keeps the first mark per review and updates in lock order. */
+export async function holdBackMany(
+  db: Db,
+  tenantId: string,
+  marks: readonly { readonly reviewId: string; readonly as: HeldBackAs }[],
+): Promise<void> {
+  if (marks.length === 0) return;
+  const byId = new Map<string, HeldBackAs>();
+  for (const entry of marks) {
+    if (!byId.has(entry.reviewId)) byId.set(entry.reviewId, entry.as);
+  }
+  const sorted = [...byId.entries()].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  await db.query(
+    `update review r
+     set held_back_as = u.mark
+     from unnest($2::uuid[], $3::text[]) as u(id, mark)
+     where r.tenant_id = $1 and r.id = u.id and r.held_back_as is null
+       and r.state in ('pending', 'rejected', 'unpublished')`,
+    [tenantId, sorted.map(([id]) => id), sorted.map(([, mark]) => mark)],
   );
 }
 
@@ -285,7 +309,8 @@ export async function flagIsCited(
   const { rowCount } = await db.query(
     `select 1 from decision d where d.review_id = $1 and d.evidence->>'kind' = 'flag'
        and d.evidence->>'flagId' = $2
-       and not exists (select 1 from decision r where r.reverts_decision_id = d.id)`,
+       and not exists (select 1 from decision r where r.tenant_id = d.tenant_id
+         and r.review_id = d.review_id and r.reverts_decision_id = d.id)`,
     [reviewId, flagId],
   );
   return (rowCount ?? 0) > 0;

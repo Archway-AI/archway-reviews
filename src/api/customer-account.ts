@@ -59,7 +59,7 @@ async function installedShopifyTenant(pool: pg.Pool, shopDomain: string): Promis
       `select 1 from host_install i join tenant t on t.id = i.tenant_id
        where i.tenant_id = $1 and i.host = 'shopify' and lower(i.shop_domain) = $2
          and i.install_state = 'installed' and i.uninstalled_at is null
-         and t.uninstalled_at is null`,
+         and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null`,
       [tenantId, shopDomain],
     );
     return (res.rowCount ?? 0) > 0;
@@ -153,6 +153,10 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
               tenantId,
               orderId,
               requestId: deterministicOrderRequestUuid(tenantId, orderId),
+              boundIdentity: {
+                customerId: order.customerId,
+                emailHmac: order.emailHmac,
+              },
             },
             nowSec,
           );
