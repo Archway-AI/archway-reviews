@@ -114,7 +114,7 @@ On the shared 12-core Apple M6 on December 26, 2026, all 568 measured pairs agai
 |  100,001 | Single, sparse   |   101 | 220.3 / 111.0 | 237.6 / 121.3 | 246.4 / 123.9 | 307.3 / 109.5 |    293.6 / 32.4 |
 |  100,001 | Single, matching |   101 | 205.8 / 105.4 | 238.2 / 128.0 | 258.6 / 134.5 | 286.1 / 104.4 |    287.0 / 32.3 |
 |  100,001 | Paged, sparse    |    21 | 232.9 / 116.9 | 253.0 / 130.6 |             — | 325.0 / 113.6 |    246.5 / 32.4 |
-|  100,001 | Paged, disjoint  |    21 | 315.6 / 151.5 | 337.9 / 167.9 |             — | 432.4 / 147.3 |    303.0 / 44.0 |
+|  100,001 | Paged, disjoint  |    21 | 315.6 / 151.5 | 337.9 / 164.7 |             — | 432.4 / 147.3 |    303.0 / 44.0 |
 |  300,000 | Paged, sparse    |    21 | 703.0 / 414.3 | 820.6 / 444.0 |             — | 944.4 / 407.5 |   578.7 / 111.4 |
 
 For unpinned inputs without a separate catalog the native revision showed no consistent gain. The sparse 100,001-subject median moved from 58.7 to 59.2 ms in 21 pairs with equal peak memory. On the 10,000-subject dense pinned case the native median fell from 14.3 to 13.9 ms, while p99 rose from 18.5 to 27.1 ms. Keep the native command for offline reconciliation of exported files. Keep online calculations in process and let PostgreSQL own transactional counts. These paired trials cannot predict hosted request latency.
