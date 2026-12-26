@@ -16,9 +16,9 @@ The [public projection](../src/service/public-reads.ts) supplies the flags and l
 
 ## Carousel selection
 
-The carousel shows the first page of published reviews in most recent order. It defaults to 12 and accepts a limit from 1 through 50. A page with a next cursor says “Recent reviews only”. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
+The carousel shows the first page of published reviews in most recent order. The element defaults to 12 and accepts a limit from 1 through 50. The Shopify theme editor offers 4 through 24. A page with a next cursor says “Recent reviews only”. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
 
-The Shopify embed supplies `recent_reviews` and `recent_media` in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction to match the layout. Previous and Next follow review order, while the left and right arrows follow the visual direction.
+The Shopify embed supplies `recent_reviews` and `recent_media` in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction before rendering and reload the element after a direction change. Navigation labels for assistive technology are still in English. Previous and Next follow review order, while the left and right arrows follow the visual direction.
 
 ## Host setup
 
