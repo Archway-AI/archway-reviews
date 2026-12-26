@@ -18,6 +18,7 @@ import {
   type EmailAccentColor,
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { IncentiveProgram } from "../domain/incentives.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { Locale } from "../domain/locales.ts";
 import {
@@ -59,6 +60,13 @@ import { reviewableOrder } from "./reviewable-order.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
+
+function offeredProgram(
+  program: IncentiveProgram | null,
+  entitlements: TenantEntitlements | undefined,
+) {
+  return program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
+}
 
 export interface CollectionFormItem {
   readonly lineItemId: string;
@@ -129,7 +137,7 @@ export interface CollectionServiceDeps {
   }) => Promise<void>;
   /** Removes a blob stored by `putMediaBlob` whose database row never committed. */
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
-  /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
+  /** Resolves paid capabilities for the current offer and video uploads. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
 }
@@ -576,8 +584,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       }
       // Outside the transaction: the resolver may take its own pool connection.
       const entitlements = await getEntitlements?.(tenantId);
-      const incentive =
-        program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
+      const incentive = offeredProgram(program, entitlements);
       const template = resolveEmailTemplate(policy.emailTemplate);
       const view = {
         orderId: order.orderId,
@@ -691,6 +698,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           existing,
           email,
           variantId: variants.get(matchedItem.productId),
+          program: existing ? null : await getProgram(db, claims.tenantId),
         };
       });
 
@@ -773,6 +781,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       if (context.existing) {
         await reviseExisting(context.existing.id, context.existing.variantId);
       } else {
+        // The public disclosure covers the offer, even if a required photo or a delayed
+        // worker holds up the award. Resolve billing after releasing the preflight connection.
+        const entitlements = context.program?.enabled
+          ? await getEntitlements?.(claims.tenantId)
+          : undefined;
+        const offer = offeredProgram(context.program, entitlements);
         const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
         const sub = await core
           .submitReview(
@@ -798,6 +812,14 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 lineItemId: context.matchedItem.lineItemId,
               },
               ...(input.language ? { language: input.language } : {}),
+              ...(offer
+                ? {
+                    incentive: {
+                      kind: offer.rewardType === "loyalty_points" ? "points" : "coupon",
+                      disclosed: true,
+                    },
+                  }
+                : {}),
               source: "request_email",
               collectionMethod: "post_fulfillment",
               verification: {
