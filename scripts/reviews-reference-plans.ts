@@ -110,25 +110,14 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M04",
-    tasks: ["Keep private replies private", "Preserve public replies"],
-    scope: "Public and private reply flags on synthetic imports.",
+    tasks: [
+      "Keep private replies private",
+      "Preserve public replies",
+      "Withdraw restricted replies",
+    ],
+    scope:
+      "Public and private replies on a synthetic baseline. An overlapping export withdraws a public reply without emailing it.",
     files: ["test/service/migration-cutover.test.ts"],
-  },
-  {
-    id: "M04",
-    host: "Shopify Plus",
-    vendor: "Okendo",
-    tasks: ["Withdraw restricted replies"],
-    scope: "Okendo visibility change for the same reply on a later import.",
-    files: ["test/service/review-workspace.test.ts"],
-  },
-  {
-    id: "M04",
-    host: "Shopify Plus",
-    vendor: "Yotpo",
-    tasks: ["Withdraw restricted replies"],
-    scope: "Yotpo visibility change within one import slice.",
-    files: ["test/service/review-workspace.test.ts"],
   },
   {
     id: "M09",

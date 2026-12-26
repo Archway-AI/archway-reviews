@@ -104,6 +104,9 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(
       files("Resolve conflicting visibility")?.includes("test/service/held-back-imports.test.ts"),
     ).toBe(vendor === "Yotpo" && shopify);
+    expect(files("Withdraw restricted replies")).toContain(
+      "test/service/migration-cutover.test.ts",
+    );
     expect(files("Overlap 100,001 records")).toEqual(["test/service/large-migration.test.ts"]);
     expect(files("Compare independent star counts")).toContain(
       "test/service/migration-cutover.test.ts",
