@@ -404,13 +404,13 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
   const productId = r.product_id || "";
   const published = columnValue(r, "published");
   const reviewStatus = statusValue(r, "review_status", "status");
-  const statusDecides =
-    !published || (!!reviewStatus && normalizeStatus(reviewStatus) !== "published");
-  const status = statusDecides
-    ? (reviewStatus ?? published)
-    : isTruthy(published)
-      ? "published"
-      : "hidden";
+  let status = reviewStatus ?? published;
+  if (published) {
+    // A pending review can publish at the deadline. A negative or unclear flag cannot.
+    if (/^(?:true|t|yes|y|1)$/i.test(published)) status = reviewStatus || "published";
+    else if (!reviewStatus || ["pending", "published"].includes(normalizeStatus(reviewStatus)))
+      status = "hidden";
+  }
   const row = toNormalizedRow(
     "import_yotpo",
     {
