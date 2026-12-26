@@ -254,6 +254,7 @@ const FORM_SCRIPT = `(function () {
   var checkBtn = byId("check-btn");
   var nextTitle = byId("next-title");
   var allDone = byId("all-done");
+  var rewardBanner = form.querySelector(".reward");
   var rewardMediaNote = byId("reward-media-note");
   var rewardSentNote = byId("reward-sent-note");
   var accepted = fileInput.accept.split(",");
@@ -496,6 +497,7 @@ const FORM_SCRIPT = `(function () {
     var draft = drafts.get(product);
     drafts.delete(product);
     currentProduct = product;
+    if (rewardBanner) rewardBanner.hidden = product.dataset.reward !== "1";
     writingIdea = draft ? draft.idea : "";
     each(ratings, function (r) { r.checked = !!draft && draft.rating === Number(r.value); });
     showStars(rating());
@@ -530,6 +532,7 @@ const FORM_SCRIPT = `(function () {
   function markReviewed(product) {
     reviewed[product.value] = true;
     product.dataset.reviewed = "1";
+    product.dataset.reward = "0";
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
   }
@@ -540,7 +543,7 @@ const FORM_SCRIPT = `(function () {
     nextBtn.hidden = !next;
     nextTitle.textContent = next ? next.dataset.title : "";
     allDone.hidden = Boolean(next) || products.length < 2;
-    if (rewardSentNote) rewardSentNote.hidden = Boolean(recovered);
+    if (rewardSentNote) rewardSentNote.hidden = true;
     if (rewardMediaNote) rewardMediaNote.hidden = true;
     formView.hidden = true;
     doneView.hidden = false;
@@ -572,7 +575,7 @@ const FORM_SCRIPT = `(function () {
       xhr.send(file);
     });
   }
-  function uploadAll(reviewId) {
+  function uploadAll(reviewId, offered) {
     var queue = picked;
     picked = [];
     renderMedia();
@@ -610,7 +613,8 @@ const FORM_SCRIPT = `(function () {
       });
     });
     return chain.then(function () {
-      if (rewardMediaNote) rewardMediaNote.hidden = !(cfg.requiresMedia === "1" && added === 0);
+      if (rewardSentNote) rewardSentNote.hidden = !offered || (rewardMediaNote && added === 0);
+      if (rewardMediaNote) rewardMediaNote.hidden = !(offered && added === 0);
     });
   }
 
@@ -698,9 +702,13 @@ const FORM_SCRIPT = `(function () {
       if (!confirmedReview(res.status, data)) return keepDraft();
       clearAttempt(product);
       say("");
+      var offered = data.created && data.incentiveStatus === "offered" && product.dataset.reward === "1";
+      if (data.incentiveStatus === "unavailable") {
+        products.forEach(function (p) { p.dataset.reward = "0"; });
+      }
       markReviewed(product);
       showDone(product);
-      return uploadAll(data.reviewId);
+      return uploadAll(data.reviewId, offered);
     }, keepDraft).finally(function () {
       setBusy(false);
     });
@@ -812,15 +820,12 @@ const PREVIEW_FORM_VIEW: Omit<CollectionFormView, "orderId"> = {
 };
 
 /** `?productId=` when it names an item, else the first unreviewed item, else the first. */
-function pickProductId(
-  items: CollectionFormView["items"],
-  requested: string | null,
-): string | undefined {
+function pickProduct(items: CollectionFormView["items"], requested: string | null) {
   return (
     items.find((i) => i.productId === requested) ??
     items.find((i) => !i.alreadyReviewed) ??
     items[0]
-  )?.productId;
+  );
 }
 
 /** `?rating=` as an integer clamped to 1..5, or null when it is not a number. */
@@ -898,7 +903,8 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   // The collection service already selects one eligible line per product.
   const items = view.items;
   const requested = query.getAll("productId");
-  const selected = pickProductId(items, requested[0] ?? null);
+  const product = pickProduct(items, requested[0] ?? null);
+  const selected = product?.productId;
   // A stale invitation must never carry a rating over to the fallback product.
   const rating =
     requested.length === 0 || (requested.length === 1 && requested[0] === selected)
@@ -922,7 +928,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const scope = createHash("sha256")
         .update(JSON.stringify([endpoints?.submit, item.productId]))
         .digest("base64url");
-      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
     })
     .join("\n");
 
@@ -957,12 +963,12 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   };
 
   const rewardBanner = reward
-    ? `<aside class="reward" aria-label="${escapeHtml(s.rewardTitle)}"><strong>${escapeHtml(s.rewardTitle)}</strong><p>${escapeHtml(reward)}</p>${
+    ? `<aside class="reward" aria-label="${escapeHtml(s.rewardTitle)}"${product?.incentiveEligible === false ? " hidden" : ""}><strong>${escapeHtml(s.rewardTitle)}</strong><p>${escapeHtml(reward)}</p>${
         view.incentiveRequiresMedia ? `<p>${escapeHtml(s.rewardNeedsMedia)}</p>` : ""
       }</aside>`
     : "";
   const rewardNotes = reward
-    ? `<p class="note" id="reward-sent-note">${escapeHtml(s.rewardSent)}</p>${
+    ? `<p class="note" id="reward-sent-note" hidden>${escapeHtml(s.rewardSent)}</p>${
         view.incentiveRequiresMedia
           ? `<p class="note" id="reward-media-note" data-tone="error" hidden>${escapeHtml(s.rewardMediaMissing)}</p>`
           : ""
@@ -986,7 +992,7 @@ ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` :
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-<form id="review-form" novalidate autocomplete="off" data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
+<form id="review-form" novalidate autocomplete="off" data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}
@@ -1383,6 +1389,13 @@ export function createCollectionHandler(
             }),
           );
         }
+        const product = pickProduct(view.items, url.searchParams.get("productId"));
+        if (product?.incentiveEligible === false)
+          return respond(200, {
+            ...view,
+            incentiveDisclosure: null,
+            incentiveRequiresMedia: false,
+          });
         return respond(200, view);
       }
 

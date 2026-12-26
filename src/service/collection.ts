@@ -83,6 +83,8 @@ export interface CollectionFormItem {
   readonly imageUrl: string | null;
   /** A non-erased review already exists for this order and product. Submitting revises it. */
   readonly alreadyReviewed: boolean;
+  /** A saved review can rule out an otherwise valid incentive for this product. */
+  readonly incentiveEligible?: boolean;
 }
 
 /** What the hosted form shows. Holds no tenant id, customer data or email. */
@@ -183,7 +185,13 @@ export interface CollectionService {
     token: string,
     input: CollectionSubmitInput,
     commandId?: string,
-  ): Promise<{ readonly reviewId: string; readonly revision: number; readonly created: boolean }>;
+  ): Promise<{
+    readonly reviewId: string;
+    readonly revision: number;
+    readonly created: boolean;
+    /** Only a new review under the matching email offer can confirm reward terms. */
+    readonly incentiveStatus?: "offered" | "unavailable" | "reviewed";
+  }>;
   uploadMediaByToken(token: string, reviewId: string, bytes: Uint8Array): Promise<UploadedMedia>;
   /** `uploadToken` lets the reviewer attach media to this one review for 30 minutes. */
   submitOnsite(
@@ -544,6 +552,8 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     async loadFormByToken(token) {
       const claims = verifyToken(token);
       const { tenantId, orderId } = claims;
+      // Resolve billing before the final order and program read, without holding a connection.
+      const entitlements = await getEntitlements?.(tenantId);
       const { order, policy, defaultLocale, program, reviewed, questions, variants, storedKeys } =
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockActiveTenant(db, tenantId);
@@ -589,26 +599,37 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           else productsByQuestion.set(attributeKey, [productId]);
         }
       }
-      // Outside the transaction: the resolver may take its own pool connection.
-      const entitlements = await getEntitlements?.(tenantId);
       const incentive = offeredProgram(program, entitlements, claims.offer);
+      const ref = incentive ? invitationOffer(incentive).ref : null;
+      const items = order.items.map((item: OrderLineItemMeta) => {
+        const existing = reviewed.get(item.productId);
+        const matches =
+          !existing ||
+          (!existing.awardBlocked &&
+            (existing.offerRef === null ? claims.offer === undefined : existing.offerRef === ref));
+        return {
+          lineItemId: item.lineItemId,
+          productId: item.productId,
+          title: item.title,
+          imageUrl: safeHttpsUrl(item.imageUrl),
+          alreadyReviewed: !!existing,
+          ...(claims.offer !== undefined || !matches
+            ? { incentiveEligible: !!incentive && matches }
+            : {}),
+        };
+      });
+      const reward = items.some((item) => item.incentiveEligible !== false) ? incentive : null;
       const template = resolveEmailTemplate(policy.emailTemplate);
       const view = {
         orderId: order.orderId,
         storeName: policy.senderName,
         accentColor: template.accentColor,
         logoUrl: template.logoUrl,
-        incentiveDisclosure: incentive?.disclosureText ?? null,
-        incentiveRequiresMedia: incentive?.requireMedia ?? false,
+        incentiveDisclosure: reward?.disclosureText ?? null,
+        incentiveRequiresMedia: reward?.requireMedia ?? false,
         allowVideo: allowsCapability(entitlements, "videoReviews"),
         ...(defaultLocale ? { defaultLocale } : {}),
-        items: order.items.map((item: OrderLineItemMeta) => ({
-          lineItemId: item.lineItemId,
-          productId: item.productId,
-          title: item.title,
-          imageUrl: safeHttpsUrl(item.imageUrl),
-          alreadyReviewed: reviewed.has(item.productId),
-        })),
+        items,
         questions: questions
           .map((question) => ({
             ...toPublicQuestion(question),
@@ -654,6 +675,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         throw new ReviewError("invalid_command_id");
       const now = clock.now();
 
+      const emailGrant = claims.offer ? await getEntitlements?.(claims.tenantId) : undefined;
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await lockActiveTenant(db, claims.tenantId);
         await db.query(
@@ -705,7 +727,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           existing,
           email,
           variantId: variants.get(matchedItem.productId),
-          program: existing ? null : await getProgram(db, claims.tenantId),
+          program: existing && !claims.offer ? null : await getProgram(db, claims.tenantId),
         };
       });
 
@@ -785,15 +807,14 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         created = false;
       };
 
+      const entitlements =
+        claims.offer === undefined && context.program?.enabled
+          ? await getEntitlements?.(claims.tenantId)
+          : emailGrant;
+      const offer = offeredProgram(context.program, entitlements, claims.offer);
       if (context.existing) {
         await reviseExisting(context.existing.id, context.existing.variantId);
       } else {
-        // The public disclosure covers the offer, even if a required photo or a delayed
-        // worker holds up the award. Resolve billing after releasing the preflight connection.
-        const entitlements = context.program?.enabled
-          ? await getEntitlements?.(claims.tenantId)
-          : undefined;
-        const offer = offeredProgram(context.program, entitlements, claims.offer);
         // What the shopper saw and what can still be awarded are separate facts.
         const original =
           claims.offer === undefined ? (offer ? invitationOffer(offer) : null) : claims.offer;
@@ -855,7 +876,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         }
       }
 
-      return { reviewId: reviewId!, revision: revision!, created: created! };
+      const result = { reviewId: reviewId!, revision: revision!, created: created! };
+      if (claims.offer === undefined) return result;
+      return {
+        ...result,
+        incentiveStatus: !offer ? "unavailable" : result.created ? "offered" : "reviewed",
+      };
     },
 
     async uploadMediaByToken(token, reviewId, bytes) {

@@ -1464,27 +1464,29 @@ export async function findReviewByOrderAndProduct(
   return rows[0];
 }
 
+interface OrderProductReview {
+  readonly id: string;
+  readonly state: string;
+  readonly variantId: string | null;
+  readonly offerRef: string | null;
+  readonly awardBlocked: boolean;
+}
+
 export async function findReviewsByOrderAndProducts(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
   productIds: readonly string[],
-): Promise<
-  ReadonlyMap<
-    string,
-    { readonly id: string; readonly state: string; readonly variantId: string | null }
-  >
-> {
+): Promise<ReadonlyMap<string, OrderProductReview>> {
   if (productIds.length === 0) return new Map();
   const uniqueIds = [...new Set(productIds)];
-  const { rows } = await db.query<{
-    productId: string;
-    id: string;
-    state: string;
-    variantId: string | null;
-  }>(
-    `select distinct on (product_id) product_id as "productId", id, state, variant_id as "variantId"
-     from review
+  const { rows } = await db.query<OrderProductReview & { productId: string }>(
+    `select distinct on (product_id) product_id as "productId", id, state, variant_id as "variantId",
+       incentive ->> 'offerRef' as "offerRef",
+       (incentive ? 'awardBlocked' or exists (
+          select 1 from incentive_issuance i where i.tenant_id=r.tenant_id and i.review_id=r.id
+       )) as "awardBlocked"
+     from review r
      where tenant_id = $1 and order_id = $2 and product_id = any($3::text[]) and state <> 'erased'
      order by product_id, created_at asc`,
     [tenantId, orderId, uniqueIds],

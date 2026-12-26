@@ -19,6 +19,15 @@ import { DAY, lead, TestClock } from "../support/world.ts";
 
 const origin = "https://reviews.example.org";
 const disclosure = "The same coupon is offered for every honest review regardless of rating.";
+const program = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  codePrefix: "THANKS",
+  expiresInDays: 30,
+  requireMedia: false,
+  disclosureText: disclosure,
+} as const;
 const products = [
   { productId: "mug", rating: 1, body: "The handle was loose. Batch sample A." },
   { productId: "kettle", rating: 5, body: "The lid stays closed. Batch sample B." },
@@ -80,19 +89,7 @@ async function setup(host: Host, counter: ReturnType<typeof createQueryCounter>)
     },
   };
   await core.applyProfile(id, profile, await core.planProfile(id, profile), lead);
-  await deps.incentives.upsertProgram(
-    id,
-    {
-      enabled: true,
-      rewardType: "percentage_off",
-      rewardValue: 10,
-      codePrefix: "THANKS",
-      expiresInDays: 30,
-      requireMedia: false,
-      disclosureText: disclosure,
-    },
-    lead,
-  );
+  await deps.incentives.upsertProgram(id, program, lead);
   const feed = await deps.feed.rotateToken(id);
   const order = {
     customerId: "buyer",
@@ -453,6 +450,87 @@ it.each(["shopify", "commerce"] as const)(
 );
 
 for (const host of ["shopify", "commerce"] as const) {
+  it.each(["disabled", "unoffered"] as const)(
+    `${host} only advertises the remaining product's offer after a blocked submission (%s)`,
+    async (scenario) => {
+      const db = await createTestDb();
+      let role;
+      try {
+        role = await reviewsAppPool(db.pool, 2);
+        const counter = createQueryCounter(role);
+        const { clock, mailProvider, requests, incentives, handle, id, order } = await setup(
+          host,
+          counter,
+        );
+        const change = (enabled: boolean) =>
+          incentives.upsertProgram(id, { ...program, enabled, requireMedia: true }, lead);
+        const link = (index: number) =>
+          origin + /\/v1\/collect\/[^"?]+/.exec(mailProvider.messages[index]!.html)![0];
+        const submit = (url: string, product: number) =>
+          handle(
+            new Request(url + "/submit", {
+              method: "POST",
+              headers: { "content-type": "application/json", "idempotency-key": randomUUID() },
+              body: JSON.stringify(products[product]),
+            }),
+          );
+        await change(scenario === "disabled");
+        await requests.recordOrderCreated(id, order);
+        await requests.handleFulfillmentDelivered(id, order.orderId);
+        clock.advance(2 * DAY);
+        await requests.processDueJobs("invite");
+        const first = link(0);
+        if (scenario === "unoffered") {
+          await change(true);
+          clock.advance(3 * DAY);
+          await requests.processDueJobs("reminder");
+        }
+        const offered = scenario === "disabled" ? first : link(1);
+        const get = (product: string, accept = "application/json") =>
+          handle(new Request(offered + "?productId=" + product, { headers: { accept } }));
+        expect(await (await get("mug")).json()).toMatchObject({
+          incentiveDisclosure: disclosure,
+          incentiveRequiresMedia: true,
+        });
+        if (scenario === "disabled") await change(false);
+        const blocked = await submit(first, 0);
+        expect(blocked.status).toBe(201);
+        if (scenario === "disabled") await change(true);
+        const selected = await (await get("mug")).json();
+        expect(selected).toMatchObject({
+          incentiveDisclosure: null,
+          incentiveRequiresMedia: false,
+          items: [
+            { productId: "mug", incentiveEligible: false },
+            { productId: "kettle", incentiveEligible: true },
+          ],
+        });
+        expect(JSON.stringify(selected)).not.toContain("offerRef");
+        expect(await (await get("kettle")).json()).toMatchObject({
+          incentiveDisclosure: disclosure,
+          incentiveRequiresMedia: true,
+        });
+        for (const item of ["mug", "kettle"]) {
+          const page = await get(item, "text/html");
+          expect(page.headers.get("cache-control")).toBe("no-store");
+          const html = await page.text();
+          expect(html).toContain(disclosure);
+          expect(/<aside class="reward"[^>]* hidden>/.test(html)).toBe(item === "mug");
+        }
+        expect(await blocked.json()).toMatchObject({ incentiveStatus: "unavailable" });
+        const edit = await submit(offered, 0);
+        expect(await edit.json()).toMatchObject({ created: false, incentiveStatus: "reviewed" });
+        const second = await submit(offered, 1);
+        expect(await second.json()).toMatchObject({ created: true, incentiveStatus: "offered" });
+      } finally {
+        await role?.end();
+        await db.drop();
+      }
+    },
+  );
+}
+
+for (const host of ["shopify", "commerce"] as const) {
   it.each([
     "unoffered",
     "disabled",
@@ -487,19 +565,7 @@ for (const host of ["shopify", "commerce"] as const) {
           order,
         } = await setup(host, counter);
         const change = (enabled: boolean, rewardValue = 10) =>
-          incentives.upsertProgram(
-            id,
-            {
-              enabled,
-              rewardType: "percentage_off",
-              rewardValue,
-              codePrefix: "THANKS",
-              expiresInDays: 30,
-              requireMedia: false,
-              disclosureText: disclosure,
-            },
-            lead,
-          );
+          incentives.upsertProgram(id, { ...program, enabled, rewardValue }, lead);
         const offered = scenario !== "unoffered";
         if (!offered) await change(false);
         await requests.recordOrderCreated(id, order);

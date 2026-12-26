@@ -22,13 +22,14 @@ let interruption;
 const handler = createCollectionHandler({
   collection: {
     async loadFormByToken(token) {
+      const reward = ["revision", "disabled", "offered"].includes(token);
       return {
         orderId: "sample",
         storeName: "Fieldwork Goods",
         accentColor: "#0F766E",
         logoUrl: null,
-        incentiveDisclosure: token === "revision" ? "Synthetic thank-you" : null,
-        incentiveRequiresMedia: token === "revision",
+        incentiveDisclosure: reward ? "Synthetic thank-you" : null,
+        incentiveRequiresMedia: token === "revision" || token === "disabled",
         allowVideo: false,
         items: ["Stoneware mug", "Copper kettle"].map((title, i) => ({
           productId: "p" + i,
@@ -36,6 +37,7 @@ const handler = createCollectionHandler({
           title,
           imageUrl: null,
           alreadyReviewed: token === "revision" && i === 0,
+          incentiveEligible: reward && (token !== "revision" || i !== 0),
         })),
         questions: [
           {
@@ -75,8 +77,12 @@ const handler = createCollectionHandler({
       submissions.push({ input, reviewId, token, commandId });
       await gate?.promise;
       if (token === "revision" && input.productId === "p0") {
-        return { reviewId, created: false, revision: 2 };
+        return { reviewId, created: false, revision: 2, incentiveStatus: "reviewed" };
       }
+      if (token === "disabled")
+        return { reviewId, created: true, revision: 1, incentiveStatus: "unavailable" };
+      if (token === "offered" || token === "revision")
+        return { reviewId, created: true, revision: 1, incentiveStatus: "offered" };
       return { reviewId, created: true, revision: 1 };
     },
     async preflightMediaUpload() {
@@ -176,6 +182,46 @@ async function verify(width, scheme) {
       text: scheme === "dark" ? "rgb(250, 250, 249)" : "rgb(28, 25, 23)",
       send: "rgb(15, 118, 110)",
     });
+    if (process.argv.includes("--offers-only")) {
+      gate.resolve();
+      const shown = (selector) =>
+        inspect(`document.querySelector("${selector}").checkVisibility()`);
+      const submit = async () => {
+        await browser("click", "label[for=rating-1]");
+        await browser("fill", "#body", "The handle chipped.");
+        await browser("click", "#submit-btn");
+        await browser("wait", "#done-view:not([hidden])");
+        assert.equal(await inspect("document.activeElement.id"), "done-view");
+        assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
+      };
+      for (const token of ["revision", "disabled", "offered"]) {
+        await browser("open", origin + "/v1/collect/" + token + "?productId=p0");
+        const mixed = token === "revision";
+        assert.equal(await shown(".reward"), !mixed);
+        if (mixed) {
+          const before = requestCount;
+          await inspect("document.querySelector('[name=productId]:checked').focus()");
+          await browser("press", "ArrowRight");
+          assert.equal(await shown(".reward"), true);
+          await browser("press", "ArrowLeft");
+          assert.equal(await shown(".reward"), false);
+          assert.equal(requestCount, before);
+        }
+        await submit();
+        assert.equal(await shown("#reward-sent-note"), token === "offered");
+        if (token !== "offered") assert.equal(await shown("#reward-media-note"), false);
+        await browser("click", "#next-btn");
+        assert.equal((await state()).product, "p1");
+        assert.equal(await shown(".reward"), token !== "disabled");
+        if (mixed) {
+          await submit();
+          assert.equal(await shown("#reward-media-note"), true);
+          assert.equal(await shown("#reward-sent-note"), false);
+        }
+        console.info(JSON.stringify({ width, scheme, token, product: "p1", verified: true }));
+      }
+      return;
+    }
     const initialRequests = requestCount;
     const writing = FORM_STRINGS.en.client.writing;
     const idea = () => inspect("document.querySelector('#writing-question').textContent");
@@ -442,7 +488,7 @@ async function verify(width, scheme) {
           assert.equal(uploads.at(-1).reviewId, submissions.at(-1).reviewId);
           assert.equal(submissions.at(-1).input.productId, "p0");
           assert.equal(await inspect("document.querySelector('#next-btn').hidden"), false);
-          assert.equal(await inspect("document.querySelector('#reward-sent-note').hidden"), false);
+          assert.equal(await inspect("document.querySelector('#reward-sent-note').hidden"), true);
           await browser("reload");
           await browser("click", "#check-btn");
           await browser("wait", "#done-view:not([hidden])");
@@ -709,9 +755,10 @@ try {
   } else {
     await verify(390, "light");
     await verify(1440, "dark");
-    assert.equal(submissions.length, 17);
-    assert.equal(checks.length, 13);
-    assert.equal(uploads.length, 4);
+    const offers = process.argv.includes("--offers-only");
+    assert.equal(submissions.length, offers ? 8 : 17);
+    assert.equal(checks.length, offers ? 0 : 13);
+    assert.equal(uploads.length, offers ? 0 : 4);
   }
 } finally {
   server.close();
