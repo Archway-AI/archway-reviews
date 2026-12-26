@@ -241,6 +241,15 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     return verdict.action === "send" ? { action: "send" } : verdict;
   }
 
+  // Synchronous throws and early rejections both leave the durable claim in place.
+  async function startDelivery(input: Parameters<SmsProvider["send"]>[0]): Promise<SmsSendResult> {
+    try {
+      return await provider.send(input);
+    } catch {
+      return { ok: false, reason: "failed", retryable: true };
+    }
+  }
+
   /** Claims the idempotency row before the provider call, so a crashed attempt never resends. */
   async function dispatch(tenantId: string, orderId: string, step: SmsStep): Promise<Outcome> {
     const now = clock.now();
@@ -261,49 +270,78 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           ? { action: "sent" as const, providerMessageId: prior.providerMessageId }
           : { action: "exit" as const, reason: "interrupted" as const };
       }
-      const { rows } = await db.query<{ publicKey: string }>(
-        `select public_key as "publicKey" from tenant where id = $1`,
-        [tenantId],
-      );
-      return { ...checked, publicKey: rows[0]?.publicKey ?? null };
+      return checked;
     });
     if (claimed.action !== "send") return claimed;
 
-    const token = mintCollectionLinkToken(
-      keyring,
-      {
-        tenantId,
-        requestId: claimed.firstRequestId,
-        orderId,
-        boundIdentity: {
-          customerId: claimed.orderCustomerId,
-          emailHmac: claimed.orderEmailHmac,
+    // Commit the unique attempt before any external side effect. Reacquire consent
+    // locks through provider invocation, then release them before awaiting the network.
+    const started = await withTenantTransaction(pool, tenantId, async (db) => {
+      const at = clock.now();
+      const current = await assess(db, tenantId, orderId, step, at);
+      const { rows } = await db.query<{ publicKey: string }>(
+        `select t.public_key as "publicKey" from tenant t
+         join sms_send_idempotency s on s.tenant_id=t.id
+         where t.id=$1 and s.idempotency_key=$2 and s.phone_hmac=$3 and s.state='dispatching'
+         for share of s`,
+        [tenantId, key, claimed.hmac],
+      );
+      const publicKey = rows[0]?.publicKey;
+      if (!publicKey) return { action: "exit", reason: "interrupted" } as const;
+      if (
+        current.action !== "send" ||
+        current.hmac !== claimed.hmac ||
+        current.orderEmailHmac !== claimed.orderEmailHmac ||
+        current.orderCustomerId !== claimed.orderCustomerId ||
+        current.firstRequestId !== claimed.firstRequestId
+      ) {
+        await finishSmsSend(db, {
+          tenantId,
+          idempotencyKey: key,
+          state: "failed",
+          providerMessageId: null,
+          at,
+        });
+        if (current.action === "exit") return current;
+        return {
+          action: "exit",
+          reason: current.action === "defer" ? "quiet_hours" : "interrupted",
+        } as const;
+      }
+      const token = mintCollectionLinkToken(
+        keyring,
+        {
+          tenantId,
+          requestId: current.firstRequestId,
+          orderId,
+          boundIdentity: {
+            customerId: current.orderCustomerId,
+            emailHmac: current.orderEmailHmac,
+          },
         },
-      },
-      Math.floor(now.getTime() / 1000),
-    );
-    const body = renderSmsRequestText({
-      template: claimed.settings.messageTemplate,
-      storeName: claimed.policy.senderName ?? "Store Reviews",
-      link: `${appBaseUrl}/v1/collect/${token}`,
-    });
-    let result: SmsSendResult;
-    try {
-      result = await provider.send({
+        Math.floor(at.getTime() / 1000),
+      );
+      const body = renderSmsRequestText({
+        template: current.settings.messageTemplate,
+        storeName: current.policy.senderName ?? "Store Reviews",
+        link: `${appBaseUrl}/v1/collect/${token}`,
+      });
+      const delivery = startDelivery({
         tenantId,
         idempotencyKey: key,
-        to: claimed.phone,
-        from: claimed.settings.senderNumber,
+        to: current.phone,
+        from: current.settings.senderNumber,
         body,
-        ...(provider.name === "twilio" && claimed.publicKey
+        ...(provider.name === "twilio" && publicKey
           ? {
-              statusCallbackUrl: `${appBaseUrl}/v1/webhooks/sms/twilio?t=${encodeURIComponent(claimed.publicKey)}`,
+              statusCallbackUrl: `${appBaseUrl}/v1/webhooks/sms/twilio?t=${encodeURIComponent(publicKey)}`,
             }
           : {}),
       });
-    } catch {
-      result = { ok: false, reason: "failed", retryable: true };
-    }
+      return { action: "started", delivery } as const;
+    });
+    if (started.action !== "started") return started;
+    const result = await started.delivery;
 
     await withTenantTransaction(pool, tenantId, async (db) => {
       const active = (await lockTenantLifecycle(db, tenantId)) === "active";

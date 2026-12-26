@@ -553,6 +553,32 @@ describe("SMS review requests", () => {
     },
   );
 
+  it("withholds SMS if consent changes with the durable claim, before the provider call", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-cutover");
+    await requests.handleFulfillmentDelivered(tenantId, "o-cutover");
+    // Model a withdrawal first visible at the end of the claim transaction.
+    await w.pool.query(`
+      create function withdraw_at_claim() returns trigger language plpgsql as $$
+      begin
+        update review_request_order set has_sms_consent=false
+        where tenant_id=new.tenant_id and order_id='o-cutover';
+        return new;
+      end $$;
+      create trigger withdraw_at_claim after insert on sms_send_idempotency
+        for each row execute function withdraw_at_claim()
+    `);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toEqual([]);
+    expect(
+      (await w.pool.query("select state from sms_send_idempotency where tenant_id=$1", [tenantId]))
+        .rows,
+    ).toEqual([{ state: "failed" }]);
+    expect(await reminderRuns(tenantId, "o-cutover")).toBe(0);
+    expect(await phoneCipher(tenantId, "o-cutover")).toBeNull();
+  });
+
   it("waits for an uncommitted SMS consent withdrawal on the order before it texts", async () => {
     const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
     await order(tenantId, "o-race", { customerId: "cust-race" });
