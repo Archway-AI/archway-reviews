@@ -95,8 +95,8 @@ describe("a reply that is emailed while an import holds the review", () => {
 
   const storefrontReplies = async () => {
     const response = await app(new Request(`${APP}/v1/${tenant.publicKey}/reviews/${reviewId}`));
-    const { replies } = (await response.json()) as { replies: { body: string }[] };
-    return replies.map((reply) => reply.body);
+    const { review } = (await response.json()) as { review: { replies: { body: string }[] } };
+    return review.replies.map((reply) => reply.body);
   };
 
   it("emails the buyer once, says the reply is not on the site, then shows it without email", async () => {

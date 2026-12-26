@@ -1346,6 +1346,7 @@ const EVERY_JSON_CALL = {
   moderateReviewMedia: (c) => c.moderateReviewMedia("r", "m", "reject"),
   postReply: (c) => c.postReply("r", { body: "b", shownOnSite: true, emailed: false }),
   editReply: (c) => c.editReply("r", "p", { body: "b" }),
+  showReply: (c) => c.showReply("r", "p"),
   listQaQueue: (c) => c.listQaQueue(),
   moderateQuestion: (c) => c.moderateQuestion("q", "published"),
   answerQuestion: (c) => c.answerQuestion("q", { body: "b" }),

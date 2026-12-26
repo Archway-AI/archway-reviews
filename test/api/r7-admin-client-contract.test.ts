@@ -337,6 +337,18 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(edited).toMatchObject({ id: posted.id, body: "Thanks so much for the review." });
     expect(edited.editedAt).toBeInstanceOf(Date);
 
+    const mailed = await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query<{ id: string }>(
+        `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
+         values ($1, $2, false, true, 'Sent by email.', $3, $4) returning id`,
+        [tenantId, reviewId, lead.id, w.clock.now()],
+      ),
+    );
+    expect(await same(client.showReply(reviewId, mailed.rows[0]!.id))).toMatchObject({
+      shownOnSite: true,
+      emailed: true,
+    });
+
     const { id: questionId } = await deps.qaAndAi.submitQuestion(tenantId, {
       productId: "cup",
       body: "Can it go in the microwave?",

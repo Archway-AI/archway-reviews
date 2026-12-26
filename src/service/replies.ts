@@ -24,6 +24,15 @@ export interface ReplyRecord {
   readonly editedAt: Date | null;
 }
 
+/** What `postReply` answers. */
+export interface PostedReply extends ReplyRecord {
+  /** Plain words for the person, set only when an emailed reply could not be shown on the site. */
+  readonly notice?: string;
+}
+
+const EMAILED_NOT_SHOWN =
+  "The email was sent. The reply is not on your site yet. Do not send it again: use Show on site on the reply, which sends no email.";
+
 export interface PostReplyInput {
   readonly body: string;
   readonly shownOnSite: boolean;
@@ -49,6 +58,14 @@ export interface ReplyService {
     reviewId: string,
     input: PostReplyInput,
     actor: Actor,
+  ): Promise<PostedReply>;
+  /** Shows an emailed reply on the site. Sends nothing, and may be repeated. */
+  showReply(
+    tenantId: string,
+    replyId: string,
+    actor: Actor,
+    /** With `reviewId`, a reply on another review is `not_found`. */
+    options?: { readonly reviewId?: string },
   ): Promise<ReplyRecord>;
   editReply(
     tenantId: string,
@@ -119,6 +136,41 @@ async function lockLiveReview(db: Db, tenantId: string, reviewId: string): Promi
   return review;
 }
 
+/** Locks the reply's review. With `expected`, a reply on another review is `not_found`. */
+async function lockReplyReview(db: Db, tenantId: string, replyId: string, expected?: string) {
+  const { rows } = await db.query<{ reviewId: string }>(
+    `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
+    [tenantId, replyId],
+  );
+  const reviewId = rows[0]?.reviewId;
+  if (reviewId === undefined || (expected !== undefined && reviewId !== expected.toLowerCase())) {
+    throw new ReviewError("not_found");
+  }
+  return { reviewId, review: await lockLiveReview(db, tenantId, reviewId) };
+}
+
+async function showOnSite(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  replyId: string,
+  productId: string | null,
+  now: Date,
+): Promise<void> {
+  await db.query("update reply set shown_on_site = true where tenant_id = $1 and id = $2", [
+    tenantId,
+    replyId,
+  ]);
+  await enqueue(db, {
+    tenantId,
+    reviewId,
+    productId,
+    cause: "publish_revision",
+    decisionId: null,
+    now,
+  });
+}
+
 async function assertRecipientMayBeEmailed(
   db: Db,
   keyring: Keyring,
@@ -186,9 +238,11 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const emailing = input.emailed && sender !== undefined;
 
       let lifecycleGeneration: string | undefined;
+      let productId: string | null = null;
       const reply = await withTenantTransaction(pool, tenantId, async (db) => {
         lifecycleGeneration = await lockActiveTenantGeneration(db, tenantId);
         const review = await lockLiveReview(db, tenantId, reviewId);
+        productId = review.productId;
         if (input.emailed) {
           await assertRecipientMayBeEmailed(
             db,
@@ -226,9 +280,24 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       if (!input.emailed || !input.recipientEmail || !sender) return reply;
 
       const withdraw = (cause: unknown) =>
-        withTenantTransaction(pool, tenantId, (db) =>
-          db.query("delete from reply where tenant_id = $1 and id = $2", [tenantId, reply.id]),
-        ).then(
+        withTenantTransaction(pool, tenantId, async (db) => {
+          const { rows } = await db.query<{ shownOnSite: boolean }>(
+            `delete from reply where tenant_id = $1 and id = $2
+             returning shown_on_site as "shownOnSite"`,
+            [tenantId, reply.id],
+          );
+          // Someone may have used Show on site while the email was on its way.
+          if (rows[0]?.shownOnSite) {
+            await enqueue(db, {
+              tenantId,
+              reviewId,
+              productId,
+              cause: "publish_revision",
+              decisionId: null,
+              now,
+            });
+          }
+        }).then(
           () => cause,
           () => cause,
         );
@@ -271,23 +340,51 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
         );
       }
       if (!input.shownOnSite) return reply;
-      return withTenantTransaction(pool, tenantId, async (db) => {
-        if ((await lockActiveTenantGeneration(db, tenantId)) !== lifecycleGeneration) {
-          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
-        }
-        const review = await lockLiveReview(db, tenantId, reviewId);
-        await db.query("update reply set shown_on_site = true where tenant_id = $1 and id = $2", [
-          tenantId,
-          reply.id,
-        ]);
-        await enqueue(db, {
-          tenantId,
-          reviewId,
-          productId: review.productId,
-          cause: "publish_revision",
-          decisionId: null,
-          now,
+      // The email is out. A failed call would be sent again, and the buyer emailed twice.
+      try {
+        return await withTenantTransaction(pool, tenantId, async (db) => {
+          if ((await lockActiveTenantGeneration(db, tenantId)) !== lifecycleGeneration) {
+            throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+          }
+          const review = await lockLiveReview(db, tenantId, reviewId);
+          await showOnSite(db, tenantId, reviewId, reply.id, review.productId, now);
+          return { ...reply, shownOnSite: true };
         });
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        console.error("An emailed reply could not be shown on the site", code);
+        return { ...reply, notice: EMAILED_NOT_SHOWN };
+      }
+    },
+
+    async showReply(tenantId, replyId, actor, options) {
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      if (!isUuid(tenantId) || !isUuid(replyId)) throw new ReviewError("not_found");
+      const now = clock.now();
+
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        const { reviewId, review } = await lockReplyReview(
+          db,
+          tenantId,
+          replyId,
+          options?.reviewId,
+        );
+        const { rows } = await db.query<ReplyRecord>(
+          `select
+             id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
+             author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"
+           from reply where tenant_id = $1 and id = $2 for update`,
+          [tenantId, replyId],
+        );
+        const reply = rows[0];
+        if (!reply) throw new ReviewError("not_found");
+        // Only an emailed reply: one imported as private stays private.
+        if (!reply.emailed) {
+          throw new ReviewError("command_conflict", { reason: "reply_not_emailed" });
+        }
+        if (reply.shownOnSite) return reply;
+        await showOnSite(db, tenantId, reviewId, replyId, review.productId, now);
         return { ...reply, shownOnSite: true };
       });
     },
@@ -300,18 +397,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
 
       return withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
-        const parent = await db.query<{ reviewId: string }>(
-          `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
-          [tenantId, replyId],
-        );
-        if (
-          !parent.rows[0] ||
-          (options?.reviewId !== undefined &&
-            parent.rows[0].reviewId !== options.reviewId.toLowerCase())
-        ) {
-          throw new ReviewError("not_found");
-        }
-        const review = await lockLiveReview(db, tenantId, parent.rows[0].reviewId);
+        const { review } = await lockReplyReview(db, tenantId, replyId, options?.reviewId);
         const existing = await db.query<{
           emailed: boolean;
           reviewId: string;

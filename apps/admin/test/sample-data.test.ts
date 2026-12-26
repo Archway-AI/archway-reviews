@@ -1118,6 +1118,15 @@ describe("sample data: every client method", () => {
       });
       return c.editReply("rev-d-201", id, { body: "Thanks so much for the review." });
     },
+    showReply: async (c) => {
+      const { id } = await c.postReply("rev-d-201", {
+        body: "Thanks for the review.",
+        shownOnSite: false,
+        emailed: true,
+        recipientEmail: "buyer@example.com",
+      });
+      return c.showReply("rev-d-201", id);
+    },
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>

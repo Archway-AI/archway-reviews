@@ -111,7 +111,11 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
   );
 }
 
-export function ReplyHistory(props: { readonly reviewId: string; readonly replyCount: number }) {
+export function ReplyHistory(props: {
+  readonly reviewId: string;
+  readonly replyCount: number;
+  readonly onShown?: () => void;
+}) {
   const { client } = useStudio();
   const formatTime = useStoreTime();
   const [paging, setPaging] = useState<{
@@ -126,6 +130,13 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const show = useAction((replyId: string) => client.showReply(props.reviewId, replyId), {
+    success: "Reply is on your site. No email was sent.",
+    onSuccess: () => {
+      replies.reload();
+      props.onShown?.();
+    },
+  });
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
@@ -161,7 +172,19 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
                           {reply.emailed ? " · Emailed to buyer" : ""}
                         </p>
                         {reply.emailed ? (
-                          <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                            {reply.shownOnSite ? null : (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={show.disabled}
+                                onClick={() => void show.run(reply.id)}
+                              >
+                                Show on site
+                              </Button>
+                            )}
+                          </div>
                         ) : (
                           <Button size="sm" variant="ghost" onClick={() => setEditingId(reply.id)}>
                             Edit
@@ -302,6 +325,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiDraft, setAiDraft] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
@@ -315,6 +339,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
 
   const send = useAction(
     () => {
+      setNotice(null);
       submittedRef.current = body;
       return client.postReply(props.item.id, {
         body: body.trim(),
@@ -325,8 +350,10 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       });
     },
     {
-      success: "Reply sent",
-      onSuccess: () => {
+      success: (reply) =>
+        reply.notice ? "Email sent. The reply is not on your site yet." : "Reply sent",
+      onSuccess: (reply) => {
+        setNotice(reply.notice ?? null);
         if (bodyRef.current !== submittedRef.current) return;
         setBody("");
         setOverride(false);
@@ -365,7 +392,11 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
       {props.item.replyCount > 0 ? (
-        <ReplyHistory reviewId={props.item.id} replyCount={props.item.replyCount} />
+        <ReplyHistory
+          reviewId={props.item.id}
+          replyCount={props.item.replyCount}
+          onShown={() => setNotice(null)}
+        />
       ) : null}
 
       <Field label="Your reply">
@@ -442,6 +473,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             />
           )}
         </Field>
+      ) : null}
+
+      {notice ? (
+        <p role="alert" data-reply-notice="" className="text-sm text-ds-warning">
+          {notice}
+        </p>
       ) : null}
 
       <div className="flex flex-wrap gap-2">
