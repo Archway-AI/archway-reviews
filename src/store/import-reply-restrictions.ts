@@ -43,7 +43,14 @@ interface Candidate extends Omit<Restriction, "sourceId" | "digest"> {
 
 // Consider existing aliases and references first linked in this transaction.
 // Probe only actual candidate replies. A source may have many rejected copies.
-export async function restrictedReplies(db: Db, tenantId: string, rows: readonly Candidate[]) {
+// Preview passes pending restrictions after resolving each source reference to
+// a review. Both paths must distinguish a new reply from one already public.
+export async function restrictedReplies(
+  db: Db,
+  tenantId: string,
+  rows: readonly Candidate[],
+  pending: readonly { id: string; digest: string; variantId: string | null }[] = [],
+) {
   const result = new Map<string, Set<string>>();
   if (!rows.length) return result;
   const blocked = await db.query<{ id: string; digest: string }>(
@@ -63,16 +70,25 @@ export async function restrictedReplies(db: Db, tenantId: string, rows: readonly
        select id,product,variant,decode(body,'hex') as digest from incoming where body is not null
        union
        select p.id,i.product,i.variant,p.digest from published p join incoming i using(id)
+     ), targets as materialized (
+       select r.*, r.variant is null and not exists (
+         select 1 from published v where v.id=r.id and v.digest=r.digest
+       ) as new_unscoped
+       from replies r
      )
-     select distinct r.id,encode(r.digest,'hex') as digest
-     from replies r join refs f using(id)
+     select r.id,encode(r.digest,'hex') as digest
+     from targets r join refs f using(id)
      join import_reply_restriction p on p.tenant_id=$1 and p.reference_digest=f.ref
        and p.product_digest=import_reply_permission(f.ref,r.product,null,r.digest)
        and (p.product_digest=p.permission_digest
             or p.permission_digest=import_reply_permission(f.ref,r.product,r.variant,r.digest)
-            or (r.variant is null and not exists (
-              select 1 from published v where v.id=r.id and v.digest=r.digest
-            )))`,
+            or r.new_unscoped)
+     union
+     select r.id,encode(r.digest,'hex') as digest
+     from targets r
+     join unnest($8::uuid[],$9::text[],$10::text[]) as p(id,body,variant)
+       on r.id=p.id and r.digest=decode(p.body,'hex')
+       and (p.variant is null or p.variant=r.variant or r.new_unscoped)`,
     [
       tenantId,
       rows.map((r) => r.id),
@@ -81,6 +97,9 @@ export async function restrictedReplies(db: Db, tenantId: string, rows: readonly
       rows.map((r) => r.productId),
       rows.map((r) => r.variantId),
       rows.map((r) => r.digest),
+      pending.map((r) => r.id),
+      pending.map((r) => r.digest),
+      pending.map((r) => r.variantId),
     ],
   );
   for (const { id, digest } of blocked.rows) {

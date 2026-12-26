@@ -1756,31 +1756,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
           // Resolve the whole group first. A later row can link a private source
           // reference to a different source ID with the same review content.
-          const pending = new Map<string, Set<string | null>>();
+          const pending = [];
           for (const veto of vetoes) {
             const { source, sourceId, replyBody, variantId } = veto.row;
             const ref = source + "\0" + sourceId;
             const match = refs.get(ref);
             if (!replyBody || erased.refs.has(ref) || !match || !matchesVeto(veto, match)) continue;
-            const key = match.id + ":" + sha256Hex(replyBody);
-            const variants = pending.get(key) ?? new Set<string | null>();
-            variants.add(variantId ?? null);
-            pending.set(key, variants);
+            pending.push({
+              id: match.id,
+              digest: sha256Hex(replyBody),
+              variantId: variantId ?? null,
+            });
           }
-          const blocked = erased.hasReplyRestrictions
-            ? await restrictedReplies(db, tenantId, candidates)
-            : new Map<string, Set<string>>();
-          // The review has one imported reply. If the same text has conflicting
-          // permissions on that review, withhold all copies of the text.
-          for (const { id, digest, variantId } of candidates) {
-            if (!digest) continue;
-            const variants = pending.get(id + ":" + digest);
-            if (variants && (!variantId || variants.has(null) || variants.has(variantId))) {
-              const bodies = blocked.get(id) ?? new Set<string>();
-              bodies.add(digest);
-              blocked.set(id, bodies);
-            }
-          }
+          const blocked = await restrictedReplies(db, tenantId, candidates, pending);
           for (const { id, digest, index } of candidates) {
             if (digest && blocked.get(id)?.has(digest))
               rows[index] = { ...rows[index]!, privateReply: true };

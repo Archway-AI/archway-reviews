@@ -398,3 +398,20 @@ it.each(["shopify", "commerce"] as const)(
     }
   },
 );
+
+it("forecasts continued visibility of a previously published unscoped reply", async () => {
+  const { core, upload, reads, service, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "visible.example.org" });
+    await upload(id, row("r", "41", "Thanks"));
+    const incoming = [row("r", "41", "Thanks", "false", "22"), row("r", "41", "Thanks")];
+    const preview = await service().previewCsv!(id, "yotpo_csv", [header, ...incoming].join("\n"));
+    await upload(id, ...incoming);
+    expect((await reads.productPage(id, "41", {})).reviews[0]?.replies.map((r) => r.body)).toEqual([
+      "Thanks",
+    ]);
+    expect(preview.rows.map((r) => r.privateReply)).toEqual([true, false]);
+  } finally {
+    await close();
+  }
+});
