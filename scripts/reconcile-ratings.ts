@@ -31,9 +31,9 @@ const isDigest = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9
 const isList = (x: unknown): x is string[] =>
   Array.isArray(x) && x.length > 0 && x.length <= 64 && x.every(isDigest);
 
-// This schema is flat, with arrays of strings only. On valid JSON, each
-// unquoted colon counts one field, including any repetition JSON.parse hid.
-function receiptFieldCount(json: string) {
+// The receipt and page rows have fixed, flat fields. Count unquoted colons
+// before accepting the parsed shape so a repeated name cannot hide a value.
+function fieldCount(json: string) {
   let quoted = false;
   let count = 0;
   for (let i = 0; i < json.length; i++) {
@@ -52,7 +52,7 @@ function receipt(path: string | undefined, pin: string | undefined) {
   if (
     !isRecord(r) ||
     Object.keys(r).length !== 11 ||
-    receiptFieldCount(json) !== 11 ||
+    fieldCount(json) !== 11 ||
     (r.host !== "shopify" && r.host !== "commerce") ||
     (r.vendor !== "yotpo" && r.vendor !== "judgeme" && r.vendor !== "okendo") ||
     typeof r.tenantId !== "string" ||
@@ -77,18 +77,25 @@ function receipt(path: string | undefined, pin: string | undefined) {
   throw new Error("Invalid inventory receipt");
 }
 
-function* files(paths: string[], expected?: string[]) {
+function page(json: string, fields: 2 | 3): unknown[] {
+  const rows: unknown = JSON.parse(json);
+  if (!Array.isArray(rows) || fieldCount(json) !== rows.length * fields)
+    throw new Error("Invalid page fields");
+  return rows;
+}
+
+function* files(paths: string[], fields: 2 | 3, expected?: string[]) {
   let budget = 64 * 1024 * 1024;
   if (paths.length > 64 || (expected && expected.length !== paths.length))
     throw new Error("Wrong part count");
   for (const [index, path] of paths.entries()) {
     const bytes = readBounded(path, budget, expected?.[index]);
     budget -= bytes.length;
-    yield JSON.parse(bytes.toString("utf8")) as unknown;
+    yield page(bytes.toString("utf8"), fields);
   }
 }
 
-const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
+const read = (path: string) => page(readFileSync(path, "utf8"), 3);
 
 function run(args: string[]) {
   const [left, right, flag, catalog] = args;
@@ -119,9 +126,9 @@ function run(args: string[]) {
     }
   }
   const report = reconcileRatingParts(
-    files(source, proof?.source),
-    files(candidate, proof?.candidate),
-    files(inventory, proof?.inventory),
+    files(source, 3, proof?.source),
+    files(candidate, 3, proof?.candidate),
+    files(inventory, 2, proof?.inventory),
   );
   return proof ? { ...report, receiptSha256: proof.pin } : report;
 }
