@@ -308,6 +308,25 @@ function upstream(response: () => Response = () => Response.json({ items: [] }))
 describe("BFF proxy", () => {
   const liveEnv = { REVIEWS_API_URL: "https://api.example.test/base" };
 
+  it.each([
+    ["content-length", "3145728", "upstream_response_too_large"],
+    ["content-type", "text/html", "upstream_unexpected_content_type"],
+  ] as const)(
+    "returns the %s refusal even if upstream cancellation stalls",
+    async (header, value, error) => {
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const h = handler(
+        liveEnv,
+        async () => new Response(new ReadableStream({ cancel }), { headers: { [header]: value } }),
+      );
+      const response = await get(h, "/api/v1/admin/reviews?export=rows");
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({ error });
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+    2000,
+  );
+
   it("forwards only allowlisted headers to allowlisted upstream paths", async () => {
     const fetchImpl = upstream();
     const res = await get(handler(liveEnv, fetchImpl), "/api/v1/admin/reviews?state=published", {

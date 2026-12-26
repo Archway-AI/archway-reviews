@@ -631,7 +631,7 @@ async function proxy(
         : MAX_UPSTREAM_RESPONSE_BYTES;
   const declaredLen = upstream.headers.get("content-length");
   if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > limit)) {
-    await upstream.body?.cancel().catch(() => undefined);
+    void upstream.body?.cancel().catch(() => undefined);
     return json(502, { error: "upstream_response_too_large" });
   }
   if (mediaPreview) {
@@ -655,7 +655,7 @@ async function proxy(
   }
   const contentType = upstream.headers.get("content-type") ?? "application/json";
   if (contentType.toLowerCase().startsWith("text/html")) {
-    await upstream.body?.cancel().catch(() => undefined);
+    void upstream.body?.cancel().catch(() => undefined);
     return json(502, { error: "upstream_unexpected_content_type" });
   }
   const bytes = await readCapped(upstream.body, limit).catch(() => null);
