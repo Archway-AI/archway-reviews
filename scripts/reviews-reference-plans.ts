@@ -258,8 +258,9 @@ export const localChecks: LocalCheck[] = [
     id: "M02",
     tasks: ["Overlap a delta"],
     scope:
-      "Synthetic overlap, batch hashes and current review and imported reply fields on offline PostgreSQL snapshots. No verification of vendor ownership or historical outcomes per row.",
+      "Synthetic overlap, rejection of ambiguous receipts, batch hashes and current review and imported reply fields on offline PostgreSQL snapshots. No verification of vendor ownership or historical outcomes per row.",
     files: [
+      "test/domain/export-receipts.test.ts",
       "test/service/migration-cutover.test.ts",
       "test/service/reconcile-review-ledger.test.ts",
     ],
@@ -408,8 +409,9 @@ export const localChecks: LocalCheck[] = [
     id: "R04",
     tasks: ["Check the audit trail"],
     scope:
-      "One confirmed publish or reject decision and its direct reversal in the open queue receipt. No history search after reload or for unknown outcomes.",
+      "Read-only history of a publish or reject decision and its direct reversal by decision ID or Studio batch and review ID. Unknown outcomes require an explicit lookup. No directory search or cross-session bulk recovery.",
     files: [
+      "scripts/check-offpage-moderation.mjs",
       "test/api/w0d-bulk-moderation-and-reply-edit.test.ts",
       "apps/admin/test/w0d-queue-bulk.test.tsx",
       "scripts/check-studio-inbox.mjs",
@@ -591,6 +593,17 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "S03",
+    tasks: ["Search and sort"],
+    scope:
+      "Local product widget in English, French and Arabic. Invalid input, multiword search, clearing while sorted and keyboard focus. Synthetic API queries cover sort cursors. No installed storefront or native-language signoff.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-filters.mjs",
+      "packages/reviews-widgets/test/i18n.test.ts",
+      "test/api/w1b-public-filters.test.ts",
+    ],
+  },
+  {
+    id: "S03",
     tasks: ["Intersect attribute filters", "Check counts and pagination"],
     scope: "Synthetic public API and widget with combined buyer attributes across pages.",
     files: ["test/api/w1b-public-filters.test.ts", "packages/reviews-widgets/test/reviews.test.ts"],
@@ -673,7 +686,7 @@ export const localChecks: LocalCheck[] = [
     id: "S06",
     tasks: ["Surface counterexamples", "Abstain with sparse evidence", "Refresh after erasure"],
     scope:
-      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Spanish mixed-content reviews are excluded. No general product advice.",
+      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Compound Spanish sentences require a direct claim in every clause. No general product advice.",
     files: [
       "test/domain/fit-evidence.test.ts",
       "test/service/fit-evidence.test.ts",

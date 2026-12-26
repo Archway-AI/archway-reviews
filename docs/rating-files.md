@@ -144,3 +144,17 @@ On 26 December 2026 the shared 12-core Apple M6 ran the release build at `a9671e
 The benchmark checked 1,030 exit codes and reports against independently generated answers, including two warm-up pairs per case. Rust finished first in all 505 measured pairs. With 101 observations per engine and case, nearest-rank p99 is the second slowest observation. Shared load varied across cases. Compare engines within a case.
 
 A separate 21-pair comparison against Rust at `895d466b` covered six unpinned cases. With 100,001 subjects and a separate inventory, median time fell from 109.4 to 69.9 ms and median peak RSS from 49.5 to 37.9 MiB. The revised reader borrows fields from bounded files and keeps source counts and candidate differences in one table. The maximum benefit depends on how much of the result must be serialized. Keep the in-process TypeScript path for data already loaded by the application.
+
+## Reject ambiguous pages in a single Rust pass
+
+On 26 December 2026 the previous command at `1a6130a3` accepted two different star arrays in a single approved row when the last array matched. The [regression](../test/domain/rating-files.test.ts) pins the ambiguous file itself and requires exit 2 with no report. The Rust reader at `7fb33b62` decodes each field once and refuses repeats. Node also checks the count of fields in the original JSON against the required flat schema. Use the corrected Node command as the fallback if the native binary is unavailable. Keep a rejection blocked across both commands.
+
+The Mini ran the same release benchmark against the two Rust builds, with Rust 1.95.0, 12 Apple M6 cores available, alternating order, two warm-ups and 21 timed pairs per case. Each process read local files, checked pins and wrote a complete byte-checked report. The six long-ID receipt scopes reuse synthetic subjects. Across their 126 pairs the median fell from 201.69 to 174.34 ms, p95 from 237.37 to 210.53 ms and p99 from 246.53 to 216.10 ms. Median CPU fell from 199.04 to 169.97 ms. Median peak RSS remained near 36 MiB. The new reader won 125 pairs. At seven subjects the median increased from 2.28 to 2.32 ms. The paged 300,000-subject median fell from 389.72 to 302.07 ms. These are shared-machine observations, excluding export collection, database work and approval time.
+
+Build both releases with the locked manifests. Run the following from the corrected checkout with `PREVIOUS` pointing to the trusted earlier binary.
+
+```sh
+python3 tools/reviews-ratings/benchmark.py --receipts --pairs 21 --baseline-native "$PREVIOUS"
+python3 tools/reviews-ratings/benchmark.py --full-pages --pairs 21 --baseline-native "$PREVIOUS"
+python3 tools/reviews-ratings/benchmark.py --paged --pairs 21 --baseline-native "$PREVIOUS"
+```
