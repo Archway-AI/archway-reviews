@@ -236,7 +236,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     if (!page) return summary;
     const tenants = page.rows.slice(0, TENANTS_PER_TICK);
     const hasMorePages = page.rows.length > TENANTS_PER_TICK;
-    let lastProcessedId: string | null = cursor;
+    let lastVisitedId: string | null = cursor;
     let exitedEarly = false;
     let modelCallsLeft = deps.aiModelCallsPerTick ?? 4;
 
@@ -245,6 +245,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         exitedEarly = true;
         break;
       }
+      // A clean redaction or failed install check can use the whole budget.
+      // Resume after that store, and revisit it on the next pass.
+      lastVisitedId = id;
       if (redacted && !((await attempt("tenants", () => hasPendingCleanup(id))) ?? true)) continue;
       const hostActive = await attempt("install", () =>
         withTenantTransaction(deps.pool, id, async (db) => {
@@ -444,9 +447,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           emailsClearedOn.set(id, today);
         }
       }
-      lastProcessedId = id;
     }
-    cursor = exitedEarly ? lastProcessedId : hasMorePages ? (tenants.at(-1)?.id ?? null) : null;
+    cursor = exitedEarly || hasMorePages ? lastVisitedId : null;
     return summary;
   }
 

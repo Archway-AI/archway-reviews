@@ -7,6 +7,7 @@ import {
   createMemoryBillingProvider,
   createOutboundWebhookService,
 } from "../../src/service/webhooks-and-billing.ts";
+import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead } from "../support/world.ts";
@@ -103,3 +104,47 @@ it("shares only concurrent lookups in a tenant batch and sends every event once"
     await w.close();
   }
 }, 120000);
+
+it.each([1, 8, 32, 101])(
+  "visits the webhook queue with a redacted prefix of %i under a one-store tick budget",
+  async (idle) => {
+    const w = await createWorld();
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < idle + 2; i++) ids.push((await w.tenant()).id);
+      const ordered = ids.toSorted();
+      const live = ordered.slice(idle);
+      await w.pool.query(
+        "update tenant set uninstalled_at = now(), redact_requested_at = now(), redacted_at = now() where id = any($1)",
+        [ordered.slice(0, idle)],
+      );
+      const queues: string[] = [];
+      let wall = 0;
+      const runner = createReviewsWorkerRunner({
+        pool: w.pool,
+        clock: w.clock,
+        requests: null,
+        core: { sweepDeadlines: async () => [] },
+        cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) },
+        outboundWebhooks: {
+          dispatchDueDeliveries: async (id) => {
+            queues.push(id);
+            return { claimed: 0, delivered: 0, retried: 0, deadLettered: 0 };
+          },
+        },
+        tickBudgetMs: 2,
+        wallNowMs: () => wall++,
+      });
+      for (let cycle = 0; cycle < 2; cycle++) {
+        for (let tick = 0; tick < ids.length; tick++) {
+          const summary = await runner.runTick();
+          expect(summary.errors).toBe(0);
+          expect(summary.tenantsProcessed).toBe(tick < idle ? 0 : 1);
+        }
+        expect(queues.splice(0)).toEqual(live);
+      }
+    } finally {
+      await w.close();
+    }
+  },
+);

@@ -40,3 +40,15 @@ Run the two timing probes without external accounts or network traffic. Each use
 pnpm test --maxWorkers=1 test/service/webhooks-and-billing.test.ts test/service/w2c-integration-delivery.test.ts -t 'observes Retry-After'
 pnpm test --maxWorkers=1 test/domain/webhooks-and-billing.test.ts test/service/webhooks-and-billing.test.ts -t 'Retry-After|pins the real https'
 ```
+
+## Resume after an inactive shop
+
+A fully redacted shop with no cleanup can still consume the remaining worker budget while the database checks for pending cleanup. The worker now advances the in-memory cursor for each store it starts inspecting. When the next check exceeds the tick budget, processing resumes after the inspected store. The same rule applies if a store's installation check fails. The store is eligible for another check on the next pass. Stores beyond the budget stay in line. A restart still begins at the first store.
+
+Run the scheduling fixture with PostgreSQL 18. It allows one store per tick using an injected clock and counts webhook queue visits over two passes.
+
+```sh
+pnpm test --maxWorkers=1 test/service/webhook-dispatch-scale.test.ts -t 'visits the webhook queue'
+```
+
+On the previous worker, 1, 8 and 32 idle stores ahead of two active stores each blocked the first expected active visit. The corrected fixture also covers 101 idle stores, crossing the 100-store page size. Each active queue must receive one visit per pass and no idle queue may receive a visit. This checks cursor progress only. It does not bound the time spent on one store or guarantee progress if a tick runs out before reaching any store.
