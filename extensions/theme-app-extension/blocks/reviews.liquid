@@ -264,9 +264,9 @@
           {% if rev.originalBody != blank %}
             <details class="archway-review-original">
               <summary>{{ 'reviews.translation.view_original' | t }}</summary>
-              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}>
-                {% if rev.originalTitle != blank %}<h3>{{ rev.originalTitle | escape }}</h3>{% endif %}
-                <p>{{ rev.originalBody | escape }}</p>
+              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}>
+                {% if rev.originalTitle != blank %}<h3 dir="auto">{{ rev.originalTitle | escape }}</h3>{% endif %}
+                <p dir="auto">{{ rev.originalBody | escape }}</p>
               </div>
             </details>
           {% endif %}

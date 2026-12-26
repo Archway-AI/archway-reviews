@@ -215,8 +215,10 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       ),
     ).toHaveLength(3);
     expect(liquid).toContain(
-      `{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}`,
+      `{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}`,
     );
+    expect(liquid).toContain('<h3 dir="auto">{{ rev.originalTitle | escape }}');
+    expect(liquid).toContain('<p dir="auto">{{ rev.originalBody | escape }}');
   });
 
   it("isolates untranslated buyer text in RTL theme sections", () => {

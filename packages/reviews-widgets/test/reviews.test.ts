@@ -1392,6 +1392,27 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(q(el, ".ar-hub[role=region]")!.getAttribute("dir")).toBe("ltr");
   });
 
+  it("lets a Persian original use its own direction when toggled", async () => {
+    setup({
+      reviews: [
+        review("r1", {
+          title: "Hat",
+          body: "Fits well.",
+          isTranslated: true,
+          translatedFrom: "fa",
+          originalTitle: "A tall hat.",
+          originalBody: "کلاه خوبی است.",
+        }),
+      ],
+    });
+    const el = await ready({ locale: "en" });
+    const card = q(el, ".ar-card")!;
+    card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!.click();
+    expect(card.querySelector("[part=review-body]")!.getAttribute("lang")).toBe("fa");
+    expect(card.querySelector("[part=review-body]")!.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+  });
+
   it("labels a machine translation and swaps in the original on request", async () => {
     setup({
       reviews: [

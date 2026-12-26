@@ -250,15 +250,15 @@ function reviewText(review: Review): Node[] {
     type: "button",
     class: "ar-link",
     part: "translation-toggle",
-    "aria-pressed": "false",
   });
   const paint = () => {
     const text = original ? tr : review;
     title.textContent = text.title;
     title.hidden = !text.title;
     body.textContent = text.body;
+    const direction = original && langDir(tr.from).dir === "rtl" ? "rtl" : "auto";
     for (const el of [title, body]) {
-      el.dir = original ? langDir(tr.from).dir : "auto";
+      el.dir = direction;
       if (original) el.lang = tr.from;
       else el.removeAttribute("lang");
     }

@@ -306,7 +306,8 @@ function langAttrs(tag: string | undefined, locale: WidgetLocale): string {
   // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
   const primary = tag.split("-")[0]!.toLowerCase();
   const direction = widgetDirection(primary);
-  const explicit = direction === "rtl" || widgetDirection(locale) === "rtl";
+  const explicit =
+    direction === "rtl" || (isWidgetLocale(primary) && widgetDirection(locale) === "rtl");
   return ` lang="${escapeHtml(tag)}"${explicit ? ` dir="${direction}"` : ""}`;
 }
 
@@ -329,8 +330,13 @@ function renderTranslationNotice(
   const fromAttr = from ? ` data-translated-from="${escapeHtml(from)}"` : "";
   const notice = `<p class="archway-review-translation"${fromAttr}>${parts.join(" · ")}</p>`;
   if (typeof r.originalBody !== "string") return notice;
-  const originalTitle = r.originalTitle ? `<h3>${escapeHtml(r.originalTitle)}</h3>` : "";
-  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from, locale)}>${originalTitle}<p>${escapeHtml(r.originalBody)}</p></div></details>`;
+  // A review may be written in a language the storefront does not translate into.
+  // Let title and body resolve independently when its direction is unknown.
+  const direction = isWidgetLocale(from?.split("-")[0]?.toLowerCase()) ? "" : ' dir="auto"';
+  const originalTitle = r.originalTitle
+    ? `<h3${direction}>${escapeHtml(r.originalTitle)}</h3>`
+    : "";
+  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from, locale)}>${originalTitle}<p${direction}>${escapeHtml(r.originalBody)}</p></div></details>`;
 }
 
 /**

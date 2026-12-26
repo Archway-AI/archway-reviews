@@ -407,6 +407,26 @@ describe("localized rendering", () => {
     expect(toEnglish).toContain(`<div lang="${locale}" dir="rtl">`);
   });
 
+  it.each(["fa", "ur-PK"])("isolates %s originals from the widget language", (translatedFrom) => {
+    for (const locale of ["en", "ar", "he"]) {
+      const html = renderReviewListHtml(
+        [
+          review({
+            isTranslated: true,
+            translatedTo: locale,
+            translatedFrom,
+            originalTitle: "A tall hat.",
+            originalBody: "کلاه خوبی است.",
+          }),
+        ],
+        { locale },
+      );
+      expect(html).toContain(
+        `<div lang="${translatedFrom}"><h3 dir="auto">A tall hat.</h3><p dir="auto">کلاه خوبی است.</p></div>`,
+      );
+    }
+  });
+
   it.each(NON_ENGLISH)("%s renders no English chrome in the section", (locale) => {
     const html = section(locale);
     for (const english of [

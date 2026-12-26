@@ -69,7 +69,6 @@ button{cursor:pointer}
 .ar-num{font-variant-numeric:tabular-nums}
 .ar-badges{display:inline-flex;flex-wrap:wrap;gap:.3rem}
 .ar-badge{display:inline-flex;align-items:center;gap:.25em;padding:.05rem .5rem;border-radius:999px;font-size:.75rem;font-weight:600;line-height:1.6;border:1px solid currentColor;overflow-wrap:anywhere}
-.ar-badge svg{width:12px;height:12px}
 .ar-badge-verified{border-color:var(--_accent)}
 .ar-badge-insider,.ar-badge-incentive{color:var(--_text);background:var(--_surface);border-color:var(--_border)}
 .ar-error,.ar-empty{padding:1rem;border-radius:var(--_radius);background:var(--_surface);color:var(--_muted);margin:0}

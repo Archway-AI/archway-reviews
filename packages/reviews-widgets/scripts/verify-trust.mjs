@@ -115,6 +115,16 @@ try {
                 originalTitle: "A tall hat.",
                 originalBody: "Fits well.",
               },
+              {
+                ...reviews[1],
+                id: "persian",
+                isTranslated: true,
+                translatedFrom: "fa",
+                translatedTo: "ar",
+                title: null,
+                originalTitle: "A tall hat.",
+                originalBody: "کلاه خوبی است.",
+              },
             ],
             { locale, showVerifiedBadge },
           )
@@ -167,6 +177,13 @@ try {
       return Math.round(performance.now() * 10) / 10;
     });
     const count = requests.length;
+    const check = card.locator(".ar-badge-verified svg");
+    if (showVerifiedBadge) {
+      const bounds = await check.boundingBox();
+      assert.ok(bounds && bounds.width === 12 && bounds.height === 12, "Verified icon size");
+    } else {
+      assert.equal(await check.count(), 0);
+    }
     if (host === "headless" && language === "ar") {
       const original = page.locator("#review-translated .archway-review-original");
       await original.locator("summary").focus();
@@ -174,6 +191,13 @@ try {
       await original.locator("div").waitFor();
       assert.ok(await endsOnRight(original.locator("h3")), "English original title inherited RTL");
       assert.ok(await endsOnRight(original.locator("p")), "English original body inherited RTL");
+      await page.keyboard.press("Enter");
+      const persian = page.locator("#review-persian .archway-review-original");
+      await persian.locator("summary").focus();
+      await page.keyboard.press("Enter");
+      await persian.locator("div").waitFor();
+      assert.ok(await endsOnRight(persian.locator("h3")), "Latin title inherited RTL");
+      assert.ok(!(await endsOnRight(persian.locator("p"))), "Persian body inherited LTR");
       await page.keyboard.press("Enter");
       const plain = page.locator(".archway-reviews-list #review-plain");
       assert.ok(await endsOnRight(plain.locator("h3")));
