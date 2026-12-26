@@ -1,7 +1,8 @@
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 import { isSafeKey } from "./safe-key.ts";
+import { FIT_LIMIT, FIT_MIN_REVIEWS, hasNarrowSample } from "./fit-thresholds.ts";
 
-export const FIT_LIMIT = 500;
+export { FIT_LIMIT };
 export const FIT_PERIOD = 28 * 86400000;
 export interface FitReview {
   id: string;
@@ -9,8 +10,6 @@ export interface FitReview {
   body: string;
   variantId?: string | null;
 }
-const MIN_REVIEWS = 10;
-const MIN_NARROW = 3;
 interface VariantSample {
   sampled: number;
   narrow: number;
@@ -159,8 +158,8 @@ export function compareFit(
   const comparable =
     !current.truncated &&
     !previous.truncated &&
-    current.sampled >= MIN_REVIEWS &&
-    previous.sampled >= MIN_REVIEWS;
+    current.sampled >= FIT_MIN_REVIEWS &&
+    previous.sampled >= FIT_MIN_REVIEWS;
   const difference = comparable
     ? current.mentions.narrow / current.sampled - previous.mentions.narrow / previous.sampled
     : null;
@@ -176,7 +175,9 @@ export function compareFit(
         : ("mentions" as const),
     narrowShareChangePoints: difference === null ? null : Math.round(difference * 1000) / 10,
     recurringNarrowFit:
-      comparable && current.mentions.narrow >= MIN_NARROW && previous.mentions.narrow >= MIN_NARROW,
+      comparable &&
+      hasNarrowSample(current.sampled, current.mentions.narrow) &&
+      hasNarrowSample(previous.sampled, previous.mentions.narrow),
     fallback: insufficient ? ("read_reviews" as const) : null,
   };
 }
@@ -203,10 +204,8 @@ export function merchantFitReport(
     const previous = before.get(variantId);
     if (
       previous &&
-      current.sampled >= MIN_REVIEWS &&
-      previous.sampled >= MIN_REVIEWS &&
-      current.narrow >= MIN_NARROW &&
-      previous.narrow >= MIN_NARROW
+      hasNarrowSample(current.sampled, current.narrow) &&
+      hasNarrowSample(previous.sampled, previous.narrow)
     ) {
       recurringVariants.push({ variantId, current, previous });
     }

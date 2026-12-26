@@ -8,6 +8,13 @@ import type {
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
+import { isSafeKey } from "../../../src/domain/safe-key.ts";
+import { hasNarrowSample } from "../../../src/domain/fit-thresholds.ts";
+import type {
+  FitEvidence,
+  MerchantFitEvidence,
+  RecurringFitVariant,
+} from "../../../src/domain/fit-evidence.ts";
 import { SMS_PROVIDERS, type SmsRequestSettings } from "../../../src/domain/sms-settings.ts";
 import {
   FLOATING_TAB_POSITIONS,
@@ -946,7 +953,7 @@ export interface ReviewsAdminClient {
     replyId: string,
     input: { readonly body: string; readonly leadOverride?: boolean },
   ): Promise<AdminReply>;
-  getFitEvidence(productId: string, variantId?: string): Promise<FitEvidence>;
+  getFitEvidence(productId: string, variantId?: string): Promise<MerchantFitEvidence>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -2195,8 +2202,6 @@ const isQuestion = shape<AdminQaQuestion>({
   answers: optional(arrayOf(isListedAnswer)),
   answerCount: optional(isCount),
 });
-/** Answers and their total come together, belong to the question, and never exceed the total. */
-import type { FitEvidence } from "../../../src/domain/fit-evidence.ts";
 const isFitWindow = shape<FitEvidence["current"]>({
   from: isId,
   untilExclusive: isId,
@@ -2217,7 +2222,17 @@ const isFitWindow = shape<FitEvidence["current"]>({
     }),
   ),
 });
-const isFitEvidence = shape<FitEvidence>({
+const isNarrowSample: Shape = (value) =>
+  isRecord(value) &&
+  isCount(value.sampled) &&
+  isCount(value.narrow) &&
+  hasNarrowSample(value.sampled, value.narrow);
+const isRecurringVariant = shape<RecurringFitVariant>({
+  variantId: (value) => isString(value) && isSafeKey(value),
+  current: isNarrowSample,
+  previous: isNarrowSample,
+});
+const isFitEvidenceShape = shape<MerchantFitEvidence>({
   topic: (x) => x === "width",
   language: (x) => x === "en",
   current: isFitWindow,
@@ -2225,8 +2240,34 @@ const isFitEvidence = shape<FitEvidence>({
   status: oneOf("mixed", "mentions", "insufficient"),
   narrowShareChangePoints: nullable(isNumber),
   recurringNarrowFit: isBoolean,
+  recurringVariants: optional(arrayOf(isRecurringVariant)),
   fallback: (x) => x === null || x === "read_reviews",
 });
+function isFitEvidence(value: unknown): boolean {
+  if (!isFitEvidenceShape(value)) return false;
+  const report = value as MerchantFitEvidence;
+  const rows = report.recurringVariants;
+  if (!rows?.length) return true;
+  if (
+    !report.recurringNarrowFit ||
+    report.status === "insufficient" ||
+    new Set(rows.map((row) => row.variantId)).size !== rows.length
+  )
+    return false;
+  for (const period of ["current", "previous"] as const) {
+    const totals = report[period];
+    if (totals.truncated) return false;
+    let available = totals.sampled,
+      narrow = totals.mentions.narrow;
+    for (const row of rows) {
+      available -= row[period].sampled;
+      narrow -= row[period].narrow;
+    }
+    if (narrow < 0 || available < narrow) return false;
+  }
+  return true;
+}
+/** Answers and their total come together, belong to the question, and never exceed the total. */
 function isListedQuestion(value: unknown): boolean {
   if (!isQuestion(value)) return false;
   const { id, answers, answerCount } = value as AdminQaQuestion;
