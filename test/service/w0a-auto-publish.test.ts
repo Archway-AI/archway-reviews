@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
 import {
   createReviewCore,
   type ReviewCore,
   type ReviewLifecycleEvent,
 } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { insertSanitizedMedia } from "../../src/store/requests.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
 import { lead, reviewInput, TestClock } from "../support/world.ts";
 
@@ -204,5 +207,41 @@ describe("W0-A publish_policy.auto_publish_clean (rating-blind, flag-gated)", ()
       published_revision: 2,
       published_rating: 3,
     });
+  });
+
+  it("keeps a waiting photo hidden when the rule publishes the buyer's next text", async () => {
+    const { tenantId } = await tenant(true);
+    const { reviewId } = await submit(tenantId, 4, "Nice mug, solid weight.", 7);
+    const { mediaId } = await withTenantTransaction(db.pool, tenantId, (tx) =>
+      insertSanitizedMedia(tx, {
+        tenantId,
+        reviewId,
+        storageKey: `auto/${reviewId}.png`,
+        mimeType: "image/png",
+        byteLength: 1,
+        sha256: "a".repeat(64),
+        width: 1,
+        height: 1,
+        now: clock.now(),
+      }),
+    );
+
+    await core.submitRevision(tenantId, reviewId, { body: "Still great.", rating: 4 });
+
+    const reads = createPublicReads(db.pool);
+    const mediaUrlFor = (id: string) => `https://reviews.example.org/media/${id}`;
+    const shown = await reads.review(tenantId, reviewId, mediaUrlFor);
+    expect(shown).toMatchObject({ body: "Still great." });
+    const publicAnswers = JSON.stringify([
+      shown,
+      await reads.productPage(tenantId, "prod-7", { mediaUrlFor }),
+      await reads.productWidgetBundle(tenantId, "prod-7", { mediaUrlFor }),
+    ]);
+    expect(publicAnswers).not.toContain(mediaId);
+    expect(await reads.publishedMediaBlobRef(tenantId, mediaId)).toBeNull();
+    const queue = await core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.media?.map((photo) => photo.status))).toEqual([
+      ["pending"],
+    ]);
   });
 });
