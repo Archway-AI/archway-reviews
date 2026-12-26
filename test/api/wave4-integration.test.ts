@@ -157,6 +157,8 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         });
         await billing.recordSubscriptionUpdate(id, { planTier: "enterprise", status: "active" });
         for (const args of [
+          { language: "de" },
+          { language: null },
           { minRating: 4 },
           { variantId: "" },
           { productId: "not a key" },
@@ -240,6 +242,37 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         expect(await read({ variantId: "v2" })).toMatchObject({
           data: { status: "insufficient", current: { sampled: 0, citations: [] } },
         });
+        const spanish = await core.submitReview(
+          id,
+          reviewInput({
+            subject: { kind: "product", productId: "boots", variantId: "v1" },
+            content: { rating: 5, body: "La puntera es estrecha." },
+            language: "es",
+          }),
+        );
+        await core.decide(
+          id,
+          spanish.reviewId,
+          { action: "publish", revision: 1 },
+          lead,
+          "publish-es",
+        );
+        const localized = await read({ language: "es", variantId: "v1" });
+        expect(localized).toMatchObject({
+          untrustedUserContent: true,
+          data: {
+            language: "es",
+            status: "insufficient",
+            current: {
+              sampled: 1,
+              citations: [
+                { reviewId: spanish.reviewId, quote: "La puntera es estrecha.", signal: "narrow" },
+              ],
+            },
+          },
+        });
+        expect(JSON.stringify(localized)).not.toContain("recurringVariants");
+        expect(await read({ language: "en" })).toEqual(report);
         await core.eraseReview(id, ids[0]!);
         const after = await read();
         expect(after).toMatchObject({

@@ -31,6 +31,19 @@ import type { AdminAuthContext } from "./admin-profile.ts";
 import { isPublicKeySyntax } from "./path.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
+function fitQuery(params: URLSearchParams) {
+  const variant = params.get("variantId");
+  const language = params.get("language") ?? "en";
+  if (
+    (variant !== null && !isSafeKey(variant)) ||
+    params.getAll("variantId").length > 1 ||
+    (language !== "en" && language !== "es") ||
+    params.getAll("language").length > 1
+  )
+    throw new ReviewError("invalid_command");
+  return { variant, language } as const;
+}
+
 interface PublicQaAndAiHandlerDeps {
   readonly pool: pg.Pool;
   readonly qaAndAi: QaAndAiService;
@@ -197,13 +210,14 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         case "fit-evidence": {
           if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi"))
             return notFound();
-          const variant = url.searchParams.get("variantId");
-          if (
-            (variant !== null && !isSafeKey(variant)) ||
-            url.searchParams.getAll("variantId").length > 1
-          )
-            return jsonResponse(400, { error: "invalid_command" });
-          const result = await qaAndAi.getFitEvidence(tenant.id, productId, variant);
+          const { variant, language } = fitQuery(url.searchParams);
+          const result = await qaAndAi.getFitEvidence(
+            tenant.id,
+            productId,
+            variant,
+            "public",
+            language,
+          );
           const linked = (window: typeof result.current) => ({
             ...window,
             citations: window.citations.map((c) => ({
@@ -389,14 +403,12 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       switch (request.method + " " + match[1] + "/" + match[3]) {
         case "GET ai/products/fit-evidence": {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
-          const variant = url.searchParams.get("variantId");
-          if (
-            !isSafeKey(id) ||
-            (variant !== null && !isSafeKey(variant)) ||
-            url.searchParams.getAll("variantId").length > 1
-          )
-            throw new ReviewError("invalid_command");
-          return jsonResponse(200, await qaAndAi.getFitEvidence(tenantId, id, variant, "merchant"));
+          if (!isSafeKey(id)) throw new ReviewError("invalid_command");
+          const { variant, language } = fitQuery(url.searchParams);
+          return jsonResponse(
+            200,
+            await qaAndAi.getFitEvidence(tenantId, id, variant, "merchant", language),
+          );
         }
         case "POST qa/questions/moderate": {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");

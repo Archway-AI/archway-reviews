@@ -6,6 +6,7 @@ import {
   fitWindow,
   merchantFitReport,
   type FitReview,
+  type FitLanguage,
 } from "../domain/fit-evidence.ts";
 
 /** Read both periods and only published revisions in one snapshot. No generated text or cached excerpts. */
@@ -16,6 +17,7 @@ export async function productFit(
   variant: string | null,
   now: Date,
   audience: "public" | "merchant" = "public",
+  language: FitLanguage = "en",
 ) {
   const end = now.getTime() + 1;
   const { rows } = await db.query<FitReview & { period: number }>(
@@ -29,7 +31,7 @@ export async function productFit(
   join tenant t on t.id=r.tenant_id and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
   where r.tenant_id=$1 and r.product_id=$2 and r.state='published' and rv.erased_at is null
     and ($3::text is null or r.variant_id=$3)
-    and (r.language is null or r.language='en')
+    and (r.language=$8 or ($8='en' and r.language is null))
     and r.submitted_at>=p.lo and r.submitted_at<p.hi
   order by r.submitted_at desc,r.id desc limit $7
  ) v
@@ -42,11 +44,16 @@ export async function productFit(
       new Date(end - FIT_PERIOD),
       new Date(end),
       FIT_LIMIT + 1,
+      language,
     ],
   );
   const recent = rows.filter((r) => r.period === 1);
   const earlier = rows.filter((r) => r.period === 0);
   return audience === "merchant" && variant === null
-    ? merchantFitReport(recent, earlier, end)
-    : compareFit(fitWindow(recent, end), fitWindow(earlier, end - FIT_PERIOD));
+    ? merchantFitReport(recent, earlier, end, language)
+    : compareFit(
+        fitWindow(recent, end, language),
+        fitWindow(earlier, end - FIT_PERIOD, language),
+        language,
+      );
 }

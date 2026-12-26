@@ -1,3 +1,4 @@
+import { spanishFitExcerpts } from "./fit-spanish.ts";
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 import { isSafeKey } from "./safe-key.ts";
 import { FIT_LIMIT, FIT_MIN_REVIEWS, hasNarrowSample } from "./fit-thresholds.ts";
@@ -19,6 +20,7 @@ export interface RecurringFitVariant {
   current: VariantSample;
   previous: VariantSample;
 }
+export type FitLanguage = "en" | "es";
 export type FitSignal = "narrow" | "wide" | "standard";
 // Match the start of a clause so an unrelated subject ("the packaging was narrow")
 // cannot leave behind a free-floating "was narrow" match.
@@ -83,7 +85,8 @@ function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
 }
 
 // Exact excerpts only. A weak, negated or hypothetical phrase should not count as a complaint.
-export function fitExcerpts(body: string) {
+export function fitExcerpts(body: string, language: FitLanguage = "en") {
+  if (language === "es") return spanishFitExcerpts(body);
   const found = new Map<FitSignal, string>();
   // Most reviews have no relevant terms. Avoid splitting or normalizing those bodies.
   if (!/\b(?:narrow|wide|width|roomy|toes|toe[ -]?box|forefoot|room)\b/i.test(body)) return found;
@@ -114,13 +117,14 @@ function measureWindow(
   rows: readonly FitReview[],
   end: number,
   byVariant: Map<string, VariantSample> | null,
+  language: FitLanguage,
 ) {
   const mentions = { narrow: 0, wide: 0, standard: 0 };
   const citations: { reviewId: string; revision: number; quote: string; signal: FitSignal }[] = [];
   let matched = 0;
   const sample = rows.slice(0, FIT_LIMIT);
   for (const row of sample) {
-    const signals = fitExcerpts(row.body);
+    const signals = fitExcerpts(row.body, language);
     if (byVariant && row.variantId && isSafeKey(row.variantId)) {
       const counts = byVariant.get(row.variantId) ?? { sampled: 0, narrow: 0 };
       counts.sampled++;
@@ -144,13 +148,14 @@ function measureWindow(
   };
 }
 
-export function fitWindow(rows: readonly FitReview[], end: number) {
-  return measureWindow(rows, end, null);
+export function fitWindow(rows: readonly FitReview[], end: number, language: FitLanguage = "en") {
+  return measureWindow(rows, end, null, language);
 }
 
 export function compareFit(
   current: ReturnType<typeof fitWindow>,
   previous: ReturnType<typeof fitWindow>,
+  language: FitLanguage = "en",
 ) {
   const insufficient = current.matched < 3;
   const mixed =
@@ -165,7 +170,7 @@ export function compareFit(
     : null;
   return {
     topic: "width" as const,
-    language: "en" as const,
+    language,
     current,
     previous,
     status: insufficient
@@ -189,15 +194,21 @@ export function merchantFitReport(
   recent: readonly FitReview[],
   earlier: readonly FitReview[],
   end: number,
+  language: FitLanguage = "en",
 ): MerchantFitEvidence {
   if (recent.length > FIT_LIMIT || earlier.length > FIT_LIMIT) {
-    return compareFit(fitWindow(recent, end), fitWindow(earlier, end - FIT_PERIOD));
+    return compareFit(
+      fitWindow(recent, end, language),
+      fitWindow(earlier, end - FIT_PERIOD, language),
+      language,
+    );
   }
   const now = new Map<string, VariantSample>();
   const before = new Map<string, VariantSample>();
   const evidence = compareFit(
-    measureWindow(recent, end, now),
-    measureWindow(earlier, end - FIT_PERIOD, before),
+    measureWindow(recent, end, now, language),
+    measureWindow(earlier, end - FIT_PERIOD, before, language),
+    language,
   );
   const recurringVariants: RecurringFitVariant[] = [];
   for (const [variantId, current] of now) {

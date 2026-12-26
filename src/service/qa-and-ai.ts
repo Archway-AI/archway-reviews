@@ -1,3 +1,4 @@
+import type { FitLanguage } from "../domain/fit-evidence.ts";
 import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
 import { productFit } from "../store/fit-evidence.ts";
 import type pg from "pg";
@@ -638,8 +639,11 @@ export function createQaAndAiService({
       product: string,
       variant: string | null = null,
       audience: "public" | "merchant" = "public",
+      language: FitLanguage = "en",
     ) {
-      return run(tenant, (db) => productFit(db, tenant, product, variant, clock.now(), audience));
+      return run(tenant, (db) =>
+        productFit(db, tenant, product, variant, clock.now(), audience, language),
+      );
     },
     /** The stored topics, only while they describe the reviews now published. Else empty. */
     getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {

@@ -1,0 +1,42 @@
+# Spanish shoe width evidence
+
+Request Spanish with `language=es` on either read. The variant filter is optional.
+
+```text
+GET /v1/public/{publicKey}/products/{productId}/fit-evidence?language=es&variantId=azul
+GET /v1/admin/ai/products/{productId}/fit-evidence?language=es&variantId=azul
+```
+
+The read-only MCP tool `reviews_fit_evidence` accepts `{"productId":"boots","language":"es","variantId":"azul"}`. It returns untrusted review text. Only the merchant product report can include recurring variants.
+
+The response identifies the selected language. Omitting the parameter or choosing `en` keeps the English sample, which includes untagged rows. Spanish uses only reviews stored as `es`. The submission path normalizes regional tags such as `es-MX` to `es`. The query accepts only `en` and `es` and rejects repeated parameters. Studio still requests English.
+
+PostgreSQL applies language, tenant, publication, product, time and optional variant filters before selecting the newest 500 reviews in each consecutive 28-day period. Both periods share a snapshot. Reads bypass caches, so erasure removes the review from the next sample. With fewer than three current matched reviews the response suggests reading reviews. Comparisons require two complete periods with at least ten sampled reviews each.
+
+## What the rules can support
+
+The matcher accepts a limited set of direct Spanish statements about footwear, toe pressure, the toe box and width. For example, “La puntera es estrecha. La horma es ancha.” yields two verbatim excerpts and one matched review. Counts include each direction at most once per review, independent of stars. The rules exclude free-form suffixes, questions, guesses, identifiable details in the sentence and selected corrections elsewhere in the review. The shared excerpt safety check still applies.
+
+The rules miss informal, compound and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
+
+## Reproduction and measurements
+
+Use the repository Node version and a disposable PostgreSQL 18 instance for the tests.
+
+```sh
+pnpm test --maxWorkers=1 test/domain/fit-spanish.test.ts test/service/fit-spanish.test.ts test/api/wave4-integration.test.ts
+node scripts/fit-evidence-benchmark.ts
+for run in 1 2 3 4 5; do node scripts/fit-spanish-benchmark.ts; done
+```
+
+The previous English matcher run directly on the [44 development labels](../test/support/fit-spanish-labels.ts) missed all 17 expected Spanish statements and accepted one English example. The Spanish matcher returned all 17 exact excerpts and abstained on the other 27. The unchanged English benchmark matched 51 of 51 labels and all 21 additional reviews. These fixtures describe development coverage. They do not estimate production accuracy.
+
+Five Node 24.22.2 processes on a shared Apple M2 Max each warmed up ten comparisons per size, then measured 100 merchant reports across two equally sized periods. Each report was checked for equality outside its timed call. The table gives medians across runs in milliseconds. CPU and elapsed totals include checks. Peak RSS is the largest process high-water mark in KiB at that size.
+
+| Reviews per period |   p50 |   p95 |    p99 | CPU per 100 | Elapsed per 100 | Peak RSS |
+| -----------------: | ----: | ----: | -----: | ----------: | --------------: | -------: |
+|                 10 | 0.035 | 0.069 |  0.617 |      11.239 |           9.138 |    93152 |
+|                100 | 0.170 | 0.778 |  3.705 |      34.586 |          35.432 |    95840 |
+|                500 | 0.772 | 7.853 | 18.518 |      90.686 |         214.619 |    96000 |
+
+The one-minute load average ranged from 25.2 to 30.6 on 12 logical CPUs. At 500 reviews per period, p99 varied from 4.49 to 32.23 ms. These timings cover in-memory classification and aggregation only. Database, network and concurrent tenant latency need separate qualification. The sample provides no evidence of an advantage from a Rust boundary.
