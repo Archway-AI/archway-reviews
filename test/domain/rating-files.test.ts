@@ -449,3 +449,32 @@ it("rejects ambiguous fields inside the approved pages even when the final value
   }
   check(0);
 });
+
+it("requires integer buckets before rounding, including in approved receipts", () => {
+  const candidate = join(dir, "precise");
+  const write = (first: string, second: string) =>
+    writeFileSync(candidate, `[{"scope":"product","id":"42","stars":[${first},${second},1,0,0]}]`);
+  for (const [first, second] of [
+    ["1.00000000000000001", "0"],
+    ["1", "-1e-400"],
+    ["1", "1e-400"],
+    ["9007199254740990.1", "0"],
+    ["100000000000000001e-17", "0"],
+  ] as const) {
+    write(first, second);
+    compare([candidate, candidate], 2);
+  }
+  for (const value of ["1.00000", "1e+0", "1000000000000000000e-18", "0.0100E2"]) {
+    write(value, "-0.0e-900");
+    compare([a, candidate], 0);
+  }
+  const { receipt, manifest, args } = approvedFiles();
+  const raw = JSON.stringify(receipt);
+  for (const [stamp, status] of [
+    ["1798300000000.00001", 2],
+    ["17983000000000e-1", 0],
+  ] as const) {
+    writeFileSync(manifest, raw.replace(String(receipt.cutoffUnixMs), stamp));
+    compare(args.with(6, fingerprint(manifest)), status);
+  }
+});
