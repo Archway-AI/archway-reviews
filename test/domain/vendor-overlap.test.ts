@@ -316,3 +316,30 @@ it("accounts for every position including a scoreless removal and an unobserved 
     compareReviewExports(a, first, { ...b, sha256: a.sha256 }, last, { ledger: true }),
   ).rejects.toThrow("File did not match receipt");
 });
+
+it("retains conflicting Okendo product and variant aliases on a scoreless removal", async () => {
+  const chunks = [
+    Buffer.from(
+      "reviewId,rating,body,status,productId,product_id,variantId,variant_id\nremoved-id,,,removed,shopify-17,18,20,21\n",
+    ),
+  ];
+  const report = await compareReviewExports(
+    describeFile("okendo", "commerce", false, 1, chunks),
+    chunks,
+    describeFile("okendo", "commerce", true, 1, chunks),
+    chunks,
+    { ledger: true },
+  );
+  expect(report).toMatchObject({
+    deletionLabels: 1,
+    unresolvedRows: 2,
+    ledger: {
+      rows: [
+        {
+          beforeIssues: ["product", "variant", "deletionLabel"],
+          afterIssues: ["product", "variant", "deletionLabel"],
+        },
+      ],
+    },
+  });
+});
