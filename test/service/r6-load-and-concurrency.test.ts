@@ -466,7 +466,12 @@ function orderFor(orderId: string, overrides: Partial<OrderCreatedInput> = {}): 
 function linkFor(s: Live, tenantId: string, orderId: string): string {
   return mintCollectionLinkToken(
     s.spy.keyring,
-    { tenantId, requestId: randomUUID(), orderId },
+    {
+      tenantId,
+      requestId: randomUUID(),
+      orderId,
+      boundIdentity: { customerId: `cust-${orderId}`, emailHmac: null },
+    },
     Math.floor(s.clock.now().getTime() / 1000),
   );
 }

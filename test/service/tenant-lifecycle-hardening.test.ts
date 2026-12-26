@@ -206,10 +206,16 @@ describe("Tenant lifecycle hardening on public and write paths", () => {
   }
 
   async function liveOrderLink(tenantId: string, orderId: string): Promise<string> {
-    await requests.recordOrderCreated(tenantId, orderInput(orderId));
+    const input = orderInput(orderId);
+    await requests.recordOrderCreated(tenantId, input);
     return mintCollectionLinkToken(
       keyring,
-      { tenantId, requestId: randomUUID(), orderId },
+      {
+        tenantId,
+        requestId: randomUUID(),
+        orderId,
+        boundIdentity: { customerId: input.customerId ?? null, emailHmac: null },
+      },
       Math.floor(w.clock.now().getTime() / 1000),
     );
   }

@@ -257,15 +257,17 @@ export async function upsertRequestOrder(
          when excluded.email_hmac is not null then excluded.email_key_id
          else review_request_order.email_key_id
        end,
-       -- FINAL12-P1-01 / FINAL16-P1-01 / FINAL18-P1-01: on same-email overlap OR confirmed
-       -- same-customer email change (update_same_customer_email), UNION retained_email_hmacs
-       -- so prior-email & retired-key erasure linkage is never dropped; on different-customer
-       -- replace, replace cleanly with excluded.retained_email_hmacs so unrelated identities
-       -- never mix.
+       -- FINAL12-P1-01 / FINAL16-P1-01 / FINAL18-P1-01 / FINAL19-P1-01:
+       -- - preserve_* modes keep existing retained_email_hmacs untouched.
+       -- - different-customer replace ALWAYS replaces retained_email_hmacs unconditionally with
+       --   excluded.retained_email_hmacs (never unions a previous customer's historical hashes
+       --   even when incoming email overlaps one of the previous customer's addresses).
+       -- - same-email overlap OR confirmed same-customer email change (update_same_customer_email)
+       --   UNIONs retained_email_hmacs so prior-email & retired-key erasure linkage is never lost.
        retained_email_hmacs = case
          when $16 in ('preserve_and_revoke', 'preserve_identity')
            then review_request_order.retained_email_hmacs
-         when $16 = 'replace' and excluded.email_hmac is null
+         when $16 = 'replace'
            then excluded.retained_email_hmacs
          when excluded.email_hmac is null
            then review_request_order.retained_email_hmacs
@@ -390,13 +392,18 @@ function orderHasEmailHmac(order: ReviewRequestOrderRow, hmac: string): boolean 
 
 /**
  * Loads the live order for a verified collection-link token and enforces that previously issued
- * collection authority has not been invalidated by order ownership replacement (`FINAL18-P1-02`):
+ * collection authority has not been invalidated by order ownership replacement (`FINAL18-P1-02`,
+ * `FINAL19-P1-02`, `FINAL19-P1-03`):
  * 1. If the signed token carries a cryptographic `boundIdentity` (`customerId` / `emailHmac` at
- *    mint time), the live order must still belong to that customer and/or retain that email HMAC.
- * 2. If a persisted `request` row exists for `claims.requestId`, it must belong to `claims.orderId`,
- *    must not have been invalidated (`not_requested` + `suppressed`, or `sent`/`submitted` with
- *    detached `email_hmac = null`), and any stored `request.email_hmac` must still belong to the
- *    live order (`order.email_hmac` or `order.retained_email_hmacs`).
+ *    mint time), the live order must still belong to that customer and/or retain that email HMAC
+ *    (and an empty `{ customerId: null, emailHmac: null }` binding requires a persisted `request`).
+ * 2. Legacy unbound tokens (no `boundIdentity`) fail closed unless backed by a persisted,
+ *    non-invalidated `request` row matching `(tenant_id, requestId, orderId)` with a non-null
+ *    `email_hmac` that still belongs to the live order.
+ * 3. Whenever a persisted `request` row exists for `claims.requestId`, it must belong to
+ *    `claims.orderId`, must not have been invalidated (`not_requested` + `suppressed`, or
+ *    `sent`/`submitted`/`bounced`/`complained` with detached `email_hmac = null`), and any stored
+ *    `request.email_hmac` must still belong to the live order.
  */
 export async function readAuthorizedOrderForToken(
   db: Pick<Db, "query">,
@@ -412,30 +419,41 @@ export async function readAuthorizedOrderForToken(
   if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
     throw new ReviewError("not_found");
   }
+  const req = isUuid(claims.requestId)
+    ? await findRequestById(db, claims.tenantId, claims.requestId)
+    : undefined;
   if (claims.boundIdentity) {
     const { customerId, emailHmac } = claims.boundIdentity;
+    if (customerId === null && emailHmac === null && !req) {
+      throw new ReviewError("not_found");
+    }
     if (customerId !== null && order.customerId !== customerId) {
       throw new ReviewError("not_found");
     }
     if (emailHmac !== null && !orderHasEmailHmac(order, emailHmac)) {
       throw new ReviewError("not_found");
     }
+  } else if (!req || req.emailHmac === null) {
+    throw new ReviewError("not_found");
   }
-  if (isUuid(claims.requestId)) {
-    const req = await findRequestById(db, claims.tenantId, claims.requestId);
-    if (req) {
-      if (req.orderId !== claims.orderId) {
-        throw new ReviewError("not_found");
-      }
-      if (req.state === "not_requested" && req.exitReason === "suppressed") {
-        throw new ReviewError("not_found");
-      }
-      if ((req.state === "sent" || req.state === "submitted") && req.emailHmac === null) {
-        throw new ReviewError("not_found");
-      }
-      if (req.emailHmac !== null && !orderHasEmailHmac(order, req.emailHmac)) {
-        throw new ReviewError("not_found");
-      }
+  if (req) {
+    if (req.orderId !== claims.orderId) {
+      throw new ReviewError("not_found");
+    }
+    if (req.state === "not_requested" && req.exitReason === "suppressed") {
+      throw new ReviewError("not_found");
+    }
+    if (
+      (req.state === "sent" ||
+        req.state === "submitted" ||
+        req.state === "bounced" ||
+        req.state === "complained") &&
+      req.emailHmac === null
+    ) {
+      throw new ReviewError("not_found");
+    }
+    if (req.emailHmac !== null && !orderHasEmailHmac(order, req.emailHmac)) {
+      throw new ReviewError("not_found");
     }
   }
   return order;

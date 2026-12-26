@@ -1804,15 +1804,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             [tenantId, input.orderId],
           );
         } else if (identityUpdateMode === "replace" && existing?.revokedAt === null) {
-          // FINAL17-P1-01 / FINAL18-P1-02: when an explicit non-preserved different-customer
-          // replacement switches an order's ownership, invalidate previously issued collection
-          // authority and detach stale former-identity `email_hmac` from historical `request`
-          // rows on this `order_id` (and cancel any still-open unsent requests) at Level 3 so:
+          // FINAL17-P1-01 / FINAL18-P1-02 / FINAL19-P1-02: on EVERY explicit non-preserved
+          // different-customer replacement (including matching-email customer-ID conflicts!),
+          // unconditionally invalidate ALL prior `request` rows on this `order_id` (cancelling
+          // any open unsent requests and detaching `email_hmac` on all rows) at Level 3 so:
           // 1. A subsequent redaction of the new order owner can NEVER absorb the replaced
           //    customer's HMAC via the reused `order_id`.
-          // 2. Any previously delivered collection link bound to those `request` rows is
-          //    durably invalidated (even if the order were later replayed back).
-          const replacementHmacs = [...incomingHmacSet];
+          // 2. Every previously delivered collection link bound to those `request` rows is
+          //    permanently invalidated (even across matching-email replacements or replays back).
           await db.query(
             `update request
              set
@@ -1831,13 +1830,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                email_hmac = null,
                email_key_id = null
              where tenant_id = $1
-               and order_id = $2
-               and (
-                 cardinality($3::text[]) = 0
-                 or email_hmac is null
-                 or not (email_hmac = any($3::text[]))
-               )`,
-            [tenantId, input.orderId, replacementHmacs],
+               and order_id = $2`,
+            [tenantId, input.orderId],
           );
         }
 
