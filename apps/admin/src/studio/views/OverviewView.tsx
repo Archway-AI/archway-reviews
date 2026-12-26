@@ -280,7 +280,7 @@ export function OverviewView() {
   const { setup, session, navigate, confirmedSteps, setStepConfirmed } = useStudio();
   const { shadowMode } = useShellDisplay();
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Overview"
         description="How your reviews are doing and what needs you."

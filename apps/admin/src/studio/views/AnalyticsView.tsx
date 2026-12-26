@@ -160,7 +160,7 @@ export function AnalyticsView() {
     resource.error instanceof ReviewsAdminApiError &&
     resource.error.status === 404;
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Analytics"
         description="How many reviews you get, what people think and which requests work."
