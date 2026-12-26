@@ -56,6 +56,35 @@ function latency(samples: number[]) {
   return { p50: p(50), p95: p(95), p99: samples.length >= 100 ? p(99) : null, max: sorted.at(-1) };
 }
 
+// Start the clock at scheduled arrival. A refused read misses every deadline.
+function serviceLevel(completed: number[], offered: number) {
+  assert(Number.isSafeInteger(offered) && offered > 0 && completed.length <= offered);
+  const sorted = completed.toSorted((a, b) => a - b);
+  const deadline = (ms: number) => sorted.filter((elapsed) => elapsed <= ms).length;
+  return {
+    offered,
+    within50Ms: deadline(50),
+    within100Ms: deadline(100),
+    within250Ms: deadline(250),
+    p99Ms: offered >= 100 ? (sorted[Math.ceil(offered * 0.99) - 1] ?? null) : null,
+  };
+}
+
+it("does not report a fast p99 when fewer than 99% of scheduled reads completed", () => {
+  const elapsed = [...Array.from({ length: 117 }, () => 50), 100, 250];
+  expect(serviceLevel(elapsed, 120)).toEqual({
+    offered: 120,
+    within50Ms: 117,
+    within100Ms: 118,
+    within250Ms: 119,
+    p99Ms: 250,
+  });
+  expect(serviceLevel(elapsed.slice(1), 120).p99Ms).toBeNull();
+  expect(serviceLevel([], 120)).toMatchObject({ within250Ms: 0, p99Ms: null });
+  expect(serviceLevel([1, 2], 2).p99Ms).toBeNull();
+  expect(() => serviceLevel(elapsed, 118)).toThrow();
+});
+
 it("keeps small samples out of tail comparisons and counts the slowest reads", () => {
   expect(latency([])).toBeNull();
   expect(latency([1, 3, 2])).toEqual({ p50: 2, p95: 3, p99: null, max: 3 });
@@ -259,6 +288,10 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
                 task: name,
                 admitted: rows.length,
                 refused: rounds * perTask - rows.length,
+                service: serviceLevel(
+                  rows.map((r) => r.total),
+                  rounds * perTask,
+                ),
                 scheduled: latency(rows.map((r) => r.total)),
                 lag: latency(rows.map((r) => r.lag)),
                 pool: latency(rows.map((r) => r.pool)),

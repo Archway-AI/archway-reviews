@@ -45,6 +45,8 @@ env -u TEST_DATABASE_URL REVIEWS_INBOX_BASELINE=/path/to/trusted/402ddd3 \
   REVIEWS_INBOX_ARRIVALS=1 pnpm test --maxWorkers=1 --silent=false test/store/inbox-arrivals.test.ts
 ```
 
+The arrival summaries now include a `service` object. It counts every offered read, including refusals. The counts within 50, 100 and 250 milliseconds are sensitivity checks. They do not define a production objective. The `p99Ms` field is the time needed to return pages for at least 99% of all offers. It is null when fewer than 100 were offered or that many pages never arrived. Use the original `scheduled` distribution for the admitted subset.
+
 Four rounds alternate the version order. Each round schedules 30 requests per task per version. The 10k store receives first-page and offset-4,000 requests. The 40k store receives first-page requests. Both return 25 reviews per page. The harness admits at most four outstanding reads per store across four shared connections. A refusal here is a skipped benchmark slot. It does not measure HTTP errors. Times start at the scheduled instant and include event-loop delay, pool wait, transaction and tenant setup, page work and commit. A 2 ms delay means a timer after each page statement, not a measured network round trip.
 
 Each row shows admitted requests out of 120 and p50 / p95 / p99 in milliseconds for those reads only. The second slowest observation determines p99 for 120 samples.
