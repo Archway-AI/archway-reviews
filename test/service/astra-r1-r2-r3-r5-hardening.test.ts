@@ -9228,6 +9228,421 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         );
       },
     );
+
+    it.each([
+      "guestA_idOnlyB_withEmail_k1Active",
+      "guestA_idOnlyB_withEmail_k1Retired",
+      "guestA_idOnlyB_omitEmail_k1Active",
+      "guestA_idOnlyB_omitEmail_k1Retired",
+      "idOnlyA_emailOnlyB_withEmail_k1Active",
+      "idOnlyA_emailOnlyB_withEmail_k1Retired",
+      "idOnlyA_emailOnlyB_omitEmail_k1Active",
+      "idOnlyA_emailOnlyB_omitEmail_k1Retired",
+    ] as const)(
+      "FINAL16-P1-01 (%s): disjoint partial replay BEFORE any deletion job or suppression exists never fuses customer_id and email_hmac across unrelated customers and leaves unrelated customer records intact on subsequent deletion (reviews_app)",
+      async (mode) => {
+        const modeSlug = mode.replaceAll("_", "-").toLowerCase();
+        const shopDomain = `final16-${modeSlug.slice(0, 32)}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const key1Bytes = new Uint8Array(32).fill(103);
+        const key2Bytes = new Uint8Array(32).fill(104);
+        const keyringK1K2 = derivedKeyring({ k1: key1Bytes, k2: key2Bytes }, "k2");
+        const keyringK2Only = derivedKeyring({ k2: key2Bytes }, "k2");
+
+        const isGuestA = mode.startsWith("guestA_");
+        const withEmail = mode.includes("_withEmail_");
+        const isK1Retired = mode.endsWith("_k1Retired");
+
+        const customerAId = "87111";
+        const customerBId = "87112";
+        const emailA = `f16-a-${modeSlug}@example.com`;
+        const emailB = `f16-b-${modeSlug}@example.com`;
+        const hashAK1 = emailHmac(keyringK1K2, tenantId!, emailA, "k1").hmac;
+        const hashAK2 = emailHmac(keyringK1K2, tenantId!, emailA, "k2").hmac;
+        const hashBK1 = emailHmac(keyringK1K2, tenantId!, emailB, "k1").hmac;
+        const hashBK2 = emailHmac(keyringK1K2, tenantId!, emailB, "k2").hmac;
+
+        const mail = new CaptureMailProvider();
+        const setupCore = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1K2 });
+        const setupRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const setupSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1K2,
+          core: setupCore,
+          sender: setupRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        // 1. Seed independent reviews and sampling recipients for both A and B.
+        const { reviewId: reviewAId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer A", email: emailA },
+          content: { title: "A review", body: "Independent A review.", rating: 5 },
+        });
+        const { reviewId: reviewBId } = await setupCore.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Customer B", email: emailB },
+          content: { title: "B review", body: "Independent B review.", rating: 5 },
+        });
+        const camp = await setupSampling.transition(
+          tenantId!,
+          (
+            await setupSampling.createCampaign(tenantId!, {
+              name: `FINAL16-P1-01 ${mode}`,
+              productIds: ["prod-r1"],
+              disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+              inviteDelayDays: 1,
+            })
+          ).id,
+          "activate",
+        );
+        await setupSampling.enrollRecipients(tenantId!, camp.id, [
+          { email: emailA, productId: "prod-r1" },
+          { email: emailB, productId: "prod-r1" },
+        ]);
+
+        // 2. Create `oa` with either Guest A `{null, emailA}` or ID-only A `{customerAId, null}`.
+        await setupRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isGuestA ? { email: emailA } : { customerId: customerAId }),
+          displayName: "Customer A",
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 3. Confirm ZERO open deletion jobs and ZERO suppressions exist before replay!
+        const preCheck = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const jobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          const supps = await db.query<{ n: number }>(
+            `select count(*)::int as n from suppression where tenant_id = $1`,
+            [tenantId],
+          );
+          return { jobs: jobs.rows[0]!.n, supps: supps.rows[0]!.n };
+        });
+        expect(preCheck).toEqual({ jobs: 0, supps: 0 });
+
+        // 4. Replay disjoint partial B onto `oa` (NO open job, NO suppression yet!).
+        const activeKeyring = isK1Retired ? keyringK2Only : keyringK1K2;
+        const activeCore = createReviewCore({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeRequests = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        await activeRequests.recordOrderCreated(tenantId!, {
+          orderId: "oa",
+          ...(isGuestA ? { customerId: customerBId } : { email: emailB }),
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-oa", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        // 5. Confirm `oa` was NOT fused, kept its original identity & consent, and was NOT revoked!
+        const afterReplay = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{
+            customerId: string | null;
+            emailHmac: string | null;
+            retained: string[];
+            consent: boolean;
+            revokedAt: Date | null;
+          }>(
+            `select customer_id as "customerId", email_hmac as "emailHmac",
+               retained_email_hmacs as retained, has_marketing_consent as consent,
+               revoked_at as "revokedAt"
+             from review_request_order where tenant_id = $1 and order_id = 'oa'`,
+            [tenantId],
+          ),
+        );
+        expect(afterReplay.rows[0]?.revokedAt).toBeNull();
+        expect(afterReplay.rows[0]?.consent).toBe(false);
+        if (isGuestA) {
+          expect(afterReplay.rows[0]?.customerId).toBeNull();
+          expect(afterReplay.rows[0]?.emailHmac).toBe(hashAK2);
+          expect(afterReplay.rows[0]?.retained).toContain(hashAK1);
+          expect(afterReplay.rows[0]?.retained).toContain(hashAK2);
+        } else {
+          expect(afterReplay.rows[0]?.customerId).toBe(customerAId);
+          expect(afterReplay.rows[0]?.emailHmac).toBeNull();
+          expect(afterReplay.rows[0]?.retained).toEqual([]);
+        }
+
+        // 6. Execute subsequent deletion (of B when guestA, or of A when idOnlyA) WITHOUT listing `oa`.
+        const activeCro = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const activeQa = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+        });
+        const activeSampling = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: activeKeyring,
+          core: activeCore,
+          sender: activeRequests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: activeCore,
+          requests: activeRequests,
+          cro: activeCro,
+          qaAndAi: activeQa,
+          sampling: activeSampling,
+        });
+
+        const targetCustomerId = isGuestA ? customerBId : customerAId;
+        const targetEmail = isGuestA ? emailB : emailA;
+        const victimReviewId = isGuestA ? reviewAId : reviewBId;
+        const victimHashes = isGuestA ? [hashAK1, hashAK2] : [hashBK1, hashBK2];
+        const victimK2Hash = isGuestA ? hashAK2 : hashBK2;
+
+        const redactRes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${targetCustomerId}`,
+              ...(withEmail ? { email: targetEmail } : {}),
+              ordersToRedact: [],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactRes.status).toBe(200);
+
+        // 7. Unrelated customer's review, sampling row, and suppression status are 100% preserved!
+        const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const victimRev = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, victimReviewId],
+          );
+          const victimRec = await db.query<{ n: number }>(
+            `select count(*)::int as n from sampling_recipient
+             where tenant_id = $1 and campaign_id = $2 and email_hmac = $3`,
+            [tenantId, camp.id, victimK2Hash],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            victimRev: victimRev.rows[0],
+            victimRec: victimRec.rows[0]!.n,
+            suppressions: suppressions.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(verified.openJobs).toBe(0);
+        expect(verified.victimRev?.state).not.toBe("erased");
+        expect(verified.victimRev?.scrubbedAt).toBeNull();
+        expect(verified.victimRev?.emailHmac).toBe(victimK2Hash);
+        expect(verified.victimRec).toBe(1);
+        for (const h of victimHashes) {
+          expect(verified.suppressions).not.toContain(h);
+        }
+      },
+    );
+
+    it("FINAL16-P1-01 (half-conflict atomic replace & legitimate positively-linked upgrades): non-preserved explicit conflicts atomically replace all identity columns with zero COALESCE fusion, while same-email guest->customer and same-customer email-fill upgrades keep working (reviews_app)", async () => {
+      const shopDomain = `final16-half-conflict-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+
+      const emailA = "f16-half-a@example.com";
+      const emailB = "f16-half-b@example.com";
+      const hashA = emailHmac(keyring, tenantId!, emailA).hmac;
+      const hashB = emailHmac(keyring, tenantId!, emailB).hmac;
+
+      // 1. Half-conflict 1: {customerId: 'cA', email: A} replaced by {customerId: undefined, email: B}
+      // MUST NOT fuse customer_id = 'cA' with email_hmac = hashB!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-1",
+        customerId: "cA",
+        email: emailA,
+        displayName: "Name A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-1",
+        email: emailB,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const half1 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{
+          customerId: string | null;
+          emailHmac: string | null;
+          retained: string[];
+          displayName: string | null;
+        }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             retained_email_hmacs as retained, author_display_name as "displayName"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-half-1'`,
+          [tenantId],
+        ),
+      );
+      expect(half1.rows[0]).toEqual({
+        customerId: null,
+        emailHmac: hashB,
+        retained: [hashB],
+        displayName: null,
+      });
+
+      // 2. Half-conflict 2: {customerId: 'cA', email: A} replaced by {customerId: 'cB', email: undefined}
+      // MUST NOT fuse customer_id = 'cB' with email_hmac = hashA!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-2",
+        customerId: "cA",
+        email: emailA,
+        displayName: "Name A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-half-2",
+        customerId: "cB",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const half2 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{
+          customerId: string | null;
+          emailHmac: string | null;
+          retained: string[];
+          enc: string | null;
+          displayName: string | null;
+        }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             retained_email_hmacs as retained, recipient_email_enc as enc,
+             author_display_name as "displayName"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-half-2'`,
+          [tenantId],
+        ),
+      );
+      expect(half2.rows[0]).toEqual({
+        customerId: "cB",
+        emailHmac: null,
+        retained: [],
+        enc: null,
+        displayName: null,
+      });
+
+      // 3. Legitimate same-email guest -> customer upgrade ({null, A} + {cA, A}) still merges!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-1",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-3", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-1",
+        customerId: "cA",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-3", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const upg1 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null; emailHmac: string | null }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-upg-1'`,
+          [tenantId],
+        ),
+      );
+      expect(upg1.rows[0]).toEqual({ customerId: "cA", emailHmac: hashA });
+
+      // 4. Legitimate same-customer email-fill upgrade ({cA, null} + {cA, A}) still merges!
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-2",
+        customerId: "cA",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-4", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-upg-2",
+        customerId: "cA",
+        email: emailA,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-4", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      const upg2 = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null; emailHmac: string | null }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac"
+           from review_request_order where tenant_id = $1 and order_id = 'ord-upg-2'`,
+          [tenantId],
+        ),
+      );
+      expect(upg2.rows[0]).toEqual({ customerId: "cA", emailHmac: hashA });
+    });
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {

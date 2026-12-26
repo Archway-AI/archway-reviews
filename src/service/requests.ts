@@ -1681,16 +1681,33 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             preserveExistingEmail = true;
           }
         }
-        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02:
-        // Whenever an existing order rejects a differing or unlinked incoming identity (because
-        // the order is already revoked OR `preserveExistingEmail` rejected incoming due to an
-        // erasure lock or open redaction job), the order still belongs strictly to `existing`.
-        // Incoming MUST NOT match or expand any open job with `existing`'s email, hashes, or
-        // `input.orderId`, nor contaminate `existing`'s job with incoming's identity.
+        // FINAL13-P1-02 / FINAL14-P1-01 / FINAL15-P1-01 / FINAL15-P1-02 / FINAL16-P1-01:
+        // Classify the order-identity transition strictly so unrelated identities can NEVER be
+        // fused into a mixed row — even BEFORE any deletion job or suppression exists:
+        // - `preserve_and_revoke`: erasure lock or open deletion job applies to an unlinked/differing
+        //   replay -> preserve existing identity untouched, fail closed on consent, and revoke.
+        // - `preserve_identity`: disjoint partial replay (e.g. guest order + ID-only replay, or
+        //   ID-only order + email-only replay) with no active lock/job -> preserve existing identity
+        //   & consent untouched without revoking the benign order.
+        // - `replace`: non-preserved explicit conflict (customerIdsConflict || emailsDiffer) with
+        //   no active lock/job -> atomically replace all identity columns with EXCLUDED.* (zero
+        //   cross-identity COALESCE on half-conflict updates like `{A,A} + {null,B}` or `{B,null}`).
+        // - `merge`: positively linked update (same customerId or same email, zero conflict) or
+        //   single-sided identity -> safely fill missing complementary fields and union retained hashes.
+        const isExplicitConflict = customerIdsConflict || emailsDiffer;
+        const isDisjointPartialReplay = identitiesUnlinkedOrDiffer && !isExplicitConflict;
+        const identityUpdateMode = preserveExistingEmail
+          ? "preserve_and_revoke"
+          : isDisjointPartialReplay
+            ? "preserve_identity"
+            : isExplicitConflict
+              ? "replace"
+              : "merge";
         const incomingIdentityRejected =
           existing !== undefined &&
           !incomingPositivelyLinked &&
-          (existing.revokedAt !== null || (identitiesUnlinkedOrDiffer && preserveExistingEmail));
+          (existing.revokedAt !== null ||
+            (identitiesUnlinkedOrDiffer && (preserveExistingEmail || isDisjointPartialReplay)));
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -1709,6 +1726,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           items: input.items,
           now,
           preserveExistingEmail,
+          identityUpdateMode,
         });
         if (preserveExistingEmail) {
           // Fail closed for any already-open review request on this order too.

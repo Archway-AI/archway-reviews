@@ -130,6 +130,9 @@ export async function lockExistingRequestOrderForUpsert(
  * Only the insert stores a phone. A replay keeps the stored phone while it still carries SMS
  * consent and clears it otherwise, so a phone the SMS flow or a withdrawal cleared never returns.
  */
+export type OrderIdentityUpdateMode =
+  "merge" | "preserve_identity" | "preserve_and_revoke" | "replace";
+
 export async function upsertRequestOrder(
   db: Pick<Db, "query">,
   input: {
@@ -155,9 +158,24 @@ export async function upsertRequestOrder(
      * cannot destroy prior linkage before redaction scrubs the order.
      */
     readonly preserveExistingEmail?: boolean;
+    /**
+     * Explicit identity-transition mode on conflict (`FINAL16-P1-01`):
+     * - `"merge"`: positively linked update (same customer or same email, zero conflict) — safe to
+     *   fill missing complementary fields and union `retained_email_hmacs`.
+     * - `"preserve_identity"`: disjoint partial replay (e.g. guest order + ID-only replay, or
+     *   ID-only order + email-only replay) with no active erasure lock/job — keep all existing
+     *   identity & consent columns strictly untouched without revoking the order.
+     * - `"preserve_and_revoke"`: erasure-locked or open-job conflict — keep all existing identity
+     *   columns strictly untouched, fail closed on consent, and set `revoked_at`.
+     * - `"replace"`: non-preserved explicit identity conflict (neither side locked/redacting) —
+     *   atomically replace all identity columns with `EXCLUDED.*` (zero cross-identity `COALESCE`).
+     */
+    readonly identityUpdateMode?: OrderIdentityUpdateMode;
   },
 ): Promise<void> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
+  const identityMode: OrderIdentityUpdateMode =
+    input.identityUpdateMode ?? (input.preserveExistingEmail ? "preserve_and_revoke" : "merge");
   const retainedHmacs = [
     ...new Set(
       [...(input.retainedEmailHmacs ?? []), ...(input.emailHmac ? [input.emailHmac] : [])].filter(
@@ -173,29 +191,57 @@ export async function upsertRequestOrder(
        recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
      ) values ($1, $2, $3, $4, $5, $17::text[], $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
-       recipient_phone_enc = case when not $16 and excluded.has_sms_consent
-         then review_request_order.recipient_phone_enc end,
-       recipient_phone_enc_key_id = case when not $16 and excluded.has_sms_consent
-         then review_request_order.recipient_phone_enc_key_id end,
-       has_sms_consent = case when $16 then false else excluded.has_sms_consent end,
-       -- FINAL12-P1-04: when preserving an existing order's identity ($16), keep ALL identity
-       -- columns untouched (never graft a different address's customer_id, ciphertext, display
-       -- name, or hashes onto an expired-ciphertext preserved row!).
-       customer_id = case when $16
-         then review_request_order.customer_id
-         else coalesce(excluded.customer_id, review_request_order.customer_id) end,
-       email_hmac = case when $16
-         then review_request_order.email_hmac
-         else coalesce(excluded.email_hmac, review_request_order.email_hmac) end,
-       email_key_id = case when $16
-         then review_request_order.email_key_id
+       recipient_phone_enc = case
+         when $16 = 'preserve_and_revoke' then null
+         when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc
+         when $16 = 'replace' then case when excluded.has_sms_consent then excluded.recipient_phone_enc end
+         when excluded.has_sms_consent then review_request_order.recipient_phone_enc
+       end,
+       recipient_phone_enc_key_id = case
+         when $16 = 'preserve_and_revoke' then null
+         when $16 = 'preserve_identity' then review_request_order.recipient_phone_enc_key_id
+         when $16 = 'replace' then case when excluded.has_sms_consent then excluded.recipient_phone_enc_key_id end
+         when excluded.has_sms_consent then review_request_order.recipient_phone_enc_key_id
+       end,
+       has_sms_consent = case
+         when $16 = 'preserve_and_revoke' then false
+         when $16 = 'preserve_identity' then review_request_order.has_sms_consent
+         else excluded.has_sms_consent
+       end,
+       -- FINAL12-P1-04 / FINAL16-P1-01:
+       -- - preserve_* modes keep ALL existing identity columns strictly untouched.
+       -- - replace mode atomically replaces ALL identity columns with EXCLUDED.* (zero COALESCE).
+       -- - merge mode (positively linked) fills missing complementary fields safely.
+       customer_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.customer_id
+         when $16 = 'replace'
+           then excluded.customer_id
+         else coalesce(excluded.customer_id, review_request_order.customer_id)
+       end,
+       email_hmac = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.email_hmac
+         when $16 = 'replace'
+           then excluded.email_hmac
+         else coalesce(excluded.email_hmac, review_request_order.email_hmac)
+       end,
+       email_key_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.email_key_id
+         when $16 = 'replace'
+           then excluded.email_key_id
          when excluded.email_hmac is not null then excluded.email_key_id
-         else review_request_order.email_key_id end,
-       -- FINAL12-P1-01: on same-email replay, UNION retained_email_hmacs so retired-key hashes
-       -- are never dropped; on a non-preserved different-email update, replace cleanly with the
-       -- new address's hashes so unrelated addresses never mix.
-       retained_email_hmacs = case when $16
-         then review_request_order.retained_email_hmacs
+         else review_request_order.email_key_id
+       end,
+       -- FINAL12-P1-01 / FINAL16-P1-01: on same-email overlap, UNION retained_email_hmacs so
+       -- retired-key hashes are never dropped; on replace with a different or null email, replace
+       -- cleanly with excluded.retained_email_hmacs so unrelated identities never mix.
+       retained_email_hmacs = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.retained_email_hmacs
+         when $16 = 'replace' and excluded.email_hmac is null
+           then excluded.retained_email_hmacs
          when excluded.email_hmac is null
            then review_request_order.retained_email_hmacs
          when review_request_order.email_hmac = excluded.email_hmac
@@ -217,22 +263,41 @@ export async function upsertRequestOrder(
              where elem is not null and elem <> ''
              order by elem
            )
-         else excluded.retained_email_hmacs end,
-       recipient_email_enc = case when $16
-         then review_request_order.recipient_email_enc
+         else excluded.retained_email_hmacs
+       end,
+       recipient_email_enc = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.recipient_email_enc
+         when $16 = 'replace'
+           then excluded.recipient_email_enc
          when excluded.email_hmac is not null then excluded.recipient_email_enc
-         else review_request_order.recipient_email_enc end,
-       recipient_email_enc_key_id = case when $16
-         then review_request_order.recipient_email_enc_key_id
+         else review_request_order.recipient_email_enc
+       end,
+       recipient_email_enc_key_id = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.recipient_email_enc_key_id
+         when $16 = 'replace'
+           then excluded.recipient_email_enc_key_id
          when excluded.email_hmac is not null then excluded.recipient_email_enc_key_id
-         else review_request_order.recipient_email_enc_key_id end,
-       author_display_name = case when $16
-         then review_request_order.author_display_name
-         else coalesce(excluded.author_display_name, review_request_order.author_display_name) end,
-       has_marketing_consent = case when $16 then false else excluded.has_marketing_consent end,
-       revoked_at = case when $16
-         then coalesce(review_request_order.revoked_at, excluded.updated_at)
-         else review_request_order.revoked_at end,
+         else review_request_order.recipient_email_enc_key_id
+       end,
+       author_display_name = case
+         when $16 in ('preserve_and_revoke', 'preserve_identity')
+           then review_request_order.author_display_name
+         when $16 = 'replace'
+           then excluded.author_display_name
+         else coalesce(excluded.author_display_name, review_request_order.author_display_name)
+       end,
+       has_marketing_consent = case
+         when $16 = 'preserve_and_revoke' then false
+         when $16 = 'preserve_identity' then review_request_order.has_marketing_consent
+         else excluded.has_marketing_consent
+       end,
+       revoked_at = case
+         when $16 = 'preserve_and_revoke'
+           then coalesce(review_request_order.revoked_at, excluded.updated_at)
+         else review_request_order.revoked_at
+       end,
        is_test_order = excluded.is_test_order,
        items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
        updated_at = excluded.updated_at
@@ -253,7 +318,7 @@ export async function upsertRequestOrder(
       input.hasSmsConsent ? (input.recipientPhoneEnc ?? null) : null,
       input.hasSmsConsent ? (input.recipientPhoneEncKeyId ?? null) : null,
       input.hasSmsConsent ?? false,
-      input.preserveExistingEmail === true,
+      identityMode,
       retainedHmacs,
     ],
   );
