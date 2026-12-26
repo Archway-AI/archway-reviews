@@ -4,6 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArchwayElement, define } from "../src/elements/base.ts";
 import { resetVotes } from "../src/elements/card.ts";
+import { ArchwayReviewsCarousel, CAROUSEL_TAG } from "../src/elements/carousel.ts";
+import { widgetTrustLabels } from "../src/index.ts";
 import { t } from "../src/elements/i18n.ts";
 import { I18N_KEYS } from "../src/locales.ts";
 import { createMockApi, type MockReview } from "../src/elements/mock-api.ts";
@@ -14,6 +16,12 @@ const FR = {
   reviews: "Avis",
   recent_reviews: "Avis récents uniquement",
   recent_media: "Avis récents avec photo ou vidéo uniquement",
+  carousel_previous: "Avis précédents",
+  carousel_next: "Avis suivants",
+  carousel_label: "Avis clients",
+  carousel_role: "carrousel",
+  carousel_slide: "diapositive",
+  carousel_position: "{index} sur {total}",
   questions: "Questions et réponses",
   write_review: "Rédiger un avis",
   ask_question: "Poser une question",
@@ -123,6 +131,7 @@ const tabs = (root: ShadowRoot) =>
   Array.from(root.querySelectorAll("[role=tab]"), (tab) => tab.textContent?.trim());
 
 beforeEach(() => {
+  define(CAROUSEL_TAG, ArchwayReviewsCarousel);
   define(REVIEWS_TAG, ArchwayReviews);
   define(STAR_BADGE_TAG, ArchwayStarBadge);
 });
@@ -176,6 +185,22 @@ describe("t()", () => {
 });
 
 describe("translated storefront chrome", () => {
+  it("names the carousel and each control with the host's slide order", async () => {
+    dictionary(JSON.stringify(widgetTrustLabels("ja-JP")));
+    setup([review("one"), review("two")]);
+    const el = document.createElement(CAROUSEL_TAG);
+    el.setAttribute("product-id", "p1");
+    document.body.append(el);
+    await until(() => !!el.shadowRoot?.querySelector("[part=slide]"));
+    const part = (name: string) => el.shadowRoot!.querySelector(`[part=${name}]`)!;
+    expect(part("carousel").getAttribute("aria-label")).toBe("カスタマーレビュー");
+    expect(part("carousel").getAttribute("aria-roledescription")).toBe("カルーセル");
+    expect(part("prev").getAttribute("aria-label")).toBe("前のレビュー");
+    expect(part("next").getAttribute("aria-label")).toBe("次のレビュー");
+    expect(part("slide").getAttribute("aria-roledescription")).toBe("スライド");
+    expect(part("slide").getAttribute("aria-label")).toBe("全2件中1件目");
+  });
+
   it("explains only visible disclosures and preserves custom labels as text", async () => {
     dictionary(JSON.stringify(FR));
     setup([
