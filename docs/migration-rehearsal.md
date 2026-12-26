@@ -76,7 +76,7 @@ both PostgreSQL rows and the merchant ratings export.
 
 Peak memory is cumulative for the Node worker. The CPU and memory measurements exclude
 PostgreSQL. A prior run with Judge.me first also took over 120 seconds for its initial
-import. Investigate this first-load cost separately. Single-run results cannot establish
+import. See the first-load diagnostic below. Single-run results cannot establish
 a vendor ranking, production capacity or a latency improvement.
 
 The [reference lookup test](../test/service/import-reference-plan.test.ts) runs
@@ -85,6 +85,36 @@ existing records, the old lookup visited 2,880,335 shared pages on a miss. Restr
 the join to matching references and reviews reduced that count to 349. A 500-hit slice
 visited 706 pages. The metric counts repeated buffer accesses, including cache hits.
 The regression bound allows 20 page visits per requested ID plus one per seeded row.
+
+## First-load diagnostic
+
+On a new disposable cluster, import 15,001 generated Yotpo rows using one application
+connection. Instrument the existing revision and outbox inserts with
+`EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON)`. This command executes each insert,
+so use it only in a disposable rehearsal and execute the statement once. After the
+first 12 committed batches of 500, have the fixture owner run `ANALYZE public.review`
+on a separate connection. Compare with the next 18 full batches. Exclude the final
+one-row batch from timing. Verify 15,001 reviews and 60,004 publication jobs.
+
+| Operation                          | Before, p50 ms | After, p50 ms |
+| ---------------------------------- | -------------: | ------------: |
+| Insert 2,000 outbox jobs           |      1,303.023 |        17.469 |
+| Outbox foreign key trigger alone   |      1,295.779 |         5.498 |
+| Insert 500 revisions               |        222.383 |         9.388 |
+| Revision foreign key trigger alone |        216.885 |         1.653 |
+
+At the first cutoff, `pg_stat_user_tables.idx_tup_fetch` for `review` reached
+162,060,500. It increased by 82,500 by the last observation. These counters can
+lag. Median outbox WAL stayed at 916,559 bytes per batch. No checkpoints ran.
+Of 431 active samples from `pg_stat_activity` at roughly 100 ms intervals, six
+reported `DataFileExtend` and 425 reported no wait. Short waits can escape sampling.
+
+This run points to foreign key lookup costs before the planner has fresh statistics.
+For a slow initial load, inspect the table's last analysis, index tuple fetches and
+foreign key trigger timings in staging. Ask the database operator to assess a
+statistics refresh after a representative initial slice. Keep the application role
+and database settings unchanged. Repeat with production-like durability and concurrent
+workloads before setting a maintenance cadence or a throughput target.
 
 ## Rating reconciliation in Rust and TypeScript
 
