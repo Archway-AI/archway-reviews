@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { checkRepoHygiene } from "../../scripts/check-boundaries.ts";
 import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import {
   renderGoogleProductReviewsFeedV24,
@@ -132,13 +133,8 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
   });
 
   it("keeps @archwayai/reviews-widgets self-contained with output identical to the core renderers", () => {
-    const source = readFileSync(
-      join(import.meta.dirname, "..", "..", "packages", "reviews-widgets", "src", "index.ts"),
-      "utf8",
-    );
-    expect(source).not.toMatch(/from\s+["']\.\.\//);
-    expect(source).not.toMatch(/import\(["']\.\.\//);
-    expect(source).not.toContain("src/domain");
+    const repoRoot = resolve(join(import.meta.dirname, "..", ".."));
+    expect(checkRepoHygiene(repoRoot)).toEqual([]);
 
     const review = {
       id: 'rev-"1"',

@@ -1,0 +1,282 @@
+{
+  "schemaVersion": 1,
+  "repository": "Archway-AI/archway-reviews",
+  "description": "Grandfathered implementation-source and unresolved-read baseline for Archway-AI/archway-reviews. Monotonic ratchet: counts and target sets may only decrease.",
+  "maxTotalFiles": 25,
+  "maxTotalLeads": 170,
+  "maxEstateAuditInlineFiles": 18,
+  "files": {
+    "packages/reviews-widgets/test/bundle.test.ts": {
+      "count": 4,
+      "targets": [
+        "unresolved-read:helper-call:buildWidgets",
+        "unresolved-read:join(REPO_ROOT, \"examples/widgets-showcase.html\")",
+        "unresolved-read:join(REPO_ROOT, \"extensions/theme-app-extension/assets/archway-reviews-forms.js\"",
+        "unresolved-read:join(REPO_ROOT, \"extensions/theme-app-extension/assets/archway-reviews.js\")"
+      ]
+    },
+    "scripts/check-source-grep-tests.test.mjs": {
+      "count": 9,
+      "targets": [
+        "scripts/check-source-grep-tests.mjs",
+        "unresolved-read:HOST_TS_PATH",
+        "unresolved-read:bPath",
+        "unresolved-read:bPath#2",
+        "unresolved-read:helper-call:loadBaseline",
+        "unresolved-read:helper-call:loadBaseline#2",
+        "unresolved-read:invFile",
+        "unresolved-read:trustedBasePath",
+        "unresolved-read:trustedBasePath#2"
+      ]
+    },
+    "test/api/console-kit-parity.test.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:join(dir, name)"]
+    },
+    "test/api/pr33-entitlements.test.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:helper-call:handleStdioMcpRequest"]
+    },
+    "test/cli/reviews-cli.test.ts": {
+      "count": 62,
+      "targets": [
+        "unresolved-read:helper-call:auditReviewsPermissions",
+        "unresolved-read:helper-call:auditReviewsPermissions#2",
+        "unresolved-read:helper-call:auditReviewsPermissions#3",
+        "unresolved-read:helper-call:auditReviewsPermissions#4",
+        "unresolved-read:helper-call:auditReviewsPermissions#5",
+        "unresolved-read:helper-call:auditReviewsPermissions#6",
+        "unresolved-read:helper-call:handleStdioMcpRequest",
+        "unresolved-read:helper-call:handleStdioMcpRequest#10",
+        "unresolved-read:helper-call:handleStdioMcpRequest#2",
+        "unresolved-read:helper-call:handleStdioMcpRequest#3",
+        "unresolved-read:helper-call:handleStdioMcpRequest#4",
+        "unresolved-read:helper-call:handleStdioMcpRequest#5",
+        "unresolved-read:helper-call:handleStdioMcpRequest#6",
+        "unresolved-read:helper-call:handleStdioMcpRequest#7",
+        "unresolved-read:helper-call:handleStdioMcpRequest#8",
+        "unresolved-read:helper-call:handleStdioMcpRequest#9",
+        "unresolved-read:helper-call:runReviewsCli",
+        "unresolved-read:helper-call:runReviewsCli#10",
+        "unresolved-read:helper-call:runReviewsCli#11",
+        "unresolved-read:helper-call:runReviewsCli#12",
+        "unresolved-read:helper-call:runReviewsCli#13",
+        "unresolved-read:helper-call:runReviewsCli#14",
+        "unresolved-read:helper-call:runReviewsCli#15",
+        "unresolved-read:helper-call:runReviewsCli#16",
+        "unresolved-read:helper-call:runReviewsCli#17",
+        "unresolved-read:helper-call:runReviewsCli#18",
+        "unresolved-read:helper-call:runReviewsCli#19",
+        "unresolved-read:helper-call:runReviewsCli#2",
+        "unresolved-read:helper-call:runReviewsCli#20",
+        "unresolved-read:helper-call:runReviewsCli#21",
+        "unresolved-read:helper-call:runReviewsCli#22",
+        "unresolved-read:helper-call:runReviewsCli#23",
+        "unresolved-read:helper-call:runReviewsCli#24",
+        "unresolved-read:helper-call:runReviewsCli#25",
+        "unresolved-read:helper-call:runReviewsCli#26",
+        "unresolved-read:helper-call:runReviewsCli#27",
+        "unresolved-read:helper-call:runReviewsCli#3",
+        "unresolved-read:helper-call:runReviewsCli#4",
+        "unresolved-read:helper-call:runReviewsCli#5",
+        "unresolved-read:helper-call:runReviewsCli#6",
+        "unresolved-read:helper-call:runReviewsCli#7",
+        "unresolved-read:helper-call:runReviewsCli#8",
+        "unresolved-read:helper-call:runReviewsCli#9",
+        "unresolved-read:helper-call:runStdioMcpServer",
+        "unresolved-read:helper-call:verifyReviewsAgentPack",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#10",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#2",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#3",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#4",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#5",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#6",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#7",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#8",
+        "unresolved-read:helper-call:verifyReviewsAgentPack#9",
+        "unresolved-read:logPath",
+        "unresolved-read:logPath#2",
+        "unresolved-read:logPath#3",
+        "unresolved-read:logPath#4",
+        "unresolved-read:logPath#5",
+        "unresolved-read:manifestPath",
+        "unresolved-read:targetFile",
+        "unresolved-read:targetFile#2"
+      ]
+    },
+    "test/domain/convert-wasm-live-parity.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:join(dirname(wasmPath), `${basename(wasmPath, \".wasm\")}.wasm`)"
+      ]
+    },
+    "test/domain/r4-widgets-importers-feed.test.ts": {
+      "count": 6,
+      "targets": [
+        "unresolved-read:helper-call:checkRepoHygiene",
+        "unresolved-read:helper-call:withRenderedSnippets",
+        "unresolved-read:join(ext, ...parts)",
+        "unresolved-read:join(ext, ...parts)#2",
+        "unresolved-read:join(ext, ...parts)#3",
+        "unresolved-read:join(ext, ...parts)#4"
+      ]
+    },
+    "test/domain/r6-theme-liquid.test.ts": {
+      "count": 4,
+      "targets": [
+        "unresolved-read:join(EXT, ...parts)",
+        "unresolved-read:join(EXT, ...parts)#2",
+        "unresolved-read:join(EXT, ...parts)#3",
+        "unresolved-read:join(EXT, ...parts)#4"
+      ]
+    },
+    "test/domain/theme-liquid-source.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:join(EXT, \"snippets\", `${name}.liquid`)"]
+    },
+    "test/domain/theme-widget-i18n.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:join(EXT, ...parts)",
+        "unresolved-read:join(EXT, ...parts)#2",
+        "unresolved-read:join(EXT, ...parts)#3"
+      ]
+    },
+    "test/domain/w0c-widgets-theme.test.ts": {
+      "count": 34,
+      "targets": [
+        "unresolved-read:helper-call:withRenderedSnippets",
+        "unresolved-read:helper-call:withRenderedSnippets#2",
+        "unresolved-read:helper-call:withRenderedSnippets#3",
+        "unresolved-read:join(EXT, ...parts)",
+        "unresolved-read:join(EXT, ...parts)#10",
+        "unresolved-read:join(EXT, ...parts)#11",
+        "unresolved-read:join(EXT, ...parts)#12",
+        "unresolved-read:join(EXT, ...parts)#13",
+        "unresolved-read:join(EXT, ...parts)#14",
+        "unresolved-read:join(EXT, ...parts)#15",
+        "unresolved-read:join(EXT, ...parts)#16",
+        "unresolved-read:join(EXT, ...parts)#17",
+        "unresolved-read:join(EXT, ...parts)#18",
+        "unresolved-read:join(EXT, ...parts)#19",
+        "unresolved-read:join(EXT, ...parts)#2",
+        "unresolved-read:join(EXT, ...parts)#20",
+        "unresolved-read:join(EXT, ...parts)#21",
+        "unresolved-read:join(EXT, ...parts)#22",
+        "unresolved-read:join(EXT, ...parts)#23",
+        "unresolved-read:join(EXT, ...parts)#24",
+        "unresolved-read:join(EXT, ...parts)#25",
+        "unresolved-read:join(EXT, ...parts)#26",
+        "unresolved-read:join(EXT, ...parts)#27",
+        "unresolved-read:join(EXT, ...parts)#28",
+        "unresolved-read:join(EXT, ...parts)#29",
+        "unresolved-read:join(EXT, ...parts)#3",
+        "unresolved-read:join(EXT, ...parts)#30",
+        "unresolved-read:join(EXT, ...parts)#31",
+        "unresolved-read:join(EXT, ...parts)#4",
+        "unresolved-read:join(EXT, ...parts)#5",
+        "unresolved-read:join(EXT, ...parts)#6",
+        "unresolved-read:join(EXT, ...parts)#7",
+        "unresolved-read:join(EXT, ...parts)#8",
+        "unresolved-read:join(EXT, ...parts)#9"
+      ]
+    },
+    "test/domain/w2a-widgets-locales.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:join(dir, name)",
+        "unresolved-read:join(dir, name)#2",
+        "unresolved-read:join(dir, name)#3"
+      ]
+    },
+    "test/domain/webhooks-and-billing.test.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:helper-call:checkRepoHygiene"]
+    },
+    "test/domain/widgets-theme.test.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:helper-call:withRenderedSnippets"]
+    },
+    "test/domain/widgets-w1a-theme.test.ts": {
+      "count": 11,
+      "targets": [
+        "unresolved-read:helper-call:withRenderedSnippets",
+        "unresolved-read:join(EXT, ...parts)",
+        "unresolved-read:join(EXT, ...parts)#10",
+        "unresolved-read:join(EXT, ...parts)#2",
+        "unresolved-read:join(EXT, ...parts)#3",
+        "unresolved-read:join(EXT, ...parts)#4",
+        "unresolved-read:join(EXT, ...parts)#5",
+        "unresolved-read:join(EXT, ...parts)#6",
+        "unresolved-read:join(EXT, ...parts)#7",
+        "unresolved-read:join(EXT, ...parts)#8",
+        "unresolved-read:join(EXT, ...parts)#9"
+      ]
+    },
+    "test/service/astra-r1-r2-r3-r5-hardening.test.ts": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:helper-call:migrate",
+        "unresolved-read:join(MIGRATIONS_DIR, file)"
+      ]
+    },
+    "test/service/config-v1-cross-surface.test.ts": {
+      "count": 9,
+      "targets": [
+        "unresolved-read:helper-call:handleStdioMcpRequest",
+        "unresolved-read:helper-call:handleStdioMcpRequest#2",
+        "unresolved-read:helper-call:handleStdioMcpRequest#3",
+        "unresolved-read:helper-call:runReviewsCli",
+        "unresolved-read:helper-call:runReviewsCli#2",
+        "unresolved-read:helper-call:runReviewsCli#3",
+        "unresolved-read:helper-call:runReviewsCli#4",
+        "unresolved-read:helper-call:runReviewsCli#5",
+        "unresolved-read:helper-call:runReviewsCli#6"
+      ]
+    },
+    "test/service/moderation-alerts.test.ts": {
+      "count": 2,
+      "targets": ["unresolved-read:helper-call:migrate", "unresolved-read:helper-call:migrate#2"]
+    },
+    "test/service/w2c-integration-delivery.test.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:helper-call:checkRepoHygiene"]
+    },
+    "test/store/definer-search-path-and-temp.test.ts": {
+      "count": 2,
+      "targets": ["unresolved-read:helper-call:migrate", "unresolved-read:helper-call:migrate#2"]
+    },
+    "test/store/migrate.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:helper-call:migrate",
+        "unresolved-read:helper-call:migrate#2",
+        "unresolved-read:helper-call:migrate#3"
+      ]
+    },
+    "test/store/product-rating-summary.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:helper-call:migrate",
+        "unresolved-read:helper-call:migrate#2",
+        "unresolved-read:helper-call:migrate#3"
+      ]
+    },
+    "test/store/release-migration-scale.test.ts": {
+      "count": 2,
+      "targets": ["unresolved-read:helper-call:migrate", "unresolved-read:helper-call:migrate#2"]
+    },
+    "test/store/security-hardening-0029.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:helper-call:migrate",
+        "unresolved-read:helper-call:migrate#2",
+        "unresolved-read:helper-call:migrate#3"
+      ]
+    },
+    "test/support/global-setup.ts": {
+      "count": 1,
+      "targets": ["unresolved-read:helper-call:migrate"]
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
 import {
   CONVERT_WASM_MAX_RESPONSE_BYTES,
@@ -814,7 +815,12 @@ function timed(fn: (i: number) => void, iterations = 1000): number {
 }
 
 describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`, () => {
-  const bytes = wasmPath ? readFileSync(wasmPath) : new Uint8Array();
+  if (wasmPath && !wasmPath.endsWith(".wasm")) {
+    throw new Error(`CONVERT_WASM_PATH must point to a .wasm binary: ${wasmPath}`);
+  }
+  const bytes = wasmPath
+    ? readFileSync(join(dirname(wasmPath), `${basename(wasmPath, ".wasm")}.wasm`))
+    : new Uint8Array();
   const results: Record<string, unknown> = { wasmPath, wasmBytes: bytes.byteLength };
   const parityRows: ParityRow[] = [];
 

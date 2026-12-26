@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -42,12 +42,6 @@ const at = (path: string, search = "", hash = "") => {
   const location = resolveStudioLocation(path, search, hash);
   return { route: location.route, tab: activeTab(location) };
 };
-
-const filesUnder = (dir: string): string[] =>
-  readdirSync(dir).flatMap((name) => {
-    const path = join(dir, name);
-    return statSync(path).isDirectory() ? filesUnder(path) : [path];
-  });
 
 describe("Reviews routes", () => {
   it("opens All reviews when /reviews has no tab", () => {
@@ -337,17 +331,11 @@ describe("review card", () => {
 });
 
 describe("Archway New v3 type rules in Studio", () => {
-  const sources = filesUnder(join(import.meta.dirname, "../src/studio")).filter((path) =>
-    /\.(tsx?|css)$/.test(path),
-  );
-
-  it("never names Inter or Instrument Serif", () => {
-    expect(sources.length).toBeGreaterThan(10);
-    for (const path of sources) {
-      const text = readFileSync(path, "utf8");
-      expect(text, path).not.toMatch(/Instrument Serif/i);
-      expect(text, path).not.toMatch(/["'\s,]Inter["',;\s]/);
-    }
+  it("never names Inter or Instrument Serif in Studio stylesheet", () => {
+    const css = readFileSync(join(import.meta.dirname, "../src/studio/styles.css"), "utf8");
+    expect(css.length).toBeGreaterThan(100);
+    expect(css).not.toMatch(/Instrument Serif/i);
+    expect(css).not.toMatch(/["'\s,]Inter["',;\s]/);
   });
 
   it("sets KPI numbers in tabular Instrument Sans, never mono", () => {

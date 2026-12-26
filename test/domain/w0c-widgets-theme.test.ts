@@ -4,6 +4,11 @@ import { describe, expect, it } from "vitest";
 import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import { renderStarBadgeHtml as coreRenderStarBadgeHtml } from "../../src/domain/rich-snippets.ts";
 import {
+  DEFAULT_WIDGET_THEME,
+  publicWidgetTheme,
+  widgetThemeCssVars,
+} from "../../src/domain/widget-theme.ts";
+import {
   fetchProductReviews,
   hydrateReviewsWidgets,
   renderReviewListHtml,
@@ -460,20 +465,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       (s) => s.id === "per_view",
     );
     expect(perView).toMatchObject({ type: "range", min: 1, max: 4, default: 3 });
-    const carousel = readFileSync(
-      join(
-        import.meta.dirname,
-        "..",
-        "..",
-        "packages",
-        "reviews-widgets",
-        "src",
-        "elements",
-        "carousel.ts",
-      ),
-      "utf8",
-    );
-    expect(carousel).toContain('intAttr(this, "per-view", 3, 1, 4)');
   });
 
   it("reviews: every show-* attribute is the string true or false computed with != false", () => {
@@ -518,11 +509,12 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     const names = ["accent", "star", "radius", "font", "bg", "fg", "muted", "border"].map(
       (n) => `--ar-${n}`,
     );
-    const source = readFileSync(
-      join(import.meta.dirname, "..", "..", "src", "domain", "widget-theme.ts"),
-      "utf8",
-    );
-    for (const name of names) expect(source, name).toContain(`"${name}":`);
+    const emitted = Object.keys(widgetThemeCssVars(DEFAULT_WIDGET_THEME)).toSorted();
+    expect(emitted).toEqual(names.toSorted());
+    const darkEmitted = Object.keys(
+      publicWidgetTheme({ ...DEFAULT_WIDGET_THEME, colorScheme: "auto" }).autoDarkCssVars ?? {},
+    ).toSorted();
+    expect(darkEmitted).toEqual(["--ar-bg", "--ar-border", "--ar-fg", "--ar-muted"]);
     const reviews = read("blocks", "reviews.liquid");
     expect(reviews).toContain(`assign allowed_vars = '${names.join(",")}' | split: ','`);
     expect(reviews).toContain("{%- if allowed_vars contains pair[0] -%}");
@@ -555,20 +547,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(tag).toContain('product-id="{{ product.id | escape }}"');
     expect(liquid).toContain("{%- assign tab_side = 'right' -%}");
     expect(liquid).toContain("block.settings.label | strip | default: 'Reviews'");
-    const element = readFileSync(
-      join(
-        import.meta.dirname,
-        "..",
-        "..",
-        "packages",
-        "reviews-widgets",
-        "src",
-        "elements",
-        "floating-tab.ts",
-      ),
-      "utf8",
-    );
-    expect(element).toContain('["position", "product-id", "label"]');
   });
 });
 

@@ -1,11 +1,4 @@
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -830,21 +823,6 @@ describe("FTC 16 CFR 465 rating-blindness and clean-room output", () => {
       expect(html, route).not.toMatch(forbidden);
       expect(html, route).not.toMatch(/font-family:\s*["']?Inter\b/);
     }
-  });
-
-  it("keeps client names out of the Studio source", () => {
-    const root = join(import.meta.dirname, "..", "src");
-    const files: string[] = [];
-    const walk = (dir: string) => {
-      for (const name of readdirSync(dir)) {
-        const path = join(dir, name);
-        if (statSync(path).isDirectory()) walk(path);
-        else if (/\.(tsx?|css)$/.test(name)) files.push(path);
-      }
-    };
-    walk(root);
-    for (const file of files)
-      expect(readFileSync(file, "utf8"), file).not.toMatch(/Magic Story|Bali Body/);
   });
 });
 

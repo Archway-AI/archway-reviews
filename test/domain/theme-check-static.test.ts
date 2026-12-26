@@ -6,15 +6,29 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
+const BLOCKS_DIR = join(EXT, "blocks");
+const SNIPPETS_DIR = join(EXT, "snippets");
 
 function liquidFiles(): { name: string; source: string }[] {
-  return ["blocks", "snippets"].flatMap((dir) => {
-    const path = join(EXT, dir);
-    if (!existsSync(path)) return [];
-    return readdirSync(path)
-      .filter((file) => file.endsWith(".liquid"))
-      .map((file) => ({ name: `${dir}/${file}`, source: readFileSync(join(path, file), "utf8") }));
-  });
+  const out: { name: string; source: string }[] = [];
+  if (existsSync(BLOCKS_DIR)) {
+    for (const file of readdirSync(BLOCKS_DIR)) {
+      if (file.endsWith(".liquid")) {
+        out.push({ name: `blocks/${file}`, source: readFileSync(join(BLOCKS_DIR, file), "utf8") });
+      }
+    }
+  }
+  if (existsSync(SNIPPETS_DIR)) {
+    for (const file of readdirSync(SNIPPETS_DIR)) {
+      if (file.endsWith(".liquid")) {
+        out.push({
+          name: `snippets/${file}`,
+          source: readFileSync(join(SNIPPETS_DIR, file), "utf8"),
+        });
+      }
+    }
+  }
+  return out;
 }
 
 /** Drops `{% comment %}` bodies and the `{% schema %}` JSON, which are not rendered markup. */
