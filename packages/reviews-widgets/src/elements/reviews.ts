@@ -21,7 +21,7 @@ import {
 } from "../index.ts";
 import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
+import { appendNew, bar, cardActions, ratingHead, reviewSort } from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -30,7 +30,6 @@ import { buildQa } from "./qa.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
-  SORTS,
   mediaItems,
   toQaItem,
   type AiSummary,
@@ -43,7 +42,6 @@ import {
   type RatingSummary,
   type Review,
   type ReviewQuery,
-  type Sort,
   type Topic,
 } from "./types.ts";
 import { withForms } from "./lazy-forms.ts";
@@ -97,8 +95,6 @@ const isFiltered = (q: ReviewQuery): boolean =>
   !!q.variantId ||
   !!q.attribute ||
   !!q.topic;
-
-const SEARCH_HINT = "Enter at least 2 characters to search";
 
 type Ui = {
   sum: HTMLElement;
@@ -358,15 +354,7 @@ export class ArchwayReviews extends ArchwayElement {
       h("option", { value: "" }, label),
       variants.map((o) => h("option", { value: o.value }, o.textContent)),
     );
-    const sort = h(
-      "select",
-      {
-        class: "ar-in",
-        "aria-label": "Sort reviews",
-        onChange: () => this.#setQuery({ sort: sort.value as Sort }),
-      },
-      SORTS.map((o) => h("option", { value: o.value }, o.label)),
-    );
+    const sort = reviewSort("ar-in", (sort) => this.#setQuery({ sort }));
     // A search the API cannot run (one character, punctuation only) shows a hint and fetches nothing.
     const hint = h("p", { class: "ar-muted ar-hint", id: "ar-search-hint", role: "status" });
     const search = h("input", {
@@ -383,12 +371,18 @@ export class ArchwayReviews extends ArchwayElement {
           this.#timer = undefined;
           const text = search.value.trim();
           const ok = !text || searchable(text);
-          hint.textContent = ok ? "" : SEARCH_HINT;
+          hint.textContent = ok
+            ? ""
+            : t("search_hint", "Enter at least 2 characters, including a letter or number.");
           if (ok && text !== this.#s.query.search) this.#setQuery({ search: text });
         }, 300);
       },
     });
-    const chips = h("div", { class: "ar-chips", role: "group", "aria-label": "Filter reviews" });
+    const chips = h("div", {
+      class: "ar-chips",
+      role: "group",
+      "aria-label": t("filter_reviews", "Filter reviews"),
+    });
     const write = this.#on("show-write-review")
       ? h(
           "button",
@@ -477,7 +471,7 @@ export class ArchwayReviews extends ArchwayElement {
         {
           class: "ar-hub",
           role: "region",
-          "aria-label": "Customer reviews",
+          "aria-label": t("customer_reviews", "Customer reviews"),
           ...(locale ? langDir(locale) : {}),
         },
         sum,

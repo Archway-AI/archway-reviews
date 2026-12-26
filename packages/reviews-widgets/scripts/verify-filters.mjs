@@ -96,6 +96,12 @@ try {
     await page.goto(origin);
     const variants = page.getByRole("combobox", { name: words.all_variants });
     await variants.waitFor();
+    const order = page.getByRole("combobox", { name: words.sort_reviews });
+    assert.equal(await order.inputValue(), "most_recent");
+    assert.equal(await order.locator('[value="with_media"]').textContent(), words.sort_with_media);
+    assert.notEqual(words.sort_with_media, words.with_media);
+    await page.getByRole("group", { name: words.filter_reviews, exact: true }).waitFor();
+    await page.getByRole("region", { name: words.customer_reviews, exact: true }).waitFor();
     const jsonLd = page.locator("script[data-archway-jsonld]").first();
     const before = await jsonLd.textContent();
     assert.equal(JSON.parse(before).aggregateRating.ratingCount, 2);
@@ -188,6 +194,28 @@ try {
     const listRequests = api.calls.filter((c) => c.path.endsWith("/reviews")).length;
     assert.equal(listRequests, 119);
     assert.equal(await jsonLd.textContent(), before);
+    // Keep sort and search interactions out of the variant latency samples.
+    const search = page.getByRole("searchbox", { name: words.search_placeholder });
+    await search.fill("!!");
+    await page.getByText(words.search_hint, { exact: true }).waitFor();
+    assert.equal(api.calls.filter((c) => c.path.endsWith("/reviews")).length, listRequests);
+    await page.locator("[data-k=all]").press("Enter");
+    await page.locator("#review-review-0").waitFor();
+    await variants.press("Tab");
+    assert.equal(await order.evaluate((el) => el.matches(":focus")), true);
+    await order.selectOption({ label: words.sort_highest_rating });
+    await page.locator(".ar-card[data-rating='5']:first-child").waitFor();
+    assert.equal(await page.locator(".ar-card").count(), 2);
+    await order.selectOption({ label: words.sort_lowest_rating });
+    await page.locator(".ar-card[data-rating='1']:first-child").waitFor();
+    assert.equal(await page.locator(".ar-card").count(), 2);
+    const afterSort = api.calls.filter((c) => c.path.endsWith("/reviews"));
+    assert.equal(afterSort.length, listRequests + 3);
+    assert.deepEqual(
+      afterSort.slice(-3).map((c) => c.search.get("sort")),
+      ["most_recent", "highest_rating", "lowest_rating"],
+    );
+    assert.equal(await jsonLd.textContent(), before);
     assert.equal(forms, 0);
     const report = page.locator("[part=report]").first();
     await report.press("Enter");
@@ -212,6 +240,7 @@ try {
         theme,
         locale,
         listRequests,
+        totalListRequests: afterSort.length,
         filterMs: { p50: sorted[49], p95: sorted[94], p99: sorted[98], samples },
         forms,
         errors,

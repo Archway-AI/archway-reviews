@@ -101,6 +101,11 @@ describe("theme widget strings", () => {
 
   it.each(locales)("%s names the controls and preserves the slide position", (file) => {
     const strings = widget(file)!;
+    const orders = Object.entries(strings)
+      .filter(([key]) => key.startsWith("sort_") && key !== "sort_reviews")
+      .map(([, value]) => value);
+    expect(new Set(orders).size).toBe(5);
+    expect(strings.sort_with_media).not.toBe(strings.with_media);
     expect((strings.carousel_position as string).match(/\{[^}]+\}/g)?.toSorted()).toEqual([
       "{index}",
       "{total}",
@@ -154,6 +159,15 @@ describe("theme widget strings", () => {
       ai_summary: "AI review summary",
       show_more: "Show more reviews",
       search_placeholder: "Search reviews",
+      customer_reviews: "Customer reviews",
+      search_hint: "Enter at least 2 characters, including a letter or number.",
+      filter_reviews: "Filter reviews",
+      sort_reviews: "Sort reviews",
+      sort_most_recent: "Most recent",
+      sort_most_helpful: "Most helpful",
+      sort_highest_rating: "Highest rating",
+      sort_lowest_rating: "Lowest rating",
+      sort_with_media: "Photos & videos first",
       with_media: "With photos & video",
       verified_only: "Verified buyers",
       all_variants: "All variants",

@@ -7,7 +7,7 @@ import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
-import { h, plural, stars } from "./dom.ts";
+import { h, langDir, languageTag, plural, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -178,6 +178,20 @@ export function ratingHead(
   );
 }
 
+export function reviewSort(className: string, onSort: (value: Sort) => void): HTMLSelectElement {
+  const select = h(
+    "select",
+    {
+      class: className,
+      part: "sort",
+      "aria-label": t("sort_reviews", "Sort reviews"),
+      onChange: () => onSort(select.value as Sort),
+    },
+    SORTS.map(({ value, label }) => h("option", { value }, t(`sort_${value}`, label))),
+  );
+  return select;
+}
+
 interface Shell {
   readonly list: HTMLElement;
   readonly more: HTMLButtonElement;
@@ -296,7 +310,11 @@ export class ArchwayAllReviews extends ArchwayElement {
 
   #build(summary: RatingSummary): void {
     const shape = starShape(this);
-    const heading = this.getAttribute("heading")?.trim() || "Customer reviews";
+    const locale = languageTag(
+      this.getAttribute("locale") || this.ownerDocument.documentElement.lang,
+    );
+    const heading =
+      this.getAttribute("heading")?.trim() || t("customer_reviews", "Customer reviews");
     const chip = h(
       "button",
       {
@@ -312,16 +330,7 @@ export class ArchwayAllReviews extends ArchwayElement {
       },
       t("with_media", "With photos & video"),
     );
-    const select = h(
-      "select",
-      {
-        class: "ar-sort",
-        part: "sort",
-        "aria-label": "Sort reviews",
-        onChange: () => this.#requery({ ...this.#query, sort: select.value as Sort }),
-      },
-      SORTS.map((s) => h("option", { value: s.value }, s.label)),
-    );
+    const select = reviewSort("ar-sort", (sort) => this.#requery({ ...this.#query, sort }));
     const list = h("div", { class: "ar-list", part: "list" });
     const more = moreButton(
       t("show_more", "Show more reviews"),
@@ -333,7 +342,7 @@ export class ArchwayAllReviews extends ArchwayElement {
     this.mount(
       h(
         "section",
-        { class: "ar-all", part: "all-reviews" },
+        { class: "ar-all", part: "all-reviews", ...(locale ? langDir(locale) : {}) },
         h("h2", { class: "ar-h" }, heading),
         ratingHead(summary, shape),
         h("div", { class: "ar-filters", part: "filters" }, chip, select),

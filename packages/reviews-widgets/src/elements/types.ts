@@ -14,7 +14,7 @@ export const SORTS: readonly { readonly value: Sort; readonly label: string }[] 
   { value: "most_helpful", label: "Most helpful" },
   { value: "highest_rating", label: "Highest rating" },
   { value: "lowest_rating", label: "Lowest rating" },
-  { value: "with_media", label: "With photos & video" },
+  { value: "with_media", label: "Photos & videos first" },
 ];
 export const DEFAULT_SORT: Sort = "most_recent";
 
