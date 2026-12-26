@@ -121,10 +121,18 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Compare hides and deletes")).toEqual(
       vendor === "Yotpo"
         ? ["test/domain/yotpo-overlap.test.ts", "test/service/yotpo-delta.test.ts"]
-        : [],
+        : vendor === "Judge.me"
+          ? ["test/domain/vendor-overlap.test.ts", "test/service/judgeme-split-rehearsal.test.ts"]
+          : ["test/domain/vendor-overlap.test.ts"],
     );
     expect(files("Transfer public Q&A")?.includes("test/api/yotpo-qa-import.test.ts")).toBe(
       vendor === "Yotpo",
+    );
+    expect(files("Check boundary dates")).toEqual(
+      vendor === "Judge.me" ? ["test/service/judgeme-split-rehearsal.test.ts"] : [],
+    );
+    expect(files("Read right to left")).toContain(
+      "packages/reviews-widgets/scripts/verify-carousel.mjs",
     );
     expect(files("Transfer opt-outs")).toEqual(["test/api/opt-out-import.test.ts"]);
     expect(files("Show variant questions")).toContain("scripts/check-question-targets.mjs");
