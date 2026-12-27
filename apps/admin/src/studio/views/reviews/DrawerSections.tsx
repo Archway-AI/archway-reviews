@@ -233,7 +233,7 @@ export function ReplyHistory(props: {
                         </p>
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                            <p className="text-xs text-ds-muted">Email replies can't be edited</p>
                             {checkingDelivery ||
                             reply.emailStatus === "unconfirmed" ||
                             reply.shownOnSite ||

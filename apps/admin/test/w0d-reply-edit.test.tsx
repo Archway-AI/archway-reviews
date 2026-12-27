@@ -112,7 +112,7 @@ describe("W0d editing a posted reply", () => {
     const { row } = await mountReplies({ listReviewReplies });
 
     const emailed = row("reply-mail");
-    expect(emailed.textContent).toContain("Emailed replies can't be edited");
+    expect(emailed.textContent).toContain("Email replies can't be edited");
     expect([...emailed.querySelectorAll("button")].map((b) => b.textContent)).not.toContain("Edit");
     expect([...row("reply-site").querySelectorAll("button")].map((b) => b.textContent)).toContain(
       "Edit",
@@ -134,7 +134,14 @@ describe("W0d refused-edit copy", () => {
           reason: "reply_emailed_immutable",
         }),
       ),
-    ).toEqual(["This reply was emailed to the buyer, so it can't be edited."]);
+    ).toEqual(["Email replies can't be edited. Check delivery in reply history."]);
+    expect(
+      contentErrorCopy(
+        new ReviewsAdminApiError(409, "command_conflict", "x", {
+          reason: "reply_email_unconfirmed",
+        }),
+      ),
+    ).toEqual(["Email status is unconfirmed. Refresh reply history before showing this reply."]);
     expect(
       contentErrorCopy(
         new ReviewsAdminApiError(409, "illegal_transition", "x", {

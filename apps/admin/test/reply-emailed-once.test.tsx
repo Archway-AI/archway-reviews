@@ -57,6 +57,7 @@ describe("an emailed reply that is not on the site", () => {
     expect(row("legacy")).toContain("Email status unavailable");
     expect(row("unconfirmed")).toContain("Email status unconfirmed");
     expect(row("unconfirmed")).not.toContain("Show on site");
+    expect(row("unconfirmed")).not.toContain("Emailed");
     expect(row("unconfirmed")).not.toContain("Accepted by email service");
     expect(row("accepted")).toContain("Accepted by email service");
     expect(row("queued")).toContain("Queued for email");
