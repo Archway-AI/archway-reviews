@@ -6661,6 +6661,8 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     else slot.setUTCDate(slot.getUTCDate() + (unit === "week" ? 7 : 1));
   }
   const products = [...new Set(current.map((review) => review.productId))];
+  const requests = SAMPLE_REQUESTS[range];
+  const publishedOrders = Math.floor(requests.reviewed * 0.85);
   return {
     range,
     sinceAt: since,
@@ -6676,22 +6678,37 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
       stars: [stars(1), stars(2), stars(3), stars(4), stars(5)],
     },
     overall: rate(published),
-    requests: SAMPLE_REQUESTS[range],
+    requests,
     requestCohort: {
       measuredAt: at,
       schedule: {
-        due: SAMPLE_REQUESTS[range].sent + 9,
-        sent: SAMPLE_REQUESTS[range].sent,
+        due: requests.sent + 9,
+        sent: requests.sent,
         late: 8,
         skipped: 5,
         failed: 1,
         unconfirmed: 3,
       },
-      delivered: Math.floor(SAMPLE_REQUESTS[range].sent * 0.92),
-      opened: Math.floor(SAMPLE_REQUESTS[range].sent * 0.61),
-      clicked: Math.floor(SAMPLE_REQUESTS[range].sent * 0.4),
-      bounced: Math.floor(SAMPLE_REQUESTS[range].sent * 0.03),
-      published: Math.floor(SAMPLE_REQUESTS[range].reviewed * 0.85),
+      delivered: Math.floor(requests.sent * 0.92),
+      opened: Math.floor(requests.sent * 0.61),
+      clicked: Math.floor(requests.sent * 0.4),
+      bounced: Math.floor(requests.sent * 0.03),
+      published: publishedOrders,
+      // A single order can include several reviewed products.
+      products: [
+        { productId: KETTLE, share: 0.5 },
+        { productId: MUG, share: 0.4 },
+        { productId: TRAY, share: 0.25 },
+        {
+          productId:
+            "fieldwork-goods/home/kitchen-and-dining/barware/espresso-cups/stoneware/sea-blue/hand-glazed-ceramic-espresso-cup-and-saucer-set",
+          share: 0.15,
+        },
+      ].map(({ productId, share }) => ({
+        productId,
+        submitted: Math.floor(requests.reviewed * share),
+        published: Math.floor(publishedOrders * share),
+      })),
     },
     timeline: slots.map((startAt, index) => ({
       startAt: since !== null && startAt < since ? since : startAt,

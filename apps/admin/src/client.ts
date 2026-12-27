@@ -113,6 +113,7 @@ import {
   ANALYTICS_RANGES,
   analyticsWindow,
   type AnalyticsRange,
+  type RequestProduct,
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
@@ -2058,6 +2059,14 @@ const isConfigPlan = shape<AdminConfigDiffPlan>({
 });
 const nullableNumber = nullable(isNumber);
 const nullableCount = nullable(isCount);
+const requestProductFields = {
+  productId: (value) => isString(value) && isSafeKey(value),
+  submitted: isCount,
+  published: isCount,
+} satisfies Fields<RequestProduct>;
+const isRequestProduct = (value: unknown) =>
+  hasFields(value, requestProductFields) &&
+  Object.keys(value).length === Object.keys(requestProductFields).length;
 const isAnalytics = shape<ReviewAnalytics>({
   range: oneOf(...ANALYTICS_RANGES),
   sinceAt: nullable(isDate),
@@ -2079,6 +2088,9 @@ const isAnalytics = shape<ReviewAnalytics>({
   requestCohort: optional(
     shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
       measuredAt: isDate,
+      products: optional(
+        (value) => Array.isArray(value) && value.length <= 5 && value.every(isRequestProduct),
+      ),
       schedule: optional(
         shape<NonNullable<NonNullable<ReviewAnalytics["requestCohort"]>["schedule"]>>({
           due: isCount,
@@ -2116,6 +2128,28 @@ const isAnalytics = shape<ReviewAnalytics>({
     }),
   ),
 });
+// Validate per-product counts against distinct order totals. Products can overlap.
+function validRequestProducts(
+  rows: readonly RequestProduct[],
+  reviewed: number,
+  published: number,
+) {
+  const ids = new Set<string>();
+  for (const [index, row] of rows.entries()) {
+    if (ids.has(row.productId) || row.submitted === 0 || row.submitted > reviewed) return false;
+    if (row.published > row.submitted || row.published > published) return false;
+    const prior = rows[index - 1];
+    if (
+      prior &&
+      (prior.submitted < row.submitted ||
+        (prior.submitted === row.submitted && prior.productId > row.productId))
+    )
+      return false;
+    ids.add(row.productId);
+  }
+  return true;
+}
+
 function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   if (!isAnalytics(value)) return false;
   const data = value as ReviewAnalytics;
@@ -2125,6 +2159,8 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   } = data;
   if (data.range !== range || reviewed > sent) return false;
   if (!cohort) return true;
+  if (cohort.products && !validRequestProducts(cohort.products, reviewed, cohort.published))
+    return false;
   const schedule = cohort.schedule;
   if (
     schedule &&

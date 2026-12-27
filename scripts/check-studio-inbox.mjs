@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createReviewsStudioHandler } from "../apps/admin/src/studio/server.ts";
 
 // Run against the locally built Studio with the in-memory store. No upstream or sign-in.
@@ -24,7 +25,9 @@ await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
 let browser;
 try {
-  browser = await chromium.launch({ headless: true });
+  const out = process.argv[2];
+  if (out) await mkdir(out, { recursive: true });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
   for (const width of [1440, 768, 390, 320])
     for (const colorScheme of ["light", "dark"]) {
       const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme });
@@ -290,6 +293,7 @@ try {
           // The picker restores focus as it closes. Let it finish before moving to the export.
           await page.locator('[role="combobox"]:focus').waitFor();
         }
+        let periodFields;
         for (const kind of ["outcomes", "schedule"]) {
           const schedule = kind === "schedule";
           const downloadLink = page.getByRole("link", { name: `Download request ${kind}` });
@@ -316,7 +320,10 @@ try {
           assert.equal(fields[1] === "", range === "all");
           assert(Number.isFinite(Date.parse(fields[2])));
           assert.equal(Number(fields[schedule ? 4 : 3]), sent);
-          if (!schedule) assert.equal(Number(fields[7]), submitted);
+          if (!schedule) {
+            assert.equal(Number(fields[7]), submitted);
+            periodFields = fields.slice(0, 3);
+          }
           const grid = page.getByRole("table").filter({
             has: page.getByRole("rowheader", {
               name: schedule ? "Due" : "Delivered",
@@ -329,6 +336,69 @@ try {
             fields.slice(3).map(Number),
           );
           assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        }
+
+        const table = page.getByRole("table", { name: "Products reviewed after a request" });
+        const productLink = page.getByRole("link", { name: "Download request products" });
+        const path = `request-products-${range}.csv`;
+        await page.locator(`a[download="${path}"]`).waitFor();
+        const saving = page.waitForEvent("download");
+        await byKey(productLink);
+        const csv = await saving;
+        assert.equal(csv.suggestedFilename(), path);
+        const lines = (await readFile(await csv.path(), "utf8")).split("\r\n");
+        assert.equal(
+          lines.shift(),
+          "period,first_send_from_utc,through_utc,product_key,submitted,published",
+        );
+        assert.equal(lines.pop(), "");
+        const productRows = table.locator("tbody tr");
+        const shares = [0.5, 0.4, 0.25, 0.15];
+        assert.equal(lines.length, shares.length);
+        assert.equal(await productRows.count(), shares.length);
+        for (const [index, share] of shares.entries()) {
+          const tr = productRows.nth(index);
+          const key = await tr.getByRole("rowheader").innerText();
+          if (index === 0) assert.equal(key, "sku-pour-over-kettle");
+          if (index === 3) assert.equal(key.length, 128);
+          const orders = Math.floor(submitted * share);
+          const published = Math.floor(Math.floor(submitted * 0.85) * share);
+          assert.deepEqual(lines[index].split(","), [
+            ...periodFields,
+            `product:${key}`,
+            String(orders),
+            String(published),
+          ]);
+          const cells = await tr.locator("td > span:last-child").allTextContents();
+          if (width < 640) {
+            assert.deepEqual(
+              await tr.locator("td > span[aria-hidden=true]:visible").allTextContents(),
+              ["Submitted", "Published"],
+            );
+            const rowHeader = tr.getByRole("rowheader");
+            assert(
+              await rowHeader.evaluate(
+                (cell) => cell.clientWidth >= 220 && cell.clientHeight < 150,
+              ),
+            );
+          }
+          assert.equal(cells[0], String(orders));
+          assert.equal(
+            cells[1].replace(/\s+/g, ""),
+            `${published}(${Math.round((published / orders) * 100)}%)`,
+          );
+        }
+        assert(
+          await table.evaluate(
+            (node) =>
+              Array.from(node.querySelectorAll("tbody td,tbody th")).every(
+                (cell) => cell.scrollWidth <= cell.clientWidth + 1,
+              ) && document.documentElement.scrollWidth <= innerWidth + 1,
+          ),
+        );
+        if (out && range === "30d") {
+          await table.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: join(out, `${width}-${colorScheme}.png`) });
         }
       }
       await page.goto(origin + "/reviews?tab=qa");
@@ -357,6 +427,7 @@ try {
           replyFilterMs,
           handoffMs,
           requestExports: 6,
+          requestProductExports: 3,
           reorders,
           rejectMs,
           undoMs,
