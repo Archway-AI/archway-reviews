@@ -710,10 +710,10 @@ export function isSecretQueryParamName(paramKey: string): boolean {
 }
 
 export function findSecretQueryParam(url: URL): string | null {
-  if (!url.search) return null;
-  for (const paramKey of url.searchParams.keys()) {
-    if (isSecretQueryParamName(paramKey)) {
-      return paramKey;
+  // One parameter at a time: Node reads a query of many names without values in quadratic time.
+  for (const part of new Set(url.search.slice(1).split("&"))) {
+    for (const paramKey of new URLSearchParams(part).keys()) {
+      if (isSecretQueryParamName(paramKey)) return paramKey;
     }
   }
   return null;
@@ -1320,19 +1320,9 @@ function parseRequiredSecretRef(
   return parseNullableSecretRef(value, path, issues) ?? { $secretRef: "env:UNSET" };
 }
 
-const MAX_URL_LENGTH = 2048;
-
 function checkHttpsUrl(value: unknown, path: string, issues: ConfigValidationIssue[]): string {
   if (typeof value !== "string" || value.trim() === "") {
     issues.push({ path, code: "INVALID_URL", message: `${path} must be an https:// URL` });
-    return "";
-  }
-  if (value.length > MAX_URL_LENGTH) {
-    issues.push({
-      path,
-      code: "INVALID_URL",
-      message: `${path} must have at most ${MAX_URL_LENGTH} characters`,
-    });
     return "";
   }
   const checked = validateHttpsMediaUrl(value.trim());

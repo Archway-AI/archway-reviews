@@ -279,9 +279,10 @@ interface ConfigIssueAnswer {
 function answerIssues(error: ReviewError): ConfigIssueAnswer[] {
   const issues =
     isPlainObject(error.detail) && Array.isArray(error.detail.issues) ? error.detail.issues : [];
-  // The parts too: some keys are only found at the start of a text, not after a dot or a quote.
+  // Once more without dots and quotes: some keys are only found after a space.
   const isClean = (text: unknown): text is string =>
-    typeof text === "string" && scanValueForRawSecrets([text, ...text.split(/[."]/)]).length === 0;
+    typeof text === "string" &&
+    scanValueForRawSecrets([text, text.replace(/[."]/g, " ")]).length === 0;
   return issues.flatMap((issue: unknown) => {
     if (!isPlainObject(issue) || typeof issue.code !== "string") return [];
     const { path, code, message } = issue;

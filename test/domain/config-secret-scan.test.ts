@@ -46,8 +46,8 @@ describe("the secret scan of the settings", () => {
     ["a long field name over many keys", { [long("aB", 17_000)]: Array(2_000).fill(shopKey) }],
     ["many keys", { publish_policy: { [long("aB", 256)]: Array(9_000).fill(shopKey) } }],
     [
-      "a long address",
-      { host: { storefront_base_url: `https://a.example/?${long("a&", 500_000)}` } },
+      "a long query",
+      { host: { storefront_base_url: `https://a.example/?${long("a&", 900_000)}` } },
     ],
   ])("answers quickly and briefly: %s", (_, resources) => {
     const start = performance.now();
@@ -77,6 +77,23 @@ describe("the secret scan of the settings", () => {
     expect(validateReviewsConfigV1(settings(resources))).toMatchObject(refused);
     const overlay = { resources };
     expect(validateReviewsConfigV1(settings({}), { overlay })).toMatchObject(refused);
+  });
+
+  it("finds a secret parameter in the long query of an icon address", () => {
+    const check = (url: string) => {
+      const item = { title: "Safe", subtitle: "Paid", icon: { url, alt: "Badge" } };
+      const block = { type: "trust_grid", columns: 2, items: [item, item] };
+      const slot = { id: "a", slot: "before_pay_button", order: 1, enabled: true, block };
+      return validateReviewsConfigV1(settings({ checkout_cro: { blocks: [slot] } })).issues;
+    };
+    const query = `https://a.example/i.png?${long("a&", 400_000)}`;
+    const start = performance.now();
+    expect(check(query)).toEqual([]);
+    expect(check(`${query}to%6Ben=1`)).toMatchObject([
+      { code: "RAW_SECRET_FORBIDDEN" },
+      { code: "RAW_SECRET_FORBIDDEN" },
+    ]);
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it("changes a section that already holds a refused value, but takes no new one", () => {
