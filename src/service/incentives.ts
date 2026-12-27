@@ -561,7 +561,7 @@ export function createIncentiveService(deps: {
     async issueForReview(
       tenantId: string,
       reviewId: string,
-      trigger?: IncentiveTrigger,
+      trigger?: IncentiveTrigger | "flow",
     ): Promise<IssuedCouponResult> {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
       return serialized(`${tenantId}\0${reviewId}`, async () => {

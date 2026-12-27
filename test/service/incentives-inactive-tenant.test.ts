@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createShopifyFlowActionService } from "../../src/service/shopify-flow-actions.ts";
 import { createAdminIncentivesHandler } from "../../src/api/incentives.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
@@ -169,6 +170,64 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       expect(provider.issued).toHaveLength(1);
     },
   );
+
+  it.each([true, false])(
+    "Shopify Flow checks the original offer and never sends a coupon email (legacy=%s)",
+    async (legacy) => {
+      const provider = createMemoryCouponProvider();
+      const t = await shop(provider, legacy, { host: "shopify", rating: 1 });
+      const flow = createShopifyFlowActionService({
+        pool: w.pool,
+        clock: w.clock,
+        requests: t.requests,
+        incentives: t.incentives,
+        qaAndAi: {
+          async generateProductSummary() {
+            throw new Error("Unexpected summary");
+          },
+        },
+      });
+      const attempt = () => flow.run(t.id, "issue-review-incentive", { "Review ID": t.reviewId });
+      for (const alreadyIssued of [false, true]) {
+        const result = legacy
+          ? { issued: false, reason: "offer_changed" }
+          : { issued: true, alreadyIssued };
+        expect(await attempt()).toEqual({ status: "completed", result });
+      }
+      expect(provider.issued).toHaveLength(legacy ? 0 : 1);
+      expect(t.capture.payloads).toEqual([]);
+    },
+  );
+
+  it("does not treat a saved job missing its trigger as a manual award", async () => {
+    const provider = createMemoryCouponProvider();
+    const t = await shop(provider, true);
+    const automation = createIncentiveAutomation({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: SENDER_SECRET,
+      incentives: t.incentives,
+      sender: t.requests.sender,
+    });
+    await automation.enqueue(t.id, t.reviewId, "submitted");
+    const key = "incentive:" + t.reviewId + ":submitted";
+    const changed = await w.pool.query(
+      "update workflow_runs set input_json=input_json-'trigger' where workspace_id=$1 and idempotency_key=$2 and input_json ? 'trigger'",
+      [t.id, key],
+    );
+    expect(changed.rowCount).toBe(1);
+    expect(await automation.processDueJobs("missing-trigger")).toBe(1);
+    const job = await w.pool.query(
+      "select status,output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+      [t.id, key],
+    );
+    expect(job.rows).toEqual([
+      { status: "completed", result: { issued: false, reason: "offer_changed" } },
+    ]);
+    expect(provider.issued).toEqual([]);
+    expect(t.capture.payloads).toEqual([]);
+  });
 
   it("leaves a manual reservation alone when an optional legacy photo precedes a program change", async () => {
     const provider = createMemoryCouponProvider();

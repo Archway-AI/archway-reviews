@@ -96,7 +96,7 @@ export function createShopifyFlowActionService(
     if (!review || review.erased) return rejected("review_not_found");
     if (!review.verified) return rejected("not_verified_buyer");
     try {
-      const issued = await incentives.issueForReview(tenantId, reviewId);
+      const issued = await incentives.issueForReview(tenantId, reviewId, "flow");
       return {
         status: "completed",
         result: issued.issued
