@@ -66,11 +66,11 @@ The upgrade cannot infer links scrubbed before these protections were installed.
 Migration 0066 indexes every review with an order, including pending rewards and non-request sources. It does not change signed-link uniqueness. An ordinary build inside the migration transaction blocks writes while the index is built. For a large live table, rehearse an online build with the migration owner first. Use a standalone statement outside any transaction before 0066, with the same schema, names, key order and predicate.
 
 ```sql
-CREATE INDEX CONCURRENTLY review_order_lookup ON public.review (tenant_id, order_id)
+CREATE INDEX CONCURRENTLY review_order_lookup ON public.review USING hash (order_id)
   WHERE order_id IS NOT NULL;
 ```
 
-Check free space, write impact, long transactions and replica lag. Inspect pg_index for readiness and validity. Stop if a previous attempt left an invalid or different index. Resolve that state with the owner before retrying. The migration verifies the existing index. An application rollback can keep it. Run `pnpm test --maxWorkers=1 test/store/order-reward-lookup.test.ts test/store/release-migration-scale.test.ts` on a disposable PostgreSQL 18 database. Compare hits and misses under reviews_app. Record the observed plan and latency with the real order distribution before rollout.
+The index uses a fixed-size lookup value because a native order ID can exceed the B-tree entry limit. Both reward queries check the complete order ID and tenant under row-level security. Equal order numbers in different stores share an index bucket. Rehearse high-frequency order IDs across tenants and check plans under the application role. Check free space, write impact, long transactions and replica lag. Inspect pg_index for readiness and validity. Stop if a previous attempt left an invalid or different index. Resolve that state with the owner before retrying. The migration verifies the existing index. An application rollback can keep it. Run `pnpm test --maxWorkers=1 test/store/order-reward-lookup.test.ts test/store/release-migration-scale.test.ts` on a disposable PostgreSQL 18 database. Compare hits and misses under reviews_app. Record the observed plan and latency with the real order distribution before rollout.
 
 ### Reconcile pending coupons
 
