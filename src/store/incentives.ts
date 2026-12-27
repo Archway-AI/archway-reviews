@@ -331,6 +331,7 @@ export async function unfinishedOrderReward(
      join review r on r.tenant_id = asked.tenant_id and r.order_id = asked.order_id
      join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
      where asked.tenant_id = $1 and asked.id = $2 and i.review_id <> $2 and i.state = 'pending'
+       and r.incentive ->> 'offerRef' is not null and not (r.incentive ? 'awardBlocked')
        and i.external_discount_id is null and i.expires_at > $3
      order by i.issued_at, i.id limit 1`,
     [tenantId, reviewId, runAt],
@@ -370,6 +371,7 @@ export async function latePass(
        on s.tenant_id = r.tenant_id and s.review_id = r.id and s.revision_n = r.current_revision
      where r.tenant_id = $1 and r.id = $2 and r.import_key is null
        and r.app_verification_status='verified_buyer' and not (r.incentive ? 'awardBlocked')
+       and r.incentive ->> 'offerRef' is not null
        and not exists (
          select 1 from incentive_issuance i
          where i.tenant_id=r.tenant_id and i.review_id=r.id

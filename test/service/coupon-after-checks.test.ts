@@ -81,12 +81,14 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
   afterAll(() => db.drop());
 
   /** A shop with one delivered order of two products, and the buyer's emailed review link. */
-  async function shop(options: { enabled?: boolean; autoPublishClean?: boolean } = {}) {
+  async function shop(
+    options: { host?: "shopify" | "commerce"; enabled?: boolean; autoPublishClean?: boolean } = {},
+  ) {
     const n = randomUUID();
     const email = `buyer-${n}@example.com`;
     const { id: tenantId } = await app.core.createTenant({
-      host: "shopify",
-      shopKey: `${n}.myshopify.com`,
+      host: options.host ?? "shopify",
+      shopKey: options.host === "commerce" ? `${n}.example.org` : `${n}.myshopify.com`,
     });
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
     const proposal = {
@@ -159,7 +161,19 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     const reject = refuse("reject");
     const hide = refuse("unpublish");
     const issue = (reviewId: string) => app.incentives.issueForReview(tenantId, reviewId);
-    return { tenantId, email, program, send, work, issued, publish, reject, hide, issue };
+    return {
+      tenantId,
+      email,
+      customerId: `cust-${n}`,
+      program,
+      send,
+      work,
+      issued,
+      publish,
+      reject,
+      hide,
+      issue,
+    };
   }
 
   it.each([1, 5])(
@@ -602,6 +616,48 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     await s.work();
     expect(s.issued()).toBe(0);
   });
+
+  it.each(["shopify", "commerce"] as const)(
+    "never retroactively rewards a historical %s review without an offer",
+    async (host) => {
+      const s = await shop({ host, enabled: false });
+      const { reviewId } = await app.core.submitReview(
+        s.tenantId,
+        reviewInput({
+          content: { body: FLAGGED, rating: 1 },
+          order: { orderId: "1001", lineItemId: "li-1" },
+          author: { customerId: s.customerId, email: s.email, displayName: "Buyer" },
+          verification: { status: "verified_buyer", method: "signed_link" },
+        }),
+      );
+      await s.work();
+      const { rows } = await db.pool.query(
+        "select incentive,app_verification_status,import_key from review where tenant_id=$1 and id=$2",
+        [s.tenantId, reviewId],
+      );
+      expect(rows).toEqual([
+        {
+          incentive: { kind: "none", disclosed: false },
+          app_verification_status: "verified_buyer",
+          import_key: null,
+        },
+      ]);
+      await s.program(true);
+      await s.publish(reviewId);
+      await s.work();
+      expect({
+        issued: s.issued(),
+        messages: capture.payloads.filter((m) => m.toEmail === s.email).length,
+      }).toEqual({ issued: 0, messages: 1 });
+      // Jobs admitted by an earlier worker still need the original offer at execution.
+      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, "published");
+      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, "revised:2");
+      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, `order:${randomUUID()}`);
+      await s.work();
+      expect(s.issued()).toBe(0);
+      expect(capture.payloads.filter((m) => m.toEmail === s.email)).toHaveLength(1);
+    },
+  );
 
   it("starts no coupon when an unverified flagged review is published", async () => {
     const s = await shop();

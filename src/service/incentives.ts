@@ -594,6 +594,11 @@ export function createIncentiveService(deps: {
           if (!program?.enabled) {
             return { done: true, result: { issued: false, reason: "program_disabled" } };
           }
+          // A later publication, edit or order-level retry must not turn an old
+          // review into an invitation, including jobs queued before this check.
+          if (needsOriginalOffer(trigger) && review.offerRef !== invitationOffer(program).ref) {
+            return { done: true, result: { issued: false, reason: "offer_changed" } };
+          }
           // Optional uploads cannot revive a refused job or mail a manually issued code.
           if (trigger === "media_attached" && !program.requireMedia)
             throw new ReviewError("invalid_command", { reason: "media_not_required" });
@@ -739,6 +744,7 @@ export function createIncentiveService(deps: {
             else if (!dispatch.enabled) reason = "program_disabled";
             else if (!dispatch.passedChecks) reason = "checks_not_passed";
             else if (
+              (needsOriginalOffer(trigger) && dispatch.offerRef === null) ||
               invitationOffer(dispatch).ref !== prep.reservation.programRef ||
               (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
             )
@@ -913,6 +919,10 @@ export const WORKFLOW_ISSUE_INCENTIVE = "reviews.issue_incentive";
 export type IncentiveTrigger =
   "submitted" | "media_attached" | "published" | `revised:${number}` | `order:${string}`;
 
+function needsOriginalOffer(trigger: IncentiveTrigger | undefined): boolean {
+  return trigger !== undefined && trigger !== "submitted" && trigger !== "media_attached";
+}
+
 export interface IncentiveAutomationDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
@@ -1078,6 +1088,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       if (issuance?.rewardType === "loyalty_points") return { reason: "points_reward" } as const;
       if (!issuance?.couponCode) return { reason: "not_issued" } as const;
       if (issuance.emailedAt) return { reason: "already_emailed" } as const;
+      if (needsOriginalOffer(trigger) && issuance.offerRef === null)
+        return { reason: "offer_changed" } as const;
       if (issuance.expiresAt <= clock.now()) return { reason: "coupon_expired" } as const;
       const order = issuance.orderId
         ? await readRequestOrder(db, tenantId, issuance.orderId)
