@@ -4,7 +4,7 @@ use std::fs;
 use std::process::Command;
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[test]
@@ -40,7 +40,13 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
             {"scope":"group","id":"old"}
         ]),
     );
-    let missing = write("extra", json!([{"scope":"store","id":"absent"}]));
+    // Python hashlib.sha256 pins the exact file bytes independently, including a leading zero byte.
+    fs::write(
+        dir.join("extra"),
+        br#"[{"scope":"store","id":"absent-317"}]"#,
+    )
+    .unwrap();
+    let missing = "008ff87e0e72c1f9b5de506fecf45f4de5dca00272cbde4f19f660e23a3da4a7";
     let mut receipt = json!({
         "schema":"archway.reviews.rating-files.v2","vendor":"okendo","host":"commerce",
         "account":"private-account","store":"private-store",
@@ -89,6 +95,14 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
                 .contains("private")
         );
     };
+    invalid(&[
+        "--receipt",
+        "receipt",
+        &pin.to_ascii_uppercase(),
+        "--summary",
+        "--inventory-part",
+        "extra",
+    ]);
     invalid(&["--summary"]);
     invalid(&args[..4]);
     invalid(&["--receipt", "receipt", &pin, "--summary", "--summary"]);

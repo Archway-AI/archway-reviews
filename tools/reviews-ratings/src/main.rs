@@ -146,7 +146,7 @@ fn read_file(path: &Path, remaining: u64, pin: Option<&str>) -> Option<Vec<u8>> 
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 != meta.len()
-        || pin.is_some_and(|x| format!("{:x}", Sha256::digest(&bytes)) != x)
+        || pin.is_some_and(|x| hex::encode(Sha256::digest(&bytes)) != x)
     {
         return None;
     }
