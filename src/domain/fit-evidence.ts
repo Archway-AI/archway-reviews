@@ -159,11 +159,14 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
       .split(/[,;:]\s*(?:(?:but|and|yet|while)\s+)?|\b(?:but|and|yet|while)\s+/);
     if (clauses.length > 1) {
       const first = clauses[0]!;
-      if (/\b(?:my|our) (?:foot shape|foot width|forefoot|feet shape)\b/i.test(quote)) continue;
-      const shoe = /\b(boot|shoe|sneaker|trainer|flat|sandal|loafer)s?\b/;
+      if (/^(?:my|our) (?:forefoot|foot width) /.test(first)) continue;
+      const shoe =
+        /^(?:(?:the|my|this|these|both) )?(?:(?:left|right) )?(boot|shoe|sneaker|trainer|flat|sandal|loafer)s? /;
       const firstShoe = shoe.exec(first)?.[1];
-      if (/\bwhile\s/i.test(quote) && !firstShoe && !/\b(?:toe[ -]?box|heel cup)\b/.test(first))
-        continue;
+      if (/\bwhile\s/i.test(quote)) {
+        const area = /^(?:(?:the|my) )?(?:toe[ -]?box|heel cup) /.test(first);
+        if ((!firstShoe && !area) || !clauseSignal(first.trim(), false)) continue;
+      }
       const secondShoe = firstShoe && shoe.exec(clauses[1]!)?.[1];
       if (secondShoe && firstShoe !== secondShoe) continue;
     }
@@ -188,7 +191,7 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
         )
           signal = clauseSignal(text.replace("the heel ", "the heel cup "), true);
       }
-      if (!signal && (paired || index === 0)) {
+      if (!signal && clauses.length <= 2 && (paired || index === 0)) {
         const local =
           /^(narrow|wide) (?:at|in|across|around|through) the (heel|forefoot|toe[ -]?box)[.!]*$/.exec(
             text.replace(degree, ""),

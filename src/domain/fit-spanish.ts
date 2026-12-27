@@ -28,9 +28,7 @@ function isContext(text: string) {
 }
 
 function signalFor(clause: string, pairedArea = false): FitSignal | null {
-  clause = clause
-    .replace(/^(?:para|a) m[ií] /, "")
-    .replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el ");
+  clause = clause.replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el ");
   // A compact description can name the shoe and its last without a verb.
   const last = /^(?:(?:son|es) )?(.+?) de horma (.+)$/.exec(clause);
   if (last && footwear.exec(last[1]!)?.[0] === last[1]) clause = "son de horma " + last[2];
@@ -101,7 +99,13 @@ export function spanishFitExcerpts(body: string) {
   for (const quote of body.trim().split(/(?<=[.!?])\s+/u)) {
     if (quote.length > 240) return new Map<FitSignal, string>();
     const parts = quote.split(/,? (?:pero|y) |[,;] /i);
-    const clauses = parts.map((part) => part.toLowerCase().replace(/^¡/, "").replace(/[.!]$/, ""));
+    const clauses = parts.map((part) =>
+      part
+        .toLowerCase()
+        .replace(/^¡/, "")
+        .replace(/[.!]$/, "")
+        .replace(/^(?:para|a) m[ií] /, ""),
+    );
     const contextIndex = clauses.length <= 2 ? clauses.findIndex(isContext) : -1;
     if (contextIndex >= 0) hasContext = true;
     const first = clauses[0]!;
