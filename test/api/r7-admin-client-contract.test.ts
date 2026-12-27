@@ -217,7 +217,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(pending?.review.media).toEqual([
       { id: ids.media, kind: "image", status: "pending", width: 640, height: 480 },
     ]);
-    await same(client.getModerationItem(ids.pending));
+    expect(pending?.escalation).toEqual({ version: 0, escalated: false });
+    const escalation = await same(
+      client.setPendingEscalation(ids.pending, { revision: 1, version: 0, escalated: true }),
+    );
+    expect(escalation).toEqual({ version: 1, escalated: true });
+    expect(await same(client.getModerationItem(ids.pending))).toEqual({ ...pending, escalation });
     await same(client.moderateReviewMedia(ids.pending, ids.media, "reject"));
     const before = await same(client.getModerationAlerts({ activeOnly: false }), "alerts");
     expect(before.some((alert) => alert.reviewId === ids.decidable && alert.active)).toBe(true);
