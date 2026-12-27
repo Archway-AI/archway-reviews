@@ -302,6 +302,59 @@ it.each(hosts)("does not revive reminders disabled during %s email delivery", as
 });
 
 it.each(hosts)(
+  "skips an unproven %s SMS continuation when replaying a legacy dispatch receipt",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: "replayed.example.org" });
+    await configure(id, policy("Current", true));
+    await schedule(id, "order", null);
+    const restored = await w.pool.query(
+      `insert into workflow_steps (run_id,step_id,status,output_json,completed_at)
+    select run_id,'dispatch_0','completed','{"action":"sent","providerMessageId":"synthetic"}',$2
+    from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_sms_request'`,
+      [id, w.clock.now()],
+    );
+    expect(restored.rowCount).toBe(1);
+    w.clock.advance(DAY);
+    await requests.processDueJobs("resume");
+    const result = await w.pool.query(
+      `select recipient_phone_enc is null as cleared,
+     (select count(*)::int from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_sms_request') as jobs
+     from review_request_order where tenant_id=$1::uuid`,
+      [id],
+    );
+    expect(result.rows).toEqual([{ cleared: true, jobs: 1 }]);
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("reminder");
+    expect(sms.sent).toEqual([]);
+  },
+);
+it.each(hosts)(
+  "does not add an unplanned %s SMS reminder while acknowledging the initial send",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: "first-only.example.org" });
+    const original = { ...policy("Original", true), reminders: 0 };
+    await configure(id, original);
+    await schedule(id, "order", null);
+    const send = sms.send.bind(sms);
+    vi.spyOn(sms, "send").mockImplementationOnce(async (payload) => {
+      const receipt = await send(payload);
+      await configure(id, { ...original, reminders: 1 });
+      return receipt;
+    });
+    w.clock.advance(DAY);
+    await requests.processDueJobs("first");
+    expect(sms.sent).toHaveLength(1);
+    const phone = await w.pool.query(
+      "select recipient_phone_enc is not null as present from review_request_order where tenant_id=$1",
+      [id],
+    );
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("second");
+    expect(sms.sent).toHaveLength(1);
+    expect(phone.rows).toEqual([{ present: false }]);
+  },
+);
+it.each(hosts)(
   "drops the phone and future reminder if %s SMS is paused before acknowledgement",
   async (host) => {
     const { id } = await w.core.createTenant({ host, shopKey: "sms.example.org" });

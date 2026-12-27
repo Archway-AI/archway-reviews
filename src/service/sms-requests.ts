@@ -86,7 +86,11 @@ type Verdict =
 type Outcome =
   | { readonly action: "exit"; readonly reason: SmsExitReason }
   | { readonly action: "defer"; readonly resumeAt: string }
-  | { readonly action: "sent"; readonly providerMessageId: string | null };
+  | {
+      readonly action: "sent";
+      readonly providerMessageId: string | null;
+      readonly reminderPlanned: boolean;
+    };
 
 interface Sendable {
   readonly action: "send";
@@ -373,7 +377,11 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
             }
           : {}),
       });
-      return { action: "started", delivery } as const;
+      return {
+        action: "started",
+        delivery,
+        reminderPlanned: step === "first" && requestStepEnabled(current.policy, "reminder"),
+      } as const;
     });
     if (started.action !== "started") return started;
     const result = await started.delivery;
@@ -399,7 +407,12 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         at,
       });
     });
-    if (result.ok) return { action: "sent", providerMessageId: result.providerMessageId };
+    if (result.ok)
+      return {
+        action: "sent",
+        providerMessageId: result.providerMessageId,
+        reminderPlanned: started.reminderPlanned,
+      };
     if (result.reason !== "failed") return { action: "exit", reason: result.reason };
     return {
       action: "exit",
@@ -439,7 +452,14 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       const reminderAt = await ctx.step("finish", () =>
         withTenantTransaction(pool, tenantId, async (db) => {
           const active = (await lockTenantLifecycle(db, tenantId)) === "active";
-          if (active && outcome.action === "sent" && step === "first") {
+          // New settings may cancel a reminder, never add one to an accepted
+          // send. Older dispatch receipts have no evidence of a planned reminder.
+          if (
+            active &&
+            outcome.action === "sent" &&
+            step === "first" &&
+            outcome.reminderPlanned === true
+          ) {
             const policy = await readPolicy(db, tenantId);
             if (requestStepEnabled(policy, "reminder") && resolveSmsSettings(policy.sms).enabled) {
               return new Date(
@@ -460,7 +480,9 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           runAt: new Date(reminderAt),
         });
       }
-      return outcome;
+      return outcome.action === "sent"
+        ? { action: outcome.action, providerMessageId: outcome.providerMessageId }
+        : outcome;
     },
   );
 
