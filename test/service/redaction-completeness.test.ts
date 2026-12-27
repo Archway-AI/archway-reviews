@@ -700,7 +700,7 @@ describe("GDPR redaction completeness", () => {
       const kept = await publishedReview(id);
       const replyTo = async (reviewId: string) =>
         replies.postReply(
-          id,
+          id.toUpperCase(),
           reviewId,
           {
             body: "We sent a replacement.",
@@ -736,7 +736,7 @@ describe("GDPR redaction completeness", () => {
 
       await w.core.eraseReview(id, erased);
       await settleOutbox(w.core, id);
-      await w.core.finalizeErasure(id, erased);
+      await w.core.finalizeErasure(id.toUpperCase(), erased.toUpperCase());
 
       expect(await replyKeys()).toEqual([`${id}:reply:${keptReply.id}:${kept}`]);
     });

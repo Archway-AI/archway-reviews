@@ -301,9 +301,10 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
   const { pool, clock, sender, keyring, senderHmacSecret } = deps;
 
   return {
-    async postReply(tenantId, reviewId, input, actor) {
+    async postReply(rawTenantId, reviewId, input, actor) {
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-      if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      if (!isUuid(rawTenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      const tenantId = canonicalUuid(rawTenantId);
       const { commandId } = input;
       const expectedSource =
         input.expectedSource === undefined ? undefined : parseReplySource(input.expectedSource);
