@@ -10,6 +10,7 @@ import {
 import { createQaAndAiService, type DraftProvider } from "../../src/service/qa-and-ai.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import * as qaStore from "../../src/store/qa-and-ai.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const post = (url: string, input: unknown) =>
@@ -598,6 +599,161 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
     ).toEqual([]);
   });
+
+  it.each(["shopify", "commerce"] as const)(
+    "returns one private receipt across overlapping question retries on %s",
+    async (host) => {
+      const { id, publicKey } = await w.core.createTenant({
+        host,
+        shopKey: "retry-questions.example.org",
+      });
+      const events = vi.fn();
+      const service = createQaAndAiService({
+        pool: w.pool,
+        keyring,
+        clock: w.clock,
+        onQaEvent: events,
+      });
+      const route = createPublicQaAndAiHandler({
+        pool: w.pool,
+        qaAndAi: service,
+        publicRateLimitPerMinute: 30,
+      });
+      const path = (key: string) =>
+        "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
+      const url = path(publicKey);
+      const input = { ...question, submissionId: "bc594697-dcd8-48fb-9f89-7364a52bd9ef" };
+      const responses = await Promise.all([route(post(url, input)), route(post(url, input))]);
+      expect(responses.map((r) => r.status)).toEqual([201, 201]);
+      const receipt = (await responses[0]!.json()) as { id: string };
+      expect(await responses[1]!.json()).toEqual(receipt);
+      expect(events).toHaveBeenCalledTimes(1);
+      expect(Object.keys(receipt).sort()).toEqual([
+        "authorDisplayName",
+        "body",
+        "id",
+        "productId",
+        "publishedAt",
+        "state",
+        "submittedAt",
+      ]);
+      expect(receipt).toMatchObject({ state: "pending", publishedAt: null });
+      await service.moderateQuestion(id, receipt.id, "hidden", moderator);
+      const replay = await route(
+        post(url, { ...input, submissionId: input.submissionId.toUpperCase() }),
+      );
+      expect(await replay.json()).toEqual(receipt);
+      for (const change of [
+        { body: "A different question?" },
+        { authorDisplayName: "Pat" },
+        { email: "other@example.com" },
+        { email: undefined },
+      ]) {
+        const refusal = await route(post(url, { ...input, ...change }));
+        expect(refusal.status).toBe(409);
+        expect(await refusal.json()).toEqual({ error: "command_conflict" });
+      }
+      expect((await route(post(url.replace("prod-1", "prod-2"), input))).status).toBe(409);
+      for (const submissionId of ["", null, 42, "bad"]) {
+        expect((await route(post(url, { ...input, submissionId }))).status).toBe(400);
+      }
+      const other = await w.tenant();
+      const different = await route(post(path(other.publicKey), input));
+      expect(different.status).toBe(201);
+      expect(await different.json()).not.toMatchObject({ id: receipt.id });
+      expect(await service.eraseQaForEmail(id, question.email)).toBe(1);
+      expect((await route(post(url, input))).status).toBe(409);
+      expect(
+        events.mock.calls.filter(([event]) => event.kind === "question.submitted"),
+      ).toHaveLength(2);
+      expect(await service.eraseQaForEmail(id, question.email)).toBe(0);
+    },
+  );
+
+  it("recognizes the original email key across rotation and keeps legacy questions distinct", async () => {
+    const { id } = await w.tenant();
+    const input = { ...question, submissionId: "e4fdc6ab-f9f2-4b35-a682-d906c3af2183" };
+    const receipt = await qa.submitQuestion(id, input);
+    const rotated = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring(
+        { k1: new Uint8Array(32).fill(7), k2: new Uint8Array(32).fill(8) },
+        "k2",
+      ),
+    });
+    expect(await rotated.submitQuestion(id, { ...input, email: "SAM@example.com" })).toEqual(
+      receipt,
+    );
+    const anonymous = {
+      body: question.body,
+      productId,
+      submissionId: "b5f9b27c-4622-40c1-b6e2-35f9d90d83bd",
+    };
+    const other = await qa.submitQuestion(id, anonymous);
+    expect(await rotated.submitQuestion(id, anonymous)).toEqual(other);
+    expect((await rotated.submitQuestion(id, question)).id).not.toBe(receipt.id);
+    expect(await rotated.eraseQaForEmail(id, question.email)).toBe(2);
+  });
+
+  it.runIf(process.env.REVIEWS_QA_BENCH === "1").each(["shopify", "commerce"] as const)(
+    "measures fresh and repeated question commits on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "question-timing.example.org" });
+      const counter = createQueryCounter(w.pool);
+      const service = createQaAndAiService({ pool: counter.pool, keyring, clock: w.clock });
+      const prior = await Promise.all([
+        service.submitQuestion(id, question),
+        service.submitQuestion(id, {
+          ...question,
+          submissionId: "44937a1a-b3f7-4452-802a-64bd049d0a7a",
+        }),
+      ]);
+      expect(prior[0].id).not.toBe(prior[1].id);
+      const modes = ["legacy", "fresh", "replay"] as const;
+      const runs = { legacy: [] as number[], fresh: [] as number[], replay: [] as number[] };
+      const calls = {
+        legacy: new Set<number>(),
+        fresh: new Set<number>(),
+        replay: new Set<number>(),
+      };
+      const cpu = process.cpuUsage();
+      for (let index = 0; index < 101; index++) {
+        const fresh = "e70de16d-ac23-4371-9341-" + String(index).padStart(12, "0");
+        for (let n = 0; n < modes.length; n++) {
+          const mode = modes[(index + n) % modes.length]!;
+          const input =
+            mode === "legacy"
+              ? question
+              : {
+                  ...question,
+                  submissionId: mode === "fresh" ? fresh : "44937a1a-b3f7-4452-802a-64bd049d0a7a",
+                };
+          counter.reset();
+          const start = performance.now();
+          const receipt = await service.submitQuestion(id, input);
+          runs[mode].push(performance.now() - start);
+          calls[mode].add(counter.sqlCount());
+          expect(receipt.id === prior[1].id).toBe(mode === "replay");
+        }
+      }
+      const { user, system } = process.cpuUsage(cpu);
+      const sql = Object.fromEntries(modes.map((mode) => [mode, [...calls[mode]]]));
+      expect(calls.fresh).toEqual(calls.legacy);
+      expect(calls.fresh.size).toBe(1);
+      expect(calls.replay.size).toBe(1);
+      console.log(
+        JSON.stringify({
+          phase: "question-receipts",
+          host,
+          runs,
+          sql,
+          cpuUs: user + system,
+          rssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    },
+  );
 
   it("takes the tenant and actor from the route and authentication context", async () => {
     const { id, publicKey } = await w.tenant();

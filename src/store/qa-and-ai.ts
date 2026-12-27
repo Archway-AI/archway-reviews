@@ -37,14 +37,33 @@ export async function insertQuestion(
   email: EmailHmac | null,
   body: string,
   now: Date,
+  submissionDigest: string | null,
 ) {
   const { rows } = await db.query<Question>(
     `insert into product_question
-     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at)
-     values ($1, $2, $3, $4, $5, $6, 'pending', $7) returning ${questionFields}`,
-    [tenant, product, name, email?.hmac, email?.keyId, body, now],
+     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at, submission_digest)
+     values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+     on conflict (tenant_id, submission_digest) where submission_digest is not null do nothing
+     returning ${questionFields}`,
+    [tenant, product, name, email?.hmac, email?.keyId, body, now, submissionDigest],
   );
-  return rows[0]!;
+  return rows[0];
+}
+
+// Use a fresh statement snapshot after ON CONFLICT waits for a concurrent writer.
+// A retry can recover the original receipt, never the current moderation decision.
+export async function submittedQuestion(db: Db, tenant: string, digest: string) {
+  const { rows } = await db.query<
+    Question & { emailHmac: string | null; emailKeyId: string | null }
+  >(
+    `select id, product_id as "productId", body, author_display_name as "authorDisplayName",
+       'pending' as state, submitted_at as "submittedAt", null as "publishedAt",
+       author_email_hmac as "emailHmac", author_email_key_id as "emailKeyId"
+     from product_question
+     where tenant_id = $1 and submission_digest = $2 and state <> 'erased'`,
+    [tenant, digest],
+  );
+  return rows[0];
 }
 
 export async function moderate(

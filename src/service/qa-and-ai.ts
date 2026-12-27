@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FitLanguage } from "../domain/fit-evidence.ts";
 import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
 import { productFit } from "../store/fit-evidence.ts";
@@ -33,7 +34,7 @@ import {
   type SummaryReview,
 } from "../domain/qa-and-ai.ts";
 import { assertReplySource, type ReplySource } from "../domain/reply-source.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
   assertTenantActive,
@@ -317,17 +318,46 @@ export function createQaAndAiService({
     },
     async submitQuestion(
       tenant: string,
-      input: AuthoredText & { productId: string; email?: string },
+      input: AuthoredText & { productId: string; email?: string; submissionId?: string },
     ) {
+      const { submissionId } = input;
+      if (submissionId !== undefined && !isUuid(submissionId))
+        throw new ReviewError("invalid_command");
+      const digest =
+        submissionId === undefined
+          ? null
+          : createHash("sha256")
+              .update(canonicalUuid(tenant) + ":" + canonicalUuid(submissionId))
+              .digest("hex");
       const product = safeText(input.productId, 1, 512);
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
-      const created = await run(tenant, async (db) => {
+      const { created, replay } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
         await lockTenantRedactionGateShared(db, tenant);
         const now = clock.now();
-        const row = await store.insertQuestion(db, tenant, product, name, email, body, now);
+        const row = await store.insertQuestion(db, tenant, product, name, email, body, now, digest);
+        if (!row) {
+          const prior = digest && (await store.submittedQuestion(db, tenant, digest));
+          if (
+            !prior ||
+            prior.productId !== product ||
+            prior.authorDisplayName !== name ||
+            prior.body !== body
+          )
+            throw new ReviewError("command_conflict");
+          const { emailHmac: hash, emailKeyId, ...receipt } = prior;
+          const sameEmail =
+            input.email === undefined
+              ? hash === null && emailKeyId === null
+              : emailKeyId !== null &&
+                emailHmacsForKeys(keyring, tenant, input.email, [emailKeyId]).some(
+                  (e) => e.hmac === hash,
+                );
+          if (!sameEmail) throw new ReviewError("command_conflict");
+          return { created: receipt, replay: true };
+        }
         if (email && input.email !== undefined) {
           const rawEmail = input.email;
           await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
@@ -337,9 +367,9 @@ export function createQaAndAiService({
             now,
           });
         }
-        return row;
+        return { created: row, replay: false };
       });
-      if (onQaEvent) {
+      if (!replay && onQaEvent) {
         await Promise.resolve(
           onQaEvent({
             kind: "question.submitted",

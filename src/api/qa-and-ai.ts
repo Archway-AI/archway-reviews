@@ -162,6 +162,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         }
         if (
           typeof input.body !== "string" ||
+          (input.submissionId !== undefined && typeof input.submissionId !== "string") ||
           (input.authorDisplayName !== undefined && typeof input.authorDisplayName !== "string") ||
           (input.email !== undefined && typeof input.email !== "string")
         ) {
@@ -175,6 +176,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           await qaAndAi.submitQuestion(tenant.id, {
             productId,
             body: input.body,
+            ...(input.submissionId !== undefined ? { submissionId: input.submissionId } : {}),
             ...(input.authorDisplayName !== undefined
               ? { authorDisplayName: input.authorDisplayName }
               : {}),
