@@ -342,6 +342,10 @@ export function createShopifyShellBridgeHandler(
           if (!isOrderPayload(orderBody)) return respond(200, { status: "ignored", tenantId });
           const orderInput = extractOrderCreatedInput(orderBody);
           await deps.requests.recordOrderCreated(tenantId, orderInput);
+          if (orderInput.cancelled) {
+            await removeReviewAttribution(deps.attribution, tenantId, orderInput.orderId);
+            return respond(200, { status: "accepted", tenantId, orderId: orderInput.orderId });
+          }
           const attribution = extractCheckoutAttribution(orderBody, orderInput.orderId);
           if (attribution) {
             await deps.cro.recordOrderAttribution(tenantId, attribution);
@@ -357,11 +361,17 @@ export function createShopifyShellBridgeHandler(
           const orderId = String(orderBody.id);
           // Seed the order context idempotently when Shopify sends the full order payload so orders
           // placed right before Reviews was turned on still schedule review requests on fulfillment.
-          if (isOrderPayload(orderBody)) {
+          const fullOrder = isOrderPayload(orderBody);
+          if (fullOrder) {
             const orderInput = extractOrderCreatedInput(orderBody);
             await deps.requests.recordOrderCreated(tenantId, orderInput);
           }
-          await deps.requests.handleOrderFulfilled(tenantId, orderId);
+          if (isCancelledOrderPayload(orderBody)) {
+            if (!fullOrder) await deps.requests.handleOrderCancelled(tenantId, orderId);
+            await removeReviewAttribution(deps.attribution, tenantId, orderId);
+          } else {
+            await deps.requests.handleOrderFulfilled(tenantId, orderId);
+          }
           return respond(200, { status: "accepted", tenantId, orderId });
         }
 

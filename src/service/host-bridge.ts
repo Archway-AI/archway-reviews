@@ -458,6 +458,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderInput = extractOrderCreatedInput(body, hostCustomerId);
         if (!(await orderBelongsToTenant(event, tenantId, orderInput.orderId))) return;
         await deps.requests.recordOrderCreated(tenantId, orderInput);
+        if (orderInput.cancelled) {
+          await removeReviewAttribution(deps.attribution, tenantId, orderInput.orderId);
+          return;
+        }
         const attribution = extractCheckoutAttribution(body, orderInput.orderId);
         if (attribution) {
           await deps.cro.recordOrderAttribution(tenantId, attribution);
@@ -471,6 +475,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || !isFulfilledOrderPayload(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+        if (isCancelledOrderPayload(body)) {
+          await deps.requests.handleOrderCancelled(tenantId, orderId);
+          await removeReviewAttribution(deps.attribution, tenantId, orderId);
+          return;
+        }
         await deps.requests.handleOrderFulfilled(tenantId, orderId);
       },
 

@@ -581,6 +581,59 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       expect(reqAfterCancel[0]?.state).toBe("not_requested");
       expect(reqAfterCancel[0]?.exit_reason).toBe("order_cancelled");
 
+      // Each order has attributed revenue. The cancellation must leave an unrelated order intact.
+      await w.pool.query(
+        `insert into review_attributed_order
+           (tenant_id,order_id,ordered_at,matched_by,influenced,influenced_revenue_cents,currency_code,product_ids,attributed_at)
+         select $1,id,$2,'cart_token',true,2500,'USD',array['551'],$2
+         from unnest(array['88001','88003','88004']) as o(id)`,
+        [tenantA, w.clock.now()],
+      );
+      const cancelledSnapshot = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/paid",
+            body: JSON.stringify({ id: 88003, order_number: 1003, cancel_reason: "customer" }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(cancelledSnapshot.status).toBe(200);
+      // The shell can also receive a sparse fulfillment for a previously paid order.
+      const voided = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/fulfilled",
+            body: JSON.stringify({
+              id: 88001,
+              fulfillment_status: "fulfilled",
+              financial_status: "voided",
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(voided.status).toBe(200);
+      const stopped = await withTenantTransaction(appPool, tenantA!, async (db) =>
+        db.query(
+          "select state::text,exit_reason from request where tenant_id=$1 and order_id='88001'",
+          [tenantA!],
+        ),
+      );
+      expect(stopped.rows).toEqual([{ state: "not_requested", exit_reason: "order_cancelled" }]);
+
+      const credited = await w.pool.query(
+        "select order_id from review_attributed_order where tenant_id=$1",
+        [tenantA],
+      );
+      expect(credited.rows).toEqual([{ order_id: "88004" }]);
+
       // 3. Uninstalled tenant skips order events cleanly instead of throwing.
       await app(
         signedBridgeRequest(

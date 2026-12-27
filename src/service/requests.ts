@@ -185,6 +185,8 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
 }
 
 export interface OrderCreatedInput {
+  /** Positive cancellation evidence only. An older active snapshot never reopens the order. */
+  readonly cancelled?: true;
   readonly orderId: string;
   readonly customerId?: string | null;
   readonly email?: string | null;
@@ -445,6 +447,17 @@ async function readPolicy(
   return { version: null, config: profile?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY };
 }
 
+async function cancelOrderInTransaction(db: Db, tenantId: string, orderId: string, now: Date) {
+  await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+  await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
+  await clearOrderPhone(db, tenantId, orderId);
+  await db.query(
+    `update request set state = 'not_requested', exit_reason = 'order_cancelled'
+     where tenant_id = $1 and order_id = $2 and state in ('waiting_for_trigger','scheduled')`,
+    [tenantId, orderId],
+  );
+}
+
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
   if (deps.getEntitlementsInTx && !getEntitlements)
@@ -564,6 +577,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         basis === "delivered" ? "delivered_at" : "fulfilled_at",
         now,
       );
+      if (order.cancelledAt !== null) return null;
       // A phone no SMS flow will use is not kept, not even encrypted.
       const smsWanted = sms.wants(config, order);
       if (!smsWanted) await clearOrderPhone(db, tenantId, orderId);
@@ -1922,6 +1936,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           );
         }
 
+        // A create, paid or fulfilled snapshot can carry the only cancellation we receive.
+        // Commit the marker with the order so no concurrent trigger can see it as eligible.
+        if (input.cancelled) await cancelOrderInTransaction(db, tenantId, input.orderId, now);
+
         // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
         // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
         // FINAL15-P1-01: a fully scrubbed revoked order (`revoked_at IS NOT NULL`, no customer_id,
@@ -2093,24 +2111,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantState(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
-        await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
-        await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
-        // A cancelled order is never texted, so its phone is not kept.
-        await clearOrderPhone(db, tenantId, orderId);
-        for (const step of REQUEST_STEPS) {
-          const req = await findRequestByOrderStep(db, tenantId, orderId, step);
-          if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
-            const next = requestTransition(req.state, "eligibility_failed");
-            if (next.ok) {
-              await updateRequestState(db, {
-                tenantId,
-                requestId: req.id,
-                state: next.to,
-                exitReason: "order_cancelled",
-              });
-            }
-          }
-        }
+        await cancelOrderInTransaction(db, tenantId, orderId, now);
       });
     },
 

@@ -24,6 +24,7 @@ import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 import { createHostAdminStub, custodyHolding, heldToken } from "../support/host-probe.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { webhookLedgers } from "../support/webhook-ledgers.ts";
 
 const SHOPIFY_SECRET = "shpss_test_webhook_secret_32bytes";
@@ -581,6 +582,111 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       ...webhookLedgers(w),
     });
   }
+
+  it.each(["shopify", "commerce"] as const)(
+    "honors cancellation in a %s order snapshot across late active snapshots and delivery retries",
+    async (host) => {
+      const shop = host + "-order-replay.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const secret = host === "shopify" ? SHOPIFY_SECRET : "cm_per_shop_secret_32bytes_test!";
+      const bridge = bridgeFor(
+        shop,
+        requests,
+        host === "shopify" ? {} : { commerceSecret: secret },
+      );
+      async function deliver(topic: string, body: Record<string, unknown>) {
+        const event = signedWebhook({
+          secret,
+          topic,
+          shopDomain: shop,
+          webhookId: randomUUID(),
+          triggeredAt: w.clock.now(),
+          body,
+        });
+        expect((await bridge.receive({ rawBody: event.body, headers: event.headers })).status).toBe(
+          200,
+        );
+      }
+      const snapshot = (id: number, fields: Record<string, unknown> = {}) =>
+        deliver("orders/create", {
+          id,
+          customer: { id, phone: "+12025550143", sms_marketing_consent: { state: "subscribed" } },
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: true,
+          line_items: [{ id: 12, product_id: 48, title: "Book" }],
+          ...fields,
+        });
+      const trigger = (id: number) =>
+        deliver("fulfillments/update", { order_id: id, shipment_status: "delivered" });
+
+      await snapshot(101);
+      await trigger(101);
+      expect((await requests.healthCard(tenantId)).byState.scheduled).toBe(1);
+      await snapshot(101, { cancelled_at: w.clock.now().toISOString() });
+      await snapshot(102, { financial_status: "voided" });
+      await snapshot(103, { cancel_reason: "customer" });
+      await snapshot(106);
+      await deliver("orders/fulfilled", {
+        id: 106,
+        fulfillment_status: "fulfilled",
+        financial_status: "voided",
+      });
+      for (const id of [101, 102, 103, 104, 106]) {
+        await snapshot(id);
+        await trigger(id);
+        await trigger(id);
+      }
+      const health = await requests.healthCard(tenantId);
+      const { rows } = await w.pool.query(
+        `select order_id from review_request_order where tenant_id=$1 and cancelled_at is not null
+           and recipient_phone_enc is null order by order_id`,
+        [tenantId],
+      );
+      expect(rows.map((row) => row.order_id)).toEqual(["101", "102", "103", "106"]);
+      if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
+        await snapshot(105);
+        await requests.handleOrderCancelled(tenantId, "105");
+        const counter = createQueryCounter(w.pool);
+        const measured = hardeningRequests(capture, counter.pool);
+        const samples = [];
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 101; i++) {
+          const start = performance.now();
+          await measured.handleOrderCancelled(tenantId, "105");
+          await measured.handleFulfillmentDelivered(tenantId, "105");
+          samples.push(performance.now() - start);
+        }
+        const used = process.cpuUsage(cpu);
+        const times = samples.toSorted((a, b) => a - b);
+        console.info(
+          JSON.stringify({
+            phase: "cancel-delivery-replay",
+            host,
+            pairs: times.length,
+            statements: counter.sqlCount(),
+            includingTransactions: counter.statements.length,
+            cpuUs: used.user + used.system,
+            peakRssKb: process.resourceUsage().maxRSS,
+            p50Ms: times[50],
+            p95Ms: times[95],
+            p99Ms: times[99],
+            samples,
+          }),
+        );
+        expect((await requests.healthCard(tenantId)).byState.scheduled).toBe(
+          health.byState.scheduled,
+        );
+      }
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("replay");
+      expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["buyer-104@example.com"]);
+      expect(health.byState.scheduled).toBe(1);
+      expect(health.byExitReason.order_cancelled).toBe(1);
+    },
+  );
 
   it("[5.8] customers/redact recovers order emails before scrubbing: erases email-only reviews, tombstones, and revokes links", async () => {
     const shop = "redact-recover.myshopify.com";

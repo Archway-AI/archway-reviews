@@ -99,6 +99,7 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
 }
 
 export interface ParsedOrderCreatedInput {
+  readonly cancelled?: true;
   readonly orderId: string;
   readonly customerId: string | null;
   readonly email: string | null;
@@ -146,6 +147,7 @@ export function extractOrderCreatedInput(
 
   return {
     orderId,
+    ...(isCancelledOrderPayload(body) ? { cancelled: true } : {}),
     customerId,
     email,
     displayName,
