@@ -10,7 +10,6 @@ import type { PublicationState } from "../domain/publication.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import { enqueue } from "../store/outbox.ts";
 import { insertSanitizedMedia } from "../store/requests.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import {
@@ -244,7 +243,6 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         );
         const known = new Set(have.rows.map(({ sha256 }) => sha256));
         const now = clock.now();
-        const published = review.state === "published";
         for (const picture of pictures) {
           const reservedGen = generations.get(picture.storageKey);
           if (reservedGen !== undefined && reservedGen !== currentGeneration) continue;
@@ -271,23 +269,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             ...picture,
             tenantId,
             reviewId,
-            // Every photo on a non-public target needs its own approval. Neither a
-            // later duplicate nor a refreshed URL can relax this on a text decision.
-            requiresMediaApproval: !published,
-            status: published ? "published" : "pending",
+            // Other parts of the export may carry a stricter permission. Only
+            // an explicit decision on this image can publish it and queue refreshes.
+            requiresMediaApproval: true,
+            status: "pending",
             now,
           });
           kept.add(picture.storageKey);
-        }
-        if (published && kept.size > 0) {
-          await enqueue(db, {
-            tenantId,
-            reviewId,
-            productId: review.productId,
-            cause: "publish",
-            decisionId: null,
-            now,
-          });
         }
       });
     } catch (error) {

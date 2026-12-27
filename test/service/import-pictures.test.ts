@@ -137,7 +137,7 @@ describe("pictures of imported reviews", () => {
     };
   }
 
-  it("shows them with a published review, and holds them back with a waiting one", async () => {
+  it("holds pictures on live and waiting reviews without enqueuing publication", async () => {
     const s = await setup("pictures-state.example.com");
     const payload = file(
       row("live", [picture(1), picture(2)]),
@@ -148,19 +148,13 @@ describe("pictures of imported reviews", () => {
 
     expect(await s.copy(payload)).toEqual({ next: null, added: 3, refused: 0, failed: 0 });
     expect(await s.media()).toEqual([
-      { width: 1, status: "published", state: "published" },
-      { width: 2, status: "published", state: "published" },
+      { width: 1, status: "pending", state: "published" },
+      { width: 2, status: "pending", state: "published" },
       { width: 3, status: "pending", state: "pending" },
     ]);
-    const jobs = await s.read<{ kind: string }>(
-      "select kind::text from outbox where tenant_id = $1 order by id",
-    );
-    expect(jobs.slice(before.length).map(({ kind }) => kind)).toEqual([
-      "rewrite_widget_metafield",
-      "sync_rating",
-      "purge_cdn",
-      "revalidate_storefront",
-    ]);
+    const jobs = await s.read("select id from outbox where tenant_id = $1");
+    expect(jobs).toHaveLength(before.length);
+    expect(jobs).toEqual(expect.arrayContaining(before));
   });
 
   it("adds nothing twice, and fetches again only where a picture is missing", async () => {
@@ -567,6 +561,35 @@ describe("CSV picture recovery through the admin API", () => {
         );
         expect(photos.map((p) => p.width)).toEqual([11, 12, 13, 14, 15, 16, 17, 20, 21, 22]);
         expect((await download(photos[0]!.id, other.publicKey)).status).toBe(404);
+        // A later part can be more restrictive than the part we just copied.
+        // Even the first successful transfer must not expose images between parts.
+        expect((await download(photos[4]!.id)).status).toBe(404);
+        expect(
+          (await reads.productPage(tenant.id, "42", { mediaUrlFor: (id) => id })).reviews[0]?.media,
+        ).toEqual([]);
+        expect(await transfer([header, line(42, "hidden", [])].join("\n"))).toMatchObject({
+          added: 0,
+        });
+        for (const photo of photos.slice(0, 6)) {
+          expect(photo.status).toBe("pending");
+          expect((await download(photo.id)).status).toBe(404);
+          const path = "moderation/items/" + photo.review + "/media/" + photo.id + "/decide";
+          expect(
+            (await post(path, { action: "restore" }, { tenantId: tenant.id, actor: moderator }))
+              .status,
+          ).toBe(200);
+          expect((await download(photo.id)).status).toBe(200);
+        }
+        const purged = await withTenantTransaction(pool, tenant.id, async (db) =>
+          (
+            await db.query<{ keys: string[] }>(
+              "select payload->'surrogateKeys' as keys from outbox where tenant_id=$1 and kind='purge_cdn'",
+              [tenant.id],
+            )
+          ).rows.flatMap((r) => r.keys),
+        );
+        for (const photo of photos.slice(0, 6)) expect(purged).toContain("media:" + photo.id);
+        expect(purged).not.toContain("media:" + photos[6]!.id);
         const recovered = await download(photos[4]!.id);
         expect(recovered.status).toBe(200);
         expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(jpeg(15));
