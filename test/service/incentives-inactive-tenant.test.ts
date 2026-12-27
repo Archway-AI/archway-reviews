@@ -208,6 +208,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     const provider = createMemoryCouponProvider();
     const first = await shop(provider);
     const second = await shop(provider);
+    const legacy = await shop(provider, true);
     const pool = await reviewsAppPool(w.pool);
     try {
       const secret = randomUUID();
@@ -215,7 +216,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       const actionRunId = randomUUID();
       const stores = await w.pool.query<{ id: string; domain: string }>(
         "select id,shop_key as domain from tenant where id = any($1::uuid[])",
-        [[first.id, second.id]],
+        [[first.id, second.id, legacy.id]],
       );
       const actions = createShopifyFlowActionService({
         pool,
@@ -242,7 +243,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         clock: w.clock,
         clientSecret: secret,
         actions,
-        // Keep both resolutions cached so the run must check the current installation again.
+        // Keep the resolutions cached so the run must check the current installation again.
         resolveTenant: async (domain) => stores.rows.find((s) => s.domain === domain)?.id ?? null,
       });
       const post = async (store: typeof first, action = actionRunId, review = store.reviewId) => {
@@ -269,6 +270,11 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         status: 422,
         body: { reason: "review_not_found" },
       });
+      expect(await post(legacy)).toEqual({
+        status: 200,
+        body: { status: "completed", issued: false, reason: "offer_changed" },
+      });
+      expect(legacy.capture.payloads).toEqual([]);
       expect(provider.issued).toEqual([]);
       expect(await post(first)).toEqual(accepted);
       expect(await post(first)).toEqual(accepted);
