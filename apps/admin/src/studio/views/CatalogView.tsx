@@ -233,6 +233,7 @@ export function ImportDetailTables(props: {
 const ROW_REASONS: Readonly<Record<string, string>> = {
   invalid_content: "The text, name or star rating could not be used.",
   product_unmatched: "The row names no product.",
+  shared_source_review: "Different review IDs from this app point to the same review.",
 };
 
 function ImportRowsTable(props: {
@@ -396,15 +397,16 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   return undefined;
 }
 
-/** What a file comes to when an earlier run brought in every row. */
-const allHere = (rows: number): Omit<ImportOutcome, "pictures"> => ({
+/** The previous run finished every part, but the server returned no counts. */
+const allCompleted = (rows: number): Omit<ImportOutcome, "pictures"> => ({
   batchId: null,
+  previouslyCompletedRows: rows,
   counts: {
-    total: rows,
+    total: 0,
     created: 0,
     publishedOnImport: 0,
     queuedForModeration: 0,
-    merged: rows,
+    merged: 0,
     remoderationOpened: 0,
     tombstoneSkipped: 0,
     unmapped: 0,
@@ -470,12 +472,15 @@ function ImportersTab() {
           );
         } catch (error) {
           if (isXml || !importedBefore(error)) throw error;
-          imported = allHere(total);
+          imported = allCompleted(total);
           ranBefore = error;
         }
-        // An earlier run may have ended before the pictures, so rows that were here count too.
+        // An earlier run may have ended before copying pictures.
         const mayHavePictures =
-          !isXml && ((imported.counts.mediaNotImported ?? 0) > 0 || imported.counts.merged > 0);
+          !isXml &&
+          ((imported.counts.mediaNotImported ?? 0) > 0 ||
+            imported.counts.merged > 0 ||
+            (imported.previouslyCompletedRows ?? 0) > 0);
         const pictures = mayHavePictures
           ? await copyPictures(
               text,
@@ -502,15 +507,21 @@ function ImportersTab() {
     },
     {
       onSuccess: (report) => {
-        if (report.counts.total > 0) startOver();
+        const hasEarlierParts = (report.previouslyCompletedRows ?? 0) > 0;
+        if (report.counts.total > 0 || hasEarlierParts) startOver();
         if (store.isPageOpen() || !format) return;
         const { title, summary } = describeImport(report, sourceVendor(format), null);
         const { created, merged } = report.counts;
         notify({
-          tone: created > 0 || (report.pictures?.added ?? 0) > 0 ? "ok" : "warn",
+          tone:
+            !hasEarlierParts &&
+            !report.counts.conflicts &&
+            (created > 0 || (report.pictures?.added ?? 0) > 0)
+              ? "ok"
+              : "warn",
           title,
           description:
-            created + merged > 0
+            created + merged > 0 || hasEarlierParts
               ? summary
               : "Open Import under Catalog & feeds to see the reasons.",
         });
@@ -598,7 +609,10 @@ function ImportersTab() {
   const otherApp = format && detected && detected !== format && keptFormat !== format && detected;
 
   if (job.status === "running") return <ImportProgress {...job} />;
-  if (job.status === "finished" && job.report.counts.total > 0)
+  if (
+    job.status === "finished" &&
+    (job.report.counts.total > 0 || (job.report.previouslyCompletedRows ?? 0) > 0)
+  )
     return (
       <>
         <ImportResult

@@ -64,13 +64,18 @@ export function describeImport(
     counts,
     rejectedMediaUrls,
     pictures,
-  }: Pick<ImportOutcome, "counts" | "rejectedMediaUrls" | "pictures">,
+    previouslyCompletedRows = 0,
+  }: Pick<ImportOutcome, "counts" | "rejectedMediaUrls" | "pictures" | "previouslyCompletedRows">,
   vendor: string,
   rowsInFile: number | null,
 ): { readonly title: string; readonly summary: string; readonly notes: readonly string[] } {
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
-  const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
-  const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
+  const unread =
+    rowsInFile === null ? 0 : Math.max(0, rowsInFile - previouslyCompletedRows - counts.total);
+  const onlyPictures =
+    created === 0 &&
+    (counts.merged > 0 || previouslyCompletedRows > 0) &&
+    (pictures?.added ?? 0) > 0;
   const repeats = counts.merged - counts.conflicts;
   let summary: string;
   if (created > 0) {
@@ -79,7 +84,7 @@ export function describeImport(
       summary = `${created === 1 ? "It waits" : "They wait"} for your decision.`;
     else
       summary = `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
-  } else if (counts.conflicts > 0) {
+  } else if (counts.conflicts > 0 || previouslyCompletedRows > 0) {
     summary = onlyPictures
       ? "New pictures are waiting for approval."
       : "No new reviews were created.";
@@ -93,11 +98,14 @@ export function describeImport(
   if (counts.conflicts > 0) {
     summary += ` Check the source file for ${count(counts.conflicts, "merged row", "merged rows")} where different ${vendor} review IDs point to the same review.`;
   }
+  if (previouslyCompletedRows > 0) {
+    summary += ` This run skipped ${count(previouslyCompletedRows, "row", "rows")} in previously completed parts. Check Activity for earlier counts and warnings.`;
+  }
   const notes = [
     pictures?.added
       ? "Check reuse permission for each new picture before choosing Approve media."
       : null,
-    (created > 0 || counts.conflicts > 0) && repeats > 0
+    (created > 0 || counts.conflicts > 0 || previouslyCompletedRows > 0) && repeats > 0
       ? `${count(repeats, "row repeats", "rows repeat")} a review that is already here, so ${repeats === 1 ? "it was" : "they were"} not added again.`
       : null,
     ...describePictures(
@@ -127,9 +135,11 @@ export function describeImport(
           ? `${count(pictures?.added ?? 0, "picture", "pictures")} added from ${vendor}`
           : counts.conflicts > 0
             ? "Check merged reviews"
-            : counts.merged > 0
-              ? "Nothing new to import"
-              : "No reviews were imported",
+            : previouslyCompletedRows > 0
+              ? "Check the earlier import"
+              : counts.merged > 0
+                ? "Nothing new to import"
+                : "No reviews were imported",
     summary,
     notes,
   };
@@ -197,7 +207,9 @@ export function ImportResult(props: {
   const { counts } = props.report;
   const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
   const hasNewPictures = (props.report.pictures?.added ?? 0) > 0;
-  const worked = (counts.created > 0 || hasNewPictures) && counts.conflicts === 0;
+  const hasEarlierParts = (props.report.previouslyCompletedRows ?? 0) > 0;
+  const worked =
+    (counts.created > 0 || hasNewPictures) && counts.conflicts === 0 && !hasEarlierParts;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
       <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
@@ -237,7 +249,7 @@ export function ImportResult(props: {
               Review pending media
             </Button>
           ) : null}
-          {counts.publishedOnImport > 0 || counts.merged > 0 ? (
+          {counts.publishedOnImport > 0 || counts.merged > 0 || hasEarlierParts ? (
             <Button
               variant={counts.queuedForModeration > 0 || hasNewPictures ? "secondary" : "primary"}
               onClick={props.onSeePublished}
@@ -245,7 +257,7 @@ export function ImportResult(props: {
               See published reviews
             </Button>
           ) : null}
-          {!hasNewPictures && counts.created === 0 && counts.merged > 0 ? (
+          {!hasNewPictures && counts.created === 0 && (counts.merged > 0 || hasEarlierParts) ? (
             <Button variant="secondary" onClick={props.onSeeQueue}>
               See waiting reviews
             </Button>

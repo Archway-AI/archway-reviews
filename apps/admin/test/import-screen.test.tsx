@@ -198,7 +198,11 @@ describe("the import screen", () => {
       .mockResolvedValueOnce(report({ total: 500, created: 500, publishedOnImport: 500 }));
     await click(root, "Run import");
     expect(byText(root, "h2", /2,500 reviews imported from Judge.me/)).toBeTruthy();
-    expect(root.textContent).toContain("2,000 rows repeat a review that is already here");
+    expect(root.textContent).toContain(
+      "This run skipped 2,000 rows in previously completed parts.",
+    );
+    expect(root.textContent).toContain("Check Activity for earlier counts and warnings.");
+    expect(root.textContent).not.toMatch(/rows repeat|already here|no review we could read/);
   });
 
   it("splits between records and repeats the header", () => {
@@ -236,6 +240,41 @@ describe("the import screen", () => {
     expect(sum.unmapped.map((r) => r.rowIndex)).toEqual([1, 4]);
   });
 
+  it("keeps prior completions outside current counts, warnings and unread rows", async () => {
+    const parts = [
+      { payload: "first", rows: 2 },
+      { payload: "prior", rows: 7 },
+      { payload: "last", rows: 2 },
+    ];
+    const progress: number[] = [];
+    const sum = await importParts(
+      parts,
+      async ({ payload }) => {
+        if (payload === "prior") throw ALREADY_IN;
+        if (payload === "first")
+          return report({ total: 1, created: 0, publishedOnImport: 0, merged: 1, conflicts: 1 });
+        return report();
+      },
+      (n) => progress.push(n),
+    );
+    expect(progress).toEqual([2, 9, 11]);
+    expect(sum).toMatchObject({
+      previouslyCompletedRows: 7,
+      counts: { total: 3, created: 2, merged: 1, conflicts: 1 },
+    });
+    const copy = describeImport({ ...sum, pictures: null }, "Okendo", 11);
+    expect(copy.summary).toContain("1 merged row where different Okendo review IDs");
+    expect(copy.summary).toContain("This run skipped 7 rows in previously completed parts.");
+    expect(copy.notes).toEqual(["1 row holds no review we could read, so it was left out."]);
+    await expect(
+      importParts(
+        parts,
+        () => Promise.reject(ALREADY_IN),
+        () => {},
+      ),
+    ).rejects.toBe(ALREADY_IN);
+  });
+
   it("waits for a part the server still works on", async () => {
     vi.useFakeTimers();
     try {
@@ -254,7 +293,10 @@ describe("the import screen", () => {
         () => {},
       );
       await vi.runAllTimersAsync();
-      expect((await sum).counts).toMatchObject({ total: 4, created: 2, merged: 2 });
+      expect(await sum).toMatchObject({
+        previouslyCompletedRows: 2,
+        counts: { total: 2, created: 2, merged: 0 },
+      });
 
       const stuck = importParts(
         [{ payload: "1", rows: 2 }],
@@ -403,6 +445,9 @@ describe("the import screen", () => {
     expect(panel?.textContent).toContain("different Okendo review IDs");
     expect(panel?.textContent).toContain("Check the source file");
     expect(panel?.textContent).toContain("Decide on 1 review");
+    expect(root.querySelector('[data-import-table="conflicts"]')?.textContent).toContain(
+      "Different review IDs from this app point to the same review.",
+    );
     expect(panel?.textContent).not.toMatch(
       /row repeats|already here|shared_source_review|Good|Fine/,
     );
@@ -480,6 +525,8 @@ describe("the import screen", () => {
     await click(root, "Run import");
     expect(byText(root, "h2", "2 pictures added from Okendo")).toBeTruthy();
     expect(root.textContent).toContain("New pictures are waiting for approval.");
+    expect(root.textContent).toContain("This run skipped 2 rows in previously completed parts.");
+    expect(root.textContent).not.toContain("already here");
     expect(root.querySelector("[data-import-notes]")?.textContent).toContain(
       "Check reuse permission for each new picture before choosing Approve media.",
     );
@@ -540,7 +587,9 @@ describe("the import screen", () => {
 
     copy.mockImplementationOnce(olderServer);
     await runAgain();
-    expect(byText(root, "h2", "Nothing new to import")).toBeTruthy();
+    expect(byText(root, "h2", "Check the earlier import")).toBeTruthy();
+    expect(root.textContent).toContain("Check Activity for earlier counts and warnings.");
+    expect(root.textContent).not.toContain("already here");
     expect(notes()).toEqual([
       "If this file holds pictures, they were not copied. The server needs its next release for that.",
     ]);
@@ -590,6 +639,9 @@ describe("the import screen", () => {
 
   it("explains a file that was imported before", () => {
     expect(describeError(ALREADY_IN).title).toBe("This file is already imported");
+    expect(describeError(ALREADY_IN).description).toContain(
+      "Check Activity for earlier counts and warnings.",
+    );
   });
 
   it("lists imports in the activity log", () => {
@@ -670,6 +722,13 @@ describe("the import screen", () => {
     expect(listed(piece(2, "running"), piece(0))).toEqual([
       ["Not finished", "Import from Okendo started", "2 of 5 rows are in."],
     ]);
+    const first = {
+      ...piece(0),
+      counts: report({ created: 1, publishedOnImport: 1, merged: 1, conflicts: 1 }).counts,
+    };
+    const combined = listed(piece(4), piece(2), first)[0]!;
+    expect(combined[2]).toContain("1 merged row where different Okendo review IDs");
+    expect(combined[2]).not.toContain("previously completed");
     expect(listed(piece(4), piece(2), whole, piece(0)).map(([status]) => status)).toEqual([
       "Done",
       "Done",

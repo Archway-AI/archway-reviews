@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
-import type { ImportReport } from "../../../../../../src/service/importers.ts";
 import type { AdminImportFormat, ReviewsAdminClient } from "../../../client.ts";
+import type { FileImportReport } from "./parts.ts";
 import type { PicturesResult } from "./pictures.ts";
 
 interface ImportFile {
@@ -8,8 +8,8 @@ interface ImportFile {
   readonly rowsInFile: number | null;
 }
 
-/** `batchId` is null when every row was here already, and only pictures came in. */
-export type ImportOutcome = Omit<ImportReport, "batchId" | "source"> & {
+/** `batchId` is null when all parts finished earlier and only the picture step ran. */
+export type ImportOutcome = Omit<FileImportReport, "batchId" | "source"> & {
   readonly batchId: string | null;
   /** Null when the file held no pictures. */
   readonly pictures: PicturesResult | null;

@@ -654,7 +654,7 @@ export function describeError(error: unknown): ErrorCopy {
     if (importedBefore(error))
       return {
         title: "This file is already imported",
-        description: "Its reviews are here. Choose another file if you want to add more.",
+        description: "Check Activity for earlier counts and warnings.",
       };
     if (stillImporting(error))
       return {
