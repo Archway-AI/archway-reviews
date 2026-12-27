@@ -617,6 +617,35 @@ describe("a review that the old app held back", () => {
     });
   });
 
+  it.each([
+    ["already here", [{ status: "pending" }]],
+    ["new here", []],
+  ])(
+    "still waits for a person when one record calls a review that is %s spam and deleted",
+    async (_, before) => {
+      const { id: tenantId } = await w.tenant();
+      for (const earlier of before) await source(tenantId, earlier);
+      await source(tenantId, { status: "spam", is_deleted: true });
+      expect(await review(tenantId)).toMatchObject({ state: "unpublished", waiting: [] });
+
+      await source(tenantId, { status: "approved" });
+
+      expect(await review(tenantId)).toMatchObject({
+        state: "pending",
+        live: null,
+        waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+      });
+    },
+  );
+
+  it("stores an emptied record that is spam and deleted, and still waits when it returns", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam", is_deleted: true, rating: null, body: null });
+    await source(tenantId, { status: "approved" });
+
+    expect(await review(tenantId)).toMatchObject({ state: "pending", live: null });
+  });
+
   it("goes live again when the old app deleted an approved review and brings it back", async () => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, {});

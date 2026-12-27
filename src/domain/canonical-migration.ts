@@ -588,7 +588,8 @@ function mapCanonicalReviewStatus(
     targetState: "pending" as const,
     heldBackAs,
   });
-  if (isDeleted) return { targetState: "unpublished", heldBackAs: null };
+  // A deleted review may come back, so it keeps the mark that its status gives.
+  if (isDeleted) return { ...mapCanonicalReviewStatus(status, false), targetState: "unpublished" };
   if (
     status === "" ||
     status === "published" ||
