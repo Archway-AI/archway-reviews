@@ -1,6 +1,7 @@
 mod integer;
 mod receipt;
 mod row;
+mod summary;
 
 use receipt::Receipt;
 use row::Row;
@@ -252,12 +253,14 @@ fn run() -> Option<bool> {
     };
     let mut approval = None;
     let mut pin = None;
+    let mut summary_only = false;
     if args.peek().is_some_and(|arg| arg == "--receipt") {
         args.next();
         let path = PathBuf::from(args.next()?);
         let digest = args.next()?.into_string().ok()?;
         approval = Some(Receipt::read(&path, &digest)?);
         pin = Some(digest);
+        summary_only = args.next_if(|arg| arg == "--summary").is_some();
     }
     while let Some(flag) = args.next() {
         let path = PathBuf::from(args.next()?);
@@ -302,7 +305,18 @@ fn run() -> Option<bool> {
             approval.as_ref().map(Receipt::inventory),
         )?)
     };
-    let report = compare(rows, inventory, pin);
+    if summary_only {
+        let report = summary::summarize(rows, inventory?, pin?);
+        write_report(&report)?;
+        Some(report.matched)
+    } else {
+        let report = compare(rows, inventory, pin);
+        write_report(&report)?;
+        Some(report.matched)
+    }
+}
+
+fn write_report(report: &impl Serialize) -> Option<()> {
     // Unix stdout treats a bad descriptor as a successful write. Use a
     // checked duplicate so a read-only destination fails the comparison.
     #[cfg(unix)]
@@ -313,10 +327,9 @@ fn run() -> Option<bool> {
     #[cfg(not(unix))]
     let output = io::stdout().lock();
     let mut out = io::BufWriter::new(output);
-    serde_json::to_writer_pretty(&mut out, &report).ok()?;
+    serde_json::to_writer_pretty(&mut out, report).ok()?;
     writeln!(out).ok()?;
-    out.flush().ok()?;
-    Some(report.matched)
+    out.flush().ok()
 }
 
 fn main() -> ExitCode {
@@ -325,7 +338,7 @@ fn main() -> ExitCode {
         Some(false) => ExitCode::from(1),
         None => {
             eprintln!(
-                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects."
+                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256 [--summary]] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects."
             );
             ExitCode::from(2)
         }

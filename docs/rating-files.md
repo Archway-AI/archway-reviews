@@ -164,3 +164,19 @@ python3 tools/reviews-ratings/benchmark.py --paged --pairs 21 --baseline-native 
 The measurements at `7fb33b62` predate exact decimal validation. At `619d5242`, both file readers reject nonintegral JSON numbers before a floating-point conversion can hide a fraction. This includes underflow to zero, a rounded large star count and a fractional cutoff timestamp. Integer equivalents such as `1.0`, `10e-1` and negative zero still work for counts. The cutoff must be positive. Rust borrows each numeric token for this check. Use the checked reader for all new comparisons and rerun earlier results if a file contains unusual number forms. Work from the approved bytes before any conversion to JavaScript values.
 
 At `619d5242`, the exact Rust reader finished first in all 126 pairs against the corrected Node 24.24.0 reader. On the same Mini, the six `--full-pages --pairs 21` cases pooled to 181.66 / 214.49 / 253.94 ms p50 / p95 / p99 for Rust and 359.78 / 400.44 / 406.80 ms for Node. Median CPU was 177.03 versus 478.81 ms and median peak RSS was 35.98 versus 291.16 MiB. The binary SHA-256 was `27c0779eda2e5d85f0a2b6e9c416e3b434a9e85643e14beb98a015e33efcd0f9`. These are offline process measurements. Both commands had to return the complete expected differences, including the approved receipt digest.
+
+## Count discrepancies without exporting identifiers
+
+For initial triage with the Rust tool, put `--summary` immediately after the approved digest. Keep the part flags in the same order. The command still verifies the complete inventory and all receipt pins. It skips building and sorting the detailed discrepancy list.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --summary --candidate-part second.json
+```
+
+Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha256`, the exit code and `matched`. Keep the result private. The digest can link it to a migration. A failure to read or verify the complete export is still exit 2. A discrepancy is still exit 1. Run the detailed comparison with the same approved files in the private workspace to investigate. A summary grants no authority to switch stores.
+
+- `subjects` counts the observed union. `inventorySubjects` counts the separate catalog. `missingFromBoth` and `unexpected` count coverage gaps.
+- `missingInCandidate` and `onlyInCandidate` count one-sided subjects. A one-sided subject outside the catalog also counts as unexpected.
+- `ratingDelta` counts subjects present on both sides with at least one changed bucket. Each entry in `changedSubjectsByStar` counts those subjects whose corresponding bucket changed. The array runs from one to five stars. Opposite changes count twice. A subject can affect several buckets, so never sum these numbers to count subjects.
+
+Run `python3 tools/reviews-ratings/benchmark.py --summaries --pairs 21` with a release build. It checks the full and summary bytes against generated expectations, alternates run order, and measures elapsed time, CPU, peak RSS and output size separately. A clean comparison can produce a shorter full report. The summary is most useful for widespread differences or when a report should omit subject keys.

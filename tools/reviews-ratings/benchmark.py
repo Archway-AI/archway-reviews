@@ -119,6 +119,23 @@ def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
     return args, int(not expected["matched"]), (json.dumps(expected, indent=2) + "\n").encode()
 
 
+def summary_bytes(full_report):
+    report = json.loads(full_report)
+    changes = report["differences"]
+    inventory = report["inventory"]
+    reasons = [row["reason"] for row in changes]
+    deltas = [row["byStar"] for row in changes if row["byStar"] is not None]
+    summary = dict(
+        schema="archway.reviews.rating-summary.v1", receiptSha256=report["receiptSha256"],
+        matched=report["matched"], subjects=report["subjects"],
+        inventorySubjects=inventory["subjects"], missingFromBoth=len(inventory["missingFromBoth"]),
+        unexpected=len(inventory["unexpected"]), missingInCandidate=reasons.count("missing_in_candidate"),
+        onlyInCandidate=reasons.count("only_in_candidate"), ratingDelta=reasons.count("rating_delta"),
+        changedSubjectsByStar=[sum(delta[i] != 0 for delta in deltas) for i in range(5)]
+    )
+    return (json.dumps(summary, indent=2) + "\n").encode()
+
+
 def measure(command, args, exit_code, expected):
     with tempfile.TemporaryFile() as output:
         start = time.perf_counter_ns()
@@ -150,6 +167,8 @@ def main():
     mode.add_argument("--receipts", action="store_true", help="Time independently pinned exports at three sizes")
     mode.add_argument("--full-pages", action="store_true",
                       help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
+    mode.add_argument("--summaries", action="store_true",
+                      help="Compare complete native reports with native count-only reports")
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
@@ -157,6 +176,11 @@ def main():
                "rust": [str(NATIVE)]}
     reference = "node"
     previous = None
+    if options.summaries:
+        if options.baseline_native:
+            parser.error("--summaries uses a single release binary")
+        reference = "full"
+        engines = {reference: [str(NATIVE)], "summary": [str(NATIVE)]}
     if options.baseline_native:
         reference = "baseline"
         previous = hashlib.sha256(options.baseline_native.read_bytes()).hexdigest()
@@ -174,6 +198,9 @@ def main():
         cases.extend([(10000, "approved-dense"), (100001, "approved-match")])
     if options.paged:
         cases = [(100001, "paged"), (100001, "paged-missing"), (300000, "paged")]
+    if options.summaries:
+        cases = [(size, "approved-dense") for size in (7, 10000, 100001, 300000)]
+        cases.extend([(100001, case) for case in ("approved-match", "approved", "paged-missing")])
     runs = [(count, case, {}) for count, case in cases]
     if options.full_pages:
         runs = [(100001, "full-pages", dict(host=host, vendor=vendor))
@@ -181,16 +208,25 @@ def main():
     for count, case, scope in runs:
         with tempfile.TemporaryDirectory() as directory:
             args, code, expected = fixture(Path(directory), count, case, **scope)
+            inputs = {name: (args, expected) for name in engines}
+            if options.summaries:
+                pos = args.index("--receipt") + 3
+                inputs["summary"] = (args[:pos] + ["--summary"] + args[pos:], summary_bytes(expected))
             samples = {name: [] for name in engines}
             for i in range(-2, options.pairs):
                 for name in (engines if i % 2 == 0 else reversed(engines)):
-                    trial = measure(engines[name], args, code, expected)
+                    flags, output = inputs[name]
+                    trial = measure(engines[name], flags, code, output)
                     if i >= 0:
                         samples[name].append(trial)
+            comparison = (dict(summaryBytes=len(inputs["summary"][1]),
+                               summaryFaster=sum(b[0] < a[0] for a,b in zip(samples["full"], samples["summary"])))
+                          if options.summaries else
+                          dict(rustFaster=sum(b[0] < a[0] for a,b in zip(samples[reference], samples["rust"]))))
             print(json.dumps(dict(subjects=count, case=case, expectedExit=code,
                                   inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir()),
                                   outputBytes=len(expected), matchedRuns=2*(options.pairs+2),
-                                  rustFaster=sum(b[0]<a[0] for a,b in zip(samples[reference],samples["rust"])),
+                                  **comparison,
                                   summary={k:list(map(stats,zip(*v))) for k,v in samples.items()},
                                   samples=samples, load=os.getloadavg(), **scope)), flush=True)
 
