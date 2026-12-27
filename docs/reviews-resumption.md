@@ -6,6 +6,12 @@ The follow-up covers [mixed-load inbox results and request reports](inbox-tail-a
 
 The [follow-up checks](#follow-up-verification) cover the next integrated revision. The [earlier 26 December verification](#verification-on-26-december-2026) retains its original publication checks and database comparisons.
 
+## After each merged wave
+
+Refresh the remote main reference and record its full commit ID with the wave evidence. Compare each Reviews worktree tip with main and check the owning workspace ledger. For squash merges, confirm the accepted changes and any later local commits separately. A closed pull request alone cannot establish that a working copy is disposable.
+
+Before removing a merged worktree, confirm ownership, no active users, a clean index and working tree, and no needed untracked or ignored files. Preserve the base, search mirrors, active pilots, recovery material and anything uncertain. Use Git worktree removal without force, then recheck registrations. Keep run evidence outside temporary directories. For scratch copies, confirm the contents, provenance and absence of active readers immediately before removing individual files. Record what was removed and what still needs review.
+
 ## Comparison register
 
 Use Node 24 with a full commit ID. To prepare an operator worksheet and the complete matrix, run these commands from the root of the build under review. Keep filled worksheets with the private run evidence.
