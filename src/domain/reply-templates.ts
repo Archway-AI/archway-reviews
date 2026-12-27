@@ -12,7 +12,7 @@ function record(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 // Static text only. Never load review fields, recipients or team notes into a template.
-export function validReplyTemplate(v: unknown): v is ReplyTemplate {
+function storedTemplate(v: unknown): v is ReplyTemplate {
   return (
     record(v) &&
     Object.keys(v).every((k) => ["name", "body", "channel"].includes(k)) &&
@@ -26,11 +26,13 @@ export function validReplyTemplate(v: unknown): v is ReplyTemplate {
     v.body.length > 0 &&
     v.body.length <= 1000 &&
     v.body.trim() === v.body &&
-    !/[^\P{Cc}\t\n\r]|[\p{Cs}@{}]/u.test(v.body) &&
-    lintMerchantReply(v.body).clean
+    !/[^\P{Cc}\t\n\r]|[\p{Cs}@{}]/u.test(v.body)
   );
 }
-export function validTemplateSet(v: unknown): v is TemplateSet {
+export function validReplyTemplate(v: unknown): v is ReplyTemplate {
+  return storedTemplate(v) && lintMerchantReply(v.body).clean;
+}
+function storedTemplateSet(v: unknown): v is TemplateSet {
   return (
     record(v) &&
     typeof v.version === "number" &&
@@ -39,16 +41,24 @@ export function validTemplateSet(v: unknown): v is TemplateSet {
     v.version <= 2147483647 &&
     Array.isArray(v.templates) &&
     v.templates.length <= TEMPLATE_LIMIT &&
-    v.templates.every(validReplyTemplate) &&
+    v.templates.every(storedTemplate) &&
     new Set(v.templates.map((t) => t.name.normalize("NFC").toLowerCase())).size ===
       v.templates.length
   );
 }
-export function isReplyTemplates(v: unknown): v is ReplyTemplates {
+export function validTemplateSet(v: unknown): v is TemplateSet {
+  return storedTemplateSet(v) && v.templates.every((t) => lintMerchantReply(t.body).clean);
+}
+// A newly flagged phrase can be read for correction. Keep every privacy and shape
+// check, and still require current lint for saves, insertion and posting.
+export function isStoredReplyTemplates(v: unknown): v is ReplyTemplates {
   return (
     record(v) &&
     Object.keys(v).length === 3 &&
     typeof v.canManage === "boolean" &&
-    validTemplateSet(v)
+    storedTemplateSet(v)
   );
+}
+export function isReplyTemplates(v: unknown): v is ReplyTemplates {
+  return isStoredReplyTemplates(v) && v.templates.every((t) => lintMerchantReply(t.body).clean);
 }

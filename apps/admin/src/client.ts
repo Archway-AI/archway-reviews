@@ -610,6 +610,7 @@ export type AdminConfigApplyReceipt = ReviewsConfigApplyReceipt;
 
 import {
   isReplyTemplates,
+  isStoredReplyTemplates,
   type ReplyTemplates,
   type TemplateSet,
 } from "../../../src/domain/reply-templates.ts";
@@ -3466,7 +3467,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/attribution/summary${query({ days: options.days })}`,
         isAttributionSummary,
       ),
-    getReplyTemplates: () => call("GET", "/v1/admin/reply-templates", isReplyTemplates),
+    getReplyTemplates: () => call("GET", "/v1/admin/reply-templates", isStoredReplyTemplates),
     setReplyTemplates: (input) =>
       call("POST", "/v1/admin/reply-templates", isReplyTemplates, input),
     getReviewViews: () => call("GET", "/v1/admin/review-views", isReviewWorkspace),

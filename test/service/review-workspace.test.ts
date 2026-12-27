@@ -36,6 +36,73 @@ describe("Review migrations and operator views", () => {
     w = await createWorld();
   });
   afterAll(() => w.close());
+  it.each(["shopify", "commerce"] as const)(
+    "repairs earlier template libraries without offering newly flagged text on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "templates.example.org" });
+      const app = await reviewsAppPool(w.pool);
+      const clean = { name: "Thanks", channel: "public" as const, body: "Gracias." };
+      const earlier = [
+        { ...clean, name: "Follow-up", body: "Te demandaremos." },
+        clean,
+        { name: "Private", channel: "private" as const, body: "Eres un mentiroso." },
+      ];
+      const clientFor = (actor: typeof lead) => {
+        const handler = createAdminModerationHandler({
+          core: w.core,
+          pool: app,
+          requests: { healthCard: vi.fn() },
+          authenticate: async () => ({ tenantId: id, actor }),
+        });
+        return createReviewsAdminClient({
+          baseUrl: "https://reviews.example.org",
+          fetchImpl: async (input, init) => handler(new Request(String(input), init)),
+        });
+      };
+      const owner = clientFor(lead);
+      const staff = clientFor(moderator);
+      try {
+        // Simulate a library stored before Spanish reply checks were introduced.
+        await w.pool.query(
+          "insert into reply_templates (tenant_id, templates, updated_by, version) values ($1,$2,$3,7)",
+          [id, JSON.stringify(earlier), lead.id],
+        );
+        expect(await owner.getReplyTemplates()).toEqual({
+          version: 7,
+          canManage: true,
+          templates: earlier,
+        });
+        const available = { version: 7, canManage: false, templates: [clean] };
+        expect(await replyTemplates(app, id, moderator)).toEqual(available);
+        expect(await staff.getReplyTemplates()).toEqual(available);
+        const repaired = earlier.map((t) => ({ ...t, body: "Gracias." }));
+        await expect(
+          staff.setReplyTemplates({ version: 7, templates: repaired }),
+        ).rejects.toMatchObject({ status: 403 });
+        await expect(
+          owner.setReplyTemplates({ version: 7, templates: earlier }),
+        ).rejects.toMatchObject({ status: 400 });
+        expect(await owner.setReplyTemplates({ version: 7, templates: repaired })).toEqual({
+          version: 8,
+          canManage: true,
+          templates: repaired,
+        });
+        await expect(owner.setReplyTemplates({ version: 7, templates: [] })).rejects.toMatchObject({
+          status: 409,
+        });
+        expect(await staff.getReplyTemplates()).toEqual({
+          version: 8,
+          canManage: false,
+          templates: repaired,
+        });
+        expect((await w.pool.query("select 1 from reply where tenant_id=$1", [id])).rows).toEqual(
+          [],
+        );
+      } finally {
+        await app.end();
+      }
+    },
+  );
   it("isolates team templates, checks roles and version and clears them on store redaction", async () => {
     const { id } = await w.tenant();
     const other = await w.tenant();

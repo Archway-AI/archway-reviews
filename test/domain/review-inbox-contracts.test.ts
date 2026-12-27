@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { isReviewExport, REVIEW_EXPORT_LIMIT } from "../../src/domain/review-export.ts";
-import { isReplyTemplates, validReplyTemplate } from "../../src/domain/reply-templates.ts";
+import {
+  isReplyTemplates,
+  isStoredReplyTemplates,
+  validReplyTemplate,
+  validTemplateSet,
+} from "../../src/domain/reply-templates.ts";
 
 describe("review index download", () => {
   const row = {
@@ -33,6 +38,27 @@ describe("review index download", () => {
   ])("rejects malformed data or a private field %j", (fields) => {
     expect(isReviewExport([{ ...row, ...fields }])).toBe(false);
   });
+});
+
+it("permits a prior lint violation only on read and keeps private fields out", () => {
+  const item = { name: "Shipping", body: "Te demandaremos.", channel: "private" };
+  const library = { canManage: true, version: 7, templates: [item] };
+  expect(isStoredReplyTemplates(library)).toBe(true);
+  expect(isReplyTemplates(library)).toBe(false);
+  expect(validTemplateSet(library)).toBe(false);
+  for (const invalid of [
+    { ...library, updatedBy: "staff" },
+    { ...library, version: -1 },
+    { ...library, templates: [item, item] },
+    ...[
+      { body: "buyer@example.org" },
+      { body: "{{email}}" },
+      { recipient: "buyer" },
+      { channel: "both" },
+      { name: "buyer@example.org" },
+    ].map((fields) => ({ ...library, templates: [{ ...item, ...fields }] })),
+  ])
+    expect(isStoredReplyTemplates(invalid)).toBe(false);
 });
 
 it("accepts static reply templates and rejects invalid text or extra response fields", () => {

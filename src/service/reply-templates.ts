@@ -2,6 +2,8 @@ import type pg from "pg";
 import { isLead, type Actor } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
+  isStoredReplyTemplates,
+  validReplyTemplate,
   validTemplateSet,
   type ReplyTemplates,
   type TemplateSet,
@@ -47,6 +49,10 @@ export async function replyTemplates(
       "select version,templates from reply_templates where tenant_id=$1",
       [tenantId],
     );
-    return { ...(result.rows[0] ?? { version: 0, templates: [] }), canManage };
+    const library = { ...(result.rows[0] ?? { version: 0, templates: [] }), canManage };
+    if (!isStoredReplyTemplates(library)) throw new ReviewError("invalid_content");
+    return canManage
+      ? library
+      : { ...library, templates: library.templates.filter(validReplyTemplate) };
   });
 }

@@ -1,7 +1,8 @@
 import { Button } from "@archwayai/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TEMPLATE_LIMIT,
+  validReplyTemplate,
   validTemplateSet,
   type ReplyTemplate,
   type ReplyTemplates,
@@ -27,12 +28,14 @@ const blank: ReplyTemplate = { name: "", body: "", channel: "public" };
 function Library({ client, disabled, hasBody, insert }: Props & { client: ReviewsAdminClient }) {
   const [loaded, setLoaded] = useState<{ client: ReviewsAdminClient; set: ReplyTemplates }>();
   const [edit, setEdit] = useState<{ index: number; value: ReplyTemplate }>();
+  const [corrections, setCorrections] = useState<Record<number, string>>({});
   const [remove, setRemove] = useState<number>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const epoch = useRef(0);
   useEffect(() => {
     setEdit(undefined);
+    setCorrections({});
     setLoaded(undefined);
     setBusy(false);
     setError("");
@@ -55,6 +58,7 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
       if (token !== epoch.current) return;
       setLoaded({ client, set });
       setEdit(undefined);
+      setCorrections({});
       setRemove(undefined);
     } catch (e) {
       if (token !== epoch.current) return;
@@ -62,6 +66,7 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
       if (status === 403) {
         setLoaded(undefined);
         setEdit(undefined);
+        setCorrections({});
         setRemove(undefined);
       }
       setError(
@@ -74,14 +79,23 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
     }
   }
   const templates = library?.templates ?? [];
-  const next = templates.slice();
+  // Review the stored text until a save succeeds. A local edit cannot unlock insertion.
+  const blocked = useMemo(
+    () => library?.templates.map((t) => !validReplyTemplate(t)) ?? [],
+    [library],
+  );
+  const available = templates.filter((_, i) => !blocked[i]);
+  const repair = library?.canManage && blocked.includes(true);
+  const next = templates.map((t, i) =>
+    repair && blocked[i] ? { ...t, body: (corrections[i] ?? t.body).trim() } : t,
+  );
   if (edit)
     next[edit.index] = {
       ...edit.value,
       name: edit.value.name.trim(),
       body: edit.value.body.trim(),
     };
-  const valid = validTemplateSet({ version: 0, templates: next });
+  const valid = (edit || repair) && validTemplateSet({ version: 0, templates: next });
   return (
     <fieldset className="min-w-0 space-y-2 text-sm" disabled={disabled || busy}>
       {!library ? (
@@ -102,7 +116,54 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
             <p>Choose a draft, then review the text and destination before sending.</p>
           )}
           {!templates.length && <p>No templates saved for this store.</p>}
-          {templates.map((t, i) => (
+          {repair && (
+            <>
+              <p role="status" className="text-ds-warning">
+                Some templates no longer pass the reply checks. Revise each flagged template and
+                save the corrections together before using them.
+              </p>
+              {templates.map(
+                (t, i) =>
+                  blocked[i] && (
+                    <div
+                      key={t.name}
+                      className="space-y-1 break-words rounded-ds-md border border-ds-line p-2"
+                    >
+                      <p>{t.channel === "private" ? "Private email" : "Public on site"}</p>
+                      <Field
+                        label={`Revise ${t.name}`}
+                        error={
+                          validReplyTemplate(next[i])
+                            ? null
+                            : "Use neutral text without personal details, threats, accusations or offers to change a review."
+                        }
+                      >
+                        {(id) => (
+                          <textarea
+                            id={id}
+                            className={inputClass}
+                            rows={3}
+                            maxLength={1000}
+                            value={corrections[i] ?? t.body}
+                            onChange={(event) =>
+                              setCorrections({ ...corrections, [i]: event.target.value })
+                            }
+                          />
+                        )}
+                      </Field>
+                    </div>
+                  ),
+              )}
+              <Button
+                size="sm"
+                disabled={!valid || busy || disabled || !!error}
+                onClick={() => void request(next)}
+              >
+                Save corrected templates
+              </Button>
+            </>
+          )}
+          {available.map((t, i) => (
             <div key={t.name} className="space-y-1 rounded-ds-md border border-ds-line p-2">
               <p className="break-words font-medium">
                 {t.name} · {t.channel === "private" ? "Private email" : "Public on site"}
@@ -119,7 +180,7 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
                 >
                   Use draft
                 </Button>
-                {library.canManage && !edit && remove === undefined && (
+                {library.canManage && !repair && !edit && remove === undefined && (
                   <>
                     <Button
                       size="sm"
@@ -151,6 +212,7 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
             </div>
           ))}
           {library.canManage &&
+            !repair &&
             remove === undefined &&
             !edit &&
             templates.length < TEMPLATE_LIMIT && (
@@ -230,7 +292,9 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
       {error && <p role="alert">{error}</p>}
       {library && (
         <Button size="sm" variant="ghost" onClick={() => void request()}>
-          {edit ? "Discard edit and reload" : "Refresh templates"}
+          {edit || Object.keys(corrections).length
+            ? "Discard edit and reload"
+            : "Refresh templates"}
         </Button>
       )}
       {busy && <p role="status">Checking templates…</p>}

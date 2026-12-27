@@ -782,6 +782,109 @@ describe("P2-9 late replies never erase a newer draft", () => {
 });
 
 describe("Team templates", () => {
+  const previous = [
+    { name: "Refund", channel: "private" as const, body: "Te demandaremos." },
+    { name: "Thanks", channel: "public" as const, body: "Gracias." },
+    { name: "Delivery", channel: "public" as const, body: "Eres un mentiroso." },
+  ];
+
+  it("withholds flagged drafts and saves all lead corrections together without sending", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
+      version: 4,
+      templates: previous,
+      canManage: true,
+    });
+    const write = vi
+      .spyOn(client, "setReplyTemplates")
+      .mockImplementation(async (input) => ({ ...input, version: 5, canManage: true }));
+    const post = vi.spyOn(client, "postReply");
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
+    const insertions = () =>
+      [...container.querySelectorAll("button")].filter((b) => b.textContent === "Use draft");
+    click(button("Open reply templates"));
+    await settle();
+    expect(insertions()).toHaveLength(1);
+    const a = textareaByLabel(container, "Revise Refund");
+    const b = textareaByLabel(container, "Revise Delivery");
+    expect(a.value).toBe(previous[0]!.body);
+    expect(b.value).toBe(previous[2]!.body);
+    const save = button("Save corrected templates");
+    expect(save.disabled).toBe(true);
+    setValue(a, "Gracias por escribir.");
+    expect(save.disabled).toBe(true);
+    setValue(b, "Please contact buyer@example.org");
+    expect(save.disabled).toBe(true);
+    setValue(b, "Gracias por la información.");
+    expect(save.disabled).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(insertions()).toHaveLength(1);
+    click(save);
+    await settle();
+    expect(write).toHaveBeenCalledExactlyOnceWith({
+      version: 4,
+      templates: [
+        { ...previous[0], body: "Gracias por escribir." },
+        previous[1],
+        { ...previous[2], body: "Gracias por la información." },
+      ],
+    });
+    expect(insertions()).toHaveLength(3);
+    click(button("Use draft"));
+    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias por escribir.");
+    expect(container.textContent).toContain("Private email only.");
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 409])("does not unlock corrections after a rejected save (%s)", async (status) => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates")
+      .mockResolvedValueOnce({ version: 4, templates: previous, canManage: true })
+      .mockResolvedValue({ version: 5, templates: [previous[1]!], canManage: false });
+    const write = vi
+      .spyOn(client, "setReplyTemplates")
+      .mockRejectedValue(new ReviewsAdminApiError(status, "rejected", "Save refused"));
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
+    click(button("Open reply templates"));
+    await settle();
+    setValue(textareaByLabel(container, "Revise Refund"), "First correction");
+    setValue(textareaByLabel(container, "Revise Delivery"), "Second correction");
+    click(button("Save corrected templates"));
+    await settle();
+    if (status === 409) {
+      expect(button("Save corrected templates").disabled).toBe(true);
+      expect(button("Use draft").disabled).toBe(true);
+      click(button("Discard edit and reload"));
+    } else {
+      expect(container.textContent).not.toContain("Revise Refund");
+      click(button("Open reply templates"));
+    }
+    await settle();
+    expect(container.textContent).not.toContain("Revise");
+    expect(container.textContent).not.toContain("Edit template");
+    click(button("Use draft"));
+    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias.");
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps only safe drafts available to a moderator reading an older library", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
+      version: 4,
+      templates: previous,
+      canManage: false,
+    });
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    click(byText(container, "button", "Open reply templates"));
+    await settle();
+    expect(container.textContent).not.toContain(previous[0]!.body);
+    expect(container.textContent).not.toContain(previous[2]!.body);
+    expect(container.textContent).not.toContain("Revise");
+    click(byText(container, "button", "Use draft"));
+    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias.");
+  });
   it("creates a private draft, requires a new recipient, and only sends on explicit action", async () => {
     const client = createSampleReviewsAdminClient();
     const postReply = vi.spyOn(client, "postReply");
