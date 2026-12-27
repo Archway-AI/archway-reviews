@@ -10,6 +10,7 @@ import {
 import { createQaAndAiService, type DraftProvider } from "../../src/service/qa-and-ai.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import * as qaStore from "../../src/store/qa-and-ai.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
@@ -608,65 +609,70 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
         shopKey: "retry-questions.example.org",
       });
       const events = vi.fn();
-      const service = createQaAndAiService({
-        pool: w.pool,
-        keyring,
-        clock: w.clock,
-        onQaEvent: events,
-      });
-      const route = createPublicQaAndAiHandler({
-        pool: w.pool,
-        qaAndAi: service,
-        publicRateLimitPerMinute: 30,
-      });
-      const path = (key: string) =>
-        "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
-      const url = path(publicKey);
-      const input = { ...question, submissionId: "bc594697-dcd8-48fb-9f89-7364a52bd9ef" };
-      const responses = await Promise.all([route(post(url, input)), route(post(url, input))]);
-      expect(responses.map((r) => r.status)).toEqual([201, 201]);
-      const receipt = (await responses[0]!.json()) as { id: string };
-      expect(await responses[1]!.json()).toEqual(receipt);
-      expect(events).toHaveBeenCalledTimes(1);
-      expect(Object.keys(receipt).sort()).toEqual([
-        "authorDisplayName",
-        "body",
-        "id",
-        "productId",
-        "publishedAt",
-        "state",
-        "submittedAt",
-      ]);
-      expect(receipt).toMatchObject({ state: "pending", publishedAt: null });
-      await service.moderateQuestion(id, receipt.id, "hidden", moderator);
-      const replay = await route(
-        post(url, { ...input, submissionId: input.submissionId.toUpperCase() }),
-      );
-      expect(await replay.json()).toEqual(receipt);
-      for (const change of [
-        { body: "A different question?" },
-        { authorDisplayName: "Pat" },
-        { email: "other@example.com" },
-        { email: undefined },
-      ]) {
-        const refusal = await route(post(url, { ...input, ...change }));
-        expect(refusal.status).toBe(409);
-        expect(await refusal.json()).toEqual({ error: "command_conflict" });
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const service = createQaAndAiService({
+          pool,
+          keyring,
+          clock: w.clock,
+          onQaEvent: events,
+        });
+        const route = createPublicQaAndAiHandler({
+          pool,
+          qaAndAi: service,
+          publicRateLimitPerMinute: 30,
+        });
+        const path = (key: string) =>
+          "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
+        const url = path(publicKey);
+        const input = { ...question, submissionId: "bc594697-dcd8-48fb-9f89-7364a52bd9ef" };
+        const responses = await Promise.all([route(post(url, input)), route(post(url, input))]);
+        expect(responses.map((r) => r.status)).toEqual([201, 201]);
+        const receipt = (await responses[0]!.json()) as { id: string };
+        expect(await responses[1]!.json()).toEqual(receipt);
+        expect(events).toHaveBeenCalledTimes(1);
+        expect(Object.keys(receipt).sort()).toEqual([
+          "authorDisplayName",
+          "body",
+          "id",
+          "productId",
+          "publishedAt",
+          "state",
+          "submittedAt",
+        ]);
+        expect(receipt).toMatchObject({ state: "pending", publishedAt: null });
+        await service.moderateQuestion(id, receipt.id, "hidden", moderator);
+        const replay = await route(
+          post(url, { ...input, submissionId: input.submissionId.toUpperCase() }),
+        );
+        expect(await replay.json()).toEqual(receipt);
+        for (const change of [
+          { body: "A different question?" },
+          { authorDisplayName: "Pat" },
+          { email: "other@example.com" },
+          { email: undefined },
+        ]) {
+          const refusal = await route(post(url, { ...input, ...change }));
+          expect(refusal.status).toBe(409);
+          expect(await refusal.json()).toEqual({ error: "command_conflict" });
+        }
+        expect((await route(post(url.replace("prod-1", "prod-2"), input))).status).toBe(409);
+        for (const submissionId of ["", null, 42, "bad"]) {
+          expect((await route(post(url, { ...input, submissionId }))).status).toBe(400);
+        }
+        const other = await w.tenant();
+        const different = await route(post(path(other.publicKey), input));
+        expect(different.status).toBe(201);
+        expect(await different.json()).not.toMatchObject({ id: receipt.id });
+        expect(await service.eraseQaForEmail(id, question.email)).toBe(1);
+        expect((await route(post(url, input))).status).toBe(409);
+        expect(
+          events.mock.calls.filter(([event]) => event.kind === "question.submitted"),
+        ).toHaveLength(2);
+        expect(await service.eraseQaForEmail(id, question.email)).toBe(0);
+      } finally {
+        await pool.end();
       }
-      expect((await route(post(url.replace("prod-1", "prod-2"), input))).status).toBe(409);
-      for (const submissionId of ["", null, 42, "bad"]) {
-        expect((await route(post(url, { ...input, submissionId }))).status).toBe(400);
-      }
-      const other = await w.tenant();
-      const different = await route(post(path(other.publicKey), input));
-      expect(different.status).toBe(201);
-      expect(await different.json()).not.toMatchObject({ id: receipt.id });
-      expect(await service.eraseQaForEmail(id, question.email)).toBe(1);
-      expect((await route(post(url, input))).status).toBe(409);
-      expect(
-        events.mock.calls.filter(([event]) => event.kind === "question.submitted"),
-      ).toHaveLength(2);
-      expect(await service.eraseQaForEmail(id, question.email)).toBe(0);
     },
   );
 

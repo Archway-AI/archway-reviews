@@ -81,8 +81,11 @@ try {
               return route.abort("connectionreset");
             }
             if (attempts.length === 3) {
-              await approve.promise;
               return route.fulfill({ status: 201, json: { state: "pending" } });
+            }
+            if (attempts.length === 4) {
+              await approve.promise;
+              return route.fulfill({ status: 201, json: { id: "question-1", state: "pending" } });
             }
           }
           errors.push(req.method() + " " + path);
@@ -143,6 +146,12 @@ try {
         await form.getByRole("alert").waitFor();
         assert.equal(await question.inputValue(), body);
         assert.deepEqual(await page.evaluate(() => window.questions), []);
+        const incomplete = post();
+        await submit.press("Enter");
+        await incomplete;
+        await form.getByRole("alert").waitFor();
+        assert.equal(await question.inputValue(), body);
+        assert.deepEqual(await page.evaluate(() => window.questions), []);
         const accepted = post();
         await submit.press("Enter");
         await accepted;
@@ -154,6 +163,7 @@ try {
         assert.match(submissionId, /^[a-f0-9-]{36}$/);
         assert.deepEqual(attempts, [
           { body: draft, website: "", submissionId },
+          { body, website: "", submissionId },
           { body, website: "", submissionId },
           { body, website: "", submissionId },
         ]);

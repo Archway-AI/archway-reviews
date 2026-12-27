@@ -583,7 +583,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
       };
     },
     async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
-      await request(`${product(productId)}/questions`, {
+      const result = await request(`${product(productId)}/questions`, {
         method: "POST",
         // Retrying a timed-out post reuses the same receipt.
         signal: globalThis.AbortSignal?.timeout?.(30_000),
@@ -596,6 +596,12 @@ export function createApi(config: ApiConfig): ReviewsApi {
           website,
         },
       });
+      if (
+        !website.trim() &&
+        (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
+      ) {
+        throw new ApiError(502, null);
+      }
     },
     async vote(reviewId, vote) {
       return parseVote(

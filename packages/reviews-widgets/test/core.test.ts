@@ -554,6 +554,45 @@ describe("API client", () => {
     expect(mock.calls[0]?.body).toEqual({ body: "Does it run small?", website: "" });
   });
 
+  it.each([
+    "",
+    "<html>Intercepted</html>",
+    "{}",
+    '{"state":"pending"}',
+    '{"id":" ","state":"pending"}',
+    '{"id":"one","state":"published"}',
+  ])("rejects an incomplete question acknowledgment %s", async (response) => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: (async () => new Response(response, { status: 201 })) as typeof fetch,
+    });
+    await expect(
+      api.askQuestion("p1", {
+        body: "Is this washable?",
+        email: "",
+        authorDisplayName: "",
+        website: "",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("accepts the silent honeypot response without requiring a public receipt", async () => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: (async () => new Response('{"accepted":true}', { status: 202 })) as typeof fetch,
+    });
+    await expect(
+      api.askQuestion("p1", {
+        body: "Is this washable?",
+        email: "",
+        authorDisplayName: "",
+        website: "spam",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("dates a question from submittedAt, else publishedAt", async () => {
     const mock = createMockApi({
       publicKey: "pk_test",
