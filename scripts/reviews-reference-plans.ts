@@ -364,14 +364,20 @@ export const localChecks: LocalCheck[] = [
       "Two synthetic CSV windows with 24 hours of declared overlap, hidden reviews and a removal label. No independent vendor clock or live changes.",
     files: ["test/domain/vendor-overlap.test.ts"],
   },
-  {
+  ...(["Judge.me", "Yotpo", "Okendo"] as const).map((vendor) => ({
     id: "M09",
-    vendor: "Judge.me",
+    vendor,
     tasks: ["Check boundary dates"],
     scope:
-      "Synthetic UTC day with tied instants and explicit offsets through Studio multipart imports and PostgreSQL.",
-    files: ["test/service/judgeme-split-rehearsal.test.ts"],
-  },
+      "Opt-in original submission windows, offset aliases and missing or shifted IDs on synthetic files. " +
+      (vendor === "Judge.me" ? "Also a complete UTC day across two multipart imports. " : "") +
+      "No evidence of provider export completeness.",
+    files: [
+      "test/domain/submission-windows.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
+      ...(vendor === "Judge.me" ? ["test/service/judgeme-split-rehearsal.test.ts"] : []),
+    ],
+  })),
   {
     id: "M09",
     tasks: ["Overlap 100,001 records"],
@@ -757,10 +763,41 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C08",
+    tasks: ["Expire an offer"],
+    scope:
+      "Local coupon expiry at provider acknowledgement, row lock and delivery, with both host fixtures and control ratings. Captured notifications and simulated revocation only. No proof of live redemption or loyalty expiry.",
+    files: [
+      "test/service/incentives-inactive-tenant.test.ts",
+      "test/service/video-and-incentives.test.ts",
+    ],
+  },
+  {
+    id: "C08",
     tasks: ["Award one coupon", "Retry a reward", "Compare across ratings"],
     scope:
       "Two product reviews at one and five stars. Check disclosure before issuance, equal captured coupons and replay. No live redemption or loyalty transfer.",
     files: ["test/api/multi-product-journey.test.ts"],
+  },
+  {
+    id: "S01",
+    tasks: ["Navigate the gallery"],
+    scope:
+      "Chromium keyboard pagination, disclosure, lightbox and focus recovery on a synthetic French Shopify embed and Spanish Commerce fixture. No installed theme or physical device.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-gallery.mjs",
+      "packages/reviews-widgets/test/layouts.test.ts",
+    ],
+  },
+  {
+    id: "S01",
+    tasks: ["Render empty state"],
+    scope:
+      "Local Chromium empty list status and hidden empty gallery. Unit checks for product and store lists. No screen reader certification.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-gallery.mjs",
+      "packages/reviews-widgets/test/layouts.test.ts",
+      "packages/reviews-widgets/test/reviews.test.ts",
+    ],
   },
   {
     id: "S01",
@@ -818,6 +855,13 @@ export const localChecks: LocalCheck[] = [
       "packages/reviews-widgets/test/reviews.test.ts",
       "test/service/request-parity.test.ts",
     ],
+  },
+  {
+    id: "S04",
+    tasks: ["Explain a rating discrepancy"],
+    scope:
+      "Approved synthetic group snapshots with unchanged average and count but different stars. Rust CLI identifies the pages and bucket changes for declared host and vendor labels. No attribution to an upstream cause or installed store.",
+    files: ["test/domain/rating-explanation.test.ts"],
   },
   {
     id: "S04",

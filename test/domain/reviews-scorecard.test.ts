@@ -232,7 +232,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Retain original opinion")).toContain("test/api/w2a-hosted-form-i18n.test.ts");
     for (const task of ["Reconcile group totals", "Unshare a product", "Remove a product"])
       expect(files(task)).toEqual(["test/service/product-groups.test.ts"]);
-    expect(files("Explain a rating discrepancy")).toEqual([]);
+    expect(files("Explain a rating discrepancy")).toEqual([
+      "test/domain/rating-explanation.test.ts",
+    ]);
+    for (const task of ["Navigate the gallery", "Render empty state"])
+      expect(files(task)).toContain("packages/reviews-widgets/scripts/verify-gallery.mjs");
     for (const task of ["Read reviews by API", "Export by API"])
       expect(files(task)).toEqual(["test/api/decided-review-exports.test.ts"]);
     expect(files("Add media later")).toContain("test/api/media-upload-hardening.test.ts");
@@ -250,8 +254,8 @@ it("keeps current fixture pointers separate from build results and host verifica
       "Validate structured data",
     ])
       expect(files(task)).toContain("test/api/multi-product-journey.test.ts");
-    for (const task of ["Expire an offer", "Google seller ratings", "Switch writers"])
-      expect(files(task)).toEqual([]);
+    expect(files("Expire an offer")).toContain("test/service/incentives-inactive-tenant.test.ts");
+    for (const task of ["Google seller ratings", "Switch writers"]) expect(files(task)).toEqual([]);
     for (const task of ["Klaviyo", "Gorgias", "Zendesk"]) {
       const lifecycle = rows.filter((row) => row.id === "A04" && row.task === task);
       expect(lifecycle.map((row) => row.stage)).toEqual(["Delivery", "Retry", "Disconnect"]);
@@ -295,9 +299,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Transfer public Q&A")?.includes("test/api/yotpo-qa-import.test.ts")).toBe(
       vendor === "Yotpo",
     );
-    expect(files("Check boundary dates")).toEqual(
-      vendor === "Judge.me" ? ["test/service/judgeme-split-rehearsal.test.ts"] : [],
-    );
+    expect(files("Check boundary dates")).toEqual([
+      "test/domain/submission-windows.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
+      ...(vendor === "Judge.me" ? ["test/service/judgeme-split-rehearsal.test.ts"] : []),
+    ]);
     expect(files("Read right to left")).toContain(
       "packages/reviews-widgets/scripts/verify-carousel.mjs",
     );
