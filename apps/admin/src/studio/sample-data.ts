@@ -6941,13 +6941,19 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       );
     },
     async saveReviewFollowUp(id, edit) {
-      requireDecided(state, id);
+      const review = requireDecided(state, id);
       const record = updateFollowUp(
         state.followUps.get(id) ?? emptyFollowUp(),
         edit,
         "demo",
         true,
         ctx.now().getTime(),
+        {
+          state: review.state,
+          published: review.decided.n,
+          product: review.productId,
+          variant: null,
+        },
       );
       state.followUps.set(id, record);
       return structuredClone(visibleFollowUp(record, id, "demo", true));

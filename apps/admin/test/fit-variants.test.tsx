@@ -24,6 +24,89 @@ async function productEvidence() {
   };
 }
 
+it("claims a published review in the sample store without overwriting private fields", async () => {
+  const client = createSampleReviewsAdminClient();
+  const item = (await client.listDecidedReviews({ limit: 25 })).items.find(
+    (entry) => entry.state === "published" && entry.productId,
+  )!;
+  const { version } = await client.getReviewFollowUp(item.id);
+  const saved = await client.saveReviewFollowUp(item.id, {
+    version,
+    assignment: "claim",
+    citation: { revision: item.revisionN, productId: item.productId! },
+  });
+  expect(saved.mine).toBe(true);
+});
+it("claims only a selected published citation after an explicit ownership check", async () => {
+  const client = createSampleReviewsAdminClient();
+  const data = await productEvidence();
+  const citation = {
+    reviewId: "rev-d-201",
+    revision: 2,
+    signal: "narrow" as const,
+    quote: "Runs narrow.",
+  };
+  const current = {
+    ...data.current,
+    citations: [citation, { ...citation, signal: "wide" as const }],
+  };
+  vi.spyOn(client, "getFitEvidence").mockResolvedValue({ ...data, current });
+  const base = {
+    reviewId: citation.reviewId,
+    version: 3,
+    mine: false,
+    canRelease: false,
+    note: "internal note",
+    tags: [],
+    owner: null,
+    escalated: false,
+    history: [],
+  };
+  const get = vi.spyOn(client, "getReviewFollowUp").mockResolvedValue(base);
+  const late = deferred<Awaited<ReturnType<typeof client.saveReviewFollowUp>>>();
+  const save = vi.spyOn(client, "saveReviewFollowUp").mockReturnValueOnce(late.promise);
+  const changed = vi.fn();
+  const view = mount(<FitPanel client={client} productId="boots" onClaim={changed} />);
+  try {
+    const press = (s: string) => click(byText(view.container, "button", s));
+    press("Check published reviews");
+    await settle();
+    press("View variant evidence");
+    await settle();
+    expect(get).not.toHaveBeenCalled();
+    expect(
+      [...view.container.querySelectorAll("button")].filter(
+        (el) => el.textContent === "Check follow-up",
+      ),
+    ).toHaveLength(1);
+    press("Check follow-up");
+    await settle();
+    expect(get).toHaveBeenCalledWith(citation.reviewId);
+    expect(save).not.toHaveBeenCalled();
+    expect(view.container.textContent).not.toContain(base.note);
+    press("Assign to me");
+    await settle();
+    expect(save).toHaveBeenCalledExactlyOnceWith(citation.reviewId, {
+      version: 3,
+      assignment: "claim",
+      citation: { revision: 2, productId: "boots", variantId },
+    });
+    press("All variants");
+    await settle();
+    late.resolve({ ...base, version: 4, mine: true, owner: "demo", canRelease: true });
+    await settle();
+    expect(changed).toHaveBeenCalledOnce();
+    expect(view.container.textContent).not.toContain("Assigned to you");
+    get.mockResolvedValueOnce({ ...base, owner: "other" });
+    press("Check follow-up");
+    await settle();
+    expect(view.container.textContent).toContain("Already assigned to a teammate");
+    expect(save).toHaveBeenCalledOnce();
+  } finally {
+    view.unmount();
+  }
+});
+
 it("loads the chosen variant afresh and ignores a late response after returning to all variants", async () => {
   const client = createSampleReviewsAdminClient();
   const product = await productEvidence();

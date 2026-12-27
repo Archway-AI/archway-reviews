@@ -6,6 +6,7 @@ import { createAdminAuthenticator } from "../../src/api/auth.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import { productFit } from "../../src/store/fit-evidence.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
@@ -187,6 +188,160 @@ it.each(["shopify", "commerce"] as const)(
   },
 );
 
+it.each(["shopify", "commerce"] as const)(
+  "claims the cited published revision without replacing the team draft on %s",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: randomUUID() + ".example.org" });
+    const first = person(id, "analyst"),
+      second = person(id, "reviewer");
+    const productId = "boots",
+      variantId = "gid://shopify/ProductVariant/123";
+    const { reviewId } = await w.core.submitReview(
+      id,
+      reviewInput({
+        subject: { kind: "product", productId, variantId },
+        language: "en",
+        content: { rating: 5, body: "Runs narrow in the front." },
+      }),
+    );
+    await w.decide(id, reviewId, { action: "publish" }, lead, randomUUID());
+    const evidence = await withTenantTransaction(pool, id, (db) =>
+      productFit(db, id, productId, variantId, w.clock.now(), "merchant"),
+    );
+    expect(evidence.current.citations[0]).toMatchObject({
+      reviewId,
+      revision: 1,
+      signal: "narrow",
+    });
+    const citation = { productId, variantId, revision: evidence.current.citations[0]!.revision };
+    const cmd = { version: 1, assignment: "claim", citation } as const;
+    await first.saveReviewFollowUp(reviewId, {
+      ...fields,
+      assignment: "keep",
+      escalated: true,
+      version: 0,
+    });
+    const other = person((await w.tenant()).id, "analyst");
+    await expect(other.saveReviewFollowUp(reviewId, cmd)).rejects.toMatchObject({ status: 404 });
+    for (const bad of [
+      { ...cmd, ...fields },
+      { ...cmd, owner: "other" },
+      { ...cmd, citation: { ...citation, revision: 0 } },
+      { ...cmd, citation: { ...citation, quote: "do not store" } },
+    ]) {
+      await expect(first.saveReviewFollowUp(reviewId, bad)).rejects.toMatchObject({ status: 400 });
+    }
+    for (const changed of [
+      { ...citation, variantId: "blue" },
+      { ...citation, productId: "wrong" },
+      { ...citation, revision: 2 },
+    ]) {
+      await expect(
+        first.saveReviewFollowUp(reviewId, { ...cmd, citation: changed }),
+      ).rejects.toMatchObject({ status: 409 });
+    }
+    await w.core.submitRevision(id, reviewId, {
+      body: "My toes have plenty of room. My order reference is XYZ-100.",
+      rating: 1,
+    });
+    const outbox = await w.core.outbox(id, { open: true });
+    const claims = await Promise.allSettled(
+      [first, second].map((client) => client.saveReviewFollowUp(reviewId, cmd)),
+    );
+    expect(claims.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(claims.find((result) => result.status === "rejected")).toMatchObject({
+      reason: { status: 409 },
+    });
+    const winner = claims[0]!.status === "fulfilled" ? first : second;
+    const saved = await winner.getReviewFollowUp(reviewId);
+    expect(saved).toMatchObject({ ...fields, version: 2, escalated: true, mine: true });
+    expect(saved.history[0]?.changes).toEqual(["Claimed"]);
+    expect(await w.core.outbox(id, { open: true })).toEqual(outbox);
+    await winner.saveReviewFollowUp(reviewId, { ...handoff, version: 2 });
+    await expect(winner.saveReviewFollowUp(reviewId, cmd)).rejects.toMatchObject({ status: 409 });
+    await w.decide(id, reviewId, { action: "publish" }, lead, randomUUID());
+    await expect(first.saveReviewFollowUp(reviewId, { ...cmd, version: 3 })).rejects.toMatchObject({
+      status: 409,
+    });
+    await w.decide(
+      id,
+      reviewId,
+      {
+        action: "unpublish",
+        reason: "personal_info",
+        evidence: { kind: "span", quote: "My order reference is XYZ-100" },
+      },
+      lead,
+      randomUUID(),
+    );
+    await expect(
+      first.saveReviewFollowUp(reviewId, {
+        ...cmd,
+        version: 3,
+        citation: { productId, revision: 2 },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await first.getReviewFollowUp(reviewId)).toMatchObject({
+      ...fields,
+      version: 3,
+      owner: null,
+    });
+  },
+);
+
+it.runIf(process.env.REVIEWS_QUEUE_BENCH === "1").each(["shopify", "commerce"] as const)(
+  "compares citation and ordinary follow-up claims on %s",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: randomUUID() + ".example.org" });
+    const productId = "boots";
+    const { reviewId } = await w.core.submitReview(
+      id,
+      reviewInput({
+        subject: { kind: "product", productId },
+        language: "en",
+        content: { rating: 2, body: "The toe box is narrow." },
+      }),
+    );
+    await w.decide(id, reviewId, { action: "publish" }, lead, randomUUID());
+    const operator = person(id, "fit-operator");
+    const citation = { productId, revision: 1 };
+    const ordinary: number[] = [],
+      cited: number[] = [];
+    const cpu = process.cpuUsage();
+    const outbox = await w.core.outbox(id, { open: true });
+    let version = 0;
+    for (let round = -3; round < 101; round++) {
+      for (const scoped of round % 2 === 0 ? [true, false] : [false, true]) {
+        const edit = scoped
+          ? { assignment: "claim" as const, version, citation }
+          : { ...claim, version };
+        const started = performance.now();
+        const result = await operator.saveReviewFollowUp(reviewId, edit);
+        const elapsed = performance.now() - started;
+        expect(result).toMatchObject({ mine: true, version: ++version });
+        if (round >= 0) (scoped ? cited : ordinary).push(elapsed);
+        const released = await operator.saveReviewFollowUp(reviewId, {
+          ...handoff,
+          version,
+          escalated: false,
+        });
+        expect(released).toMatchObject({ owner: null, version: ++version });
+      }
+    }
+    expect(await w.core.outbox(id, { open: true })).toEqual(outbox);
+    console.log(
+      JSON.stringify({
+        operation: "fit-claim",
+        host,
+        cited,
+        ordinary,
+        cpu: process.cpuUsage(cpu),
+        rssKiB: process.memoryUsage.rss() / 1024,
+      }),
+    );
+  },
+  120000,
+);
 it.runIf(process.env.REVIEWS_QUEUE_BENCH === "1")(
   "compares one save with separate release and escalation",
   async () => {

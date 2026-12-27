@@ -1,6 +1,6 @@
 import { Button } from "@archwayai/ui";
-import { useEffect, useRef, useState } from "react";
-import type { ReviewsAdminClient } from "../../../client.ts";
+import { useEffect, useRef, useState, useId } from "react";
+import { ReviewsAdminApiError, type ReviewsAdminClient } from "../../../client.ts";
 import { Field, inputClass } from "../../ui.tsx";
 import type {
   FitLanguage,
@@ -13,7 +13,90 @@ import {
   FIT_MIN_REVIEWS,
 } from "../../../../../../src/domain/fit-thresholds.ts";
 
-export function FitPanel({ client, productId }: { client: ReviewsAdminClient; productId: string }) {
+interface FitProps {
+  client: ReviewsAdminClient;
+  productId: string;
+  onClaim?: (() => void) | undefined;
+  openReviewId?: string;
+  disabled?: boolean;
+}
+
+function CitationFollowUp({
+  client,
+  productId,
+  variantId,
+  reviewId,
+  revision,
+  onClaim,
+  disabled,
+  excerptId,
+}: FitProps & {
+  excerptId: string;
+  reviewId: string;
+  revision: number;
+  variantId: string | undefined;
+  onClaim: () => void;
+}) {
+  const [state, setState] = useState<
+    "initial" | "mine" | "other" | "stale" | "unconfirmed" | "failed" | number
+  >("initial");
+  const [busy, setBusy] = useState(false);
+  const locked = disabled || busy || state === "mine" || state === "other" || state === "stale";
+  const messages = {
+    initial: "",
+    mine: "Assigned to you.",
+    other: "Already assigned to a teammate.",
+    stale: "The review or assignment changed. Refresh evidence before trying again.",
+    unconfirmed: "Assignment could not be confirmed. Check follow-up to see whether it was saved.",
+    failed: "Could not check the assignment. Try again.",
+  };
+  async function act() {
+    if (locked) return;
+    setBusy(true);
+    try {
+      if (typeof state === "number") {
+        const saved = await client.saveReviewFollowUp(reviewId, {
+          version: state,
+          assignment: "claim",
+          citation: { productId, revision, ...(variantId ? { variantId } : {}) },
+        });
+        if (!saved.mine || !saved.owner || saved.version !== state + 1)
+          throw new Error("Unconfirmed assignment");
+        setState("mine");
+        onClaim();
+      } else {
+        const saved = await client.getReviewFollowUp(reviewId);
+        setState(saved.mine ? "mine" : saved.owner !== null ? "other" : saved.version);
+        if (state === "unconfirmed") onClaim();
+      }
+    } catch (error) {
+      if (error instanceof ReviewsAdminApiError && (error.status === 409 || error.status === 404))
+        setState("stale");
+      else
+        setState(typeof state === "number" || state === "unconfirmed" ? "unconfirmed" : "failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        aria-disabled={locked}
+        aria-describedby={excerptId}
+        onClick={() => void act()}
+      >
+        {busy ? "Checking…" : typeof state === "number" ? "Assign to me" : "Check follow-up"}
+      </Button>
+      <span role="status">{typeof state === "number" ? "" : messages[state]}</span>
+    </div>
+  );
+}
+
+export function FitPanel({ client, productId, onClaim, openReviewId, disabled = false }: FitProps) {
+  const panelId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const [state, set] = useState<{
     client: ReviewsAdminClient;
@@ -167,16 +250,32 @@ export function FitPanel({ client, productId }: { client: ReviewsAdminClient; pr
                   {period} excerpts · {data.from.slice(0, 10)} to {data.untilExclusive.slice(0, 10)}{" "}
                   UTC
                 </summary>
-                {data.citations.map((c) => (
-                  <blockquote
-                    className="my-2 border-l-2 border-ds-line pl-2 wrap-anywhere"
+                {data.citations.map((c, i) => (
+                  <div
                     key={c.reviewId + c.signal}
+                    className="my-2 border-l-2 border-ds-line pl-2 wrap-anywhere"
                   >
-                    <span lang={result.language}>“{c.quote}”</span>
-                    <footer className="break-all text-xs text-ds-muted">
-                      {c.signal} · {c.reviewId} · revision {c.revision}
-                    </footer>
-                  </blockquote>
+                    <blockquote id={panelId + period + i}>
+                      <span lang={result.language}>“{c.quote}”</span>
+                      <footer className="break-all text-xs text-ds-muted">
+                        {c.signal} · {c.reviewId} · revision {c.revision}
+                      </footer>
+                    </blockquote>
+                    {onClaim &&
+                      c.reviewId !== openReviewId &&
+                      data.citations.find((x) => x.reviewId === c.reviewId) === c && (
+                        <CitationFollowUp
+                          excerptId={panelId + period + i}
+                          disabled={disabled}
+                          client={client}
+                          productId={productId}
+                          reviewId={c.reviewId}
+                          revision={c.revision}
+                          variantId={active?.variantId}
+                          onClaim={onClaim}
+                        />
+                      )}
+                  </div>
                 ))}
               </details>
             ) : null,

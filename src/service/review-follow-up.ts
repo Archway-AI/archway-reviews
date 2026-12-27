@@ -66,8 +66,14 @@ async function followUp(
       "pending" in request
         ? "state = 'pending'"
         : "state in ('published','unpublished','rejected')";
-    const review = await db.query<{ revision: number }>(
-      `select current_revision as revision from review where tenant_id=$1 and id=$2
+    const review = await db.query<{
+      revision: number;
+      published: number | null;
+      product: string | null;
+      variant: string | null;
+      state: string;
+    }>(
+      `select current_revision as revision, published_revision as published, product_id as product, variant_id as variant, state from review where tenant_id=$1 and id=$2
     and ${state} ${reading ? "for share" : "for update"}`,
       [tenantId, reviewId],
     );
@@ -88,7 +94,7 @@ async function followUp(
           )
         : reading
           ? before
-          : updateFollowUp(before, request.edit, actor.id, lead, now.getTime());
+          : updateFollowUp(before, request.edit, actor.id, lead, now.getTime(), review.rows[0]);
     if (current !== before) {
       const saved = await db.query(
         `insert into review_follow_up(tenant_id,review_id,version,owner_id,tags,escalated,note,history)

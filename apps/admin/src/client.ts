@@ -635,6 +635,7 @@ import {
   isFollowUp,
   type FollowUp,
   type FollowUpEdit,
+  type CitationClaim,
   type PendingEscalation,
 } from "../../../src/domain/review-follow-up.ts";
 import {
@@ -838,7 +839,7 @@ export interface ReviewsAdminClient {
     edit: PendingEscalation,
   ): Promise<NonNullable<ModerationItem["escalation"]>>;
   getReviewFollowUp(reviewId: string): Promise<FollowUp>;
-  saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
+  saveReviewFollowUp(reviewId: string, edit: FollowUpEdit | CitationClaim): Promise<FollowUp>;
   exportReviewRows(
     options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
   ): Promise<ReviewExportRow[]>;

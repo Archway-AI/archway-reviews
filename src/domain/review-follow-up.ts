@@ -1,4 +1,5 @@
 import { ReviewError } from "./errors.ts";
+import { isSafeKey } from "./safe-key.ts";
 
 export interface PendingEscalation {
   revision: number;
@@ -29,6 +30,45 @@ export interface FollowUpEdit {
   tags: string[];
   escalated: boolean;
   note: string;
+}
+
+/** A claim from a published excerpt never supplies an owner, note, tags or escalation. */
+export interface CitationClaim {
+  version: number;
+  assignment: "claim";
+  citation: { productId: string; revision: number; variantId?: string };
+}
+
+function parseCitationClaim(input: unknown): CitationClaim | undefined {
+  if (!isRecord(input) || !("citation" in input)) return undefined;
+  const { version, assignment, citation } = input;
+  if (
+    Object.keys(input).length !== 3 ||
+    assignment !== "claim" ||
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    version < 0 ||
+    version >= 2147483647 ||
+    !isRecord(citation) ||
+    !Object.keys(citation).every((key) => ["productId", "revision", "variantId"].includes(key)) ||
+    typeof citation.productId !== "string" ||
+    !isSafeKey(citation.productId) ||
+    typeof citation.revision !== "number" ||
+    !Number.isSafeInteger(citation.revision) ||
+    citation.revision < 1 ||
+    ("variantId" in citation &&
+      (typeof citation.variantId !== "string" || !isSafeKey(citation.variantId)))
+  )
+    throw new ReviewError("invalid_command");
+  return {
+    version,
+    assignment,
+    citation: {
+      productId: citation.productId,
+      revision: citation.revision,
+      ...(typeof citation.variantId === "string" ? { variantId: citation.variantId } : {}),
+    },
+  };
 }
 
 export interface FollowUpRecord {
@@ -157,7 +197,33 @@ export function updateFollowUp(
   person: string,
   lead: boolean,
   whenMs: number,
+  target?: {
+    state: string;
+    published: number | null;
+    product: string | null;
+    variant: string | null;
+  },
 ): FollowUpRecord {
+  const claim = parseCitationClaim(input);
+  if (claim) {
+    // A newer draft can coexist with an earlier public revision. Compare the
+    // revision used by productFit with the locked published row.
+    if (
+      !target ||
+      target.state !== "published" ||
+      target.published !== claim.citation.revision ||
+      target.product !== claim.citation.productId ||
+      (claim.citation.variantId !== undefined && target.variant !== claim.citation.variantId)
+    )
+      throw new ReviewError("command_conflict");
+    input = {
+      version: claim.version,
+      assignment: claim.assignment,
+      note: current.note,
+      tags: current.tags,
+      escalated: current.escalated,
+    };
+  }
   if (!isEdit(input)) throw new ReviewError("invalid_command");
   if (input.version !== current.version) throw new ReviewError("command_conflict");
   let owner = current.owner;

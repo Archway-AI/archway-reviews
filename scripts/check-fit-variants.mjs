@@ -53,7 +53,7 @@ const html = `<!doctype html>
  theme();
  const client = createReviewsAdminClient({baseUrl:location.origin});
  const root = createRoot(document.querySelector("#root"));
- flushSync(()=>root.render(createElement(FitPanel,{client,productId:"boots"})));
+ flushSync(()=>root.render(createElement(FitPanel,{client,productId:"boots",onClaim:()=>{document.querySelector("#root").dataset.claimed="yes"}})));
  const params = new URLSearchParams(location.search);
  if(params.has("show")) {
    if(params.get("show")==="es"){
@@ -113,11 +113,33 @@ try {
         page.setDefaultTimeout(12000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
-        await page.route("**/*", (route) =>
-          new URL(route.request().url()).origin === origin && route.request().method() === "GET"
-            ? route.continue()
-            : route.abort(),
-        );
+        const claims = [];
+        await page.route("**/*", (route) => {
+          const request = route.request();
+          const address = new URL(request.url());
+          if (address.origin !== origin) return route.abort();
+          if (
+            address.pathname === "/v1/admin/reviews/recent-0/follow-up" &&
+            ["GET", "POST"].includes(request.method())
+          ) {
+            const mine = request.method() === "POST";
+            if (mine) claims.push(request.postDataJSON());
+            return route.fulfill({
+              json: {
+                reviewId: "recent-0",
+                version: mine ? 2 : 1,
+                owner: mine ? "analyst" : null,
+                mine,
+                canRelease: mine,
+                note: "Internal team detail",
+                tags: [],
+                escalated: true,
+                history: [],
+              },
+            });
+          }
+          return request.method() === "GET" ? route.continue() : route.abort();
+        });
         await page.goto(url);
         const press = async (name) => {
           const target = page.getByRole("button", { name, exact: true });
@@ -184,10 +206,32 @@ try {
           const quote = language === "es" ? "La puntera es muy estrecha." : "Runs narrow.";
           assert((await quotes.allTextContents()).includes("“" + quote + "”"));
           await checkLayout();
+          const claimStart = performance.now();
+          const countBefore = claims.length;
+          const check = page.getByRole("button", { name: "Check follow-up", exact: true }).first();
+          await check.focus();
+          await page.keyboard.press("Enter");
+          const assign = page.getByRole("button", { name: "Assign to me", exact: true });
+          await assign.waitFor();
+          assert(await assign.evaluate((el) => el === document.activeElement));
+          assert.equal(claims.length, countBefore);
+          await page.keyboard.press("Enter");
+          await page.getByText("Assigned to you.", { exact: true }).waitFor();
+          const claimMs = performance.now() - claimStart;
+          assert.equal(claims.length, countBefore + 1);
+          assert.deepEqual(claims.at(-1), {
+            assignment: "claim",
+            version: 1,
+            citation: { productId: "boots", variantId, revision: 1 },
+          });
+          assert.equal(await page.getByText("Internal team detail", { exact: false }).count(), 0);
+          assert.equal(await page.locator("#root").getAttribute("data-claimed"), "yes");
+          await page.locator("#root").evaluate((el) => delete el.dataset.claimed);
+          await checkLayout();
           await press("All variants");
           await page.getByText(count + " of 12 recent reviews", { exact: false }).waitFor();
           assert.equal(await page.locator("h3:focus").count(), 1);
-          results.push({ language, productMs, variantMs });
+          results.push({ language, productMs, variantMs, claimMs });
         }
         const focusedQuery = new URLSearchParams({ variantId }).toString();
         assert.deepEqual(checks, [

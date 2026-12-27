@@ -251,6 +251,92 @@ async function openVerifiedQueue() {
   return { client, container, drawer, button, card, list, setup, nextSetup };
 }
 
+it.each(["saved", "lost", "stale"])(
+  "keeps a citation claim in the verified drawer through a %s response",
+  async (outcome) => {
+    const { client, drawer, button, list } = await openVerifiedQueue();
+    const note = textareaByLabel(drawer, "Private team note");
+    setValue(note, "Unsent note");
+    const evidence = await client.getFitEvidence("boots");
+    const cited = "rev-d-202";
+    const citations = [sampleId, cited].map((reviewId) => ({
+      reviewId,
+      revision: 1,
+      signal: "narrow" as const,
+      quote: "Runs narrow.",
+    }));
+    vi.spyOn(client, "getFitEvidence").mockResolvedValue({
+      ...evidence,
+      current: { ...evidence.current, citations },
+    });
+    const before = {
+      reviewId: cited,
+      version: 2,
+      owner: null,
+      mine: false,
+      canRelease: false,
+      note: "another private note",
+      escalated: true,
+      tags: [],
+      history: [],
+    };
+    const after = { ...before, owner: "operator", mine: true, canRelease: true, version: 3 };
+    const get = vi
+      .spyOn(client, "getReviewFollowUp")
+      .mockResolvedValueOnce(before)
+      .mockResolvedValueOnce(after);
+    const save = vi.spyOn(client, "saveReviewFollowUp").mockImplementationOnce(async () => {
+      if (outcome === "lost") throw new Error("lost reply");
+      if (outcome === "stale") throw new ReviewsAdminApiError(409, "command_conflict", "busy");
+      return after;
+    });
+    const page = await client.listDecidedReviews(queueOptions);
+    const next = deferred<typeof page>();
+    list.mockClear().mockReturnValueOnce(next.promise);
+    click(button("Check published reviews"));
+    await settle();
+    const summary = drawer.querySelector("summary")!;
+    click(summary);
+    await settle();
+    const panel = drawer.querySelector<HTMLElement>('[aria-label="Product fit"]')!;
+    const actions = () =>
+      [...panel.querySelectorAll<HTMLButtonElement>("button")].filter(
+        (b) => b.textContent === "Check follow-up",
+      );
+    expect(actions()).toHaveLength(1);
+    const check = actions()[0]!;
+    check.focus();
+    click(check);
+    await settle();
+    expect(get).toHaveBeenCalledExactlyOnceWith(cited);
+    expect(check.textContent).toBe("Assign to me");
+    click(check);
+    await settle();
+    if (outcome === "stale") {
+      expect(panel.textContent).toContain("Refresh evidence");
+      click(check);
+      await settle();
+      expect(get).toHaveBeenCalledOnce();
+      expect(list).not.toHaveBeenCalled();
+    } else {
+      if (outcome === "lost") {
+        expect(list).not.toHaveBeenCalled();
+        click(check);
+        await settle();
+      }
+      expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
+      expect(check.isConnected).toBe(true);
+      expect(panel.textContent).toContain("Assigned to you.");
+      await act(async () => next.resolve(page));
+      expect(document.activeElement).toBe(check);
+      expect(panel.textContent).toContain("Assigned to you.");
+    }
+    expect(save).toHaveBeenCalledOnce();
+    expect(note.value).toBe("Unsent note");
+    expect(drawer.textContent).not.toContain(before.note);
+  },
+);
+
 it("keeps a verified drawer, draft and filters through claim and handoff until tenant revalidation", async () => {
   const { client, container, drawer, button, card, list, setup, nextSetup } =
     await openVerifiedQueue();
@@ -353,6 +439,7 @@ it.each(["lost response", "conflict"])(
     const { client, drawer, button, card, list, setup } = await openVerifiedQueue();
     const write = client.saveReviewFollowUp;
     vi.spyOn(client, "saveReviewFollowUp").mockImplementationOnce(async (id, edit) => {
+      if ("citation" in edit) throw new Error("Expected a full team edit");
       if (failure === "conflict") {
         await write(id, {
           ...edit,

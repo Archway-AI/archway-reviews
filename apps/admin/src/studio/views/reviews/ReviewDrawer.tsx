@@ -11,7 +11,13 @@ import { FollowUpPanel } from "./FollowUpPanel.tsx";
 import { FitPanel } from "./FitPanel.tsx";
 import { useRef, useState } from "react";
 import type { AdminIncentiveIssueResult } from "../../../client.ts";
-import { type MetaWriteOutcome, useAction, useStudio } from "../../runtime.tsx";
+import {
+  canMutate,
+  type MetaWriteOutcome,
+  useAction,
+  useStudio,
+  useTenant,
+} from "../../runtime.tsx";
 import { Mono, RatingStars, SectionCard, useStoreTime } from "../../ui.tsx";
 import {
   AffiliationForm,
@@ -181,6 +187,7 @@ export function DrawerBody(props: {
     onClose,
   } = props;
   const { client } = useStudio();
+  const tenant = useTenant();
   const formatTime = useStoreTime();
   const [decision, setDecision] = useState<DecisionSession | null>(null);
   const sessionRef = useRef(0);
@@ -340,7 +347,24 @@ export function DrawerBody(props: {
       </SectionCard>
 
       {item.productId && typeof client.getFitEvidence === "function" && (
-        <FitPanel key={"fit:" + item.productId} client={client} productId={item.productId} />
+        <FitPanel
+          key={JSON.stringify([
+            tenant.state,
+            tenant.state === "verified" ? tenant.tenantId : null,
+            item.productId,
+          ])}
+          client={client}
+          productId={item.productId}
+          openReviewId={item.id}
+          disabled={drawerHold !== null || props.listUnavailable === true}
+          onClaim={
+            canMutate(tenant) &&
+            typeof client.getReviewFollowUp === "function" &&
+            typeof client.saveReviewFollowUp === "function"
+              ? props.reloadList
+              : undefined
+          }
+        />
       )}
       {typeof client.getReviewFollowUp === "function" && (
         <FollowUpPanel
