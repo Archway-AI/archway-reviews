@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
+import { createReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { AnalyticsCards } from "../src/studio/views/AnalyticsView.tsx";
 import { axisMax } from "../src/studio/views/analytics/charts.tsx";
@@ -95,6 +96,123 @@ describe("Analytics", () => {
     expect(axisMax(largest)).toBe(max);
   });
 
+  it("exports only the displayed counts and interval with one denominator", () => {
+    const html = render({
+      sinceAt: new Date("2026-11-25T00:00:00Z"),
+      requests: { sent: 10, reviewed: 3, previousSent: null },
+      requestCohort: {
+        delivered: 9,
+        opened: 0,
+        clicked: 5,
+        bounced: 2,
+        published: 1,
+        measuredAt: new Date("2026-12-24T00:00:00Z"),
+      },
+    });
+    expect(html).toContain("Request outcomes");
+    expect(html).not.toContain("Download request products");
+    expect(html).toContain(">Orders<");
+    expect(html).toContain("30%");
+    expect(decodeURIComponent(html.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!)).toContain(
+      "period,first_send_from_utc,through_utc,sent,delivered,opened,clicked,submitted,published,bounced\r\n30d,2026-11-25T00:00:00.000Z,2026-12-24T00:00:00.000Z,10,9,0,5,3,1,2\r\n",
+    );
+    expect(render()).not.toContain("Download request outcomes");
+  });
+
+  it("shows overlapping orders per product and exports the same counts as text-safe keys", () => {
+    const key = "-" + "7".repeat(127);
+    const numeric = "0001234567890123456789";
+    const html = render({
+      sinceAt: new Date("2026-11-25T00:00:00Z"),
+      requests: { sent: 10, reviewed: 3, previousSent: null },
+      requestCohort: {
+        measuredAt: new Date("2026-12-24T00:00:00Z"),
+        delivered: 8,
+        opened: 6,
+        clicked: 4,
+        bounced: 0,
+        published: 2,
+        products: [
+          { productId: key, submitted: 3, published: 2 },
+          { productId: numeric, submitted: 2, published: 0 },
+        ],
+      },
+    });
+    expect(html).toContain("Top 5 products");
+    expect(html).toContain("Each order counts once per product");
+    const table = html.match(
+      /<table aria-label="Products reviewed after a request"[^>]*>(.*?)<\/table>/,
+    )![1]!;
+    const rows = [...table.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].map(([, row]) =>
+      [...row!.matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/g)].map(([, cell]) =>
+        cell!.replace(/<[^>]*>/g, ""),
+      ),
+    );
+    expect(rows).toEqual([
+      ["Product ID", "Submitted", "Published"],
+      [key, "Submitted3", "Published2 (67%)"],
+      [numeric, "Submitted2", "Published0 (0%)"],
+    ]);
+    const link = html.match(/<a [^>]*download="request-products-30d\.csv"[^>]*>/)![0];
+    const csv = decodeURIComponent(link.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!);
+    const interval = "30d,2026-11-25T00:00:00.000Z,2026-12-24T00:00:00.000Z";
+    expect(csv).toBe(
+      "period,first_send_from_utc,through_utc,product_key,submitted,published\r\n" +
+        `${interval},product:${key},3,2\r\n` +
+        `${interval},product:${numeric},2,0\r\n`,
+    );
+  });
+
+  it("keeps request outcomes available when no product breakdown is available", async () => {
+    const sample = await createSampleReviewsAdminClient().getAnalytics("30d");
+    const html = render({ ...sample, requestCohort: { ...sample.requestCohort!, products: [] } });
+    expect(html).toContain("Download request outcomes");
+    expect(html).not.toContain("Products reviewed after a request");
+    expect(html).not.toContain("Download request products");
+  });
+
+  it("accepts a legacy response and rejects impossible or wrong-period downloads", async () => {
+    let response = data;
+    const client = createReviewsAdminClient({
+      baseUrl: "https://admin.example.com",
+      fetchImpl: async () => Response.json(response),
+    });
+    expect(await client.getAnalytics("30d")).toEqual(data);
+    const sample = await createSampleReviewsAdminClient().getAnalytics("30d");
+    response = sample;
+    expect(await client.getAnalytics("30d")).toEqual(sample);
+    response = { ...sample, sinceAt: new Date(sample.sinceAt!.getTime() - 86400000) };
+    await expect(client.getAnalytics("30d")).rejects.toThrow();
+    response = sample;
+    await expect(client.getAnalytics("90d")).rejects.toThrow();
+    const schedule = sample.requestCohort!.schedule!;
+    for (const change of [{ sent: 500 }, { late: schedule.sent + 1 }, { failed: -1 }]) {
+      response = {
+        ...sample,
+        requestCohort: { ...sample.requestCohort!, schedule: { ...schedule, ...change } },
+      };
+      await expect(client.getAnalytics("30d")).rejects.toThrow();
+    }
+    const unsent = render({
+      requestCohort: {
+        ...sample.requestCohort!,
+        schedule: { due: 1, sent: 0, late: 0, skipped: 1, failed: 0, unconfirmed: 0 },
+      },
+    });
+    expect(unsent).toContain("Download request schedule");
+    expect(unsent).not.toContain("Download request outcomes");
+    expect(unsent).not.toContain("Download request products");
+    for (const change of [
+      { clicked: -1 },
+      { opened: 79 },
+      { published: 18 },
+      { measuredAt: new Date(0) },
+    ]) {
+      response = { ...sample, requestCohort: { ...sample.requestCohort!, ...change } };
+      await expect(client.getAnalytics("30d")).rejects.toThrow();
+    }
+  });
+
   it("says in shadow mode that requests are held back", () => {
     const requests = { sent: 4, reviewed: 1, previousSent: 2 };
     expect(render({ requests }, true)).toContain("Shadow mode holds requests back");
@@ -124,6 +242,16 @@ describe("Analytics", () => {
       expect(sample.published.stars.reduce((sum, count) => sum + count, 0)).toBe(
         sample.published.count,
       );
+      const products = sample.requestCohort!.products!;
+      expect(products.some((row) => row.productId.length === 128)).toBe(true);
+      expect(products.reduce((sum, row) => sum + row.submitted, 0)).toBeGreaterThan(
+        sample.requests.reviewed,
+      );
+      for (const row of products) {
+        expect(row.submitted).toBeLessThanOrEqual(sample.requests.reviewed);
+        expect(row.published).toBeLessThanOrEqual(row.submitted);
+        expect(row.published).toBeLessThanOrEqual(sample.requestCohort!.published);
+      }
     }
   });
 });

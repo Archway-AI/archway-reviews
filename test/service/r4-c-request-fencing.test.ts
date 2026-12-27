@@ -13,10 +13,13 @@ import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
+import { upsertProgram } from "../../src/store/incentives.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { lockInvitationAddress } from "../../src/store/requests.ts";
-import { createWorld, DAY, lead, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "r4c-request-fencing-sender-32b!!";
@@ -81,11 +84,15 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
    */
   async function shop(
     hooks: {
+      readonly host?: "shopify" | "commerce";
       readonly onDispatchStarted?: () => Promise<void>;
       readonly onSent?: () => Promise<void>;
+      readonly billing?: ReturnType<typeof createBillingService>;
     } = {},
   ) {
-    const { id } = await w.tenant();
+    const { id } = hooks.host
+      ? await w.core.createTenant({ host: hooks.host, shopKey: randomUUID() + ".example.com" })
+      : await w.tenant();
     let dispatched = false;
     let sent = false;
     const proposal = {
@@ -123,12 +130,20 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
           }),
         ),
     };
+    const { billing } = hooks;
     const requests = createRequestService({
       pool: w.pool,
       clock: w.clock,
       keyring,
       core: w.core,
       mailProvider: capture,
+      ...(billing
+        ? {
+            getEntitlements: async (tenantId: string) =>
+              (await billing.getSubscription(tenantId)).entitlements,
+            getEntitlementsInTx: billing.entitlementsInTx,
+          }
+        : {}),
       idempotencyStore,
       onMessagingEvent: async (event) => {
         if (event.event_name !== "message_sent" || event.tenant_id !== id || sent) return;
@@ -157,6 +172,7 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
       customerId,
       email,
       requests,
+      proposal,
       end: (ending: Ending) => w.pool.query(ENDINGS[ending], [id]),
       sentTo: () => capture.sent.filter((message) => message.toEmail === email),
       requestRows: async () =>
@@ -275,6 +291,221 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
   });
 
   describe("invitation dispatch", () => {
+    it.each(["downgrade", "disable", "edit", "same terms", "disclosure"] as const)(
+      "checks the rendered offer after the sender claim (%s)",
+      async (change) => {
+        const billing = createBillingService({ pool: w.pool, clock: w.clock });
+        const updatedAt = w.clock.now();
+        const save = (tenantId: string, changed: boolean) =>
+          withTenantTransaction(w.pool, tenantId, (db) =>
+            upsertProgram(
+              db,
+              tenantId,
+              {
+                enabled: !(changed && change === "disable"),
+                rewardType: "percentage_off",
+                rewardValue: changed && change === "edit" ? 20 : 10,
+                currencyCode: null,
+                minOrderCents: null,
+                codePrefix: "THANKS",
+                expiresInDays: 30,
+                requireMedia: false,
+                disclosureText:
+                  changed && change === "disclosure"
+                    ? "The same reward for every honest review."
+                    : "A coupon for any honest review regardless of rating.",
+              },
+              changed && change === "same terms" ? w.clock.now() : updatedAt,
+            ),
+          );
+        let claimed = false;
+        const t = await shop({
+          billing,
+          onDispatchStarted: async () => {
+            if (change === "downgrade") {
+              await billing.recordSubscriptionUpdate(t.id, { planTier: "free", status: "active" });
+            } else {
+              await save(t.id, true);
+            }
+            claimed = true;
+          },
+        });
+        await billing.recordSubscriptionUpdate(t.id, { planTier: "growth", status: "active" });
+        await save(t.id, false);
+        await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("dispatch");
+        expect(claimed).toBe(true);
+        expect((await billing.getSubscription(t.id)).entitlements).toMatchObject({
+          active: true,
+          capabilities: { incentiveCoupons: change !== "downgrade" },
+        });
+        expect(await suppressionsOf(t.id)).toEqual({ legacy: 0, sender: 0 });
+        if (change === "same terms") {
+          expect(t.sentTo()).toHaveLength(1);
+          return;
+        }
+        expect(t.sentTo()).toHaveLength(0);
+        expect(await t.requestRows()).toEqual([
+          { step: "first", state: "not_requested", exitReason: "paused" },
+        ]);
+        expect(
+          await count(
+            "select count(*)::int as n from request where tenant_id=$1 and sent_at is not null",
+            [t.id],
+          ),
+        ).toBe(0);
+        await save(t.id, false);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("restored");
+        expect(t.sentTo()).toHaveLength(0);
+      },
+    );
+    it("withholds a claimed email when the same customer reviews the product before transport", async () => {
+      let reviewed = false;
+      const t = await shop({
+        onDispatchStarted: async () => {
+          await w.core.submitReview(
+            t.id,
+            reviewInput({
+              subject: { kind: "product", productId: t.orderId.replace("ord-", "prod-") },
+              content: { rating: 5, body: "I like the handle." },
+              author: { customerId: t.customerId, email: "changed@example.com" },
+            }),
+          );
+          reviewed = true;
+        },
+      });
+      await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("dispatch");
+      expect(reviewed).toBe(true);
+      w.clock.advance(10 * DAY);
+      await t.requests.processDueJobs("retry");
+      expect(t.sentTo()).toHaveLength(0);
+      expect(await t.requestRows()).toEqual([
+        { step: "first", state: "not_requested", exitReason: "already_reviewed" },
+      ]);
+      const receipt = await w.pool.query(
+        `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'requestExitReason' as reason
+         from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+        [t.id],
+      );
+      expect(receipt.rows).toEqual([
+        { sent_at: null, status: "completed", reason: "already_reviewed" },
+      ]);
+    });
+    it.each(["shopify", "commerce"] as const)(
+      "rechecks the ordered selection after %s changes a claimed invitation",
+      async (host) => {
+        const mug = { lineItemId: "m", productId: "mug", title: "Mug", imageUrl: null };
+        const cup = { lineItemId: "c", productId: "cup", title: "Cup", imageUrl: null };
+        const plate = { lineItemId: "p", productId: "plate", title: "Plate", imageUrl: null };
+        for (const [items, allowed] of [
+          [[cup, mug, plate], false],
+          [[plate, mug, cup], false],
+          [[{ ...mug, variantId: "new-size" }, cup, plate], false],
+          [[mug, cup, { ...plate, title: "Small plate" }], true],
+          [[mug, cup, plate], true],
+        ] as const) {
+          let replaced = false;
+          const t = await shop({
+            host,
+            onDispatchStarted: async () => {
+              await record(items);
+              replaced = true;
+            },
+          });
+          const policy = {
+            ...t.proposal,
+            requestPolicy: { ...t.proposal.requestPolicy, maxProductsPerRequest: 2 },
+          };
+          await w.core.applyProfile(t.id, policy, await w.core.planProfile(t.id, policy), lead);
+          const record = (lines: typeof items) =>
+            t.requests.recordOrderCreated(t.id, {
+              orderId: t.orderId,
+              customerId: t.customerId,
+              email: t.email,
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: lines,
+            });
+          await record([mug, cup, plate]);
+          await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+          w.clock.advance(7 * DAY);
+          await t.requests.processDueJobs("dispatch");
+          expect(replaced).toBe(true);
+          expect(t.sentTo()).toHaveLength(allowed ? 1 : 0);
+          if (allowed) continue;
+          expect(await t.requestRows()).toEqual([
+            { step: "first", state: "not_requested", exitReason: "paused" },
+          ]);
+          await record([mug, cup, plate]);
+          await t.requests.processDueJobs("retry");
+          expect(t.sentTo()).toHaveLength(0);
+        }
+      },
+    );
+    it.each(["canceled", "test order", "replaced item", "paused", "excluded"])(
+      "withholds the rendered invitation if the order or policy changed at dispatch (%s)",
+      async (change) => {
+        let changed = false;
+        const t = await shop({
+          onDispatchStarted: async () => {
+            if (change === "canceled") {
+              await t.requests.handleOrderCancelled(t.id, t.orderId);
+            } else if (change === "test order" || change === "replaced item") {
+              await t.requests.recordOrderCreated(t.id, {
+                orderId: t.orderId,
+                customerId: t.customerId,
+                email: t.email,
+                hasMarketingConsent: true,
+                isTestOrder: change === "test order",
+                items:
+                  change === "test order"
+                    ? []
+                    : [{ lineItemId: "li-new", productId: "new", title: "Plate", imageUrl: null }],
+              });
+            } else {
+              const update = {
+                ...t.proposal,
+                requestPolicy: {
+                  ...t.proposal.requestPolicy,
+                  enabled: change !== "paused",
+                  excludedProductIds:
+                    change === "excluded" ? [t.orderId.replace("ord-", "prod-")] : [],
+                },
+              };
+              await w.core.applyProfile(t.id, update, await w.core.planProfile(t.id, update), lead);
+            }
+            changed = true;
+          },
+        });
+        await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+        w.clock.advance(7 * DAY);
+        await t.requests.processDueJobs("dispatch");
+        expect(changed).toBe(true);
+        w.clock.advance(10 * DAY);
+        await t.requests.processDueJobs("retry");
+        expect(t.sentTo()).toEqual([]);
+        expect(await t.requestRows()).toEqual([
+          {
+            step: "first",
+            state: "not_requested",
+            exitReason: change === "canceled" ? "order_cancelled" : "paused",
+          },
+        ]);
+        const receipt = await w.pool.query(
+          `select r.sent_at, m.record->>'state' as status, m.record->'result'->>'status' as result
+           from request r join mail_send_idempotency m using (tenant_id) where r.tenant_id=$1`,
+          [t.id],
+        );
+        expect(receipt.rows).toEqual([
+          { sent_at: null, status: "completed", result: "paused_deliverability" },
+        ]);
+      },
+    );
+
     it.each(["uninstalled", "redacting"] as const)(
       "a shop %s right before the provider call gets no email, and dispatch waits on the tenant row before the order row",
       async (ending) => {

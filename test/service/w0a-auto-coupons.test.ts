@@ -3,6 +3,7 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
+import { invitationOffer } from "../../src/domain/incentives.ts";
 import { couponEmail, rewardSummary } from "../../src/domain/incentive-program.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -164,7 +165,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       couponProvider: options.couponProvider ?? coupons,
       ...shadow,
     });
-    await incentives.upsertProgram(
+    const program = await incentives.upsertProgram(
       tenantId,
       { ...PROGRAM, requireMedia: options.requireMedia ?? false },
       lead,
@@ -178,7 +179,12 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       sender: requests.sender,
     });
 
-    async function buyer(rating: number, verified = true) {
+    const offer = {
+      kind: "coupon" as const,
+      disclosed: true,
+      offerRef: invitationOffer(program).ref,
+    };
+    async function buyer(rating: number, verified = true, offered = true) {
       const n = randomUUID();
       const email = `buyer-${n}@example.com`;
       await requests.recordOrderCreated(tenantId, {
@@ -197,6 +203,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
           content: { body: "It is a mug and it holds tea.", rating },
           author: { customerId: `cust-${n}`, displayName: "Buyer", email },
           order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
+          ...(offered ? { incentive: offer } : {}),
           verification: verified
             ? { status: "verified_buyer", method: "signed_link" }
             : { status: "unverified", method: "none" },
@@ -240,6 +247,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       buyer,
       issuance,
       incentiveOf,
+      offer,
       couponMails,
       drain,
     };
@@ -254,7 +262,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
     for (const review of [low, high]) {
       const [row] = await t.issuance(review.reviewId);
       expect(row).toMatchObject({ state: "issued", emailed_at: expect.any(Date) });
-      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "coupon", disclosed: true });
+      expect(await t.incentiveOf(review.reviewId)).toEqual(t.offer);
       const mails = t.couponMails(review.email);
       expect(mails).toHaveLength(1);
       expect(mails[0]!.text).toContain(`Your coupon code: ${row!.coupon_code}`);
@@ -269,17 +277,11 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
     expect(new Set(t.coupons.issued.map((c) => `${c.rewardType}:${c.rewardValue}`)).size).toBe(1);
   });
 
-  it("(b) require_media waits for the first photo, then issues and emails", async () => {
-    const t = await setup({ requireMedia: true });
-    const review = await t.buyer(2);
-    await t.drain();
-    expect(await t.issuance(review.reviewId)).toEqual([]);
-    expect(t.couponMails(review.email)).toHaveLength(0);
-
+  async function attachPhoto(t: Awaited<ReturnType<typeof setup>>, reviewId: string) {
     await withTenantTransaction(db.pool, t.tenantId, (tx) =>
       insertSanitizedMedia(tx, {
         tenantId: t.tenantId,
-        reviewId: review.reviewId,
+        reviewId: reviewId,
         storageKey: `media/${t.tenantId}/${randomUUID()}.png`,
         mimeType: "image/png",
         byteLength: 10,
@@ -289,7 +291,91 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
         now: clock.now(),
       }),
     );
-    await t.automation.enqueue(t.tenantId, review.reviewId, "media_attached");
+    await t.automation.enqueue(t.tenantId, reviewId, "media_attached");
+  }
+
+  it.each([true, false])(
+    "requires original terms before automated dispatch (photo required=%s)",
+    async (requireMedia) => {
+      const t = await setup({ requireMedia });
+      const review = await t.buyer(3, true, false);
+      await t.drain();
+      await attachPhoto(t, review.reviewId);
+      await t.drain();
+      expect(await t.issuance(review.reviewId)).toEqual([]);
+      expect(t.coupons.issued).toEqual([]);
+      expect(t.couponMails(review.email)).toEqual([]);
+      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "none", disclosed: false });
+
+      const manual = await t.incentives.issueForReview(t.tenantId, review.reviewId);
+      expect(manual).toMatchObject({ issued: true, alreadyIssued: false });
+      expect(t.coupons.issued).toHaveLength(1);
+      expect(t.couponMails(review.email)).toEqual([]);
+      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "coupon", disclosed: true });
+    },
+  );
+
+  it("keeps a manual award made after attachment out of the automatic sender", async () => {
+    const t = await setup({ requireMedia: true });
+    const review = await t.buyer(1);
+    await t.drain();
+    await attachPhoto(t, review.reviewId);
+    expect(await t.incentives.issueForReview(t.tenantId, review.reviewId)).toMatchObject({
+      issued: true,
+      alreadyIssued: false,
+    });
+    expect(await t.automation.processDueJobs("manual")).toBe(1);
+    const { rows } = await db.pool.query(
+      "select status,output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+      [t.tenantId, "incentive:" + review.reviewId + ":media_attached"],
+    );
+    expect(rows).toEqual([
+      { status: "completed", result: { issued: false, reason: "media_award_not_needed" } },
+    ]);
+    expect(t.coupons.issued).toHaveLength(1);
+    expect(t.couponMails(review.email)).toHaveLength(0);
+  });
+
+  it("resumes the admitted photo workflow with the same code after a provider timeout", async () => {
+    const attempted: string[] = [];
+    const t = await setup({
+      requireMedia: true,
+      couponProvider: {
+        name: "fixture",
+        async createSingleUseCoupon(input) {
+          attempted.push(input.code);
+          if (attempted.length === 1) throw new Error("timeout");
+          return { externalDiscountId: "discount" };
+        },
+      },
+    });
+    const review = await t.buyer(5);
+    await t.drain();
+    await attachPhoto(t, review.reviewId);
+    expect(await t.automation.processDueJobs("first", 1)).toBe(1);
+    expect((await t.issuance(review.reviewId))[0]).toMatchObject({
+      state: "pending",
+      emailed_at: null,
+    });
+    expect(t.couponMails(review.email)).toHaveLength(0);
+    expect(await t.automation.processDueJobs("retry")).toBe(1);
+    expect(attempted).toEqual([expect.any(String), attempted[0]]);
+    expect((await t.issuance(review.reviewId))[0]).toMatchObject({
+      state: "issued",
+      coupon_code: attempted[0],
+      emailed_at: expect.any(Date),
+    });
+    expect(t.couponMails(review.email)).toHaveLength(1);
+  });
+
+  it("(b) require_media waits for the first photo, then issues and emails", async () => {
+    const t = await setup({ requireMedia: true });
+    const review = await t.buyer(2);
+    await t.drain();
+    expect(await t.issuance(review.reviewId)).toEqual([]);
+    expect(t.couponMails(review.email)).toHaveLength(0);
+
+    await attachPhoto(t, review.reviewId);
     await t.drain();
     expect((await t.issuance(review.reviewId))[0]).toMatchObject({
       state: "issued",
@@ -477,6 +563,115 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     expect(coupon[0]!.text).toContain(coupons.issued[0]!.code);
   });
 
+  it.each([true, false])(
+    "ignores a newly enabled program when a link carried no terms and the submission had no offer (media=%s)",
+    async (requireMedia) => {
+      const { app, capture, coupons, tenantId } = await emailedBuyer("legacy-none-" + requireMedia);
+      const token = app.requests.mintLinkForOrder(tenantId, "ord-e2e")!;
+      await app.incentives.upsertProgram(tenantId, { ...PROGRAM, enabled: false }, lead);
+      const review = await app.collection.submitByToken(token, {
+        productId: "prod-e2e",
+        rating: 5,
+        body: "A sturdy everyday mug.",
+      });
+      expect(review).toMatchObject({ created: true, incentiveStatus: "unavailable" });
+      await app.incentives.upsertProgram(
+        tenantId,
+        { ...PROGRAM, enabled: true, requireMedia },
+        lead,
+      );
+      await app.incentiveAutomation.processDueJobs("submit");
+      await app.collection.uploadMediaByToken(token, review.reviewId, minimalPng());
+      await app.incentiveAutomation.processDueJobs("photo");
+      expect(coupons.issued).toHaveLength(0);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(0);
+      expect(await app.incentives.issueForReview(tenantId, review.reviewId)).toEqual({
+        issued: false,
+        reason: "offer_changed",
+      });
+    },
+  );
+
+  it.each([10, 25])(
+    "pins the submission-time offer for a link without terms when the photo worker sees %i percent",
+    async (rewardValue) => {
+      const { app, capture, coupons, tenantId } = await emailedBuyer("legacy-photo-" + rewardValue);
+      const token = app.requests.mintLinkForOrder(tenantId, "ord-e2e")!;
+      expect(
+        JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString()),
+      ).not.toHaveProperty("offer");
+      const review = await app.collection.submitByToken(token, {
+        productId: "prod-e2e",
+        rating: 1,
+        body: "Arrived cracked.",
+      });
+      expect(review).toMatchObject({ created: true, incentiveStatus: "offered" });
+      await app.incentiveAutomation.processDueJobs("submit");
+      expect(coupons.issued).toHaveLength(0);
+      await app.collection.uploadMediaByToken(token, review.reviewId, minimalPng());
+      await app.incentives.upsertProgram(
+        tenantId,
+        { ...PROGRAM, requireMedia: true, rewardValue },
+        lead,
+      );
+      await app.incentiveAutomation.processDueJobs("photo");
+      await app.incentiveAutomation.processDueJobs("replay");
+      const matches = rewardValue === PROGRAM.rewardValue;
+      expect(coupons.issued.map((item) => item.rewardValue)).toEqual(matches ? [10] : []);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(
+        matches ? 1 : 0,
+      );
+      const manual = await app.incentives.issueForReview(tenantId, review.reviewId);
+      expect(manual).toMatchObject(
+        matches
+          ? { issued: true, alreadyIssued: true }
+          : { issued: false, reason: "offer_changed" },
+      );
+    },
+  );
+
+  it.each([true, false])(
+    "rechecks the original offer on a later attachment and replay (changed=%s)",
+    async (changed) => {
+      const { app, tenantId, token, capture, coupons } = await emailedBuyer("e2e-later-" + changed);
+      const { reviewId } = await app.collection.submitByToken(
+        token,
+        {
+          productId: "prod-e2e",
+          rating: 1,
+          body: "The glaze cracked.",
+        },
+        randomUUID(),
+      );
+      await app.incentiveAutomation.processDueJobs("submit");
+      expect(coupons.issued).toHaveLength(0);
+      clock.advance(DAY);
+      if (changed)
+        await app.incentives.upsertProgram(
+          tenantId,
+          { ...PROGRAM, requireMedia: true, rewardValue: 25 },
+          lead,
+        );
+      const [item] = (await app.collection.loadFormByToken(token, true)).items;
+      if (!item?.mediaBinding) throw new Error("Missing later media option");
+      const attach = () =>
+        app.collection.uploadMediaByToken(
+          token,
+          { productId: item.productId, binding: item.mediaBinding! },
+          minimalPng(),
+        );
+      const first = await attach();
+      expect(first.reviewId).toBe(reviewId);
+      await app.incentiveAutomation.processDueJobs("first");
+      expect((await attach()).mediaId).toBe(first.mediaId);
+      await app.incentiveAutomation.processDueJobs("replay");
+      expect(coupons.issued).toHaveLength(changed ? 0 : 1);
+      expect(capture.payloads.filter((p) => p.subject.includes("coupon"))).toHaveLength(
+        changed ? 0 : 1,
+      );
+    },
+  );
+
   it("auto_publish_clean publishes first, then takes the photo, issues and emails", async () => {
     const { app, capture, coupons, tenantId, token } = await emailedBuyer("e2e-auto", {
       autoPublishClean: true,
@@ -493,6 +688,14 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
         ])
       ).rows[0]!.state;
     expect(await state()).toBe("published");
+    // The offer is already public even though this coupon still requires an attachment.
+    const page = await createPublicReads(db.pool).productPage(tenantId, "prod-e2e", {});
+    expect(page.reviews[0]).toMatchObject({
+      id: reviewId,
+      incentiveDisclosed: true,
+      incentiveDisclosure: "Incentivized review",
+    });
+    expect(coupons.issued).toHaveLength(0);
     await app.requests.processDueJobs("w");
     await app.incentiveAutomation.processDueJobs("w");
     expect(coupons.issued).toHaveLength(0);
@@ -614,10 +817,22 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       shopKey: "no-mail.myshopify.com",
     });
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
-    await app.incentives.upsertProgram(tenantId, PROGRAM, lead);
+    const program = await app.incentives.upsertProgram(tenantId, PROGRAM, lead);
+    await app.requests.recordOrderCreated(tenantId, {
+      orderId: "ord-no-mail",
+      customerId: "cust-no-mail",
+      email: null,
+      displayName: "Buyer",
+      hasMarketingConsent: false,
+      isTestOrder: false,
+      items: [
+        { lineItemId: "li-no-mail", productId: "prod-no-mail", title: "Mug", imageUrl: null },
+      ],
+    });
     const { reviewId } = await app.core.submitReview(
       tenantId,
       reviewInput({
+        incentive: { kind: "coupon", disclosed: true, offerRef: invitationOffer(program).ref },
         subject: { kind: "product", productId: "prod-no-mail" },
         content: { body: "It is a mug and it holds tea.", rating: 3 },
         author: { customerId: "cust-no-mail", displayName: "Buyer" },

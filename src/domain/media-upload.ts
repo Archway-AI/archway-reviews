@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { endOfEntropyData } from "./jpeg-marker.ts";
 
 /** Max 10 MB per image and 5 images per review (§5.6). */
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -74,33 +75,6 @@ function isWebp(bytes: Uint8Array): boolean {
     bytes[10] === 0x42 &&
     bytes[11] === 0x50
   );
-}
-
-/**
- * Returns the offset of the first marker that terminates the entropy-coded segment starting at
- * `start`, skipping byte-stuffed `FF 00` and in-scan restart markers `FF D0..D7`, or -1 when the
- * data runs out before any terminating marker.
- */
-function endOfEntropyData(bytes: Uint8Array, start: number): number {
-  let pos = start;
-  while (pos + 1 < bytes.length) {
-    if (bytes[pos] !== 0xff) {
-      pos++;
-      continue;
-    }
-    const next = bytes[pos + 1]!;
-    if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
-      pos += 2;
-      continue;
-    }
-    // A run of 0xFF fill bytes precedes the marker byte; the marker loop skips them.
-    if (next === 0xff) {
-      pos++;
-      continue;
-    }
-    return pos;
-  }
-  return -1;
 }
 
 function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {

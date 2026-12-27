@@ -7,8 +7,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@archwayai/ui";
+import { FollowUpPanel } from "./FollowUpPanel.tsx";
+import { FitPanel } from "./FitPanel.tsx";
 import { useRef, useState } from "react";
-import { type MetaWriteOutcome, useAction, useStudio } from "../../runtime.tsx";
+import type { AdminIncentiveIssueResult } from "../../../client.ts";
+import {
+  canMutate,
+  type MetaWriteOutcome,
+  useAction,
+  useStudio,
+  useTenant,
+} from "../../runtime.tsx";
 import { Mono, RatingStars, SectionCard, useStoreTime } from "../../ui.tsx";
 import {
   AffiliationForm,
@@ -31,6 +40,9 @@ import { productLabel, visibleTitle } from "./product.ts";
 
 const COUPON_REFUSALS = {
   program_disabled: "Incentive coupons are turned off. Turn them on under Collect first.",
+  order_inactive: "Check that the order is active and still belongs to this reviewer.",
+  offer_changed:
+    "The current reward doesn’t match the invitation. Check the original offer before issuing a reward.",
   media_required: "This program only rewards reviews with a photo or video.",
   erased: "The reviewer's data was erased, so no coupon can be issued.",
   loyalty_connector_missing:
@@ -41,7 +53,7 @@ const COUPON_REFUSALS = {
   checks_not_passed:
     "This review did not pass the automatic checks. The coupon can be issued once it is published.",
   order_already_rewarded:
-    "Another review of this order has its one thank-you reward, or is about to get it. This review was written under the same offer, so it is labeled as incentivized too.",
+    "Another review already has this order’s reward or reservation. This review keeps its incentive disclosure.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";
@@ -102,12 +114,14 @@ const sameTarget = (a: DecisionTarget, b: DecisionTarget): boolean =>
 export function ReviewDrawer(props: {
   readonly item: DecidedItem | null;
   readonly hold?: DrawerHold | null;
+  readonly listUnavailable?: boolean;
   readonly metadataHold?: MetadataHold | null;
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
   readonly onMetaWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
   /** Focus the reply box when the drawer opens, for the feed's Reply button. */
   readonly startInReply?: boolean;
+  readonly reloadList: () => void;
   readonly onClose: () => void;
 }) {
   const {
@@ -131,10 +145,12 @@ export function ReviewDrawer(props: {
             key={item.id}
             item={item}
             hold={hold}
+            listUnavailable={props.listUnavailable === true}
             metadataHold={metadataHold}
             listFetchGen={listFetchGen}
             onMetaWriteStart={onMetaWriteStart}
             onMetaWriteEnd={onMetaWriteEnd}
+            reloadList={props.reloadList}
             startInReply={startInReply}
             onClose={onClose}
           />
@@ -150,7 +166,9 @@ export function ReviewDrawer(props: {
 
 export function DrawerBody(props: {
   readonly item: DecidedItem;
+  readonly reloadList: () => void;
   readonly hold?: DrawerHold | null;
+  readonly listUnavailable?: boolean;
   readonly metadataHold?: MetadataHold | null;
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
@@ -169,6 +187,7 @@ export function DrawerBody(props: {
     onClose,
   } = props;
   const { client } = useStudio();
+  const tenant = useTenant();
   const formatTime = useStoreTime();
   const [decision, setDecision] = useState<DecisionSession | null>(null);
   const sessionRef = useRef(0);
@@ -179,7 +198,7 @@ export function DrawerBody(props: {
     setDecision(null);
   };
   const [pendingSessions, setPendingSessions] = useState<ReadonlySet<number>>(new Set());
-  const [coupon, setCoupon] = useState<string | null>(null);
+  const [coupon, setCoupon] = useState<AdminIncentiveIssueResult | null>(null);
 
   const decide = useAction(
     async (payload: unknown, session: number) => {
@@ -239,12 +258,7 @@ export function DrawerBody(props: {
   };
   const nested = decision?.kind === "revert" ? null : (decision?.kind ?? null);
   const issue = useAction(() => client.issueIncentive(item.id), {
-    onSuccess: (result) =>
-      setCoupon(
-        result.issued
-          ? `${result.issuance.couponCode ?? "Coupon issued"}${result.alreadyIssued ? " (issued earlier)" : ""}`
-          : COUPON_REFUSALS[result.reason],
-      ),
+    onSuccess: (result) => setCoupon(result),
   });
 
   return (
@@ -332,10 +346,45 @@ export function DrawerBody(props: {
         ) : null}
       </SectionCard>
 
+      {item.productId && typeof client.getFitEvidence === "function" && (
+        <FitPanel
+          key={JSON.stringify([
+            tenant.state,
+            tenant.state === "verified" ? tenant.tenantId : null,
+            item.productId,
+          ])}
+          client={client}
+          productId={item.productId}
+          openReviewId={item.id}
+          disabled={drawerHold !== null || props.listUnavailable === true}
+          onClaim={
+            canMutate(tenant) &&
+            typeof client.getReviewFollowUp === "function" &&
+            typeof client.saveReviewFollowUp === "function"
+              ? props.reloadList
+              : undefined
+          }
+        />
+      )}
+      {typeof client.getReviewFollowUp === "function" && (
+        <FollowUpPanel
+          key={"follow-up:" + item.id}
+          reviewId={item.id}
+          reloadList={props.reloadList}
+          disabled={drawerHold !== null}
+        />
+      )}
       <AuditTimeline reviewId={item.id} />
-      <ReplyComposer item={item} autoFocus={startInReply} />
+      <ReplyComposer
+        key={"reply:" + item.id}
+        item={item}
+        sourceUnavailable={drawerHold !== null || props.listUnavailable === true}
+        autoFocus={startInReply}
+      />
       {/* The translate endpoint answers 404 for a review that is not published. */}
-      {item.state === "published" ? <TranslateReview key={item.id} item={item} /> : null}
+      {item.state === "published" ? (
+        <TranslateReview key={"translation:" + item.id} item={item} />
+      ) : null}
       <AffiliationForm
         item={item}
         hold={
@@ -378,8 +427,19 @@ export function DrawerBody(props: {
           {issue.pending ? "Issuing…" : "Issue incentive coupon"}
         </Button>
         {coupon ? (
-          <p data-coupon-result="" className="text-sm">
-            <Mono>{coupon}</Mono>
+          <p data-coupon-result="" role="status" className="text-sm">
+            {coupon.issued ? (
+              <>
+                {coupon.issuance.couponCode ? (
+                  <Mono>{coupon.issuance.couponCode}</Mono>
+                ) : (
+                  "Reward issued"
+                )}
+                {coupon.alreadyIssued ? " (issued earlier)" : ""}
+              </>
+            ) : (
+              COUPON_REFUSALS[coupon.reason]
+            )}
           </p>
         ) : null}
       </SectionCard>

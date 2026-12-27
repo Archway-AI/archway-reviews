@@ -14,6 +14,8 @@ import {
   type AttributionOrderLine,
   type ReviewAttributionOrderInput,
 } from "../domain/attribution.ts";
+import { parseCanonicalTimestamp } from "../domain/canonical-migration.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { isRecord } from "../domain/policy.ts";
 import { removeAttributedOrders } from "../store/attribution.ts";
 import type { Db } from "../store/db.ts";
@@ -62,13 +64,24 @@ export function extractCheckoutExperiments(order: Record<string, unknown>): Reco
   return out;
 }
 
-export function parseCents(raw: unknown): number {
-  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
-  if (typeof raw === "string") {
-    const num = Number.parseFloat(raw);
-    if (Number.isFinite(num)) return Math.max(0, Math.round(num * 100));
-  }
-  return 0;
+function checkoutTotal(body: Record<string, unknown>, currencyCode: string): number | null {
+  const explicit = body.total_price_cents;
+  if (explicit == null) return decimalToMinorUnits(body.total_price, currencyCode);
+  const units =
+    typeof explicit === "string" && /^\d{1,16}$/.test(explicit) ? Number(explicit) : explicit;
+  return typeof units === "number" && Number.isSafeInteger(units) && units >= 0 ? units : null;
+}
+
+function hostId(value: unknown): string | null {
+  if (typeof value === "string" && isSafeKey(value)) return value;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? String(value)
+    : null;
+}
+
+function lineQuantity(value: unknown): number | null {
+  if (value === undefined) return 1;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
 export function parseOrderLineItems(order: Record<string, unknown>): OrderLineItemMeta[] {
@@ -76,21 +89,28 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
   const items: OrderLineItemMeta[] = [];
   for (const raw of order.line_items) {
     if (!isRecord(raw)) continue;
-    const productId =
-      raw.product_id !== undefined && raw.product_id !== null ? String(raw.product_id) : "";
-    const lineItemId = raw.id !== undefined && raw.id !== null ? String(raw.id) : productId;
+    const productId = hostId(raw.product_id);
     if (!productId) continue;
+    const lineItemId = hostId(raw.id);
+    const variantId = hostId(raw.variant_id);
     items.push({
-      lineItemId,
+      ...(variantId ? { variantId } : {}),
+      lineItemId: lineItemId ?? productId,
+      quantity: lineItemId ? lineQuantity(raw.quantity) : null,
       productId,
       title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",
       imageUrl: typeof raw.image_url === "string" ? raw.image_url : null,
     });
   }
-  return items;
+  // Keep displayable products, but never infer shipment coverage from a filtered order.
+  return items.length === order.line_items.length
+    ? items
+    : items.map((item) => ({ ...item, quantity: null }));
 }
 
 export interface ParsedOrderCreatedInput {
+  readonly incompleteShipment?: true;
+  readonly cancelled?: true;
   readonly orderId: string;
   readonly customerId: string | null;
   readonly email: string | null;
@@ -136,15 +156,18 @@ export function extractOrderCreatedInput(
         : null;
   const displayName = typeof customer?.first_name === "string" ? customer.first_name.trim() : null;
 
+  const items = parseOrderLineItems(body);
   return {
     orderId,
+    ...(body.line_items !== undefined && !items.length ? { incompleteShipment: true } : {}),
+    ...(isCancelledOrderPayload(body) ? { cancelled: true } : {}),
     customerId,
     email,
     displayName,
     hasMarketingConsent: body.buyer_accepts_marketing === true,
     ...extractSmsContact(customer),
     isTestOrder: body.test === true,
-    items: parseOrderLineItems(body),
+    items,
   };
 }
 
@@ -161,8 +184,19 @@ export function extractCheckoutAttribution(
   body: Record<string, unknown>,
   orderId: string,
 ): ParsedCheckoutAttribution | null {
+  if (
+    body.test === true ||
+    body.cancelled_at != null ||
+    body.cancel_reason != null ||
+    body.financial_status === "voided" ||
+    typeof body.currency !== "string" ||
+    !/^[A-Z]{3}$/.test(body.currency)
+  )
+    return null;
   const checkoutExperiments = extractCheckoutExperiments(body);
   if (Object.keys(checkoutExperiments).length === 0) return null;
+  const totalCents = checkoutTotal(body, body.currency);
+  if (totalCents === null) return null;
   const checkoutToken =
     typeof body.checkout_token === "string" && body.checkout_token.length > 0
       ? body.checkout_token
@@ -176,8 +210,8 @@ export function extractCheckoutAttribution(
     orderId,
     cartToken: primaryToken,
     ...(alternateCartTokens ? { alternateCartTokens } : {}),
-    totalCents: parseCents(body.total_price_cents ?? body.total_price),
-    currencyCode: orderCurrencyCode(body),
+    totalCents,
+    currencyCode: body.currency,
     checkoutExperiments,
   };
 }
@@ -344,13 +378,30 @@ export function extractReviewAttributionInput(
   };
 }
 
-export function isFulfilledOrderPayload(body: Record<string, unknown>): boolean {
-  return (
-    body.id !== undefined &&
-    body.id !== null &&
-    (body.fulfillment_status === "fulfilled" ||
-      (Array.isArray(body.fulfillments) && body.fulfillments.length > 0))
-  );
+/** Record changed lines and withdrawals even when the order cannot yet trigger a request. */
+export function extractOrderFulfillment(
+  body: Record<string, unknown>,
+  normalizeCustomerId?: (id: string) => string,
+) {
+  const orderId = hostId(body.id);
+  if (!orderId) return null;
+  const cancelled = isCancelledOrderPayload(body);
+  const fulfilled = body.fulfillment_status === "fulfilled";
+  const customer = isRecord(body.customer) ? body.customer : null;
+  const emailConsentProvided = body.buyer_accepts_marketing !== undefined;
+  const smsConsentProvided = customer?.sms_marketing_consent !== undefined;
+  const hasSnapshot =
+    body.line_items !== undefined ||
+    ((body.buyer_accepts_marketing === false || smsConsentProvided) &&
+      (body.fulfillment_status !== undefined || isOrderPayload(body)));
+  if (!cancelled && !fulfilled && !hasSnapshot) return null;
+  const snapshot = hasSnapshot
+    ? {
+        ...extractOrderCreatedInput(body, normalizeCustomerId),
+        fulfillmentSnapshot: { emailConsentProvided, smsConsentProvided },
+      }
+    : null;
+  return { orderId, cancelled, fulfilled, snapshot };
 }
 
 export function isCancelledOrderPayload(body: Record<string, unknown>): boolean {
@@ -361,13 +412,49 @@ export function isCancelledOrderPayload(body: Record<string, unknown>): boolean 
   );
 }
 
-export function extractDeliveredOrderId(
+/**
+ * An authenticated cancellation can precede order creation. Only remember a
+ * sparse notification with a usable order key and explicit cancellation time.
+ * Direct Shopify webhooks still need a previously recorded order.
+ */
+export function canRememberCancellation(body: Record<string, unknown>): boolean {
+  if (isOrderPayload(body)) return true;
+  const id = body.id;
+  const hasKey =
+    typeof id === "string"
+      ? isSafeKey(id)
+      : typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+  return (
+    hasKey &&
+    typeof body.cancelled_at === "string" &&
+    parseCanonicalTimestamp(body.cancelled_at) !== null
+  );
+}
+
+export function extractDeliveredShipment(
   topic: "fulfillments/update" | "fulfillment_events/create",
   body: Record<string, unknown>,
-): string | null {
+): { orderId: string; quantities: ReadonlyMap<string, number> } | null {
   if (topic === "fulfillments/update" && body.shipment_status !== "delivered") return null;
   if (topic === "fulfillment_events/create" && body.status !== "delivered") return null;
-  if (body.order_id === undefined || body.order_id === null) return null;
-  const orderId = String(body.order_id).trim();
-  return orderId.length > 0 ? orderId : null;
+  if (body.fulfillment_status !== undefined && body.fulfillment_status !== "fulfilled") return null;
+  if (body.cancelled_at != null || body.cancel_reason != null || body.financial_status === "voided")
+    return null;
+  if (body.status !== undefined && body.status !== "success" && body.status !== "delivered")
+    return null;
+  if (body.shipment_status !== undefined && body.shipment_status !== "delivered") return null;
+  const orderId = hostId(body.order_id);
+  if (!orderId) return null;
+
+  const quantities = new Map<string, number>();
+  if (body.line_items === undefined) return { orderId, quantities };
+  if (!Array.isArray(body.line_items) || body.line_items.length === 0) return null;
+  for (const line of body.line_items) {
+    if (!isRecord(line)) return null;
+    const key = hostId(line.id);
+    const quantity = lineQuantity(line.quantity);
+    if (!key || quantity === null || quantities.has(key)) return null;
+    quantities.set(key, quantity);
+  }
+  return { orderId, quantities };
 }

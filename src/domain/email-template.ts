@@ -14,7 +14,14 @@ import {
   type Locale,
   type TextDirection,
 } from "./locales.ts";
-import type { RequestStep } from "./request.ts";
+import { REQUEST_STEPS, type RequestStep } from "./request.ts";
+
+/** Preview selection never schedules a reminder or changes the saved delivery policy. */
+export function previewEmailStep(value: unknown, issues: string[]): RequestStep {
+  const step = REQUEST_STEPS.find((candidate) => candidate === (value ?? "first"));
+  if (!step) issues.push(`step must be one of ${REQUEST_STEPS.join(", ")}`);
+  return step ?? "first";
+}
 
 export type EmailAccentColor = `#${string}`;
 
@@ -289,6 +296,11 @@ export interface EmailItem {
 
 /** The token-free hosted form page that previews and test sends link to. Submissions are off. */
 export const PREVIEW_COLLECT_PATH = "/v1/collect/preview";
+
+/** The anonymous example page cannot look up a store default. Carry the rendered language. */
+export function previewCollectPath(locale: Locale = DEFAULT_LOCALE): string {
+  return `${PREVIEW_COLLECT_PATH}?lang=${locale}`;
+}
 
 /** The order shown in previews and test sends. No real order, token or customer is involved. */
 export const SAMPLE_EMAIL_ITEMS: readonly EmailItem[] = [

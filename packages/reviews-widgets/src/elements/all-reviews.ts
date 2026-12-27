@@ -3,10 +3,11 @@
 // holds the small helpers the other list widgets share (scope, page loading, card actions, the
 // rating head).
 
+import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
-import { CARD_CSS, moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
-import { h, plural, stars } from "./dom.ts";
+import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
+import { h, langDir, plural, reviewCount, starLabel, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -33,14 +34,8 @@ export const ALL_REVIEWS_TAG = "archway-all-reviews";
 /** `scope` attribute, else product when `product-id` is set, else all. */
 export function resolveScope(el: Element): Scope {
   const scope = el.getAttribute("scope");
-  const hasProduct = Boolean(el.getAttribute("product-id"));
-  const want: Scope =
-    scope === "product" || scope === "store" || scope === "all"
-      ? scope
-      : hasProduct
-        ? "product"
-        : "all";
-  return want === "product" && !hasProduct ? "all" : want;
+  if (scope === "store" || scope === "all") return scope;
+  return el.getAttribute("product-id") ? "product" : "all";
 }
 
 /** One page of a product list or a scoped (store / all) list. */
@@ -80,31 +75,25 @@ export function cardActions(
   reviews: () => readonly Review[],
   config: DisplayConfig,
   shape: StarShape,
-  wire: { vote?: boolean; report?: boolean } = {},
+  wire: { locale?: string | null; vote?: boolean; report?: boolean } = {},
 ): CardActions {
   return {
     openMedia: (review, mediaIndex) => {
       const items = mediaItems(reviews());
       const id = review.media[mediaIndex]?.id;
       const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-      openLightbox(items, Math.max(0, at), { showVerified: config.showVerifiedBadge, shape });
+      openLightbox(items, Math.max(0, at), {
+        showVerified: config.showVerifiedBadge,
+        shape,
+        locale: wire.locale ?? null,
+      });
     },
     ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
     ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
   };
 }
 
-export const SUMMARY_CSS = `
-.ar-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:1.25rem 2.5rem;align-items:center;padding:1.25rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-sum{display:flex;align-items:center;gap:.75rem}
-.ar-avg{font-size:2.5rem;font-weight:700;line-height:1}
-.ar-sum-meta{display:grid;gap:.15rem}
-.ar-hist{display:grid;gap:.35rem;margin:0;padding:0;list-style:none}
-.ar-hrow{display:grid;grid-template-columns:4.5rem minmax(0,1fr) 2.5rem;gap:.6rem;align-items:center;font-size:.85rem}
-.ar-bar{height:8px;border-radius:99px;background:var(--_surface);overflow:hidden}
-.ar-bar>span{display:block;height:100%;background:var(--_star)}
-@media (max-width:600px){.ar-head{grid-template-columns:minmax(0,1fr);padding:1rem}}
-`;
+export { SUMMARY_CSS } from "./styles.ts";
 
 /** A bar track filled to `pct` percent. */
 export function bar(pct: number): HTMLSpanElement {
@@ -128,6 +117,8 @@ export function ratingHead(
   shape: StarShape,
   filter?: RatingFilter | false,
 ): HTMLElement {
+  const verified = t("verified_buyer", "");
+  const breakdown = t("rating_breakdown", "Rating breakdown");
   return h(
     "div",
     { class: "ar-head" },
@@ -143,13 +134,15 @@ export function ratingHead(
         "span",
         { class: "ar-sum-meta" },
         stars(summary.average, { size: 20, shape }),
-        h("span", { class: "ar-muted" }, `Based on ${plural(summary.count, "review", "reviews")}`),
+        h("span", { class: "ar-muted" }, reviewCount(summary.count, "Based on ")),
         summary.verifiedCount === undefined
           ? null
           : h(
               "span",
               { class: "ar-muted" },
-              plural(summary.verifiedCount, "verified buyer", "verified buyers"),
+              verified
+                ? `${verified} · ${summary.verifiedCount}`
+                : plural(summary.verifiedCount, "verified buyer", "verified buyers"),
             ),
       ),
     ),
@@ -161,11 +154,15 @@ export function ratingHead(
             class: "ar-hist",
             part: "histogram",
             ...(filter
-              ? { role: "group", "aria-label": "Filter by rating" }
-              : { "aria-label": "Rating breakdown" }),
+              ? {
+                  role: "group",
+                  "aria-label": `${t("filter_reviews", "Filter by rating")} · ${breakdown}`,
+                }
+              : { "aria-label": breakdown }),
           },
           STARS.map((n) => {
             const count = summary.histogram[String(n) as keyof Histogram];
+            const label = starLabel(n);
             return h(
               filter ? "button" : "li",
               filter
@@ -173,12 +170,12 @@ export function ratingHead(
                     type: "button",
                     class: "ar-hrow",
                     "aria-pressed": String(filter.rating === n),
-                    "aria-label": `${n} star reviews: ${count}`,
+                    "aria-label": `${label} · ${reviewCount(count)}`,
                     "data-k": `h${n}`,
                     onClick: () => filter.pick(n),
                   }
                 : { class: "ar-hrow" },
-              h("span", { class: "ar-num" }, `${n} ${n === 1 ? "star" : "stars"}`),
+              h("span", { class: "ar-num" }, label),
               bar(summary.count ? (count / summary.count) * 100 : 0),
               h("span", { class: "ar-num ar-muted" }, count),
             );
@@ -187,20 +184,35 @@ export function ratingHead(
   );
 }
 
-const CSS = `
-.ar-all{display:grid;gap:1rem}
-.ar-h{margin:0;font-size:1.5rem}
-.ar-filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}
-.ar-chip{min-height:36px;padding:.3rem .9rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg)}
-.ar-chip[aria-pressed=true]{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
-.ar-sort{min-height:36px;padding:.3rem .6rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:.75rem}
-.ar-list>.ar-empty,.ar-list>.ar-error{grid-column:1/-1}
-.ar-more{display:flex;justify-content:center}
-@media (max-width:600px){.ar-h{font-size:1.25rem}}
-`;
+export function reviewSort(className: string, onSort: (value: Sort) => void): HTMLSelectElement {
+  const select = h(
+    "select",
+    {
+      class: className,
+      part: "sort",
+      "aria-label": t("sort_reviews", "Sort reviews"),
+      onChange: () => onSort(select.value as Sort),
+    },
+    SORTS.map(({ value, label }) => h("option", { value }, t(`sort_${value}`, label))),
+  );
+  return select;
+}
+
+export function noMatches(clear: () => void): HTMLElement {
+  return h(
+    "div",
+    { class: "ar-empty" },
+    h("p", { role: "status" }, t("no_matches", "No reviews match these filters.")),
+    h(
+      "button",
+      { type: "button", class: "ar-btn", onClick: clear },
+      t("clear_filters", "Clear filters"),
+    ),
+  );
+}
 
 interface Shell {
+  readonly chip: HTMLButtonElement;
   readonly list: HTMLElement;
   readonly more: HTMLButtonElement;
   readonly status: HTMLElement;
@@ -208,7 +220,7 @@ interface Shell {
 
 export class ArchwayAllReviews extends ArchwayElement {
   static readonly observedAttributes = ["page-size", "heading", "scope", "product-id"];
-  protected readonly css = CARD_CSS + SUMMARY_CSS + CSS;
+  protected readonly css = CARD_CSS + SUMMARY_CSS + ALL_REVIEWS_CSS;
 
   #run = 0;
   #query: ReviewQuery = DEFAULT_QUERY;
@@ -272,6 +284,7 @@ export class ArchwayAllReviews extends ArchwayElement {
 
   #requery(next: ReviewQuery): void {
     this.#query = next;
+    this.#shell?.chip.setAttribute("aria-pressed", String(next.withMedia));
     void this.#load("query");
   }
 
@@ -287,11 +300,13 @@ export class ArchwayAllReviews extends ArchwayElement {
     const scope = resolveScope(this);
     const shape = starShape(this);
     const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
+      locale: this.widgetLocale,
       vote: true,
       report: true,
     });
     const cards = fresh.map((review) =>
       reviewCard(review, {
+        locale: this.widgetLocale,
         showVerified: this.#config.showVerifiedBadge,
         showMedia: this.#config.showPhotos,
         shape,
@@ -299,15 +314,20 @@ export class ArchwayAllReviews extends ArchwayElement {
         actions,
       }),
     );
-    shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
-    if (replace) {
-      shell.list.replaceChildren(
-        ...(cards.length
-          ? cards
-          : [h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))]),
-      );
-    } else {
+    if (!replace) {
+      shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
       shell.list.append(...cards);
+    } else if (cards.length) {
+      shell.list.replaceChildren(...cards);
+    } else {
+      shell.list.replaceChildren(
+        this.#query.withMedia
+          ? noMatches(() => {
+              this.#requery({ ...this.#query, withMedia: false });
+              shell.chip.focus();
+            })
+          : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet.")),
+      );
     }
     shell.more.hidden = this.#cursor === null;
     shell.more.disabled = false;
@@ -318,7 +338,9 @@ export class ArchwayAllReviews extends ArchwayElement {
 
   #build(summary: RatingSummary): void {
     const shape = starShape(this);
-    const heading = this.getAttribute("heading")?.trim() || "Customer reviews";
+    const locale = this.widgetLocale;
+    const heading =
+      this.getAttribute("heading")?.trim() || t("customer_reviews", "Customer reviews");
     const chip = h(
       "button",
       {
@@ -326,24 +348,11 @@ export class ArchwayAllReviews extends ArchwayElement {
         class: "ar-chip",
         part: "chip",
         "aria-pressed": "false",
-        onClick: () => {
-          const on = !this.#query.withMedia;
-          chip.setAttribute("aria-pressed", String(on));
-          this.#requery({ ...this.#query, withMedia: on });
-        },
+        onClick: () => this.#requery({ ...this.#query, withMedia: !this.#query.withMedia }),
       },
       t("with_media", "With photos & video"),
     );
-    const select = h(
-      "select",
-      {
-        class: "ar-sort",
-        part: "sort",
-        "aria-label": "Sort reviews",
-        onChange: () => this.#requery({ ...this.#query, sort: select.value as Sort }),
-      },
-      SORTS.map((s) => h("option", { value: s.value }, s.label)),
-    );
+    const select = reviewSort("ar-sort", (sort) => this.#requery({ ...this.#query, sort }));
     const list = h("div", { class: "ar-list", part: "list" });
     const more = moreButton(
       t("show_more", "Show more reviews"),
@@ -351,11 +360,11 @@ export class ArchwayAllReviews extends ArchwayElement {
       () => void this.#load("more"),
     );
     const status = h("p", { class: "ar-sr", role: "status" });
-    this.#shell = { list, more, status };
+    this.#shell = { chip, list, more, status };
     this.mount(
       h(
         "section",
-        { class: "ar-all", part: "all-reviews" },
+        { class: "ar-all", part: "all-reviews", ...(locale ? langDir(locale) : {}) },
         h("h2", { class: "ar-h" }, heading),
         ratingHead(summary, shape),
         h("div", { class: "ar-filters", part: "filters" }, chip, select),

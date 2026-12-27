@@ -1,3 +1,4 @@
+import { requestItems } from "../domain/request-preview.ts";
 /**
  * The `reviews.send_sms_request` workflow. `requests.ts` composes it: scheduling starts the first
  * text next to the first email, and everything is checked again at send time.
@@ -13,6 +14,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import { requestStepEnabled } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import {
   decideSmsEligibility,
@@ -33,8 +35,8 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   findRequestByOrderStep,
-  findReviewsByOrderAndProducts,
   hasExistingReviewForProducts,
+  hasOrderReviewForInvitation,
   readRequestOrder,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
@@ -49,6 +51,7 @@ import {
   upsertSmsSuppression,
 } from "../store/sms.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
+import { invitationPlanReader, type InvitationBilling } from "./invitation-dispatch.ts";
 import type { SmsProvider, SmsSendResult } from "./sms-providers.ts";
 
 export const WORKFLOW_SEND_SMS_REQUEST = "reviews.send_sms_request";
@@ -83,7 +86,11 @@ type Verdict =
 type Outcome =
   | { readonly action: "exit"; readonly reason: SmsExitReason }
   | { readonly action: "defer"; readonly resumeAt: string }
-  | { readonly action: "sent"; readonly providerMessageId: string | null };
+  | {
+      readonly action: "sent";
+      readonly providerMessageId: string | null;
+      readonly reminderPlanned: boolean;
+    };
 
 interface Sendable {
   readonly action: "send";
@@ -97,6 +104,7 @@ interface Sendable {
 }
 
 export interface SmsRequestWorkflowDeps {
+  readonly billing: InvitationBilling;
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
@@ -125,6 +133,20 @@ async function readPolicy(db: Pick<Db, "query">, tenantId: string): Promise<Requ
   return (
     (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY
   );
+}
+
+function quietHours(
+  at: Date,
+  settings: SmsRequestSettings,
+  phone: E164Phone,
+): Exclude<Verdict, { action: "send" }> | null {
+  const quiet = quietHoursDecisionAcross(at, settings, recipientTimeZones(phone));
+  if (!quiet.allowed) {
+    return quiet.resumeAt
+      ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
+      : { action: "exit", reason: "quiet_hours" };
+  }
+  return null;
 }
 
 export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsRequestWorkflow {
@@ -160,22 +182,19 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     orderId: string,
     step: SmsStep,
     now: Date,
+    claimed?: Sendable,
   ): Promise<Exclude<Verdict, { action: "send" }> | Sendable> {
     const lifecycle = await lockTenantLifecycle(db, tenantId);
     const order = await readRequestOrder(db, tenantId, orderId, "share");
     if (!order) return { action: "exit", reason: "no_order" };
     // Before the phone is decrypted or its lock taken: an ended shop's buyer is never read.
     if (lifecycle !== "active") return { action: "exit", reason: "uninstalled" };
-    const policy = await readPolicy(db, tenantId);
-    const settings = resolveSmsSettings(policy.sms);
     const phone = decryptPhone(order, tenantId);
     const hmac = phone ? phoneHmac(senderHmacSecret, tenantId, phone) : null;
     if (hmac) await lockSmsPhone(db, tenantId, hmac);
-    const excluded = new Set(policy.excludedProductIds);
-    const productIds = order.items
-      .filter((item) => !excluded.has(item.productId))
-      .slice(0, policy.maxProductsPerRequest)
-      .map((item) => item.productId);
+    const policy = await readPolicy(db, tenantId);
+    const settings = resolveSmsSettings(policy.sms);
+    const productIds = requestItems(policy, order.items).map((item) => item.productId);
     const firstRequest = await findRequestByOrderStep(db, tenantId, orderId, "first");
     const reviewed =
       (await hasExistingReviewForProducts(
@@ -184,13 +203,13 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         order.emailHmac,
         order.customerId,
         productIds,
-      )) || (await findReviewsByOrderAndProducts(db, tenantId, orderId, productIds)).size > 0;
+      )) || (await hasOrderReviewForInvitation(db, tenantId, orderId, productIds));
     const decision = decideSmsEligibility({
       step,
       tenantInstalled: lifecycle === "active",
       testOrder: order.isTestOrder,
       orderClosed: order.cancelledAt !== null || order.revokedAt !== null,
-      policyEnabled: policy.enabled,
+      policyEnabled: requestStepEnabled(policy, step),
       smsEnabled: settings.enabled,
       providerMatches: deps.bypassProviderCheck || settings.provider === provider.name,
       hasPhone: phone !== null,
@@ -218,11 +237,19 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     if (provider.name === "twilio" && !senderBound(tenantId, settings.senderNumber)) {
       return { action: "exit", reason: "sender_not_bound" };
     }
-    const quiet = quietHoursDecisionAcross(now, settings, recipientTimeZones(phone));
-    if (!quiet.allowed) {
-      return quiet.resumeAt
-        ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
-        : { action: "exit", reason: "quiet_hours" };
+    if (claimed) {
+      if (
+        hmac !== claimed.hmac ||
+        order.emailHmac !== claimed.orderEmailHmac ||
+        order.customerId !== claimed.orderCustomerId ||
+        firstRequest.id !== claimed.firstRequestId
+      ) {
+        return { action: "exit", reason: "interrupted" };
+      }
+      // The final quiet-hours check follows the claim row lock.
+    } else {
+      const blocked = quietHours(clock.now(), settings, phone);
+      if (blocked) return blocked;
     }
     return {
       action: "send",
@@ -243,10 +270,20 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     return verdict.action === "send" ? { action: "send" } : verdict;
   }
 
+  // Synchronous throws and early rejections both leave the durable claim in place.
+  async function startDelivery(input: Parameters<SmsProvider["send"]>[0]): Promise<SmsSendResult> {
+    try {
+      return await provider.send(input);
+    } catch {
+      return { ok: false, reason: "failed", retryable: true };
+    }
+  }
+
   /** Claims the idempotency row before the provider call, so a crashed attempt never resends. */
   async function dispatch(tenantId: string, orderId: string, step: SmsStep): Promise<Outcome> {
     const now = clock.now();
     const key = smsIdempotencyKey(orderId, step);
+    const readPlan = await invitationPlanReader(deps.billing, tenantId);
     const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
       const checked = await assess(db, tenantId, orderId, step, now);
       if (checked.action !== "send") return checked;
@@ -260,64 +297,102 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       if (!fresh) {
         const prior = await readSmsSend(db, tenantId, key);
         return prior?.state === "sent"
-          ? { action: "sent" as const, providerMessageId: prior.providerMessageId }
+          ? {
+              action: "sent" as const,
+              providerMessageId: prior.providerMessageId,
+              reminderPlanned: false,
+            }
           : { action: "exit" as const, reason: "interrupted" as const };
       }
-      const { rows } = await db.query<{ publicKey: string }>(
-        `select public_key as "publicKey" from tenant where id = $1`,
-        [tenantId],
-      );
-      return { ...checked, publicKey: rows[0]?.publicKey ?? null };
+      return checked;
     });
     if (claimed.action !== "send") return claimed;
 
-    const token = mintCollectionLinkToken(
-      keyring,
-      {
-        tenantId,
-        requestId: claimed.firstRequestId,
-        orderId,
-        boundIdentity: {
-          customerId: claimed.orderCustomerId,
-          emailHmac: claimed.orderEmailHmac,
+    // Commit the unique attempt before any external side effect. Reacquire consent
+    // locks through provider invocation, then release them before awaiting the network.
+    const started = await withTenantTransaction(pool, tenantId, async (db) => {
+      const current = await assess(db, tenantId, orderId, step, clock.now(), claimed);
+      const { rows } = await db.query<{ publicKey: string }>(
+        `select t.public_key as "publicKey" from tenant t
+         join sms_send_idempotency s on s.tenant_id=t.id
+         where t.id=$1 and s.idempotency_key=$2 and s.phone_hmac=$3 and s.state='dispatching'
+           and s.created_at=$4
+         for update of s`,
+        [tenantId, key, claimed.hmac, now],
+      );
+      const publicKey = rows[0]?.publicKey;
+      if (!publicKey) return { action: "exit", reason: "interrupted" } as const;
+      const plan = current.action === "send" ? await readPlan(db) : undefined;
+      const at = clock.now();
+      const blocked =
+        current.action !== "send"
+          ? current
+          : plan && !plan.active
+            ? { action: "exit" as const, reason: "paused" as const }
+            : quietHours(at, current.settings, current.phone);
+      if (blocked?.action === "defer") {
+        // Only this fresh, locked claim is known never to have reached the provider.
+        // A replay finding an earlier dispatching row exits before entering this transaction.
+        await db.query(
+          `delete from sms_send_idempotency
+           where tenant_id=$1 and idempotency_key=$2 and phone_hmac=$3
+             and created_at=$4 and state='dispatching'`,
+          [tenantId, key, claimed.hmac, now],
+        );
+        return blocked;
+      }
+      if (blocked || current.action !== "send") {
+        await finishSmsSend(db, {
+          tenantId,
+          idempotencyKey: key,
+          state: "failed",
+          providerMessageId: null,
+          at,
+        });
+        return blocked ?? ({ action: "exit", reason: "interrupted" } as const);
+      }
+      const token = mintCollectionLinkToken(
+        keyring,
+        {
+          tenantId,
+          requestId: current.firstRequestId,
+          orderId,
+          boundIdentity: {
+            customerId: current.orderCustomerId,
+            emailHmac: current.orderEmailHmac,
+          },
         },
-      },
-      Math.floor(now.getTime() / 1000),
-    );
-    const body = renderSmsRequestText({
-      template: claimed.settings.messageTemplate,
-      storeName: claimed.policy.senderName ?? "Store Reviews",
-      link: `${appBaseUrl}/v1/collect/${token}`,
-    });
-    let result: SmsSendResult;
-    try {
-      result = await provider.send({
+        Math.floor(at.getTime() / 1000),
+      );
+      const body = renderSmsRequestText({
+        template: current.settings.messageTemplate,
+        storeName: current.policy.senderName ?? "Store Reviews",
+        link: `${appBaseUrl}/v1/collect/${token}`,
+      });
+      const delivery = startDelivery({
         tenantId,
         idempotencyKey: key,
-        to: claimed.phone,
-        from: claimed.settings.senderNumber,
+        to: current.phone,
+        from: current.settings.senderNumber,
         body,
-        ...(provider.name === "twilio" && claimed.publicKey
+        ...(provider.name === "twilio" && publicKey
           ? {
-              statusCallbackUrl: `${appBaseUrl}/v1/webhooks/sms/twilio?t=${encodeURIComponent(claimed.publicKey)}`,
+              statusCallbackUrl: `${appBaseUrl}/v1/webhooks/sms/twilio?t=${encodeURIComponent(publicKey)}`,
             }
           : {}),
       });
-    } catch {
-      result = { ok: false, reason: "failed", retryable: true };
-    }
+      return {
+        action: "started",
+        delivery,
+        reminderPlanned: step === "first" && requestStepEnabled(current.policy, "reminder"),
+      } as const;
+    });
+    if (started.action !== "started") return started;
+    const result = await started.delivery;
 
     await withTenantTransaction(pool, tenantId, async (db) => {
       const active = (await lockTenantLifecycle(db, tenantId)) === "active";
       const at = clock.now();
-      // Updates the row claimed above and never inserts, so it cannot bring back a redacted send.
-      await finishSmsSend(db, {
-        tenantId,
-        idempotencyKey: key,
-        state: result.ok ? "sent" : "failed",
-        providerMessageId: result.ok ? result.providerMessageId : null,
-        at,
-      });
       if (active && !result.ok && result.reason !== "failed") {
         await upsertSmsSuppression(db, {
           tenantId,
@@ -327,8 +402,21 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           at,
         });
       }
+      // Updates the row claimed above and never inserts, so it cannot bring back a redacted send.
+      await finishSmsSend(db, {
+        tenantId,
+        idempotencyKey: key,
+        state: result.ok ? "sent" : "failed",
+        providerMessageId: result.ok ? result.providerMessageId : null,
+        at,
+      });
     });
-    if (result.ok) return { action: "sent", providerMessageId: result.providerMessageId };
+    if (result.ok)
+      return {
+        action: "sent",
+        providerMessageId: result.providerMessageId,
+        reminderPlanned: started.reminderPlanned,
+      };
     if (result.reason !== "failed") return { action: "exit", reason: result.reason };
     return {
       action: "exit",
@@ -365,20 +453,39 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         break;
       }
 
+      const planned =
+        step === "first" && outcome.action === "sent" && outcome.reminderPlanned === true;
       const reminderAt = await ctx.step("finish", () =>
         withTenantTransaction(pool, tenantId, async (db) => {
           const active = (await lockTenantLifecycle(db, tenantId)) === "active";
-          const policy = await readPolicy(db, tenantId);
-          if (active && outcome.action === "sent" && step === "first" && policy.reminders >= 1) {
-            return new Date(
-              clock.now().getTime() + policy.reminderDelayDays * DAY_MS,
-            ).toISOString();
+          // New settings may cancel a reminder, never add one to an accepted
+          // send. Older dispatch receipts have no evidence of a planned reminder.
+          if (active && planned) {
+            const policy = await readPolicy(db, tenantId);
+            if (requestStepEnabled(policy, "reminder") && resolveSmsSettings(policy.sms).enabled) {
+              return new Date(
+                clock.now().getTime() + policy.reminderDelayDays * DAY_MS,
+              ).toISOString();
+            }
           }
           await clearOrderPhone(db, tenantId, orderId);
           return null;
         }),
       );
-      if (reminderAt) {
+      // A cached finish can predate the dispatch permission check. Preserve an
+      // outstanding child, but never create one from the saved date alone.
+      if (reminderAt && !planned) {
+        await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockTenantLifecycle(db, tenantId);
+          const child = await db.query(
+            `select 1 from workflow_runs
+             where workspace_id = $1 and workflow_name = $2 and idempotency_key = $3
+               and status in ('queued','running','sleeping','waiting_signal')`,
+            [tenantId, WORKFLOW_SEND_SMS_REQUEST, smsIdempotencyKey(orderId, "reminder")],
+          );
+          if (child.rows.length === 0) await clearOrderPhone(db, tenantId, orderId);
+        });
+      } else if (reminderAt) {
         await runner.start({
           workspaceId: tenantId,
           workflowName: WORKFLOW_SEND_SMS_REQUEST,
@@ -387,7 +494,9 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           runAt: new Date(reminderAt),
         });
       }
-      return outcome;
+      return outcome.action === "sent"
+        ? { action: outcome.action, providerMessageId: outcome.providerMessageId }
+        : outcome;
     },
   );
 

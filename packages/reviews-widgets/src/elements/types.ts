@@ -14,7 +14,7 @@ export const SORTS: readonly { readonly value: Sort; readonly label: string }[] 
   { value: "most_helpful", label: "Most helpful" },
   { value: "highest_rating", label: "Highest rating" },
   { value: "lowest_rating", label: "Lowest rating" },
-  { value: "with_media", label: "With photos & video" },
+  { value: "with_media", label: "Photos & videos first" },
 ];
 export const DEFAULT_SORT: Sort = "most_recent";
 
@@ -33,7 +33,10 @@ export interface ReviewQuery {
   readonly withMedia: boolean;
   readonly verifiedOnly: boolean;
   readonly search: string;
+  readonly variantId?: string;
+  /** The first answer stays on the original API and filter-change contract. */
   readonly attribute: AttributeFilter | null;
+  readonly attributes?: readonly AttributeFilter[];
   /** A W2-B topic slug from the product's topic chips. */
   readonly topic: string | null;
 }
@@ -44,7 +47,9 @@ export const DEFAULT_QUERY: ReviewQuery = {
   withMedia: false,
   verifiedOnly: false,
   search: "",
+  variantId: "",
   attribute: null,
+  attributes: [],
   topic: null,
 };
 
@@ -231,6 +236,8 @@ export interface ReviewSubmission {
 }
 
 export interface QuestionSubmission {
+  /** A new UUID per question. Reuse it for a retry of the same submission. */
+  readonly submissionId?: string;
   readonly body: string;
   /** Blank means "not given": the client leaves it out of the request. */
   readonly authorDisplayName: string;

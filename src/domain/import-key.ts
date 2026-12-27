@@ -1,74 +1,59 @@
 import { normalizeLanguageTag } from "./locales.ts";
+import { importColumns } from "./csv-headings.ts";
 import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import type { Keyring } from "./keyring.ts";
-import { cleanProductName } from "./product-name.ts";
+import {
+  csvColumn,
+  normalizeJudgemeRecord,
+  normalizeOkendoRecord,
+  normalizePowerReviewsRecord,
+  normalizeTrustpilotRecord,
+  normalizeYotpoRecord,
+  toNormalizedRow,
+  type ImportSource,
+  type NormalizedImportRow,
+} from "./csv-vendors.ts";
 
-export const IMPORT_SOURCES = [
-  "import_judgeme",
-  "import_okendo",
-  "import_trustpilot",
-  "import_powerreviews",
-  "import_yotpo",
-  "import_loox",
-  "import_junip",
-  "import_klaviyo",
-  "import_reviewsio",
-  "shop_app",
-] as const;
-export type ImportSource = (typeof IMPORT_SOURCES)[number];
-
-export interface NormalizedImportRow {
-  readonly source: ImportSource;
-  readonly sourceId: string | null;
-  readonly subjectKind: "product" | "store";
-  readonly productId: string | null;
-  readonly productHandle: string | null;
-  readonly sku: string | null;
-  /** The product's name, from exports that carry one. */
-  readonly productName?: string | null;
-  readonly title: string | null;
-  readonly body: string;
-  readonly rating: number;
-  readonly submittedAt: Date;
-  readonly authorName: string | null;
-  readonly authorEmail: string | null;
-  readonly sourceStatus: "published" | "hidden" | "pending" | "archived" | "rejected";
-  readonly replyBody: string | null;
-  readonly replyDate: Date | null;
-  readonly replyIsPublic: boolean;
-  readonly imageUrls: readonly string[];
-  /** Kept as import claim ONLY — never displayed until host order re-verification (§7.2). */
-  readonly vendorVerifiedClaim: boolean;
-  /** The host's order id, in the form `customers/redact` names it, so the review can be erased by order. */
-  readonly orderId?: string | null;
-  /** ISO 639-1 language from the export, when it has one. The importer detects it otherwise. */
-  readonly language?: string | null;
-}
+export * from "./csv-vendors.ts";
 
 /** Export columns that carry a review's language or locale, checked in this order. */
 const LANGUAGE_COLUMNS = ["language", "review_language", "locale", "lang", "language_code"];
 
-/** Adds the record's language column, normalized, to a row. Any vendor export may carry one. */
+function declaredLanguage(value: string): string | null {
+  const language = normalizeLanguageTag(value);
+  if (!language || /^[a-z]{2}(?:[-_](?:[a-z]{2}|[0-9]{3}))?$/i.test(value)) return language;
+  // A valid primary code alone cannot establish the syntax of a compound tag.
+  try {
+    Intl.getCanonicalLocales(value.replaceAll("_", "-"));
+    return language;
+  } catch {
+    return null;
+  }
+}
+
+/** Import keeps the first valid tag. Reconciliation also checks the other declarations. */
+export function importLanguage(record: Readonly<Record<string, string>>) {
+  let language: string | null = null;
+  let unresolvedLanguage = false;
+  for (const column of LANGUAGE_COLUMNS) {
+    const value = record[column]?.trim();
+    if (!value) continue;
+    const normalized = declaredLanguage(value);
+    if (!normalized || (language && language !== normalized)) unresolvedLanguage = true;
+    language ??= normalized;
+  }
+  return { language, unresolvedLanguage };
+}
+
 export function withRecordLanguage(
   row: NormalizedImportRow | null,
   record: Readonly<Record<string, string>>,
 ): NormalizedImportRow | null {
   if (!row || row.language) return row;
-  for (const column of LANGUAGE_COLUMNS) {
-    const language = normalizeLanguageTag(record[column]);
-    if (language) return { ...row, language };
-  }
-  return row;
-}
-
-/**
- * Okendo writes a Shopify product ID as `shopify-<digits>`. The shop asks for a product with the
- * digits alone, so that one form is stored without its prefix.
- */
-export function okendoProductId(productId: string): string {
-  return productId.replace(/^shopify-(?=\d{1,20}$)/, "");
+  const { language } = importLanguage(record);
+  return language ? { ...row, language } : row;
 }
 
 /**
@@ -158,11 +143,6 @@ const MAX_CSV_FIELD_CHARS = 128 * 1024;
 const MAX_CSV_ROW_BYTES = 1_048_576;
 const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 
-/** `Review Status` and `review_status` name the same column. */
-export function csvColumn(header: string): string {
-  return header.trim().toLowerCase().replaceAll(" ", "_");
-}
-
 /**
  * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
  * and a UTF-8 BOM. Yields one record per data row, keyed by trimmed, lower-cased header, so
@@ -170,13 +150,14 @@ export function csvColumn(header: string): string {
  */
 export function* csvRecords(
   csvText: string,
-  options: { readonly maxTotalBytes?: number } = {},
+  options: { readonly maxTotalBytes?: number; readonly source?: ImportSource } = {},
 ): Generator<Record<string, string>> {
   const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_CSV_TOTAL_BYTES;
   if (Buffer.byteLength(csvText, "utf8") > maxTotalBytes) {
     throw new ReviewError("invalid_content", { reason: "csv_total_too_large" });
   }
-  let headers: string[] | null = null;
+  let headers: readonly string[] | null = null;
+  let strictRows = false;
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
@@ -200,8 +181,11 @@ export function* csvRecords(
       if (cells.length > MAX_CSV_COLUMNS) {
         throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
       }
-      headers = cells.map(csvColumn);
+      ({ columns: headers, strictRows } = importColumns(cells.map(csvColumn), options.source));
       return;
+    }
+    if (strictRows && cells.length !== headers.length) {
+      throw new ReviewError("invalid_content", { reason: "csv_column_count" });
     }
     const rec: Record<string, string> = {};
     for (let c = 0; c < headers.length; c++) {
@@ -224,6 +208,10 @@ export function* csvRecords(
           countRowBytes(1);
           i++;
         } else {
+          const next = csvText[i + 1];
+          if (options.source && next && next !== "," && next !== "\r" && next !== "\n") {
+            throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+          }
           inQuotes = false;
         }
       } else {
@@ -233,6 +221,9 @@ export function* csvRecords(
         throw new ReviewError("invalid_content", { reason: "csv_field_too_large" });
       }
     } else if (ch === '"') {
+      if (options.source && field.length > 0) {
+        throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+      }
       inQuotes = true;
     } else if (ch === ",") {
       if (row.length >= MAX_CSV_COLUMNS) {
@@ -250,6 +241,9 @@ export function* csvRecords(
       }
     }
   }
+  if (options.source && inQuotes) {
+    throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+  }
   yield* flush();
 }
 
@@ -258,306 +252,34 @@ export function parseCsv(csvText: string): Record<string, string>[] {
   return [...csvRecords(csvText)];
 }
 
-function parseDateSafe(raw: string | undefined): Date {
-  if (!raw) return new Date(0);
-  const parsed = new Date(raw.replace(" UTC", "Z"));
-  return Number.isNaN(parsed.getTime()) ? new Date(0) : parsed;
+function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
+  return row !== null;
 }
-
-function parseUrls(raw: string | undefined): string[] {
-  if (!raw) return [];
-  return raw
-    .split(/[\s,;]+/)
-    .map((u) => u.trim())
-    .filter((u) => u.length > 0);
-}
-
-/** The first of these columns with a value; undefined when the export has none of them. */
-export function columnValue(
-  record: Readonly<Record<string, string | undefined>>,
-  ...columns: readonly string[]
-): string | undefined {
-  const present = columns.filter((column) => Object.hasOwn(record, column));
-  return present.length === 0 ? undefined : (present.map((c) => record[c]).find(Boolean) ?? "");
-}
-
-/** The status of a row. If an export has two status columns, the one that holds it back counts. */
-export function statusValue(
-  record: Readonly<Record<string, string | undefined>>,
-  ...columns: readonly string[]
-): string | undefined {
-  const heldBack = columns.find(
-    (column) => record[column] && normalizeStatus(record[column]) !== "published",
-  );
-  return heldBack ? record[heldBack] : columnValue(record, ...columns);
-}
-
-const HIDDEN_STATUSES = new Set(["hidden", "spam", "flagged", "unpublished", "deleted", "removed"]);
-
-/**
- * An export without a status column holds published reviews. An empty status or one we do not know
- * waits for moderation, because a published row goes live without it.
- */
-function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceStatus"] {
-  if (raw === undefined) return "published";
-  const s = raw.trim().toLowerCase();
-  if (["published", "featured", "ok", "approved", "active"].includes(s)) return "published";
-  if (s === "archived") return "archived";
-  if (s === "rejected" || s === "declined") return "rejected";
-  if (HIDDEN_STATUSES.has(s)) return "hidden";
-  return "pending";
-}
-
-function clampRating(raw: string | undefined): number {
-  const n = Number.parseInt(raw ?? "0", 10);
-  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : 0;
-}
-
-/** One CSV record, keyed by `csvColumn`, to a row; null drops the record. */
-export type CsvRecordNormalizer = (
-  record: Readonly<Record<string, string>>,
-) => NormalizedImportRow | null;
-
-export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
-  const body = r.body ?? "";
-  const rating = clampRating(r.rating);
-  if (!body || rating === 0) return null;
-  const productId = r.product_id || null;
-  const productHandle = r.product_handle || null;
-  const isStore = !productId && !productHandle;
-  return {
-    source: "import_judgeme",
-    sourceId: r.id || null,
-    subjectKind: isStore ? "store" : "product",
-    productId,
-    productHandle,
-    sku: null,
-    title: r.title || null,
-    body,
-    rating,
-    submittedAt: parseDateSafe(r.review_date || r.date),
-    authorName: r.reviewer_name || r.name || null,
-    authorEmail: r.reviewer_email || r.email || null,
-    sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
-    replyBody: r.reply || null,
-    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-    replyIsPublic: true,
-    imageUrls: parseUrls(r.picture_urls || r.images),
-    vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
-  };
-};
 
 export function parseJudgemeCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeJudgemeRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_judgeme" })]
+    .map((record) => withRecordLanguage(normalizeJudgemeRecord(record), record))
+    .filter(isRow);
 }
-
-export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
-  const body = r.body ?? "";
-  const rating = clampRating(r.rating);
-  if (!body || rating === 0) return null;
-  const handle = r.handle || null;
-  const productId = okendoProductId(r.productid || r.product_id || "") || null;
-  const sku = r.sku || null;
-  const isStore = handle?.toLowerCase() === "site_review" || (!handle && !productId && !sku);
-  return {
-    source: "import_okendo",
-    sourceId: r.reviewid || r.id || null,
-    subjectKind: isStore ? "store" : "product",
-    productId: isStore ? null : productId,
-    productHandle: isStore ? null : handle,
-    sku: isStore ? null : sku,
-    productName: isStore ? null : cleanProductName(r.productname || r.product_name),
-    title: r.title || null,
-    body,
-    rating,
-    submittedAt: parseDateSafe(r.datecreated || r.date_created),
-    authorName: r.name || null,
-    authorEmail: r.email || null,
-    sourceStatus: normalizeStatus(columnValue(r, "status")),
-    replyBody: r.reply || null,
-    replyDate:
-      r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
-    replyIsPublic: isPublicReply(columnValue(r, "replyispublic", "reply_is_public")),
-    imageUrls: parseUrls(r.imageurls || r.image_urls),
-    vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
-  };
-};
 
 export function parseOkendoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeOkendoRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_okendo" })]
+    .map((record) => withRecordLanguage(normalizeOkendoRecord(record), record))
+    .filter(isRow);
 }
-
-export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
-  const body = r.body || r.text || "";
-  const rating = clampRating(r.rating || r.stars);
-  if (!body || rating === 0) return null;
-  const sku = r.sku || null;
-  const productHandle = r.product_handle || r.handle || null;
-  const productId = r.product_id || null;
-  const isStore = !sku && !productHandle && !productId;
-  return {
-    source: "import_trustpilot",
-    sourceId: r.review_id || r.id || null,
-    subjectKind: isStore ? "store" : "product",
-    productId,
-    productHandle,
-    sku,
-    title: r.title || null,
-    body,
-    rating,
-    submittedAt: parseDateSafe(r.created_at || r.date),
-    authorName: r.consumer_name || r.name || null,
-    authorEmail: r.consumer_email || r.email || null,
-    sourceStatus: normalizeStatus(columnValue(r, "status")),
-    replyBody: r.reply || r.company_reply || null,
-    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-    replyIsPublic: true,
-    imageUrls: parseUrls(r.image_urls),
-    vendorVerifiedClaim: (r.is_verified ?? "").toLowerCase() === "true",
-  };
-};
 
 export function parseTrustpilotCsv(csvText: string): NormalizedImportRow[] {
   return parseCsv(csvText).map(normalizeTrustpilotRecord).filter(isRow);
 }
 
-function isTruthy(raw: string | undefined): boolean {
-  const s = (raw ?? "").trim().toLowerCase();
-  return ["true", "t", "yes", "y", "1", "verified"].includes(s);
-}
-
-/** Without such a column every reply was public. An unclear value keeps the reply off the site. */
-function isPublicReply(raw: string | undefined): boolean {
-  return raw === undefined || isTruthy(raw) || raw.trim().toLowerCase() === "public";
-}
-
-export interface VendorFields {
-  readonly sourceId: string;
-  readonly productId: string;
-  readonly productHandle: string;
-  readonly sku: string;
-  readonly rating: string;
-  readonly title: string;
-  readonly body: string;
-  readonly authorName: string;
-  readonly authorEmail: string;
-  readonly submittedAt: string;
-  readonly verified: string;
-  /** Undefined when the export has no status column. */
-  readonly status: string | undefined;
-  readonly replyBody: string;
-  readonly replyDate: string;
-  readonly mediaUrls: readonly string[];
-}
-
-/** Shared shaping for vendor rows. Low-star rows are kept: only unparseable rows are dropped. */
-export function toNormalizedRow(
-  source: ImportSource,
-  f: VendorFields,
-  isStoreReview: boolean,
-): NormalizedImportRow | null {
-  const rating = clampRating(f.rating);
-  if (!f.body || rating === 0) return null;
-  const isStore = isStoreReview || (!f.productId && !f.productHandle && !f.sku);
-  return {
-    source,
-    sourceId: f.sourceId || null,
-    subjectKind: isStore ? "store" : "product",
-    productId: isStore ? null : f.productId || null,
-    productHandle: isStore ? null : f.productHandle || null,
-    sku: isStore ? null : f.sku || null,
-    title: f.title || null,
-    body: f.body,
-    rating,
-    submittedAt: parseDateSafe(f.submittedAt),
-    authorName: f.authorName || null,
-    authorEmail: f.authorEmail || null,
-    sourceStatus: normalizeStatus(f.status),
-    replyBody: f.replyBody || null,
-    replyDate: f.replyDate ? parseDateSafe(f.replyDate) : null,
-    replyIsPublic: true,
-    imageUrls: f.mediaUrls,
-    vendorVerifiedClaim: isTruthy(f.verified),
-  };
-}
-
-function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
-  return row !== null;
-}
-
-/** PowerReviews CSV export (`review_id`, `page_id`, `headline`, `comments`, `nickname`, ...). */
-export const normalizePowerReviewsRecord: CsvRecordNormalizer = (r) =>
-  toNormalizedRow(
-    "import_powerreviews",
-    {
-      sourceId: r.review_id || r.pr_review_id || "",
-      productId: r.page_id || r.merchant_product_id || r.product_id || "",
-      productHandle: r.product_handle || "",
-      sku: r.sku || r.upc || "",
-      rating: r.rating ?? "",
-      title: r.headline || r.title || "",
-      body: r.comments || r.body || "",
-      authorName: r.nickname || r.author_name || "",
-      authorEmail: r.email || "",
-      submittedAt: r.created_date || r.created_at || "",
-      verified: r.is_verified_buyer || r.verified_buyer || "",
-      status: columnValue(r, "status"),
-      replyBody: r.merchant_response || "",
-      replyDate: r.merchant_response_date || "",
-      mediaUrls: parseUrls(r.media_urls),
-    },
-    false,
-  );
-
 export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
   return parseCsv(csvText).map(normalizePowerReviewsRecord).filter(isRow);
 }
 
-/** Yotpo marks site (store) reviews with this product ID in its exports. */
-const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
-
-/**
- * Yotpo CSV export. Yotpo documents headers such as `Review Score` and `Reviewer Display Name`;
- * older exports have `review_score` and `display_name`.
- */
-export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
-  const productId = r.product_id || "";
-  const published = columnValue(r, "published");
-  const reviewStatus = statusValue(r, "review_status", "status");
-  const statusDecides =
-    !published || (!!reviewStatus && normalizeStatus(reviewStatus) !== "published");
-  const status = statusDecides
-    ? (reviewStatus ?? published)
-    : isTruthy(published)
-      ? "published"
-      : "hidden";
-  const row = toNormalizedRow(
-    "import_yotpo",
-    {
-      sourceId: r.review_id || "",
-      productId,
-      productHandle: r.product_handle || "",
-      sku: r.product_sku || r.sku || "",
-      rating: r.review_score || r.rating || "",
-      title: r.review_title || r.title || "",
-      body: r.review_content || r.body || "",
-      authorName: r.reviewer_display_name || r.display_name || r.author_name || "",
-      authorEmail: r.reviewer_email || r.email || "",
-      submittedAt: r.review_creation_date || r.date || r.created_at || "",
-      verified: r.verified_buyer || String(/^verified[ _]buyer$/i.test(r.reviewer_type ?? "")),
-      status,
-      replyBody: r.comment_content || "",
-      replyDate: r.comment_date || r.comment_created_at || "",
-      mediaUrls: parseUrls(r.published_image_url || r.published_image_urls),
-    },
-    productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
-      /^site[ _]review$/i.test(r.review_type ?? ""),
-  );
-  return row && { ...row, replyIsPublic: isPublicReply(columnValue(r, "comment_public")) };
-};
-
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeYotpoRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_yotpo" })]
+    .map((record) => withRecordLanguage(normalizeYotpoRecord(record), record))
+    .filter(isRow);
 }
 
 interface XmlElement {

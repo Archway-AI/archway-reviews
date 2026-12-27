@@ -330,7 +330,10 @@ describe("catalog view", () => {
     expect(feeds).toContain("Google Seller Ratings");
     expect(feeds).toContain("Not yet eligible");
     expect(feeds).toContain("Send queued deliveries");
-    expect(feeds).toContain("Ingest Shop reviews");
+    expect(feeds).toContain("View Shop batches");
+    expect(feeds).not.toContain("Ingest Shop reviews");
+    expect(feeds).toContain("Review product sync");
+    expect(feeds).not.toContain("Confirm product sync");
     expect(resolveStudioLocation("/catalog", "?tab=syndication").tab).toBe("syndication");
   });
 
@@ -343,7 +346,7 @@ describe("catalog view", () => {
     expect(html).toContain("Paste CSV or XML instead");
     expect(html).not.toContain("<textarea");
     expect(html).toContain(
-      "Star ratings and dates stay as they are in the file. Reviews that were not live in the other app wait for your decision.",
+      "Check ratings, dates and publication status in the source file before importing.",
     );
   });
 

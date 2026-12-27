@@ -22,8 +22,11 @@ import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { receiveEmailOptOut } from "../../src/service/email-opt-out.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
+import { checkFulfillmentConsent } from "../support/fulfillment-consent.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 import { createHostAdminStub, custodyHolding, heldToken } from "../support/host-probe.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { webhookLedgers } from "../support/webhook-ledgers.ts";
 
 const SHOPIFY_SECRET = "shpss_test_webhook_secret_32bytes";
@@ -217,7 +220,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     await requests.handleFulfillmentDelivered(tenantId, "ord-excluded");
 
-    await requests.recordOrderCreated(tenantId, {
+    const testOrder = {
       orderId: "ord-test",
       customerId: "cust-7",
       email: "tester@example.com",
@@ -225,7 +228,10 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       hasMarketingConsent: true,
       isTestOrder: true,
       items: [{ lineItemId: "li-7", productId: "prod-1", title: "Book", imageUrl: null }],
-    });
+    };
+    await requests.recordOrderCreated(tenantId, testOrder);
+    // A replay with the test flag omitted is normalized to false by both adapters.
+    await requests.recordOrderCreated(tenantId, { ...testOrder, isTestOrder: false });
     await requests.handleFulfillmentDelivered(tenantId, "ord-test");
 
     // buyer3 opened the first email; a one-click unsubscribe still stops the reminder.
@@ -249,6 +255,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(finalHealth.byExitReason.order_cancelled).toBe(1);
     expect(finalHealth.byExitReason.product_excluded).toBe(1);
     expect(finalHealth.byExitReason.test_order).toBe(1);
+    expect(capture.sent.some((mail) => mail.toEmail === testOrder.email)).toBe(false);
     expect(finalHealth.byExitReason.suppressed).toBeGreaterThanOrEqual(1);
   });
 
@@ -340,6 +347,21 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       report.variants.find((v) => v.variantKey === "rating_plus_trust_grid")?.revenueCents,
     ).toBe(5900);
 
+    const daily = async (id: string) =>
+      (
+        await w.pool.query(
+          "select sessions, orders, revenue_cents from checkout_cro_daily_rollup where tenant_id=$1 and experiment_id='exp_checkout_reviews_banner_v1'",
+          [id],
+        )
+      ).rows;
+    await cro.refreshDailyRollups(tenantId);
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 1, revenue_cents: "5900" }]);
+    w.clock.advance(25 * DAY);
+
+    await requests.handleOrderCancelled(tenantId, "9001");
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
+    await cro.refreshDailyRollups(tenantId, { fullBackfill: true });
+    expect(await daily(tenantId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
     // 2. Seed a review for customer 501, then send signed customers/redact -> erases review & scrubs order email!
     const { reviewId } = await w.core.submitReview(tenantId, {
       subject: { kind: "product", productId: "777" },
@@ -364,6 +386,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     expect(redactResp.status).toBe(200);
     expect(redactResp.outcome).toBe("processed");
+    expect(await daily(tenantId)).toEqual([]);
 
     const revState = await w.pool.query<{ state: string }>(
       "select state from review where id = $1",
@@ -397,6 +420,12 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       clock: w.clock,
       ...webhookLedgers(w),
     });
+    await w.pool.query(
+      `insert into checkout_cro_exposure
+         (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
+       values ($1, 'exp_checkout_reviews_banner_v1', 'cm_cart_1', 'control', 'before_express_checkout', 'USD', 4500, $2)`,
+      [commerceTenant.id, w.clock.now()],
+    );
     const cmOrder = signedWebhook({
       secret: commerceSecret,
       topic: "orders/create",
@@ -432,6 +461,24 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(cmDelivResp.status).toBe(200);
     const cmHealth = await requests.healthCard(commerceTenant.id);
     expect(cmHealth.byState.scheduled).toBe(1);
+    const cmId = commerceTenant.id;
+    await cro.refreshDailyRollups(cmId);
+    expect(await daily(cmId)).toEqual([{ sessions: 1, orders: 1, revenue_cents: "4500" }]);
+    await requests.handleOrderCancelled(cmId, "cm_ord_1");
+    await requests.handleOrderCancelled(cmId, "cm_ord_1");
+    expect(
+      await cro.recordOrderAttribution(cmId, {
+        cartToken: "cm_cart_1",
+        currencyCode: "USD",
+        totalCents: 4500,
+        orderId: "cm_ord_1",
+        checkoutExperiments: { exp_checkout_reviews_banner_v1: "control" },
+      }),
+    ).toEqual({ recorded: 0 });
+    expect(await daily(cmId)).toEqual([{ sessions: 1, orders: 0, revenue_cents: null }]);
+    expect(
+      (await cro.experimentLiftReport(cmId, "exp_checkout_reviews_banner_v1")).variants[0],
+    ).toMatchObject({ sessions: 1, orders: 0, completionRate: 0 });
   });
 });
 
@@ -472,12 +519,14 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     capture: CaptureMailProvider,
     pool: pg.Pool = w.pool,
     idempotencyStore?: SendIdempotencyStore,
+    smsProvider?: CaptureSmsProvider,
   ) {
     return createRequestService({
       pool,
       clock: w.clock,
       keyring: hardeningKeyring,
       ...(idempotencyStore ? { idempotencyStore } : {}),
+      ...(smsProvider ? { smsProvider } : {}),
       core: w.core,
       mailProvider: capture,
       senderHmacSecret: "sender-hmac-secret-32bytes-test!",
@@ -541,6 +590,539 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       ...webhookLedgers(w),
     });
   }
+
+  function orderDelivery(
+    host: "shopify" | "commerce",
+    shop: string,
+    requests: ReturnType<typeof createRequestService>,
+  ) {
+    const secret = host === "shopify" ? SHOPIFY_SECRET : "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, host === "shopify" ? {} : { commerceSecret: secret });
+    return async function deliver(topic: string, body: Record<string, unknown>) {
+      const event = signedWebhook({
+        secret,
+        topic,
+        shopDomain: shop,
+        webhookId: randomUUID(),
+        triggeredAt: w.clock.now(),
+        body,
+      });
+      expect((await bridge.receive({ rawBody: event.body, headers: event.headers })).status).toBe(
+        200,
+      );
+    };
+  }
+
+  it.each(["shopify", "commerce"] as const)(
+    "starts the %s fallback only for the locked revision of a full snapshot",
+    async (host) => {
+      const shop = host + "-interleaved.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(id);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100 };
+      const original = {
+        id: 601,
+        email: "buyer-601@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [mug],
+      };
+      const revised = { ...original, line_items: [mug, { id: 12, product_id: 200 }] };
+      await deliver("orders/create", original);
+      const interleaved = orderDelivery(host, shop, {
+        ...requests,
+        async handleOrderFulfilled(...args) {
+          await deliver("orders/fulfilled", { ...revised, fulfillment_status: "partial" });
+          await requests.handleOrderFulfilled(...args);
+        },
+      });
+      await interleaved("orders/fulfilled", { ...original, fulfillment_status: "fulfilled" });
+      const locked = await w.pool.query(
+        `select fulfilled_at, jsonb_array_length(items) as lines from review_request_order
+         where tenant_id=$1 and order_id='601'`,
+        [id],
+      );
+      expect(locked.rows).toEqual([{ fulfilled_at: null, lines: 2 }]);
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("held");
+      expect(capture.sent).toHaveLength(0);
+      await deliver("orders/fulfilled", { ...revised, fulfillment_status: "fulfilled" });
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("complete");
+      expect(capture.sent.map((m) => m.toEmail)).toEqual(["buyer-601@example.com"]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps a duplicate full %s legacy fulfillment idempotent without using it as delivery proof",
+    async (host) => {
+      const shop = host + "-legacy.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(id);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const order = {
+        id: 602,
+        email: "buyer-602@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [{ product_id: 100, title: "Mug" }],
+      };
+      const variants = {
+        ...order,
+        id: 603,
+        email: "buyer-603@example.com",
+        line_items: [200, 201].map((variant_id) => ({ product_id: 100, variant_id })),
+      };
+      for (const snapshot of [order, variants]) {
+        await deliver("orders/create", snapshot);
+        await deliver("fulfillments/update", {
+          order_id: snapshot.id,
+          shipment_status: "delivered",
+        });
+        for (let i = 0; i < 2; i++)
+          await deliver("orders/fulfilled", { ...snapshot, fulfillment_status: "fulfilled" });
+      }
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("early");
+      expect(capture.sent).toHaveLength(0);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("fallback");
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual([
+        "buyer-602@example.com",
+        "buyer-603@example.com",
+      ]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "waits for a complete %s shipment or order fulfillment across partial delivery retries",
+    async (host) => {
+      const shop = host + "-shipping.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const book = { id: 11, product_id: 100, quantity: 2 };
+      const mug = { id: 12, product_id: 200, quantity: 1 };
+      for (const id of [201, 202, 203]) {
+        await deliver("orders/create", {
+          id,
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: true,
+          line_items: id === 203 ? [book] : [book, mug],
+        });
+      }
+      const shipment = (order_id: number, line_items: unknown[]) =>
+        deliver("fulfillments/update", { order_id, shipment_status: "delivered", line_items });
+
+      for (let retry = 0; retry < 2; retry++) {
+        await shipment(201, [book]);
+        await shipment(201, [mug]);
+        await deliver("fulfillment_events/create", { order_id: 201, status: "delivered" });
+        await deliver("orders/fulfilled", {
+          id: 202,
+          fulfillment_status: "partial",
+          fulfillments: [{ line_items: [mug] }],
+        });
+        await deliver("orders/fulfilled", { id: 202, fulfillments: [{ line_items: [mug] }] });
+        await shipment(203, [{ ...book, quantity: 1 }]);
+        await deliver("fulfillments/update", {
+          order_id: 203,
+          shipment_status: "delivered",
+          fulfillment_status: "partial",
+          line_items: [book],
+        });
+        await shipment(203, [book, book]);
+        await shipment(203, []);
+        await shipment(203, [{ ...book, quantity: -1 }]);
+        await deliver("fulfillments/update", { order_id: 203, shipment_status: "delivered" });
+      }
+      const triggers = await w.pool.query(
+        `select order_id, delivered_at, fulfilled_at from review_request_order
+         where tenant_id=$1 order by order_id`,
+        [tenantId],
+      );
+      expect(triggers.rows).toEqual(
+        ["201", "202", "203"].map((order_id) => ({
+          order_id,
+          delivered_at: null,
+          fulfilled_at: null,
+        })),
+      );
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("partial");
+      expect(capture.sent).toHaveLength(0);
+
+      for (let retry = 0; retry < 2; retry++) {
+        await deliver("orders/fulfilled", { id: 201, fulfillment_status: "fulfilled" });
+        await shipment(202, [mug, book]);
+        await shipment(203, [book]);
+      }
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("complete");
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual([
+        "buyer-202@example.com",
+        "buyer-203@example.com",
+      ]);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("fallback");
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual([
+        "buyer-201@example.com",
+        "buyer-202@example.com",
+        "buyer-202@example.com",
+        "buyer-203@example.com",
+        "buyer-203@example.com",
+      ]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "holds uncertain %s deliveries until explicit full fulfillment",
+    async (host) => {
+      const shop = host + "-uncertain.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100, quantity: 1 };
+      const snapshot = (id: number, line_items: unknown[]) =>
+        deliver("orders/create", {
+          id,
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: true,
+          line_items,
+        });
+      const shipment = (order_id: number, fields: Record<string, unknown> = {}) =>
+        deliver("fulfillments/update", { order_id, shipment_status: "delivered", ...fields });
+
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "401",
+        email: "buyer-401@example.com",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "11", productId: "100", title: "Legacy mug", imageUrl: null }],
+      });
+      await shipment(401);
+      await shipment(401, { line_items: [mug] });
+      await snapshot(402, [mug, { id: 12, product_id: null, quantity: 2 }]);
+      await shipment(402, { line_items: [mug] });
+      await shipment(402);
+      await snapshot(403, [{ product_id: 100, quantity: 1 }]);
+      await shipment(403, { line_items: [{ id: 100, quantity: 1 }] });
+      await shipment(403);
+      await snapshot(404, [mug]);
+      await snapshot(404, [{ id: 12, product_id: null }]);
+      await shipment(404, { line_items: [mug] });
+      await snapshot(405, [mug]);
+      await shipment(405, { status: "cancelled" });
+      await snapshot(406, [mug]);
+      await shipment(406, { financial_status: "voided" });
+      await snapshot(407, [mug]);
+      await snapshot(407, []);
+      await shipment(407);
+      const ids = [401, 402, 403, 404, 405, 406, 407];
+      const held = await w.pool.query(
+        `select order_id from review_request_order where tenant_id=$1 and delivered_at is null
+           and fulfilled_at is null and jsonb_array_length(items) = 1 order by order_id`,
+        [tenantId],
+      );
+      expect(held.rows.map((row) => row.order_id)).toEqual(ids.map(String));
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("held");
+      expect(capture.sent).toHaveLength(0);
+      for (const id of ids)
+        await deliver("orders/fulfilled", { id, fulfillment_status: "fulfilled" });
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("fallback");
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual(
+        ids.map((id) => `buyer-${id}@example.com`),
+      );
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps changed lines and consent withdrawal in a partial %s fulfillment snapshot",
+    async (host) => {
+      const shop = host + "-partial-snapshot.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100 };
+      const book = { id: 12, product_id: 200 };
+      const original = {
+        id: 501,
+        email: "buyer-501@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [mug],
+      };
+      await deliver("orders/create", original);
+      const changed = { ...original, line_items: [mug, book], fulfillment_status: "partial" };
+      await deliver("orders/fulfilled", { ...changed, buyer_accepts_marketing: false });
+      await deliver("fulfillments/update", {
+        order_id: 501,
+        shipment_status: "delivered",
+        line_items: [mug],
+      });
+      const state = await w.pool.query(
+        `select has_marketing_consent, jsonb_array_length(items) as lines, delivered_at, fulfilled_at
+          from review_request_order where tenant_id=$1 and order_id='501'`,
+        [tenantId],
+      );
+      expect(state.rows).toEqual([
+        { has_marketing_consent: false, lines: 2, delivered_at: null, fulfilled_at: null },
+      ]);
+      await deliver("orders/fulfilled", { ...changed, fulfillment_status: "fulfilled" });
+
+      await deliver("orders/create", { ...original, id: 502, email: "buyer-502@example.com" });
+      await deliver("orders/fulfilled", {
+        id: 502,
+        buyer_accepts_marketing: false,
+        fulfillment_status: "partial",
+      });
+      await deliver("orders/create", { ...original, id: 503, email: "buyer-503@example.com" });
+      await deliver("orders/fulfilled", {
+        id: 503,
+        order_number: 503,
+        fulfillment_status: "partial",
+      });
+      for (const order_id of [502, 503]) {
+        await deliver("fulfillments/update", { order_id, shipment_status: "delivered" });
+      }
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("withdrawn");
+      expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["buyer-503@example.com"]);
+      expect((await requests.healthCard(tenantId)).byExitReason.no_consent).toBe(2);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "applies fulfillment consent independently for email and SMS on %s",
+    async (host) => {
+      const shop = host + "-fulfillment-consent.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      const mail = new CaptureMailProvider();
+      const sms = new CaptureSmsProvider();
+      const requests = hardeningRequests(mail, w.pool, undefined, sms);
+      await checkFulfillmentConsent(
+        w,
+        id,
+        requests,
+        mail,
+        sms,
+        orderDelivery(host, shop, requests),
+      );
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps %s requests and reminders independent of refund snapshots and ratings",
+    async (host) => {
+      const shop = host + "-financial.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const snapshot = (id: number, financial_status: string, rating: number) =>
+        deliver("orders/create", {
+          id,
+          financial_status,
+          rating,
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: id !== 304,
+          line_items: [{ id: 11, product_id: 100 }],
+        });
+
+      for (const [id, status] of [
+        [301, "paid"],
+        [302, "partially_refunded"],
+        [303, "refunded"],
+        [304, "refunded"],
+      ] as const) {
+        await snapshot(id, "paid", 5);
+        await deliver("fulfillments/update", { order_id: id, shipment_status: "delivered" });
+        await snapshot(id, status, 1);
+      }
+      for (const step of ["first", "reminder"]) {
+        w.clock.advance(7 * DAY);
+        await requests.processDueJobs(step);
+        expect(capture.sent).toHaveLength(step === "first" ? 3 : 6);
+        expect(
+          capture.sent
+            .slice(-3)
+            .map((m) => m.toEmail)
+            .toSorted(),
+        ).toEqual(["buyer-301@example.com", "buyer-302@example.com", "buyer-303@example.com"]);
+        await snapshot(303, "refunded", 5);
+        await deliver("fulfillments/update", { order_id: 303, shipment_status: "delivered" });
+      }
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("replay");
+      expect(capture.sent).toHaveLength(6);
+      const { rows } = await w.pool.query(
+        `select order_id, step, state, exit_reason from request where tenant_id=$1 order by order_id, step`,
+        [tenantId],
+      );
+      expect(rows).toEqual([
+        ...["301", "302", "303"].flatMap((order_id) =>
+          ["first", "reminder"].map((step) => ({
+            order_id,
+            step,
+            state: "sent",
+            exit_reason: null,
+          })),
+        ),
+        { order_id: "304", step: "first", state: "not_requested", exit_reason: "no_consent" },
+      ]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "honors cancellation in a %s order snapshot across late active snapshots and delivery retries",
+    async (host) => {
+      const shop = host + "-order-replay.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId, "subscribed_only", true);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const snapshot = (id: number, fields: Record<string, unknown> = {}) =>
+        deliver("orders/create", {
+          id,
+          customer: { id, phone: "+12025550143", sms_marketing_consent: { state: "subscribed" } },
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: true,
+          line_items: [{ id: 12, product_id: 48, title: "Book" }],
+          ...fields,
+        });
+      const trigger = (id: number) =>
+        deliver("fulfillments/update", { order_id: id, shipment_status: "delivered" });
+
+      const phoneStored = async () =>
+        (
+          await w.pool.query(
+            "select recipient_phone_enc is not null as present from review_request_order where tenant_id=$1 and order_id='101'",
+            [tenantId],
+          )
+        ).rows[0]?.present;
+      await snapshot(101);
+      expect(await phoneStored()).toBe(true);
+      await trigger(101);
+      expect(await phoneStored()).toBe(true);
+      expect((await requests.healthCard(tenantId)).byState.scheduled).toBe(1);
+      await snapshot(101, { cancelled_at: w.clock.now().toISOString() });
+      expect(await phoneStored()).toBe(false);
+      await snapshot(102, { financial_status: "voided" });
+      await snapshot(103, { cancel_reason: "customer" });
+      await snapshot(106);
+      await deliver("orders/fulfilled", {
+        id: 106,
+        fulfillment_status: "fulfilled",
+        financial_status: "voided",
+      });
+      await snapshot(109);
+      await deliver("orders/fulfilled", {
+        id: 109,
+        fulfillment_status: "partial",
+        fulfillments: [{ line_items: [{ id: 12 }] }],
+        financial_status: "voided",
+      });
+      for (const id of [101, 102, 103, 104, 106, 109]) {
+        await snapshot(id);
+        await trigger(id);
+        await trigger(id);
+      }
+      expect(await phoneStored()).toBe(false);
+      const other = await w.core.createTenant({ host, shopKey: host + "-other.myshopify.com" });
+      await enableRequests(other.id);
+      await seedDelivered(requests, other.id, "107", "other@example.com");
+      const cancelledFirst = {
+        id: 107,
+        line_items: [{ id: 5, product_id: 6 }],
+        cancel_reason: "customer",
+        email: "excluded@example.com",
+      };
+      await deliver("orders/cancelled", cancelledFirst);
+      await deliver("orders/cancelled", cancelledFirst);
+      await deliver("orders/cancelled", { id: 108, cancelled_at: w.clock.now().toISOString() });
+      // Direct Shopify must still require a recorded order, even for a full cancellation.
+      const marker = await w.pool.query(
+        `select cancelled_at is not null as cancelled,recipient_email_enc is null as private
+        from review_request_order where tenant_id=$1 and order_id='107'`,
+        [tenantId],
+      );
+      expect(marker.rows).toEqual(host === "commerce" ? [{ cancelled: true, private: true }] : []);
+      if (host === "commerce") {
+        await snapshot(107);
+        await trigger(107);
+        await snapshot(108);
+        await trigger(108);
+      }
+      const health = await requests.healthCard(tenantId);
+      const { rows } = await w.pool.query(
+        `select order_id from review_request_order where tenant_id=$1 and cancelled_at is not null
+           and recipient_phone_enc is null order by order_id`,
+        [tenantId],
+      );
+      expect(rows.map((row) => row.order_id)).toEqual([
+        "101",
+        "102",
+        "103",
+        "106",
+        ...(host === "commerce" ? ["107", "108"] : []),
+        "109",
+      ]);
+      if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
+        await snapshot(105);
+        await requests.handleOrderCancelled(tenantId, "105");
+        const counter = createQueryCounter(w.pool);
+        const measured = hardeningRequests(capture, counter.pool);
+        const samples = [];
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 101; i++) {
+          const start = performance.now();
+          await measured.handleOrderCancelled(tenantId, "105");
+          await measured.handleFulfillmentDelivered(tenantId, "105");
+          samples.push(performance.now() - start);
+        }
+        const used = process.cpuUsage(cpu);
+        const times = samples.toSorted((a, b) => a - b);
+        console.info(
+          JSON.stringify({
+            phase: "cancel-delivery-replay",
+            host,
+            pairs: times.length,
+            statements: counter.sqlCount(),
+            includingTransactions: counter.statements.length,
+            cpuUs: used.user + used.system,
+            peakRssKb: process.resourceUsage().maxRSS,
+            p50Ms: times[50],
+            p95Ms: times[95],
+            p99Ms: times[99],
+            samples,
+          }),
+        );
+        expect((await requests.healthCard(tenantId)).byState.scheduled).toBe(
+          health.byState.scheduled,
+        );
+      }
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("replay");
+      expect(capture.sent.map((mail) => mail.toEmail).toSorted()).toEqual([
+        "buyer-104@example.com",
+        "other@example.com",
+      ]);
+      expect(health.byState.scheduled).toBe(1);
+      expect(health.byExitReason.order_cancelled).toBe(1);
+    },
+  );
 
   it("[5.8] customers/redact recovers order emails before scrubbing: erases email-only reviews, tombstones, and revokes links", async () => {
     const shop = "redact-recover.myshopify.com";

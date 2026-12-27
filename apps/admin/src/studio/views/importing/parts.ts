@@ -123,18 +123,20 @@ export const pause = (ms: number, signal: AbortSignal | undefined) =>
     });
   });
 
-/**
- * Sends the parts one after another. A part that is already in counts as reviews that were here,
- * so running a file again after a failure goes on from where it stopped.
- */
+export type FileImportReport = ImportReport & {
+  /** Completed on an earlier run. No counts or warnings came back for these rows. */
+  readonly previouslyCompletedRows?: number;
+};
+
+/** Count every finished part toward progress, but only sum the reports we received. */
 export async function importParts(
   parts: readonly FilePart[],
   send: (part: FilePart) => Promise<ImportReport>,
   onDone: (rows: number) => void,
   signal?: AbortSignal,
-): Promise<ImportReport> {
+): Promise<FileImportReport> {
   let sum: ImportReport | null = null;
-  let here = 0;
+  let previouslyCompletedRows = 0;
   let done = 0;
   let known: unknown;
   for (const part of parts) {
@@ -150,7 +152,7 @@ export async function importParts(
         }
         if (!importedBefore(error)) throw error;
         known = error;
-        here += part.rows;
+        previouslyCompletedRows += part.rows;
       }
       break;
     }
@@ -159,12 +161,7 @@ export async function importParts(
     onDone(done);
   }
   if (!sum) throw known;
-  return here === 0
-    ? sum
-    : {
-        ...sum,
-        counts: { ...sum.counts, total: sum.counts.total + here, merged: sum.counts.merged + here },
-      };
+  return previouslyCompletedRows ? { ...sum, previouslyCompletedRows } : sum;
 }
 
 /** Whether `earlier` is the part before `later`, or a failed try at the same part. */

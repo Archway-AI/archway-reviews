@@ -2,7 +2,7 @@
 // FTC 16 CFR 465: the insider and incentive badges render on every card and no option hides them.
 // `showVerified` (the merchant's verified-badge toggle) is the only badge switch.
 
-import { REPORT_REASONS } from "./api.ts";
+import { withForms } from "./lazy-forms.ts";
 import { formatDate, h, icon, ICONS, langDir, languageName, safeUrl, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./types.ts";
@@ -14,6 +14,7 @@ export interface CardActions {
 }
 
 export interface CardOptions {
+  readonly locale?: string | null;
   readonly showVerified: boolean;
   readonly showMedia: boolean;
   readonly shape: StarShape;
@@ -24,64 +25,52 @@ export interface CardOptions {
   readonly actions?: CardActions;
 }
 
-export const CARD_CSS = `
-.ar-card{display:grid;gap:.55rem;padding:1.1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg);min-width:0}
-.ar-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .6rem}
-.ar-card-author{font-weight:600}
-.ar-card-date{margin-left:auto;font-size:.8rem;color:var(--_muted)}
-.ar-card-profile{font-size:.8rem;color:var(--_muted);margin:0}
-.ar-card-title{margin:0;font-size:1rem;font-weight:650}
-.ar-card-body{margin:0;white-space:pre-line;overflow-wrap:anywhere}
-.ar-card.ar-compact .ar-card-body{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.ar-card-product{font-size:.8rem;color:var(--_muted)}
-.ar-card-product a{color:inherit}
-.ar-thumbs{display:flex;flex-wrap:wrap;gap:.4rem}
-.ar-thumb{position:relative;width:72px;height:72px;padding:0;border:1px solid var(--_border);border-radius:calc(var(--_radius) - 4px);overflow:hidden;background:var(--_surface)}
-.ar-thumb img{width:100%;height:100%;object-fit:cover;display:block}
-.ar-thumb-play{position:absolute;inset:0;display:grid;place-items:center;color:#fff;background:rgba(0,0,0,.28)}
-.ar-reply{margin:0;padding:.6rem .8rem;border-left:3px solid var(--_accent);background:var(--_surface);border-radius:0 calc(var(--_radius) - 4px) calc(var(--_radius) - 4px) 0;font-size:.92rem}
-.ar-reply strong{display:block;font-size:.8rem}
-.ar-card-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font-size:.82rem;color:var(--_muted)}
-.ar-vote{display:inline-flex;align-items:center;gap:.3rem;min-height:32px;padding:.15rem .6rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg);color:var(--_muted)}
-.ar-vote[aria-pressed=true]{color:var(--_accent);border-color:var(--_accent)}
-.ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
-.ar-link{border:0;background:none;padding:.25rem;color:var(--_muted);text-decoration:underline;font-size:.8rem}
-.ar-report{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;width:100%}
-.ar-badge-incentive{white-space:normal}
-.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:0 .4rem;font-size:.8rem;color:var(--_muted);margin:0}
-.ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
-`;
+export { CARD_CSS } from "./styles.ts";
 
 const votedReviews = new Map<string, HelpfulVote>();
 
-/** The disclosure badges, shared with gallery tiles and the lightbox. */
-export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpanElement {
-  return h(
-    "span",
-    { class: "ar-badges", part: "badges" },
-    review.verifiedBuyer && showVerified
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-verified", part: "badge badge-verified" },
-          icon(ICONS.check, 12),
-          t("verified_buyer", "Verified Buyer"),
-        )
-      : null,
-    review.insiderLabel
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-insider", part: "badge badge-insider" },
-          review.insiderLabel,
-        )
-      : null,
-    review.incentiveDisclosed
-      ? h(
-          "span",
-          { class: "ar-badge ar-badge-incentive", part: "badge badge-incentive" },
-          review.incentiveText ?? t("free_product", "Incentivized Review"),
-        )
-      : null,
-  );
+/** A gallery tile is already a button. Its lightbox has the interactive explanation. */
+export function disclosureBadges(review: Review, showVerified: boolean, tile = false): HTMLElement {
+  const insider = review.insiderLabel;
+  const incentive = review.incentiveText;
+  const badges = h("span", { class: "ar-badges", part: "badges" });
+  const notes: HTMLElement[] = [];
+  function badge(kind: string, label: string, note: string) {
+    badges.append(
+      h(
+        "span",
+        { class: "ar-badge ar-badge-" + kind, part: "badge badge-" + kind },
+        kind === "verified" && icon(ICONS.check, 12),
+        label,
+      ),
+    );
+    if (!tile) notes.push(h("p", null, note));
+  }
+  if (review.verifiedBuyer && showVerified)
+    badge(
+      "verified",
+      t("verified_buyer", "Verified Buyer"),
+      t("note_verified", "A purchase is linked to this review."),
+    );
+  if (insider)
+    badge(
+      "insider",
+      insider === "Employee of this brand"
+        ? t("employee", insider)
+        : insider === "Affiliated with this brand"
+          ? t("affiliate", insider)
+          : insider,
+      t("note_insider", "The reviewer is connected to the brand."),
+    );
+  if (review.incentiveDisclosed || incentive)
+    badge(
+      "incentive",
+      incentive === "Received free product in exchange for an honest review"
+        ? t("sample", incentive)
+        : incentive || t("free_product", "Incentivized Review"),
+      t("note_incentive", "A reward was offered for this review."),
+    );
+  return notes.length ? h("details", null, h("summary", null, badges), notes) : badges;
 }
 
 export function authorName(review: Review): string {
@@ -188,43 +177,29 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
 
 function reportControl(review: Review, report: NonNullable<CardActions["report"]>): HTMLElement {
   const wrap = h("span");
-  const open = () => {
-    const select = h(
-      "select",
-      { "aria-label": "Why are you reporting this review?" },
-      REPORT_REASONS.map(([value, label]) => h("option", { value }, label)),
-    );
-    const send = h(
-      "button",
-      { type: "button", class: "ar-link", part: "report-submit" },
-      "Send report",
-    );
-    const form = h(
-      "span",
-      { class: "ar-report", role: "group", "aria-label": "Report review" },
-      select,
-      send,
-    );
-    send.addEventListener("click", async () => {
-      send.disabled = true;
-      try {
-        await report(review, select.value);
-        wrap.replaceChildren(h("span", { role: "status" }, "Thanks. We will look at this review."));
-      } catch {
-        send.disabled = false;
-        wrap.replaceChildren(form, h("span", { role: "alert" }, "Could not send. Try again."));
-      }
-    });
-    wrap.replaceChildren(form);
-    select.focus();
-  };
-  wrap.append(
-    h(
-      "button",
-      { type: "button", class: "ar-link", part: "report", onClick: open },
-      t("report", "Report"),
-    ),
+  const note = h("span", { role: "alert" });
+  const button = h(
+    "button",
+    { type: "button", class: "ar-link", part: "report" },
+    t("report", "Report"),
   );
+  button.addEventListener("click", () => {
+    if (button.hasAttribute("aria-busy")) return;
+    note.remove();
+    button.setAttribute("aria-busy", "true");
+    withForms(
+      "openReport",
+      (open) => {
+        if (button.isConnected) open(wrap, (reason) => report(review, reason));
+      },
+      () => {
+        button.removeAttribute("aria-busy");
+        note.textContent = t("report_load_error", "The report form could not load. Try again.");
+        wrap.append(note);
+      },
+    );
+  });
+  wrap.append(button);
   return wrap;
 }
 
@@ -233,8 +208,12 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
  * swaps in the unaltered text (marked with its own `lang` and `dir`).
  */
 function reviewText(review: Review): Node[] {
-  const title = h("h3", { class: "ar-card-title", part: "review-title" }, review.title);
-  const body = h("p", { class: "ar-card-body", part: "review-body" }, review.body);
+  const title = h(
+    "h3",
+    { class: "ar-card-title", dir: "auto", part: "review-title" },
+    review.title,
+  );
+  const body = h("p", { class: "ar-card-body", dir: "auto", part: "review-body" }, review.body);
   title.hidden = !review.title;
   const tr = review.translation;
   if (!tr) return review.title ? [title, body] : [body];
@@ -243,18 +222,17 @@ function reviewText(review: Review): Node[] {
     type: "button",
     class: "ar-link",
     part: "translation-toggle",
-    "aria-pressed": "false",
   });
   const paint = () => {
     const text = original ? tr : review;
     title.textContent = text.title;
     title.hidden = !text.title;
     body.textContent = text.body;
+    const direction = original && langDir(tr.from).dir === "rtl" ? "rtl" : "auto";
     for (const el of [title, body]) {
-      for (const [name, value] of Object.entries(langDir(tr.from))) {
-        if (original) el.setAttribute(name, value);
-        else el.removeAttribute(name);
-      }
+      el.dir = direction;
+      if (original) el.lang = tr.from;
+      else el.removeAttribute("lang");
     }
     toggle.textContent = original
       ? t("translate", "Show translation")
@@ -299,7 +277,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       h(
         "time",
         { class: "ar-card-date", datetime: review.submittedAt },
-        formatDate(review.submittedAt),
+        formatDate(review.submittedAt, options.locale),
       ),
     ),
     profileLine(review),

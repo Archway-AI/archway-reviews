@@ -268,6 +268,47 @@ describe("<archway-reviews-carousel>", () => {
     expect(slides[0]?.textContent).toContain("Incentivized Review");
     expect(mock.calls[0]?.search.get("limit")).toBe("12");
     expect(mock.calls[0]?.search.get("sort")).toBe("most_recent");
+    expect(root(el).querySelector("[part=selection]")).toBeNull();
+  });
+
+  it("labels a limited newest-first page independently of the heading and ratings", async () => {
+    const mock = setup([review(1, { rating: 1 }), review(2, { rating: 5 })]);
+    const el = mountEl(CAROUSEL_TAG, {
+      "product-id": "p1",
+      limit: "1",
+      heading: "Customer voices",
+    });
+    await settle();
+    expect(one(el, "h2").textContent).toBe("Customer voices");
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews only");
+    expect(one(el, ".ar-card").getAttribute("data-rating")).toBe("1");
+    expect(mock.calls).toHaveLength(1);
+  });
+
+  it("tracks negative RTL slide offsets and clamps overscroll to the nearest end", async () => {
+    setup(carouselReviews());
+    const el = mountEl<ArchwayReviewsCarousel>(CAROUSEL_TAG, {
+      "product-id": "p1",
+      "per-view": "2",
+      dir: "rtl",
+    });
+    await settle();
+    const slides = all(el, "[part=slide]");
+    slides.forEach((slide, i) =>
+      Object.defineProperty(slide, "offsetLeft", { value: 200 - i * 100 }),
+    );
+    const track = one<HTMLElement>(el, "[part=track]");
+    for (const [left, index] of [
+      [-105, 1],
+      [-900, 4],
+      [80, 0],
+    ] as const) {
+      track.scrollLeft = left;
+      track.dispatchEvent(new Event("scroll"));
+      expect(el.index).toBe(index);
+      expect(one<HTMLButtonElement>(el, "[part=prev]").disabled).toBe(index === 0);
+      expect(one<HTMLButtonElement>(el, "[part=next]").disabled).toBe(index === 4);
+    }
   });
 
   it("moves one card with Previous, Next and the arrow keys, and disables the ends", async () => {
@@ -279,8 +320,9 @@ describe("<archway-reviews-carousel>", () => {
     await settle();
     const prev = one<HTMLButtonElement>(el, "[part=prev]");
     const next = one<HTMLButtonElement>(el, "[part=next]");
-    expect(prev.getAttribute("aria-label")).toBeTruthy();
-    expect(next.getAttribute("aria-label")).toBeTruthy();
+    expect(one(el, "[role=region]").getAttribute("aria-label")).toBe("Customer reviews");
+    expect(prev.getAttribute("aria-label")).toBe("Previous reviews");
+    expect(next.getAttribute("aria-label")).toBe("Next reviews");
     expect(el.visible).toBe(2);
     expect(one<HTMLElement>(el, "[part=track]").style.getPropertyValue("--pv")).toBe("2");
     expect(el.index).toBe(0);
@@ -353,6 +395,7 @@ describe("<archway-reviews-carousel>", () => {
     expect(mock.calls[0]?.search.get("withMedia")).toBe("true");
     expect(mock.calls[0]?.search.get("limit")).toBe("4");
     expect(all(el, "[part=slide]")).toHaveLength(1);
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews with media only");
     expect(root(el).textContent).toContain("Blue Hat");
   });
 
@@ -415,6 +458,7 @@ describe("<archway-ugc-gallery>", () => {
     expect(root(el).textContent).toContain("As seen on you");
     expect(tiles[0]?.textContent).toContain("Reviewer 1");
     expect(tiles[0]?.textContent).toContain("Affiliated");
+    expect(tiles[0]?.querySelector("details, summary")).toBeNull();
     expect(tiles[0]?.querySelector(".ar-stars")).not.toBeNull();
     expect(tiles[2]?.textContent).toContain("Incentivized Review");
     expect(tiles[2]?.querySelector(".ar-play")).not.toBeNull();
@@ -432,6 +476,12 @@ describe("<archway-ugc-gallery>", () => {
     expect(lightbox().currentIndex).toBe(2);
     expect(lightbox().shadowRoot?.textContent).toContain("Reviewer 2");
     expect(lightbox().shadowRoot?.textContent).toContain("Incentivized Review");
+    expect(lightbox().shadowRoot?.querySelector("summary")?.textContent).toContain(
+      "Incentivized Review",
+    );
+    expect(lightbox().shadowRoot?.querySelector("details")?.textContent).toContain(
+      "A reward was offered",
+    );
   });
 
   it("applies columns and layout, and appends more tiles on Load more", async () => {
@@ -469,6 +519,94 @@ describe("<archway-ugc-gallery>", () => {
     expect(lightbox().currentIndex).toBe(3);
   });
 
+  it("loads one page per activation and focuses its first new photo after overlap", async () => {
+    const mock = setup(wallReviews(), overlapping);
+    const strings = document.createElement("script");
+    strings.type = "application/json";
+    strings.dataset.archwayI18n = "";
+    strings.textContent = JSON.stringify({ show_more: "Voir plus d’avis" });
+    document.body.append(strings);
+    const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    const more = one<HTMLButtonElement>(el, "[part=load-more]");
+    expect(more.textContent).toBe("Voir plus d’avis");
+    more.focus();
+    more.click();
+    more.click();
+    expect(more.getAttribute("aria-disabled")).toBe("true");
+    await settle();
+    expect(mock.calls).toHaveLength(2);
+    expect(more.hidden).toBe(true);
+    expect(active(el)).toBe(all(el, "[part=tile]")[3]);
+  });
+
+  it("keeps the cursor for retry and respects focus moved away while waiting", async () => {
+    let fail = true;
+    const mock = setup(wallReviews(), (inner) => async (input, init) => {
+      if (fail && String(input).includes("cursor=")) {
+        fail = false;
+        return new Response("", { status: 500 });
+      }
+      return inner(input, init);
+    });
+    const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    const more = one<HTMLButtonElement>(el, "[part=load-more]");
+    more.focus();
+    more.click();
+    await settle();
+    expect(more.hasAttribute("aria-disabled")).toBe(false);
+    expect(active(el)).toBe(more);
+    expect(all(el, "[part=tile]")).toHaveLength(3);
+    more.click();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    outside.focus();
+    await settle();
+    expect(mock.calls.at(-1)?.search.get("cursor")).toBe("2");
+    expect(all(el, "[part=tile]")).toHaveLength(4);
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it("keeps focus on the last photo if the final page contains only an overlap", async () => {
+    setup(wallReviews(), (inner) => async (input, init) => {
+      const response = await inner(input, init);
+      if (!String(input).includes("cursor=")) return response;
+      const body = await response.json();
+      return Response.json({ ...body, reviews: [wallReviews()[0]] });
+    });
+    const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    const more = one<HTMLButtonElement>(el, "[part=load-more]");
+    more.focus();
+    more.click();
+    await settle();
+    expect(more.hidden).toBe(true);
+    expect(active(el)).toBe(all(el, "[part=tile]")[2]);
+  });
+
+  it("ignores a delayed gallery page after the product changes", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setup(wallReviews(), (inner) => async (input, init) => {
+      if (String(input).includes("cursor=")) await pending;
+      return inner(input, init);
+    });
+    const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    const more = one<HTMLButtonElement>(el, "[part=load-more]");
+    more.focus();
+    more.click();
+    el.setAttribute("product-id", "without-media");
+    await settle();
+    release();
+    await settle();
+    expect(el.hidden).toBe(true);
+    expect(all(el, "[part=tile]")).toHaveLength(0);
+  });
+
   it("is hidden when there is no media", async () => {
     setup([review(1), review(2)]);
     const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1" });
@@ -478,6 +616,14 @@ describe("<archway-ugc-gallery>", () => {
 });
 
 describe("<archway-floating-tab>", () => {
+  it("identifies the empty review drawer as a status", async () => {
+    setup([]);
+    const el = mountEl(FLOATING_TAB_TAG);
+    await settle();
+    one<HTMLButtonElement>(el, "[part=tab]").click();
+    expect(one(el, "[role=status]")?.textContent).toBe("No reviews yet.");
+  });
+
   it("docks to the chosen side with the rating, defaulting to the right", async () => {
     const mock = setup(tabReviews());
     const right = mountEl(FLOATING_TAB_TAG, { "product-id": "p1" });
@@ -722,7 +868,7 @@ describe("<archway-all-reviews>", () => {
     setup([]);
     const el = mountEl(ALL_REVIEWS_TAG);
     await settle();
-    expect(root(el).textContent).toContain("No reviews yet.");
+    expect(one(el, ".ar-empty[role=status]")?.textContent).toBe("No reviews yet.");
     expect(one<HTMLButtonElement>(el, "[part=load-more]").hidden).toBe(true);
   });
 });

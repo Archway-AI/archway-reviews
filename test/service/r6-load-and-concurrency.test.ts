@@ -516,12 +516,13 @@ async function seededShop(s: Live, w: World) {
   await s.requests.recordOrderCreated(id, orderFor(b));
   await s.requests.recordOrderCreated(id, orderFor(c));
 
+  // The redaction race needs a coupon earned at submission, before the email step.
+  await s.incentives.upsertProgram(id, PROGRAM, lead);
   const { reviewId } = await s.collection.submitByToken(linkFor(s, id, b), {
     productId: `prod-${b}`,
     rating: 5,
     body: "Exactly as pictured.",
   });
-  await s.incentives.upsertProgram(id, PROGRAM, lead);
 
   const draft = await s.sampling.createCampaign(id, {
     name: "Seeding",

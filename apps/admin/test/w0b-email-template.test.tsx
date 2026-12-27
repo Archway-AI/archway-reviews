@@ -24,7 +24,16 @@ import {
   RATING_GATED_COPY,
   SAME_FORM_NOTICE,
 } from "../src/studio/views/CollectView.tsx";
-import { byText, click, deferred, mount, runtimeFor, settle, setValue } from "./dom-harness.tsx";
+import {
+  byText,
+  click,
+  deferred,
+  mount,
+  runtimeFor,
+  selectValue,
+  settle,
+  setValue,
+} from "./dom-harness.tsx";
 
 const TENANT = "00000000-0000-4000-8000-000000000001";
 const STORE = "Fieldwork Goods";
@@ -71,6 +80,7 @@ function fakeClient(overrides: Partial<ReviewsAdminClient> = {}): Partial<Review
   return {
     exportProfile: async () => exported,
     getIncentiveProgram: async () => program,
+    getBillingSubscription: async () => createSampleReviewsAdminClient().getBillingSubscription(),
     ...overrides,
   };
 }
@@ -104,7 +114,7 @@ describe("Email template tab", () => {
     expect(srcdoc(root)).toContain("100 Prairie Way, Chicago, IL 60601");
     // The sample session knows the API origin, so the stars link to its preview form.
     expect(srcdoc(root)).toContain(
-      "https://reviews.fieldworkgoods.example.com/v1/collect/preview?productId=sample-1&amp;rating=1",
+      "https://reviews.fieldworkgoods.example.com/v1/collect/preview?lang=en&amp;productId=sample-1&amp;rating=1",
     );
     expect(root.textContent).toContain(SAME_FORM_NOTICE);
   });
@@ -128,6 +138,40 @@ describe("Email template tab", () => {
     expect(subject(root)).toBe(`Your Sample product from ${STORE}`);
     click(button(root, "Reminder"));
     expect(subject(root)).toBe(`Quick reminder: share your review with ${STORE}`);
+  });
+
+  it("previews the saved store language and keeps temporary overrides out of the template", async () => {
+    const french = exportProfile(TENANT, 4, {
+      ...exported.profile,
+      widgets: { ...exported.profile.widgets, defaultLocale: "fr" },
+    });
+    const sendTestRequestEmail = vi.fn<ReviewsAdminClient["sendTestRequestEmail"]>();
+    const root = await openEmailTab(
+      fakeClient({ exportProfile: async () => french, sendTestRequestEmail }),
+    );
+    expect(srcdoc(root)).toContain('<html lang="fr" dir="ltr">');
+    const original = subject(root);
+    const choice = root.querySelector<HTMLSelectElement>("select[data-preview-language]")!;
+    expect(choice.value).toBe("");
+    expect(choice.options.length).toBe(19);
+    expect(choice.options[0]?.textContent).toContain("French");
+    setValue(field(root, "Heading"), "Keep this heading");
+    selectValue(choice, "ar");
+    expect(srcdoc(root)).toContain('<html lang="ar" dir="rtl">');
+    expect(subject(root)).not.toBe(original);
+    expect(srcdoc(root)).toContain("Keep this heading");
+    const first = subject(root);
+    click(button(root, "Reminder"));
+    expect(subject(root)).not.toBe(first);
+    click(button(root, "Last reminder"));
+    expect(subject(root)).toBe(`تذكير أخير: كيف كان طلبك من ${STORE}؟`);
+    expect(srcdoc(root)).toContain('<html lang="ar" dir="rtl">');
+    selectValue(choice, "");
+    click(button(root, "First email"));
+    expect(subject(root)).toBe(original);
+    expect(srcdoc(root)).toContain("Keep this heading");
+    expect(french.profile.widgets.defaultLocale).toBe("fr");
+    expect(sendTestRequestEmail).not.toHaveBeenCalled();
   });
 
   it("switches the frame between desktop and mobile widths", async () => {
@@ -155,6 +199,44 @@ describe("Email template tab", () => {
     );
     expect(srcdoc(on)).toContain("About our thank-you reward");
     expect(srcdoc(on)).toContain(program.disclosureText);
+  });
+
+  it.each(["inactive", "downgraded", "unavailable"])(
+    "withholds enabled coupon copy when billing is %s",
+    async (reason) => {
+      const snapshot = await createSampleReviewsAdminClient().getBillingSubscription();
+      const root = await openEmailTab(
+        fakeClient({
+          getIncentiveProgram: async () => ({ ...program, enabled: true }),
+          getBillingSubscription: async () => {
+            if (reason === "unavailable") throw new Error("offline");
+            return {
+              ...snapshot,
+              entitlements: {
+                ...snapshot.entitlements,
+                active: reason !== "inactive",
+                capabilities: {
+                  ...snapshot.entitlements.capabilities,
+                  incentiveCoupons: reason !== "downgraded",
+                },
+              },
+            };
+          },
+        }),
+      );
+      expect(srcdoc(root)).not.toContain(program.disclosureText);
+      expect(srcdoc(root)).toContain(DEFAULT_EMAIL_TEMPLATE.heading);
+    },
+  );
+
+  it("describes an event-based test without promising the final email body", async () => {
+    const profile = exportProfile(TENANT, 5, {
+      ...exported.profile,
+      requestPolicy: { ...policy, senderAdapter: "klaviyo_event" },
+    });
+    const root = await openEmailTab(fakeClient({ exportProfile: async () => profile }));
+    expect(root.textContent).toContain("The Klaviyo flow controls the final email and language.");
+    expect(root.textContent).not.toContain("The subject starts with [Test].");
   });
 
   it("still previews when the coupon program cannot load", async () => {
@@ -264,6 +346,26 @@ async function sendWith(reply: () => Promise<RequestEmailTestSendResult>) {
 describe("Send test email", () => {
   const ADDRESS = "owner@fieldworkgoods.example.com";
 
+  it("captures the displayed language at the explicit test action, even if preview changes", async () => {
+    const pending = deferred<RequestEmailTestSendResult>();
+    const { root, sendTestRequestEmail } = await sendWith(() => pending.promise);
+    const choice = root.querySelector<HTMLSelectElement>("select[data-preview-language]")!;
+    selectValue(choice, "de");
+    setValue(field(root, "Send to"), ADDRESS);
+    expect(sendTestRequestEmail).not.toHaveBeenCalled();
+    click(button(root, "Send test email"));
+    selectValue(choice, "ja");
+    expect(button(root, "Sending…").disabled).toBe(true);
+    pending.resolve({ sent: true, status: "sent", provider: "capture", subject: "[Test] Hallo" });
+    await settle();
+    expect(sendTestRequestEmail).toHaveBeenCalledTimes(1);
+    expect(sendTestRequestEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ locale: "de", to: ADDRESS }),
+    );
+    expect(srcdoc(root)).toContain('<html lang="ja" dir="ltr">');
+    expect(root.querySelector("[data-test-send-result]")?.textContent).toContain("German");
+  });
+
   it("sends the on-screen draft and step, then says where it went", async () => {
     const { root, sendTestRequestEmail } = await sendWith(async () => ({
       sent: true,
@@ -281,10 +383,44 @@ describe("Send test email", () => {
       to: ADDRESS,
       emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, heading: "Quick question" },
       step: "reminder",
+      locale: "en",
     });
     expect(root.querySelector('[role="status"][data-test-send-result]')?.textContent).toContain(
       `Sent to ${ADDRESS} through Resend.`,
     );
+  });
+
+  it("distinguishes the Campaigns queue from a sent message", async () => {
+    const { root } = await sendWith(async () => ({
+      sent: true,
+      status: "queued",
+      provider: "campaigns",
+      subject: "[Test] Hi",
+    }));
+    setValue(field(root, "Send to"), ADDRESS);
+    click(button(root, "Send test email"));
+    await settle();
+    const receipt = root.querySelector("[data-test-send-result]");
+    expect(receipt?.getAttribute("data-test-send-result")).toBe("queued");
+    expect(receipt?.textContent).toContain(`Queued for ${ADDRESS} through Archway Campaigns.`);
+    expect(receipt?.textContent).not.toContain("Sent to");
+    expect(receipt?.textContent).not.toContain("[Test]");
+  });
+
+  it("reports a Klaviyo event separately from delivery of an email", async () => {
+    const { root } = await sendWith(async () => ({
+      sent: true,
+      status: "sent",
+      provider: "klaviyo_event",
+      subject: "[Test] Hi",
+    }));
+    setValue(field(root, "Send to"), ADDRESS);
+    click(button(root, "Send test email"));
+    await settle();
+    const message = root.querySelector("[data-test-send-result]")?.textContent;
+    expect(message).toContain(`Klaviyo accepted the test event for ${ADDRESS}.`);
+    expect(message).not.toContain("[Test]");
+    expect(message).not.toContain("Resend");
   });
 
   it("says plainly that Test mode captures instead of delivering", async () => {
@@ -314,7 +450,7 @@ describe("Send test email", () => {
     click(button(root, "Send test email"));
     await settle();
     expect(root.querySelector('[data-test-send-result="refused"]')?.textContent).toBe(
-      "Not sent. Amazon SES refused it: missing postal address.",
+      "English · Not sent. Amazon SES refused it: missing postal address.",
     );
   });
 

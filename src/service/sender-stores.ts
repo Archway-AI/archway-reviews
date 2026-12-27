@@ -9,10 +9,12 @@ import {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
-import { tenantInactiveError } from "../domain/errors.ts";
+import { ReviewError, tenantInactiveError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { lockTenantState } from "../store/tenants.ts";
+
+export class ReplyDispatchRemovedError extends Error {}
 
 function parseScopedWorkspaceId(scopedKey: string): string {
   const sep = scopedKey.indexOf(":");
@@ -49,6 +51,25 @@ function parseFeedbackWorkspaceId(dedupeKey: string): string {
 async function lockUnredactedTenant(db: Db, tenantId: string): Promise<boolean> {
   const state = await lockTenantState(db, tenantId);
   return state !== undefined && state !== "redacting";
+}
+
+// Final erasure locks the review before deleting replies and their dispatch records.
+async function lockReplyForSend(db: Db, tenantId: string, scopedKey: string): Promise<boolean> {
+  const key = scopedKey.slice(scopedKey.indexOf(":") + 1);
+  if (!key.startsWith("reply:")) return true;
+  const parts = key.split(":");
+  const [, replyId, reviewId] = parts;
+  if (parts.length !== 3 || !replyId || !reviewId || !isUuid(replyId) || !isUuid(reviewId)) {
+    return false;
+  }
+  const result = await db.query(
+    `select 1 from review
+     where tenant_id=$1 and id=$3 and state <> 'erased'
+       and id=(select review_id from reply where tenant_id=$1 and id=$2 and emailed)
+     for share`,
+    [tenantId, replyId, reviewId],
+  );
+  return result.rowCount === 1;
 }
 
 function toUnknownRecord(current: SendIdempotencyRecord): SendIdempotencyRecord {
@@ -146,6 +167,8 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
             };
             const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
               if (!(await lockUnredactedTenant(db, tenantId))) throw tenantInactiveError();
+              if (!(await lockReplyForSend(db, tenantId, scopedKey)))
+                throw new ReviewError("not_found");
               const { rowCount } = await db.query(
                 `insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
                  values ($1, $2, $3::jsonb, $4)
@@ -189,6 +212,15 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
                 [tenantId, scopedKey],
               );
               const existing = rows[0]?.record;
+              // An accepted reply always had a dispatch. Customer redaction can
+              // remove it before erasing the review itself. Never recreate it.
+              if (!existing && result.ok && scopedKey.startsWith(`${tenantId}:reply:`)) {
+                throw new ReplyDispatchRemovedError();
+              }
+              // An existing dispatch is locked through commit. Final erasure must
+              // delete that row, so an import holding the review need not block
+              // recording acceptance. Only a new row needs the parent lock.
+              if (!existing && !(await lockReplyForSend(db, tenantId, scopedKey))) return;
               const workspaceId = options?.workspaceId ?? existing?.workspaceId ?? tenantId;
               const occurredAtMs =
                 options?.occurredAtMs ?? existing?.occurredAtMs ?? clock.now().getTime();
@@ -287,7 +319,14 @@ export function keepAcceptedSends(inner: SendIdempotencyStore): {
               },
             });
           } catch (error) {
-            if (accepted && error instanceof Error) acceptedBefore.set(error, accepted);
+            // A deliberately removed receipt cannot authorize publication.
+            if (
+              accepted &&
+              error instanceof Error &&
+              !(error instanceof ReplyDispatchRemovedError)
+            ) {
+              acceptedBefore.set(error, accepted);
+            }
             throw error;
           }
         }),

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { ReviewError } from "./errors.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
@@ -29,6 +29,31 @@ export interface IncentiveProgram extends IncentiveProgramInput {
   readonly updatedAt: Date;
 }
 
+export interface InvitationOffer {
+  readonly kind: IncentiveDisclosureKind;
+  readonly ref: string;
+}
+
+// Keep terms out of URLs. Compare values, since edits can share a timestamp and
+// saving the same program again does not change the offer.
+export function invitationOffer(program: IncentiveProgram): InvitationOffer {
+  const terms = [
+    program.tenantId,
+    program.rewardType,
+    program.rewardValue,
+    program.currencyCode,
+    program.minOrderCents,
+    program.codePrefix,
+    program.expiresInDays,
+    program.requireMedia,
+    program.disclosureText,
+  ];
+  return {
+    kind: program.rewardType === "loyalty_points" ? "points" : "coupon",
+    ref: createHash("sha256").update(JSON.stringify(terms)).digest("base64url"),
+  };
+}
+
 export interface IncentiveIssuance {
   readonly id: string;
   readonly tenantId: string;
@@ -53,6 +78,8 @@ export type IssuedCouponResult =
       readonly issued: false;
       readonly reason:
         | "program_disabled"
+        | "offer_changed"
+        | "order_inactive"
         | "checks_not_passed"
         | "order_already_rewarded"
         | "media_required"

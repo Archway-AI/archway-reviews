@@ -1,3 +1,18 @@
+import type pg from "pg";
+import { replyTemplates } from "../service/reply-templates.ts";
+import { reviewWorkspace } from "../service/review-workspace.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { bulkFollowUp } from "../service/bulk-follow-up.ts";
+import {
+  canManageFollowUp,
+  reviewFollowUp,
+  setPendingEscalation,
+} from "../service/review-follow-up.ts";
+import {
+  isReplyScope,
+  validExtraFilters,
+  type ExtraReviewFilters,
+} from "../domain/review-views.ts";
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
 import { isAnalyticsRange } from "../domain/analytics.ts";
@@ -7,9 +22,11 @@ import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { hasNul, isSafeKey } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
 import { displayEvidence } from "../domain/reasons.ts";
+import { parseReplySource } from "../domain/reply-source.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
 import {
+  CSV_IMPORT_FORMATS,
   csvImportHashes,
   type CsvImportFormat,
   type ImportPart,
@@ -17,7 +34,7 @@ import {
   type ImportService,
 } from "../service/importers.ts";
 import type { AnalyticsService } from "../service/analytics.ts";
-import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
+import { BulkReasonRefusal, bulkDecide, requireBulkModerator } from "../service/bulk-moderation.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -88,6 +105,16 @@ function isoParam(value: string | null): number | undefined {
 }
 
 const DECIDED_REVIEW_PARAMS = [
+  "from",
+  "through",
+  "source",
+  "media",
+  "buyer",
+  "tag",
+  "assignment",
+  "escalation",
+  "export",
+  "products",
   "state",
   "productId",
   "rating",
@@ -102,6 +129,21 @@ const DECIDED_REVIEW_PARAMS = [
 export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewListOptions {
   if (DECIDED_REVIEW_PARAMS.some((name) => params.getAll(name).length > 1))
     throw new ReviewError("invalid_command");
+  const additional = Object.fromEntries(
+    [
+      "from",
+      "through",
+      "source",
+      "media",
+      "buyer",
+      "products",
+      "tag",
+      "assignment",
+      "escalation",
+    ].flatMap((k) => (params.has(k) ? [[k, params.get(k)]] : [])),
+  ) as ExtraReviewFilters;
+  if (!validExtraFilters(additional) || (additional.products && params.has("productId")))
+    throw new ReviewError("invalid_command");
   const state = params.get("state");
   const productId = params.get("productId");
   const rating = params.get("rating");
@@ -112,7 +154,7 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   const offset = intParam(params.get("offset"));
   if (
     (subject !== null && subject !== "product" && subject !== "store") ||
-    (replied !== null && replied !== "true" && replied !== "false") ||
+    (replied !== null && replied !== "true" && replied !== "false" && !isReplyScope(replied)) ||
     (state !== null && !(DECIDED_STATES as readonly string[]).includes(state)) ||
     (productId !== null && !isSafeKey(productId)) ||
     (rating !== null && !/^[1-5]$/.test(rating)) ||
@@ -120,11 +162,12 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   )
     throw new ReviewError("invalid_command");
   return {
+    ...additional,
     ...(state === null ? {} : { state: state as DecidedState }),
     ...(productId === null ? {} : { productId }),
     ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
     ...(subject === null ? {} : { subject }),
-    ...(replied === null ? {} : { replied: replied === "true" }),
+    ...(replied === null ? {} : { replied: isReplyScope(replied) ? replied : replied === "true" }),
     ...(search ? { search } : {}),
     ...(limit === undefined ? {} : { limit }),
     ...(offset === undefined ? {} : { offset }),
@@ -199,8 +242,10 @@ const LOCK_NOT_AVAILABLE = "55P03";
 
 /** Routes of the main switch that save everything in one transaction and call nothing before it. */
 const ONE_TRANSACTION_ROUTES = new Set([
+  "POST moderation/items/:id/escalation",
   "POST moderation/items/:id/decide",
   "POST reviews/:id/affiliation",
+  "POST imports/opt-outs",
 ]);
 
 /**
@@ -246,9 +291,12 @@ const CSV_STREAM_FORMATS = {
 
 const CSV_RECORDS_PER_TICK = 500;
 
-async function assertCsvParses(csv: string): Promise<void> {
+async function assertCsvParses(csv: string, format: CsvImportFormat): Promise<void> {
   let records = 0;
-  for await (const _ of streamCsvRecords([csv])) {
+  for await (const _ of streamCsvRecords([csv], {
+    strictColumns: true,
+    source: CSV_IMPORT_FORMATS[format].source,
+  })) {
     void _;
     if (++records % CSV_RECORDS_PER_TICK === 0) await setImmediate();
   }
@@ -263,7 +311,7 @@ export async function runImport(
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
-  await assertCsvParses(payload);
+  await assertCsvParses(payload, source);
   return importer.importCsvStream(tenantId, {
     source,
     chunks: [payload],
@@ -286,6 +334,7 @@ function isImportPart(value: unknown): value is ImportPart {
 }
 
 export interface AdminModerationHandlerDeps {
+  readonly pool?: pg.Pool;
   readonly core: Pick<
     ReviewCore,
     | "moderationQueue"
@@ -301,6 +350,8 @@ export interface AdminModerationHandlerDeps {
         | "integrityReport"
         | "listModerationAlerts"
         | "listDecidedReviews"
+        | "exportReviewRatings"
+        | "exportReviewRows"
         | "decidedReview"
         | "listProducts"
         | "listReviewReplies"
@@ -310,7 +361,8 @@ export interface AdminModerationHandlerDeps {
   readonly setupStatus?: Pick<SetupStatusService, "setupStatus">;
   readonly analytics?: AnalyticsService;
   readonly clock?: Clock;
-  readonly requests: Pick<RequestService, "healthCard">;
+  readonly requests: Pick<RequestService, "healthCard"> &
+    Partial<Pick<RequestService, "importOptOuts">>;
   readonly replies?: Pick<ReplyService, "postReply" | "editReply" | "showReply">;
   readonly importer?: ImportService;
   readonly importPictures?: ImportPictures;
@@ -325,14 +377,18 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/moderation/items/:reviewId
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
+ *   POST /v1/admin/moderation/items/:reviewId/escalation            { revision, version, escalated }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
- *   POST /v1/admin/moderation/bulk-decide        { action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
+ *   POST /v1/admin/moderation/bulk-decide        { action, reason?, requireNoPendingMedia?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
  *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
+ *   POST /v1/admin/reviews/bulk/follow-up     {action, tag?, exclude, confirm?}
+ *   GET  /v1/admin/reviews/:reviewId/follow-up
+ *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
- *   GET  /v1/admin/reviews/:reviewId/timeline
+ *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId= or ?batchId=
  *   GET  /v1/admin/products?search=&limit=
- *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, replyId? }
+ *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId?, replyId?, expectedSource? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *                                                                     or { shownOnSite: true }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
@@ -341,6 +397,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/analytics?range=30d|90d|12m|all
  *   GET  /v1/admin/imports
  *   POST /v1/admin/imports                                            { format, payload, part? }
+ *   POST /v1/admin/imports/opt-outs                                   { mode, host, shopKey, vendor, rows, planHash? }
  *   POST /v1/admin/imports/pictures                                   { format, payload, from? }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
@@ -445,6 +502,32 @@ export function createAdminModerationHandler(
       }
     }
 
+    if (request.method === "POST" && rest === "reviews/bulk/follow-up" && deps.pool) {
+      try {
+        requireLead(auth.actor);
+        if (
+          [...url.searchParams.keys()].some(
+            (key) =>
+              !DECIDED_REVIEW_PARAMS.includes(key) || ["offset", "limit", "export"].includes(key),
+          )
+        )
+          throw new ReviewError("invalid_command");
+        const report = await bulkFollowUp(
+          deps.pool,
+          auth.tenantId,
+          auth.actor,
+          parseDecidedReviewQuery(url.searchParams),
+          await readJsonBody(request),
+          (deps.clock ?? systemClock).now(),
+        );
+        return report
+          ? jsonResponse(200, report)
+          : jsonResponse(413, { error: "selection_too_large" });
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+    const team = !!deps.pool && canManageFollowUp(auth.actor);
     const withId = /^(moderation\/items|reviews)\/([^/]+)(\/.*)?$/.exec(rest);
     const route = `${request.method} ${withId ? `${withId[1]}/:id${withId[3] ?? ""}` : rest}`;
     const id = decodePathSegment(withId?.[2] ?? "");
@@ -476,7 +559,7 @@ export function createAdminModerationHandler(
           const rawLimit = url.searchParams.get("limit");
           const limit = intParam(rawLimit);
           if (limit !== undefined && limit < 1) throw new ReviewError("invalid_command");
-          const queue = await deps.core.moderationQueue(auth.tenantId, limit);
+          const queue = await deps.core.moderationQueue(auth.tenantId, limit, team);
           const items =
             auth.actor.kind === "agent" ? queue.map(redactModerationItemForAgent) : queue;
           return jsonResponse(200, takeWithinByteBudget(items, MAX_QUEUE_RESPONSE_BYTES, limit));
@@ -498,10 +581,27 @@ export function createAdminModerationHandler(
         }
 
         case "GET moderation/items/:id": {
-          const item = await deps.core.moderationItem(auth.tenantId, id);
+          const item = await deps.core.moderationItem(auth.tenantId, id, team);
           return jsonResponse(
             200,
             auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item,
+          );
+        }
+
+        case "POST moderation/items/:id/escalation": {
+          if (!deps.pool) break;
+          if (!team) throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          return jsonResponse(
+            200,
+            await setPendingEscalation(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              id,
+              (deps.clock ?? systemClock).now(),
+              body,
+            ),
           );
         }
 
@@ -527,16 +627,50 @@ export function createAdminModerationHandler(
           return jsonResponse(200, await bulkDecide(deps.core, auth.tenantId, body, auth.actor));
         }
 
-        case "GET reviews": {
-          if (!deps.core.listDecidedReviews) break;
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        case "GET reviews/:id/follow-up":
+        case "POST reviews/:id/follow-up": {
+          if (!deps.pool) break;
+          const edit = request.method === "POST" ? await readJsonBody(request) : undefined;
           return jsonResponse(
             200,
-            await deps.core.listDecidedReviews(
+            await reviewFollowUp(
+              deps.pool,
               auth.tenantId,
-              parseDecidedReviewQuery(url.searchParams),
+              auth.actor,
+              id,
+              (deps.clock ?? systemClock).now(),
+              edit,
             ),
           );
+        }
+        case "GET reviews": {
+          if (
+            auth.actor.kind !== "person" ||
+            (auth.actor.role !== "lead" && auth.actor.role !== "moderator")
+          )
+            throw new ReviewError("actor_not_allowed");
+          const options = parseDecidedReviewQuery(url.searchParams);
+          const selection =
+            options.assignment === "mine" ? { ...options, operatorId: auth.actor.id } : options;
+          if (url.searchParams.has("export")) {
+            requireLead(auth.actor);
+            const format = url.searchParams.get("export");
+            if (
+              (format !== "ratings" && format !== "rows") ||
+              url.searchParams.has("limit") ||
+              url.searchParams.has("offset") ||
+              [...url.searchParams.keys()].some((key) => !DECIDED_REVIEW_PARAMS.includes(key))
+            )
+              throw new ReviewError("invalid_command");
+            const exportSelection =
+              format === "rows" ? deps.core.exportReviewRows : deps.core.exportReviewRatings;
+            if (!exportSelection) break;
+            const rows = await exportSelection(auth.tenantId, selection);
+            if (rows === null) return jsonResponse(413, { error: "export_too_large" });
+            return jsonResponse(200, rows);
+          }
+          if (!deps.core.listDecidedReviews) break;
+          return jsonResponse(200, await deps.core.listDecidedReviews(auth.tenantId, selection));
         }
 
         case "GET products": {
@@ -573,10 +707,16 @@ export function createAdminModerationHandler(
         case "GET reviews/:id/timeline": {
           if (!deps.core.auditTimeline) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          return jsonResponse(200, {
-            reviewId: id,
-            entries: await deps.core.auditTimeline(auth.tenantId, id),
-          });
+          const decisions = url.searchParams.getAll("decisionId");
+          const batches = url.searchParams.getAll("batchId");
+          if (decisions.length + batches.length > 1) throw new ReviewError("invalid_command");
+          const filter = batches[0] === undefined ? decisions[0] : { batchId: batches[0] };
+          if (filter !== undefined) requireBulkModerator(auth.actor);
+          const entries =
+            filter === undefined
+              ? await deps.core.auditTimeline(auth.tenantId, id)
+              : await deps.core.auditTimeline(auth.tenantId, id, filter);
+          return jsonResponse(200, { reviewId: id, entries });
         }
 
         case "GET setup": {
@@ -607,6 +747,13 @@ export function createAdminModerationHandler(
               expected: "{ body, shownOnSite, emailed }",
             });
           }
+          const key = request.headers.get("idempotency-key");
+          const commandId = key ?? body.commandId;
+          if (
+            (key !== null && body.commandId !== undefined && body.commandId !== key) ||
+            (commandId !== undefined && (typeof commandId !== "string" || !isUuid(commandId)))
+          )
+            throw new ReviewError("invalid_command", { field: "commandId" });
           const reply = await deps.replies.postReply(
             auth.tenantId,
             id,
@@ -614,6 +761,10 @@ export function createAdminModerationHandler(
               body: body.body,
               shownOnSite: body.shownOnSite,
               emailed: body.emailed,
+              ...(commandId !== undefined ? { commandId } : {}),
+              ...(body.expectedSource !== undefined
+                ? { expectedSource: parseReplySource(body.expectedSource) }
+                : {}),
               ...(typeof body.recipientEmail === "string"
                 ? { recipientEmail: body.recipientEmail }
                 : {}),
@@ -659,6 +810,80 @@ export function createAdminModerationHandler(
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
 
+        case "GET reply-templates":
+        case "POST reply-templates": {
+          if (!deps.pool) break;
+          return jsonResponse(
+            200,
+            await replyTemplates(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              request.method === "POST" ? await readJsonBody(request) : undefined,
+            ),
+          );
+        }
+        case "GET review-views":
+        case "POST review-views": {
+          if (!deps.pool) break;
+          return jsonResponse(
+            200,
+            await reviewWorkspace(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              request.method === "POST" ? await readJsonBody(request) : undefined,
+            ),
+          );
+        }
+        case "POST imports/opt-outs": {
+          requireLead(auth.actor);
+          if (!deps.requests.importOptOuts) break;
+          if (
+            url.search ||
+            request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
+              "application/json"
+          )
+            throw new ReviewError("invalid_command");
+          return jsonResponse(
+            200,
+            await deps.requests.importOptOuts(
+              auth.tenantId,
+              auth.actor,
+              await readJsonBody(request),
+            ),
+          );
+        }
+        case "GET imports/preview": {
+          requireLead(auth.actor);
+          const key = url.searchParams.get("id");
+          if (!deps.importer?.readPreview || !key || !isUuid(key)) break;
+          const preview = await deps.importer.readPreview(auth.tenantId, key);
+          if (!preview) break;
+          return jsonResponse(200, preview);
+        }
+        case "POST imports/preview": {
+          requireLead(auth.actor);
+          if (!deps.importer?.previewCsv) break;
+          const body = await readJsonBody(request);
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            body.format === "powerreviews_xml" ||
+            typeof body.payload !== "string" ||
+            (body.part !== undefined && !isImportPart(body.part))
+          )
+            throw new ReviewError("invalid_command");
+          return jsonResponse(
+            200,
+            await deps.importer.previewCsv(
+              auth.tenantId,
+              CSV_STREAM_FORMATS[body.format],
+              body.payload,
+              body.part?.offset,
+            ),
+          );
+        }
         case "GET imports": {
           if (!deps.importer) break;
           return jsonResponse(200, { imports: await deps.importer.listImports(auth.tenantId) });
@@ -703,7 +928,7 @@ export function createAdminModerationHandler(
               formats: Object.keys(CSV_STREAM_FORMATS),
             });
           }
-          await assertCsvParses(body.payload);
+          await assertCsvParses(body.payload, CSV_STREAM_FORMATS[body.format]);
           return jsonResponse(
             200,
             await deps.importPictures.copyPictures(auth.tenantId, {

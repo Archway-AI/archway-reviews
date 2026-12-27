@@ -409,6 +409,9 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query("grant update, delete on public.email_opt_out_inbox to reviews_app");
     await w.pool.query(
+      "grant update on public.collection_command, public.reply_command, public.import_reply_restriction to reviews_app",
+    );
+    await w.pool.query(
       `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
        public.config_apply_receipt to reviews_app`,
     );
@@ -434,15 +437,21 @@ describe("PR #16 security audit hardening suite", () => {
     expect(rows.filter((r) => !r.readable)).toEqual([]);
     expect(rows.filter((r) => !r.insertable).map((r) => r.relname)).toEqual(["schema_migrations"]);
     expect(rows.filter((r) => !r.updatable).map((r) => r.relname)).toEqual([
+      "collection_command",
       "config_apply_receipt",
       "email_opt_out_inbox",
       "erasure_tombstone",
+      "import_reply_restriction",
+      "incentive_additional_receipt",
       "publish_policy",
+      "reply_command",
       "request_policy",
       "review_abuse_alert",
       "review_abuse_report",
       "review_affiliation_command",
       "review_attributed_order",
+      "review_erased_order_key",
+      "review_erased_order_reward",
       "schema_migrations",
       "tenant_profile_revision",
     ]);
@@ -451,11 +460,13 @@ describe("PR #16 security audit hardening suite", () => {
       "decision",
       "email_opt_out_inbox",
       "erasure_tombstone",
+      "incentive_additional_receipt",
       "publish_policy",
       "request_policy",
       "review",
       "review_affiliation_change",
       "review_affiliation_command",
+      "review_erased_order_reward",
       "review_media_video_cleanup",
       "review_revision",
       "schema_migrations",
@@ -486,6 +497,13 @@ describe("PR #16 security audit hardening suite", () => {
       expect(await databaseRoleProblems(client, { video: true })).toEqual([]);
       await client.query("reset role");
       await client.query("begin");
+      await client.query("revoke insert on public.review_erased_order_reward from reviews_app");
+      await client.query("set local role reviews_app");
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([
+        "Database role reviews_app requires migration 0065 and the erased order reward grants.",
+      ]);
+      await client.query("reset role");
+      await client.query("grant insert on public.review_erased_order_reward to reviews_app");
       await client.query("revoke delete on public.product_rating_sync_state from reviews_app");
       await client.query("set local role reviews_app");
       expect(await databaseRoleProblems(client, { video: true })).toEqual([

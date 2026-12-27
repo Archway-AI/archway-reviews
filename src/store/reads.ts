@@ -11,6 +11,7 @@ import type { Db } from "./db.ts";
 
 /** One pending item for the moderation queue. The query never selects the pending rating. */
 export interface QueueRow {
+  readonly escalation?: { version: number; escalated: boolean } | null;
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
@@ -72,13 +73,21 @@ export const TEXT_ON_THE_CLOCK = `(${TEXT_AWAITING} and r.held_back_as is null)`
 
 // The revision a moderator decides: the current one while text waits, else the published one,
 // so a wait on media alone shows the live text and never a rejected edit.
-const QUEUE_SELECT = `
+const queueSelect = (team: boolean) => `
   select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
     r.held_back_as as "heldBackAs", cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
     coalesce(fl.flags, '[]'::jsonb) as flags,
     coalesce(md.media, '[]'::jsonb) as media,
+    ${
+      team
+        ? `case when r.state = 'pending' then coalesce((
+      select jsonb_build_object('version', f.version, 'escalated', f.escalated)
+      from review_follow_up f where f.tenant_id = r.tenant_id and f.review_id = r.id
+    ), '{"version":0,"escalated":false}'::jsonb) end as escalation,`
+        : ""
+    }
     pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
   join review_revision cur on cur.review_id = r.id and cur.n =
@@ -108,11 +117,50 @@ export async function queueRows(
   db: Pick<Db, "query">,
   tenantId: string,
   limit = 200,
+  team = false,
 ): Promise<QueueRow[]> {
   const pageSize = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 200;
+  // Start with text, then alternate while both kinds of work remain. Keep
+  // each prefix stable for smaller limits and the response byte budget.
+  // Bound the ranking to two pages and load bodies, flags and media only
+  // for the final page. An edit with attachments belongs to text alone.
+  // Finding those candidates still groups all pending uploads. Fall back
+  // to the review date only if none of its pending uploads has a blob date.
+  // Use the unique blob key and single-row review lookups. Before ANALYZE
+  // a nested loop can otherwise scan the import again for every attachment.
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING}
-     order by (r.held_back_as is not null), cur.submitted_at, r.id limit $2`,
+    `with candidates as (
+       (select r.id, false as media_only, r.held_back_as is not null as held,
+               cur.submitted_at as waiting_since
+        from review r
+        join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
+        where r.tenant_id = $1 and ${TEXT_AWAITING}
+        order by held, waiting_since, r.id limit $2)
+       union all
+       (select r.id, true, false, coalesce(uploads.since, r.submitted_at) as waiting_since
+        from (
+          select pm.review_id, min(pb.created_at) as since
+          from review_media pm
+          left join review_media_blob pb on pb.storage_key = pm.storage_key
+            and pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
+          where pm.tenant_id = $1 and pm.status = 'pending'
+          group by pm.review_id
+        ) uploads
+        cross join lateral (
+          select id, state, submitted_at, current_revision, published_revision
+          from review where tenant_id = $1 and id = uploads.review_id limit 1
+        ) r
+        where r.state = 'published' and not ${TEXT_AWAITING}
+        order by waiting_since, r.id limit $2)
+     ), page as materialized (
+       select id, media_only,
+              row_number() over (partition by media_only order by held, waiting_since, id) as position
+       from candidates order by position, media_only limit $2
+     )
+     select item.* from page cross join lateral (
+       ${queueSelect(team)} where r.tenant_id = $1 and r.id = page.id limit 1
+     ) item
+     order by page.position, page.media_only`,
     [tenantId, pageSize],
   );
   return rows;
@@ -148,10 +196,10 @@ export async function queueRow(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
-  options: { readonly textOnly?: boolean } = {},
+  options: { readonly textOnly?: boolean; readonly team?: boolean } = {},
 ): Promise<QueueRow | undefined> {
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2
+    `${queueSelect(options.team === true)} where r.tenant_id = $1 and r.id = $2
        and ${options.textOnly ? TEXT_AWAITING : AWAITING}`,
     [tenantId, reviewId],
   );

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import {
   REMOVAL_WIRE_PREFIX,
@@ -22,8 +22,19 @@ import {
   type ShopAppSyncServiceDeps,
 } from "../../src/service/shop-app-sync.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
+import { markTenantUninstalled } from "../../src/store/requests.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
+import { tenantInstall } from "../../src/store/setup-status.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import {
+  DAY,
+  createWorld,
+  installTestShop,
+  lead,
+  reviewInput,
+  type World,
+} from "../support/world.ts";
 
 const k1 = new Uint8Array(32).fill(7);
 const k2 = new Uint8Array(32).fill(9);
@@ -1722,6 +1733,171 @@ describe("Shop App sync", () => {
     });
   }
 
+  it("reads only the latest ten Shop batches in stable order as the app role without a host call", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    await installTestShop(w, id);
+    await installTestShop(w, other.id);
+    const startedAt = w.clock.now();
+    const newest = new Date(startedAt.getTime() + 1000);
+    const counts = {
+      queuedForModeration: 0,
+      merged: 1,
+      tombstoneSkipped: 2,
+      unmapped: 3,
+      conflicts: 4,
+    };
+    // Reverse physical order and tie ten timestamps across the limit. The newest batch has the largest UUID.
+    await w.pool.query(
+      `insert into import_batch (id, tenant_id, source, file_hash, status, counts, unmapped, created_at, finished_at)
+       select lpad(n::text, 32, '0')::uuid, $1, 'shop_app', 'private-hash-' || n, 'completed',
+              $2::jsonb || jsonb_build_object('created',n,'rating',5,'note','private text'),
+              '[{"email":"private@example.com"}]', case when n=11 then $4::timestamptz else $3::timestamptz end, $4
+       from generate_series(11, 1, -1) n`,
+      [id, counts, startedAt, newest],
+    );
+    await w.pool.query(
+      `insert into import_batch (tenant_id, source, file_hash, status, created_at)
+       values ($1, 'import_yotpo', 'other-source', 'running', $3),
+              ($2, 'shop_app', 'other-store', 'running', $3)`,
+      [id, other.id, new Date(newest.getTime() + 1000)],
+    );
+    const pool = await reviewsAppPool(w.pool, 1);
+    try {
+      const resolveShopSession = vi.fn(async () => null);
+      const host = vi.fn();
+      const svc = shopApp(host, [], true, undefined, { pool, resolveShopSession });
+      const expected = {
+        batches: [11, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((created) => ({
+          startedAt: created === 11 ? newest : startedAt,
+          finishedAt: newest,
+          status: "completed",
+          counts: { ...counts, created },
+        })),
+      };
+      expect(await svc.shopIntake(id)).toStrictEqual(expected);
+      expect((await svc.shopIntake(other.id)).batches).toHaveLength(1);
+      expect(await svc.shopIntake(id)).toStrictEqual(expected);
+      expect(resolveShopSession).not.toHaveBeenCalled();
+      expect(host).not.toHaveBeenCalled();
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("keeps Shop intake counts unknown for incomplete or malformed historical batches", async () => {
+    const { id } = await w.tenant();
+    await installTestShop(w, id);
+    const valid = {
+      created: 1000,
+      queuedForModeration: 1000,
+      merged: 0,
+      tombstoneSkipped: 0,
+      unmapped: 0,
+      conflicts: 0,
+    };
+    const finishedAt = w.clock.now();
+    const cases = [
+      { status: "running", finishedAt: null, counts: valid },
+      { status: "failed", finishedAt, counts: valid },
+      { status: "completed", finishedAt: null, counts: valid },
+      ...[
+        { ...valid, created: 1001 },
+        { ...valid, queuedForModeration: -1 },
+        { ...valid, merged: 0.5 },
+        { ...valid, tombstoneSkipped: "0" },
+        { ...valid, unmapped: null },
+        { ...valid, conflicts: undefined },
+        valid,
+      ].map((counts) => ({ status: "completed", finishedAt, counts })),
+    ];
+    const batches = [];
+    for (const [index, row] of cases.entries()) {
+      const startedAt = new Date(finishedAt.getTime() - index * 1000);
+      await w.pool.query(
+        `insert into import_batch (tenant_id, source, file_hash, status, counts, created_at, finished_at)
+         values ($1, 'shop_app', $2, $3, $4, $5, $6)`,
+        [id, String(index), row.status, row.counts, startedAt, row.finishedAt],
+      );
+      batches.push({
+        startedAt,
+        finishedAt: row.finishedAt,
+        status: row.status,
+        counts: index === cases.length - 1 ? valid : null,
+      });
+    }
+    const svc = shopApp(() => ({}), []);
+    expect(await svc.shopIntake(id)).toStrictEqual({ batches });
+  });
+
+  it("refuses Shop intake for a mismatched or inactive installation and a deactivated tenant", async () => {
+    const domain = "shop-intake.myshopify.com";
+    const { id } = await w.tenant(domain);
+    const resolveShopSession = vi.fn(async () => session);
+    const svc = shopApp(() => ({}), [], true, undefined, { resolveShopSession });
+    await expect(svc.shopIntake(id)).rejects.toMatchObject({ code: "not_found" });
+    await w.pool.query(
+      `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+       values ($1, 'shopify', $2, $3, $3)`,
+      [id, domain.toUpperCase(), w.clock.now()],
+    );
+    expect(await svc.shopIntake(id)).toEqual({ batches: [] });
+    for (const [host, shop, state, removed] of [
+      ["commerce", domain, "installed", null],
+      ["shopify", "other.myshopify.com", "installed", null],
+      ["shopify", domain, "uninstalled", null],
+      ["shopify", domain, "installed", w.clock.now()],
+    ] as const) {
+      await w.pool.query(
+        `update host_install set host=$2, shop_domain=$3, install_state=$4, uninstalled_at=$5
+         where tenant_id=$1`,
+        [id, host, shop, state, removed],
+      );
+      expect(await tenantInstall(w.pool, id)).toMatchObject({ connected: false });
+      await expect(svc.shopIntake(id)).rejects.toMatchObject({ code: "not_found" });
+      await expect(
+        svc.syncProductReviewsToShopApp(id, "123", { manual: true }),
+      ).rejects.toMatchObject({ code: "not_found" });
+      expect(resolveShopSession).not.toHaveBeenCalled();
+    }
+    const uninstalled = await w.tenant();
+    await w.pool.query("update tenant set uninstalled_at=$2 where id=$1", [
+      uninstalled.id,
+      w.clock.now(),
+    ]);
+    await expect(svc.shopIntake(uninstalled.id)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it.each([true, false])(
+    "rejects a replacement installation during session resolution (manual=%s)",
+    async (manual) => {
+      const shop = `shop-reinstalled-${manual}.myshopify.com`;
+      const { id } = await w.tenant(shop);
+      await installTestShop(w, id);
+      const host = vi.fn(() => metafieldOk);
+      const options = manual ? { manual: true as const } : {};
+      const svc = shopApp(host, [], true, undefined, {
+        async resolveShopSession() {
+          await withTenantTransaction(w.pool, id, (db) =>
+            markTenantUninstalled(db, id, w.clock.now()),
+          );
+          expect(await ensureManagedShopifyTenant(w.pool, shop, w.clock.now())).toBe(id);
+          return session;
+        },
+      });
+      await expect(svc.syncProductReviewsToShopApp(id, "123", options)).rejects.toMatchObject({
+        code: "not_found",
+      });
+      expect(host).not.toHaveBeenCalled();
+      expect(
+        (await w.pool.query("select 1 from shop_app_sync_lease where tenant_id=$1", [id])).rows,
+      ).toEqual([]);
+      const fresh = shopApp(host, []);
+      await fresh.syncProductReviewsToShopApp(id, "123", options);
+      expect(host).toHaveBeenCalledOnce();
+    },
+  );
+
   it("writes every published rating and disclosure to the shop_app_sync metafield, failing closed", async () => {
     const { id: tenantId } = await w.tenant("shopapp.myshopify.com");
     await publishedProductReview(tenantId, "123456", 2, "sa-2");
@@ -1967,6 +2143,38 @@ describe("Shop App sync", () => {
       reviewCount: 1,
     });
     expect(calls).toHaveLength(1);
+  });
+
+  it("stops the old manual sync before resolving a session after a reinstall during lease contention", async () => {
+    const shop = "shop-lease-reinstall.myshopify.com";
+    const { id } = await w.tenant(shop);
+    await installTestShop(w, id);
+    await w.pool.query(
+      `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until)
+       values ($1,'464646',gen_random_uuid(),clock_timestamp()+ interval '1 minute')`,
+      [id],
+    );
+    let attempts = 0;
+    const pool = hookedPool(async () => {
+      if (++attempts !== 2) return;
+      await withTenantTransaction(w.pool, id, (db) => markTenantUninstalled(db, id, w.clock.now()));
+      expect(await ensureManagedShopifyTenant(w.pool, shop, w.clock.now())).toBe(id);
+      await w.pool.query(
+        "update shop_app_sync_lease set leased_until=clock_timestamp() where tenant_id=$1",
+        [id],
+      );
+    });
+    const resolveShopSession = vi.fn(async () => session);
+    const host = vi.fn(() => metafieldOk);
+    const svc = shopApp(host, [], true, undefined, { pool, resolveShopSession });
+    await expect(
+      svc.syncProductReviewsToShopApp(id, "464646", { manual: true }),
+    ).rejects.toMatchObject({ code: "not_found" });
+    expect(attempts).toBe(2);
+    expect(resolveShopSession).not.toHaveBeenCalled();
+    expect(host).not.toHaveBeenCalled();
+    await svc.syncProductReviewsToShopApp(id, "464646", { manual: true });
+    expect(host).toHaveBeenCalledOnce();
   });
 
   it("waits out another worker's live lease and reclaims it once it expires", async () => {

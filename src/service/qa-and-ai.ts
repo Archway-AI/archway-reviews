@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import type { FitLanguage } from "../domain/fit-evidence.ts";
+import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
+import { productFit } from "../store/fit-evidence.ts";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import {
@@ -29,12 +33,14 @@ import {
   type SummaryModelOutput,
   type SummaryReview,
 } from "../domain/qa-and-ai.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { assertReplySource, type ReplySource } from "../domain/reply-source.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
   assertTenantActive,
   bumpMatchingOpenRedactionJobsInTx,
   lockTenantLifecycle,
+  lockActiveTenantGeneration,
   lockTenantRedactionGateExclusive,
   lockTenantRedactionGateShared,
 } from "../store/tenants.ts";
@@ -86,7 +92,8 @@ async function saveTopicSet(
       : withCriticalKeywordTopics(modelTopics, keywordTopics);
   await store.saveTopics(db, tenant, product, topics, inputHash, generationSeq, now);
 }
-export type DraftProvider = (review: SummaryReview) => Promise<string>;
+export type DraftReview = SummaryReview & { readonly sourceLangHint?: string };
+export type DraftProvider = (review: DraftReview) => Promise<string>;
 /**
  * Counts one model call against the actor key and the tenant key together, or against neither.
  * A system call has no actor, so it passes only the tenant key.
@@ -245,14 +252,14 @@ export function createQaAndAiService({
     });
   }
 
-  /** Topics without a model call: the stored model topics recounted, or the keyword lexicon. */
+  /** Reuse model topics only if they describe the current reviews. Otherwise use the lexicon. */
   async function refreshTopics(tenant: string, product: string, inputHash: string) {
     const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
     await run(tenant, async (db) => {
       await assertTenantActive(db, tenant);
       if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
         throw new ReviewError("stale_revision");
-      const model = await store.modelTopicDefinitions(db, tenant, product);
+      const model = await store.modelTopicDefinitions(db, tenant, product, inputHash);
       await saveTopicSet(
         db,
         tenant,
@@ -307,19 +314,51 @@ export function createQaAndAiService({
   }
 
   return {
+    importYotpoQa(tenant: string, actor: Actor, batch: unknown, command: QaImportCommand) {
+      return importYotpoQa(pool, keyring, clock, tenant, actor, batch, command);
+    },
     async submitQuestion(
       tenant: string,
-      input: AuthoredText & { productId: string; email?: string },
+      input: AuthoredText & { productId: string; email?: string; submissionId?: string },
     ) {
+      const { submissionId } = input;
+      if (submissionId !== undefined && !isUuid(submissionId))
+        throw new ReviewError("invalid_command");
+      const digest =
+        submissionId === undefined
+          ? null
+          : createHash("sha256")
+              .update(canonicalUuid(tenant) + ":" + canonicalUuid(submissionId))
+              .digest("hex");
       const product = safeText(input.productId, 1, 512);
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
-      const created = await run(tenant, async (db) => {
+      const { created, replay } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
         await lockTenantRedactionGateShared(db, tenant);
         const now = clock.now();
-        const row = await store.insertQuestion(db, tenant, product, name, email, body, now);
+        const row = await store.insertQuestion(db, tenant, product, name, email, body, now, digest);
+        if (!row) {
+          const prior = digest && (await store.submittedQuestion(db, tenant, digest));
+          if (
+            !prior ||
+            prior.productId !== product ||
+            prior.authorDisplayName !== name ||
+            prior.body !== body
+          )
+            throw new ReviewError("command_conflict");
+          const { emailHmac: hash, emailKeyId, ...receipt } = prior;
+          const sameEmail =
+            input.email === undefined
+              ? hash === null && emailKeyId === null
+              : emailKeyId !== null &&
+                emailHmacsForKeys(keyring, tenant, input.email, [emailKeyId]).some(
+                  (e) => e.hmac === hash,
+                );
+          if (!sameEmail) throw new ReviewError("command_conflict");
+          return { created: receipt, replay: true };
+        }
         if (email && input.email !== undefined) {
           const rawEmail = input.email;
           await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
@@ -329,9 +368,9 @@ export function createQaAndAiService({
             now,
           });
         }
-        return row;
+        return { created: row, replay: false };
       });
-      if (onQaEvent) {
+      if (!replay && onQaEvent) {
         await Promise.resolve(
           onQaEvent({
             kind: "question.submitted",
@@ -434,6 +473,7 @@ export function createQaAndAiService({
       }
       const { before, updated } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
+        if (patch.state === "published") await store.lockPublishedParent(db, tenant, id);
         const current = await store.lockAnswer(db, tenant, id);
         if (current.state === "erased") throw new ReviewError("not_found");
         let body: string | undefined;
@@ -627,6 +667,17 @@ export function createQaAndAiService({
         return current === summary.inputHash ? summary : null;
       });
     },
+    getFitEvidence(
+      tenant: string,
+      product: string,
+      variant: string | null = null,
+      audience: "public" | "merchant" = "public",
+      language: FitLanguage = "en",
+    ) {
+      return run(tenant, (db) =>
+        productFit(db, tenant, product, variant, clock.now(), audience, language),
+      );
+    },
     /** The stored topics, only while they describe the reviews now published. Else empty. */
     getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {
       return run(tenant, async (db) => {
@@ -762,24 +813,50 @@ export function createQaAndAiService({
       }
       return { refreshed, modelCalls, failed, rateLimited };
     },
-    async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
+    async draftReplyForReview(
+      tenant: string,
+      id: string,
+      provider: DraftProvider,
+      actor: Actor,
+      expectedSource?: ReplySource,
+    ) {
       person(actor);
       checkId(id);
-      // No model call for an uninstalled or redacting tenant.
-      const { effectiveReason, ...review } = await run(tenant, async (db) => {
-        await assertTenantActive(db, tenant);
-        return store.decidedReview(db, tenant, id);
-      });
-      if (effectiveReason === "personal_info") {
-        throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
+      const readSource = () =>
+        run(tenant, async (db) => {
+          const generation = await lockActiveTenantGeneration(db, tenant);
+          const source = await store.decidedReview(db, tenant, id);
+          if (source.effectiveReason === "personal_info") {
+            throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
+          }
+          return { generation, source };
+        });
+      const { generation, source: review } = await readSource();
+      if (expectedSource !== undefined) assertReplySource(expectedSource, review);
+      const checkSource = async () => {
+        const current = await readSource();
+        if (current.generation !== generation)
+          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+        assertReplySource(review, current.source);
+        // Translation may correct the stored language without a new revision.
+        if (current.source.language !== review.language) throw new ReviewError("stale_revision");
+      };
+      // Shared budget admission and generation can each outlive the source or the installation.
+      if (limitAiGeneration) {
+        await spendAiBudget(tenant, actor);
+        await checkSource();
       }
-      const scrubbed: SummaryReview = {
-        ...review,
+      const scrubbed: DraftReview = {
+        ...(review.language ? { sourceLangHint: review.language } : {}),
+        id: review.id,
+        revision: review.revision,
+        rating: review.rating,
         title: review.title === null ? null : redactPiiForAi(review.title),
         body: review.body === null ? null : redactPiiForAi(review.body),
       };
-      await spendAiBudget(tenant, actor);
-      return validateAiDraftReply(await provider(scrubbed));
+      const draft = validateAiDraftReply(await provider(scrubbed));
+      await checkSource();
+      return draft;
     },
   };
 }

@@ -5,9 +5,10 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
 import {
-  PREVIEW_COLLECT_PATH,
+  previewCollectPath,
   SAMPLE_EMAIL_ITEMS,
   parseEmailTemplate,
+  previewEmailStep,
   renderReviewRequestEmail,
   safeHttpsUrl,
   type EmailItem,
@@ -15,12 +16,14 @@ import {
   type RenderedEmail,
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
+import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
   archwayContextHeaders,
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
+  sendSupportEmail,
 } from "../service/mail-providers.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import { withTenantTransaction } from "../store/db.ts";
@@ -50,13 +53,13 @@ export interface EmailTemplatesHandlerDeps {
 }
 
 /**
- * `send`: the test send goes to `sender`. `contextHeaders` is true when the provider starts a flow
- * from context headers instead of mailing the rendered email (Klaviyo), so the test send carries
- * them as a real request does. `capture`: the tenant captures mail, so the test send stays local.
+ * Klaviyo and Campaigns share the Resend transport name. Keep the actual adapter for the
+ * receipt and include context headers only when dispatching a Klaviyo event.
+ * `capture`: the tenant captures mail, so the test send stays local.
  * `mismatch`: the tenant names another adapter than the configured provider, so it is refused.
  */
 export type SenderAdapterCheck =
-  | { readonly kind: "send"; readonly contextHeaders?: boolean }
+  | { readonly kind: "send"; readonly provider?: "campaigns" | "klaviyo_event" }
   | { readonly kind: "capture" }
   | { readonly kind: "mismatch"; readonly provider: string };
 
@@ -65,7 +68,7 @@ interface Rendered {
   readonly fromName: string;
   readonly fromDomain: string;
   readonly collectUrl: string;
-  readonly step: "first" | "reminder";
+  readonly step: RequestStep;
 }
 
 function invalidContent(issues: string[]): Response {
@@ -160,8 +163,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
     const { requestPolicy: policy, widgets } = (await deps.core.exportProfile(tenantId)).profile;
     const saved: EmailTemplateConfig | undefined = policy.emailTemplate;
     const template = parseEmailTemplate(body.emailTemplate, saved, "emailTemplate", issues);
-    const step = body.step ?? "first";
-    if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+    const step = previewEmailStep(body.step, issues);
     // An explicit `locale` previews that language; otherwise the tenant's default locale applies.
     if (body.locale !== undefined && !isLocale(body.locale)) {
       issues.push(`locale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
@@ -178,10 +180,10 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (program?.enabled) incentiveDisclosure = program.disclosureText;
     }
     const base = trimTrailingSlashes(deps.publicBaseUrl ?? new URL(request.url).origin);
-    const collectUrl = `${base}${PREVIEW_COLLECT_PATH}`;
+    const collectUrl = `${base}${previewCollectPath(locale)}`;
     const email = renderReviewRequestEmail({
       template,
-      step: step as "first" | "reminder",
+      step,
       storeName: policy.senderName ?? "Your store",
       collectUrl,
       items: items ?? SAMPLE_EMAIL_ITEMS,
@@ -195,7 +197,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       fromName: policy.senderName ?? "Store Reviews",
       fromDomain: policy.senderDomain ?? "reviews.archwayai.com",
       collectUrl,
-      step: step as "first" | "reminder",
+      step,
     };
   }
 
@@ -252,7 +254,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       }
       let sent: Awaited<ReturnType<typeof deps.sender.send>>;
       try {
-        sent = await deps.sender.send({
+        sent = await sendSupportEmail(deps.sender, {
           idempotencyKey: `reviews-test:${tenantId}:${randomUUID()}`,
           workspaceId: tenantId,
           tenantKey: tenantId,
@@ -263,7 +265,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
           subject,
           html: email.html,
           text: email.text,
-          ...(adapter.contextHeaders
+          ...(adapter.provider === "klaviyo_event"
             ? {
                 headers: archwayContextHeaders("review_requested", {
                   collect_url: collectUrl,
@@ -281,7 +283,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       return jsonResponse(200, {
         sent: sent.ok && (sent.status === "sent" || sent.status === "queued"),
         status: sent.status,
-        provider: sent.provider,
+        provider: sent.provider === "resend" ? (adapter.provider ?? sent.provider) : sent.provider,
         subject,
         ...(sent.suppressReason ? { suppressReason: sent.suppressReason } : {}),
       });

@@ -1,12 +1,14 @@
 import { Badge, Button, Checkbox, SelectField, Switch } from "@archwayai/ui";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
+import { TeamReplies } from "./ReplyTemplates.tsx";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
+import type { ReplySource } from "../../../../../../src/domain/reply-source.ts";
 import {
   type AdminAffiliation,
   type AdminAuditEntry,
@@ -111,13 +113,21 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
   );
 }
 
+const emailCaption = {
+  unconfirmed: "Email status unconfirmed",
+  queued: "Queued for email",
+  accepted: "Accepted by email service",
+} as const;
+
 export function ReplyHistory(props: {
   readonly reviewId: string;
+  readonly deliveryCheck?: number | undefined;
   readonly replyCount: number;
   readonly reviewPublished: boolean;
-  readonly onShown?: () => void;
+  readonly notices: ReadonlyMap<string, string>;
+  readonly onShown: (replyId: string) => void;
 }) {
-  const { client } = useStudio();
+  const { client, revision } = useStudio();
   const formatTime = useStoreTime();
   const [paging, setPaging] = useState<{
     readonly offset: number;
@@ -127,15 +137,64 @@ export function ReplyHistory(props: {
   const replies = useResource(reviewRepliesKey(props.reviewId, offset), () =>
     client.listReviewReplies(props.reviewId, { limit: REPLIES_PAGE_SIZE, offset }),
   );
+  // History runs oldest first. Preserve the current page and any open reply editor.
+  const lastCheck = useRef({ check: props.deliveryCheck, revision });
+  const { reload } = replies;
+  useEffect(() => {
+    // A list invalidation already fetches history for the new revision.
+    if (
+      props.deliveryCheck !== undefined &&
+      props.deliveryCheck !== lastCheck.current.check &&
+      revision === lastCheck.current.revision
+    )
+      reload();
+    lastCheck.current = { check: props.deliveryCheck, revision };
+  }, [props.deliveryCheck, revision, reload]);
+  const checkingDelivery = props.deliveryCheck !== undefined;
   const previous = () =>
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const total = replies.status === "ready" ? replies.data.total : props.replyCount;
+  const { notices, onShown } = props;
+  const items = replies.status === "ready" ? replies.data.items : undefined;
+  // The email receipt can be uncertain even when the site update committed.
+  useEffect(() => {
+    if (!items || !notices.size) return;
+    for (const reply of items) {
+      if (reply.shownOnSite && notices.has(reply.id)) onShown(reply.id);
+    }
+  }, [items, notices, onShown]);
+  const noticeFor = (id: string) => {
+    const message = notices.get(id);
+    return message ? (
+      <p key={id} role="alert" data-reply-notice={id} className="text-sm text-ds-warning">
+        {message}
+      </p>
+    ) : null;
+  };
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
-        {props.replyCount} {props.replyCount === 1 ? "reply" : "replies"}
+        {total} {total === 1 ? "reply" : "replies"}
       </p>
+      {checkingDelivery && (
+        <>
+          <p role="status" className="text-xs text-ds-muted">
+            {replies.refreshing
+              ? "Refreshing reply history…"
+              : replies.stale || replies.status === "error"
+                ? "Reply history may be out of date. Refresh before checking delivery."
+                : "Newest replies appear last. Check email delivery separately."}
+          </p>
+          <Button size="sm" variant="secondary" disabled={replies.refreshing} onClick={reload}>
+            Refresh history
+          </Button>
+        </>
+      )}
+      {Array.from(notices.keys(), (id) =>
+        items?.some((item) => item.id === id) ? null : noticeFor(id),
+      )}
       <ResourceView resource={replies} label="replies">
         {(page) => (
           <>
@@ -159,26 +218,35 @@ export function ReplyHistory(props: {
                   ) : (
                     <>
                       <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
+                      {reply.shownOnSite ? null : noticeFor(reply.id)}
                       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                         <p className="text-xs text-ds-muted">
                           {formatTime(reply.createdAt)} ·{" "}
                           {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
                           {reply.emailed
-                            ? reply.emailUnconfirmed
-                              ? " · Email not confirmed"
-                              : " · Emailed to buyer"
+                            ? checkingDelivery
+                              ? " · Email requested"
+                              : reply.emailStatus
+                                ? ` · ${emailCaption[reply.emailStatus]}`
+                                : reply.emailUnconfirmed
+                                  ? " · Email not confirmed"
+                                  : " · Email status unavailable"
                             : ""}
                         </p>
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
-                            {reply.shownOnSite || !props.reviewPublished ? null : (
+                            <p className="text-xs text-ds-muted">Email replies can't be edited</p>
+                            {checkingDelivery ||
+                            reply.emailUnconfirmed ||
+                            reply.emailStatus === "unconfirmed" ||
+                            reply.shownOnSite ||
+                            !props.reviewPublished ? null : (
                               <ShowOnSite
                                 reviewId={props.reviewId}
                                 replyId={reply.id}
                                 onShown={() => {
                                   replies.reload();
-                                  props.onShown?.();
+                                  onShown(reply.id);
                                 }}
                               />
                             )}
@@ -375,31 +443,165 @@ function ReplyEditor(props: {
 /** A reply whose sending ended without an answer. The server may have stored and emailed it. */
 interface OpenReply {
   readonly id: string;
+  readonly commandId: string;
   readonly reviewId: string;
   readonly text: string;
   readonly to: string | null;
 }
 
-export function ReplyComposer(props: { readonly item: DecidedItem; readonly autoFocus?: boolean }) {
-  const { client } = useStudio();
+type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
+
+function refusedReplySource(error: unknown): boolean {
+  if (!(error instanceof ReviewsAdminApiError)) return false;
+  const detail = error.detail as { readonly reason?: unknown } | null;
+  return (
+    (error.status === 409 && error.code === "stale_revision") ||
+    (error.status === 404 && error.code === "not_found") ||
+    (error.status === 409 &&
+      error.code === "illegal_transition" &&
+      detail?.reason === "tenant_inactive") ||
+    (error.status === 422 &&
+      error.code === "invalid_content" &&
+      detail?.reason === "personal_info_redacted")
+  );
+}
+
+// Navigation aids only. A match says nothing about the truth of the claim.
+const DRAFT_TERMS = [
+  [
+    "Find refund",
+    /(?<!\p{L})(?:refund(?:s|ed|ing)?|reembolsos?|reembolsamos|reembolsad[oa]s?|reembolsaremos)(?!\p{L})/iu,
+  ],
+  [
+    "Find replacement",
+    /(?<!\p{L})(?:replacements?|replaced|reemplazos?|repuestos?|sustituci[oó]n)(?!\p{L})/iu,
+  ],
+  [
+    "Find delivery",
+    /(?<!\p{L})(?:deliver(?:y|ed|ies|ing)?|ship(?:ped|ping|ments?)?|arriv(?:e|es|ed|al)|env[ií]os?|enviamos|enviad[oa]s?|entrega(?:s|mos|d[oa]s?)?|llegar[áa]n?)(?!\p{L})/iu,
+  ],
+] as const;
+
+export function ReplyComposer(props: {
+  readonly item: DecidedItem;
+  readonly autoFocus?: boolean;
+  readonly sourceUnavailable?: boolean;
+}) {
+  const { client, invalidate } = useStudio();
   const [body, setBody] = useState("");
-  const [shownOnSite, setShownOnSite] = useState(true);
+  const [privateDraft, setPrivateDraft] = useState(false);
+  const [publicChoice, setShownOnSite] = useState<boolean | null>(null);
+  const shownOnSite = publicChoice ?? !props.item.unconfirmedEmail;
+  // Once a warning removes the public default, refreshing history must not restore it.
+  useEffect(() => {
+    if (props.item.unconfirmedEmail) setShownOnSite((choice) => choice ?? false);
+  }, [props.item.unconfirmedEmail]);
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
-  const [aiDraft, setAiDraft] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [aiReview, setAiReview] = useState<AiReview>("manual");
+  const [historyCheck, setHistoryCheck] = useState(0);
+  const [hasPosted, setHasPosted] = useState(false);
+  const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const clearNotice = useCallback((replyId: string) => {
+    setNotices((current) => {
+      if (!current.has(replyId)) return current;
+      const next = new Map(current);
+      next.delete(replyId);
+      return next;
+    });
+  }, []);
   const [openReplies, setOpenReplies] = useState<readonly OpenReply[]>([]);
 
+  const editor = useRef<HTMLTextAreaElement>(null);
   const bodyRef = useRef(body);
   bodyRef.current = body;
   const submittedRef = useRef("");
+  const commandId = useRef<{ reviewId: string; id: string } | null>(null);
   const draftSeqRef = useRef(0);
+  const sourceUnavailable = props.sourceUnavailable === true;
+
+  useEffect(() => {
+    draftSeqRef.current++;
+    setAiReview((current) => (current === "manual" ? current : "stale"));
+  }, [
+    props.item.id,
+    props.item.decision.id,
+    props.item.revisionN,
+    props.item.title,
+    props.item.body,
+    props.item.state,
+  ]);
+
+  useEffect(() => {
+    draftSeqRef.current++;
+    setAiReview((current) =>
+      typeof current === "object" && current.checked ? { ...current, checked: false } : current,
+    );
+  }, [sourceUnavailable]);
 
   const lint = lintMerchantReply(body);
-  const reviewed = lint.clean || override;
+  const stale =
+    aiReview === "stale" ||
+    (typeof aiReview === "object" &&
+      (aiReview.source.revision !== props.item.revisionN ||
+        aiReview.source.decisionId !== props.item.decision.id));
+  const reviewed =
+    aiReview === "manual" ||
+    (typeof aiReview === "object" && aiReview.checked && !sourceUnavailable && !stale);
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
-  const canSend = body.trim() !== "" && (shownOnSite || emailed) && emailOk && reviewed;
+  const canSend =
+    (!privateDraft || (!shownOnSite && emailed)) &&
+    body.trim() !== "" &&
+    (shownOnSite || emailed) &&
+    emailOk &&
+    (lint.clean || override) &&
+    reviewed;
+
+  function finishCommand() {
+    commandId.current = null;
+    setHistoryCheck(0);
+  }
+
+  function releaseDestination() {
+    // A public choice belongs to one draft. Never switch a private draft to public on clear.
+    setShownOnSite(shownOnSite && !props.item.unconfirmedEmail ? null : false);
+  }
+
+  function clearDraft() {
+    releaseDestination();
+    finishCommand();
+    setBody("");
+    setRecipientEmail("");
+    setPrivateDraft(false);
+    setOverride(false);
+    setAiReview("manual");
+  }
+
+  function handleReplyError(error: unknown, attempt?: "first" | "retry"): never {
+    // A definitive refusal cannot rule out delivery on an earlier attempt.
+    if (refusedReplySource(error)) {
+      if (attempt === "first") finishCommand();
+      setAiReview((current) => (current === "manual" ? current : "stale"));
+      invalidate();
+    } else if (attempt && isAnswerAboutReply(error)) {
+      finishCommand();
+    } else if (attempt) {
+      if (
+        attempt === "first" &&
+        error instanceof ReviewsAdminApiError &&
+        error.status === 422 &&
+        error.code === "invalid_content"
+      ) {
+        // The service validates the text and recipient before saving or sending.
+        finishCommand();
+      } else {
+        setHistoryCheck((previous) => previous + 1);
+        if (emailed) invalidate();
+      }
+    }
+    throw error;
+  }
 
   const reviewId = props.item.id;
   const text = body.trim();
@@ -412,30 +614,40 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
 
   const send = useAction(
     async () => {
-      setNotice(null);
+      if (!canSend) throw new Error("The reply is not ready to send.");
       submittedRef.current = body;
+      // Pin the chosen destination across a retry, even if history refreshes mid-request.
+      setShownOnSite(shownOnSite);
+      // An email-only attempt stays private even when its response is lost.
+      if (emailed && !shownOnSite) setPrivateDraft(true);
+      const current = commandId.current?.reviewId === reviewId ? commandId.current.id : undefined;
+      const firstSend = !same && !current;
       const id = same?.id ?? crypto.randomUUID();
+      const command = same?.commandId ?? current ?? crypto.randomUUID();
+      commandId.current = { reviewId, id: command };
       const others = openReplies.filter((open) => open.id !== id);
+      const attempt = { id, reviewId, text, to, commandId: command };
       try {
         const reply = await client.postReply(reviewId, {
           replyId: id,
+          commandId: command,
+          ...(typeof aiReview === "object" ? { expectedSource: aiReview.source } : {}),
           body: text,
           shownOnSite,
           emailed,
           ...(to === null ? {} : { recipientEmail: to }),
           ...(override && !lint.clean ? { leadOverride: true } : {}),
         });
-        // Once an email surely reached the buyer, the next one is another message.
         const emailSure = to !== null && !reply.emailUnconfirmed;
         setOpenReplies([
           ...others.filter((open) => open.reviewId !== reviewId || !emailSure),
-          ...(reply.emailUnconfirmed ? [{ id, reviewId, text, to }] : []),
+          ...(reply.emailUnconfirmed ? [attempt] : []),
         ]);
         return reply;
       } catch (error) {
         const closed = same ? isAnswerAboutReply(error) : isDefiniteWriteRejection(error);
-        setOpenReplies(closed ? others : [...others, { id, reviewId, text, to }]);
-        throw error;
+        setOpenReplies(closed ? others : [...others, attempt]);
+        return handleReplyError(error, firstSend ? "first" : "retry");
       }
     },
     {
@@ -443,14 +655,19 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         reply.emailUnconfirmed
           ? "Reply saved. We could not confirm the email."
           : reply.notice
-            ? "Email sent. The reply may not be on your site."
-            : "Reply sent",
+            ? "Check the reply and email status."
+            : "Reply saved",
       onSuccess: (reply) => {
-        setNotice(reply.notice ?? null);
-        if (bodyRef.current !== submittedRef.current) return;
-        setBody("");
-        setOverride(false);
-        setAiDraft(false);
+        setHasPosted(true);
+        const message = reply.notice;
+        if (message) setNotices((current) => new Map(current).set(reply.id, message));
+        else clearNotice(reply.id);
+        if (reply.emailUnconfirmed) {
+          setHistoryCheck((previous) => previous + 1);
+          return;
+        }
+        if (bodyRef.current === submittedRef.current) clearDraft();
+        else finishCommand();
       },
     },
   );
@@ -458,9 +675,13 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
     async () => {
       const requestId = ++draftSeqRef.current;
       const bodyAtStart = bodyRef.current;
-      const { draftBody } = await client.draftAiReply(props.item.id);
+      const source = { revision: props.item.revisionN, decisionId: props.item.decision.id };
+      const { draftBody } = await client
+        .draftAiReply(props.item.id, source)
+        .catch(handleReplyError);
       return {
         draftBody,
+        source,
         fresh: () => requestId === draftSeqRef.current && bodyRef.current === bodyAtStart,
       };
     },
@@ -469,48 +690,186 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       success: ({ fresh }) =>
         fresh()
           ? "AI draft added. Review it before sending."
-          : "AI draft discarded because the reply changed meanwhile.",
-      onSuccess: ({ draftBody, fresh }) => {
+          : "AI draft discarded because the review or reply changed.",
+      onSuccess: ({ draftBody, source, fresh }) => {
         if (!fresh()) return;
         setBody(draftBody);
-        setAiDraft(true);
+        setAiReview({ source, checked: false });
         setOverride(false);
       },
     },
   );
 
+  // The action clears its last error as soon as a retry starts. Delivery is still uncertain.
+  const checkDelivery = historyCheck > 0;
   return (
     <SectionCard
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
-      {props.item.replyCount > 0 ? (
+      {props.item.unconfirmedEmail && (
+        <div className="space-y-2">
+          <p role="status" className="text-sm text-ds-warning">
+            An earlier email for this review may have gone through. Check delivery before sending
+            another reply.
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => invalidate()}>
+            Refresh email status
+          </Button>
+        </div>
+      )}
+      {props.item.replyCount > 0 || hasPosted || checkDelivery ? (
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
+          deliveryCheck={checkDelivery ? historyCheck : undefined}
           reviewPublished={props.item.state === "published"}
-          onShown={() => setNotice(null)}
+          notices={notices}
+          onShown={clearNotice}
         />
       ) : null}
 
+      <TeamReplies
+        disabled={send.disabled || draft.disabled}
+        hasBody={body !== "" || aiReview !== "manual"}
+        insert={(t) => {
+          if (bodyRef.current !== "" || aiReview !== "manual" || draft.disabled || send.disabled)
+            return;
+          draftSeqRef.current++;
+          const personal = t.channel === "private";
+          setBody(t.body);
+          setOverride(false);
+          setPrivateDraft(personal);
+          setRecipientEmail("");
+          setShownOnSite(!personal);
+          setEmailed(personal);
+        }}
+      />
+      {privateDraft && (
+        <p role="status" className="text-sm">
+          Private email only. {aiReview === "manual" ? "Clear the draft" : "Discard the AI draft"}{" "}
+          to change destinations.
+        </p>
+      )}
       <Field label="Your reply">
         {(id) => (
           <textarea
+            ref={editor}
+            key={aiReview === "manual" ? "manual" : "ai"}
             id={id}
             rows={5}
             autoFocus={props.autoFocus === true}
             className={inputClass}
             value={body}
             readOnly={send.pending || draft.pending}
+            dir="auto"
             onChange={(event) => {
+              draftSeqRef.current++;
               setBody(event.target.value);
-              setAiDraft(false);
+              if (event.target.value === "" && aiReview === "manual") {
+                finishCommand();
+                releaseDestination();
+                setPrivateDraft(false);
+                setRecipientEmail("");
+              } else if (typeof aiReview === "object" && aiReview.checked) {
+                setAiReview({ ...aiReview, checked: false });
+              }
               setOverride(false);
             }}
           />
         )}
       </Field>
-      {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}
+      {checkDelivery ? (
+        <p role="alert" className="text-sm text-ds-warning">
+          Check delivery and reply history before clearing this draft. The last attempt may have
+          succeeded.
+        </p>
+      ) : null}
+      {sourceUnavailable && (
+        <p role="status" className="text-sm">
+          AI replies are paused until the latest review is available.
+        </p>
+      )}
+      {aiReview !== "manual" ? (
+        <div className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
+          <Badge tone="agent">AI draft, review before sending</Badge>
+          <p>
+            Check refunds, replacements and delivery promises against your records. Remove anything
+            you can’t confirm.
+          </p>
+          {!stale && !sourceUnavailable && (
+            <div className="flex flex-wrap gap-2 empty:hidden">
+              {DRAFT_TERMS.map(([label, pattern]) => {
+                if (!pattern.test(body)) return null;
+                return (
+                  <Button
+                    key={label}
+                    size="sm"
+                    variant="ghost"
+                    type="button"
+                    disabled={send.pending || draft.pending}
+                    onClick={() => {
+                      const field = editor.current;
+                      if (!field) return;
+                      // The textarea normalizes CR and CRLF to LF. Its offsets
+                      // can differ from those of the provider's original draft.
+                      const match = pattern.exec(field.value);
+                      if (!match) return;
+                      field.focus();
+                      field.setSelectionRange(match.index, match.index + match[0].length);
+                    }}
+                  >
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
+          {stale && (
+            <p role="alert">
+              The review changed.{" "}
+              {privateDraft
+                ? "Discard this draft to start over."
+                : "Generate a new draft or discard this one."}
+            </p>
+          )}
+          {!sourceUnavailable && !stale && (
+            <details>
+              <summary className="cursor-pointer font-medium">Compare with the review</summary>
+              {props.item.title && (
+                <p dir="auto" className="mt-2 font-medium [overflow-wrap:anywhere]">
+                  {props.item.title}
+                </p>
+              )}
+              <p dir="auto" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {props.item.body || "No written review."}
+              </p>
+            </details>
+          )}
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={
+                typeof aiReview === "object" && aiReview.checked && !stale && !sourceUnavailable
+              }
+              disabled={stale || sourceUnavailable || send.pending || draft.pending || !body.trim()}
+              onCheckedChange={(value) =>
+                setAiReview((current) =>
+                  typeof current === "object" ? { ...current, checked: value === true } : current,
+                )
+              }
+            />
+            <span>I checked this reply against the review and our records.</span>
+          </label>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={send.pending || draft.pending}
+            onClick={clearDraft}
+          >
+            Discard AI draft
+          </Button>
+        </div>
+      ) : null}
       {!lint.clean ? (
         <div
           role="alert"
@@ -537,6 +896,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={shownOnSite}
+            disabled={privateDraft || send.pending}
             onCheckedChange={setShownOnSite}
             aria-label="Show publicly on site"
           />
@@ -545,7 +905,11 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <label className="flex items-center gap-2 text-sm">
           <Switch
             checked={emailed}
-            onCheckedChange={setEmailed}
+            disabled={privateDraft || send.pending}
+            onCheckedChange={(enabled) => {
+              setEmailed(enabled);
+              if (enabled) setShownOnSite(false);
+            }}
             aria-label="Email privately to buyer"
           />
           Email privately to buyer
@@ -562,6 +926,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
               type="email"
               autoComplete="off"
               className={inputClass}
+              readOnly={send.pending}
               value={recipientEmail}
               onChange={(event) => setRecipientEmail(event.target.value)}
             />
@@ -569,11 +934,15 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         </Field>
       ) : null}
 
-      {notice ? (
-        <p role="alert" data-reply-notice="" className="text-sm text-ds-warning">
-          {notice}
-        </p>
-      ) : null}
+      <p className="text-sm font-medium" role="status">
+        {shownOnSite
+          ? emailed
+            ? "Visible publicly and emailed to the buyer"
+            : "Visible publicly on the storefront"
+          : emailed
+            ? "Private email to the buyer only"
+            : "Choose where to send this reply"}
+      </p>
       {contentErrorCopy(send.error)?.map((line) => (
         <p key={line} role="alert" className="text-sm text-ds-danger">
           {line}
@@ -590,7 +959,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         <Button
           size="sm"
           variant="secondary"
-          disabled={draft.disabled || send.pending}
+          disabled={sourceUnavailable || privateDraft || draft.disabled || send.pending}
           onClick={() => void draft.run()}
         >
           {draft.pending ? "Drafting…" : "Draft with AI"}

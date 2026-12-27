@@ -84,6 +84,58 @@ function harness(status: number, payload: unknown) {
   return { calls, client: createReviewsAdminClient({ baseUrl: BASE, fetchImpl }) };
 }
 
+it.each(["exportReviewRows", "exportReviewRatings"] as const)(
+  "caps %s before parsing and cancels overlong streams",
+  async (name) => {
+    const limit = 1536 * 1024;
+    const run = (n: number) =>
+      createReviewsAdminClient({
+        baseUrl: BASE,
+        fetchImpl: async () => new Response("[]".padEnd(n)),
+      })[name]();
+    await expect(run(limit)).resolves.toEqual([]);
+    await expect(run(limit + 1)).rejects.toMatchObject({ status: 413 });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("[]"));
+        c.enqueue(new Uint8Array(limit).fill(32));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client[name]()).rejects.toMatchObject({ status: 413 });
+    expect(cancelled).toBe(true);
+  },
+);
+
+it.each(["stalled", "rejected"])(
+  "reports an oversized export even when cancellation is %s",
+  async (mode) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(1536 * 1024 + 1));
+      },
+      cancel() {
+        return mode === "stalled"
+          ? new Promise<void>(() => {})
+          : Promise.reject(new Error("closed upstream"));
+      },
+    });
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(body),
+    });
+    await expect(client.exportReviewRows()).rejects.toMatchObject({ status: 413 });
+  },
+  2000,
+);
+
 async function failure(
   run: (c: ReviewsAdminClient) => Promise<unknown>,
   status: number,
@@ -417,6 +469,20 @@ const QR_CODE = {
   filename: "archway-reviews-qr-store.svg",
 };
 
+const SHOP_BATCH = {
+  startedAt: DATE,
+  finishedAt: new Date(DATE.getTime() + 1000),
+  status: "completed",
+  counts: {
+    created: 8,
+    queuedForModeration: 8,
+    merged: 2,
+    tombstoneSkipped: 1,
+    unmapped: 0,
+    conflicts: 0,
+  },
+} as const;
+
 const rows: readonly Row[] = [
   {
     name: "getStoreQrCode",
@@ -433,12 +499,33 @@ const rows: readonly Row[] = [
     respond: QR_CODE,
   },
   {
+    name: "setPendingEscalation",
+    run: (c) => c.setPendingEscalation(ID, { revision: 2, version: 0, escalated: true }),
+    method: "POST",
+    path: `/v1/admin/moderation/items/${ID_SEG}/escalation`,
+    body: { revision: 2, version: 0, escalated: true },
+    respond: { version: 1, escalated: true },
+  },
+  {
     name: "getModerationItem",
     run: (c) => c.getModerationItem("r"),
     method: "GET",
     path: "/v1/admin/moderation/items/r",
     respond: moderationItem(ISO),
     result: moderationItem(DATE),
+  },
+  {
+    name: "exportReviewRatings for the full filtered set",
+    run: (c) =>
+      c.exportReviewRatings({
+        buyer: "verified",
+        media: "video",
+        source: "import_yotpo",
+        state: "published",
+      }),
+    method: "GET",
+    path: "/v1/admin/reviews?export=ratings&source=import_yotpo&media=video&buyer=verified&state=published",
+    respond: [{ scope: "product", id: "42", stars: [1, 0, 0, 0, 1] }],
   },
   {
     name: "listDecidedReviews (no options)",
@@ -834,6 +921,14 @@ const rows: readonly Row[] = [
     },
   },
   {
+    name: "getShopIntake",
+    run: (c) => c.getShopIntake(),
+    method: "GET",
+    path: "/v1/admin/shop-app/intake",
+    respond: wire({ batches: [SHOP_BATCH] }),
+    result: { batches: [SHOP_BATCH] },
+  },
+  {
     name: "syncShopApp",
     run: (c) => c.syncShopApp({ productId: "p1" }),
     method: "POST",
@@ -998,6 +1093,32 @@ const rows: readonly Row[] = [
 ];
 
 describe("admin client route table", () => {
+  it("pins the same review on AI draft and send while preserving legacy requests", async () => {
+    const expectedSource = { revision: 3, decisionId: "83aae550-1574-4ca5-90c5-2e4cd822de30" };
+    const draft = harness(200, {
+      draftBody: "Thanks.",
+      lint: { clean: true, hits: [] },
+      requiresHumanApproval: true,
+    });
+    await draft.client.draftAiReply(ID, expectedSource);
+    await draft.client.draftAiReply(ID);
+    const draftUrl = `${BASE}/v1/admin/ai/reviews/${ID_SEG}/draft-reply`;
+    expect(draft.calls).toEqual([
+      { method: "POST", url: draftUrl, body: { expectedSource } },
+      { method: "POST", url: draftUrl, body: undefined },
+    ]);
+    const reply = harness(200, { id: "reply-1", reviewId: ID, shownOnSite: true, emailed: false });
+    const manual = { body: "Thanks.", shownOnSite: true, emailed: false };
+    const generated = { ...manual, commandId: crypto.randomUUID(), expectedSource };
+    await reply.client.postReply(ID, generated);
+    await reply.client.postReply(ID, manual);
+    const replyUrl = `${BASE}/v1/admin/reviews/${ID_SEG}/replies`;
+    expect(reply.calls).toEqual([
+      { method: "POST", url: replyUrl, body: generated },
+      { method: "POST", url: replyUrl, body: manual },
+    ]);
+  });
+
   it.each(rows)("$name", async (row) => {
     const { calls, client } = harness(200, row.respond);
     const result = await row.run(client);
@@ -1121,7 +1242,93 @@ describe("admin client malformed 200 bodies", () => {
 });
 
 const invalid = { status: 200, code: "invalid_response" };
+
+it("accepts only complete variant targets from the question API", async () => {
+  const question = {
+    ...QUESTION,
+    scope: "variants",
+    variantProductId: "boots",
+    variantIds: ["small", "large"],
+  };
+  const { client } = harness(200, wire({ questions: [question] }));
+  await expect(client.listCustomQuestions()).resolves.toEqual([question]);
+  for (const changes of [
+    { variantProductId: undefined },
+    { variantIds: [] },
+    { variantIds: ["a", "a"] },
+    { productIds: ["boots"] },
+    { scope: "store" },
+  ]) {
+    const response = wire({ questions: [{ ...question, ...changes }] });
+    expect(await failure((c) => c.listCustomQuestions(), 200, response)).toMatchObject(invalid);
+  }
+});
 const queueItem = moderationItem(ISO);
+
+describe("Shop intake", () => {
+  it("keeps an empty history distinct from a completed batch without usable counts", async () => {
+    for (const batches of [[], [{ ...SHOP_BATCH, counts: null }]]) {
+      const { client } = harness(200, { batches });
+      await expect(client.getShopIntake()).resolves.toEqual({ batches });
+    }
+  });
+
+  const { counts } = SHOP_BATCH;
+  const fullHistory = Array.from({ length: 10 }, () => ({
+    ...SHOP_BATCH,
+    counts: { ...counts, created: 1000, queuedForModeration: 1000, merged: 0, tombstoneSkipped: 0 },
+  }));
+  it("accepts ten batches with tied start times and counters at the limit", async () => {
+    const history = { batches: fullHistory };
+    await expect(harness(200, history).client.getShopIntake()).resolves.toEqual(history);
+  });
+
+  const badResponses: [string, unknown][] = [
+    ["a bare list", [SHOP_BATCH]],
+    ["a non-list history", { batches: SHOP_BATCH }],
+    ["extra response fields", { batches: [], tenantId: "other" }],
+    ["more than ten batches", { batches: [...fullHistory, SHOP_BATCH] }],
+    ["oldest first", { batches: [{ ...SHOP_BATCH, startedAt: new Date(0) }, SHOP_BATCH] }],
+  ];
+  it.each(badResponses)("rejects %s", async (_why, body) => {
+    await expect(harness(200, body).client.getShopIntake()).rejects.toMatchObject(invalid);
+  });
+
+  const badBatches: [string, Record<string, unknown>][] = [
+    ["an identifier", { id: "batch-1" }],
+    ["a rating", { rating: 5 }],
+    ["an unknown status", { status: "published" }],
+    ["an impossible date", { startedAt: "2026-02-30T00:00:00.000Z" }],
+    ["a numeric end time", { finishedAt: DATE.getTime() }],
+    ["an end before the start", { finishedAt: new Date(0) }],
+    ["a finished running batch", { status: "running", counts: null }],
+    ["unfinished totals", { finishedAt: null }],
+    ["failed totals", { status: "failed" }],
+    ["running totals", { status: "running", finishedAt: null }],
+    ["missing counts", { counts: undefined }],
+    ["a missing counter", { counts: { ...counts, conflicts: undefined } }],
+    ["an extra counter", { counts: { ...counts, publishedOnImport: 1 } }],
+    ["a negative counter", { counts: { ...counts, merged: -1 } }],
+    ["a fractional counter", { counts: { ...counts, unmapped: 0.5 } }],
+    ["a string counter", { counts: { ...counts, created: "8" } }],
+    ["an oversized counter", { counts: { ...counts, tombstoneSkipped: 1001 } }],
+    ["more queued than created", { counts: { ...counts, queuedForModeration: 9 } }],
+  ];
+  it.each(badBatches)("rejects a batch with %s", async (_why, patch) => {
+    const body = { batches: [{ ...SHOP_BATCH, ...patch }] };
+    await expect(harness(200, body).client.getShopIntake()).rejects.toMatchObject(invalid);
+  });
+
+  it.each([
+    [401, "unauthorized"],
+    [403, "actor_not_allowed"],
+    [404, "not_found"],
+  ] as const)("preserves %i without a fallback request", async (status, code) => {
+    const { client, calls } = harness(status, { error: code });
+    await expect(client.getShopIntake()).rejects.toMatchObject({ status, code });
+    expect(calls).toHaveLength(1);
+  });
+});
 
 describe("W2B attribution summary validation", () => {
   const bad: readonly (readonly [string, object])[] = [
@@ -1294,6 +1501,20 @@ describe("R7 P2-05 nested elements Studio reads", () => {
 const EVERY_JSON_CALL = {
   getModerationQueue: (c) => c.getModerationQueue(),
   getModerationItem: (c) => c.getModerationItem("r"),
+  setPendingEscalation: (c) =>
+    c.setPendingEscalation("r", { revision: 2, version: 0, escalated: true }),
+  bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
+  getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+  saveReviewFollowUp: (c) =>
+    c.saveReviewFollowUp("rev-d-201", {
+      version: 0,
+      tags: ["fit"],
+      note: "Review with team",
+      escalated: false,
+      assignment: "claim",
+    }),
+  exportReviewRows: (c) => c.exportReviewRows(),
+  exportReviewRatings: (c) => c.exportReviewRatings(),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
   listProducts: (c) => c.listProducts(),
@@ -1327,6 +1548,7 @@ const EVERY_JSON_CALL = {
   dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries(),
   getGsrEligibility: (c) => c.getGsrEligibility(),
   getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(),
+  getShopIntake: (c) => c.getShopIntake(),
   syncShopApp: (c) => c.syncShopApp({ productId: "p" }),
   ingestShopApp: (c) => c.ingestShopApp({ reviews: [] }),
   getConfigSchema: (c) => c.getConfigSchema(),
@@ -1347,6 +1569,7 @@ const EVERY_JSON_CALL = {
   postReply: (c) => c.postReply("r", { body: "b", shownOnSite: true, emailed: false }),
   editReply: (c) => c.editReply("r", "p", { body: "b" }),
   showReply: (c) => c.showReply("r", "p"),
+  getFitEvidence: (c) => c.getFitEvidence("boots"),
   listQaQueue: (c) => c.listQaQueue(),
   moderateQuestion: (c) => c.moderateQuestion("q", "published"),
   answerQuestion: (c) => c.answerQuestion("q", { body: "b" }),
@@ -1410,6 +1633,11 @@ const EVERY_JSON_CALL = {
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
   getAttributionSummary: (c) => c.getAttributionSummary(),
+  getReplyTemplates: (c) => c.getReplyTemplates(),
+  setReplyTemplates: (c) => c.setReplyTemplates({ version: 0, templates: [] }),
+  getReviewViews: (c) => c.getReviewViews(),
+  setReviewViews: (c) => c.setReviewViews({ version: 0, views: [] }),
+  previewImport: (c) => c.previewImport({ format: "judgeme", payload: "body,rating\nGreat,5" }),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
   copyImportPictures: (c) => c.copyImportPictures({ format: "judgeme", payload: "", from: 0 }),
   listImports: (c) => c.listImports(),
@@ -2423,11 +2651,11 @@ describe("R12 P2-05/06/07 strict list issuance, config/profile, and domain enum 
     expect(await failure(run, 200, body)).toMatchObject(invalid);
   });
 
-  it.each(["checks_not_passed", "order_already_rewarded"])(
-    "accepts the %s refusal on issueIncentive",
+  it.each(["offer_changed", "order_inactive", "checks_not_passed", "order_already_rewarded"])(
+    "reports the incentive refusal %s",
     async (reason) => {
-      const result = await harness(200, { issued: false, reason }).client.issueIncentive("r1");
-      expect(result).toEqual({ issued: false, reason });
+      const result = { issued: false, reason };
+      expect(await harness(200, result).client.issueIncentive("r1")).toEqual(result);
     },
   );
 

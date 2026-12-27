@@ -11,8 +11,16 @@ import {
 } from "../domain/incentive-disclosure.ts";
 import { isRecord } from "../domain/policy.ts";
 import { insiderLabel } from "../domain/syndication-feed.ts";
-import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { SHOP_APP_INGEST_MAX_REVIEWS, type ShopIntake } from "../domain/shop-intake.ts";
+import {
+  requiredRow,
+  withRepeatableReadTenantTransaction,
+  withTenantTransaction,
+  type Db,
+} from "../store/db.ts";
+import { tenantInstall } from "../store/setup-status.ts";
+import { readShopIntake } from "../store/shop-intake.ts";
+import { assertTenantActive, lockActiveTenantGeneration } from "../store/tenants.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   HostAdapterError,
@@ -29,7 +37,7 @@ export const SHOP_APP_SYNC_NAMESPACE = WIDGET_NAMESPACE;
 export const SHOP_APP_SYNC_KEY = "shop_app_sync";
 /** Newest reviews written to the metafield; the summary always counts every review. */
 export const SHOP_APP_SYNC_MAX_REVIEWS = 100;
-export const SHOP_APP_INGEST_MAX_REVIEWS = 1000;
+export { SHOP_APP_INGEST_MAX_REVIEWS };
 export const SHOP_APP_SYNC_MAX_PAYLOAD_BYTES = 1_500_000;
 
 export const SHOP_APP_SOURCE: ImportSource = "shop_app";
@@ -196,6 +204,12 @@ export function normalizeShopAppReview(
 
 export type ShopAppSyncService = ReturnType<typeof createShopAppSyncService>;
 
+async function assertShopInstalled(db: Db, tenantId: string) {
+  const installation = await tenantInstall(db, tenantId);
+  if (!installation?.connected || installation.host !== "shopify")
+    throw new ReviewError("not_found");
+}
+
 export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   const { pool, clock, importer } = deps;
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
@@ -212,12 +226,21 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
       }
     : null;
 
-  async function claimLease(tenantId: string, productId: string, key: string): Promise<string> {
+  async function claimLease(
+    tenantId: string,
+    productId: string,
+    key: string,
+    manual: boolean,
+  ): Promise<{ token: string; generation: string }> {
     const token = randomUUID();
+    let initialGeneration: string | undefined;
     const giveUpAt = performance.now() + leaseWaitMs;
     for (;;) {
       const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
-        await assertTenantActive(db, tenantId);
+        const generation = await lockActiveTenantGeneration(db, tenantId);
+        initialGeneration ??= generation;
+        if (generation !== initialGeneration) throw new ReviewError("not_found");
+        if (manual) await assertShopInstalled(db, tenantId);
         const params = [tenantId, productId, token, leaseMs / 1000];
         const won = await db.query(
           `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until, updated_at)
@@ -229,7 +252,7 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
            returning lease_token`,
           params,
         );
-        if (won.rowCount !== 1) return false;
+        if (won.rowCount !== 1) return null;
         await db.query(
           `update shop_app_sync_lease
            set leased_until = clock_timestamp() + make_interval(secs => $4),
@@ -237,9 +260,9 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
            where tenant_id = $1 and product_id = $2 and lease_token = $3`,
           params,
         );
-        return true;
+        return { token, generation };
       });
-      if (claimed) return token;
+      if (claimed) return claimed;
       const left = giveUpAt - performance.now();
       if (left <= 0) {
         throw new HostAdapterError("lease_busy", "Another worker is syncing this product");
@@ -259,6 +282,14 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   }
 
   return {
+    async shopIntake(tenantId: string): Promise<ShopIntake> {
+      const result = await withRepeatableReadTenantTransaction(pool, tenantId, (db) =>
+        readShopIntake(db, tenantId),
+      );
+      if (!result) throw new ReviewError("not_found");
+      return result;
+    },
+
     /**
      * Writes the product's Shop App sync metafield. Rejects rather than report a false write.
      * Holds the product's lease across workers from the snapshot read to the host write, and no
@@ -269,7 +300,10 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
     async syncProductReviewsToShopApp(
       tenantId: string,
       productId: string,
-      options: { readonly confirmSend?: (db?: Db) => Promise<boolean> } = {},
+      options: {
+        readonly manual?: true;
+        readonly confirmSend?: (db?: Db) => Promise<boolean>;
+      } = {},
     ): Promise<{
       readonly productId: string;
       readonly reviewCount: number;
@@ -280,14 +314,21 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
         throw new ReviewError("invalid_command", { reason: "invalid_product_id" });
       }
       const key = `${tenantId}\0${canonicalId}`;
-      const token = await claimLease(tenantId, canonicalId, key);
+      const { token, generation } = await claimLease(
+        tenantId,
+        canonicalId,
+        key,
+        options.manual === true,
+      );
       try {
         const session = shadow ? null : await deps.resolveShopSession(tenantId);
         if (!shadow && !session) {
           throw new HostAdapterError("no_session", "No host session for tenant");
         }
         const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
-          await assertTenantActive(db, tenantId);
+          if ((await lockActiveTenantGeneration(db, tenantId)) !== generation)
+            throw new ReviewError("not_found");
+          if (options.manual) await assertShopInstalled(db, tenantId);
           const summary = await db.query<{
             reviewCount: number;
             ratingSum: string | null;

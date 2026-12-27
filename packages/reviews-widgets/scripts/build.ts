@@ -45,6 +45,7 @@ export interface BuildFile {
 export interface BuildResult {
   readonly files: BuildFile[];
   readonly iifeGzipBytes: number;
+  readonly iifeDefaultGzipBytes: number;
   /** The forms chunk. It loads on the first click that needs a form, so it is outside the IIFE budget. */
   readonly formsGzipBytes: number;
   readonly esmGzipBytes: number;
@@ -207,6 +208,7 @@ export async function buildWidgets(options: BuildOptions): Promise<BuildResult> 
   return {
     files,
     iifeGzipBytes: gzipSync(bytes(iife), { level: 9 }).length,
+    iifeDefaultGzipBytes: gzipSync(bytes(iife)).length,
     formsGzipBytes: gzipSync(bytes(forms), { level: 9 }).length,
     esmGzipBytes: gzipSync(bytes(esm), { level: 9 }).length,
   };
@@ -236,9 +238,12 @@ async function main(): Promise<void> {
   const result = await buildWidgets({ write: !check });
   console.log(formatSizes(result.files));
 
-  if (result.iifeGzipBytes > IIFE_GZIP_BUDGET) {
+  console.log(
+    `Storefront gzip bytes (default / level 9): ${result.iifeDefaultGzipBytes} / ${result.iifeGzipBytes}`,
+  );
+  if (Math.max(result.iifeGzipBytes, result.iifeDefaultGzipBytes) >= IIFE_GZIP_BUDGET) {
     console.error(
-      `The storefront IIFE is ${result.iifeGzipBytes} gzip bytes; the budget is ${IIFE_GZIP_BUDGET}.`,
+      `The storefront IIFE must stay under ${IIFE_GZIP_BUDGET} bytes at both gzip levels.`,
     );
     process.exitCode = 1;
   }

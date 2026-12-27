@@ -11,7 +11,9 @@ export const LINT_COPY: Readonly<Record<ReplyLintRule, string>> = {
 /** Copy for the `detail.reason` of a refused reply or answer edit. */
 const REASON_COPY: Readonly<Record<string, string>> = {
   reply_lint_blocked: "This text breaks the reply rules. Change it and try again.",
-  reply_emailed_immutable: "This reply was emailed to the buyer, so it can't be edited.",
+  reply_emailed_immutable: "Email replies can't be edited. Check delivery in reply history.",
+  reply_email_unconfirmed:
+    "Email status is unconfirmed. Refresh reply history before showing this reply.",
   reply_not_delivered:
     "The email failed, so nothing was sent and the reply was not saved. The address may be wrong, the buyer may have unsubscribed, or the mail service may be busy or down.",
   answer_body_not_editable:

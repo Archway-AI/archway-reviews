@@ -81,8 +81,11 @@ const NO_REFERRER_HEADERS = {
   "x-content-type-options": "nosniff",
 } as const;
 
-function respond(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: NO_REFERRER_HEADERS });
+function respond(status: number, body: unknown, commandId?: string): Response {
+  const headers = commandId
+    ? { ...NO_REFERRER_HEADERS, "idempotency-key": commandId }
+    : NO_REFERRER_HEADERS;
+  return new Response(JSON.stringify(body), { status, headers });
 }
 
 const HTML_HEADERS = {
@@ -130,14 +133,17 @@ const STAR_FILL_RULES = Array.from(
 const FORM_STYLE = `
 *,*::before,*::after{box-sizing:border-box}
 [hidden]{display:none!important}
-:root{--ink:#1C1917;--body:#44403C;--muted:#78716C;--line:#E7E5E4;--canvas:#F5F5F4;--star:#F59E0B;--star-off:#D6D3D1;--danger:#B91C1C;--ok:#15803D;color-scheme:light}
-body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 ${PAGE_FONT};-webkit-text-size-adjust:100%}
+:root{--ink:#1C1917;--body:#44403C;--muted:#69635F;--line:#E7E5E4;--canvas:#F8F7F5;--surface:#FFFFFF;--subtle:#FAFAF9;--edge:#88827E;--selection:var(--selection-light);--star:#B45309;--danger:#B91C1C;--ok:#15803D;color-scheme:light}
+@media (prefers-color-scheme:dark){
+  :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:#FBBF24;--danger:#FCA5A5;--ok:#86EFAC}
+}
+body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
 .wrap{max-width:560px;margin:0 auto;padding:16px 16px 48px}
 .brand{display:flex;align-items:center;min-height:48px;padding:4px 0 16px}
 .brand img{display:block;height:40px;width:auto;max-width:200px;object-fit:contain}
 .brand span{font-size:18px;font-weight:600}
-.panel{background:#FFFFFF;border:1px solid var(--line);border-radius:16px;padding:20px}
-h1,h2{font-size:24px;line-height:1.25;margin:0 0 4px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
+h1,h2{font-size:24px;font-weight:600;letter-spacing:-.025em;line-height:1.25;margin:0 0 4px}
 .lede{margin:0 0 20px;color:var(--body)}
 .banner{margin:0 0 16px;padding:10px 14px;border:1px solid #FCD34D;border-radius:10px;background:#FEF3C7;color:#78350F;font-size:14px;font-weight:600}
 fieldset{min-width:0;margin:0 0 20px;padding:0;border:0}
@@ -146,41 +152,47 @@ legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
 .vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .products{display:grid;gap:8px}
 .product{display:block;cursor:pointer}
-.pbox{display:flex;align-items:center;gap:12px;padding:10px;border:1.5px solid var(--line);border-radius:12px;background:#FFFFFF}
-.product input:checked+.pbox{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.product input:focus-visible+.pbox{outline:3px solid var(--accent);outline-offset:2px}
+.pbox{display:flex;align-items:center;gap:12px;padding:10px;border:1.5px solid var(--edge);border-radius:12px;background:var(--surface)}
+.product input:checked+.pbox{border-color:var(--selection);box-shadow:0 0 0 1px var(--selection)}
+.product input:focus-visible+.pbox{outline:2px solid var(--ink);outline-offset:2px}
 .thumb{flex:none;width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--canvas)}
 .thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px;font-weight:600}
 .ptitle{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
 .done{flex:none;color:var(--ok);font-size:13px;font-weight:600;white-space:nowrap}
 .star-row{display:flex;gap:2px}
-.star-row label{padding:2px 4px;color:var(--star-off);font-size:40px;line-height:1;cursor:pointer;user-select:none;-webkit-user-select:none;transition:transform .1s}
+.star-row label{display:grid;place-items:center;width:44px;height:44px;color:var(--muted);cursor:pointer;user-select:none;-webkit-user-select:none;transition:transform .1s}
 .star-row label:hover{transform:scale(1.08)}
-.star-row input:checked+label{color:var(--star)}
-.star-row input:focus-visible+label{outline:3px solid var(--accent);outline-offset:2px;border-radius:6px}
-${STAR_FILL_RULES}{color:var(--star)}
+.star-row svg{fill:var(--star-fill,none);stroke:currentColor;stroke-linejoin:round;stroke-width:1.5}
+.star-row input:focus-visible+label{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
+${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:15px}
 .field{margin:0 0 20px}
-.field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;color:inherit;font:inherit}
-.field input[type=text]:focus,.field textarea:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:0}
+.field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);color:inherit;font:inherit}
+.field input[type=text]:focus,.field textarea:focus{border-color:var(--selection);outline:2px solid var(--ink);outline-offset:2px}
 .field textarea{min-height:140px;resize:vertical}
-.count{display:block;margin-top:4px;color:var(--muted);font-size:13px;direction:ltr;text-align:right}
+.field textarea::placeholder{color:var(--muted);opacity:1}
+.writing-tools{display:flex;gap:8px;align-items:center;justify-content:space-between}
+#writing-toggle{min-height:44px;padding:6px 0;border:0;background:none;color:var(--ink);font:inherit;font-size:14px;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+#writing-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#writing-prompt{margin:0;padding:10px 12px;border-inline-start:3px solid var(--selection);background:var(--subtle);color:var(--body);font-size:15px;overflow-wrap:anywhere}
+#writing-prompt bdi{display:block;text-align:match-parent;font-weight:600}
+.count{display:block;white-space:nowrap;color:var(--muted);font-size:13px;direction:ltr;text-align:right}
 [dir=rtl] .count{text-align:left}
 .cq .hint{margin:0 0 8px}
 .scale{display:flex;gap:6px}
-.scale label{flex:1;min-width:44px;padding:10px 0;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;text-align:center;font-weight:600;cursor:pointer}
-.scale input:checked+label{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.scale input:focus-visible+label{outline:3px solid var(--accent);outline-offset:2px}
+.scale label{flex:1;min-width:44px;padding:10px 0;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);text-align:center;font-weight:600;cursor:pointer}
+.scale input:checked+label{border-color:var(--selection);box-shadow:0 0 0 1px var(--selection)}
+.scale input:focus-visible+label{outline:2px solid var(--ink);outline-offset:2px}
 .scale-ends{display:flex;justify-content:space-between;gap:8px;margin-top:4px;color:var(--muted);font-size:13px}
 .choices{display:grid;gap:8px}
-.choice{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 12px;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;cursor:pointer;overflow-wrap:anywhere}
-.choice input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--accent)}
+.choice{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 12px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);cursor:pointer;overflow-wrap:anywhere}
+.choice input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--selection)}
 .choice input:disabled+span{color:var(--muted)}
-.drop{padding:20px 16px;border:2px dashed var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);text-align:center}
-.drop[data-over="1"]{border-color:var(--accent);background:#FFFFFF}
+.drop{padding:20px 16px;border:2px dashed var(--edge);border-radius:12px;background:var(--subtle);color:var(--body);text-align:center}
+.drop[data-over="1"]{border-color:var(--selection);background:var(--surface)}
 .drop p{margin:0}
-.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1.5px solid var(--accent);border-radius:999px;background:#FFFFFF;color:var(--ink);font-weight:600;cursor:pointer}
-#media-input:focus-visible+.pick{outline:3px solid var(--accent);outline-offset:2px}
+.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1.5px solid var(--selection);border-radius:999px;background:var(--surface);color:var(--ink);font-weight:600;cursor:pointer}
+#media-input:focus-visible+.pick{outline:2px solid var(--ink);outline-offset:2px}
 .hint{margin:8px 0 0;color:var(--muted);font-size:13px}
 .err{margin:8px 0 0;color:var(--danger);font-size:14px}
 .media-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin:12px 0 0;padding:0;list-style:none}
@@ -188,13 +200,13 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .media-list li{position:relative;aspect-ratio:1;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
 .media-list img,.media-list video{display:block;width:100%;height:100%;object-fit:cover}
 .rm{position:absolute;inset-block-start:4px;inset-inline-end:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
-.rm:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
-.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);font-size:14px}
+.rm:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:14px}
 .reward strong{display:block;color:var(--ink)}
 .reward p{margin:4px 0 0}
 .submit{display:block;width:100%;padding:14px 20px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:17px;font-weight:700;cursor:pointer}
 .submit:disabled{opacity:.55;cursor:not-allowed}
-.submit:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.submit:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .status{min-height:1.5em;margin:12px 0 0;font-size:15px}
 [data-tone="error"]{color:var(--danger)}
 [data-tone="ok"]{color:var(--ok)}
@@ -203,7 +215,7 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .tick{width:56px;height:56px;margin:4px auto 12px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:28px;line-height:56px}
 .uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
 .uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
-.uploads progress{width:100%;height:8px;accent-color:var(--accent)}
+.uploads progress{width:100%;height:8px;accent-color:var(--selection)}
 .note{margin:12px 0 0;color:var(--body);font-size:14px}
 .done-view .submit{margin-top:20px}
 @media (min-width:600px){.wrap{padding-top:32px}.panel{padding:28px}}
@@ -231,7 +243,6 @@ const FORM_SCRIPT = `(function () {
   var count = byId("body-count");
   var displayName = byId("display-name");
   var status = byId("status");
-  var submitBtn = byId("submit-btn");
   var fileInput = byId("media-input");
   var drop = byId("drop");
   var mediaList = byId("media-list");
@@ -239,10 +250,16 @@ const FORM_SCRIPT = `(function () {
   var formView = byId("form-view");
   var doneView = byId("done-view");
   var uploads = byId("uploads");
+  var filesOnly = byId("files-only");
+  var attachBtn = byId("attach-btn");
+  var laterUploads = byId("later-uploads");
   var nextBtn = byId("next-btn");
+  var checkBtn = byId("check-btn");
   var nextTitle = byId("next-title");
   var allDone = byId("all-done");
+  var rewardBanner = form.querySelector(".reward");
   var rewardMediaNote = byId("reward-media-note");
+  var rewardSentNote = byId("reward-sent-note");
   var accepted = fileInput.accept.split(",");
   var limits = {
     image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes) },
@@ -259,7 +276,25 @@ const FORM_SCRIPT = `(function () {
     return text;
   }
   var picked = [];
-  var reviewed = {};
+  var reviewed = Object.create(null);
+  // Persist only an opaque scope and command ID in this navigation entry, before dispatch.
+  // A reload may race the commit. Missing confirmation must never trigger a second POST.
+  var unconfirmed = new Map();
+  function saveAttempt(product, id) {
+    var state = Object.assign({}, history.state);
+    var attempts = Object.assign({}, state.reviewAttempts);
+    if (id) attempts[product.dataset.scope] = id;
+    else delete attempts[product.dataset.scope];
+    state.reviewAttempts = attempts;
+    history.replaceState(state, "");
+  }
+  function clearAttempt(product) {
+    unconfirmed.delete(product);
+    // A blocked history update can only leave a stale, read-only check on reload.
+    try { saveAttempt(product, null); } catch {}
+  }
+  var drafts = new Map();
+  var currentProduct = selectedProduct();
   var busy = false;
   products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
 
@@ -286,6 +321,33 @@ const FORM_SCRIPT = `(function () {
   body.addEventListener("input", updateCount);
   updateCount();
 
+  // Offer one question on request. Keep it stable as the shopper writes.
+  var writingButton = byId("writing-toggle");
+  var writingPrompt = byId("writing-prompt");
+  var writingIdea = "";
+  function showIdea(idea) {
+    writingIdea = idea;
+    writingButton.hidden = body.readOnly || !currentProduct;
+    var question = writingButton.hidden ? "" : idea;
+    writingButton.textContent = question ? msg.writing.skip : msg.writing.show;
+    writingButton.setAttribute("aria-expanded", String(Boolean(question)));
+    writingPrompt.hidden = !question;
+    byId("writing-product").textContent = question ? currentProduct.dataset.title : "";
+    byId("writing-question").textContent = question;
+    body.setAttribute("aria-describedby", question ? "body-count writing-prompt" : "body-count");
+  }
+  writingButton.addEventListener("click", function () {
+    if (!writingPrompt.hidden) {
+      showIdea("");
+      body.focus();
+      return;
+    }
+    var draft = (headline.value + " " + body.value).toLocaleLowerCase(document.documentElement.lang);
+    var mentionsTime = msg.writing.durationTerms.some(function (term) { return draft.includes(term); });
+    showIdea(draft.trim() && !mentionsTime ? msg.writing.duration : msg.writing.feature);
+  });
+  showIdea("");
+
   function megabytes(bytes) { return Math.round(bytes / 1048576) + " MB"; }
   function kindOf(file) {
     if (file.type.indexOf("video/") === 0) return "video";
@@ -296,6 +358,7 @@ const FORM_SCRIPT = `(function () {
     return picked.filter(function (m) { return m.kind === kind; }).length;
   }
   function addFiles(list) {
+    if (fileInput.disabled) return;
     var problems = [];
     function note(text) { if (problems.indexOf(text) < 0) problems.push(text); }
     each(list, function (file) {
@@ -312,6 +375,7 @@ const FORM_SCRIPT = `(function () {
     renderMedia();
   }
   function renderMedia() {
+    attachBtn.disabled = busy || picked.length === 0;
     mediaList.textContent = "";
     picked.forEach(function (m, i) {
       var li = document.createElement("li");
@@ -331,6 +395,7 @@ const FORM_SCRIPT = `(function () {
       remove.textContent = "\\u00d7";
       remove.setAttribute("aria-label", fmt(msg.removeFile, { name: m.file.name }));
       remove.addEventListener("click", function () {
+        if (fileInput.disabled) return;
         URL.revokeObjectURL(m.url);
         picked.splice(i, 1);
         renderMedia();
@@ -386,7 +451,16 @@ const FORM_SCRIPT = `(function () {
       limitChoices(q);
     });
   });
-  products.forEach(function (p) { p.addEventListener("change", showQuestions); });
+  products.forEach(function (p) {
+    p.addEventListener("change", function () {
+      if (!p.checked || p === currentProduct) return;
+      drafts.set(currentProduct, {
+        rating: rating(), headline: headline.value, body: body.value, displayName: displayName.value,
+        answers: form.querySelectorAll(".cq input:checked"), media: picked, idea: writingIdea, filesOnly: filesOnly.checked
+      });
+      restoreProduct(p);
+    });
+  });
   function answerOf(q) {
     var picked = [];
     each(inputsOf(q), function (i) { if (i.checked) picked.push(i.value); });
@@ -423,56 +497,109 @@ const FORM_SCRIPT = `(function () {
     return first;
   }
   function focusQuestion(q) { var i = inputsOf(q)[0]; if (i) i.focus(); }
-  function resetQuestions() {
+  function restoreProduct(product) {
+    var draft = drafts.get(product);
+    drafts.delete(product);
+    currentProduct = product;
+    filesOnly.checked = !!draft && draft.filesOnly;
+    laterUploads.textContent = "";
+    writingIdea = draft ? draft.idea : "";
+    each(ratings, function (r) { r.checked = !!draft && draft.rating === Number(r.value); });
+    showStars(rating());
+    headline.value = draft ? draft.headline : "";
+    body.value = draft ? draft.body : "";
+    displayName.value = draft ? draft.displayName : "";
+    updateCount();
+    picked = draft ? draft.media : [];
+    renderMedia();
+    mediaError.hidden = true;
+    say("");
     questions.forEach(function (q) {
-      each(inputsOf(q), function (i) { i.checked = false; i.disabled = false; });
+      each(inputsOf(q), function (i) { i.checked = false; });
       setAnswerError(q, "");
     });
+    if (draft) each(draft.answers, function (i) { i.checked = true; });
+    questions.forEach(limitChoices);
     showQuestions();
+    setBusy(false);
+    if (unconfirmed.has(product)) say(body.value ? SUBMIT_ERRORS[0] : msg.pendingReceipt, "error");
   }
   function nextUnreviewed(from) {
     var start = products.indexOf(from);
+    var pending = null;
     for (var i = 1; i <= products.length; i++) {
       var p = products[(start + i) % products.length];
-      if (!reviewed[p.value]) return p;
+      if (unconfirmed.has(p)) pending = pending || p;
+      else if (!reviewed[p.value]) return p;
     }
-    return null;
+    return pending;
   }
   function markReviewed(product) {
     reviewed[product.value] = true;
     product.dataset.reviewed = "1";
+    delete product.dataset.mediaBinding;
+    product.dataset.reward = "0";
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
   }
-  function showDone(product) {
+  function showDone(product, recovered) {
+    byId("recovery-note").hidden = !recovered;
     byId("done-product").textContent = product.dataset.title;
     var next = nextUnreviewed(product);
     nextBtn.hidden = !next;
     nextTitle.textContent = next ? next.dataset.title : "";
     allDone.hidden = Boolean(next) || products.length < 2;
+    if (rewardSentNote) rewardSentNote.hidden = true;
     if (rewardMediaNote) rewardMediaNote.hidden = true;
     formView.hidden = true;
     doneView.hidden = false;
     window.scrollTo(0, 0);
     doneView.focus();
   }
-  function send(reviewId, file, bar) {
+  function send(target, file, bar) {
     return new Promise(function (resolve) {
       var xhr = new XMLHttpRequest();
-      xhr.open("POST", cfg.mediaBase + "/" + encodeURIComponent(reviewId) + "/media");
+      var later = typeof target !== "string";
+      xhr.open("POST", later
+        ? cfg.laterUrl + "?productId=" + encodeURIComponent(target.productId)
+        : cfg.mediaBase + "/" + encodeURIComponent(target) + "/media");
+      if (later) {
+        xhr.setRequestHeader("x-review-binding", target.binding);
+        xhr.responseType = "json";
+      }
       xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
-      xhr.upload.onprogress = function (e) { if (e.lengthComputable) bar.value = e.loaded / e.total; };
-      xhr.onload = function () { resolve(xhr.status); };
-      xhr.onerror = function () { resolve(0); };
+      var timer;
+      function watch() {
+        clearTimeout(timer);
+        timer = setTimeout(function () { xhr.abort(); }, 30000);
+      }
+      function finish(status) {
+        clearTimeout(timer);
+        resolve(status);
+      }
+      xhr.timeout = 300000;
+      xhr.upload.onprogress = function (e) {
+        watch();
+        if (e.lengthComputable) bar.value = e.loaded / e.total;
+      };
+      xhr.onload = function () {
+        if (later && xhr.status >= 200 && xhr.status < 300 &&
+            (xhr.status !== 201 || !xhr.response || xhr.response.attached !== true)) return finish(0);
+        finish(xhr.status);
+      };
+      xhr.onerror = xhr.onabort = xhr.ontimeout = function () { finish(0); };
+      watch();
       xhr.send(file);
     });
   }
-  function uploadAll(reviewId) {
+  function uploadAll(target, offered) {
+    var later = typeof target !== "string";
+    var results = later ? laterUploads : uploads;
     var queue = picked;
     picked = [];
     renderMedia();
-    uploads.textContent = "";
-    uploads.hidden = queue.length === 0;
+    results.textContent = "";
+    results.hidden = queue.length === 0;
     var added = 0;
     var chain = Promise.resolve();
     queue.forEach(function (m) {
@@ -487,10 +614,10 @@ const FORM_SCRIPT = `(function () {
       li.appendChild(name);
       li.appendChild(bar);
       li.appendChild(state);
-      uploads.appendChild(li);
+      results.appendChild(li);
       chain = chain.then(function () {
         state.textContent = msg.uploading;
-        return send(reviewId, m.file, bar).then(function (code) {
+        return send(target, m.file, bar).then(function (code) {
           URL.revokeObjectURL(m.url);
           if (code >= 200 && code < 300) {
             added++;
@@ -498,75 +625,201 @@ const FORM_SCRIPT = `(function () {
             state.textContent = msg.added;
             state.dataset.tone = "ok";
           } else {
-            state.textContent = (UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other) + " " + msg.stillSent;
+            var problem = UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other;
+            if (later && (code === 410 || code === 401)) problem = SUBMIT_ERRORS[code];
+            if (later && code === 404) problem = UPLOAD_ERRORS[409];
+            state.textContent = later ? problem : problem + " " + msg.stillSent;
             state.dataset.tone = "error";
           }
         });
       });
     });
     return chain.then(function () {
-      if (rewardMediaNote) rewardMediaNote.hidden = !(cfg.requiresMedia === "1" && added === 0);
+      if (later) return;
+      if (rewardSentNote) rewardSentNote.hidden = !offered || (rewardMediaNote && added === 0);
+      if (rewardMediaNote) rewardMediaNote.hidden = !(offered && added === 0);
     });
   }
 
+  function updateMode() {
+    var eligible = currentProduct && currentProduct.dataset.mediaBinding && !unconfirmed.has(currentProduct);
+    if (!eligible) filesOnly.checked = false;
+    var later = filesOnly.checked;
+    byId("attachment-choice").hidden = !eligible;
+    filesOnly.disabled = busy || !eligible;
+    byId("review-content").hidden = byId("author-field").hidden = later;
+    byId("media-optional").hidden = later;
+    if (rewardBanner) rewardBanner.hidden = !currentProduct || currentProduct.dataset.reward !== "1";
+    attachBtn.hidden = !later;
+    attachBtn.disabled = busy || !picked.length;
+    laterUploads.hidden = !later || !laterUploads.childElementCount;
+    byId("submit-btn").hidden = later || !checkBtn.hidden;
+  }
+  filesOnly.addEventListener("change", function () {
+    say("");
+    updateMode();
+  });
+  attachBtn.addEventListener("click", async function () {
+    var product = currentProduct;
+    if (busy || !filesOnly.checked || !picked.length || cfg.preview === "1" ||
+        !product || product !== selectedProduct() || !product.dataset.mediaBinding || unconfirmed.has(product)) return;
+    setBusy(true);
+    try {
+      await uploadAll({ productId: product.value, binding: product.dataset.mediaBinding }, false);
+      laterUploads.focus();
+    } finally {
+      setBusy(false);
+    }
+  });
+  updateMode();
+
+  function setBusy(value) {
+    busy = value;
+    var locked = busy || unconfirmed.has(currentProduct);
+    each(form.querySelectorAll("fieldset, button"), function (el) { el.disabled = locked; });
+    form.querySelector(".products").disabled = nextBtn.disabled = busy;
+    headline.readOnly = body.readOnly = displayName.readOnly = fileInput.disabled = locked;
+    showIdea(writingIdea);
+    checkBtn.hidden = !unconfirmed.has(currentProduct);
+    checkBtn.disabled = busy;
+    updateMode();
+    if (cfg.preview === "1") byId("submit-btn").disabled = true;
+  }
+  async function requestJson(url, commandId, payload) {
+    // Keep the deadline active through the JSON body, even after headers arrive.
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 30000);
+    try {
+      var res = await fetch(url, {
+        method: payload ? "POST" : "GET",
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
+        headers: { "content-type": "application/json", accept: "application/json", "idempotency-key": commandId },
+        body: payload ? JSON.stringify(payload) : undefined
+      });
+      // Never attach files or acknowledge an earlier attempt's successful response.
+      if (res.ok && res.headers.get("idempotency-key") !== commandId) throw new Error();
+      return { status: res.status, data: await res.json() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  function keepDraft() {
+    say(SUBMIT_ERRORS[0], "error");
+    status.focus();
+  }
+  function confirmedReview(statusCode, data) {
+    if (!data || typeof data.reviewId !== "string" || !Number.isSafeInteger(data.revision)) return false;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.reviewId)) return false;
+    return (statusCode === 201 && data.created === true && data.revision === 1)
+      || (statusCode === 200 && data.created === false && data.revision > 1);
+  }
   form.addEventListener("submit", function (e) {
     e.preventDefault();
-    if (cfg.preview === "1" || busy) return;
+    if (cfg.preview === "1" || busy || filesOnly.checked) return;
     var product = selectedProduct();
     var n = rating();
     if (!product) return say(SUBMIT_ERRORS.other, "error");
+    if (unconfirmed.has(product)) return status.focus();
     if (!n) { say(msg.chooseRating, "error"); ratings[0].focus(); return; }
     if (!body.value.trim()) { say(msg.writeBody, "error"); body.focus(); return; }
     var collected = collectAnswers();
     if (collected.missing) { say(msg.answerSummary, "error"); focusQuestion(collected.missing); return; }
     var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value, customAnswers: collected.answers };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
-    busy = true;
-    submitBtn.disabled = true;
+    var commandId;
+    try {
+      commandId = crypto.randomUUID();
+      saveAttempt(product, commandId);
+    } catch {
+      say(SUBMIT_ERRORS.other, "error");
+      return status.focus();
+    }
+    unconfirmed.set(product, commandId);
+    setBusy(true);
     say(msg.sending);
-    fetch(cfg.submitUrl, {
-      method: "POST",
-      credentials: "omit",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
+    requestJson(cfg.submitUrl, commandId, payload).then(function (res) {
+      var data = res.data;
+      if ([400, 401, 404, 410, 429].includes(res.status) && data && typeof data.error === "string") {
+        clearAttempt(product);
         if (data.error === "invalid_custom_answers") {
+          setBusy(false);
           var first = showAnswerIssues(data.issues);
           say(msg.answerSummary, "error");
           if (first) focusQuestion(first);
           return;
         }
-        if (!res.ok || typeof data.reviewId !== "string") {
-          say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
-          return;
-        }
-        say("");
-        markReviewed(product);
-        showDone(product);
-        return uploadAll(data.reviewId);
-      });
-    }, function () {
-      say(SUBMIT_ERRORS[0], "error");
-    }).then(function () {
-      busy = false;
-      submitBtn.disabled = false;
+        say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
+        return;
+      }
+      if (!confirmedReview(res.status, data)) return keepDraft();
+      clearAttempt(product);
+      say("");
+      var matches = cfg.incentiveVersion === data.incentiveVersion;
+      var offered = matches && data.created && data.incentiveStatus === "offered" && product.dataset.reward === "1";
+      if (!matches || data.incentiveStatus === "unavailable") {
+        products.forEach(function (p) { p.dataset.reward = "0"; });
+      }
+      markReviewed(product);
+      showDone(product);
+      return uploadAll(data.reviewId, offered);
+    }, keepDraft).finally(function () {
+      setBusy(false);
     });
   });
+
+  checkBtn.addEventListener("click", async function () {
+    var product = currentProduct;
+    var id = unconfirmed.get(product);
+    if (busy || !id || cfg.preview === "1") return;
+    setBusy(true);
+    say(msg.waiting);
+    try {
+      var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
+      if ([401, 404, 410].includes(res.status)) {
+        say(SUBMIT_ERRORS[res.status], "error");
+        return status.focus();
+      }
+      if (res.status === 200 && res.data && res.data.confirmed === true) {
+        clearAttempt(product);
+        picked.forEach(function (m) { URL.revokeObjectURL(m.url); });
+        picked = [];
+        renderMedia();
+        say("");
+        markReviewed(product);
+        showDone(product, true);
+        return;
+      }
+    } catch {
+      // Unknown outcome. Keep the same command for another explicit status check.
+    } finally {
+      setBusy(false);
+    }
+    say(msg.pendingReceipt, "error");
+    status.focus();
+  });
+
+  var saved = history.state && history.state.reviewAttempts;
+  if (saved && cfg.preview !== "1") {
+    products.forEach(function (product) {
+      var id = saved[product.dataset.scope];
+      if (typeof id === "string" && id) unconfirmed.set(product, id);
+    });
+    var pending = products.find(function (product) { return unconfirmed.has(product); });
+    if (pending) {
+      pending.checked = true;
+      restoreProduct(pending);
+    }
+  }
 
   nextBtn.addEventListener("click", function () {
     var next = nextUnreviewed(selectedProduct());
     if (!next) return;
     next.checked = true;
-    resetQuestions();
-    each(ratings, function (r) { r.checked = false; });
-    showStars(0);
-    headline.value = "";
-    body.value = "";
-    updateCount();
-    mediaError.hidden = true;
+    restoreProduct(next);
     uploads.hidden = true;
-    say("");
     doneView.hidden = true;
     formView.hidden = false;
     window.scrollTo(0, 0);
@@ -579,7 +832,12 @@ const FORM_SCRIPT_HASH = cspHash(FORM_SCRIPT);
 /** Null endpoints render the preview: same page, submissions off. */
 interface HostedFormPage {
   readonly view: Omit<CollectionFormView, "orderId">;
-  readonly endpoints: { readonly submit: string; readonly mediaBase: string } | null;
+  readonly endpoints: {
+    readonly submit: string;
+    readonly receipt: string;
+    readonly mediaBase: string;
+    readonly laterUrl: string;
+  } | null;
   readonly query: URLSearchParams;
   readonly locale: Locale;
 }
@@ -619,15 +877,12 @@ const PREVIEW_FORM_VIEW: Omit<CollectionFormView, "orderId"> = {
 };
 
 /** `?productId=` when it names an item, else the first unreviewed item, else the first. */
-function pickProductId(
-  items: CollectionFormView["items"],
-  requested: string | null,
-): string | undefined {
+function pickProduct(items: CollectionFormView["items"], requested: string | null) {
   return (
     items.find((i) => i.productId === requested) ??
     items.find((i) => !i.alreadyReviewed) ??
     items[0]
-  )?.productId;
+  );
 }
 
 /** `?rating=` as an integer clamped to 1..5, or null when it is not a number. */
@@ -697,15 +952,27 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   const accent = isEmailAccentColor(view.accentColor)
     ? view.accentColor
     : DEFAULT_EMAIL_TEMPLATE.accentColor;
-  const style = `:root{--accent:${accent};--accent-ink:${contrastText(accent)}}${FORM_STYLE}`;
-  // One card per product: a review belongs to an order and a product, not a line item.
-  const items = view.items.filter(
-    (item, i, all) => all.findIndex((o) => o.productId === item.productId) === i,
-  );
-  const selected = pickProductId(items, query.get("productId"));
-  const rating = pickRating(query.get("rating"));
+  const ink = contrastText(accent);
+  // Keep the merchant's button color. A selected item also needs a visible edge on either panel.
+  const selectionLight = ink === "#FFFFFF" ? accent : "#0F766E";
+  const selectionDark = ink === "#FFFFFF" ? "#5EEAD4" : accent;
+  const style = `:root{--accent:${accent};--accent-ink:${ink};--selection-light:${selectionLight};--selection-dark:${selectionDark}}${FORM_STYLE}`;
+  // The collection service already selects one eligible line per product.
+  const items = view.items;
+  const requested = query.getAll("productId");
+  const product = pickProduct(items, requested[0] ?? null);
+  const selected = product?.productId;
+  // A stale invitation must never carry a rating over to the fallback product.
+  const rating =
+    requested.length === 0 || (requested.length === 1 && requested[0] === selected)
+      ? pickRating(query.get("rating"))
+      : null;
   const storeName = view.storeName?.trim() || null;
   const reward = view.incentiveDisclosure?.trim() || null;
+  const version =
+    reward && view.incentiveVersion
+      ? ` data-incentive-version="${escapeHtml(view.incentiveVersion)}"`
+      : "";
   const maxVideos = view.allowVideo ? MAX_VIDEOS_PER_REVIEW : 0;
   const accept = [...IMAGE_TYPES, ...(view.allowVideo ? VIDEO_TYPES : [])].join(",");
   const preview = endpoints === null;
@@ -719,7 +986,10 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const thumb = item.imageUrl
         ? `<img class="thumb" src="${escapeHtml(item.imageUrl)}" alt="" width="56" height="56">`
         : `<span class="thumb thumb-empty" aria-hidden="true">${escapeHtml([...item.title.trim()][0]?.toUpperCase() ?? "?")}</span>`;
-      return `<label class="product"><input class="vh" type="radio" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      const scope = createHash("sha256")
+        .update(JSON.stringify([endpoints?.submit, item.productId]))
+        .digest("base64url");
+      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
     })
     .join("\n");
 
@@ -727,7 +997,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
     .map((word, i) => {
       const n = i + 1;
       const label = formatPlural(locale, s.starLabel, n, { word });
-      return `<input class="vh" type="radio" id="rating-${n}" name="rating" value="${n}"${n === rating ? " checked" : ""}><label for="rating-${n}" data-caption="${escapeHtml(word)}"><span aria-hidden="true">&#9733;</span><span class="vh">${escapeHtml(label)}</span></label>`;
+      return `<input class="vh" type="radio" id="rating-${n}" name="rating" value="${n}"${n === rating ? " checked" : ""}><label for="rating-${n}" data-caption="${escapeHtml(word)}"><svg viewBox="0 0 24 24" width="36" height="36" aria-hidden="true"><path d="M12 2l3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5 1.2-7-5-5 7-1z"/></svg><span class="vh">${escapeHtml(label)}</span></label>`;
     })
     .join("");
 
@@ -754,12 +1024,12 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   };
 
   const rewardBanner = reward
-    ? `<aside class="reward" aria-label="${escapeHtml(s.rewardTitle)}"><strong>${escapeHtml(s.rewardTitle)}</strong><p>${escapeHtml(reward)}</p>${
+    ? `<aside class="reward" aria-label="${escapeHtml(s.rewardTitle)}"${product?.incentiveEligible === false ? " hidden" : ""}><strong>${escapeHtml(s.rewardTitle)}</strong><p>${escapeHtml(reward)}</p>${
         view.incentiveRequiresMedia ? `<p>${escapeHtml(s.rewardNeedsMedia)}</p>` : ""
       }</aside>`
     : "";
   const rewardNotes = reward
-    ? `<p class="note">${escapeHtml(s.rewardSent)}</p>${
+    ? `<p class="note" id="reward-sent-note" hidden>${escapeHtml(s.rewardSent)}</p>${
         view.incentiveRequiresMedia
           ? `<p class="note" id="reward-media-note" data-tone="error" hidden>${escapeHtml(s.rewardMediaMissing)}</p>`
           : ""
@@ -783,11 +1053,15 @@ ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` :
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-<form id="review-form" novalidate data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
+<form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-later-url="${escapeHtml(endpoints?.laterUrl ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}
 </fieldset>
+<div id="attachment-choice" class="field" hidden>
+<label class="choice"><input id="files-only" type="checkbox"><span>${escapeHtml(s.filesOnly)}</span></label>
+</div>
+<div id="review-content">
 <fieldset class="stars" id="stars" data-show="${rating ?? ""}">
 <legend>${escapeHtml(s.ratingLegend)}</legend>
 <div class="star-row" id="star-row">${starInputs}</div>
@@ -799,12 +1073,17 @@ ${productCards}
 </div>
 <div class="field">
 <label class="label" for="body">${escapeHtml(s.bodyLabel)}</label>
-<textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="${escapeHtml(s.bodyPlaceholder)}"></textarea>
+<textarea id="body" name="body" dir="auto" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="${escapeHtml(s.bodyPlaceholder)}"></textarea>
+<div class="writing-tools">
+<button type="button" id="writing-toggle" aria-controls="writing-prompt" aria-expanded="false" hidden></button>
 <span class="count" id="body-count">0 / 5000</span>
 </div>
+<div role="status" aria-atomic="true"><p id="writing-prompt" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p></div>
+</div>
 ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
+</div>
 <div class="field">
-<span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt">${escapeHtml(s.optional)}</span></span>
+<span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt" id="media-optional">${escapeHtml(s.optional)}</span></span>
 <div class="drop" id="drop">
 <p>${escapeHtml(view.allowVideo ? s.dropPhotosVideo : s.dropPhotos)}</p>
 <input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
@@ -814,14 +1093,17 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <p class="err" id="media-error" role="alert" hidden></p>
 <ul class="media-list" id="media-list" aria-label="${escapeHtml(s.selectedFilesLabel)}"></ul>
 </div>
-<div class="field">
+<div class="field" id="author-field">
 <label class="label" for="display-name">${escapeHtml(s.displayNameLabel)} <span class="opt">${escapeHtml(s.optional)}</span></label>
-<input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="nickname">
+<input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="off">
 <p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
 ${rewardBanner}
+<button class="submit" type="button" id="attach-btn" hidden disabled>${escapeHtml(s.attachFiles)}</button>
+<ul class="uploads" id="later-uploads" aria-label="${escapeHtml(s.uploadsLabel)}" tabindex="-1" aria-live="polite" hidden></ul>
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
-<p class="status" id="status" role="status" aria-live="polite"></p>
+<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
+<p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
 <noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
 </section>
@@ -829,6 +1111,7 @@ ${rewardBanner}
 <div class="tick" aria-hidden="true">&#10003;</div>
 <h2 id="done-title">${escapeHtml(s.doneTitle)}</h2>
 <p class="lede">${withSlot(s.doneBody, "product", `<strong id="done-product"></strong>`)}</p>
+<p class="note" id="recovery-note" hidden>${escapeHtml(s.client.recovered)}</p>
 <ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 ${rewardNotes}
 <button class="submit" type="button" id="next-btn" hidden>${withSlot(s.nextItem, "title", `<span id="next-title"></span>`)}</button>
@@ -914,7 +1197,11 @@ function mapError(error: unknown): Response {
     if (error.code === "stale_revision") return respond(410, { error: "expired_token" });
     if (error.code === "not_found") return respond(404, { error: "not_found" });
     if (error.code === "illegal_transition") return respond(409, { error: "illegal_transition" });
-    if (error.code === "command_conflict") return respond(429, { error: "rate_limited" });
+    if (error.code === "command_conflict") {
+      if (isRecord(error.detail) && error.detail.reason === "duplicate_submission")
+        return respond(409, { error: "duplicate_submission" });
+      return respond(429, { error: "rate_limited" });
+    }
     if (error.code === "invalid_content") {
       const detail = isRecord(error.detail) ? error.detail : undefined;
       if (detail?.reason === "invalid_custom_answers") {
@@ -1086,8 +1373,10 @@ async function receiveMedia(
  * Web-standard HTTP handler for:
  *   GET  /v1/collect/:token          (hosted review page for browsers, JSON form context otherwise)
  *   GET  /v1/collect/preview         (the hosted page for a sample order; submissions off)
+ *   GET  /v1/collect/:token/receipt?productId=...  (Idempotency-Key, acceptance only)
  *   POST /v1/collect/:token/submit   (verified-buyer submit / revision, max 3/day per product)
  *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
+ *   POST /v1/collect/:token/media?productId=...      (returning buyer, requires x-review-binding)
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
  *   POST /v1/:publicKey/reviews/:reviewId/media  (on-site upload; `x-upload-token` from the submit)
@@ -1108,6 +1397,11 @@ export function createCollectionHandler(
     deps.sharedRateLimit,
   );
 
+  const limitReceipts = keyedRateLimiter(
+    "collect-receipt",
+    deps.publicIpRateLimitPerMinute ?? 30,
+    deps.sharedRateLimit,
+  );
   const allowMediaUpload = keyedRateLimiterAll(
     [
       { scope: "collect-media-ip", limitPerMinute: deps.mediaUploadPerIpPerMinute ?? 30 },
@@ -1147,20 +1441,53 @@ export function createCollectionHandler(
           );
         }
         const token = pathSegment(parts[2]);
-        const view = await deps.collection.loadFormByToken(token);
+        const view = await deps.collection.loadFormByToken(token, wantsHtml(request));
         if (wantsHtml(request)) {
           const base = `/v1/collect/${encodeURIComponent(token)}`;
           return htmlResponse(
             200,
             renderHostedForm({
               view,
-              endpoints: { submit: `${base}/submit`, mediaBase: `${base}/reviews` },
+              endpoints: {
+                submit: `${base}/submit`,
+                receipt: `${base}/receipt`,
+                mediaBase: `${base}/reviews`,
+                laterUrl: `${base}/media`,
+              },
               query: url.searchParams,
               locale: pageLocale(request, url, view.defaultLocale),
             }),
           );
         }
+        const product = pickProduct(view.items, url.searchParams.get("productId"));
+        if (product?.incentiveEligible === false)
+          return respond(200, {
+            ...view,
+            incentiveDisclosure: null,
+            incentiveRequiresMedia: false,
+          });
         return respond(200, view);
+      }
+
+      if (
+        request.method === "GET" &&
+        parts.length === 4 &&
+        parts[0] === "v1" &&
+        parts[1] === "collect" &&
+        parts[3] === "receipt"
+      ) {
+        const limited = await limitReceipts?.(clientIpFromRequest(request));
+        if (limited && !limited.allowed) return rateLimitedResponse(limited.retryAfterSec);
+        const product = url.searchParams.getAll("productId");
+        const commandId = request.headers.get("idempotency-key");
+        if (product.length !== 1 || !isProductId(product[0]) || !commandId || !isUuid(commandId))
+          return respond(400, { error: "invalid_command" });
+        const confirmed = await deps.collection.hasSubmissionReceipt(
+          pathSegment(parts[2]),
+          product[0],
+          commandId,
+        );
+        return respond(200, { confirmed }, commandId);
       }
 
       // POST /v1/collect/:token/submit
@@ -1184,18 +1511,25 @@ export function createCollectionHandler(
         const answers = readCustomAnswers(body);
         if (answers instanceof Response) return answers;
         const language = submittedLanguage(body.language);
-        const res = await deps.collection.submitByToken(token, {
-          productId: body.productId,
-          rating: body.rating,
-          body: body.body,
-          ...(typeof body.title === "string" || body.title === null ? { title: body.title } : {}),
-          ...(typeof body.authorDisplayName === "string"
-            ? { authorDisplayName: body.authorDisplayName }
-            : {}),
-          ...answers,
-          ...(language ? { language } : {}),
-        });
-        return respond(res.created ? 201 : 200, res);
+        const commandId = request.headers.get("idempotency-key") ?? undefined;
+        if (commandId !== undefined && !isUuid(commandId))
+          return respond(400, { error: "invalid_command_id" });
+        const res = await deps.collection.submitByToken(
+          token,
+          {
+            productId: body.productId,
+            rating: body.rating,
+            body: body.body,
+            ...(typeof body.title === "string" || body.title === null ? { title: body.title } : {}),
+            ...(typeof body.authorDisplayName === "string"
+              ? { authorDisplayName: body.authorDisplayName }
+              : {}),
+            ...answers,
+            ...(language ? { language } : {}),
+          },
+          commandId,
+        );
+        return respond(res.created ? 201 : 200, res, commandId);
       }
 
       // POST /v1/collect/:token/questions/:questionId/answers (verified-buyer Q&A answer)
@@ -1265,12 +1599,42 @@ export function createCollectionHandler(
           const rate = await allowMediaUpload([clientIpFromRequest(request), linkKey]);
           if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSec);
         }
+        const binding = request.headers.get("x-review-binding");
+        const products = url.searchParams.getAll("productId");
+        if (binding !== null || products.length) {
+          if (
+            !isLegacyMedia ||
+            url.searchParams.has("reviewId") ||
+            products.length !== 1 ||
+            !isProductId(products[0]) ||
+            !binding ||
+            !/^[A-Za-z0-9_-]{43}$/.test(binding)
+          )
+            return respond(400, { error: "invalid_content" });
+          const target = { productId: products[0], binding };
+          return await receiveMedia(
+            request,
+            deps.canUploadVideo,
+            (kind) => deps.collection.preflightMediaUpload(token, target, kind),
+            async (bytes) => {
+              await deps.collection.uploadMediaByToken(token, target, bytes);
+              return { attached: true };
+            },
+          );
+        }
         if (!isUuid(reviewId)) return respond(400, { error: "invalid_content" });
         return await receiveMedia(
           request,
           deps.canUploadVideo,
           (kind) => deps.collection.preflightMediaUpload(token, reviewId, kind),
-          (bytes) => deps.collection.uploadMediaByToken(token, reviewId, bytes),
+          async (bytes) => {
+            const { reviewId: _target, ...saved } = await deps.collection.uploadMediaByToken(
+              token,
+              reviewId,
+              bytes,
+            );
+            return saved;
+          },
         );
       }
 

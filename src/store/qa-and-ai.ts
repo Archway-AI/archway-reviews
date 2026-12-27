@@ -37,14 +37,33 @@ export async function insertQuestion(
   email: EmailHmac | null,
   body: string,
   now: Date,
+  submissionDigest: string | null,
 ) {
   const { rows } = await db.query<Question>(
     `insert into product_question
-     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at)
-     values ($1, $2, $3, $4, $5, $6, 'pending', $7) returning ${questionFields}`,
-    [tenant, product, name, email?.hmac, email?.keyId, body, now],
+     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at, submission_digest)
+     values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+     on conflict (tenant_id, submission_digest) where submission_digest is not null do nothing
+     returning ${questionFields}`,
+    [tenant, product, name, email?.hmac, email?.keyId, body, now, submissionDigest],
   );
-  return rows[0]!;
+  return rows[0];
+}
+
+// Use a fresh statement snapshot after ON CONFLICT waits for a concurrent writer.
+// A retry can recover the original receipt, never the current moderation decision.
+export async function submittedQuestion(db: Db, tenant: string, digest: string) {
+  const { rows } = await db.query<
+    Question & { emailHmac: string | null; emailKeyId: string | null }
+  >(
+    `select id, product_id as "productId", body, author_display_name as "authorDisplayName",
+       'pending' as state, submitted_at as "submittedAt", null as "publishedAt",
+       author_email_hmac as "emailHmac", author_email_key_id as "emailKeyId"
+     from product_question
+     where tenant_id = $1 and submission_digest = $2 and state <> 'erased'`,
+    [tenant, digest],
+  );
+  return rows[0];
 }
 
 export async function moderate(
@@ -177,6 +196,19 @@ export const MAX_ADMIN_ANSWERS_PER_QUESTION = 5;
 const answerFields = `id, question_id as "questionId", author_kind as "authorKind",
  author_display_name as "authorDisplayName", body, state, created_at as "createdAt"`;
 
+/** Hold the parent's publication state through the answer decision, in erasure lock order. */
+export async function lockPublishedParent(db: Db, tenant: string, id: string) {
+  const { rows } = await db.query<{ state: string }>(
+    `select q.state from product_question q join product_answer a
+       on a.tenant_id=q.tenant_id and a.question_id=q.id
+     where q.tenant_id=$1 and a.id=$2 and a.state <> 'erased' for share of q`,
+    [tenant, id],
+  );
+  if (!rows[0] || rows[0].state === "erased") throw new ReviewError("not_found");
+  if (rows[0].state !== "published")
+    throw new ReviewError("illegal_transition", { reason: "question_not_published" });
+}
+
 export async function lockAnswer(db: Db, tenant: string, id: string) {
   const { rows } = await db.query<AdminAnswer>(
     `select ${answerFields} from product_answer where tenant_id = $1 and id = $2 for update`,
@@ -275,10 +307,16 @@ export async function emailKeys(db: Db, tenant: string) {
  */
 export async function eraseQuestions(db: Db, tenant: string, hashes: string[], now: Date) {
   const result = await db.query<{ id: string }>(
-    `update product_question set state = 'erased', body = '[erased]',
-     author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
-     where tenant_id = $1 and author_email_hmac = any($2::text[])
-     returning id`,
+    `with erased as (
+       update product_question set state = 'erased', body = '[erased]',
+         author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
+       where tenant_id = $1 and author_email_hmac = any($2::text[])
+       returning id
+     ), historical_replies as (
+       update product_answer set state = 'erased', body = '[erased]',
+         author_display_name = null, author_id = null
+       where tenant_id = $1 and yotpo_id is not null and question_id in (select id from erased)
+     ) select id from erased`,
     [tenant, hashes],
   );
   await scrubDeliveriesForErasure(db, tenant, { questionIds: result.rows.map((r) => r.id) }, now);
@@ -307,13 +345,27 @@ export async function replaceAttributes(
     [tenant, id],
   );
   if (!review.rowCount) throw new ReviewError("not_found");
-  await db.query("delete from review_attribute where tenant_id=$1 and review_id=$2", [tenant, id]);
+  // A merchant round trip must not convert an existing restricted answer to a public one.
+  const prior = await db.query<{ key: string; visibility: string }>(
+    "delete from review_attribute where tenant_id=$1 and review_id=$2 returning attribute_key as key, visibility",
+    [tenant, id],
+  );
   await db.query(
     `insert into review_attribute
-     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at)
-     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4
-     from jsonb_to_recordset($3::jsonb) as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)`,
-    [tenant, id, JSON.stringify(attrs), now],
+     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at, visibility)
+     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4,
+       case when q.scope='variants' or $5::jsonb->>"attributeKey"='variant' then 'variant'
+         when q.display_on_review_card=false or $5::jsonb->>"attributeKey"='aggregate' then 'aggregate'
+         else 'public' end
+     from jsonb_to_recordset($3::jsonb) as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)
+     left join custom_question_definition q on q.tenant_id=$1 and q.attribute_key="attributeKey"`,
+    [
+      tenant,
+      id,
+      JSON.stringify(attrs),
+      now,
+      JSON.stringify(Object.fromEntries(prior.rows.map((r) => [r.key, r.visibility]))),
+    ],
   );
   return attrs;
 }
@@ -340,6 +392,7 @@ export async function attributeSummary(db: Db, tenant: string, product: string) 
        sum(a.numeric_scale) as points, count(a.numeric_scale) as scales
        from review_attribute a join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
        where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' and ${activeTenant}
+         and a.visibility <> 'variant'
        group by a.attribute_key, a.value_text)
        select attribute_key as "attributeKey", min(label) as label, sum(n)::int as "totalResponses",
        (sum(points)/nullif(sum(scales), 0))::float8 as "averageScale",
@@ -392,13 +445,19 @@ export async function publishedInputHash(db: Db, tenant: string, product: string
 }
 
 export async function decidedReview(db: Db, tenant: string, id: string) {
-  const { rows } = await db.query<SummaryReview & { readonly effectiveReason: string | null }>(
-    `select r.id, v.n as revision, v.rating, v.title, v.body,
-       effective.reason_code::text as "effectiveReason"
+  const { rows } = await db.query<
+    SummaryReview & {
+      readonly decisionId: string;
+      readonly effectiveReason: string | null;
+      readonly language: string | null;
+    }
+  >(
+    `select r.id, v.n as revision, v.rating, v.title, v.body, r.language,
+       effective.id as "decisionId", effective.reason_code::text as "effectiveReason"
      from review r
      join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
      join lateral (
-       select d.revision_n, d.reason_code from decision d
+       select d.id, d.revision_n, d.reason_code from decision d
        where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review' and d.action <> 'revert'
          and not exists (select 1 from decision undo where undo.tenant_id = d.tenant_id
            and undo.review_id = d.review_id and undo.reverts_decision_id = d.id)
@@ -607,7 +666,7 @@ export async function topicKeywords(db: Db, tenant: string, product: string, slu
 }
 
 /**
- * The model's topic definitions, so a refresh without a model call can recount them. A recount
+ * A label can quote a removed review even when its keywords still match other reviews. A recount
  * derives each sentiment again from the ratings, under the ceiling the stored sentiment implies:
  * a topic the model held below positive stays below positive.
  */
@@ -615,9 +674,10 @@ export async function modelTopicDefinitions(
   db: Db,
   tenant: string,
   product: string,
+  currentInputHash: string,
 ): Promise<TopicCandidate[]> {
   return (await findTopics(db, tenant, product))
-    .filter((topic) => topic.source === "model")
+    .filter((topic) => topic.source === "model" && topic.inputHash === currentInputHash)
     .map(({ slug, label, keywords, sentiment }) => ({
       slug,
       label,

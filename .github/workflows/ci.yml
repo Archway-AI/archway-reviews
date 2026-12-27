@@ -98,6 +98,17 @@ jobs:
           wait "$types" || status=1
           wait "$admin" || status=1
           exit "$status"
+      - name: Rebuild the JPEG scanner and verify both runtime paths
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          node tools/reviews-jpeg/build.mjs
+          node tools/reviews-jpeg/benchmark.mjs 1
+      - name: Test the native rating comparison and receipt checks
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml
       - run: pnpm test:admin
 
   verify-test:

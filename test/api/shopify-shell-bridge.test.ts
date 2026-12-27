@@ -1,6 +1,7 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
+import { CaptureMailProvider } from "@archwayai/sender-port";
 import { randomBytes } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import {
@@ -9,8 +10,10 @@ import {
 } from "../../src/api/shopify-shell-bridge.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { checkFulfillmentConsent } from "../support/fulfillment-consent.ts";
 import { createWorld, reviewInput } from "../support/world.ts";
 
 const shellSecret = randomSecret();
@@ -364,6 +367,98 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
     }
   });
 
+  it("requires the same order revision at the signed shell fulfillment trigger", async () => {
+    const w = await createWorld();
+    const appPool = await reviewsAppPool(w.pool);
+    try {
+      const deps = composeReviewsApp(appPool, parseRuntimeConfig(baseEnv), w.clock);
+      const app = createReviewsAppHandler(deps);
+      const shopDomain = "orders-interleaved.myshopify.com";
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      const mug = { id: 11, product_id: 100 };
+      const revised = [mug, { id: 12, product_id: 200 }];
+      async function submit(fulfillment_status: string, line_items: typeof revised) {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain,
+              shopId: "5005",
+              topic: "orders/fulfilled",
+              body: JSON.stringify({
+                id: 701,
+                order_number: 701,
+                email: "buyer-701@example.com",
+                buyer_accepts_marketing: true,
+                line_items,
+                fulfillment_status,
+              }),
+            },
+            { nowMs: w.clock.now().getTime() },
+          ),
+        );
+        expect(response.status).toBe(200);
+      }
+      const original = deps.requests.handleOrderFulfilled;
+      vi.spyOn(deps.requests, "handleOrderFulfilled").mockImplementationOnce(async (...args) => {
+        await submit("partial", revised);
+        await original(...args);
+      });
+      const state = async () =>
+        (
+          await w.pool.query(
+            `select o.fulfilled_at is not null as fulfilled, jsonb_array_length(o.items) as lines, r.state
+         from review_request_order o left join request r using (tenant_id, order_id)
+         where o.tenant_id=$1 and o.order_id='701'`,
+            [tenantId],
+          )
+        ).rows;
+      await submit("fulfilled", [mug]);
+      expect(await state()).toEqual([{ fulfilled: false, lines: 2, state: null }]);
+      await submit("fulfilled", revised);
+      expect(await state()).toEqual([{ fulfilled: true, lines: 2, state: "scheduled" }]);
+    } finally {
+      await appPool.end();
+      await w.close();
+    }
+  });
+
+  it("applies fulfillment consent independently for email and SMS on the signed shell", async () => {
+    const w = await createWorld();
+    const appPool = await reviewsAppPool(w.pool);
+    try {
+      const mail = new CaptureMailProvider();
+      const sms = new CaptureSmsProvider();
+      const deps = composeReviewsApp(appPool, parseRuntimeConfig(baseEnv), w.clock, {
+        mailProvider: mail,
+        smsProvider: sms,
+      });
+      const app = createReviewsAppHandler(deps);
+      const shopDomain = "orders-consent.myshopify.com";
+      const id = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      if (!id) throw new Error("Missing shell tenant");
+      await deps.billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "ACTIVE" });
+      await checkFulfillmentConsent(w, id, deps.requests, mail, sms, async (topic, body) => {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain,
+              shopId: "5002",
+              topic,
+              body: JSON.stringify(body),
+            },
+            { nowMs: w.clock.now().getTime() },
+          ),
+        );
+        expect(response.status).toBe(200);
+      });
+    } finally {
+      await appPool.end();
+      await w.close();
+    }
+  });
+
   it("handles order-event webhooks (paid, fulfilled, delivered, cancelled), enforces domain-reuse + inactive-shop guards, and rejects malformed payloads", async () => {
     const w = await createWorld();
     const appPool = await reviewsAppPool(w.pool);
@@ -489,6 +584,29 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       expect(transitRes.status).toBe(200);
       expect(await transitRes.json()).toEqual({ status: "ignored", tenantId: tenantA });
 
+      // A delivered shipment for a different line cannot start this order's request.
+      const otherLine = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "fulfillments/update",
+            body: JSON.stringify({
+              order_id: 88001,
+              shipment_status: "delivered",
+              line_items: [{ id: 12, quantity: 1 }],
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(otherLine.status).toBe(200);
+      const premature = await withTenantTransaction(appPool, tenantA!, (db) =>
+        db.query("select 1 from request where tenant_id = $1 and order_id = '88001'", [tenantA!]),
+      );
+      expect(premature.rows).toEqual([]);
+
       // Delivered fulfillments/update schedules a review request for order 88001.
       const deliveredRes = await app(
         signedBridgeRequest(
@@ -580,6 +698,147 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       });
       expect(reqAfterCancel[0]?.state).toBe("not_requested");
       expect(reqAfterCancel[0]?.exit_reason).toBe("order_cancelled");
+
+      // Each order has attributed revenue. The cancellation must leave an unrelated order intact.
+      await w.pool.query(
+        `insert into review_attributed_order
+           (tenant_id,order_id,ordered_at,matched_by,influenced,influenced_revenue_cents,currency_code,product_ids,attributed_at)
+         select $1,id,$2,'cart_token',true,2500,'USD',array['551'],$2
+         from unnest(array['88001','88003','88004']) as o(id)`,
+        [tenantA, w.clock.now()],
+      );
+      const cancelledSnapshot = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/paid",
+            body: JSON.stringify({ id: 88003, order_number: 1003, cancel_reason: "customer" }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(cancelledSnapshot.status).toBe(200);
+      // The shell can also receive a sparse fulfillment for a previously paid order.
+      const voided = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/fulfilled",
+            body: JSON.stringify({
+              id: 88001,
+              fulfillment_status: "fulfilled",
+              financial_status: "voided",
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(voided.status).toBe(200);
+      const stopped = await withTenantTransaction(appPool, tenantA!, async (db) =>
+        db.query(
+          "select state::text,exit_reason from request where tenant_id=$1 and order_id='88001'",
+          [tenantA!],
+        ),
+      );
+      expect(stopped.rows).toEqual([{ state: "not_requested", exit_reason: "order_cancelled" }]);
+
+      const credited = await w.pool.query(
+        "select order_id from review_attributed_order where tenant_id=$1",
+        [tenantA],
+      );
+      expect(credited.rows).toEqual([{ order_id: "88004" }]);
+
+      for (const id of [88005, 88006]) {
+        const firstOrder = {
+          id,
+          order_number: 1005,
+          email: "late@example.com",
+          line_items: [{ id: 33, product_id: 551 }],
+        };
+        for (const [topic, body] of [
+          [
+            "orders/cancelled",
+            { ...(id === 88005 ? firstOrder : { id }), cancelled_at: "2026-12-23T18:00:00Z" },
+          ],
+          ["orders/paid", firstOrder],
+          ["fulfillments/update", { order_id: id, shipment_status: "delivered" }],
+        ] as const) {
+          const response = await app(
+            signedBridgeRequest(
+              "order-event",
+              {
+                shopDomain: "orders-alpha.myshopify.com",
+                shopId: "5001",
+                topic,
+                body: JSON.stringify(body),
+              },
+              { nowMs },
+            ),
+          );
+          expect(await response.json()).toEqual({
+            status: "accepted",
+            tenantId: tenantA,
+            orderId: String(id),
+          });
+        }
+        const firstCancellation = await w.pool.query(
+          `
+        select o.cancelled_at is not null as cancelled,r.state from review_request_order o
+        left join request r using (tenant_id,order_id)
+        where o.tenant_id=$1 and o.order_id=$2`,
+          [tenantA, String(id)],
+        );
+        expect(firstCancellation.rows).toEqual([{ cancelled: true, state: null }]);
+      }
+      const line = { id: 31, product_id: 551 };
+      const original = {
+        id: 88007,
+        email: "split@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [line],
+      };
+      for (const [topic, body] of [
+        ["orders/paid", original],
+        [
+          "orders/fulfilled",
+          {
+            ...original,
+            fulfillment_status: "partial",
+            buyer_accepts_marketing: false,
+            line_items: [line, { id: 32, product_id: 552 }],
+            fulfillments: [{ line_items: [line] }],
+          },
+        ],
+        [
+          "fulfillments/update",
+          { order_id: original.id, shipment_status: "delivered", line_items: [line] },
+        ],
+      ] as const) {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain: "orders-alpha.myshopify.com",
+              shopId: "5001",
+              topic,
+              body: JSON.stringify(body),
+            },
+            { nowMs },
+          ),
+        );
+        expect(response.status).toBe(200);
+      }
+      const partial = await w.pool.query(
+        `select o.has_marketing_consent, jsonb_array_length(o.items) as lines, r.state
+         from review_request_order o left join request r using (tenant_id, order_id)
+         where o.tenant_id=$1 and o.order_id='88007'`,
+        [tenantA],
+      );
+      expect(partial.rows).toEqual([{ has_marketing_consent: false, lines: 2, state: null }]);
 
       // 3. Uninstalled tenant skips order events cleanly instead of throwing.
       await app(

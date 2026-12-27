@@ -3,14 +3,13 @@
 // elements uses innerHTML.
 
 import { widgetDirection } from "../locales.ts";
-import type { StarShape } from "./types.ts";
+import { t } from "./i18n.ts";
+import type { Star, StarShape } from "./types.ts";
 
 export type Child = Node | string | number | null | undefined | false | readonly Child[];
 type AttrValue = string | number | boolean | null | undefined;
 type Listener = (event: Event) => void;
 export type Attrs = Readonly<Record<string, AttrValue | Listener>>;
-
-const URL_ATTRS = new Set(["src", "href", "poster"]);
 
 /**
  * True only in the offline showcase bundle, whose demo art is `blob:` images. The build defines it
@@ -37,14 +36,12 @@ export function safeUrl(
   }
 }
 
-export function append(parent: Node, child: Child): void {
+export function append(parent: ParentNode, child: Child): void {
   if (child === null || child === undefined || child === false) return;
   if (Array.isArray(child)) {
     for (const item of child as readonly Child[]) append(parent, item);
-  } else if (typeof child === "string" || typeof child === "number") {
-    parent.appendChild(document.createTextNode(String(child)));
   } else {
-    parent.appendChild(child as Node);
+    parent.append(typeof child === "number" ? String(child) : (child as Node | string));
   }
 }
 
@@ -57,7 +54,7 @@ function setAttrs(el: Element, attrs: Attrs | null | undefined): void {
       el.setAttribute(name, "");
     } else if (value !== false && value !== null && value !== undefined) {
       const text = String(value);
-      if (URL_ATTRS.has(name)) {
+      if (name === "src" || name === "poster" || name === "href") {
         const kind =
           name === "href"
             ? "link"
@@ -81,7 +78,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 ): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   setAttrs(el, attrs);
-  for (const child of children) append(el, child);
+  append(el, children);
   return el;
 }
 
@@ -93,17 +90,30 @@ export function svg(
   ...children: Element[]
 ): SVGElement {
   const el = document.createElementNS(SVG_NS, tag) as SVGElement;
-  for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
-  for (const child of children) el.appendChild(child);
+  setAttrs(el, attrs);
+  el.append(...children);
   return el;
 }
 
 const SHAPES: Readonly<Record<StarShape, string>> = {
   star: "M12 2.6l2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6-4.9-4.6 6.6-.8z",
-  heart:
-    "M12 20.7l-1.3-1.2C5.6 14.9 2.4 12 2.4 8.4 2.4 5.6 4.6 3.4 7.3 3.4c1.8 0 3.6.9 4.7 2.3 1.1-1.4 2.9-2.3 4.7-2.3 2.7 0 4.9 2.2 4.9 5 0 3.6-3.2 6.5-8.3 11.1z",
+  heart: "M12 21C-7 7 7-2 12 6 17-2 31 7 12 21z",
   circle: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z",
 };
+
+export function ratingLabel(rating: string): string {
+  return t("stars_label", "{rating} out of 5 stars").replace("{rating}", rating);
+}
+
+export function starLabel(n: Star): string {
+  const keys = ["star_one", "star_two", "star_three", "star_four", "star_five"] as const;
+  return t(keys[n - 1]!, plural(n, "star", "stars"));
+}
+
+export function reviewCount(n: number, prefix = ""): string {
+  const label = t("reviews", "");
+  return label ? `${label} · ${n}` : prefix + plural(n, "review", "reviews");
+}
 
 /** `flip` is `ar-flip` (mirror) or `ar-turn` (180°), so one path serves both directions. */
 export function icon(path: string, size = 16, flip = ""): SVGElement {
@@ -122,13 +132,11 @@ export function icon(path: string, size = 16, flip = ""): SVGElement {
 }
 
 export const ICONS = {
-  chevronLeft: "M15.4 5.4L14 4l-8 8 8 8 1.4-1.4L8.8 12z",
-  close:
-    "M18.3 7.1l-1.4-1.4L12 10.6 7.1 5.7 5.7 7.1l4.9 4.9-4.9 4.9 1.4 1.4 4.9-4.9 4.9 4.9 1.4-1.4-4.9-4.9z",
-  thumbUp:
-    "M2 21h3V9H2zm20-11a2 2 0 0 0-2-2h-6.3l1-4.6v-.3c0-.4-.2-.8-.4-1.1L13.2 1 6.6 7.6c-.4.4-.6.9-.6 1.4V19a2 2 0 0 0 2 2h9c.8 0 1.5-.5 1.8-1.2l3-7.1c.1-.2.2-.5.2-.7z",
+  chevronLeft: "M16 6l-2-2-8 8 8 8 2-2-6-6z",
+  close: "M5 7l2-2 5 5 5-5 2 2-5 5 5 5-2 2-5-5-5 5-2-2 5-5z",
+  thumbUp: "M2 9h3v12H2zM6 9l7-8 2 2-1 5h6q3 0 2 3l-4 10H6z",
   play: "M8 5v14l11-7z",
-  check: "M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z",
+  check: "M3 13l2-2 4 4L19 5l2 2L9 19z",
 } as const;
 
 /**
@@ -156,22 +164,25 @@ export function stars(
       class: "ar-stars",
       part: "stars",
       role: "img",
-      "aria-label": `${rating.toFixed(rating % 1 ? 1 : 0)} out of 5 stars`,
+      "aria-label": ratingLabel(rating.toFixed(rating % 1 ? 1 : 0)),
     },
     row("ar-stars-empty"),
     fill,
   );
 }
 
-export function formatDate(iso: string): string {
+export function formatDate(
+  iso: string,
+  locale: string | null = document.documentElement.lang,
+): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString("en-US", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  });
+  const options = { dateStyle: "medium", timeZone: "UTC" } as const;
+  try {
+    return date.toLocaleDateString(locale || "en-US", options);
+  } catch {
+    return date.toLocaleDateString("en-US", options);
+  }
 }
 
 /**

@@ -217,7 +217,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(pending?.review.media).toEqual([
       { id: ids.media, kind: "image", status: "pending", width: 640, height: 480 },
     ]);
-    await same(client.getModerationItem(ids.pending));
+    expect(pending?.escalation).toEqual({ version: 0, escalated: false });
+    const escalation = await same(
+      client.setPendingEscalation(ids.pending, { revision: 1, version: 0, escalated: true }),
+    );
+    expect(escalation).toEqual({ version: 1, escalated: true });
+    expect(await same(client.getModerationItem(ids.pending))).toEqual({ ...pending, escalation });
     await same(client.moderateReviewMedia(ids.pending, ids.media, "reject"));
     const before = await same(client.getModerationAlerts({ activeOnly: false }), "alerts");
     expect(before.some((alert) => alert.reviewId === ids.decidable && alert.active)).toBe(true);
@@ -256,6 +261,71 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     });
     const stored = await deps.core.decidedReview(tenantId, reviewId);
     expect(stored.decision.evidence).toEqual(decision.evidence);
+  });
+
+  it("round-trips saved views, fit evidence, store preview and aggregate ratings", async () => {
+    const library = await same(client.getReplyTemplates());
+    expect(library.canManage).toBe(true);
+    const saved = await same(
+      client.setReplyTemplates({
+        version: library.version,
+        templates: [{ name: "Follow up", body: "We will check with support.", channel: "private" }],
+      }),
+    );
+    expect(await same(client.getReplyTemplates())).toEqual(saved);
+    const initial = await same(client.getReviewViews());
+    await same(client.setReviewViews({ version: initial.version, views: [] }));
+    await same(client.getFitEvidence("mug"));
+    const preview = await same(client.previewImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    expect(preview.rows).toHaveLength(1);
+    const options = { state: "published", productId: "mug", media: "without" } as const;
+    expect(await same(client.exportReviewRatings(options))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 3, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings(options))).toEqual([]);
+    const index = await same(client.exportReviewRows(options));
+    expect(index).toHaveLength(3);
+    expect(index.map((row) => row.id)).toEqual(
+      (await same(client.listDecidedReviews(options))).items.map((row) => row.id),
+    );
+    expect(await same(other.exportReviewRows(options))).toEqual([]);
+  });
+
+  it("round-trips a team note without adding a public response", async () => {
+    const preview = await same(
+      client.bulkReviewFollowUp(
+        { state: "published", productId: "mug" },
+        { action: "escalate", exclude: [ids.published] },
+      ),
+    );
+    expect(preview).toMatchObject({ matched: 3, changes: 2, excluded: 1, applied: false });
+    const item = await same(client.getReviewFollowUp(ids.published));
+    const changed = await same(
+      client.saveReviewFollowUp(ids.published, {
+        version: item.version,
+        assignment: "claim",
+        tags: ["fit"],
+        note: "Ask product team",
+        escalated: true,
+      }),
+    );
+    expect(changed).toMatchObject({ mine: true, tags: ["fit"], escalated: true, version: 1 });
+    expect(
+      (
+        await same(
+          client.listDecidedReviews({ tag: "fit", assignment: "mine", escalation: "open" }),
+        )
+      ).total,
+    ).toBe(1);
+    expect(lastBody).not.toContain("Ask product team");
+    expect(await same(client.exportReviewRatings({ assignment: "mine", tag: "fit" }))).toEqual([
+      { scope: "product", id: "mug", stars: [0, 0, 0, 1, 0] },
+    ]);
+    expect(await same(other.exportReviewRatings({ escalation: "open" }))).toEqual([]);
+    expect(await same(client.exportReviewRows({ assignment: "mine", tag: "fit" }))).toMatchObject([
+      { id: ids.published },
+    ]);
+    expect(lastBody).not.toContain("Ask product team");
   });
 
   it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {
@@ -316,6 +386,46 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     });
   });
 
+  it("preserves a pending email on the list and detail, then shows an accepted queue receipt", async () => {
+    const reviewId = await submit("cup", "Delivery arrived.");
+    await client.bulkDecide({
+      action: "publish",
+      commandId: randomUUID(),
+      items: [{ reviewId, expectedRevision: 1 }],
+    });
+    const replyId = randomUUID();
+    await withTenantTransaction(w.pool, tenantId, async (db) => {
+      await db.query(
+        `insert into reply (id,tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at)
+        values ($1,$2,$3,false,true,'Thank you.',$4,$5)`,
+        [replyId, tenantId, reviewId, lead.id, w.clock.now()],
+      );
+      await db.query(
+        `insert into reply_command(tenant_id,review_id,command_id,reply_id,email_status) values($1,$2,$3,$4,'unconfirmed')`,
+        [tenantId, reviewId, randomUUID(), replyId],
+      );
+    });
+    const list = await same(client.listDecidedReviews({ limit: 100 }));
+    expect(list.items.find((item) => item.id === reviewId)?.unconfirmedEmail).toBe(true);
+    expect(await same(client.getDecidedReview(reviewId))).toMatchObject({ unconfirmedEmail: true });
+    const history = () => same(client.listReviewReplies(reviewId, { limit: 20 }));
+    expect((await history()).items).toMatchObject([{ id: replyId, emailStatus: "unconfirmed" }]);
+    await expect(client.showReply(reviewId, replyId)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+      detail: { reason: "reply_email_unconfirmed" },
+    });
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        "update reply_command set email_status='queued' where tenant_id=$1 and reply_id=$2",
+        [tenantId, replyId],
+      ),
+    );
+    expect((await history()).items).toMatchObject([{ id: replyId, emailStatus: "queued" }]);
+    expect(await same(client.getDecidedReview(reviewId))).not.toHaveProperty("unconfirmedEmail");
+    expect(await same(client.showReply(reviewId, replyId))).toMatchObject({ shownOnSite: true });
+  });
+
   it("W0d decodes bulk decide, reply edits and Q&A answer updates", async () => {
     const reviewId = await submit("cup", "Solid cup for a fair price.");
     const bulk = await same(
@@ -326,10 +436,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     expect(bulk).toMatchObject({ succeeded: [{ reviewId }], failed: [] });
-    const posted = await client.postReply(reviewId, {
+    const reply = {
+      commandId: randomUUID(),
       body: "Thanks for the review.",
       shownOnSite: true,
       emailed: false,
+    };
+    const posted = await client.postReply(reviewId, reply);
+    await expect(client.postReply(reviewId, reply)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+    });
+    await expect(client.postReply(reviewId, { ...reply, commandId: "bad" })).rejects.toMatchObject({
+      status: 400,
     });
     const edited = await same(
       client.editReply(reviewId, posted.id, { body: "Thanks so much for the review." }),
@@ -473,6 +592,7 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       "target",
     );
     await same(client.ingestShopApp({ reviews: [] }));
+    expect(await same(client.getShopIntake())).toEqual({ batches: [] });
   });
 
   it("decodes the request email preview and test send", async () => {
@@ -564,6 +684,51 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(disabled.enabled).toBe(false);
     await same(client.deleteCustomQuestion(skin.id));
     expect((await other.listCustomQuestions()).length).toBe(0);
+  });
+
+  it("binds the Studio draft and reply to the decision the merchant inspected", async () => {
+    const reviewId = await submit("cup", "This comment is about delivery.");
+    await decide(reviewId, { action: "publish" });
+    const readSource = async () => {
+      const page = await client.listDecidedReviews({ limit: 100 });
+      const row = page.items.find((item) => item.id === reviewId)!;
+      return { revision: row.revisionN, decisionId: row.decision.id };
+    };
+    const expectedSource = await readSource();
+    const draft = await same(client.draftAiReply(reviewId, expectedSource));
+    const input = {
+      expectedSource,
+      body: draft.draftBody,
+      shownOnSite: true,
+      emailed: false,
+      commandId: randomUUID(),
+    };
+    const accepted = await same(client.postReply(reviewId, input));
+    await expect(client.postReply(reviewId, input)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+    });
+    const secondWindow = clientFor(tenantId);
+    await secondWindow.decideReview(reviewId, {
+      decision: {
+        action: "unpublish",
+        revision: 1,
+        reason: "unrelated",
+        evidence: { kind: "span", quote: "delivery" },
+      },
+      commandId: randomUUID(),
+    });
+    const fresh = await readSource();
+    expect(fresh.revision).toBe(expectedSource.revision);
+    expect(fresh.decisionId).not.toBe(expectedSource.decisionId);
+    const stale = { status: 409, code: "stale_revision" };
+    await expect(client.draftAiReply(reviewId, expectedSource)).rejects.toMatchObject(stale);
+    await expect(
+      client.postReply(reviewId, { ...input, commandId: randomUUID() }),
+    ).rejects.toMatchObject(stale);
+    const replies = await client.listReviewReplies(reviewId, { limit: 10 });
+    expect(replies.total).toBe(1);
+    expect(replies.items.map((reply) => reply.id)).toEqual([accepted.id]);
   });
 
   it("exercised every JSON endpoint of the client", () => {

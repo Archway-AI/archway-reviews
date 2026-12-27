@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchwayElement, define } from "../src/elements/base.ts";
+import { formatDate } from "../src/elements/dom.ts";
 import { overlapping } from "./overlap.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import {
@@ -235,6 +236,125 @@ describe("summary, list and filters", () => {
     expect(q(el, "[aria-label='Remove Fit filter']")).toBeNull();
   });
 
+  it("combines variants, two buyer attributes and verification across pages without changing ratings or JSON-LD", async () => {
+    const fit = { key: "fit", label: "Fit", valueText: "Large", numericScale: null };
+    const style = { key: "style", label: "Style", valueText: "A & B", numericScale: null };
+    const blue = { variantId: "gid://shopify/ProductVariant/22", attributes: [fit, style] };
+    setup({
+      reviews: [
+        review("r1", blue),
+        review("r2", { ...blue, verifiedBuyer: false }),
+        review("r3", { ...blue, variantId: "red" }),
+        review("r4", { ...blue, attributes: [style] }),
+        review("r5", { ...blue, attributes: [fit] }),
+        review("r6", blue),
+      ],
+      attributeRollups: {
+        p1: [fit, style].map((a) => ({
+          attributeKey: a.key,
+          label: a.label,
+          kind: "single_choice",
+          totalResponses: 5,
+          optionCounts: [{ option: a.valueText, count: 5 }],
+        })),
+      },
+    });
+    const el = document.createElement(REVIEWS_TAG);
+    el.setAttribute("product-id", "p1");
+    el.setAttribute("page-size", "1");
+    el.setAttribute("jsonld", "true");
+    el.setAttribute("product-name", "Hat");
+    el.setAttribute("product-url", "https://example.com/hat");
+    const variants = document.createElement("template");
+    variants.setAttribute("data-review-variants", "p1");
+    for (const [id, name] of [
+      [blue.variantId, "Blue"],
+      ["red", "Red"],
+      ["bad id", "Invalid"],
+    ] as const) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = name;
+      variants.content.append(option);
+    }
+    el.append(variants);
+    document.body.append(el);
+    await until(() => cardCount(el) === 1);
+    const jsonLd = el.querySelector("script")?.textContent;
+    expect(jsonLd).toBeTruthy();
+    const picker = q<HTMLSelectElement>(el, "select[aria-label='All variants']");
+    expect(picker).not.toBeNull();
+    expect(Array.from(picker!.options, (o) => o.textContent)).toEqual([
+      "All variants",
+      "Blue",
+      "Red",
+    ]);
+    expect(lastList().has("variantId")).toBe(false);
+    picker!.value = blue.variantId;
+    picker!.dispatchEvent(new Event("change"));
+    byText(el, ".ar-chip", "Verified buyers")!.click();
+    q(el, "[data-k='a:fit:Large']")!.click();
+    q(el, "[data-k='a:style:A & B']")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 2 reviews");
+    expect(lastList().get("variantId")).toBe(blue.variantId);
+    expect(lastList().get("attributeKey")).toBe("fit");
+    expect(lastList().get("attribute.style")).toBe("A & B");
+    q(el, "[part=load-more]")!.click();
+    await until(() => cardCount(el) === 2);
+    expect(qa(el, ".ar-card").map((c) => c.id)).toEqual(["review-r1", "review-r6"]);
+    expect(lastList().has("cursor")).toBe(true);
+    expect(q(el, "[role=tab]")?.textContent).toBe("Reviews (6)");
+    expect(el.querySelector("script")?.textContent).toBe(jsonLd);
+    q(el, "[aria-label='Remove Fit filter']")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 3 reviews");
+    expect(lastList().has("cursor")).toBe(false);
+    expect(lastList().get("attributeKey")).toBe("style");
+    expect(el.shadowRoot!.activeElement).toBe(q(el, "[data-k=all]"));
+    byText(el, ".ar-chip", "All")!.click();
+    await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 6 reviews");
+    expect(picker!.value).toBe("");
+    expect(Object.fromEntries(lastList())).toEqual({ limit: "1", sort: "most_recent" });
+    el.setAttribute("product-id", "p2");
+    await until(() => !!q(el, ".ar-hub"));
+    expect(q(el, "select[aria-label='All variants']")).toBeNull();
+  });
+
+  it("allows one value per question up to six, with replacement and individual removal at the limit", async () => {
+    setup({
+      attributeRollups: {
+        p1: Array.from({ length: 7 }, (_, i) => ({
+          attributeKey: "q" + i,
+          label: "Q" + i,
+          kind: "single_choice",
+          totalResponses: 2,
+          optionCounts: [
+            { option: "first", count: 1 },
+            { option: "second", count: 1 },
+          ],
+        })),
+      },
+    });
+    const el = await ready();
+    const choice = (i: number, value = "first") =>
+      q<HTMLButtonElement>(el, `[data-k='a:q${i}:${value}']`)!;
+    for (let i = 0; i < 6; i++) choice(i).click();
+    expect(choice(6).disabled).toBe(true);
+    expect(choice(3, "second").disabled).toBe(false);
+    choice(3, "second").click();
+    await until(() => lastList().get("attribute.q3") === "second");
+    expect(choice(3).getAttribute("aria-pressed")).toBe("false");
+    expect(choice(6).disabled).toBe(true);
+    choice(3, "second").click();
+    expect(choice(6).disabled).toBe(false);
+    choice(6).click();
+    await until(() => lastList().has("attribute.q6"));
+    expect(lastList().has("attribute.q3")).toBe(false);
+    await until(() => !!q(el, ".ar-empty button"));
+    byText(el, ".ar-empty button", "Clear filters")!.click();
+    await until(() => cardCount(el) === 3);
+    expect(qa(el, "[part=attributes] [disabled]")).toHaveLength(0);
+  });
+
   it("shows multi-choice attribute shares but offers no filter for them (M9)", async () => {
     setup({
       attributeRollups: {
@@ -271,7 +391,10 @@ describe("summary, list and filters", () => {
     for (const text of ["a", "!!"]) {
       box.value = text;
       box.dispatchEvent(new Event("input"));
-      await until(() => hint.textContent === "Enter at least 2 characters to search", "hint");
+      await until(
+        () => hint.textContent === "Enter at least 2 characters, including a letter or number.",
+        "hint",
+      );
       await wait(350);
       expect(listCalls().length).toBe(before);
     }
@@ -308,7 +431,9 @@ describe("summary, list and filters", () => {
   it("shows the no-reviews message when there are none", async () => {
     setup({ reviews: [] });
     const el = await ready();
-    expect(q(el, ".ar-empty")?.textContent).toBe("No reviews yet. Be the first to write one.");
+    expect(q(el, ".ar-empty[role=status]")?.textContent).toBe(
+      "No reviews yet. Be the first to write one.",
+    );
   });
 
   it("appends on load more and keeps the earlier cards", async () => {
@@ -428,13 +553,19 @@ describe("rich sections", () => {
         review("r2"),
       ],
     });
-    const el = await ready();
+    const el = await ready({ locale: "fr_CA", translate: "false" });
+    const expectedDate = new Date("2026-12-29").toLocaleDateString("fr-CA", {
+      dateStyle: "medium",
+      timeZone: "UTC",
+    });
+    expect(q(el, ".ar-card-date")?.textContent).toBe(expectedDate);
     const strip = q(el, "[part=media-strip]")!;
     const stripCall = listCalls().find((c) => c.search.get("limit") === "20");
     expect(stripCall?.search.get("withMedia")).toBe("true");
     strip.querySelector<HTMLButtonElement>("button")!.click();
     const box = document.querySelector("archway-media-lightbox")!;
     expect(box.shadowRoot!.querySelector("[role=dialog]")).not.toBeNull();
+    expect(box.shadowRoot!.querySelector("time")?.textContent).toBe(expectedDate);
     expect(box.shadowRoot!.querySelector("img")?.getAttribute("src")).toBe(
       "https://cdn.example/1.jpg",
     );
@@ -628,13 +759,29 @@ describe("tabs and Q&A", () => {
     );
     byText(el, "#ar-panel-qa button", "Ask a question")!.click();
     const form = q(el, "#ar-panel-qa form")!;
-    expect(form.textContent).toContain("We'll email you when it's answered");
+    const hint = (field: string) => {
+      const ids = form.querySelector(field)!.getAttribute("aria-describedby")!.split(" ");
+      return ids.map((id) => form.querySelector("#" + id)!.textContent);
+    };
+    expect(hint("input[autocomplete=name]")).toEqual([
+      "Leave this blank to hide your name from shoppers.",
+    ]);
+    expect(hint("input[type=email]")).toEqual([
+      "The store may use this to contact you. Shoppers won’t see it.",
+    ]);
+    const publicHint = "Your question may be public. Leave out personal details.";
+    expect(hint("textarea")).toEqual([publicHint]);
     const area = form.querySelector<HTMLTextAreaElement>("textarea")!;
     expect(area.getAttribute("maxlength")).toBe("1000");
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => form.textContent!.includes("Write your question."));
     expect(mock.submittedQuestions).toHaveLength(0);
+    expect(hint("textarea")).toEqual(["Write your question.", publicHint]);
     area.value = "Is it machine washable?";
+    form.querySelector<HTMLInputElement>("input[type=email]")!.value = "invalid";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(hint("textarea")).toEqual([publicHint]);
+    expect(hint("input[type=email]")[0]).toBe("Enter a valid email address.");
     form.querySelector<HTMLInputElement>("input[type=email]")!.value = "ana@example.com";
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => mock.submittedQuestions.length === 1);
@@ -646,10 +793,89 @@ describe("tabs and Q&A", () => {
     });
     await until(() =>
       q(el, "#ar-panel-qa")!.textContent!.includes(
-        "Thanks! Your question will appear once it is answered.",
+        "Thanks! The store will review your question before it can appear.",
       ),
     );
-    expect(events).toHaveLength(1);
+    expect(events).toEqual([{ productId: "p1" }]);
+    expect(mock.submittedQuestions[0]).not.toHaveProperty("authorDisplayName");
+    expect(q(el, "#ar-panel-qa")!.textContent).not.toContain("ana@example.com");
+  });
+
+  it("formats the UTC publication date in the theme language and tolerates invalid tags", () => {
+    const root = document.documentElement;
+    const initial = root.getAttribute("lang");
+    try {
+      const instant = "2025-04-21T23:59:59-06:00";
+      root.lang = "es";
+      expect(formatDate(instant)).toBe(
+        new Date("2025-04-22").toLocaleDateString("es", { dateStyle: "medium", timeZone: "UTC" }),
+      );
+      expect(formatDate("invalid")).toBe("");
+      for (const invalid of ["", "en-x", "unusable tag"]) {
+        root.lang = invalid;
+        expect(formatDate(instant)).toBe("Apr 22, 2025");
+      }
+    } finally {
+      if (initial === null) root.removeAttribute("lang");
+      else root.lang = initial;
+    }
+  });
+
+  it("localizes anonymous questions and treats names as literal text", async () => {
+    const labels = document.createElement("script");
+    labels.type = "application/json";
+    labels.setAttribute("data-archway-i18n", "");
+    labels.textContent = JSON.stringify({
+      qa_asked: "Pregunta de {name}",
+      qa_anonymous: "Anónimo",
+      qa_store: "Tienda",
+      qa_unanswered: "Sin respuestas",
+      qa_name_hint: "Sin nombre público",
+      qa_short: "Mínimo de {min} caracteres",
+    });
+    document.head.append(labels);
+    try {
+      setup({
+        questions: {
+          p1: [
+            {
+              id: "first",
+              body: "¿Hay otro color?",
+              authorDisplayName: " ",
+              answers: [
+                { authorKind: "merchant", body: "Pronto." },
+                { authorKind: "verified_buyer", body: "Sí." },
+              ],
+            },
+            {
+              id: "second",
+              body: "¿Es de algodón?",
+              authorDisplayName: "$&<b>Ada</b>",
+              answers: [],
+            },
+          ],
+        },
+      });
+      const el = await ready();
+      expect(q(el, "#question-first")!.textContent).toContain("Pregunta de Anónimo");
+      expect(qa(el, "#question-first strong").map((node) => node.textContent)).toEqual([
+        "Tienda",
+        "Anónimo",
+      ]);
+      const second = q(el, "#question-second")!;
+      expect(second.textContent).toContain("Pregunta de $&<b>Ada</b>");
+      expect(second.querySelector("b")).toBeNull();
+      expect(second.textContent).toContain("Sin respuestas");
+      byText(el, "#ar-panel-qa button", "Ask a question")!.click();
+      const form = q(el, "#ar-panel-qa form")!;
+      expect(form.textContent).toContain("Sin nombre público");
+      form.querySelector("textarea")!.value = "¿Sí?";
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+      expect(form.textContent).toContain("Mínimo de 8 caracteres");
+      expect(mock.submittedQuestions).toHaveLength(0);
+    } finally {
+      labels.remove();
+    }
   });
 
   it("asks for 8 characters and sends nothing shorter (W1-A gate)", async () => {
@@ -680,9 +906,58 @@ describe("tabs and Q&A", () => {
     expect(mock.calls.filter((c) => c.path.endsWith("/questions"))).toHaveLength(1);
     expect(mock.submittedQuestions[0]).toEqual({
       productId: "p1",
+      submissionId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       body: "Is it machine washable?",
       website: "",
     });
+  });
+
+  it("opens a new blank question on the first activation after a successful post", async () => {
+    setup();
+    const el = await ready();
+    const toggle = byText(el, "#ar-panel-qa button", "Ask a question")!;
+    toggle.click();
+    const form = q<HTMLFormElement>(el, "#ar-panel-qa form")!;
+    form.querySelector("textarea")!.value = "Is it machine washable?";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await until(() => !form.isConnected);
+    toggle.click();
+    expect(q<HTMLTextAreaElement>(el, "#ar-panel-qa textarea")?.value).toBe("");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(mock.submittedQuestions).toHaveLength(1);
+  });
+
+  it("keeps one question open through a slow submit and allows edits on rejection", async () => {
+    let respond!: (value: Response) => void;
+    const reply = new Promise<Response>((resolve) => {
+      respond = resolve;
+    });
+    setup({}, ((input, init) =>
+      init?.method === "POST" && String(input).endsWith("/questions")
+        ? reply
+        : mock.fetch(input, init)) as typeof fetch);
+    const el = await ready();
+    const toggle = byText(el, "#ar-panel-qa button", "Ask a question")!;
+    toggle.click();
+    const form = q<HTMLFormElement>(el, "#ar-panel-qa form")!;
+    const area = form.querySelector("textarea")!;
+    area.value = "Can I put this in the dryer?";
+    const cancel = form.querySelector<HTMLButtonElement>("button[type=button]")!;
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    cancel.click();
+    toggle.click();
+    expect(q(el, "#ar-panel-qa form")).toBe(form);
+    expect(area.readOnly).toBe(true);
+    respond(new Response("{}", { status: 422 }));
+    await until(() => !!form.querySelector("[role=alert]"));
+    expect(area.readOnly).toBe(false);
+    expect(form.querySelector("[role=alert]")?.textContent).toBe(
+      "Check your question and name. Remove any email addresses from these fields.",
+    );
+    expect(area.value).toBe("Can I put this in the dryer?");
+    cancel.click();
+    expect(form.isConnected).toBe(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("shows the date a question was asked", async () => {
@@ -1273,6 +1548,27 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(q(el, ".ar-hub[role=region]")!.getAttribute("dir")).toBe("ltr");
   });
 
+  it("lets a Persian original use its own direction when toggled", async () => {
+    setup({
+      reviews: [
+        review("r1", {
+          title: "Hat",
+          body: "Fits well.",
+          isTranslated: true,
+          translatedFrom: "fa",
+          originalTitle: "A tall hat.",
+          originalBody: "کلاه خوبی است.",
+        }),
+      ],
+    });
+    const el = await ready({ locale: "en" });
+    const card = q(el, ".ar-card")!;
+    card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!.click();
+    expect(card.querySelector("[part=review-body]")!.getAttribute("lang")).toBe("fa");
+    expect(card.querySelector("[part=review-body]")!.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+  });
+
   it("labels a machine translation and swaps in the original on request", async () => {
     setup({
       reviews: [
@@ -1293,6 +1589,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
     const body = card.querySelector("[part=review-body]")!;
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
     expect(body.hasAttribute("lang")).toBe(false);
+    expect(body.getAttribute("dir")).toBe("auto");
 
     const toggle = card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!;
     expect(toggle.textContent).toBe("Show original");
@@ -1304,6 +1601,9 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     toggle.click();
     expect(body.textContent).toBe("Fits well and the fabric is soft.");
+    expect(body.getAttribute("dir")).toBe("auto");
+    expect(card.querySelector("[part=review-title]")!.getAttribute("dir")).toBe("auto");
+    expect(body.hasAttribute("lang")).toBe(false);
     expect(toggle.textContent).toBe("Show original");
   });
 

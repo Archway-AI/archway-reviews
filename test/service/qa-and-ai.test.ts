@@ -7,9 +7,11 @@ import {
   validateQuestionBody,
   validateReviewAttributes,
 } from "../../src/domain/qa-and-ai.ts";
-import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { createQaAndAiService, type DraftProvider } from "../../src/service/qa-and-ai.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import * as qaStore from "../../src/store/qa-and-ai.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const post = (url: string, input: unknown) =>
@@ -23,6 +25,8 @@ const question = {
   email: "sam@example.com",
 };
 const answer = { authorKind: "merchant" as const, body: "Yes, it fits." };
+const questionUrl = (key: string) =>
+  "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
 const fit = { attributeKey: "fit", attributeLabel: "Fit", valueText: "Small", numericScale: 2 };
 const summary = {
   summaryText: "Customers like the shape but some find the cup too small.",
@@ -330,6 +334,320 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
   });
 
+  function draftEndpoint(id: string, reviewId: string) {
+    const url = "https://reviews.example/v1/admin/ai/reviews/" + reviewId + "/draft-reply";
+    const limitAiGeneration = vi.fn(async () => ({ allowed: true, retryAfterSec: 0 }));
+    const draftProvider = vi.fn<DraftProvider>(async () => "Thank you.");
+    const handle = createAdminQaAndAiHandler({
+      qaAndAi: createQaAndAiService({ pool: w.pool, keyring, clock: w.clock, limitAiGeneration }),
+      authenticate: async () => ({ tenantId: id, actor: moderator }),
+      draftProvider,
+    });
+    return { url, handle, draftProvider, limitAiGeneration };
+  }
+
+  it.each(["shopify", "commerce"] as const)(
+    "rejects a stale Studio source on %s before budget admission or generation",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "draft-source.example.org" });
+      const reviewId = await review(id, 2);
+      const { url, handle, draftProvider, limitAiGeneration } = draftEndpoint(id, reviewId);
+      const source = async () => {
+        const item = await w.core.decidedReview(id, reviewId);
+        return { revision: item.revision.n, decisionId: item.decision.id };
+      };
+      const stale = async (expectedSource: Awaited<ReturnType<typeof source>>) => {
+        const response = await handle(post(url, { expectedSource }));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "stale_revision" });
+        expect(limitAiGeneration).not.toHaveBeenCalled();
+        expect(draftProvider).not.toHaveBeenCalled();
+      };
+
+      const original = await source();
+      await w.core.submitRevision(id, reviewId, { body: "The replacement works.", rating: 4 });
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-edit");
+      const updated = await source();
+      expect(updated.revision).toBe(original.revision + 1);
+      await stale(original);
+      await stale({ ...updated, revision: original.revision });
+      await w.decide(
+        id,
+        reviewId,
+        { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "works" } },
+        lead,
+        "withdraw-edit",
+      );
+      const current = await source();
+      expect(current.revision).toBe(updated.revision);
+      expect(current.decisionId).not.toBe(updated.decisionId);
+      await stale(updated);
+
+      const response = await handle(
+        post(url, {
+          expectedSource: { ...current, decisionId: current.decisionId.toUpperCase() },
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ requiresHumanApproval: true });
+      expect(limitAiGeneration).toHaveBeenCalledTimes(1);
+      expect(draftProvider).toHaveBeenCalledExactlyOnceWith({
+        id: reviewId,
+        revision: current.revision,
+        title: null,
+        rating: 4,
+        body: "The replacement works.",
+      });
+      expect(
+        (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "drafts in the reviewed language on %s and discards a stale language hint",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "draft-language.example.org" });
+      const { reviewId } = await w.core.submitReview(
+        id,
+        reviewInput({
+          language: "es-MX",
+          content: {
+            rating: 2,
+            title: "El tamaño",
+            body: "Quedó muy pequeño. Escribí a soporte@example.org.",
+          },
+        }),
+      );
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
+      const { handle, draftProvider, url, limitAiGeneration } = draftEndpoint(id, reviewId);
+      const body = "Gracias por contarnos cómo le quedó.";
+      draftProvider.mockResolvedValue(body);
+      const res = await handle(post(url, {}));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ draftBody: body, requiresHumanApproval: true });
+      expect(draftProvider).toHaveBeenCalledExactlyOnceWith({
+        id: reviewId,
+        revision: 1,
+        rating: 2,
+        title: "El tamaño",
+        body: expect.stringContaining("Quedó muy pequeño."),
+        sourceLangHint: "es",
+      });
+      expect(JSON.stringify(draftProvider.mock.calls)).not.toContain("example.org");
+      const setLanguage = async (language: string) => {
+        await w.pool.query("update review set language=$3 where tenant_id=$1 and id=$2", [
+          id,
+          reviewId,
+          language,
+        ]);
+      };
+      limitAiGeneration.mockImplementationOnce(async () => {
+        await setLanguage("pt");
+        return { allowed: true, retryAfterSec: 0 };
+      });
+      expect((await handle(post(url, {}))).status).toBe(409);
+      expect(draftProvider).toHaveBeenCalledTimes(1);
+      draftProvider.mockImplementationOnce(async () => {
+        await setLanguage("es");
+        return body;
+      });
+      expect((await handle(post(url, {}))).status).toBe(409);
+      expect(draftProvider).toHaveBeenCalledTimes(2);
+      expect(
+        (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it("rejects malformed draft sources without treating them as legacy requests", async () => {
+    const { id } = await w.tenant();
+    const reviewId = await review(id, 2);
+    const { decision } = await w.core.decidedReview(id, reviewId);
+    const expectedSource = { revision: 1, decisionId: decision.id };
+    const { url, handle, draftProvider, limitAiGeneration } = draftEndpoint(id, reviewId);
+    for (const payload of [
+      null,
+      [],
+      { expectedSource: null },
+      { expectedSource: {} },
+      { expectedSource: { ...expectedSource, revision: 0 } },
+      { expectedSource: { ...expectedSource, revision: "1" } },
+      { expectedSource: { ...expectedSource, decisionId: "invalid" } },
+      { expectedSource: { ...expectedSource, email: "must-not-leak@example.org" } },
+      { expectedSource, reviewId },
+      { expectedRevision: 1 },
+    ]) {
+      const response = await handle(post(url, payload));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_command" });
+    }
+    expect((await handle(new Request(url, { method: "POST", body: "{" }))).status).toBe(400);
+    expect(limitAiGeneration).not.toHaveBeenCalled();
+    expect(draftProvider).not.toHaveBeenCalled();
+
+    expect((await handle(post(url, {}))).status).toBe(200);
+    expect((await handle(new Request(url, { method: "POST" }))).status).toBe(200);
+    expect(limitAiGeneration).toHaveBeenCalledTimes(2);
+    expect(draftProvider).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "checks the source again before returning a late AI draft on %s",
+    async (host) => {
+      for (const change of [
+        "pending",
+        "publish",
+        "unpublish",
+        "erase",
+        "uninstall",
+        "reinstall",
+      ] as const) {
+        const { id } = await w.core.createTenant({ host, shopKey: `draft-${change}.example.org` });
+        const reviewId = await review(id, 2);
+        const provider = vi.fn(async (source) => {
+          expect(source).toEqual({
+            id: reviewId,
+            revision: 1,
+            rating: 2,
+            title: null,
+            body: "Review at 2 stars",
+          });
+          if (change === "erase") await w.core.eraseReview(id, reviewId);
+          else if (change === "uninstall" || change === "reinstall") {
+            await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+            if (change === "reinstall")
+              await w.pool.query("update tenant set uninstalled_at = null where id = $1", [id]);
+          } else if (change === "unpublish") {
+            await w.decide(
+              id,
+              reviewId,
+              {
+                action: "unpublish",
+                reason: "unrelated",
+                evidence: { kind: "span", quote: "stars" },
+              },
+              lead,
+              "unpublish-" + reviewId,
+            );
+          } else {
+            await w.core.submitRevision(id, reviewId, { body: "Updated review", rating: 5 });
+            if (change === "publish")
+              await w.decide(id, reviewId, { action: "publish" }, lead, "edit-" + reviewId);
+          }
+          return "Thank you for your feedback.";
+        });
+        const result = qa.draftReplyForReview(id, reviewId, provider, lead);
+        if (change === "pending") {
+          await expect(result).resolves.toMatchObject({ requiresHumanApproval: true });
+        } else {
+          const codes = {
+            publish: "stale_revision",
+            unpublish: "stale_revision",
+            erase: "not_found",
+            uninstall: "illegal_transition",
+            reinstall: "illegal_transition",
+          };
+          await expect(result).rejects.toMatchObject({ code: codes[change] });
+        }
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(
+          (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+        ).toEqual([]);
+      }
+    },
+  );
+
+  it("withholds a late AI draft source erased during budget admission", async () => {
+    const { id } = await w.tenant();
+    const reviewId = await review(id, 2);
+    const limitAiGeneration = vi.fn(async () => {
+      await w.core.eraseReview(id, reviewId);
+      return { allowed: true, retryAfterSec: 0 };
+    });
+    const limited = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      limitAiGeneration,
+    });
+    const provider = vi.fn(async () => "Thank you.");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(limited.draftReplyForReview(id, reviewId, provider, lead)).rejects.toMatchObject(
+        { code: "not_found" },
+      );
+    }
+    expect(limitAiGeneration).toHaveBeenCalledTimes(1);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1").each([
+    { host: "shopify", budget: false, language: null },
+    { host: "shopify", budget: true, language: null },
+    { host: "shopify", budget: true, language: "es" },
+    { host: "commerce", budget: true, language: "es" },
+  ] as const)(
+    "measures draft round trips on $host in $language with a local provider and budget enabled $budget",
+    async ({ budget, host, language }) => {
+      const { id } = await w.core.createTenant({
+        host,
+        shopKey: "draft-bench-" + host + "-" + language + "-" + budget + ".example.org",
+      });
+      const { reviewId } = await w.core.submitReview(
+        id,
+        reviewInput({
+          ...(language ? { language } : {}),
+          content: {
+            rating: 2,
+            body: language ? "No me quedó bien el tamaño." : "Review at 2 stars",
+          },
+        }),
+      );
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
+      const limiter = vi.fn(async () => ({ allowed: true, retryAfterSec: 0 }));
+      const service = budget
+        ? createQaAndAiService({
+            pool: w.pool,
+            keyring,
+            clock: w.clock,
+            limitAiGeneration: limiter,
+          })
+        : qa;
+      const { revision, decision } = await w.core.decidedReview(id, reviewId);
+      const expectedSource = { revision: revision.n, decisionId: decision.id };
+      let matched = 0;
+      const provider: DraftProvider = async (source) => {
+        if (language && source.sourceLangHint === language) matched++;
+        return language ? "Gracias por compartir su experiencia." : "Thank you.";
+      };
+      const generate = () =>
+        service.draftReplyForReview(id, reviewId, provider, lead, expectedSource);
+      await generate();
+      const samples = [];
+      const cpu = process.cpuUsage();
+      for (let i = 0; i < 101; i++) {
+        const start = performance.now();
+        const result = await generate();
+        samples.push(performance.now() - start);
+        expect(result.requiresHumanApproval).toBe(true);
+      }
+      const { user, system } = process.cpuUsage(cpu);
+      expect(limiter).toHaveBeenCalledTimes(budget ? 102 : 0);
+      expect(matched).toBe(language ? 102 : 0);
+      console.info(
+        JSON.stringify({
+          phase: language ? "draft-es" : "draft-local",
+          host,
+          matched,
+          budget,
+          samples,
+          cpuMs: (user + system) / 1000,
+          rssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    },
+  );
+
   it("provides linted, approval-only drafts without posting replies or leaking PII", async () => {
     const { id } = await w.tenant();
     const reviewId = await review(id, 2);
@@ -366,6 +684,164 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
     ).toEqual([]);
   });
+
+  it.each(["shopify", "commerce"] as const)(
+    "returns one private receipt across overlapping question retries on %s",
+    async (host) => {
+      const { id, publicKey } = await w.core.createTenant({
+        host,
+        shopKey: "retry-questions.example.org",
+      });
+      const events = vi.fn();
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const service = createQaAndAiService({
+          pool,
+          keyring,
+          clock: w.clock,
+          onQaEvent: events,
+        });
+        const route = createPublicQaAndAiHandler({
+          pool,
+          qaAndAi: service,
+          publicRateLimitPerMinute: 30,
+        });
+        const url = questionUrl(publicKey);
+        const input = { ...question, submissionId: "bc594697-dcd8-48fb-9f89-7364a52bd9ef" };
+        const responses = await Promise.all([route(post(url, input)), route(post(url, input))]);
+        expect(responses.map((r) => r.status)).toEqual([201, 201]);
+        const receipt = (await responses[0]!.json()) as { id: string };
+        expect(await responses[1]!.json()).toEqual(receipt);
+        expect(events).toHaveBeenCalledTimes(1);
+        expect(Object.keys(receipt).toSorted()).toEqual([
+          "authorDisplayName",
+          "body",
+          "id",
+          "productId",
+          "publishedAt",
+          "state",
+          "submittedAt",
+        ]);
+        expect(receipt).toMatchObject({ state: "pending", publishedAt: null });
+        await service.moderateQuestion(id, receipt.id, "hidden", moderator);
+        const replay = await route(
+          post(url, { ...input, submissionId: input.submissionId.toUpperCase() }),
+        );
+        expect(await replay.json()).toEqual(receipt);
+        for (const change of [
+          { body: "A different question?" },
+          { authorDisplayName: "Pat" },
+          { email: "other@example.com" },
+          { email: undefined },
+        ]) {
+          const refusal = await route(post(url, { ...input, ...change }));
+          expect(refusal.status).toBe(409);
+          expect(await refusal.json()).toEqual({ error: "command_conflict" });
+        }
+        expect((await route(post(url.replace("prod-1", "prod-2"), input))).status).toBe(409);
+        for (const submissionId of ["", null, 42, "bad"]) {
+          expect((await route(post(url, { ...input, submissionId }))).status).toBe(400);
+        }
+        const other = await w.tenant();
+        const different = await route(post(questionUrl(other.publicKey), input));
+        expect(different.status).toBe(201);
+        expect(await different.json()).not.toMatchObject({ id: receipt.id });
+        expect(await service.eraseQaForEmail(id, question.email)).toBe(1);
+        expect((await route(post(url, input))).status).toBe(409);
+        expect(
+          events.mock.calls.filter(([event]) => event.kind === "question.submitted"),
+        ).toHaveLength(2);
+        expect(await service.eraseQaForEmail(id, question.email)).toBe(0);
+      } finally {
+        await pool.end();
+      }
+    },
+  );
+
+  it("recognizes the original email key across rotation and keeps legacy questions distinct", async () => {
+    const { id } = await w.tenant();
+    const input = { ...question, submissionId: "e4fdc6ab-f9f2-4b35-a682-d906c3af2183" };
+    const receipt = await qa.submitQuestion(id, input);
+    const rotated = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring(
+        { k1: new Uint8Array(32).fill(7), k2: new Uint8Array(32).fill(8) },
+        "k2",
+      ),
+    });
+    expect(await rotated.submitQuestion(id, { ...input, email: "SAM@example.com" })).toEqual(
+      receipt,
+    );
+    const anonymous = {
+      body: question.body,
+      productId,
+      submissionId: "b5f9b27c-4622-40c1-b6e2-35f9d90d83bd",
+    };
+    const other = await qa.submitQuestion(id, anonymous);
+    expect(await rotated.submitQuestion(id, anonymous)).toEqual(other);
+    expect((await rotated.submitQuestion(id, question)).id).not.toBe(receipt.id);
+    expect(await rotated.eraseQaForEmail(id, question.email)).toBe(2);
+  });
+
+  it.runIf(process.env.REVIEWS_QA_BENCH === "1").each(["shopify", "commerce"] as const)(
+    "measures fresh and repeated question commits on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "question-timing.example.org" });
+      const counter = createQueryCounter(w.pool);
+      const service = createQaAndAiService({ pool: counter.pool, keyring, clock: w.clock });
+      const prior = await Promise.all([
+        service.submitQuestion(id, question),
+        service.submitQuestion(id, {
+          ...question,
+          submissionId: "44937a1a-b3f7-4452-802a-64bd049d0a7a",
+        }),
+      ]);
+      expect(prior[0].id).not.toBe(prior[1].id);
+      const modes = ["legacy", "fresh", "replay"] as const;
+      const runs = { legacy: [] as number[], fresh: [] as number[], replay: [] as number[] };
+      const calls = {
+        legacy: new Set<number>(),
+        fresh: new Set<number>(),
+        replay: new Set<number>(),
+      };
+      const cpu = process.cpuUsage();
+      for (let index = 0; index < 101; index++) {
+        const fresh = "e70de16d-ac23-4371-9341-" + String(index).padStart(12, "0");
+        for (let n = 0; n < modes.length; n++) {
+          const mode = modes[(index + n) % modes.length]!;
+          const input =
+            mode === "legacy"
+              ? question
+              : {
+                  ...question,
+                  submissionId: mode === "fresh" ? fresh : "44937a1a-b3f7-4452-802a-64bd049d0a7a",
+                };
+          counter.reset();
+          const start = performance.now();
+          const receipt = await service.submitQuestion(id, input);
+          runs[mode].push(performance.now() - start);
+          calls[mode].add(counter.sqlCount());
+          expect(receipt.id === prior[1].id).toBe(mode === "replay");
+        }
+      }
+      const { user, system } = process.cpuUsage(cpu);
+      const sql = Object.fromEntries(modes.map((mode) => [mode, [...calls[mode]]]));
+      expect(calls.fresh).toEqual(calls.legacy);
+      expect(calls.fresh.size).toBe(1);
+      expect(calls.replay.size).toBe(1);
+      console.log(
+        JSON.stringify({
+          phase: "question-receipts",
+          host,
+          runs,
+          sql,
+          cpuUs: user + system,
+          rssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    },
+  );
 
   it("takes the tenant and actor from the route and authentication context", async () => {
     const { id, publicKey } = await w.tenant();

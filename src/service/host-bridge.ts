@@ -11,6 +11,7 @@ import {
   type ShopLifecycleRefused,
   type TenantKey,
   type TokenCustody,
+  type TopicHandler,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -36,10 +37,11 @@ import type { IncentiveService } from "./incentives.ts";
 import type { SamplingService } from "./sampling.ts";
 import {
   extractCheckoutAttribution,
-  extractDeliveredOrderId,
+  extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isFulfilledOrderPayload,
+  extractOrderFulfillment,
+  canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
   removeReviewAttribution,
@@ -380,6 +382,20 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     return data.order?.id === id;
   }
 
+  function shipmentHandler(
+    topic: "fulfillments/update" | "fulfillment_events/create",
+  ): TopicHandler {
+    return async (event) => {
+      const body = parseJsonObject(event.rawBody);
+      const shipment = body && extractDeliveredShipment(topic, body);
+      if (!shipment) return;
+      const tenantId = resolveReviewsTenantId(event.claimed.tenant);
+      const { orderId, quantities } = shipment;
+      if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+      await deps.requests.handleFulfillmentDelivered(tenantId, orderId, quantities);
+    };
+  }
+
   const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
@@ -458,6 +474,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderInput = extractOrderCreatedInput(body, hostCustomerId);
         if (!(await orderBelongsToTenant(event, tenantId, orderInput.orderId))) return;
         await deps.requests.recordOrderCreated(tenantId, orderInput);
+        if (orderInput.cancelled) {
+          await removeReviewAttribution(deps.attribution, tenantId, orderInput.orderId);
+          return;
+        }
         const attribution = extractCheckoutAttribution(body, orderInput.orderId);
         if (attribution) {
           await deps.cro.recordOrderAttribution(tenantId, attribution);
@@ -468,10 +488,22 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "orders/fulfilled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || !isFulfilledOrderPayload(body)) return;
-        const orderId = String(body.id);
+        if (!body) return;
+        const fulfillment = extractOrderFulfillment(body, hostCustomerId);
+        if (!fulfillment) return;
+        const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleOrderFulfilled(tenantId, orderId);
+        if (cancelled) {
+          await deps.requests.handleOrderCancelled(tenantId, orderId, {
+            rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
+          });
+          await removeReviewAttribution(deps.attribution, tenantId, orderId);
+          return;
+        }
+        const version = snapshot
+          ? await deps.requests.recordOrderCreated(tenantId, snapshot)
+          : undefined;
+        if (fulfilled) await deps.requests.handleOrderFulfilled(tenantId, orderId, version);
       },
 
       "orders/cancelled": async (event) => {
@@ -480,27 +512,14 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || !isCancelledOrderPayload(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleOrderCancelled(tenantId, orderId);
+        await deps.requests.handleOrderCancelled(tenantId, orderId, {
+          rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
+        });
         await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
 
-      "fulfillments/update": async (event) => {
-        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
-        const body = parseJsonObject(event.rawBody);
-        if (!body) return;
-        const orderId = extractDeliveredOrderId("fulfillments/update", body);
-        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
-      },
-
-      "fulfillment_events/create": async (event) => {
-        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
-        const body = parseJsonObject(event.rawBody);
-        if (!body) return;
-        const orderId = extractDeliveredOrderId("fulfillment_events/create", body);
-        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
-      },
+      "fulfillments/update": shipmentHandler("fulfillments/update"),
+      "fulfillment_events/create": shipmentHandler("fulfillment_events/create"),
 
       "customers_email_marketing_consent/update": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);

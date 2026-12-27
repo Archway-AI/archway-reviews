@@ -21,6 +21,11 @@ const inRange = (column: string) =>
 const inPrevious = (column: string) =>
   `(${column} >= $3::timestamptz and ${column} < $4::timestamptz)`;
 
+// A scheduled request can already have a sent_at as a deduplication claim.
+const accepted = "('sent', 'submitted', 'bounced', 'complained')";
+const observed = (event: "delivered" | "opened" | "clicked" | "submitted" | "bounced") =>
+  `bool_or(r.${event}_at between r.sent_at and $5)`;
+
 interface RatingRow {
   readonly source: string;
   readonly rating: 1 | 2 | 3 | 4 | 5;
@@ -98,19 +103,63 @@ export async function readAnalytics(
     [tenantId, unit, from, now],
   );
 
-  const { rows: requestRows } = await db.query<ReviewAnalytics["requests"]>(
-    `select count(*) filter (where ${inRange("sent_at")})::int as sent,
-       count(*) filter (where ${inRange("sent_at")} and exists (
-         select 1 from request answered
-         where answered.tenant_id = q.tenant_id and answered.order_id = q.order_id
-           and answered.submitted_at is not null))::int as reviewed,
-       count(*) filter (where ${inPrevious("sent_at")})::int as "previousSent"
-     from request q
-     where tenant_id = $1 and step = 'first' and sent_at is not null
-       and ($3 is null or sent_at >= $3)`,
+  // A reminder is an observation on the original order. Fold all sent steps
+  // before counting orders, even if several messages recorded the same event.
+  // The signed-link unique index gives one live review per order and product.
+  // Several products can contribute to one published order. Never add the rows.
+  type Outcomes = NonNullable<ReviewAnalytics["requestCohort"]>;
+  type Requests = ReviewAnalytics["requests"] & Omit<Outcomes, "measuredAt">;
+  const { rows: requestRows } = await db.query<Requests>(
+    `with scheduled as (
+       select state, exit_reason, scheduled_at, sent_at,
+         state in ${accepted} and sent_at <= $5 as confirmed
+       from request where tenant_id = $1 and step = 'first' and ${inRange("scheduled_at")}
+     ), orders as (
+       select q.tenant_id, q.order_id, q.sent_at, ${inRange("q.sent_at")} as selected,
+         ${observed("submitted")} as reviewed, ${observed("delivered")} as delivered,
+         ${observed("opened")} as opened, ${observed("clicked")} as clicked,
+         ${observed("bounced")} as bounced
+       from request q join request r
+         on r.tenant_id = q.tenant_id and r.order_id = q.order_id
+           and r.state in ${accepted} and r.sent_at between q.sent_at and $5
+       where q.tenant_id = $1 and q.step = 'first' and q.state in ${accepted} and q.sent_at <= $5
+         and ($3::timestamptz is null or q.sent_at >= $3)
+       group by q.tenant_id, q.order_id, q.sent_at
+     ), reviewed_products as (
+       select v.order_id, v.product_id collate "C" as product_id, v.state = 'published' as published
+       from orders o join review v on v.tenant_id = o.tenant_id and v.order_id = o.order_id
+       where o.selected and o.reviewed and v.state <> 'erased'
+         and v.verification_method = 'signed_link' and v.source = 'request_email'
+         and v.product_id is not null and v.submitted_at between o.sent_at and $5
+     ), leading_products as (
+       select product_id as "productId", count(*) as submitted,
+         count(*) filter (where published) as published
+       from reviewed_products
+       where product_id ~ '^[A-Za-z0-9_:./-]{1,128}$'
+       group by product_id order by submitted desc, product_id limit ${TOP_PRODUCTS}
+     )
+     select count(*) filter (where selected)::int as sent,
+       count(*) filter (where ${inPrevious("sent_at")})::int as "previousSent",
+       count(*) filter (where selected and reviewed)::int as reviewed,
+       count(*) filter (where selected and delivered)::int as delivered,
+       count(*) filter (where selected and opened)::int as opened,
+       count(*) filter (where selected and clicked)::int as clicked,
+       count(*) filter (where selected and bounced)::int as bounced,
+       (select count(distinct order_id)::int from reviewed_products where published) as published,
+       (select coalesce(json_agg(p order by submitted desc, "productId"), '[]')
+        from leading_products p) as products,
+       (select json_build_object(
+         'due', count(*),
+         'sent', count(*) filter (where confirmed),
+         'late', count(*) filter (where confirmed and sent_at > scheduled_at),
+         'skipped', count(*) filter (where state = 'not_requested' and exit_reason <> 'send_failed'),
+         'failed', count(*) filter (where exit_reason = 'send_failed'),
+         'unconfirmed', count(*) filter (where state <> 'not_requested' and confirmed is not true)
+       ) from scheduled) as schedule
+     from orders`,
     [tenantId, ...times],
   );
-  const requests = requestRows[0]!;
+  const { sent, reviewed, previousSent, ...outcomes } = requestRows[0]!;
 
   const { rows: topProducts } = await db.query<ReviewAnalytics["topProducts"][number]>(
     // Older Okendo reviews hold `shopify-<digits>`. The name is kept under the digits alone.
@@ -141,7 +190,8 @@ export async function readAnalytics(
       stars: [starCount(1), starCount(2), starCount(3), starCount(4), starCount(5)],
     },
     overall: ratingOf(ratings),
-    requests: { ...requests, previousSent: window ? requests.previousSent : null },
+    requests: { sent, reviewed, previousSent: window ? previousSent : null },
+    requestCohort: { measuredAt: now, ...outcomes },
     timeline,
     undated: received.undated,
     sources: [...new Set(current.map((row) => row.source))]

@@ -2,19 +2,12 @@
 // the summary, the rating histogram and compact review cards. Esc, the close button and the
 // overlay close it, Tab stays inside, and focus returns to the tab.
 
+import { CARD_CSS, FLOATING_TAB_CSS, SUMMARY_CSS } from "./styles.ts";
 import { ArchwayElement, starShape } from "./base.ts";
-import { CARD_CSS, moreButton, reviewCard } from "./card.ts";
-import { h, icon, ICONS, plural, wrapTab } from "./dom.ts";
+import { moreButton, reviewCard } from "./card.ts";
+import { h, icon, ICONS, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
-import {
-  SUMMARY_CSS,
-  appendNew,
-  cardActions,
-  loadPage,
-  once,
-  ratingHead,
-  resolveScope,
-} from "./all-reviews.ts";
+import { appendNew, cardActions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
 import type { ReviewsApi } from "./api.ts";
 import type { ArchwayMediaLightbox } from "./lightbox.ts";
 import { DEFAULT_QUERY, type Review, type ReviewPage } from "./types.ts";
@@ -23,30 +16,9 @@ export const FLOATING_TAB_TAG = "archway-floating-tab";
 
 const PAGE = 10;
 
-const CSS = `
-.ar-tab{position:fixed;top:50%;z-index:2147482000;display:inline-flex;align-items:center;gap:.4rem;padding:.9rem .55rem;border:0;background:var(--_accent);color:var(--_accent-text);font-weight:600;writing-mode:vertical-rl;box-shadow:0 2px 10px var(--_overlay);transform:translateY(-50%)}
-.ar-tab[data-side=right]{right:0;border-radius:var(--_radius) 0 0 var(--_radius)}
-.ar-tab[data-side=left]{left:0;border-radius:0 var(--_radius) var(--_radius) 0}
-.ar-scrim{position:fixed;inset:0;z-index:2147482900;background:var(--_overlay)}
-.ar-drawer{position:absolute;top:0;bottom:0;display:flex;flex-direction:column;width:min(440px,100%);background:var(--_bg);color:var(--_text);box-shadow:0 0 24px var(--_overlay);animation:ar-in .22s ease}
-.ar-drawer[data-side=right]{right:0}
-.ar-drawer[data-side=left]{left:0;--from:-100%}
-@keyframes ar-in{from{transform:translateX(var(--from,100%))}}
-.ar-dhead{display:flex;align-items:center;gap:.75rem;padding:1rem 1.1rem;border-bottom:1px solid var(--_border)}
-.ar-dhead h2{margin:0;font-size:1.15rem;flex:1}
-.ar-dbody{flex:1;overflow:auto;display:grid;align-content:start;gap:.75rem;padding:1rem}
-.ar-dlist{display:grid;gap:.75rem}
-.ar-more{display:flex;justify-content:center}
-@media (max-width:599px){
-  .ar-tab{top:auto;bottom:1rem;transform:none;writing-mode:horizontal-tb;padding:.55rem 1rem;border-radius:999px}
-  .ar-tab[data-side=right]{right:.75rem}
-  .ar-tab[data-side=left]{left:.75rem}
-}
-`;
-
 export class ArchwayFloatingTab extends ArchwayElement {
   static readonly observedAttributes = ["position", "product-id", "label"];
-  protected readonly css = CARD_CSS + SUMMARY_CSS + CSS;
+  protected readonly css = CARD_CSS + SUMMARY_CSS + FLOATING_TAB_CSS;
 
   #run = 0;
   #page: ReviewPage | null = null;
@@ -156,12 +128,16 @@ export class ArchwayFloatingTab extends ArchwayElement {
   #card(api: ReviewsApi, page: ReviewPage, review: Review) {
     const shape = starShape(this);
     return reviewCard(review, {
+      locale: this.widgetLocale,
       showVerified: page.config.showVerifiedBadge,
       showMedia: page.config.showPhotos,
       shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.#reviews, page.config, shape, { vote: true }),
+      actions: cardActions(api, () => this.#reviews, page.config, shape, {
+        vote: true,
+        locale: this.widgetLocale,
+      }),
     });
   }
 
@@ -170,7 +146,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     const api = this.api;
     if (!api) return;
     const side = this.getAttribute("position") === "left" ? "left" : "right";
-    const label = this.getAttribute("label")?.trim() || "Reviews";
+    const label = this.getAttribute("label")?.trim() || t("reviews", "Reviews");
     const average = page?.summary.average ?? null;
     this.#tab = h(
       "button",
@@ -183,7 +159,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
         "aria-expanded": String(this.#opened),
         ...(page && average !== null
           ? {
-              "aria-label": `${label}: ${average.toFixed(1)} out of 5 stars, ${plural(page.summary.count, "review", "reviews")}`,
+              "aria-label": `${label}: ${ratingLabel(average.toFixed(1))}, ${reviewCount(page.summary.count)}`,
             }
           : {}),
         onClick: () => this.show(),
@@ -206,7 +182,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       page
         ? this.#reviews.length
           ? this.#reviews.map((r) => this.#card(api, page, r))
-          : h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))
+          : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet."))
         : h("div", { class: "ar-skeleton" }),
     );
     return h(
@@ -266,7 +242,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     } else if (event.key === "Tab") {
       const focusable = [
         ...this.root.querySelectorAll<HTMLElement>(
-          "button, a[href], select, [tabindex]:not([tabindex='-1'])",
+          "button, summary, a[href], select, [tabindex]:not([tabindex='-1'])",
         ),
       ].filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]") && el !== this.#tab);
       wrapTab(event, focusable, this.root.activeElement);

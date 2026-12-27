@@ -22,6 +22,7 @@ export async function tenantInstall(
          as connected
      from tenant t
      left join host_install i on i.tenant_id = t.id and i.host = t.host
+       and (t.host <> 'shopify' or lower(t.shop_key) = lower(i.shop_domain))
      where t.id = $1`,
     [tenantId],
   );

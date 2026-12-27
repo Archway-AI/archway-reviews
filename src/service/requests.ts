@@ -1,4 +1,6 @@
+import { requestDelay, requestItems } from "../domain/request-preview.ts";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   CaptureMailProvider,
   InMemoryTenantDeliverabilityStore,
@@ -17,10 +19,12 @@ import {
 } from "@archwayai/sender-port";
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
-import { invitationDispatch } from "./invitation-dispatch.ts";
+import { invitationDispatch, type InvitationBilling } from "./invitation-dispatch.ts";
+import { createOptOutImporter } from "./opt-out-import.ts";
+import { couponDispatch } from "./coupon-dispatch.ts";
 import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
-import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
+import { allowsCapability } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import {
@@ -30,16 +34,19 @@ import {
   isSingleEmailAddress,
 } from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
+import { invitationOffer } from "../domain/incentives.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   REQUEST_STEPS,
   nextRequestStep,
+  requestStepEnabled,
   requestTransition,
   type RequestExitReason,
   type RequestStep,
 } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { removeCheckoutOrders } from "../store/checkout-cro.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
 import { stopTenantIntegrationDeliveries } from "../store/ecosystem-integrations.ts";
 import { getProgram } from "../store/incentives.ts";
@@ -62,6 +69,7 @@ import {
   lockInvitationAddress,
   listRequestsForOrder,
   markOrderTimestamp,
+  markRequestBounceByMessageId,
   markRequestEngagement,
   markRequestEngagementByMessageId,
   markTenantUninstalled,
@@ -77,6 +85,8 @@ import {
   withdrawCustomerSmsConsent,
   type OrderLineItemMeta,
   type RequestEngagement,
+  type RequestRow,
+  type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import {
   assertTenantActive,
@@ -158,7 +168,11 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
              source = excluded.source,
              suppressed_at = excluded.suppressed_at
            where mail_suppression_v2.reason <> 'erased_tombstone'
-             and excluded.severity >= mail_suppression_v2.severity`,
+             and excluded.severity >= mail_suppression_v2.severity
+             -- Within marketing suppressions, complaints outrank opt-outs and both outrank holds.
+             and (mail_suppression_v2.reason not in ('unsubscribe', 'spam_complaint')
+                  or excluded.severity > mail_suppression_v2.severity
+                  or (mail_suppression_v2.reason = 'unsubscribe' and excluded.reason = 'spam_complaint'))`,
           [
             record.workspaceId,
             record.emailHmac,
@@ -174,7 +188,31 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
   };
 }
 
+function shipmentCoversOrder(
+  items: readonly OrderLineItemMeta[],
+  quantities: ReadonlyMap<string, number>,
+): boolean {
+  // A shipment without lines can only establish delivery of a single unit.
+  if (quantities.size === 0) {
+    return items.length === 1 && items[0]!.quantity === 1;
+  }
+  return (
+    quantities.size === items.length &&
+    new Set(items.map((item) => item.lineItemId)).size === items.length &&
+    items.every(
+      ({ lineItemId, quantity }) => quantity != null && quantities.get(lineItemId) === quantity,
+    )
+  );
+}
+
 export interface OrderCreatedInput {
+  readonly incompleteShipment?: true;
+  readonly fulfillmentSnapshot?: {
+    readonly emailConsentProvided: boolean;
+    readonly smsConsentProvided: boolean;
+  };
+  /** Positive cancellation evidence only. An older active snapshot never reopens the order. */
+  readonly cancelled?: true;
   readonly orderId: string;
   readonly customerId?: string | null;
   readonly email?: string | null;
@@ -188,7 +226,7 @@ export interface OrderCreatedInput {
   readonly items: readonly OrderLineItemMeta[];
 }
 
-export interface RequestServiceDeps {
+export interface RequestServiceDeps extends InvitationBilling {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
@@ -207,8 +245,6 @@ export interface RequestServiceDeps {
   readonly senderHmacSecret: string;
   readonly appBaseUrl: string;
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
-  /** Optional billing entitlement resolver enforcing `monthlyOrderLimit` on review requests. */
-  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   /** SMS transport. Default: in-memory capture. Shadow Mode always uses the shadow sink. */
   readonly smsProvider?: SmsProvider;
   /** Bypass the tenant `sms.provider` equality check (`SMS_PROVIDER=shadow_sink`). */
@@ -246,16 +282,32 @@ export type CustomerRedactionJobCompletionResult =
   | { readonly completed: false; readonly openJob: CustomerRedactionJobScope };
 
 export type RequestSender = UnifiedSenderService & {
+  readonly forCouponDispatch: (expiresAt: Date) => UnifiedSenderService;
   readonly forSamplingDispatch: (fence: SamplingDispatchFence) => UnifiedSenderService;
 };
 
 export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
   readonly sender: RequestSender;
-  recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
-  handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
-  handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
-  handleOrderCancelled(tenantId: string, orderId: string): Promise<void>;
+  readonly importOptOuts: ReturnType<typeof createOptOutImporter>;
+  /** The PostgreSQL row version is valid only for an immediate fulfillment check. */
+  recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<string | null>;
+  /** Omit quantities for a trusted order-wide delivery. A sparse host event passes an empty map. */
+  handleFulfillmentDelivered(
+    tenantId: string,
+    orderId: string,
+    quantities?: ReadonlyMap<string, number>,
+  ): Promise<void>;
+  handleOrderFulfilled(
+    tenantId: string,
+    orderId: string,
+    expectedVersion?: string | null,
+  ): Promise<void>;
+  handleOrderCancelled(
+    tenantId: string,
+    orderId: string,
+    options?: { readonly rememberIfMissing: boolean },
+  ): Promise<void>;
   handleCustomerConsentUpdate(
     tenantId: string,
     customerId: string,
@@ -389,6 +441,13 @@ export interface RequestService {
     providerMessageId: string,
     kind: RequestEngagement,
   ): Promise<boolean>;
+  /** First observed bounce, only for a matching provider send. Does not change delivery policy. */
+  recordBounceByMessageId(
+    tenantId: string,
+    provider: "resend" | "ses_tenant",
+    providerMessageId: string,
+    recipient: string,
+  ): Promise<boolean>;
   handleOneClickUnsubscribe(
     token: string,
   ): Promise<
@@ -419,8 +478,55 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
   }
 }
 
+async function readPolicy(
+  db: Db,
+  tenantId: string,
+): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
+  const policy = await activeRequestPolicy(db, tenantId);
+  if (policy) return policy;
+  const profile = await activeProfileRevision(db, tenantId);
+  return { version: null, config: profile?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY };
+}
+
+function sameShipmentLine(prior: OrderLineItemMeta, item: OrderLineItemMeta) {
+  return (
+    prior.lineItemId === item.lineItemId &&
+    prior.quantity === item.quantity &&
+    prior.productId === item.productId &&
+    prior.variantId === item.variantId
+  );
+}
+
+function sameShipmentItems(
+  previous: readonly OrderLineItemMeta[],
+  incoming: readonly OrderLineItemMeta[],
+) {
+  if (previous.length !== incoming.length) return false;
+  // Legacy variants may share the product ID as a fallback line ID. Only
+  // accept those retries in order. Reordering requires unique line IDs.
+  if (incoming.every((item, index) => sameShipmentLine(previous[index]!, item))) return true;
+  const lines = new Map(previous.map((item) => [item.lineItemId, item]));
+  return incoming.every((item) => {
+    const prior = lines.get(item.lineItemId);
+    return prior !== undefined && lines.delete(item.lineItemId) && sameShipmentLine(prior, item);
+  });
+}
+
+async function cancelOrderInTransaction(db: Db, tenantId: string, orderId: string, now: Date) {
+  await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+  await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
+  await clearOrderPhone(db, tenantId, orderId);
+  await db.query(
+    `update request set state = 'not_requested', exit_reason = 'order_cancelled'
+     where tenant_id = $1 and order_id = $2 and state in ('waiting_for_trigger','scheduled')`,
+    [tenantId, orderId],
+  );
+}
+
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
+  if (deps.getEntitlementsInTx && !getEntitlements)
+    throw new Error("Request plan checks require getEntitlements for quotas and coupon offers");
   const shadowMail = deps.shadowMode
     ? createShadowSinkMailProvider({
         ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
@@ -449,6 +555,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
   const sender: RequestSender = Object.assign(new UnifiedSenderService(senderOptions), {
+    forCouponDispatch(expiresAt: Date) {
+      return new UnifiedSenderService({
+        ...senderOptions,
+        ...couponDispatch(
+          clock,
+          expiresAt,
+          transactionalMailProvider,
+          senderOptions.idempotencyStore,
+        ),
+      });
+    },
     forSamplingDispatch(fence: SamplingDispatchFence) {
       return new UnifiedSenderService({
         ...senderOptions,
@@ -463,7 +580,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     leaseRenewalIntervalMs: 0,
   });
 
+  const billing: InvitationBilling = {
+    ...(getEntitlements ? { getEntitlements } : {}),
+    ...(deps.getEntitlementsInTx ? { getEntitlementsInTx: deps.getEntitlementsInTx } : {}),
+  };
   const sms = registerSmsRequestWorkflow({
+    billing,
     pool,
     clock,
     keyring,
@@ -497,28 +619,122 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     orderFirstRequestId.set(key, value);
   }
 
-  async function loadPolicy(
-    tenantId: string,
-  ): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
-    return withTenantTransaction(pool, tenantId, async (db) => {
-      const rp = await activeRequestPolicy(db, tenantId);
-      if (rp) return { version: rp.version, config: rp.config };
-      const prof = await activeProfileRevision(db, tenantId);
-      return {
-        version: null,
-        config: prof?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY,
-      };
-    });
+  function loadPolicy(tenantId: string) {
+    return withTenantTransaction(pool, tenantId, (db) => readPolicy(db, tenantId));
+  }
+
+  // A retry may observe the committed send and reminder before the runner
+  // has checkpointed record_send_result. Only resume that exact reminder.
+  async function recoverScheduledReminder(
+    db: Db,
+    order: ReviewRequestOrderRow,
+    parent: RequestRow,
+    plannedNextStep: RequestStep,
+  ) {
+    const { tenantId, orderId } = order;
+    if (
+      !parent.sentAt ||
+      parent.submittedAt ||
+      parent.bouncedAt ||
+      !parent.emailHmac ||
+      !parent.emailKeyId ||
+      order.cancelledAt ||
+      order.revokedAt ||
+      order.isTestOrder ||
+      !order.emailHmac ||
+      !order.emailKeyId ||
+      !order.recipientEmailEnc ||
+      !order.recipientEmailEncKeyId
+    )
+      return null;
+    const { config } = await readPolicy(db, tenantId);
+    const next = nextRequestStep(parent.step, config.reminders);
+    if (
+      !next ||
+      next !== plannedNextStep ||
+      !requestStepEnabled(config, next) ||
+      (!bypassSenderAdapterCheck && config.senderAdapter !== expectedSenderAdapter) ||
+      (config.consentMode === "subscribed_only" && !order.hasMarketingConsent)
+    )
+      return null;
+    const rows = await listRequestsForOrder(db, tenantId, orderId);
+    const first = rows.find((row) => row.step === "first");
+    const child = rows.find((row) => row.step === next);
+    if (
+      first?.state !== "sent" ||
+      first.emailHmac !== parent.emailHmac ||
+      first.emailKeyId !== parent.emailKeyId ||
+      child?.state !== "scheduled" ||
+      !(child.scheduledAt instanceof Date) ||
+      !(child.scheduledAt > parent.sentAt) ||
+      !isDeepStrictEqual(child.lineItemIds, parent.lineItemIds) ||
+      child.emailHmac !== parent.emailHmac ||
+      child.emailKeyId !== parent.emailKeyId ||
+      child.sentAt ||
+      child.submittedAt ||
+      child.providerMessageId !== null
+    )
+      return null;
+
+    // Retained hashes can identify a previous address for erasure. Check
+    // the current address under the original key, including after rotation.
+    let email: string;
+    try {
+      email = decryptTenantText(
+        keyring,
+        tenantId,
+        "order_pii",
+        order.recipientEmailEncKeyId,
+        order.recipientEmailEnc,
+      );
+    } catch {
+      return null;
+    }
+    const hashes = new Map(
+      emailHmacsForAllKeys(keyring, tenantId, email).map(({ keyId, hmac }) => [keyId, hmac]),
+    );
+    if (
+      hashes.get(parent.emailKeyId) !== parent.emailHmac ||
+      hashes.get(order.emailKeyId) !== order.emailHmac
+    )
+      return null;
+    const items = requestItems(config, order.items);
+    if (
+      !items.length ||
+      (await isSuppressedInDb(
+        db,
+        tenantId,
+        [...hashes.values()],
+        order.customerId,
+        deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email),
+      )) ||
+      (await hasExistingReviewForProducts(
+        db,
+        tenantId,
+        order.emailHmac,
+        order.customerId,
+        items.map(({ productId }) => productId),
+      ))
+    )
+      return null;
+    return {
+      reminderRequestId: child.id,
+      reminderStep: next,
+      reminderAtIso: child.scheduledAt.toISOString(),
+    };
   }
 
   async function scheduleOrderRequest(
     tenantId: string,
     orderId: string,
-    basis: "delivered" | "fulfilled",
+    trigger:
+      | { basis: "delivered"; quantities: ReadonlyMap<string, number> | undefined }
+      | { basis: "fulfilled"; expectedVersion: string | null | undefined },
   ): Promise<void> {
+    const { basis } = trigger;
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
-    const delayDays = basis === "delivered" ? config.delayDays : config.fallbackDays;
+    const delayDays = requestDelay(config, basis);
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -533,6 +749,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await lockTenantRedactionGateShared(db, tenantId);
       const order = await readRequestOrder(db, tenantId, orderId, "update");
       if (!order) return null;
+      if (trigger.basis === "delivered") {
+        if (trigger.quantities && !shipmentCoversOrder(order.items, trigger.quantities))
+          return null;
+      } else if (
+        trigger.expectedVersion !== undefined &&
+        trigger.expectedVersion !== order.rowVersion
+      ) {
+        // A newer snapshot arrived after the full one. Only that writer can prove fulfillment now.
+        return null;
+      }
 
       await markOrderTimestamp(
         db,
@@ -541,6 +767,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         basis === "delivered" ? "delivered_at" : "fulfilled_at",
         now,
       );
+      if (order.cancelledAt !== null) return null;
       // A phone no SMS flow will use is not kept, not even encrypted.
       const smsWanted = sms.wants(config, order);
       if (!smsWanted) await clearOrderPhone(db, tenantId, orderId);
@@ -552,7 +779,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         req = await insertRequestRow(db, {
           tenantId,
           orderId,
-          lineItemIds: order.items.slice(0, config.maxProductsPerRequest).map((i) => i.lineItemId),
+          lineItemIds: requestItems(config, order.items).map((i) => i.lineItemId),
           policyVersion: version,
           step: "first",
           state: created.to,
@@ -609,7 +836,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
     const { tenantId, orderId, requestId, step } = input;
     const now = clock.now();
-    const { config: policy } = await loadPolicy(tenantId);
+    const { config: policy, version: policyVersion } = await loadPolicy(tenantId);
 
     const evaluation = await ctx.step("evaluate_eligibility", async () => {
       // Before the transaction: the resolver may use its own pool connection.
@@ -642,7 +869,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         if (lifecycle !== "active") return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
-        if (!policy.enabled) return failWith("paused");
+        if (!requestStepEnabled(policy, step)) return failWith("paused");
         if (entitlements) {
           if (!entitlements.active) return failWith("paused");
           if (entitlements.monthlyOrderLimit !== null) {
@@ -666,10 +893,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return failWith("no_email");
         }
 
-        const excludedSet = new Set(policy.excludedProductIds);
-        const eligibleItems = order.items
-          .filter((i) => !excludedSet.has(i.productId))
-          .slice(0, policy.maxProductsPerRequest);
+        const eligibleItems = requestItems(policy, order.items);
         if (eligibleItems.length === 0) return failWith("product_excluded");
 
         if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
@@ -747,7 +971,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter) {
+        // A resumed workflow may reuse eligibility decided before the merchant changed the policy.
+        if (
+          !requestStepEnabled(policy, step) ||
+          (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
+        ) {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -772,6 +1000,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ) {
             return "no_email" as const;
           }
+          if (order.cancelledAt !== null) return "order_cancelled" as const;
+          if (order.isTestOrder) return "test_order" as const;
+          if (firstReq?.state === "submitted") return "already_reviewed" as const;
+          const items = requestItems(policy, order.items);
+          if (!items.length) return "product_excluded" as const;
           const toEmail = decryptTenantText(
             keyring,
             tenantId,
@@ -802,6 +1035,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return {
             order,
             firstReq,
+            items,
             toEmail,
             allKeyHmacs,
             program: await getProgram(db, tenantId),
@@ -811,7 +1045,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq, toEmail, allKeyHmacs, program, locale } = loaded;
+        const { order, firstReq, items, toEmail, allKeyHmacs, program, locale } = loaded;
         if (!isSingleEmailAddress(toEmail)) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
@@ -827,11 +1061,18 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         deliverability.setPostalAddress(tenantId, policy.postalAddress);
 
         const nowSec = Math.floor(now.getTime() / 1000);
+        const offered =
+          program?.enabled &&
+          allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+            ? program
+            : null;
+        const offer = offered ? invitationOffer(offered) : null;
         const linkToken = mintCollectionLinkToken(
           keyring,
           {
             tenantId,
             requestId: firstRequestId,
+            offer,
             orderId,
             boundIdentity: {
               customerId: order.customerId,
@@ -853,21 +1094,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
-        const excluded = new Set(policy.excludedProductIds);
         const email = renderReviewRequestEmail({
           template: policy.emailTemplate,
           step,
           storeName: fromName,
           collectUrl,
-          items: order.items
-            .filter((i) => !excluded.has(i.productId))
-            .slice(0, policy.maxProductsPerRequest)
-            .map((i) => ({ productId: i.productId, title: i.title, imageUrl: i.imageUrl })),
-          incentiveDisclosure:
-            program?.enabled &&
-            allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
-              ? program.disclosureText
-              : null,
+          items,
+          incentiveDisclosure: offered?.disclosureText ?? null,
           postalAddress: policy.postalAddress,
           unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
           ...(locale ? { locale } : {}),
@@ -877,7 +1110,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ...invitationDispatch(
             pool,
             order,
-            policy.consentMode === "subscribed_only",
+            {
+              policy,
+              offer,
+              billing,
+              requestId,
+              policyVersion,
+              plannedNextStep: nextRequestStep(step, policy.reminders),
+              items,
+              senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,
+            },
             senderEmailHash,
             mailProvider,
             senderOptions.idempotencyStore,
@@ -917,10 +1159,23 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return {
             ok: true as const,
             providerMessageId: result.providerMessageId ?? result.deliveryId,
+            plannedNextStep:
+              "invitationNextStep" in result &&
+              (result.invitationNextStep === "reminder" ||
+                result.invitationNextStep === "reminder_2")
+                ? result.invitationNextStep
+                : null,
           };
         }
         if (result.status === "paused_deliverability") {
           return { ok: false as const, reason: "paused" as RequestExitReason };
+        }
+        if (
+          result.status === "rejected" &&
+          "requestExitReason" in result &&
+          result.requestExitReason === "already_reviewed"
+        ) {
+          return { ok: false as const, reason: "already_reviewed" as const };
         }
         const mappedReason: RequestExitReason =
           result.suppressReason === "missing_consent"
@@ -936,6 +1191,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       { sideEffect: true },
     );
 
+    // Compute this outside record_send_result. Old runs can replay its saved
+    // child and date without executing any of the scheduling checks below.
+    const successor = nextRequestStep(step, REQUEST_STEPS.length - 1);
+    const nextStep = sendOutcome.ok && sendOutcome.plannedNextStep === successor ? successor : null;
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
@@ -949,7 +1208,31 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
-        const req = await findRequestById(db, tenantId, requestId);
+        // Serialize the sender result with signed-link submissions. A buyer may
+        // already have used the invitation while the provider was responding.
+        const req = await findRequestById(db, tenantId, requestId, "update");
+        if (req?.state === "not_requested" && req.submittedAt !== null) {
+          // Cancellation or suppression won during dispatch. The provider
+          // accepted the message, so retain its buyer deduplication window.
+          await db.query(
+            "update request set submitted_at = null where tenant_id = $1 and id = $2 and state = 'not_requested'",
+            [tenantId, requestId],
+          );
+        }
+        if (req?.state === "sent") {
+          if (
+            state !== "active" ||
+            !order ||
+            req.orderId !== orderId ||
+            req.step !== step ||
+            sendOutcome.ok !== true ||
+            !req.providerMessageId ||
+            req.providerMessageId !== sendOutcome.providerMessageId ||
+            !nextStep
+          )
+            return null;
+          return recoverScheduledReminder(db, order, req, nextStep);
+        }
         if (!req || req.state !== "scheduled") return null;
 
         if (!sendOutcome.ok) {
@@ -965,19 +1248,28 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return null;
         }
 
-        const next = requestTransition(req.state, "sender_accepted");
-        if (next.ok) {
-          await updateRequestState(db, {
-            tenantId,
-            requestId,
-            state: next.to,
-            exitReason: null,
-            sentAt: now,
-            providerMessageId: sendOutcome.providerMessageId,
-          });
-        }
+        const sent = requestTransition(req.state, "sender_accepted");
+        if (!sent.ok) return null;
+        const early =
+          req.step === "first" &&
+          req.sentAt !== null &&
+          req.submittedAt !== null &&
+          req.submittedAt >= req.sentAt;
+        const next = early ? requestTransition(sent.to, "review_submitted") : sent;
+        if (!next.ok) return null;
+        await updateRequestState(db, {
+          tenantId,
+          requestId,
+          state: next.to,
+          exitReason: null,
+          sentAt: early ? req.sentAt : now,
+          providerMessageId: sendOutcome.providerMessageId,
+        });
+        if (next.to === "submitted") return null;
 
-        const nextStep = nextRequestStep(step, policy.reminders);
+        // Only the exact successor authorized at dispatch may continue. An
+        // older workflow receipt has no proof of the original reminder cap.
+        if (!nextStep) return null;
         const remStart = requestTransition("none", "create_reminder");
         const orderStillMatchesRequest =
           order !== undefined &&
@@ -985,13 +1277,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.cancelledAt === null &&
           req.emailHmac !== null &&
           (order.emailHmac === req.emailHmac || order.retainedEmailHmacs.includes(req.emailHmac));
-        if (state === "active" && nextStep && remStart.ok && orderStillMatchesRequest) {
-          const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
+        if (state === "active" && remStart.ok && orderStillMatchesRequest) {
+          // The provider may have acknowledged after the merchant changed the
+          // sequence. Check the next step under the tenant lock before creating it.
+          const current = await readPolicy(db, tenantId);
+          if (!requestStepEnabled(current.config, nextStep)) return null;
+          const reminderAt = new Date(now.getTime() + current.config.reminderDelayDays * DAY_MS);
           const remRow = await insertRequestRow(db, {
             tenantId,
             orderId,
             lineItemIds: req.lineItemIds,
-            policyVersion: req.policyVersion,
+            policyVersion: current.version,
             step: nextStep,
             state: remStart.to,
             exitReason: null,
@@ -1011,7 +1307,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     if (!sendOutcome.ok) return { action: "exit" as const, reason: sendOutcome.reason };
 
-    if (reminderToSchedule) {
+    if (nextStep && reminderToSchedule?.reminderStep === nextStep) {
       await runner.start({
         workspaceId: tenantId,
         workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
@@ -1526,6 +1822,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   return {
     runner,
     sender,
+    importOptOuts: createOptOutImporter(deps),
 
     async recordOrderCreated(tenantId, input) {
       const now = clock.now();
@@ -1537,16 +1834,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
       const hasSmsConsent = input.hasSmsConsent === true;
-      // A phone is stored only while the store has text messages switched on.
-      const phone =
-        hasSmsConsent &&
-        input.phone &&
-        resolveSmsSettings((await loadPolicy(tenantId)).config.sms).enabled
-          ? normalizePhoneE164(input.phone)
-          : null;
-      const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
+      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
 
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
         // Level 0:   tenant (FOR SHARE via assertTenantActive)
         // Level 0.5: tenant_redaction_gate (SHARED — 100% concurrent across normal writers;
@@ -1564,6 +1854,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           input.orderId,
           input.customerId ?? null,
         );
+        // Profile writers take FOR UPDATE on the tenant. Read the policy after our
+        // FOR SHARE wait, in the same transaction. Only an initial insert can store a phone.
+        const phoneEnc =
+          !existing &&
+          phone &&
+          resolveSmsSettings((await readPolicy(db, tenantId)).config.sms).enabled
+            ? encryptTenantText(keyring, tenantId, "order_pii", phone)
+            : undefined;
         let priorEmail: string | null = null;
         if (existing?.recipientEmailEnc && existing.recipientEmailEncKeyId) {
           try {
@@ -1800,7 +2098,23 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                 ]),
               ]
             : incomingAllKeyedHmacs.map((entry) => entry.hmac);
-        await upsertRequestOrder(db, {
+        // A sparse fulfillment describes the existing order. Never transfer its consent
+        // to a replacement customer or to a different address, even a historical one.
+        let emailConsent = input.hasMarketingConsent;
+        let smsConsent = hasSmsConsent;
+        if (existing && input.fulfillmentSnapshot) {
+          const sameRecipient = !hasIncomingIdentity || incomingPositivelyLinked;
+          emailConsent =
+            sameRecipient &&
+            (!email || email.toLowerCase() === priorEmail) &&
+            (input.fulfillmentSnapshot.emailConsentProvided
+              ? emailConsent
+              : existing.hasMarketingConsent);
+          smsConsent =
+            sameRecipient &&
+            (input.fulfillmentSnapshot.smsConsentProvided ? smsConsent : existing.hasSmsConsent);
+        }
+        const rowVersion = await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
           customerId: input.customerId ?? null,
@@ -1810,12 +2124,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           recipientEmailEnc: encrypted?.ciphertext ?? null,
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
-          hasMarketingConsent: input.hasMarketingConsent,
+          hasMarketingConsent: emailConsent,
           recipientPhoneEnc: phoneEnc?.ciphertext ?? null,
           recipientPhoneEncKeyId: phoneEnc?.keyId ?? null,
-          hasSmsConsent,
+          hasSmsConsent: smsConsent,
           isTestOrder: input.isTestOrder,
           items: input.items,
+          incompleteShipment: input.incompleteShipment ?? false,
+          fulfillmentSnapshot: input.fulfillmentSnapshot !== undefined,
           now,
           preserveExistingEmail,
           identityUpdateMode,
@@ -1859,6 +2175,26 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             [tenantId, input.orderId],
           );
         }
+
+        // A schedule is tied to the items that were delivered or fulfilled. Do not
+        // send its invitation or reminder for a later revision of the order.
+        if (
+          !input.cancelled &&
+          existing?.triggeredItems &&
+          (input.incompleteShipment ||
+            (input.items.length > 0 && !sameShipmentItems(existing.triggeredItems, input.items)))
+        ) {
+          await clearOrderPhone(db, tenantId, input.orderId);
+          await db.query(
+            `update request set state = 'not_requested', exit_reason = 'paused', scheduled_at = null
+             where tenant_id = $1 and order_id = $2 and state in ('waiting_for_trigger','scheduled')`,
+            [tenantId, input.orderId],
+          );
+        }
+
+        // A create, paid or fulfilled snapshot can carry the only cancellation we receive.
+        // Commit the marker with the order so no concurrent trigger can see it as eligible.
+        if (input.cancelled) await cancelOrderInTransaction(db, tenantId, input.orderId, now);
 
         // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
         // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
@@ -2017,37 +2353,31 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
+        return rowVersion;
       });
     },
 
-    handleFulfillmentDelivered: (tenantId, orderId) =>
-      scheduleOrderRequest(tenantId, orderId, "delivered"),
+    handleFulfillmentDelivered: (tenantId, orderId, quantities) =>
+      scheduleOrderRequest(tenantId, orderId, { basis: "delivered", quantities }),
 
-    handleOrderFulfilled: (tenantId, orderId) =>
-      scheduleOrderRequest(tenantId, orderId, "fulfilled"),
+    handleOrderFulfilled: (tenantId, orderId, expectedVersion) =>
+      scheduleOrderRequest(tenantId, orderId, { basis: "fulfilled", expectedVersion }),
 
-    async handleOrderCancelled(tenantId, orderId) {
+    async handleOrderCancelled(tenantId, orderId, options) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
+        const state = await lockTenantState(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
-        await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
-        // A cancelled order is never texted, so its phone is not kept.
-        await clearOrderPhone(db, tenantId, orderId);
-        for (const step of REQUEST_STEPS) {
-          const req = await findRequestByOrderStep(db, tenantId, orderId, step);
-          if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
-            const next = requestTransition(req.state, "eligibility_failed");
-            if (next.ok) {
-              await updateRequestState(db, {
-                tenantId,
-                requestId: req.id,
-                state: next.to,
-                exitReason: "order_cancelled",
-              });
-            }
-          }
+        // A verified cancellation can arrive first. Keep only the order key and timestamp.
+        // The unique key serializes a concurrent create, whose upsert preserves cancelled_at.
+        if (state === "active" && options?.rememberIfMissing) {
+          await db.query(
+            `insert into review_request_order (tenant_id, order_id, cancelled_at, created_at, updated_at)
+             values ($1, $2, $3, $3, $3) on conflict (tenant_id, order_id) do nothing`,
+            [tenantId, orderId, now],
+          );
         }
+        await cancelOrderInTransaction(db, tenantId, orderId, now);
       });
     },
 
@@ -2880,6 +3210,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const state = await lockTenantState(db, tenantId);
         if (!state || state === "redacting") return false;
         return markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now());
+      });
+    },
+
+    async recordBounceByMessageId(tenantId, provider, providerMessageId, recipient) {
+      if (!isUuid(tenantId) || !providerMessageId.trim() || !isSingleEmailAddress(recipient))
+        return false;
+      const recipientHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, recipient);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockTenantState(db, tenantId)) !== "active") return false;
+        await lockTenantRedactionGateShared(db, tenantId);
+        return markRequestBounceByMessageId(
+          db,
+          tenantId,
+          provider,
+          providerMessageId,
+          recipientHash,
+          clock.now(),
+        );
       });
     },
 

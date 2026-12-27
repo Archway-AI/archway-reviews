@@ -2,6 +2,13 @@ export const ANALYTICS_RANGES = ["30d", "90d", "12m", "all"] as const;
 export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
 export type AnalyticsUnit = "day" | "week" | "month" | "year";
 
+/** Distinct orders with a signed product review after the first accepted request. */
+export interface RequestProduct {
+  readonly productId: string;
+  readonly submitted: number;
+  readonly published: number;
+}
+
 export interface RatingCount {
   readonly count: number;
   readonly average: number | null;
@@ -31,6 +38,26 @@ export interface ReviewAnalytics {
     readonly sent: number;
     readonly reviewed: number;
     readonly previousSent: number | null;
+  };
+  /** Distinct orders by first send, including evidence from reminders. Older servers omit it. */
+  readonly requestCohort?: {
+    readonly measuredAt: Date;
+    /** Top five by submitted orders. An order can appear under several products. */
+    readonly products?: readonly RequestProduct[];
+    /** Separate denominator of dated first requests due within this window. */
+    readonly schedule?: {
+      readonly due: number;
+      readonly sent: number;
+      readonly late: number;
+      readonly unconfirmed: number;
+      readonly skipped: number;
+      readonly failed: number;
+    };
+    readonly delivered: number;
+    readonly opened: number;
+    readonly clicked: number;
+    readonly bounced: number;
+    readonly published: number;
   };
   readonly timeline: readonly { readonly startAt: Date; readonly count: number }[];
   /** Received reviews whose file did not say when they were written. */

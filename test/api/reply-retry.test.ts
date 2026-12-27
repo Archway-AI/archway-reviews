@@ -25,11 +25,16 @@ const accept = async () => Response.json({ id: `mail-${randomUUID()}` });
 const refuse = async () => Response.json({ message: "no" }, { status: 422 });
 
 /** What reached the mail service, and what it answers. */
-const mailService = { emails: [] as string[], answer: accept as () => Promise<Response> };
+const mailService = {
+  emails: [] as string[],
+  keys: [] as (string | null)[],
+  answer: accept as () => Promise<Response>,
+};
 const resend = createResendMailProvider({
   apiKey: randomSecret(),
   fetchImpl: async (_url, init) => {
     mailService.emails.push((JSON.parse(String(init?.body)) as { text: string }).text);
+    mailService.keys.push(new Headers(init?.headers).get("idempotency-key"));
     return mailService.answer();
   },
 });
@@ -42,6 +47,24 @@ interface Reply {
   readonly shownOnSite: boolean;
   readonly notice?: string;
   readonly emailUnconfirmed?: boolean;
+}
+
+const answer = async (response: Response) => (await response.json()) as Reply;
+
+/** Holds back the answer to the next email. Any email after it is answered at once. */
+function holdAnswer() {
+  let release!: () => void;
+  let arrived!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const reached = new Promise<void>((resolve) => (arrived = resolve));
+  const then = mailService.answer;
+  mailService.answer = async () => {
+    mailService.answer = then;
+    arrived();
+    await released;
+    return then();
+  };
+  return { reached, release };
 }
 
 describe("a reply that is sent again", () => {
@@ -73,6 +96,7 @@ describe("a reply that is sent again", () => {
   });
   beforeEach(async () => {
     mailService.emails = [];
+    mailService.keys = [];
     mailService.answer = accept;
     store = await w.tenant();
     reviewId = await publishedReview(store.id);
@@ -136,27 +160,10 @@ describe("a reply that is sent again", () => {
       },
       to,
     );
-  const answer = async (response: Response) => (await response.json()) as Reply;
   const listed = async (of = reviewId, tenantId = store.id) => {
     const response = await admin("GET", `reviews/${of}/replies`, undefined, { tenantId });
     return ((await response.json()) as { items: (Reply & { body: string })[] }).items;
   };
-
-  /** Holds back the answer to the next email. Any email after it is answered at once. */
-  function holdAnswer() {
-    let release!: () => void;
-    let arrived!: () => void;
-    const released = new Promise<void>((resolve) => (release = resolve));
-    const reached = new Promise<void>((resolve) => (arrived = resolve));
-    const then = mailService.answer;
-    mailService.answer = async () => {
-      mailService.answer = then;
-      arrived();
-      await released;
-      return then();
-    };
-    return { reached, release };
-  }
 
   /** Both calls now wait for the mail service, and none for the database. */
   async function databaseQuiet() {
@@ -211,14 +218,20 @@ describe("a reply that is sent again", () => {
       expect(reply).toMatchObject({
         id,
         emailed: true,
-        shownOnSite: true,
+        shownOnSite: false,
         emailUnconfirmed: true,
         notice: expect.stringContaining("may have arrived"),
       });
       expect(reply.notice).not.toContain("The email was sent");
     }
     expect(await listed()).toEqual([
-      expect.objectContaining({ id, body: TEXT, shownOnSite: true, emailUnconfirmed: true }),
+      expect.objectContaining({
+        id,
+        body: TEXT,
+        shownOnSite: false,
+        emailUnconfirmed: true,
+        emailStatus: "unconfirmed",
+      }),
     ]);
   });
 
@@ -249,6 +262,52 @@ describe("a reply that is sent again", () => {
     expect(await listed()).toHaveLength(1);
   });
 
+  it("rejects edited text on an unconfirmed command and preserves the private original", async () => {
+    const replyId = randomUUID();
+    const commandId = randomUUID();
+    mailService.answer = async () => {
+      throw new DOMException("timed out", "TimeoutError");
+    };
+    expect(await answer(await post(replyId, { commandId }))).toMatchObject({
+      emailUnconfirmed: true,
+      shownOnSite: false,
+    });
+    mailService.answer = accept;
+    const body = "A separate private message.";
+    const conflict = await post(randomUUID(), { commandId, body });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: "command_conflict",
+      detail: { reason: "reply_already_attempted" },
+    });
+    expect(mailService.emails).toEqual([TEXT]);
+    expect(await listed()).toHaveLength(1);
+
+    const fresh = randomUUID();
+    expect((await post(fresh, { commandId: randomUUID(), body })).status).toBe(201);
+    expect(mailService.emails).toEqual([TEXT, body]);
+    expect(await listed()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: replyId, emailStatus: "unconfirmed", shownOnSite: false }),
+        expect.objectContaining({ id: fresh, emailStatus: "accepted", shownOnSite: false }),
+      ]),
+    );
+  });
+
+  it("recovers only the original Studio command and reply pair", async () => {
+    const replyId = randomUUID();
+    const commandId = randomUUID();
+    const first = await post(replyId, { commandId });
+    expect(first.status).toBe(201);
+    expect(await answer(await post(replyId, { commandId }))).toEqual(await answer(first));
+    expect((await post(replyId)).status).toBe(409);
+    expect((await post(replyId, { commandId: randomUUID() })).status).toBe(409);
+    expect((await post(randomUUID(), { commandId })).status).toBe(409);
+    expect((await post(undefined, { commandId })).status).toBe(409);
+    expect(mailService.emails).toEqual([TEXT]);
+    expect(await listed()).toHaveLength(1);
+  });
+
   it("emails once when a repeat reaches another replica while the first still runs", async () => {
     const id = randomUUID();
     const mail = holdAnswer();
@@ -265,6 +324,90 @@ describe("a reply that is sent again", () => {
     expect(await listed()).toHaveLength(1);
     expect((await listed())[0]).not.toHaveProperty("emailUnconfirmed");
   });
+
+  it.each([
+    ["same", "accepts"],
+    ["same", "refuses"],
+    ["different", "accepts"],
+    ["different", "refuses"],
+  ] as const)(
+    "isolates a reused reply ID on the %s replica when the provider later %s the erased reply",
+    async (replica, outcome) => {
+      const id = randomUUID();
+      const commandId = randomUUID();
+      mailService.answer = outcome === "refuses" ? refuse : accept;
+      const mail = holdAnswer();
+      const first = post(id, { commandId, shownOnSite: true });
+      await mail.reached;
+      const replacement = { commandId, body: "We credited your order." };
+      const destination = {
+        handler: replica === "same" ? app : otherReplica,
+        reviewId: await publishedReview(store.id),
+      };
+      let second: Promise<Response>;
+      try {
+        await w.core.eraseReview(store.id, reviewId);
+        const jobs = await w.core.outbox(store.id, { open: true });
+        await w.core.markOutboxDone(
+          store.id,
+          jobs.map((job) => job.id),
+        );
+        await w.core.finalizeErasure(store.id, reviewId);
+        mailService.answer = async () => Response.json({ id: "replacement-delivery" });
+        second = post(id, replacement, destination);
+        // Require an independent, completed delivery before letting the stale response arrive.
+        await expect.poll(() => mailService.emails.length, { timeout: 5000 }).toBe(2);
+        await second;
+      } finally {
+        mail.release();
+      }
+      const [original, current] = await Promise.all([first, second]);
+      expect(original.status).toBe(outcome === "refuses" ? 400 : 201);
+      expect(mailService.emails).toEqual([TEXT, replacement.body]);
+      expect(mailService.keys).toEqual([
+        `${store.id}:reply:${id}:${reviewId}`,
+        `${store.id}:reply:${id}:${destination.reviewId}`,
+      ]);
+      expect(current.status).toBe(201);
+      expect(await listed(destination.reviewId)).toMatchObject([
+        { id, body: replacement.body, shownOnSite: false, emailStatus: "accepted" },
+      ]);
+      const result = await w.pool.query(
+        `select record->'result'->>'providerMessageId' as delivery
+         from mail_send_idempotency where tenant_id=$1`,
+        [store.id],
+      );
+      expect(result.rows).toEqual([{ delivery: "replacement-delivery" }]);
+      expect((await post(id, replacement, destination)).status).toBe(201);
+      expect(mailService.emails).toEqual([TEXT, replacement.body]);
+    },
+  );
+
+  it.each(["completed", "dispatching"] as const)(
+    "reads a %s legacy email without starting a fresh delivery",
+    async (state) => {
+      const id = randomUUID();
+      if (state === "dispatching")
+        mailService.answer = async () => new Response(null, { status: 500 });
+      expect((await post(id)).status).toBe(201);
+      const legacy = `${store.id}:reply:${id}`;
+      const moved = await w.pool.query(
+        `update mail_send_idempotency set scoped_key=$3, record=jsonb_set(record,'{state}',to_jsonb($4::text))
+         where tenant_id=$1 and scoped_key=$2`,
+        [store.id, `${legacy}:${reviewId}`, legacy, state],
+      );
+      expect(moved.rowCount).toBe(1);
+      mailService.answer = accept;
+      const retry = await post(id, { shownOnSite: true });
+      expect(retry.status).toBe(201);
+      expect(await answer(retry)).toMatchObject(
+        state === "completed"
+          ? { id, shownOnSite: true }
+          : { id, shownOnSite: false, emailUnconfirmed: true },
+      );
+      expect(mailService.emails).toEqual([TEXT]);
+    },
+  );
 
   it("gives both of two calls the reply when an accepted email cannot be recorded", async () => {
     const id = randomUUID();

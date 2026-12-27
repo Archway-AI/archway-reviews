@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminEmailTemplatesHandler } from "../../src/api/email-templates.ts";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
@@ -16,6 +16,7 @@ import {
 import {
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
+  createCampaignsMailProvider,
   createKlaviyoEventMailProvider,
 } from "../../src/service/mail-providers.ts";
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
@@ -266,6 +267,50 @@ describe("admin review request email preview and test send", () => {
     expect(await rowCounts(tenant)).toEqual(before);
   });
 
+  it("keeps the selected language on every test link without using a real order", async () => {
+    const tenant = await tenantWithPolicy();
+    const before = await rowCounts(tenant);
+    const sent = mail.sent.length;
+    const body = {
+      to: "operator@example.org",
+      locale: "ar",
+      step: "reminder_2",
+      items: [{ productId: "real-order", title: "Untrusted order" }],
+    };
+    expect(
+      (
+        await call(TEST_SEND, {
+          as: "moderator",
+          tenant,
+          body: { ...body, locale: "not-a-locale" },
+        })
+      ).status,
+    ).toBe(400);
+    expect(mail.sent).toHaveLength(sent);
+    // The capture log intentionally omits message bodies. Inspect only this synthetic call.
+    const capture = vi.spyOn(mail, "sendRaw");
+    try {
+      const response = await call(TEST_SEND, { as: "moderator", tenant, body });
+      expect(response.status).toBe(200);
+      expect(mail.sent).toHaveLength(sent + 1);
+      expect(capture).toHaveBeenCalledTimes(1);
+      const message = capture.mock.calls[0]![0];
+      expect(message.subject).toBe("[Test] تذكير أخير: كيف كان طلبك من Fieldwork Goods؟");
+      expect(message.html).toContain('<html lang="ar" dir="rtl">');
+      expect(message.html).not.toMatch(
+        /real-order|Untrusted order|\/v1\/collect\/(?!preview)|\/v1\/unsubscribe/,
+      );
+      for (let rating = 1; rating <= 5; rating++) {
+        expect(message.html).toContain(
+          `/v1/collect/preview?lang=ar&amp;productId=sample-1&amp;rating=${rating}`,
+        );
+      }
+    } finally {
+      capture.mockRestore();
+    }
+    expect(await rowCounts(tenant)).toEqual(before);
+  });
+
   it("keeps the recipient out of the response and refuses roles that may not send", async () => {
     const tenant = await tenantWithPolicy();
     const sentBefore = mail.sent.length;
@@ -341,7 +386,9 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     return tenantId ? { tenantId, actor: lead } : null;
   };
 
-  async function tenantWithAdapter(senderAdapter: "capture" | "resend" | "ses_tenant") {
+  async function tenantWithAdapter(
+    senderAdapter: "capture" | "resend" | "ses_tenant" | "campaigns",
+  ) {
     const { id } = await w.tenant();
     const profile = {
       ...DEFAULT_REVIEWS_PROFILE,
@@ -459,7 +506,11 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     // An injected provider is checked against its own name, which Klaviyo gives as "resend".
     const res = await testSend(handler, await tenantWithAdapter("resend"));
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ sent: true, status: "sent" });
+    expect(await res.json()).toMatchObject({
+      sent: true,
+      status: "sent",
+      provider: "klaviyo_event",
+    });
     expect(calls).toHaveLength(1);
     const event = JSON.parse(calls[0]!.body) as {
       data: {
@@ -471,13 +522,62 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     };
     expect(event.data.attributes.metric.data.attributes.name).toBe("Archway Review Requested");
     expect(event.data.attributes.properties).toMatchObject({
-      collect_url: "https://reviews.example.com/v1/collect/preview",
+      collect_url: "https://reviews.example.com/v1/collect/preview?lang=en",
       order_id: "test",
       step: "first",
       test: "true",
       subject: "[Test] How was your order from Fieldwork Goods?",
     });
   });
+
+  it.each(["queued", "sent"])(
+    "keeps the Campaigns %s receipt through the shared sender",
+    async (status) => {
+      const tenant = await tenantWithAdapter("campaigns");
+      const workspace = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const config = parseRuntimeConfig({
+        DATABASE_URL: "postgresql://localhost/reviews",
+        APP_BASE_URL: "https://reviews.example.org",
+        KEYRING_JSON: JSON.stringify({ k1: Buffer.alloc(32, 7).toString("base64") }),
+        KEYRING_PRIMARY_KEY_ID: "k1",
+        CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
+        SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+        MAIL_PROVIDER: "campaigns",
+        CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
+        CAMPAIGNS_ADMIN_KEY: randomBytes(32).toString("base64"),
+        EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [workspace]: tenant }),
+      });
+      const app = composeReviewsApp(w.pool, config, w.clock);
+      // Exercise the runtime tenant check, with transport confined to the synthetic provider.
+      const transport = vi.fn(async () => Response.json({ ok: true, status, delivery_id: "test" }));
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+        core: w.core,
+        senderHmacSecret: "email-template-sender-secret-32b!",
+        appBaseUrl: "https://reviews.example.com",
+        transactionalMailProvider: createCampaignsMailProvider({
+          baseUrl: "https://campaigns.example.org",
+          adminKey: randomBytes(32).toString("base64"),
+          stream: "support",
+          workspaceIdsByTenant: new Map([[tenant, workspace]]),
+          fetch: transport,
+        }),
+      });
+      const handler = createAdminEmailTemplatesHandler({
+        pool: w.pool,
+        core: app.core,
+        sender: requests.sender,
+        authenticate,
+        checkSenderAdapter: app.checkTestSendAdapter,
+      });
+      const response = await testSend(handler, tenant);
+      expect(response.status).toBe(200);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(await response.json()).toMatchObject({ sent: true, status, provider: "campaigns" });
+    },
+  );
 
   it("answers Campaigns refusals and upstream failures without a 500", async () => {
     const tenant = await tenantWithAdapter("capture");

@@ -42,7 +42,9 @@ type Respond = (req: PinnedHttpsRequest) => Promise<{ status: number }>;
 
 const bodyOf = (req: PinnedHttpsRequest) => JSON.parse(req.body) as Record<string, any>;
 
-const publishedEvent = (reviewId: string): IntegrationEventInput => ({
+const publishedEvent = (
+  reviewId: string,
+): Extract<IntegrationEventInput, { kind: "review.published" }> => ({
   kind: "review.published",
   reviewId,
   decisionId: `decision-${reviewId}`,
@@ -51,6 +53,22 @@ const publishedEvent = (reviewId: string): IntegrationEventInput => ({
   incentiveDisclosed: false,
   hasMedia: false,
 });
+
+function checkRequests(reviewId: string, requests: PinnedHttpsRequest[]) {
+  expect(requests).toHaveLength(3);
+  for (const request of requests) {
+    expect(request.method ?? "POST").toBe("POST");
+    expect(request.body).toContain(reviewId);
+  }
+  const requestFor = (host: string) => requests.find((req) => req.url.hostname === host)!;
+  const event = requestFor("a.klaviyo.com");
+  expect(event.body).not.toMatch(/rating|Secret title|tea warm/i);
+  expect(bodyOf(event).data.attributes.properties.review_id).toBe(reviewId);
+  expect(bodyOf(requestFor("acme.zendesk.com")).ticket.comment.public).toBe(false);
+  expect(bodyOf(requestFor("acme.gorgias.com")).messages).toMatchObject([
+    { channel: "internal-note", from_agent: true },
+  ]);
+}
 
 describe("W2-C integration delivery engine", () => {
   let w: World;
@@ -85,8 +103,15 @@ describe("W2-C integration delivery engine", () => {
     respond = next;
   }
 
-  async function buyerTenant() {
-    const tenant = await w.tenant();
+  let commerceShops = 0;
+  async function buyerTenant(host: "shopify" | "commerce" = "shopify") {
+    const tenant =
+      host === "shopify"
+        ? await w.tenant()
+        : await w.core.createTenant({
+            host,
+            shopKey: `capture-commerce-${++commerceShops}.example.com`,
+          });
     const sealed = encryptTenantText(keyring, tenant.id, "order_pii", BUYER);
     await upsertRequestOrder(w.pool, {
       tenantId: tenant.id,
@@ -298,6 +323,33 @@ describe("W2-C integration delivery engine", () => {
       ]);
     });
 
+    it("observes Retry-After for a connector and respects disconnection during the wait", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      const retryAt = w.clock.now().getTime() + 3 * MINUTE;
+      reset(async () => ({ status: 503, retryAfter: { atMs: retryAt } }));
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 1, retried: 1 });
+      w.clock.advance(3 * MINUTE - 1);
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 0 });
+      await svc.saveConnector(
+        tenantId,
+        "klaviyo",
+        { enabled: false, settings: { syncProfileAttributes: false } },
+        lead,
+      );
+      w.clock.advance(1);
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({
+        claimed: 1,
+        skipped: 1,
+        delivered: 0,
+      });
+      expect(sent).toHaveLength(1);
+      expect(await rows(tenantId)).toMatchObject([
+        { status: "skipped", lastError: "connector_disabled" },
+      ]);
+    });
+
     it("retries a 503 with backoff and dead-letters a 401 at once", async () => {
       const tenantId = await buyerTenant();
       await klaviyo(tenantId, false);
@@ -473,6 +525,76 @@ describe("W2-C integration delivery engine", () => {
       expect(ticket.ticket.requester).toBeUndefined();
       expect((await rows(tenantId)).every((row) => row.sealedEmail === null)).toBe(true);
     });
+  });
+
+  describe("connector lifecycle", () => {
+    const connectors = {
+      klaviyo: { settings: { syncProfileAttributes: false }, credential: KLAVIYO_KEY },
+      gorgias: {
+        settings: { triggerOn: "all_published", account: "acme", apiUserEmail: "agent@acme.test" },
+        credential: GORGIAS_KEY,
+      },
+      zendesk: {
+        settings: {
+          triggerOn: "all_published",
+          subdomain: "acme",
+          apiUserEmail: "agent@acme.test",
+        },
+        credential: ZENDESK_TOKEN,
+      },
+    };
+
+    async function connect(tenantId: string) {
+      for (const [kind, config] of Object.entries(connectors)) {
+        await svc.saveConnector(tenantId, kind, { enabled: true, ...config }, lead);
+      }
+    }
+
+    it.each(["shopify", "commerce"] as const)(
+      "retries %s captures once while a sibling shop disconnects and reconnects",
+      async (host) => {
+        const active = await buyerTenant(host);
+        const sibling = await buyerTenant(host === "shopify" ? "commerce" : "shopify");
+        const event = publishedEvent(await published(active, 1));
+        const other = publishedEvent(await published(sibling, 5));
+        reset(async () => ({ status: 429, retryAfter: { seconds: 120 } }));
+        for (const [tenantId, input] of [
+          [active, event],
+          [sibling, other],
+        ] as const) {
+          await connect(tenantId);
+          expect(await svc.enqueueForEvent(tenantId, input)).toEqual({ enqueued: 3 });
+          expect(await svc.enqueueForEvent(tenantId, input)).toEqual({ enqueued: 0 });
+          expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 3, retried: 3 });
+          checkRequests(input.reviewId, sent.slice(-3));
+        }
+        expect(sent).toHaveLength(6);
+        for (const kind of Object.keys(connectors)) {
+          await svc.deleteConnector(sibling, kind, lead);
+        }
+        expect(await rows(sibling)).toEqual([]);
+        await connect(sibling);
+        w.clock.advance(2 * MINUTE - 1);
+        expect(await svc.dispatchDue(active)).toMatchObject({ claimed: 0 });
+        w.clock.advance(1);
+        expect(await svc.dispatchDue(sibling)).toMatchObject({ claimed: 0 });
+        expect(sent).toHaveLength(6);
+        const first = sent.slice(0, 3);
+        reset();
+        expect(await svc.dispatchDue(active)).toMatchObject({ claimed: 3, delivered: 3 });
+        expect(await svc.enqueueForEvent(active, event)).toEqual({ enqueued: 0 });
+        expect(await svc.dispatchDue(active)).toMatchObject({ claimed: 0 });
+        checkRequests(event.reviewId, sent);
+        for (const request of sent) {
+          expect(request.body).toBe(first.find((req) => req.url.href === request.url.href)?.body);
+        }
+        expect((await rows(active)).map((row) => [row.status, row.attempts])).toEqual([
+          ["delivered", 2],
+          ["delivered", 2],
+          ["delivered", 2],
+        ]);
+      },
+    );
   });
 
   describe("helpdesk routing", () => {

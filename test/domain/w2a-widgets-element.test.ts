@@ -157,9 +157,19 @@ describe("defineArchwayReviewsElement", () => {
     );
     expect(html).toContain("<summary>عرض النص الأصلي</summary>");
     expect(html).toContain(
-      '<div lang="es"><h3>Excelente</h3><p>Muy bueno &lt;b&gt;y&lt;/b&gt;.</p></div>',
+      '<div lang="es" dir="ltr"><h3>Excelente</h3><p>Muy bueno &lt;b&gt;y&lt;/b&gt;.</p></div>',
     );
     expect(html).not.toContain("<b>");
+  });
+
+  it("keeps the display script when the translation service uses a base language", async () => {
+    const { registry, urls, fetchImpl } = setup();
+    defineArchwayReviewsElement({ fetchImpl });
+    const el = create(registry, "archway-reviews", { ...ATTRS, locale: "zh-TW" });
+    await el.connectedCallback();
+    expect(new URL(urls[0] ?? "").searchParams.get("translateTo")).toBe("zh");
+    expect(el.attrs.get("lang")).toBe("zh-Hant");
+    expect(el.shadow?.innerHTML).toContain("譯自西班牙文 · 由 AI 機器翻譯");
   });
 
   it("renders English, with no translateTo and no lang on the host, when no locale is set", async () => {

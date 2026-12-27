@@ -1,0 +1,78 @@
+# Connector and webhook delivery under slow DNS
+
+## Reproduced behavior
+
+On `402ddd3`, a worker could resolve a connector's address after confirming its send lease. Advancing the fixture clock during that lookup let another worker reclaim and deliver the same event. The old worker then sent it again. A separate run captured a send after a merchant disconnected the connector during lookup.
+
+The integration worker now resolves and validates the destination before the final PostgreSQL check. That check still requires an active shop in the same lifecycle generation, live subject, unchanged connector and unexpired claim. A connection test checks the connector and tenant generation again after lookup, with a separate short database transaction. Changes stop the attempt with `connector_changed`. A fresh test uses the latest saved settings.
+
+In both the integration and outbound webhook workers, a pending lookup can serve multiple concurrent rows for the same hostname in one tenant batch. Every row still validates the resolved addresses, checks its own claim and pins its transport. A completed lookup leaves no cache. Both services limit lookup time to the configured HTTP timeout, separately from the HTTP deadline. A timed-out lookup follows the existing backoff schedule. The OS may finish a lookup later, but that completion cannot start a send.
+
+## Local verification
+
+Use Node 24, pnpm 10 and the repository's PostgreSQL 18 harness. Both tests use synthetic event data with injected DNS and capture transports.
+
+```sh
+pnpm exec vitest run --maxWorkers=1 test/service/integration-lookup.test.ts test/service/webhook-dispatch-scale.test.ts
+REVIEWS_DISPATCH_BENCH=1 pnpm exec vitest run --maxWorkers=1 --silent=false test/service/webhook-dispatch-scale.test.ts
+```
+
+The regression suite checks a competing worker, connector disablement, late resolution and retry, credential replacement, uninstall and reinstall, and separate endpoint hostnames. The benchmark records the time to dispatch eight distinct webhook events to one hostname from an already populated queue, with a simulated five-millisecond resolver and immediate HTTP 202 responses. It checks every delivered event ID. The PostgreSQL client uses the RLS-bound application role with four connections. One untimed warmup counts database calls including transaction boundaries, followed by 100 timed batches.
+
+| Local run                | Lookups per batch | PG client calls per batch | p50 ms | p95 ms | p99 ms | Events/s | Node CPU ms | Process peak KiB |
+| ------------------------ | ----------------: | ------------------------: | -----: | -----: | -----: | -------: | ----------: | ---------------: |
+| Baseline `402ddd3`       |                 8 |                        94 |  22.76 |  84.10 | 136.57 |   239.33 |      687.84 |           124544 |
+| Shared in-flight lookups |                 1 |                        94 |  31.22 |  98.81 | 136.34 |   198.71 |      690.29 |           128352 |
+
+The benchmark's final assertion requires one DNS call per batch. On the baseline it intentionally failed after recording the eight calls. The measured reduction is seven resolver calls per eight-event batch. Median and p95 duration increased in these sequential runs under varying shared Studio load. These samples give no evidence of improved elapsed time. Repeat on an isolated worker before setting a latency target. A PostgreSQL client call count also does not measure actual packet count or lock waits.
+
+Live partner behavior, production DNS delays and external delivery receipts remain unverified. A remote acknowledgement lost after acceptance can still produce a retry. Consumers should deduplicate by event ID. The lease check does not make the database and remote service one atomic transaction.
+
+## Slow down retries for an individual delivery
+
+On `619d5242` a synthetic webhook with HTTP 429 and a 120-second delay, and a Klaviyo delivery with HTTP 503 and an absolute date three minutes ahead, were each claimed one millisecond before the requested time. Both workers had discarded the response header and used the one-minute first backoff.
+
+Both workers now read a single `Retry-After` on 429 and 503. Whole seconds count from completion of the attempt. HTTP dates use the canonical GMT form, such as `Tue, 01 Dec 2026 00:03:01 GMT`. Malformed, repeated, and expired values cannot shorten the regular delay. The longest delay stays at twelve hours, including when a receiver asks for more. The sixth failure still exhausts the retry budget. The next attempt remains in PostgreSQL, with no timer occupying a worker and no response headers saved. The change applies per delivery. It does not suspend a tenant, endpoint or other events. Disabling a connector during the wait still prevents its next send. Rolling back the worker preserves existing scheduled times and restores the old backoff for future failures.
+
+Run the two timing probes without external accounts or network traffic. Each uses a disposable PostgreSQL 18 database, a deterministic clock and a capture transport. The webhook probe counts sends across two shops sharing the event ID and endpoint URL. The connector probe requires one outbound attempt in total. Repeat the existing dispatch benchmark above to measure the normal HTTP 202 path.
+
+```sh
+pnpm test --maxWorkers=1 test/service/webhooks-and-billing.test.ts test/service/w2c-integration-delivery.test.ts -t 'observes Retry-After'
+pnpm test --maxWorkers=1 test/domain/webhooks-and-billing.test.ts test/service/webhooks-and-billing.test.ts -t 'Retry-After|pins the real https'
+```
+
+## Resume after an inactive shop
+
+A fully redacted shop with no cleanup can still consume the remaining worker budget while the database checks for pending cleanup. The worker now advances the in-memory cursor for each store it starts inspecting. When the next check exceeds the tick budget, processing resumes after the inspected store. The same rule applies if a store's installation check fails. The store is eligible for another check on the next pass. Stores beyond the budget stay in line. A restart still begins at the first store.
+
+Run the scheduling fixture with PostgreSQL 18. It allows one store per tick using an injected clock and counts webhook queue visits over two passes.
+
+```sh
+pnpm test --maxWorkers=1 test/service/webhook-dispatch-scale.test.ts -t 'visits the webhook queue'
+```
+
+On the previous worker, 1, 8 and 32 idle stores ahead of two active stores each blocked the first expected active visit. The corrected fixture also covers 101 idle stores, crossing the 100-store page size. Each active queue must receive one visit per pass and no idle queue may receive a visit. This checks cursor progress only. It does not bound the time spent on one store or guarantee progress if a tick runs out before reaching any store.
+
+## Reconnect one shop while another retries
+
+Run the paired capture with PostgreSQL 18. Both shops share the order ID, buyer and connector destinations. Each host takes a turn as the shop that keeps its connectors. The other shop disconnects by deleting and recreating all three connectors. Deletion also removes the old delivery log through its foreign key.
+
+```sh
+pnpm test --maxWorkers=1 test/service/w2c-integration-delivery.test.ts -t 'connector lifecycle'
+```
+
+The two shops publish synthetic reviews at opposite ends of the rating scale. Both help desks use the all-published rule. Each test expects six initial HTTP 429 responses, zero attempts a millisecond before the two-minute deadline and exactly three successful retries from the still-connected shop. The Klaviyo event omits the rating and text. Gorgias receives an internal note and Zendesk a private comment. Replaying the event in the still-connected shop adds no work.
+
+This covers local dispatch and cancellation of pending retries. A fresh event replay after recreating a connector has a new connector identity. This exercise makes no guarantee about that replay, provider-side deduplication, installed host behavior or entitlement. Existing opt-in dispatch benchmarks above measure the successful batch path separately.
+
+## Keep loyalty identities and times distinct
+
+An award uses the review tenant's host. Shopify keeps `customer.shopifyCustomerId`. For Archway Commerce that field is null and `customer.commerceCustomerId` contains the Commerce customer ID, which may also be null. The email is resolved again on each attempt under the existing suppression rules. No new identifiers are retained. A relay that relied on the old mislabeled ID must support the corrected shape before enabling Commerce deliveries.
+
+The event time `occurredAt` comes from the issuance in PostgreSQL. Each attempt signs the current timestamp. Deduplicate on the event ID within the tenant and connector, even if a later delivery has a different signature or a newly suppressed email. A connector deletion removes pending deliveries and their logs. It leaves the issuance recorded. Reconcile outstanding credits with the receiver before replaying or adjusting points. Keep delivery paused if the worker is rolled back, because the previous worker would again mislabel Commerce IDs and move the event time.
+
+```sh
+REVIEWS_LOYALTY_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/service/w2c-loyalty-incentives.test.ts
+```
+
+The capture benchmark dispatches one award to a synthetic Commerce relay. It counts PostgreSQL client calls on a warmup dispatch and times the next 101. Each must produce a distinct event. The Node process measures CPU during dispatch. Peak RSS covers the entire test process. There is no external DNS or network transfer to a provider. Use nearest ranks 51, 96 and 100 for p50, p95 and p99. A real points balance and provider acceptance remain unverified.

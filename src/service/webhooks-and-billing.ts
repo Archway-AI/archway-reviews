@@ -36,6 +36,7 @@ import {
   signOutboundWebhookPayload,
   validateOutboundWebhookInput,
   type OutboundWebhookTopic,
+  type RetryAfter,
 } from "../domain/outbound-webhooks.ts";
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -55,6 +56,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import {
+  createDispatchLookup,
   createPinnedHttpsTransport,
   defaultResolveHostIps,
   selectPinnedIp,
@@ -131,11 +133,10 @@ export interface DispatchReport {
   readonly deadLettered: number;
 }
 
-type Failure = { readonly statusCode: number | null; readonly error: string };
-
-const fail = (error: string, statusCode: number | null = null) => ({
+const fail = (error: string, statusCode: number | null = null, retryAfter?: RetryAfter) => ({
+  retryAfter,
   ok: false as const,
-  failure: { statusCode, error } satisfies Failure,
+  failure: { statusCode, error },
 });
 
 export type OutboundWebhookService = ReturnType<typeof createOutboundWebhookService>;
@@ -160,15 +161,17 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     tenantId: string,
     row: store.DueDelivery,
     now: Date,
+    lookup: typeof defaultResolveHostIps,
     onSendLease: (sendLeaseUntil: Date) => void,
-  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | "withdrawn"> {
+  ): Promise<{ ok: true; status: number } | ReturnType<typeof fail> | "withdrawn"> {
     const checked = validateHttpsMediaUrl(row.url);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
     let ips: readonly string[];
     try {
-      ips = await resolveHostIps(hostname);
-    } catch {
+      ips = await lookup(hostname);
+    } catch (error) {
+      if (error instanceof Error && error.message === "timeout") return fail("timeout");
       return fail("ssrf_rejected:dns_error");
     }
     const pinnedIp = selectPinnedIp(ips);
@@ -224,7 +227,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       return "withdrawn";
     }
     try {
-      const { status } = await transport({
+      const { status, retryAfter } = await transport({
         url: checked.url,
         pinnedIp,
         headers,
@@ -232,7 +235,11 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         timeoutMs,
       });
       if (status >= 200 && status < 300) return { ok: true, status };
-      return fail(status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`, status);
+      return fail(
+        status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`,
+        status,
+        retryAfter,
+      );
     } catch (error) {
       const name = error instanceof Error ? error.name : "";
       return fail(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network_error");
@@ -452,6 +459,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         claimed += rows.length;
 
         const leaseByRowId = new Map(rows.map((row) => [row.id, row.leaseUntil]));
+        const lookup = createDispatchLookup(resolveHostIps, timeoutMs);
         let cursor = 0;
         const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
         const workers = Array.from({ length: workerCount }, async () => {
@@ -459,7 +467,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
             const row = rows[cursor++];
             if (!row) break;
             const outcome = row.enabled
-              ? await attempt(tenantId, row, clock.now(), (sendLeaseUntil) =>
+              ? await attempt(tenantId, row, clock.now(), lookup, (sendLeaseUntil) =>
                   leaseByRowId.set(row.id, sendLeaseUntil),
                 )
               : fail("endpoint_disabled");
@@ -485,7 +493,12 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
               continue;
             }
             const nextAttemptAt = row.enabled
-              ? nextWebhookRetryAt(row.attempts + 1, finishedAt)
+              ? nextWebhookRetryAt(
+                  row.attempts + 1,
+                  finishedAt,
+                  outcome.failure.statusCode,
+                  outcome.retryAfter,
+                )
               : null;
             const recorded = await run(tenantId, (db) =>
               store.markFailed(db, tenantId, row.id, {

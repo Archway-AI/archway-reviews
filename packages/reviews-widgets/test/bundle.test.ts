@@ -2,6 +2,7 @@
 // run `pnpm --filter @archwayai/reviews-widgets build` first, then commit the two generated files.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   COMMITTED_OUTPUTS,
@@ -20,9 +21,13 @@ describe("widgets bundle", () => {
     result = await buildWidgets({ write: false });
   }, 60_000);
 
-  it("keeps the storefront script under 25 KB gzipped", () => {
+  it("keeps the storefront script under 25 KB at default gzip and level 9", () => {
+    const asset = text("extensions/theme-app-extension/assets/archway-reviews.js");
+    expect(result.iifeDefaultGzipBytes).toBe(gzipSync(asset).length);
+    expect(result.iifeGzipBytes).toBe(gzipSync(asset, { level: 9 }).length);
     expect(result.iifeGzipBytes).toBeGreaterThan(1000);
     expect(result.iifeGzipBytes).toBeLessThan(25_000);
+    expect(result.iifeDefaultGzipBytes).toBeLessThan(25_000);
     expect(IIFE_GZIP_BUDGET).toBe(25_000);
   });
 
@@ -62,6 +67,8 @@ describe("widgets bundle", () => {
     expect(iife).toContain("archway-reviews-forms.js");
     expect(iife).not.toContain("Your rating (required)");
     expect(iife).not.toContain("Your question (required)");
+    expect(iife).not.toContain("Send report");
+    expect(forms).toContain("Send report");
     expect(forms).toContain("Your rating (required)");
     expect(forms).toContain("Your question (required)");
     expect(forms).toContain("ArchwayReviewsForms");

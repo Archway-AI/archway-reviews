@@ -135,6 +135,7 @@ import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts"
 import { createIntegrationDeliveryService } from "../service/integration-delivery.ts";
 import { prepareLoyaltyAward } from "../service/loyalty-incentives.ts";
 import type { PinnedHttpsTransport } from "../service/pinned-https.ts";
+import { tenantInstall } from "../store/setup-status.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
@@ -153,7 +154,10 @@ import {
   type WebhookTransport,
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
-import { resolveInstalledShopifyTenantWithGeneration } from "../store/checkout-cro.ts";
+import {
+  resolveInstalledShopifyTenant,
+  resolveInstalledShopifyTenantWithGeneration,
+} from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
@@ -225,6 +229,9 @@ function isLargeBodyRoute(pathname: string): boolean {
   const normalizedPath = pathname.slice(0, end);
   return (
     normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/qa/imports/yotpo/preview" ||
+    normalizedPath === "/v1/admin/qa/imports/yotpo/apply" ||
+    normalizedPath === "/v1/admin/imports/preview" ||
     normalizedPath === "/v1/admin/imports" ||
     normalizedPath === "/v1/admin/imports/pictures" ||
     normalizedPath === "/v1/import/canonical-ndjson"
@@ -813,6 +820,8 @@ export function composeReviewsApp(
             clientId: shopify.clientId,
             clientSecret: shopify.clientSecret,
             role: config.shopifyAdminSession.role,
+            resolveInstalledTenant: (shopDomain: string) =>
+              resolveInstalledShopifyTenant(pool, shopDomain),
             resolveTenant: (shopDomain: string) =>
               ensureManagedShopifyTenant(pool, shopDomain, clock.now()),
           },
@@ -915,17 +924,16 @@ export function composeReviewsApp(
   const resolveShopSession: ResolveShopSession =
     adapters.resolveShopSession ??
     (async (tenantId) => {
-      const install = await withTenantTransaction(pool, tenantId, async (db) => {
-        const res = await db.query<{ shopDomain: string; deployment: string }>(
-          `select shop_domain as "shopDomain", deployment from host_install
-           where tenant_id = $1 and host = 'shopify'
-             and install_state = 'installed' and uninstalled_at is null
-           limit 1`,
-          [tenantId],
-        );
-        return res.rows[0] ?? null;
-      });
-      if (!install) return null;
+      const install = await withTenantTransaction(pool, tenantId, (db) =>
+        tenantInstall(db, tenantId),
+      );
+      if (
+        !install?.connected ||
+        install.host !== "shopify" ||
+        !install.shopDomain ||
+        !install.deployment
+      )
+        return null;
       const parsedKey = parseTenantKey({
         kind: "shop",
         host: "shopify",
@@ -1378,11 +1386,12 @@ export function composeReviewsApp(
     ? createShadowCouponProvider(shadowSinkOptions)
     : (adapters.couponProvider ??
       (shopify
-        ? createSessionShopifyCouponProvider({ resolveShopSession })
+        ? createSessionShopifyCouponProvider({ resolveShopSession, clock })
         : createUnavailableCouponProvider()));
   const incentives = createIncentiveService({
     pool,
     clock,
+    keyring,
     couponProvider,
     ...shadowServiceFlags,
     getEntitlements,
@@ -1458,6 +1467,7 @@ export function composeReviewsApp(
     senderHmacSecret,
     appBaseUrl,
     getEntitlements,
+    getEntitlementsInTx: billing.entitlementsInTx,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
@@ -1469,8 +1479,8 @@ export function composeReviewsApp(
       : {}),
     ...shadowServiceFlags,
   });
-  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
-    ? {
+  const guardedTransactionalSender = effectiveMailProvider
+    ? (couponExpiry?: Date): Pick<SenderPort, "send"> => ({
         async send(req) {
           if (!bypassSenderAdapterCheck) {
             const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
@@ -1483,9 +1493,12 @@ export function composeReviewsApp(
               };
             }
           }
-          return sends.send(() => requests.sender.send(req));
+          const sender = couponExpiry
+            ? requests.sender.forCouponDispatch(couponExpiry)
+            : requests.sender;
+          return sends.send(() => sender.send(req));
         },
-      }
+      })
     : undefined;
   const transactionalContextHeaders =
     !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
@@ -1916,8 +1929,8 @@ export function composeReviewsApp(
   const collection: typeof collectionService = {
     ...collectionService,
     // A program that asks for a photo or video issues its coupon once the first one is stored.
-    async uploadMediaByToken(token, reviewId, bytes) {
-      const uploaded = await collectionService.uploadMediaByToken(token, reviewId, bytes);
+    async uploadMediaByToken(token, target, bytes) {
+      const uploaded = await collectionService.uploadMediaByToken(token, target, bytes);
       const claims = verifyCollectionLinkToken(
         keyring,
         token,
@@ -1925,7 +1938,7 @@ export function composeReviewsApp(
       );
       if (claims.ok) {
         await incentiveAutomation
-          .enqueue(claims.tenantId, reviewId, "media_attached")
+          .enqueue(claims.tenantId, uploaded.reviewId, "media_attached")
           .catch(() => console.error("Incentive issuance enqueue failed"));
       }
       return uploaded;
@@ -1964,23 +1977,35 @@ export function composeReviewsApp(
     if (bypassSenderAdapterCheck) return { kind: "send" };
     const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";
     const adapter = await resolveTenantSenderAdapter(pool, tenantId);
-    if (adapter === expected) return { kind: "send", contextHeaders: transactionalContextHeaders };
+    if (adapter === expected) {
+      if (transactionalContextHeaders) return { kind: "send", provider: "klaviyo_event" };
+      if (expected === "campaigns") return { kind: "send", provider: "campaigns" };
+      return { kind: "send" };
+    }
     if (adapter === "capture") return { kind: "capture" };
     return { kind: "mismatch", provider: expected };
   };
   const incentiveAutomation = createIncentiveAutomation({
     pool,
+    getEntitlements,
     clock,
     keyring,
     senderHmacSecret,
     incentives,
-    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    ...(guardedTransactionalSender
+      ? {
+          sender: {
+            ...guardedTransactionalSender(),
+            forCouponDispatch: guardedTransactionalSender,
+          },
+        }
+      : {}),
     contextHeaders: transactionalContextHeaders,
   });
   const replies = createReplyService({
     ...services,
     senderHmacSecret,
-    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    ...(guardedTransactionalSender ? { sender: guardedTransactionalSender() } : {}),
     contextHeaders: transactionalContextHeaders,
   });
   const productGroups = createProductGroupService({ pool, clock });
@@ -2281,6 +2306,7 @@ export async function databaseRoleProblems(
     moderationAlert: boolean | null;
     productName: boolean | null;
     summarySequence: boolean | null;
+    rewardMarkers: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
        array(
@@ -2306,7 +2332,11 @@ export async function databaseRoleProblems(
         from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "productName",
        has_sequence_privilege(
          current_user, to_regclass('public.product_ai_summary_generation_seq'), 'usage'
-       ) as "summarySequence"
+       ) as "summarySequence",
+       (select bool_and(coalesce(has_table_privilege(current_user, to_regclass(t.name), p.privilege), false))
+          from (values ('public.review_erased_order_key', array['select','insert','delete']),
+                       ('public.review_erased_order_reward', array['select','insert'])) as t(name, required)
+          cross join lateral unnest(t.required) as p(privilege)) as "rewardMarkers"
      from pg_roles r where r.rolname = current_user`,
     [lookups],
   );
@@ -2341,6 +2371,11 @@ export async function databaseRoleProblems(
   if (row.summarySequence !== true) {
     problems.push(
       `Database role ${row.role} lacks usage on sequence product_ai_summary_generation_seq.`,
+    );
+  }
+  if (row.rewardMarkers !== true) {
+    problems.push(
+      `Database role ${row.role} requires migration 0065 and the erased order reward grants.`,
     );
   }
   const unforced = await db.query<{ relname: string }>(

@@ -1,8 +1,10 @@
 import type pg from "pg";
+import { requireLead } from "../domain/actor.ts";
 import { allowsCapability, requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { parseReplySource } from "../domain/reply-source.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import {
@@ -29,6 +31,19 @@ import {
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { isPublicKeySyntax } from "./path.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+
+function fitQuery(params: URLSearchParams) {
+  const variant = params.get("variantId");
+  const language = params.get("language") ?? "en";
+  if (
+    (variant !== null && !isSafeKey(variant)) ||
+    params.getAll("variantId").length > 1 ||
+    (language !== "en" && language !== "es") ||
+    params.getAll("language").length > 1
+  )
+    throw new ReviewError("invalid_command");
+  return { variant, language } as const;
+}
 
 interface PublicQaAndAiHandlerDeps {
   readonly pool: pg.Pool;
@@ -109,7 +124,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const match =
-      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics)\/?$/.exec(
+      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics|fit-evidence)\/?$/.exec(
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
@@ -147,6 +162,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         }
         if (
           typeof input.body !== "string" ||
+          (input.submissionId !== undefined && typeof input.submissionId !== "string") ||
           (input.authorDisplayName !== undefined && typeof input.authorDisplayName !== "string") ||
           (input.email !== undefined && typeof input.email !== "string")
         ) {
@@ -160,6 +176,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           await qaAndAi.submitQuestion(tenant.id, {
             productId,
             body: input.body,
+            ...(input.submissionId !== undefined ? { submissionId: input.submissionId } : {}),
             ...(input.authorDisplayName !== undefined
               ? { authorDisplayName: input.authorDisplayName }
               : {}),
@@ -193,6 +210,30 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
           return summary ? publicCacheJson(summary, productId) : notFound();
         }
+        case "fit-evidence": {
+          if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi"))
+            return notFound();
+          const { variant, language } = fitQuery(url.searchParams);
+          const result = await qaAndAi.getFitEvidence(
+            tenant.id,
+            productId,
+            variant,
+            "public",
+            language,
+          );
+          const linked = (window: typeof result.current) => ({
+            ...window,
+            citations: window.citations.map((c) => ({
+              ...c,
+              href: `/v1/${publicKey}/reviews/${c.reviewId}`,
+            })),
+          });
+          return jsonResponse(200, {
+            ...result,
+            current: linked(result.current),
+            previous: linked(result.previous),
+          });
+        }
         case "topics": {
           if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
             return notFound();
@@ -216,6 +257,36 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const pathname = trimTrailingSlashes(url.pathname);
+
+    const qaImport = /^\/v1\/admin\/qa\/imports\/yotpo\/(preview|apply)$/.exec(pathname);
+    if (request.method === "POST" && qaImport) {
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        requireLead(auth.actor);
+        requireCapability(await deps.getEntitlements?.(auth.tenantId), "qaAndAi");
+        const body = await readJsonBody(request);
+        const apply = qaImport[1] === "apply";
+        if (!body || Object.keys(body).some((k) => k !== "batch" && !(apply && k === "planHash")))
+          throw new ReviewError("invalid_command");
+        const hash = body.planHash;
+        if (apply && (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)))
+          throw new ReviewError("invalid_command");
+        return jsonResponse(
+          200,
+          await qaAndAi.importYotpoQa(
+            auth.tenantId,
+            auth.actor,
+            body.batch,
+            apply && typeof hash === "string"
+              ? { mode: "apply", planHash: hash }
+              : { mode: "preview" },
+          ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
 
     if (request.method === "GET" && pathname === "/v1/admin/qa/questions") {
       try {
@@ -333,6 +404,15 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       const { tenantId, actor } = auth;
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       switch (request.method + " " + match[1] + "/" + match[3]) {
+        case "GET ai/products/fit-evidence": {
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          if (!isSafeKey(id)) throw new ReviewError("invalid_command");
+          const { variant, language } = fitQuery(url.searchParams);
+          return jsonResponse(
+            200,
+            await qaAndAi.getFitEvidence(tenantId, id, variant, "merchant", language),
+          );
+        }
         case "POST qa/questions/moderate": {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           const state = (await readJsonBody(request))?.state;
@@ -383,13 +463,19 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             }),
           );
         }
-        case "POST ai/reviews/draft-reply":
+        case "POST ai/reviews/draft-reply": {
           if (!draftProvider) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const input = request.body ? await readJsonBody(request) : {};
+          if (!input || Object.keys(input).some((key) => key !== "expectedSource"))
+            throw new ReviewError("invalid_command");
+          const expectedSource =
+            "expectedSource" in input ? parseReplySource(input.expectedSource) : undefined;
           return jsonResponse(
             200,
-            await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor),
+            await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor, expectedSource),
           );
+        }
         case "POST ai/reviews/translate": {
           if (!deps.translations) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");

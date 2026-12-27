@@ -147,61 +147,61 @@ describe("Shopify frame store resolution", () => {
   });
 });
 
+/** An API that answers after `ms`, unless the Studio gives up first. */
+const answersAfter = (ms: number) =>
+  vi.fn<typeof fetch>(
+    (_url, init) =>
+      new Promise((resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        setTimeout(() => resolve(Response.json({ ok: true }, { status: 201 })), ms);
+      }),
+  );
+
+async function statusOf(path: string, method: string, ms: number) {
+  const response = call(answersAfter(ms), `/api/v1/admin/${path}`, {
+    method,
+    headers: { authorization: "Bearer mine" },
+    ...(method === "GET" ? {} : { body: "{}" }),
+  });
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  return (await response).status;
+}
+
+/** The slowest mail service there is: Klaviyo, when no try is ever answered. */
+async function slowestMail() {
+  const klaviyo = createKlaviyoEventMailProvider({
+    apiKey: "key",
+    resolveHostIps: async () => ["93.184.216.34"],
+    transport: ({ timeoutMs }) =>
+      new Promise((_resolve, reject) => setTimeout(() => reject(new Error("lost")), timeoutMs)),
+  });
+  const started = Date.now();
+  const took = klaviyo
+    .sendRaw({
+      workspaceId: "w",
+      tenantKey: "t",
+      idempotencyKey: "k",
+      fromName: "Store",
+      fromEmail: "store@example.com",
+      toEmail: "sam@example.com",
+      subject: "A reply",
+      html: "",
+      text: "",
+      headers: { "x-archway-event": "reply_posted" },
+    })
+    .then(
+      () => 0,
+      () => Date.now() - started,
+    );
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  return took;
+}
+
 describe("how long the Studio waits for an answer", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
-
-  /** An API that answers after `ms`, unless the Studio gives up first. */
-  const answersAfter = (ms: number) =>
-    vi.fn<typeof fetch>(
-      (_url, init) =>
-        new Promise((resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-          setTimeout(() => resolve(Response.json({ ok: true }, { status: 201 })), ms);
-        }),
-    );
-
-  async function statusOf(path: string, method: string, ms: number) {
-    const response = call(answersAfter(ms), `/api/v1/admin/${path}`, {
-      method,
-      headers: { authorization: "Bearer mine" },
-      ...(method === "GET" ? {} : { body: "{}" }),
-    });
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    return (await response).status;
-  }
-
-  /** The slowest mail service there is: Klaviyo, when no try is ever answered. */
-  async function slowestMail() {
-    const klaviyo = createKlaviyoEventMailProvider({
-      apiKey: "key",
-      resolveHostIps: async () => ["93.184.216.34"],
-      transport: ({ timeoutMs }) =>
-        new Promise((_resolve, reject) => setTimeout(() => reject(new Error("lost")), timeoutMs)),
-    });
-    const started = Date.now();
-    const took = klaviyo
-      .sendRaw({
-        workspaceId: "w",
-        tenantKey: "t",
-        idempotencyKey: "k",
-        fromName: "Store",
-        fromEmail: "store@example.com",
-        toEmail: "sam@example.com",
-        subject: "A reply",
-        html: "",
-        text: "",
-        headers: { "x-archway-event": "reply_posted" },
-      })
-      .then(
-        () => 0,
-        () => Date.now() - started,
-      );
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    return took;
-  }
 
   it("outlasts the slowest mail service for a reply, and keeps 15 seconds elsewhere", async () => {
     vi.useFakeTimers();

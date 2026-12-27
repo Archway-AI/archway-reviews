@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+import type { Keyring } from "../domain/keyring.ts";
 import type {
   IncentiveDisclosureKind,
   IncentiveIssuance,
@@ -20,9 +22,13 @@ const ISSUANCE_COLUMNS = `
   expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
   revocation_pending as "revocationPending"`;
 
-export async function getProgram(db: Db, tenantId: string): Promise<IncentiveProgram | null> {
+export async function getProgram(
+  db: Db,
+  tenantId: string,
+  lock?: "share",
+): Promise<IncentiveProgram | null> {
   const { rows } = await db.query<IncentiveProgram>(
-    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1`,
+    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1${lock === "share" ? " for share" : ""}`,
     [tenantId],
   );
   return rows[0] ?? null;
@@ -63,6 +69,34 @@ export async function upsertProgram(
   return rows[0]!;
 }
 
+export async function pendingReservations(
+  db: Db,
+  tenantId: string,
+  after: string | null,
+  limit: number,
+  now: Date,
+) {
+  const { rows } = await db.query<{
+    reviewId: string;
+    reservedAt: Date;
+    expiresAt: Date;
+    expired: boolean;
+  }>(
+    `select i.review_id as "reviewId", i.issued_at as "reservedAt", i.expires_at as "expiresAt",
+            i.expires_at <= $4 as expired
+       from incentive_issuance i
+       join review r on r.tenant_id=i.tenant_id and r.id=i.review_id
+      where i.tenant_id=$1 and i.state='pending' and i.erased_at is null and r.state <> 'erased'
+        and ($2::uuid is null or i.review_id > $2)
+      order by i.review_id limit $3`,
+    [tenantId, after, limit + 1, now],
+  );
+  return {
+    reservations: rows.slice(0, limit),
+    next: rows.length > limit ? rows[limit - 1]!.reviewId : null,
+  };
+}
+
 export async function listIssuances(
   db: Db,
   tenantId: string,
@@ -78,33 +112,79 @@ export async function listIssuances(
   return rows;
 }
 
+const ORDER_ACTIVE = `not (r.incentive ? 'offerRef') or exists (
+         select 1 from review_request_order o
+          where o.tenant_id=r.tenant_id and o.order_id=r.order_id
+            and o.cancelled_at is null and o.revoked_at is null and not o.is_test_order
+            and o.customer_id is not distinct from r.author_customer_id
+       )`;
+
+const PASSED_CHECKS = `r.published_at is not null or exists (
+  select 1 from screening_result s
+  where s.tenant_id=r.tenant_id and s.review_id=r.id and s.revision_n=r.current_revision
+    and s.state='clean'
+)`;
+
+interface LockedReview {
+  orderId: string | null;
+  passedChecks: boolean;
+  state: string;
+  productId: string | null;
+  incentiveKind: string | null;
+  offerRef: string | null;
+  awardBlocked: boolean;
+  orderActive: boolean;
+}
+
 export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{
-  state: string;
-  productId: string | null;
-  orderId: string | null;
-  incentiveKind: string | null;
-} | null> {
+): Promise<LockedReview | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{
-    state: string;
-    productId: string | null;
-    orderId: string | null;
-    incentiveKind: string | null;
-  }>(
-    `select id, state, product_id as "productId", order_id as "orderId", app_verification_status,
-       incentive ->> 'kind' as "incentiveKind" from review
-     where tenant_id = $1 and id = $2 for update`,
+  const { rows } = await db.query<LockedReview>(
+    `select state, product_id as "productId", order_id as "orderId",
+       ${PASSED_CHECKS} as "passedChecks", incentive ->> 'kind' as "incentiveKind",
+       incentive ->> 'offerRef' as "offerRef", incentive ? 'awardBlocked' as "awardBlocked",
+       ${ORDER_ACTIVE} as "orderActive"
+     from review r where tenant_id = $1 and id = $2 for update`,
     ids,
   );
   return rows[0] ?? null;
+}
+
+/** One snapshot after resolving billing. No database locks span a provider call. */
+export async function pendingCouponForDispatch(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  couponCode: string,
+) {
+  const { rows } = await db.query<
+    IncentiveProgram & {
+      orderActive: boolean;
+      passedChecks: boolean;
+      offerRef: string | null;
+      active: boolean;
+    }
+  >(
+    `select p.*, ${ORDER_ACTIVE} as "orderActive", ${PASSED_CHECKS} as "passedChecks", r.incentive ->> 'offerRef' as "offerRef",
+       (t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null) as active
+     from incentive_issuance i
+     join tenant t on t.id = i.tenant_id
+     join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+     join (select ${PROGRAM_COLUMNS} from incentive_program) p on p."tenantId" = i.tenant_id
+     where i.tenant_id = $1 and i.review_id = $2 and i.state = 'pending' and i.coupon_code = $3
+       and i.external_discount_id is null
+       and r.state <> 'erased' and not (r.incentive ? 'awardBlocked')
+       and r.incentive ->> 'kind' is distinct from 'free_product'`,
+    [tenantId, reviewId, couponCode],
+  );
+  return rows[0];
 }
 
 export async function getIssuance(
@@ -119,20 +199,136 @@ export async function getIssuance(
   return rows[0] ?? null;
 }
 
-/**
- * Whether the review passed the automatic checks: its current text screened clean, or it was
- * published. A later rejection or hiding changes neither, and the rating and text are not read.
- */
-export async function passedChecks(db: Db, tenantId: string, reviewId: string): Promise<boolean> {
-  const { rows } = await db.query<{ passed: boolean }>(
-    `select r.published_at is not null or coalesce(s.state = 'clean', false) as passed
-     from review r
-     left join screening_result s
-       on s.tenant_id = r.tenant_id and s.review_id = r.id and s.revision_n = r.current_revision
-     where r.tenant_id = $1 and r.id = $2`,
+export async function beginCouponCreation(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  couponCode: string,
+  provider: string,
+) {
+  const { rows } = await db.query<{ id: string }>(
+    `update incentive_issuance set unresolved_creates = unresolved_creates + 1
+       where tenant_id=$1 and review_id=$2 and coupon_code=$3 and provider=$4
+         and state='pending' and external_discount_id is null
+       returning id`,
+    [tenantId, reviewId, couponCode, provider],
+  );
+  return rows[0] ?? null;
+}
+
+/** Lock the same reservation and settle one response. The receipt is saved in this transaction. */
+export async function settleCouponCreation(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  issuanceId: string,
+) {
+  const { rows } = await db.query<IncentiveIssuance & { retryScheduled: boolean }>(
+    `update incentive_issuance set unresolved_creates = unresolved_creates - 1
+       where tenant_id=$1 and review_id=$2 and id=$3 and unresolved_creates > 0
+       returning ${ISSUANCE_COLUMNS}, revocation_next_attempt_at is not null as "retryScheduled"`,
+    [tenantId, reviewId, issuanceId],
+  );
+  if (!rows[0]) return { current: null, retryScheduled: false };
+  const { retryScheduled, ...current } = rows[0];
+  return { current, retryScheduled };
+}
+
+export type RevocationReceipt = Pick<
+  IncentiveIssuance,
+  "id" | "tenantId" | "reviewId" | "provider" | "externalDiscountId" | "revocationPending"
+> & { readonly additional?: boolean };
+
+/** The caller holds the issuance row lock. A duplicate acknowledgement must never
+ * replace an outstanding receipt or grant a fresh retry budget to an old one. */
+export async function recordCouponReceipt(
+  db: Db,
+  row: IncentiveIssuance,
+  externalDiscountId: string | null,
+): Promise<IncentiveIssuance & { readonly additional?: boolean }> {
+  if (!externalDiscountId || row.externalDiscountId === externalDiscountId) return row;
+  const ids = [row.tenantId, row.reviewId, externalDiscountId];
+  if (row.externalDiscountId !== null) {
+    // Keep the latest unresolved ID visible on the issuance after a successful
+    // revocation. Remember its predecessor so a replay cannot reopen it.
+    if (row.revokedAt !== null) {
+      const previous = await db.query(
+        `insert into incentive_additional_receipt
+           (tenant_id, review_id, external_discount_id, revoked_at, revocation_pending, revocation_attempts)
+         select tenant_id, review_id, external_discount_id, revoked_at, false, revocation_attempts
+         from incentive_issuance
+         where tenant_id=$1 and review_id=$2 and not exists (
+           select 1 from incentive_additional_receipt
+           where tenant_id=$1 and review_id=$2 and external_discount_id=$3
+         )`,
+        ids,
+      );
+      if (!previous.rowCount) return row;
+    } else {
+      const extra = await db.query(
+        `insert into incentive_additional_receipt (tenant_id, review_id, external_discount_id)
+         values ($1, $2, $3) on conflict do nothing`,
+        ids,
+      );
+      if (row.state !== "erased") return row;
+      // An existing ID keeps its own retry schedule. Never substitute the primary ID.
+      return {
+        ...row,
+        externalDiscountId,
+        revocationPending: extra.rowCount === 1,
+        additional: true,
+      };
+    }
+  }
+  const { rows } = await db.query<IncentiveIssuance>(
+    `update incentive_issuance set external_discount_id=$3, revoked_at=null,
+       revocation_pending=(state='erased'), revocation_attempts=0, revocation_next_attempt_at=null
+     where tenant_id=$1 and review_id=$2 returning ${ISSUANCE_COLUMNS}`,
+    ids,
+  );
+  return rows[0]!;
+}
+
+function orderHmac(keyring: Keyring, tenantId: string, keyId: string, orderId: string): Buffer {
+  return createHmac("sha256", keyring.tenantKey(tenantId, keyId, "incentive_order"))
+    .update(orderId)
+    .digest();
+}
+
+/** Transfer the claim in the same transaction that removes the review's order ID. */
+export async function preserveErasedOrderReward(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  keyring: Keyring,
+): Promise<void> {
+  const { rows } = await db.query<{ orderId: string }>(
+    `with claimed as (
+       select r.tenant_id, r.order_id from review r
+       join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
+       where r.tenant_id = $1 and r.id = $2 and r.state = 'erased' and r.order_id is not null
+     ), marked as (
+       update review_request_order o set review_reward_consumed = true
+       from claimed c where o.tenant_id = c.tenant_id and o.order_id = c.order_id
+       returning o.order_id
+     )
+     select order_id as "orderId" from claimed where not exists (select 1 from marked)`,
     [tenantId, reviewId],
   );
-  return rows[0]?.passed ?? false;
+  const orphan = rows[0];
+  if (!orphan) return;
+  // A host order may arrive later. Keep a tenant-keyed marker even if there is
+  // no order row today. Its key ID lets us detect an incomplete keyring.
+  const keyId = keyring.currentKeyId(tenantId);
+  await db.query(
+    `with remember_key as (
+       insert into review_erased_order_key (tenant_id, key_id)
+       values ($1, $2) on conflict do nothing
+     )
+     insert into review_erased_order_reward (tenant_id, key_id, order_hmac)
+     values ($1, $2, $3) on conflict do nothing`,
+    [tenantId, keyId, orderHmac(keyring, tenantId, keyId, orphan.orderId)],
+  );
 }
 
 /**
@@ -141,19 +337,31 @@ export async function passedChecks(db: Db, tenantId: string, reviewId: string): 
  * The lock makes two reviews of one order take turns. The caller already holds its review's lock
  * and takes no other review's lock after this one, so two callers cannot wait on each other.
  */
-export async function orderHasReward(
+export async function orderRewardStatus(
   db: Db,
   tenantId: string,
   orderId: string,
   reviewId: string,
-): Promise<boolean> {
+  keyring: Keyring | undefined,
+): Promise<"available" | "consumed" | "unknown"> {
+  const keys = keyring?.keyIds() ?? [];
+  const markers = keyring ? keys.map((keyId) => orderHmac(keyring, tenantId, keyId, orderId)) : [];
   await db.query(
     `select pg_advisory_xact_lock(
        hashtextextended('reviews.order_reward:' || $1::uuid::text || ':' || $2::text, 0))`,
     [tenantId, orderId],
   );
-  const { rows } = await db.query<{ rewarded: boolean }>(
+  const { rows } = await db.query<{ rewarded: boolean; missingKey: boolean }>(
     `select exists (
+       select 1 from review_erased_order_key
+       where tenant_id = $1 and key_id <> all($4::text[])
+     ) as "missingKey", exists (
+       select 1 from review_erased_order_reward
+       where tenant_id = $1 and order_hmac = any($5::bytea[])
+     ) or exists (
+       select 1 from review_request_order
+       where tenant_id = $1 and order_id = $2 and review_reward_consumed
+     ) or exists (
        select 1 from incentive_issuance i
        join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
        left join incentive_issuance own on own.tenant_id = i.tenant_id and own.review_id = $3
@@ -161,9 +369,10 @@ export async function orderHasReward(
          and (own.id is null or i.state <> 'pending'
            or (i.issued_at, i.id) < (own.issued_at, own.id))
      ) as rewarded`,
-    [tenantId, orderId, reviewId],
+    [tenantId, orderId, reviewId, keys, markers],
   );
-  return rows[0]!.rewarded;
+  if (rows[0]!.rewarded) return "consumed";
+  return rows[0]!.missingKey ? "unknown" : "available";
 }
 
 /** The review whose reward this review's order still waits for, if there is one. */
@@ -171,6 +380,7 @@ export async function unfinishedOrderReward(
   db: Db,
   tenantId: string,
   reviewId: string,
+  runAt: Date,
 ): Promise<string | null> {
   const { rows } = await db.query<{ reviewId: string }>(
     `select i.review_id as "reviewId"
@@ -178,8 +388,10 @@ export async function unfinishedOrderReward(
      join review r on r.tenant_id = asked.tenant_id and r.order_id = asked.order_id
      join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
      where asked.tenant_id = $1 and asked.id = $2 and i.review_id <> $2 and i.state = 'pending'
+       and r.incentive ->> 'offerRef' is not null and not (r.incentive ? 'awardBlocked')
+       and i.external_discount_id is null and i.expires_at > $3
      order by i.issued_at, i.id limit 1`,
-    [tenantId, reviewId],
+    [tenantId, reviewId, runAt],
   );
   return rows[0]?.reviewId ?? null;
 }
@@ -193,6 +405,7 @@ export async function latePass(
   db: Db,
   tenantId: string,
   reviewId: string,
+  now: Date,
 ): Promise<"published" | `revised:${number}` | null> {
   const { rows } = await db.query<{
     n: number;
@@ -213,8 +426,16 @@ export async function latePass(
      from review r
      join screening_result s
        on s.tenant_id = r.tenant_id and s.review_id = r.id and s.revision_n = r.current_revision
-     where r.tenant_id = $1 and r.id = $2 and r.import_key is null`,
-    [tenantId, reviewId],
+     where r.tenant_id = $1 and r.id = $2 and r.import_key is null
+       and r.app_verification_status='verified_buyer' and not (r.incentive ? 'awardBlocked')
+       and r.incentive ->> 'offerRef' is not null
+       and not exists (
+         select 1 from incentive_issuance i
+         where i.tenant_id=r.tenant_id and i.review_id=r.id
+           and (i.state <> 'pending' or i.external_discount_id is not null
+             or i.unresolved_creates > 0 or i.expires_at <= $3)
+       )`,
+    [tenantId, reviewId, now],
   );
   const review = rows[0];
   if (review?.screening === "flagged" && review.firstPublication) return "published";
@@ -276,7 +497,7 @@ export async function reserveIssuance(
  * overwrite it, and the review stays disclosed either way.
  */
 const DISCLOSED_INCENTIVE = (kind: string) => `case
-    when incentive ->> 'kind' in ('product', 'free_product')
+    when incentive ? 'offerRef' or incentive ->> 'kind' in ('product', 'free_product')
       then incentive || jsonb_build_object('disclosed', true)
     else jsonb_build_object('kind', ${kind}::text, 'disclosed', true)
   end`;
@@ -328,12 +549,6 @@ export async function finalizeIssuance(
     readonly productId: string | null;
     readonly reviewState: string;
     readonly externalDiscountId: string | null;
-    /** The coupon that was really made. After a retry it can differ from the reserved one. */
-    readonly made?: {
-      readonly couponCode: string;
-      readonly startsAt: Date;
-      readonly expiresAt: Date;
-    };
     readonly disclosureKind: IncentiveDisclosureKind;
     readonly now: Date;
   },
@@ -346,10 +561,7 @@ export async function finalizeIssuance(
      )
      update incentive_issuance i
      set state = 'issued',
-         external_discount_id = coalesce($3, i.external_discount_id),
-         coupon_code = coalesce($6, i.coupon_code),
-         issued_at = coalesce($7, i.issued_at),
-         expires_at = coalesce($8, i.expires_at)
+         external_discount_id = coalesce($3, i.external_discount_id)
      from disclosed d
      where i.tenant_id = d.r_tenant_id and i.review_id = d.r_id and i.state = 'pending'
      returning i.id, i.tenant_id as "tenantId", i.review_id as "reviewId",
@@ -359,16 +571,7 @@ export async function finalizeIssuance(
        i.issued_at as "issuedAt", i.expires_at as "expiresAt",
        i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
        i.revocation_pending as "revocationPending"`,
-    [
-      tenantId,
-      input.reviewId,
-      input.externalDiscountId,
-      input.now,
-      input.disclosureKind,
-      input.made?.couponCode ?? null,
-      input.made?.startsAt ?? null,
-      input.made?.expiresAt ?? null,
-    ],
+    [tenantId, input.reviewId, input.externalDiscountId, input.now, input.disclosureKind],
   );
   if (!rows[0]) throw new Error("Failed to disclose incentive on locked review");
   if (input.reviewState === "published") {
@@ -384,27 +587,6 @@ export async function finalizeIssuance(
   return rows[0];
 }
 
-export async function markErasedWithPendingRevocation(
-  db: Db,
-  tenantId: string,
-  reviewId: string,
-  externalDiscountId: string | null,
-  now: Date,
-): Promise<IncentiveIssuance | null> {
-  const { rows } = await db.query<IncentiveIssuance>(
-    `update incentive_issuance
-     set state = 'erased',
-         coupon_code = null,
-         external_discount_id = coalesce($3, external_discount_id),
-         erased_at = coalesce(erased_at, $4),
-         revocation_pending = (coalesce($3, external_discount_id) is not null and revoked_at is null)
-     where tenant_id = $1 and review_id = $2
-     returning ${ISSUANCE_COLUMNS}`,
-    [tenantId, reviewId, externalDiscountId, now],
-  );
-  return rows[0] ?? null;
-}
-
 export async function eraseIssuance(
   db: Db,
   tenantId: string,
@@ -414,45 +596,66 @@ export async function eraseIssuance(
   const { rows } = await db.query<IncentiveIssuance>(
     `update incentive_issuance
      set state = 'erased',
-         coupon_code = null,
+         coupon_code = null, emailed_at = null,
          erased_at = coalesce(erased_at, $3),
          revocation_pending = (external_discount_id is not null and revoked_at is null)
-     where tenant_id = $1 and review_id = $2 and (state <> 'erased' or revocation_pending = true)
+     where tenant_id = $1 and review_id = $2
+       and (state <> 'erased' or (revocation_pending and revocation_next_attempt_at is null))
      returning ${ISSUANCE_COLUMNS}`,
     [tenantId, reviewId, now],
   );
   return rows[0] ?? null;
 }
 
+// Keep the same compare-and-set checks for the primary and all additional IDs.
+function revocationTarget(row: RevocationReceipt) {
+  if (row.additional)
+    return {
+      table: "incentive_additional_receipt",
+      matches: `exists (select 1 from incentive_issuance
+      where tenant_id=$1 and review_id=$2 and id=$3 and provider=$4 and state='erased')`,
+    };
+  return { table: "incentive_issuance", matches: "id=$3 and provider=$4" };
+}
+
 export async function markRevocationConfirmed(
   db: Db,
-  tenantId: string,
-  reviewId: string,
+  row: RevocationReceipt,
   now: Date,
-): Promise<void> {
-  await db.query(
-    `update incentive_issuance
-     set revocation_pending = false,
-         revoked_at = coalesce(revoked_at, $3),
-         revocation_next_attempt_at = null
-     where tenant_id = $1 and review_id = $2`,
-    [tenantId, reviewId, now],
+): Promise<boolean> {
+  const target = revocationTarget(row);
+  const result = await db.query(
+    `update ${target.table}
+     set revocation_pending = false, revoked_at = $6, revocation_next_attempt_at = null
+     where tenant_id = $1 and review_id = $2 and ${target.matches}
+       and external_discount_id = $5 and revocation_pending and revoked_at is null`,
+    [row.tenantId, row.reviewId, row.id, row.provider, row.externalDiscountId, now],
   );
+  return result.rowCount === 1;
 }
 
 export async function markRevocationFailed(
   db: Db,
-  tenantId: string,
-  reviewId: string,
+  row: RevocationReceipt & { readonly revocationAttempts: number },
   nextAttemptAt: Date | null,
 ): Promise<void> {
+  const target = revocationTarget(row);
   await db.query(
-    `update incentive_issuance
+    `update ${target.table}
      set revocation_attempts = revocation_attempts + 1,
-         revocation_next_attempt_at = $3,
-         revocation_pending = case when $3::timestamptz is null then false else revocation_pending end
-     where tenant_id = $1 and review_id = $2 and revocation_pending = true`,
-    [tenantId, reviewId, nextAttemptAt],
+         revocation_next_attempt_at = $7, revocation_pending = $7::timestamptz is not null
+     where tenant_id = $1 and review_id = $2 and ${target.matches}
+       and external_discount_id = $5 and revocation_attempts = $6
+       and revocation_pending and revoked_at is null`,
+    [
+      row.tenantId,
+      row.reviewId,
+      row.id,
+      row.provider,
+      row.externalDiscountId,
+      row.revocationAttempts,
+      nextAttemptAt,
+    ],
   );
 }
 
@@ -460,18 +663,32 @@ export async function listPendingRevocations(
   db: Db,
   tenantId: string,
   now: Date,
+  provider: string,
   limit = 50,
-): Promise<(IncentiveIssuance & { readonly revocationAttempts: number })[]> {
-  const { rows } = await db.query<IncentiveIssuance & { readonly revocationAttempts: number }>(
-    `select ${ISSUANCE_COLUMNS}, revocation_attempts as "revocationAttempts"
-     from incentive_issuance
-     where tenant_id = $1
-       and revocation_pending = true
-       and external_discount_id is not null
-       and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
-     order by revocation_next_attempt_at asc nulls first, erased_at asc nulls last, id asc
+) {
+  const { rows } = await db.query<RevocationReceipt & { readonly revocationAttempts: number }>(
+    `select id, tenant_id as "tenantId", review_id as "reviewId", provider,
+            external_discount_id as "externalDiscountId", revocation_attempts as "revocationAttempts",
+            true as "revocationPending", additional
+     from (
+       select id, tenant_id, review_id, provider, external_discount_id, revocation_attempts,
+              revocation_next_attempt_at, erased_at, false as additional
+         from incentive_issuance
+        where tenant_id=$1 and provider=$4 and revocation_pending and revoked_at is null
+          and external_discount_id is not null
+          and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
+       union all
+       select i.id, i.tenant_id, i.review_id, i.provider, a.external_discount_id,
+              a.revocation_attempts, a.revocation_next_attempt_at, i.erased_at, true
+         from incentive_additional_receipt a
+         join incentive_issuance i using (tenant_id, review_id)
+        where a.tenant_id=$1 and i.provider=$4 and i.state='erased' and a.revocation_pending
+          and (a.revocation_next_attempt_at is null or a.revocation_next_attempt_at <= $2)
+     ) receipts
+     order by coalesce(revocation_next_attempt_at, erased_at),
+              id, additional, external_discount_id
      limit $3`,
-    [tenantId, now, limit],
+    [tenantId, now, limit, provider],
   );
   return rows;
 }

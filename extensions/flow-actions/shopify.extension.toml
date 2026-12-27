@@ -2,7 +2,7 @@
 #
 # FTC 16 CFR 465.7: no action takes a rating, score or sentiment, so a merchant cannot build
 # "request or reward only happy reviewers" workflows. The incentive action issues whatever the
-# merchant's FTC-neutral program says, and only for a verified buyer. The review request action
+# merchant offered a verified buyer, while those terms still apply. The review request action
 # goes through the normal request policy, so consent, suppression, dedup, test orders and plan
 # limits all still apply.
 api_version = "2026-10"
@@ -22,7 +22,7 @@ runtime_url = "https://reviews.example.com/v1/shopify/flow/actions/send-review-r
 name = "Issue review incentive"
 type = "flow_action"
 handle = "issue-review-incentive"
-description = "Issue the store's review incentive for a verified-buyer review."
+description = "Issue a verified buyer's original review incentive if the offer still matches the store's program."
 runtime_url = "https://reviews.example.com/v1/shopify/flow/actions/issue-review-incentive"
 
   [[extensions.settings.fields]]

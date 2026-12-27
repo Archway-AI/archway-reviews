@@ -3,6 +3,9 @@
 // SSR helpers below mirror the core rich-snippets module exactly; a parity test keeps them in step.
 
 import {
+  CAROUSEL_LABELS,
+  RATING_LABELS,
+  TRADITIONAL_CHINESE,
   WIDGET_STRINGS,
   fillWidgetTemplate,
   formatWidgetDecimal,
@@ -11,8 +14,10 @@ import {
   pluralizeWidget,
   resolveWidgetLocale,
   widgetDirection,
+  widgetDisplayLocale,
   widgetLanguageName,
   type PluralForms,
+  type WidgetDisplayLocale,
   type WidgetLocale,
   type WidgetStrings,
 } from "./locales.ts";
@@ -160,9 +165,39 @@ function disclosedReviewBody(review: WidgetReviewItem, body: string): string {
 }
 
 /** Strings for a caller-supplied locale tag; English when absent or unsupported. */
-function uiFor(tag: string | undefined): { locale: WidgetLocale; s: WidgetStrings } {
-  const locale = resolveWidgetLocale(tag);
-  return { locale, s: WIDGET_STRINGS[locale] };
+function uiFor(tag: string | undefined) {
+  const locale = widgetDisplayLocale(tag);
+  return { locale, s: locale === "zh-Hant" ? TRADITIONAL_CHINESE : WIDGET_STRINGS[locale] };
+}
+
+/** Merge these entries into the headless host's data-archway-i18n dictionary. */
+export function widgetTrustLabels(tag?: string) {
+  const { locale, s } = uiFor(tag);
+  return {
+    show_more: s.loadMoreReviews,
+    no_reviews: s.noReviewsYet,
+    verified_buyer: s.verifiedBuyer,
+    free_product: s.incentivizedReview,
+    employee: s.employee,
+    affiliate: s.affiliate,
+    sample: s.sample,
+    note_verified: s.noteVerifiedBuyer,
+    recent_reviews: s.recentReviews,
+    recent_media: s.recentMedia,
+    ...CAROUSEL_LABELS[locale],
+    ...RATING_LABELS[locale],
+    ...(locale === "pt" && /^pt[-_]pt(?:[-_]|$)/i.test(tag?.trim() ?? "")
+      ? {
+          with_media: "Com fotografias e vídeo",
+          sort_highest_rating: "Classificação mais alta",
+          sort_lowest_rating: "Classificação mais baixa",
+          no_reviews: "Ainda não existem avaliações",
+        }
+      : {}),
+    stars_label: s.starsLabel,
+    note_insider: s.noteInsider,
+    note_incentive: s.noteIncentivized,
+  };
 }
 
 /** Escapes a localized string for HTML text. Language names and tags are untrusted input. */
@@ -286,12 +321,14 @@ export interface ReviewListOptions {
 }
 
 /** ` lang="xx"` (plus `dir="rtl"` for Arabic and Hebrew) for a language tag, or "" if malformed. */
-function langAttrs(tag: string | undefined): string {
+function langAttrs(tag: string | undefined, locale: WidgetDisplayLocale): string {
   if (tag === undefined || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "";
   // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
   const primary = tag.split("-")[0]!.toLowerCase();
-  const rtl = widgetDirection(primary) === "rtl" ? ` dir="rtl"` : "";
-  return ` lang="${escapeHtml(tag)}"${rtl}`;
+  const direction = widgetDirection(primary);
+  const explicit =
+    direction === "rtl" || (isWidgetLocale(primary) && widgetDirection(locale) === "rtl");
+  return ` lang="${escapeHtml(tag)}"${explicit ? ` dir="${direction}"` : ""}`;
 }
 
 /**
@@ -300,7 +337,7 @@ function langAttrs(tag: string | undefined): string {
  */
 function renderTranslationNotice(
   r: WidgetReviewItem,
-  locale: WidgetLocale,
+  locale: WidgetDisplayLocale,
   s: WidgetStrings,
 ): string {
   const from = typeof r.translatedFrom === "string" ? r.translatedFrom : undefined;
@@ -313,8 +350,13 @@ function renderTranslationNotice(
   const fromAttr = from ? ` data-translated-from="${escapeHtml(from)}"` : "";
   const notice = `<p class="archway-review-translation"${fromAttr}>${parts.join(" · ")}</p>`;
   if (typeof r.originalBody !== "string") return notice;
-  const originalTitle = r.originalTitle ? `<h3>${escapeHtml(r.originalTitle)}</h3>` : "";
-  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from)}>${originalTitle}<p>${escapeHtml(r.originalBody)}</p></div></details>`;
+  // A review may be written in a language the storefront does not translate into.
+  // Let title and body resolve independently when its direction is unknown.
+  const direction = isWidgetLocale(from?.split("-")[0]?.toLowerCase()) ? "" : ' dir="auto"';
+  const originalTitle = r.originalTitle
+    ? `<h3${direction}>${escapeHtml(r.originalTitle)}</h3>`
+    : "";
+  return `${notice}<details class="archway-review-original"><summary>${esc(s.viewOriginal)}</summary><div${langAttrs(from, locale)}>${originalTitle}<p${direction}>${escapeHtml(r.originalBody)}</p></div></details>`;
 }
 
 /**
@@ -352,31 +394,46 @@ function renderReviewList(
   if (reviews.length === 0) {
     return `<section class="archway-reviews-list"><p>${esc(s.noPublishedReviews)}</p></section>`;
   }
+  const buyerDirection = widgetDirection(locale) === "rtl" ? ' dir="auto"' : "";
   const items = reviews
     .map((r) => {
       const safeId = escapeHtml(r.id);
       const author = escapeHtml(r.authorName?.trim() || s.anonymous);
       const translated = r.isTranslated === true;
-      const textLang = translated ? langAttrs(r.translatedTo) : "";
+      const textLang = translated ? langAttrs(r.translatedTo, locale) : buyerDirection;
       const title = r.title ? `<h3${textLang}>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p${textLang}>${escapeHtml(r.body)}</p>`;
       const notice = translated ? renderTranslationNotice(r, locale, s) : "";
       const badges: string[] = [];
-      if (r.verifiedBuyer && showVerifiedBadge)
+      const notes: string[] = [];
+      if (r.verifiedBuyer && showVerifiedBadge) {
         badges.push(`<span class="archway-badge-verified">${esc(s.verifiedBuyer)}</span>`);
+        notes.push(s.noteVerifiedBuyer);
+      }
       if (r.insiderLabel) {
-        badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
+        const label =
+          r.insiderLabel === WIDGET_STRINGS.en.employee
+            ? s.employee
+            : r.insiderLabel === WIDGET_STRINGS.en.affiliate
+              ? s.affiliate
+              : r.insiderLabel;
+        badges.push(`<span class="archway-badge-insider">${escapeHtml(label)}</span>`);
+        notes.push(s.noteInsider);
       }
-      // A specific disclosure (free product) shows its own words; the generic one is localized.
-      const specific =
-        r.incentiveDisclosure && r.incentiveDisclosure !== "Incentivized review"
-          ? r.incentiveDisclosure
-          : null;
-      if (specific || r.incentiveDisclosed || r.incentiveDisclosure) {
-        badges.push(
-          `<span class="archway-badge-incentive">${specific ? escapeHtml(specific) : esc(s.incentivizedReview)}</span>`,
-        );
+      if (r.incentiveDisclosed || r.incentiveDisclosure) {
+        const disclosure = r.incentiveDisclosure;
+        const label =
+          disclosure === WIDGET_STRINGS.en.sample
+            ? s.sample
+            : !disclosure || disclosure === "Incentivized review"
+              ? s.incentivizedReview
+              : disclosure;
+        badges.push(`<span class="archway-badge-incentive">${escapeHtml(label)}</span>`);
+        notes.push(s.noteIncentivized);
       }
+      const disclosures = badges.length
+        ? `<details class="archway-review-trust"><summary>${badges.join(" ")}</summary>${notes.map((note) => `<p>${esc(note)}</p>`).join("")}</details>`
+        : "";
       const replies = r.replies
         .map(
           (rep) =>
@@ -389,7 +446,7 @@ function renderReviewList(
         ? renderStarGlyphs(rating, starStyle, ratingLabel)
         : `<span aria-label="${ratingLabel}">${"★".repeat(rating)}${"☆".repeat(5 - rating)}</span>`;
       const media = showPhotos ? r.media.map((item) => renderMedia(item, s)).join("") : "";
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${disclosures} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${notice}${media}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -468,13 +525,38 @@ export interface WidgetTopic {
   readonly mentionCount: number;
 }
 
-const TOPIC_SENTIMENTS: Readonly<
-  Record<WidgetTopicSentiment, { readonly glyph: string; readonly meaning: string }>
-> = {
-  positive: { glyph: "✓", meaning: "Mostly positive" },
-  mixed: { glyph: "~", meaning: "Mixed" },
-  negative: { glyph: "✗", meaning: "Mostly negative" },
+const TOPIC_GLYPHS = { positive: "✓", mixed: "~", negative: "✗" };
+const TOPIC_LABELS = {
+  en: {
+    filter: "Filter reviews by topic",
+    all: "All reviews",
+    empty: "No reviews mention this topic yet.",
+    positive: "Mostly positive",
+    mixed: "Mixed",
+    negative: "Mostly negative",
+  },
+  zh: {
+    filter: "按话题筛选评价",
+    all: "全部评价",
+    empty: "暂无评价提及此话题。",
+    positive: "多数为好评",
+    mixed: "意见不一",
+    negative: "多数为差评",
+  },
+  "zh-Hant": {
+    filter: "依主題篩選評價",
+    all: "全部評價",
+    empty: "尚無評價提及此主題。",
+    positive: "多數為好評",
+    mixed: "意見不一",
+    negative: "多數為負評",
+  },
 };
+
+function topicLocale(tag?: string) {
+  const locale = widgetDisplayLocale(tag);
+  return locale === "zh" || locale === "zh-Hant" ? locale : "en";
+}
 
 const TOPIC_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -488,22 +570,36 @@ const TOPIC_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export function renderTopicChipsHtml(
   topics: readonly WidgetTopic[],
   activeSlug: string | null,
+  localeTag?: string,
+  hasEmptyResult = false,
 ): string {
   if (topics.length === 0) return "";
+  const locale = topicLocale(localeTag);
+  const words = TOPIC_LABELS[locale];
   const chips = topics.map((topic) => {
-    const { glyph, meaning } = TOPIC_SENTIMENTS[topic.sentiment] ?? TOPIC_SENTIMENTS.mixed;
+    const sentiment =
+      topic.sentiment === "positive" || topic.sentiment === "negative" ? topic.sentiment : "mixed";
+    const glyph = TOPIC_GLYPHS[sentiment];
+    const meaning = words[sentiment];
     const count = safeCount(topic.mentionCount);
+    const display = formatWidgetNumber(count, locale);
     const label = escapeHtml(topic.label);
-    const name = `${meaning}: ${topic.label}, ${count.toLocaleString("en-US")} ${count === 1 ? "mention" : "mentions"}`;
-    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}">${glyph} ${label} (${count.toLocaleString("en-US")})</button>`;
+    // Hydration moves focus back to this chip after rebuilding the list.
+    const description =
+      hasEmptyResult && topic.slug === activeSlug ? ` aria-description="${esc(words.empty)}"` : "";
+    const name =
+      locale === "en"
+        ? `${meaning}: ${topic.label}, ${display} ${count === 1 ? "mention" : "mentions"}`
+        : `${meaning}：${topic.label}，提及 ${display} 次`;
+    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}"${description}>${glyph} ${label} (${display})</button>`;
   });
   const all =
     activeSlug !== null
       ? [
-          `<button type="button" class="archway-topic-chip archway-topic-chip-all" data-topic-slug="" aria-pressed="false">All reviews</button>`,
+          `<button type="button" class="archway-topic-chip archway-topic-chip-all" data-topic-slug="" aria-pressed="false">${esc(words.all)}</button>`,
         ]
       : [];
-  return `<nav class="archway-topic-chips" aria-label="Filter reviews by topic">${[...all, ...chips].join("")}</nav>`;
+  return `<nav class="archway-topic-chips" aria-label="${esc(words.filter)}">${[...all, ...chips].join("")}</nav>`;
 }
 
 export interface WidgetQaItem {
@@ -678,7 +774,7 @@ function themeStyleElement(theme: WidgetTheme): string {
 }
 
 /** Star breakdown from 5 down to 1, as share bars of the published count. */
-export function renderRatingHistogramHtml(summary: WidgetRatingSummary): string {
+export function renderRatingHistogramHtml(summary: WidgetRatingSummary, locale?: string): string {
   const total = safeCount(Number(summary.count));
   if (!total) return "";
   const rows = (["5", "4", "3", "2", "1"] as const).map((star) => {
@@ -686,7 +782,7 @@ export function renderRatingHistogramHtml(summary: WidgetRatingSummary): string 
     const share = Math.min(100, Math.round((count * 100) / total));
     return `<div class="archway-histogram-row"><span>${star} ★</span><span class="archway-histogram-bar"><span style="width:${share}%"></span></span><span>${count}</span></div>`;
   });
-  return `<div class="archway-histogram tabular-nums" aria-label="Rating breakdown">${rows.join("")}</div>`;
+  return `<div class="archway-histogram tabular-nums" aria-label="${esc(RATING_LABELS[widgetDisplayLocale(locale)].rating_breakdown)}">${rows.join("")}</div>`;
 }
 
 const MEDIA_STRIP_MAX = 8;
@@ -1138,7 +1234,7 @@ export function renderReviewsWidgetSectionHtml(input: ReviewsWidgetSectionInput)
     ? ` data-archway-reviews-config="${serializeWidgetConfigAttr(input.config)}"`
     : "";
   const theme = parseWidgetTheme(input.theme);
-  const locale = resolveWidgetLocale(input.locale);
+  const locale = widgetDisplayLocale(input.locale);
   const rtl = widgetDirection(locale) === "rtl" ? ` dir="rtl"` : "";
   const lang = locale === "en" ? "" : ` lang="${locale}"${rtl}`;
   return `<section class="archway-reviews-widget" data-archway-reviews-widget data-subject="${input.subjectKind}"${lang}${configAttr}${theme ? themeAttrs(theme) : ""}>${renderWidgetBodyHtml(input, theme)}</section>`;
@@ -1183,7 +1279,7 @@ function renderWidgetBodyHtml(
   const parts: string[] = [];
   if (theme) parts.push(themeStyleElement(theme));
   parts.push(renderStarSummaryHtml({ ...input.summary, ...localeOption }));
-  if (theme?.showHistogram) parts.push(renderRatingHistogramHtml(input.summary));
+  if (theme?.showHistogram) parts.push(renderRatingHistogramHtml(input.summary, input.locale));
   if (input.group) {
     parts.push(
       renderProductGroupBadgeHtml(
@@ -1195,10 +1291,13 @@ function renderWidgetBodyHtml(
   if (theme?.showMediaStrip && input.display?.showPhotos !== false) {
     parts.push(renderMediaStripHtml(shown));
   }
-  parts.push(renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null));
+  const emptyTopic = Boolean(input.activeTopic) && shown.length === 0;
   parts.push(
-    input.activeTopic && shown.length === 0
-      ? `<section class="archway-reviews-list"><p>No reviews mention this topic yet.</p></section>`
+    renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null, input.locale, emptyTopic),
+  );
+  parts.push(
+    emptyTopic
+      ? `<section class="archway-reviews-list"><p role="status">${esc(TOPIC_LABELS[topicLocale(input.locale)].empty)}</p></section>`
       : renderReviewList(shown, theme?.starStyle ?? null, { ...input.display, ...localeOption }),
   );
   parts.push(sections.qa);
@@ -1214,7 +1313,7 @@ function renderWidgetBodyHtml(
       `<li class="archway-disclosure-insider"><strong>${esc(s.materialConnection)}</strong>${esc(s.labelSeparator)}${esc(s.noteMaterialConnection)}</li>`,
     );
   }
-  if (shown.some((r) => r.incentiveDisclosed)) {
+  if (shown.some((r) => r.incentiveDisclosed || r.incentiveDisclosure)) {
     notes.push(
       `<li class="archway-disclosure-incentive"><strong>${esc(s.incentivizedReview)}</strong>${esc(s.labelSeparator)}${esc(s.noteIncentivized)}</li>`,
     );
@@ -1791,7 +1890,7 @@ export async function hydrateReviewsWidgets(options: {
         { top: preservedTop, qa: preservedQa, scripts: preservedJsonLd },
       );
       host.innerHTML = `${preservedGroup}${rendered}`;
-      const locale = resolveWidgetLocale(renderLocale);
+      const locale = widgetDisplayLocale(renderLocale);
       if (renderLocale !== undefined && locale !== "en") {
         host.setAttribute?.("lang", locale);
         if (widgetDirection(locale) === "rtl") host.setAttribute?.("dir", "rtl");
@@ -1971,7 +2070,7 @@ export function defineArchwayReviewsElement(
       const productId = this.getAttribute("product-id");
       if (!apiOrigin || !publicKey || !productId) return;
       const localeAttr = this.getAttribute("locale");
-      const locale = localeAttr ? resolveWidgetLocale(localeAttr) : undefined;
+      const locale = localeAttr ? widgetDisplayLocale(localeAttr) : undefined;
       if (locale !== undefined) {
         this.setAttribute("lang", locale);
         this.setAttribute("dir", widgetDirection(locale));
@@ -1986,7 +2085,7 @@ export function defineArchwayReviewsElement(
           productId,
           ...(pageSize !== undefined ? { limit: pageSize } : {}),
           ...(cursor ? { cursor } : {}),
-          ...(locale !== undefined ? { translateTo: locale } : {}),
+          ...(locale !== undefined ? { translateTo: resolveWidgetLocale(locale) } : {}),
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         });
         if (token !== this.renderToken) return;

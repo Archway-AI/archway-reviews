@@ -80,6 +80,75 @@ const BULK_INPUT = {
 } as const;
 
 describe("W0d bulkDecide", () => {
+  it("sends the recovery guard unchanged and forwards cancellation to the item read", async () => {
+    const controller = new AbortController();
+    const client = createReviewsAdminClient({
+      baseUrl: "https://api.example.test",
+      fetchImpl: async (_url, init) => {
+        expect(init?.signal).toBe(controller.signal);
+        return new Response(null, { status: 404 });
+      },
+    });
+    await expect(
+      client.getModerationItem("r1", { signal: controller.signal }),
+    ).rejects.toMatchObject({ status: 404 });
+    const guarded = {
+      ...BULK_INPUT,
+      items: [BULK_INPUT.items[0]],
+      requireNoPendingMedia: true as const,
+    };
+    const result = {
+      succeeded: [],
+      failed: [{ reviewId: "r1", code: "pending_media", message: "Review attachments." }],
+    };
+    const retry = harness(200, result);
+    expect(await retry.client.bulkDecide(guarded)).toEqual(result);
+    expect(retry.calls[0]?.body).toEqual(guarded);
+  });
+
+  it("scopes history to the chosen decision and forwards cancellation", async () => {
+    const controller = new AbortController();
+    const client = createReviewsAdminClient({
+      baseUrl: "https://api.example.test",
+      fetchImpl: async (url, init) => {
+        expect(init?.method).toBe("GET");
+        expect(init?.signal).toBe(controller.signal);
+        expect(String(url)).toBe(
+          "https://api.example.test/v1/admin/reviews/r1/timeline?decisionId=d1",
+        );
+        return new Response(
+          JSON.stringify({
+            reviewId: "r1",
+            entries: [
+              {
+                kind: "decision",
+                at: ISO,
+                decision: { ...DECISION, actor: { ...DECISION.actor, id: null } },
+              },
+            ],
+          }),
+        );
+      },
+    });
+    expect(
+      (await client.getReviewTimeline("r1", { decisionId: "d1", signal: controller.signal }))
+        .entries,
+    ).toMatchObject([{ kind: "decision", decision: { id: "d1", actor: { id: null } } }]);
+  });
+
+  it("looks up a missing decision id with the original batch id", async () => {
+    const { client, calls } = harness(200, { reviewId: "r1", entries: [] });
+    const batchId = crypto.randomUUID();
+    await client.getReviewTimeline("r1", { batchId });
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        url: `https://api.example.test/v1/admin/reviews/r1/timeline?batchId=${batchId}`,
+        body: undefined,
+      },
+    ]);
+  });
+
   it("posts the command and decodes a partial result", async () => {
     const result = {
       succeeded: [{ reviewId: "r1", decision: DECISION }],
@@ -99,6 +168,27 @@ describe("W0d bulkDecide", () => {
   });
 
   it.each([
+    ["a missing receipt", { succeeded: [], failed: [] }],
+    [
+      "the same review in both outcome lists",
+      {
+        succeeded: [{ reviewId: "r1", decision: DECISION }],
+        failed: [{ reviewId: "r1", code: "internal_error", message: "Unknown." }],
+      },
+    ],
+    ...[
+      { revisionN: 2 },
+      { action: "reject" },
+      { commandId: "other:r1" },
+      { actor: { ...DECISION.actor, kind: "rule" } },
+      { reason: "personal_info" },
+    ].map<[string, unknown]>((changes) => [
+      "a mismatched decision " + JSON.stringify(changes),
+      {
+        succeeded: [{ reviewId: "r1", decision: { ...DECISION, ...changes } }],
+        failed: [{ reviewId: "r2", code: "stale_revision", message: "Changed." }],
+      },
+    ]),
     ["a failure without a message", { succeeded: [], failed: [{ reviewId: "r2", code: "x" }] }],
     ["a decision without its record", { succeeded: [{ reviewId: "r1" }], failed: [] }],
     [

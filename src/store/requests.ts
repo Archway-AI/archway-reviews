@@ -8,6 +8,8 @@ import type { Db } from "./db.ts";
 import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
+  readonly quantity?: number | null;
+  readonly variantId?: string;
   readonly lineItemId: string;
   readonly productId: string;
   readonly title: string;
@@ -15,6 +17,7 @@ export interface OrderLineItemMeta {
 }
 
 export interface ReviewRequestOrderRow {
+  readonly rowVersion: string;
   readonly tenantId: string;
   readonly orderId: string;
   readonly customerId: string | null;
@@ -93,7 +96,10 @@ export async function lockExistingRequestOrderForUpsert(
       readonly retainedEmailHmacs: readonly string[];
       readonly recipientEmailEnc: string | null;
       readonly recipientEmailEncKeyId: string | null;
+      readonly hasMarketingConsent: boolean;
+      readonly hasSmsConsent: boolean;
       readonly revokedAt: Date | null;
+      readonly triggeredItems: readonly OrderLineItemMeta[] | null;
     }
   | undefined
 > {
@@ -110,7 +116,10 @@ export async function lockExistingRequestOrderForUpsert(
     retainedEmailHmacs: string[];
     recipientEmailEnc: string | null;
     recipientEmailEncKeyId: string | null;
+    hasMarketingConsent: boolean;
+    hasSmsConsent: boolean;
     revokedAt: Date | null;
+    triggeredItems: OrderLineItemMeta[] | null;
   }>(
     `select
        order_id as "orderId",
@@ -120,7 +129,10 @@ export async function lockExistingRequestOrderForUpsert(
        retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
-       revoked_at as "revokedAt"
+       has_marketing_consent as "hasMarketingConsent",
+       has_sms_consent as "hasSmsConsent",
+       revoked_at as "revokedAt",
+       case when delivered_at is not null or fulfilled_at is not null then items end as "triggeredItems"
      from review_request_order
      where tenant_id = $1 and order_id = $2
      for update`,
@@ -154,6 +166,8 @@ export async function upsertRequestOrder(
     readonly hasSmsConsent?: boolean;
     readonly isTestOrder: boolean;
     readonly items: readonly OrderLineItemMeta[];
+    readonly incompleteShipment?: boolean;
+    readonly fulfillmentSnapshot?: boolean;
     readonly now: Date;
     /**
      * When true (customer/email is already erasure-locked under GDPR redaction), do not overwrite
@@ -180,7 +194,7 @@ export async function upsertRequestOrder(
      */
     readonly identityUpdateMode?: OrderIdentityUpdateMode;
   },
-): Promise<void> {
+): Promise<string | null> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
   const identityMode: OrderIdentityUpdateMode =
     input.identityUpdateMode ?? (input.preserveExistingEmail ? "preserve_and_revoke" : "merge");
@@ -191,7 +205,7 @@ export async function upsertRequestOrder(
       ),
     ),
   ];
-  await db.query(
+  const { rows } = await db.query<{ rowVersion: string }>(
     `insert into review_request_order (
        tenant_id, order_id, customer_id, email_hmac, email_key_id, retained_email_hmacs,
        recipient_email_enc, recipient_email_enc_key_id, author_display_name,
@@ -319,6 +333,8 @@ export async function upsertRequestOrder(
        has_marketing_consent = case
          when $16 = 'preserve_and_revoke' then false
          when $16 = 'preserve_identity' then review_request_order.has_marketing_consent
+         -- A fulfillment snapshot may withdraw consent, never restore it.
+         when $19 then review_request_order.has_marketing_consent and excluded.has_marketing_consent
          else excluded.has_marketing_consent
        end,
        revoked_at = case
@@ -326,10 +342,17 @@ export async function upsertRequestOrder(
            then coalesce(review_request_order.revoked_at, excluded.updated_at)
          else review_request_order.revoked_at
        end,
-       is_test_order = excluded.is_test_order,
-       items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
+       is_test_order = review_request_order.is_test_order or excluded.is_test_order,
+       items = case
+         when jsonb_array_length(excluded.items) > 0 then excluded.items
+         -- A supplied list with no usable lines invalidates coverage for the whole order.
+         when $18 and jsonb_array_length(review_request_order.items) > 0
+           then jsonb_set(review_request_order.items, '{0,quantity}', 'null'::jsonb)
+         else review_request_order.items
+       end,
        updated_at = excluded.updated_at
-     where review_request_order.revoked_at is null`,
+     where review_request_order.revoked_at is null
+     returning xmin::text as "rowVersion"`,
     [
       input.tenantId,
       input.orderId,
@@ -348,8 +371,11 @@ export async function upsertRequestOrder(
       input.hasSmsConsent ?? false,
       identityMode,
       retainedHmacs,
+      input.incompleteShipment ?? false,
+      input.fulfillmentSnapshot ?? false,
     ],
   );
+  return rows[0]?.rowVersion ?? null;
 }
 
 export async function readRequestOrder(
@@ -361,6 +387,7 @@ export async function readRequestOrder(
   const lockClause = lock === "update" ? " for update" : lock === "share" ? " for share" : "";
   const { rows } = await db.query<ReviewRequestOrderRow>(
     `select
+       xmin::text as "rowVersion",
        tenant_id as "tenantId",
        order_id as "orderId",
        customer_id as "customerId",
@@ -1022,16 +1049,17 @@ export async function claimRequestSend(
   );
 }
 
-/** Releases a dedup claim when the sender refused the message, so it never counts as sent. */
+/** Refusal clears the claim and any provisional submission without changing a confirmed send. */
 export async function releaseRequestSendClaim(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
 ): Promise<void> {
-  await db.query("update request set sent_at = null where tenant_id = $1 and id = $2", [
-    tenantId,
-    requestId,
-  ]);
+  await db.query(
+    `update request set sent_at = null, submitted_at = null
+     where tenant_id = $1 and id = $2 and state in ('scheduled', 'waiting_for_trigger', 'not_requested')`,
+    [tenantId, requestId],
+  );
 }
 
 export async function findRequestByOrderStep(
@@ -1059,6 +1087,7 @@ export async function findRequestById(
   db: Pick<Db, "query">,
   tenantId: string,
   requestId: string,
+  lock?: "update",
 ): Promise<RequestRow | undefined> {
   const { rows } = await db.query<RequestRow>(
     `select
@@ -1069,7 +1098,7 @@ export async function findRequestById(
        bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
        provider_message_id as "providerMessageId"
      from request
-     where tenant_id = $1 and id = $2`,
+     where tenant_id = $1 and id = $2${lock === "update" ? " for update" : ""}`,
     [tenantId, requestId],
   );
   return rows[0];
@@ -1202,6 +1231,41 @@ export async function markRequestEngagementByMessageId(
   return (rowCount ?? 0) > 0;
 }
 
+/**
+ * Message IDs have a non-unique tenant index. Refuse ambiguity before filtering
+ * on the recipient or prior bounces. Only SES has a unique transport label.
+ * A legacy Resend receipt cannot distinguish direct sends from other adapters.
+ */
+export async function markRequestBounceByMessageId(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  provider: "resend" | "ses_tenant",
+  providerMessageId: string,
+  recipientHash: string,
+  at: Date,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `with matches as (
+       select id from request where tenant_id=$1 and provider_message_id=$2 limit 2
+     )
+     update request r set bounced_at=$5
+     from matches m, mail_send_idempotency s
+     where (select count(*) from matches)=1 and r.id=m.id
+       and r.tenant_id=$1 and r.provider_message_id=$2 and r.bounced_at is null
+       and r.sent_at is not null and r.email_hmac is not null
+       and s.tenant_id=r.tenant_id
+       and s.scoped_key=r.tenant_id::text || ':reviews:' || r.id::text || ':' || r.step::text
+       and s.record @> '{"state":"completed","result":{"ok":true,"status":"sent"}}'
+       and s.record->>'workspaceId'=r.tenant_id::text
+       and s.record->>'recipientEmailHmac'=$4
+       and s.record->>'provider'=$3 and s.record#>>'{result,provider}'=$3
+       and s.record#>>'{result,providerMessageId}'=$2
+       and ($3='ses_tenant' or s.record#>>'{result,invitationAdapter}'=$3)`,
+    [tenantId, providerMessageId, provider, recipientHash, at],
+  );
+  return rowCount === 1;
+}
+
 export async function listRequestsForOrder(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -1239,6 +1303,23 @@ export async function hasRecentSentRequest(
        and sent_at >= $3
      limit 1`,
     [tenantId, emailHmac, since, excludeOrderId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** A signed-link review can cover any product on this order, including one beyond the invitation cap. */
+export async function hasOrderReviewForInvitation(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  productIds: readonly string[],
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+       and product_id is not null
+       and (verification_method='signed_link' or product_id = any($3::text[]))
+     limit 1`,
+    [tenantId, orderId, productIds],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -1396,9 +1477,11 @@ export async function findReviewByOrderAndProduct(
   tenantId: string,
   orderId: string,
   productId: string,
-): Promise<{ readonly id: string; readonly state: string } | undefined> {
-  const { rows } = await db.query<{ id: string; state: string }>(
-    `select id, state from review
+): Promise<
+  { readonly id: string; readonly state: string; readonly variantId: string | null } | undefined
+> {
+  const { rows } = await db.query<{ id: string; state: string; variantId: string | null }>(
+    `select id, state, variant_id as "variantId" from review
      where tenant_id = $1 and order_id = $2 and product_id = $3 and state <> 'erased'
      order by created_at asc
      limit 1`,
@@ -1407,22 +1490,34 @@ export async function findReviewByOrderAndProduct(
   return rows[0];
 }
 
+interface OrderProductReview {
+  readonly id: string;
+  readonly state: string;
+  readonly variantId: string | null;
+  readonly offerRef: string | null;
+  readonly awardBlocked: boolean;
+}
+
 export async function findReviewsByOrderAndProducts(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
   productIds: readonly string[],
-): Promise<ReadonlyMap<string, { readonly id: string; readonly state: string }>> {
+): Promise<ReadonlyMap<string, OrderProductReview>> {
   if (productIds.length === 0) return new Map();
   const uniqueIds = [...new Set(productIds)];
-  const { rows } = await db.query<{ productId: string; id: string; state: string }>(
-    `select distinct on (product_id) product_id as "productId", id, state
-     from review
+  const { rows } = await db.query<OrderProductReview & { productId: string }>(
+    `select distinct on (product_id) product_id as "productId", id, state, variant_id as "variantId",
+       incentive ->> 'offerRef' as "offerRef",
+       (incentive ? 'awardBlocked' or exists (
+          select 1 from incentive_issuance i where i.tenant_id=r.tenant_id and i.review_id=r.id
+       )) as "awardBlocked"
+     from review r
      where tenant_id = $1 and order_id = $2 and product_id = any($3::text[]) and state <> 'erased'
      order by product_id, created_at asc`,
     [tenantId, orderId, uniqueIds],
   );
-  return new Map(rows.map((row) => [row.productId, { id: row.id, state: row.state }]));
+  return new Map(rows.map(({ productId, ...review }) => [productId, review]));
 }
 
 export async function countMediaForReview(
@@ -1450,6 +1545,7 @@ export async function insertSanitizedMedia(
     readonly reviewId: string;
     readonly kind?: "image" | "video";
     readonly status?: "pending" | "published";
+    readonly requiresMediaApproval?: boolean;
     readonly storageKey: string;
     readonly mimeType: string;
     readonly byteLength: number;
@@ -1461,8 +1557,8 @@ export async function insertSanitizedMedia(
 ): Promise<{ readonly mediaId: string; readonly storageKey: string }> {
   const kind = input.kind ?? "image";
   const media = await db.query<{ id: string }>(
-    `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
-     values ($1, $2, $3, $4, $7, $5, $6)
+    `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height, requires_media_approval)
+     values ($1, $2, $3, $4, $7, $5, $6, $8)
      returning id`,
     [
       input.tenantId,
@@ -1471,7 +1567,8 @@ export async function insertSanitizedMedia(
       input.storageKey,
       input.width,
       input.height,
-      input.status ?? "pending",
+      input.requiresMediaApproval ? "pending" : (input.status ?? "pending"),
+      input.requiresMediaApproval ?? false,
     ],
   );
   const mediaId = media.rows[0]!.id;

@@ -84,6 +84,7 @@ export interface PilotSmokeReport {
   readonly lift: {
     readonly experimentId: string;
     readonly controlVariantKey: string | null;
+    readonly currencyCode: "USD";
     readonly variants: readonly {
       readonly variantKey: string;
       readonly sessions: number;
@@ -420,6 +421,7 @@ export async function runMagicStoryPilotSmoke(
   }
   await cro.refreshDailyRollups(tenantId);
   const lift = await cro.experimentLiftReport(tenantId, EXPERIMENT_ID);
+  if (lift.currencyCode !== "USD") throw new Error("Pilot orders must reconcile in USD");
   const sessions = lift.variants.reduce((sum, v) => sum + v.sessions, 0);
   check(
     sessions === CART_COUNT,
@@ -516,17 +518,22 @@ export async function runMagicStoryPilotSmoke(
     lift: {
       experimentId: lift.experimentId,
       controlVariantKey: lift.controlVariantKey,
-      variants: lift.variants.map((v) => ({
-        variantKey: v.variantKey,
-        sessions: v.sessions,
-        orders: v.orders,
-        completionRate: v.completionRate,
-        revenuePerSessionCents: v.revenuePerSessionCents,
-        aovCents: v.aovCents,
-        completionZScore: v.liftVsControl?.completionZScore ?? null,
-        completionPValue: v.liftVsControl?.completionPValue ?? null,
-        bayesianProbToBeatControl: v.liftVsControl?.bayesianProbToBeatControl ?? null,
-      })),
+      currencyCode: lift.currencyCode,
+      variants: lift.variants.map((v) => {
+        if (v.revenuePerSessionCents === null || v.aovCents === null)
+          throw new Error("Missing pilot revenue");
+        return {
+          variantKey: v.variantKey,
+          sessions: v.sessions,
+          orders: v.orders,
+          completionRate: v.completionRate,
+          revenuePerSessionCents: v.revenuePerSessionCents,
+          aovCents: v.aovCents,
+          completionZScore: v.liftVsControl?.completionZScore ?? null,
+          completionPValue: v.liftVsControl?.completionPValue ?? null,
+          bayesianProbToBeatControl: v.liftVsControl?.bayesianProbToBeatControl ?? null,
+        };
+      }),
     },
     feeds: {
       google_v2_4: {

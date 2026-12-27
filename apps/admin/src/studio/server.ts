@@ -1,3 +1,4 @@
+import { readCapped } from "../read-capped.ts";
 import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -88,7 +89,13 @@ const SAFE_MEDIA_TYPES = new Set([
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_BODY_BYTES = 12 * 1024 * 1024;
 /** These carry a file, or a large part of one. */
-const IMPORT_PATHS = new Set(["/v1/admin/imports", "/v1/admin/imports/pictures"]);
+const IMPORT_PATHS = new Set([
+  "/v1/admin/qa/imports/yotpo/preview",
+  "/v1/admin/qa/imports/yotpo/apply",
+  "/v1/admin/imports/preview",
+  "/v1/admin/imports",
+  "/v1/admin/imports/pictures",
+]);
 const FORWARDED_REQUEST_HEADERS = [
   "authorization",
   "content-type",
@@ -572,43 +579,6 @@ function createByteCappedStream(
   );
 }
 
-async function readCapped(
-  body: ReadableStream<Uint8Array> | null,
-  max: number,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (!body) return new Uint8Array();
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > max) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.message === "payload_too_large" || error.message === "upstream_response_too_large")
-    ) {
-      return null;
-    }
-    throw error;
-  }
-  const out = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
 async function proxy(
   request: Request,
   upstreamPath: string,
@@ -673,7 +643,7 @@ async function proxy(
         : MAX_UPSTREAM_RESPONSE_BYTES;
   const declaredLen = upstream.headers.get("content-length");
   if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > limit)) {
-    await upstream.body?.cancel().catch(() => undefined);
+    void upstream.body?.cancel().catch(() => undefined);
     return json(502, { error: "upstream_response_too_large" });
   }
   if (mediaPreview) {
@@ -697,7 +667,7 @@ async function proxy(
   }
   const contentType = upstream.headers.get("content-type") ?? "application/json";
   if (contentType.toLowerCase().startsWith("text/html")) {
-    await upstream.body?.cancel().catch(() => undefined);
+    void upstream.body?.cancel().catch(() => undefined);
     return json(502, { error: "upstream_unexpected_content_type" });
   }
   const bytes = await readCapped(upstream.body, limit).catch(() => null);

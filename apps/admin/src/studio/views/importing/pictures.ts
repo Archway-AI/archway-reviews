@@ -12,6 +12,8 @@ const GIVE_UP_AFTER_REFUSED = 20;
 
 export interface PicturesResult {
   readonly added: number;
+  readonly unverifiedRows?: number;
+  readonly withheldRows?: number;
   readonly refused: number;
   readonly failed: number;
   /** `unsupported` when the server is older than this page. */
@@ -28,7 +30,7 @@ export async function copyPictures(
   onProgress: (rowsDone: number, added: number) => void,
   signal: AbortSignal,
 ): Promise<PicturesResult> {
-  let sum = { added: 0, refused: 0, failed: 0 };
+  let sum: Omit<PicturesResult, "ended"> = { added: 0, refused: 0, failed: 0 };
   let done = 0;
   for (const part of splitCsv(text, PICTURE_PART_ROWS, PICTURE_PART_BYTES)) {
     for (let from: number | null = 0, tries = 1; from !== null;) {
@@ -45,7 +47,11 @@ export async function copyPictures(
         continue;
       }
       signal.throwIfAborted();
+      const unverifiedRows = (sum.unverifiedRows ?? 0) + (report.unverifiedRows ?? 0);
+      const withheldRows = (sum.withheldRows ?? 0) + (report.withheldRows ?? 0);
       sum = {
+        ...(withheldRows ? { withheldRows } : {}),
+        ...(unverifiedRows ? { unverifiedRows } : {}),
         added: sum.added + report.added,
         refused: sum.refused + report.refused,
         failed: sum.failed + report.failed,

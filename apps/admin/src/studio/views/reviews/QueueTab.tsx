@@ -1,4 +1,14 @@
-import { Badge, Button, Checkbox, EmptyState } from "@archwayai/ui";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  EmptyState,
+} from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
@@ -14,24 +24,47 @@ import {
   type ReviewsAdminClient,
   ReviewsAdminApiError,
 } from "../../../client.ts";
-import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import {
+  type TenantBinding,
+  useAction,
+  useReadAction,
+  useResource,
+  useStudio,
+  useTenant,
+} from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
-import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import {
   BulkBar,
+  type BulkIntent,
   type BulkOutcome,
+  type BulkTarget,
+  submitBulk,
+  unconfirmed,
   BulkOutcomeNotice,
   BulkRejectDialog,
   MAX_BULK_SELECTION,
   reviewLabel,
 } from "./BulkModeration.tsx";
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
-import { FLAG_CHECK_LABELS } from "./evidence.ts";
+import { FLAG_CHECK_LABELS, REASON_LABELS } from "./evidence.ts";
 
-export const moderationQueueKey = (): string => "getModerationQueue:{}";
-export const moderationAlertsKey = (activeOnly: boolean): string =>
-  `getModerationAlerts:${JSON.stringify({ activeOnly })}`;
+// Omit tenantId only for sample preloads. A live session without a verified binding reads no rows.
+const moderationScope = (tenant: TenantBinding) =>
+  tenant.state === "verified" ? tenant.tenantId : tenant.state === "sample" ? undefined : null;
+
+export const moderationQueueKey = (tenantId?: string | null): string =>
+  `getModerationQueue:${JSON.stringify({ tenantId })}`;
+export const moderationAlertsKey = (activeOnly: boolean, tenantId?: string | null): string =>
+  `getModerationAlerts:${JSON.stringify({ activeOnly, tenantId })}`;
+
+export function useModerationAlerts(activeOnly: boolean) {
+  const tenantId = moderationScope(useTenant());
+  const { client } = useStudio();
+  return useResource(moderationAlertsKey(activeOnly, tenantId), async () =>
+    tenantId === null ? [] : client.getModerationAlerts({ activeOnly }),
+  );
+}
 
 const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
   not_run: "Checking",
@@ -78,6 +111,8 @@ export function BlindQueueList(props: {
   readonly highlightId?: string | null;
   readonly busyIds?: ReadonlySet<string>;
   readonly previews?: Readonly<Record<string, MediaPreview>>;
+  readonly onEscalate?:
+    ((item: ModerationItem, version: number, escalated: boolean) => void) | undefined;
   readonly onPublish?: ((item: ModerationItem) => void) | undefined;
   readonly onReject?: ((item: ModerationItem) => void) | undefined;
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
@@ -127,15 +162,16 @@ export function BlindQueueList(props: {
                 ) : null}
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
-              <div className="flex flex-wrap gap-1.5">
-                {review.heldBackAs ? (
-                  <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
-                ) : null}
-                <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
-                  {SCREENING_LABELS[pending.screening]}
-                </Badge>
-              </div>
+              <ScreeningStatus review={review} />
             </div>
+            {item.escalation?.escalated ? (
+              <p className="text-sm text-ds-muted">
+                <Badge tone="warn">Escalated</Badge>{" "}
+                {review.heldBackAs
+                  ? "This review stays on hold."
+                  : "The moderation deadline stays the same."}
+              </p>
+            ) : null}
             {review.heldBackAs ? (
               <p className="text-sm text-ds-muted">
                 {published
@@ -168,15 +204,7 @@ export function BlindQueueList(props: {
               <ReviewText title={pending.title} body={pending.body} />
             )}
 
-            {pending.flags.length > 0 ? (
-              <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
-                {pending.flags.map((flag) => (
-                  <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
-                    {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
-                  </Badge>
-                ))}
-              </div>
-            ) : null}
+            <ScreeningFlags pending={pending} />
 
             {(review.media ?? []).length > 0 ? (
               <div className="flex min-w-0 flex-wrap items-start gap-2">
@@ -275,6 +303,19 @@ export function BlindQueueList(props: {
                 >
                   Reject…
                 </Button>
+                {item.escalation && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!props.onEscalate || props.busyIds?.has(reviewKey) === true}
+                    onClick={() => {
+                      const team = item.escalation;
+                      if (team) props.onEscalate?.(item, team.version, !team.escalated);
+                    }}
+                  >
+                    {item.escalation.escalated ? "Clear escalation" : "Escalate"}
+                  </Button>
+                )}
               </div>
             )}
           </li>
@@ -282,6 +323,30 @@ export function BlindQueueList(props: {
       })}
     </ul>
   );
+}
+
+function ScreeningStatus({ review }: { review: ModerationItem["review"] }) {
+  const { pending } = review;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {review.heldBackAs ? <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge> : null}
+      <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+        {SCREENING_LABELS[pending.screening]}
+      </Badge>
+    </div>
+  );
+}
+
+function ScreeningFlags({ pending }: { pending: ModerationItem["review"]["pending"] }) {
+  return pending.flags.length > 0 ? (
+    <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
+      {pending.flags.map((flag) => (
+        <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
+          {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
+        </Badge>
+      ))}
+    </div>
+  ) : null;
 }
 
 function ReviewText(props: {
@@ -429,12 +494,125 @@ export function isReviewGone(error: unknown): boolean {
 export async function loadPinned(
   client: Pick<ReviewsAdminClient, "getModerationItem">,
   reviewId: string,
+  signal?: AbortSignal,
 ): Promise<ModerationItem | "gone" | "error"> {
   try {
-    return await client.getModerationItem(reviewId);
+    return signal
+      ? await client.getModerationItem(reviewId, { signal })
+      : await client.getModerationItem(reviewId);
   } catch (error) {
     return isReviewGone(error) ? "gone" : "error";
   }
+}
+
+type ReviewCheck = {
+  target: BulkTarget;
+  trigger: HTMLButtonElement;
+  fetchId: number;
+};
+
+function CheckBulkReview({
+  check: { target, trigger },
+  onAttachments,
+  intent,
+  onCancel,
+  onRetry,
+}: {
+  check: ReviewCheck;
+  onAttachments: (reviewId: string) => void;
+  intent: BulkIntent;
+  onCancel: () => void;
+  onRetry: () => void;
+}) {
+  const { client } = useStudio();
+  const [read, setRead] = useState<Awaited<ReturnType<typeof loadPinned>>>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadPinned(client, target.reviewId, controller.signal).then((item) => {
+      if (!controller.signal.aborted) setRead(item);
+    });
+    return () => controller.abort();
+  }, [client, target.reviewId]);
+  const current =
+    read &&
+    typeof read !== "string" &&
+    sameId(read.review.id, target.reviewId) &&
+    read.review.pending.n === target.expectedRevision &&
+    !awaitsOnlyMedia(read)
+      ? read
+      : null;
+  const needsMediaReview =
+    intent.action === "publish" &&
+    current?.review.media?.some((media) => media.status === "pending");
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (trigger.disabled) trigger.closest<HTMLElement>("[data-bulk-outcome]")?.focus();
+          else trigger.focus();
+        }}
+        className="max-h-[90dvh] w-[calc(100%-1.5rem)] space-y-4 overflow-y-auto [overflow-wrap:anywhere]"
+      >
+        <DialogHeader>
+          <DialogTitle className="pr-7">Check unconfirmed decision</DialogTitle>
+          <DialogDescription>
+            {target.label} · {target.reviewId}
+          </DialogDescription>
+        </DialogHeader>
+        {!read ? (
+          <p role="status">Checking the queue…</p>
+        ) : read === "error" ? (
+          <p role="alert">We couldn’t check this review. Close this window and try again.</p>
+        ) : !current ? (
+          <p role="status">
+            You cannot retry this decision. Check the current revision in All reviews.
+          </p>
+        ) : needsMediaReview ? (
+          <p role="status">
+            This review has pending attachments. Check them in the queue before publishing.
+          </p>
+        ) : (
+          <>
+            <ScreeningStatus review={current.review} />
+            <ReviewText
+              title={current.review.pending.title}
+              body={current.review.pending.body}
+              label={current.published ? "Pending edit" : "Pending review"}
+            />
+            <ScreeningFlags pending={current.review.pending} />
+            <p className="text-sm text-ds-muted">
+              {intent.action === "publish"
+                ? "This review will appear on your store."
+                : `Reject for ${REASON_LABELS[intent.reason]}.`}{" "}
+              The retry applies only to this review.
+            </p>
+          </>
+        )}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" onClick={onCancel}>
+            {current ? "Cancel" : "Close"}
+          </Button>
+          {needsMediaReview ? (
+            <Button variant="secondary" onClick={() => onAttachments(target.reviewId)}>
+              Review attachments in queue
+            </Button>
+          ) : current ? (
+            <Button variant={intent.action === "publish" ? "primary" : "danger"} onClick={onRetry}>
+              {intent.action === "publish"
+                ? "Retry publishing this review"
+                : "Retry rejecting this review"}
+            </Button>
+          ) : null}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
 }
 
 export type InspectOutcome = "in_queue" | "pending" | "decided" | "error";
@@ -614,12 +792,21 @@ function QueueAlertsCard(props: {
 const QUEUE_LIMIT = 200;
 
 export function QueueTab() {
+  const tenant = useTenant();
+  const { setup } = useStudio();
+  const tenantId = moderationScope(tenant);
+  // Preserve a receipt through same-store setup revalidation without reading under the old binding.
+  const owner = tenantId === null && setup.status === "ready" ? setup.data.tenantId : tenantId;
+  return <StoreQueue key={owner === undefined ? "sample" : `live:${owner}`} tenantId={tenantId} />;
+}
+
+function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
   const { client, notify, setTab, revision, setup } = useStudio();
-  const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
-  const [activeOnly, setActiveOnly] = useState(true);
-  const alerts = useResource(moderationAlertsKey(activeOnly), () =>
-    client.getModerationAlerts({ activeOnly }),
+  const queue = useResource(moderationQueueKey(tenantId), async () =>
+    tenantId === null ? [] : client.getModerationQueue(),
   );
+  const [activeOnly, setActiveOnly] = useState(true);
+  const alerts = useModerationAlerts(activeOnly);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [pinnedReviewId, setPinnedReviewId] = useState<string | null>(null);
   const [fetchedPin, setFetchedPin] = useState<ModerationItem | null>(null);
@@ -635,7 +822,7 @@ export function QueueTab() {
   const conflictRef = useRef(conflict);
   conflictRef.current = conflict;
   useEffect(() => {
-    if (pinnedReviewId === null) {
+    if (pinnedReviewId === null || tenantId === null) {
       setFetchedPin(null);
       setPinError(false);
       return;
@@ -655,7 +842,7 @@ export function QueueTab() {
     return () => {
       live = false;
     };
-  }, [client, pinnedReviewId, revision, pinReload]);
+  }, [client, pinnedReviewId, revision, pinReload, tenantId]);
   const unpinAfter =
     (item: ModerationItem) =>
     <R,>(result: R): R => {
@@ -739,6 +926,22 @@ export function QueueTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queue.status === "ready" ? queue.data : null, pinned]);
 
+  const escalation = useAction(
+    (item: ModerationItem, version: number, escalated: boolean) =>
+      deciding({ reviewId: item.review.id, evidenceSession: null }, () =>
+        client
+          .setPendingEscalation(item.review.id, {
+            revision: item.review.pending.n,
+            version,
+            escalated,
+          })
+          .catch(revalidateAfterConflict(item.review.id, null)),
+      ),
+    {
+      success: (result) =>
+        result.escalated ? "Escalated for the review team" : "Escalation cleared",
+    },
+  );
   const publish = useAction(
     (item: ModerationItem) =>
       deciding({ reviewId: item.review.id, evidenceSession: null }, () =>
@@ -797,7 +1000,7 @@ export function QueueTab() {
     },
   );
 
-  const queueData = queue.status === "ready" ? queue.data : null;
+  const queueData = tenantId !== null && queue.status === "ready" ? queue.data : null;
   useEffect(() => {
     if (highlightId === null) return;
     document
@@ -840,83 +1043,114 @@ export function QueueTab() {
     });
   };
 
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [selection, setSelection] = useState<ReadonlyMap<string, number>>(new Map());
   const [capped, setCapped] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
-  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
-  const [bulkIds, setBulkIds] = useState<ReadonlySet<string>>(new Set());
+  const [bulkOutcome, setBulkOutcome] = useState<(BulkOutcome & { receivedAfter: number }) | null>(
+    null,
+  );
+  useEffect(() => {
+    // A replay can report an earlier rejection even after another moderator has undone it.
+    // Never infer that from the pre-submit queue, a stale pin or an unsuccessful refresh.
+    if (
+      !bulkOutcome ||
+      bulkOutcome.intent.action !== "reject" ||
+      !queueData ||
+      queue.refreshing ||
+      queue.stale ||
+      queue.settledFetchId <= bulkOutcome.receivedAfter
+    )
+      return;
+    const pending = new Map(
+      queueData.map(({ review }) => [canonicalId(review.id), review.pending.n]),
+    );
+    const succeeded = bulkOutcome.succeeded.map((row) =>
+      row.canUndo &&
+      !row.returned &&
+      pending.get(canonicalId(row.reviewId)) === row.expectedRevision
+        ? { ...row, returned: "queued" as const }
+        : row,
+    );
+    if (succeeded.some((row, index) => row !== bulkOutcome.succeeded[index])) {
+      setBulkOutcome({ ...bulkOutcome, succeeded });
+    }
+  }, [bulkOutcome, queueData, queue.refreshing, queue.stale, queue.settledFetchId]);
   const shown = queueData === null ? [] : withPinned(queueData, pinned);
-  // Only rows with text to decide can join a bulk decision.
   const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
-  // Rows that left the queue drop out of the selection; each keeps the revision its row shows.
-  const selectedItems = decidable.filter((item) => selected.has(canonicalId(item.review.id)));
-  const selectedIds = selectedItems.map((item) => canonicalId(item.review.id));
+  const selectedItems = decidable.filter(
+    ({ review }) => selection.get(canonicalId(review.id)) === review.pending.n,
+  );
+  const selected = new Set(selectedItems.map(({ review }) => canonicalId(review.id)));
+  useEffect(() => {
+    if (queueData === null || selected.size === selection.size) return;
+    setSelection(new Map([...selection].filter(([id]) => selected.has(id))));
+    setCapped(false);
+    setBulkRejectOpen(false);
+  }, [queueData, selected, selection]);
+  const select = (items: readonly ModerationItem[]) => {
+    setSelection(
+      new Map(
+        items
+          .slice(0, MAX_BULK_SELECTION)
+          .map(({ review }) => [canonicalId(review.id), review.pending.n]),
+      ),
+    );
+    setCapped(items.length > MAX_BULK_SELECTION);
+  };
   const toggleSelected = (item: ModerationItem) => {
     const id = canonicalId(item.review.id);
-    if (selected.has(id)) {
-      setSelected(new Set(selectedIds.filter((other) => other !== id)));
-      setCapped(false);
-    } else if (selectedIds.length >= MAX_BULK_SELECTION) {
-      setCapped(true);
-    } else {
-      setSelected(new Set([...selectedIds, id]));
-    }
+    select(
+      selected.has(id)
+        ? selectedItems.filter((other) => !sameId(other.review.id, id))
+        : [...selectedItems, item],
+    );
   };
-  const selectAll = (all: boolean) => {
-    const ids = all
-      ? decidable.slice(0, MAX_BULK_SELECTION).map((i) => canonicalId(i.review.id))
-      : [];
-    setSelected(new Set(ids));
-    setCapped(all && decidable.length > MAX_BULK_SELECTION);
+  const selectAll = (all: boolean) => select(all ? decidable : []);
+  const retry =
+    bulkOutcome?.failed.filter(
+      (row) =>
+        unconfirmed(row.code) &&
+        selected.has(canonicalId(row.reviewId)) &&
+        selection.get(canonicalId(row.reviewId)) === row.expectedRevision,
+    ) ?? [];
+  const shownIds = new Set(shown.map((item) => canonicalId(item.review.id)));
+  const offPage = new Set(
+    bulkOutcome?.failed
+      .filter((row) => unconfirmed(row.code) && !shownIds.has(canonicalId(row.reviewId)))
+      .map((row) => row.reviewId),
+  );
+  const [checking, setChecking] = useState<ReviewCheck | null>(null);
+  const openAttachments = (reviewId: string) => {
+    setChecking(null);
+    setPinnedReviewId(canonicalId(reviewId));
+    setHighlightId(canonicalId(reviewId));
   };
   const bulk = useAction(
-    async (
-      input:
-        | { readonly action: "publish" }
-        | { readonly action: "reject"; readonly reason: RejectionReason },
-    ) => {
-      const items = selectedItems;
-      setBulkIds(new Set(selectedIds));
-      try {
-        const result = await client.bulkDecide({
-          ...input,
-          commandId: crypto.randomUUID(),
-          items: items.map((item) => ({
+    (intent: BulkIntent, previous?: BulkOutcome, single?: BulkTarget) => {
+      if (previous && single) return submitBulk(client, intent, [single], previous, "off_page");
+      const targets = previous
+        ? retry
+        : selectedItems.map((item) => ({
             reviewId: item.review.id,
             expectedRevision: item.review.pending.n,
-          })),
-        });
-        return { action: input.action, items, result };
-      } finally {
-        setBulkIds(new Set());
-      }
+            label: reviewLabel(item),
+          }));
+      return submitBulk(client, intent, targets, previous);
     },
     {
-      onSuccess: ({ action, items, result }) => {
-        const labels = new Map(items.map((item) => [canonicalId(item.review.id), item]));
-        setBulkOutcome({
-          action,
-          succeeded: result.succeeded.length,
-          failed: result.failed.map((failure) => {
-            const item = labels.get(canonicalId(failure.reviewId));
-            return {
-              reviewId: failure.reviewId,
-              label: item ? reviewLabel(item) : "A review",
-              message: failure.message,
-            };
-          }),
-        });
-        setSelected(new Set(result.failed.map((failure) => canonicalId(failure.reviewId))));
+      onSuccess: ({ outcome, decided }) => {
+        setBulkOutcome({ ...outcome, receivedAfter: queue.currentFetchId() });
+        setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
         setBulkRejectOpen(false);
         setPinnedReviewId((current) =>
-          current !== null && result.succeeded.some(({ reviewId }) => sameId(reviewId, current))
-            ? null
-            : current,
+          current && decided.has(canonicalId(current)) ? null : current,
         );
       },
     },
   );
+  const bulkBlocked =
+    bulk.blocked || queue.refreshing || queue.stale || pinError || pendingDecisions.size > 0;
 
   const loadedCount = queueData === null ? 0 : queueData.length;
   const cut = loadedCount >= QUEUE_LIMIT;
@@ -927,12 +1161,13 @@ export function QueueTab() {
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set([
     ...pending.map((decision) => canonicalId(decision.reviewId)),
-    ...bulkIds,
+    ...(bulk.pending ? decidable.map((item) => canonicalId(item.review.id)) : []),
   ]);
   const rejectPending =
     rejecting !== null &&
     pending.some((decision) => decision.evidenceSession === rejecting.session);
 
+  if (tenantId === null) return <p role="status">Waiting for store verification.</p>;
   return (
     <>
       <SectionCard
@@ -969,7 +1204,59 @@ export function QueueTab() {
           </div>
         ) : null}
         {bulkOutcome ? (
-          <BulkOutcomeNotice outcome={bulkOutcome} onDismiss={() => setBulkOutcome(null)} />
+          <BulkOutcomeNotice
+            key={bulkOutcome.commandId}
+            outcome={bulkOutcome}
+            retry={retry}
+            offPage={offPage}
+            onCheck={(target, trigger) => setChecking({ target, trigger, fetchId: queue.fetchId })}
+            onAttachments={openAttachments}
+            disabled={bulkBlocked || bulk.pending}
+            onRetry={() => void bulk.run(bulkOutcome.intent, bulkOutcome)}
+            onConfirm={(receipt) => {
+              setBulkOutcome({
+                ...bulkOutcome,
+                succeeded: [...bulkOutcome.succeeded, receipt],
+                failed: bulkOutcome.failed.filter((row) => !sameId(row.reviewId, receipt.reviewId)),
+              });
+              const id = canonicalId(receipt.reviewId);
+              if (selection.get(id) === receipt.expectedRevision) {
+                const remaining = new Map(selection);
+                remaining.delete(id);
+                setSelection(remaining);
+                setCapped(false);
+              }
+            }}
+            onUndo={(decisionId) =>
+              setBulkOutcome(
+                (current) =>
+                  current && {
+                    ...current,
+                    succeeded: current.succeeded.map((row) =>
+                      row.decisionId === decisionId ? { ...row, returned: "undone" } : row,
+                    ),
+                  },
+              )
+            }
+            onDismiss={() => setBulkOutcome(null)}
+          />
+        ) : null}
+        {checking &&
+        checking.fetchId === queue.fetchId &&
+        bulkOutcome?.failed.some((row) => row === checking.target) &&
+        offPage.has(checking.target.reviewId) &&
+        !bulkBlocked &&
+        !bulk.pending ? (
+          <CheckBulkReview
+            intent={bulkOutcome.intent}
+            check={checking}
+            onAttachments={openAttachments}
+            onCancel={() => setChecking(null)}
+            onRetry={() => {
+              setChecking(null);
+              void bulk.run(bulkOutcome.intent, bulkOutcome, checking.target);
+            }}
+          />
         ) : null}
         <ResourceView resource={queue} label="the review queue">
           {() => (
@@ -980,7 +1267,7 @@ export function QueueTab() {
                   onPage={decidable.length}
                   capped={capped}
                   pending={bulk.pending}
-                  disabled={bulk.blocked}
+                  disabled={bulkBlocked || retry.length > 0}
                   onSelectAll={selectAll}
                   onPublish={() => void bulk.run({ action: "publish" })}
                   onReject={() => setBulkRejectOpen(true)}
@@ -995,6 +1282,11 @@ export function QueueTab() {
                 onToggleSelected={toggleSelected}
                 onViewAll={() => setTab("published")}
                 previews={previews}
+                onEscalate={
+                  escalation.disabled
+                    ? undefined
+                    : (item, version, escalated) => void escalation.run(item, version, escalated)
+                }
                 onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
                 onReject={reject.blocked ? undefined : openRejecting}
                 onPreviewMedia={(reviewId, media) => {
@@ -1052,14 +1344,15 @@ export function QueueTab() {
         }}
       />
 
-      <BulkRejectDialog
-        open={bulkRejectOpen && selectedItems.length > 0}
-        onOpenChange={setBulkRejectOpen}
-        items={selectedItems}
-        pending={bulk.pending}
-        disabled={bulk.blocked}
-        onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
-      />
+      {bulkRejectOpen && selectedItems.length > 0 ? (
+        <BulkRejectDialog
+          onOpenChange={setBulkRejectOpen}
+          items={selectedItems}
+          pending={bulk.pending}
+          disabled={bulkBlocked || retry.length > 0}
+          onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
+        />
+      ) : null}
     </>
   );
 }

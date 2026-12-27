@@ -4,15 +4,69 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CanonicalReviewRecord } from "../../src/domain/canonical-migration.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { bulkDecide, type BulkDecideResult } from "../../src/service/bulk-moderation.ts";
 import { createCanonicalImportService } from "../../src/service/canonical-import.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { insertSanitizedMedia } from "../../src/store/requests.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const LEAKS = "The lid leaks when it boils.";
 const RATTLES = "The lid leaks and rattles.";
+
+// Hold the row until PostgreSQL confirms both real operations are waiting in order.
+async function raceOnReview(
+  w: World,
+  id: string,
+  first: () => Promise<void>,
+  second: () => Promise<void>,
+) {
+  const lock = await w.pool.connect();
+  const pending: Promise<void>[] = [];
+  const failures: unknown[] = [];
+  const enqueue = async (run: () => Promise<void>, blocker: number) => {
+    let completed = false;
+    pending.push(
+      run()
+        .catch((error: unknown) => {
+          failures.push(error);
+        })
+        .finally(() => {
+          completed = true;
+        }),
+    );
+    return vi.waitUntil(
+      async () => {
+        if (completed)
+          throw failures[0] ?? new Error("Operation finished before the review lock was released");
+        const { rows } = await w.pool.query<{ pid: number }>(
+          `select pid from pg_stat_activity
+           where datname=current_database() and $1=any(pg_blocking_pids(pid))`,
+          [blocker],
+        );
+        return rows[0]?.pid;
+      },
+      { timeout: 3000, interval: 10 },
+    );
+  };
+  try {
+    await lock.query("begin");
+    const { rows } = await lock.query<{ pid: number }>(
+      "select pg_backend_pid() as pid from review where id=$1 for update",
+      [id],
+    );
+    const waiting = await enqueue(first, rows[0]!.pid);
+    await enqueue(second, waiting);
+  } finally {
+    lock.release(true);
+    await Promise.all(pending);
+  }
+  if (failures.length) throw failures[0];
+}
 
 describe("a review that the old app held back", () => {
   let w: World;
@@ -161,6 +215,24 @@ describe("a review that the old app held back", () => {
       waiting: [{ body: LEAKS, heldBackAs, published: null }],
     });
   });
+
+  it.each([1, 5])(
+    "keeps a pending %i-star Yotpo review offline if Published is false",
+    async (rating) => {
+      const { id } = await w.tenant();
+      const csv = [
+        "Review ID,Product ID,Review Score,Review Content,Review Status,Published",
+        `m1,101,${rating},${LEAKS},pending,false`,
+      ].join("\n");
+      await importer().importYotpoCsv(id, csv);
+      expect(await sweepAfterTwentyDays(id)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(id)).toMatchObject({
+        state: "pending",
+        live: null,
+        waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+      });
+    },
+  );
 
   it("goes back to waiting for a person when a rejection here is undone", async () => {
     const { id: tenantId } = await w.tenant();
@@ -348,7 +420,7 @@ describe("a review that the old app held back", () => {
        from store_rating_summary where tenant_id = $1`,
       [tenantId],
     );
-    expect(rows).toEqual([{ count: 1, verified: 1 }]);
+    expect(rows).toEqual([{ count: 1, verified: 0 }]);
   });
 
   it("imports the old app's spam mark beside a published review whose photo waits", async () => {
@@ -457,6 +529,237 @@ describe("a review that the old app held back", () => {
     expect(await review(rejectedHere)).toMatchObject({ state: "rejected", waiting: [] });
     expect(await review(publishedHere)).toMatchObject({ state: "published", live: LEAKS });
   });
+
+  for (const host of ["shopify", "commerce"] as const) {
+    for (const first of ["import", "publish"] as const) {
+      it.each([1, 5] as const)(
+        `${host} queues ${first} first when bulk publish races a changed %i-star import`,
+        async (rating) => {
+          const pool = await reviewsAppPool(w.pool);
+          try {
+            const deps = { pool, clock: w.clock, keyring };
+            const core = createReviewCore(deps);
+            const canonical = createCanonicalImportService(deps);
+            const { id: tenantId } = await core.createTenant({
+              host,
+              shopKey: `race-${host}-${first}-${rating}.example.org`,
+            });
+            const load = (row: CanonicalReviewRecord) =>
+              canonical.importCanonicalNdjson(tenantId, { ndjson: JSON.stringify(row) });
+            expect(await load(record({ status: "pending", rating }))).toMatchObject({
+              created: 1,
+              rejected: 0,
+            });
+            const { id: reviewId } = await review(tenantId);
+            const update = record({ body: RATTLES, rating, status: "rejected" });
+            const publish = () =>
+              bulkDecide(
+                core,
+                tenantId,
+                {
+                  action: "publish",
+                  commandId: "concurrent-publish",
+                  items: [{ reviewId, expectedRevision: 1 }],
+                },
+                lead,
+              );
+            const apply = async () => {
+              expect(await load(update)).toMatchObject({ updated: 1 });
+            };
+            const checkPublish = async () => {
+              const result = await publish();
+              if (first === "import") {
+                expect(result.succeeded).toEqual([]);
+                expect(result.failed).toMatchObject([{ reviewId, code: "stale_revision" }]);
+              } else {
+                expect(result.failed).toEqual([]);
+                expect(result.succeeded).toMatchObject([{ reviewId, decision: { revisionN: 1 } }]);
+              }
+            };
+            const [start, follow] =
+              first === "import" ? [apply, checkPublish] : [checkPublish, apply];
+            await raceOnReview(w, reviewId, start, follow);
+
+            const live = first === "publish" ? LEAKS : null;
+            const expected = {
+              id: reviewId,
+              live,
+              state: live ? "published" : "pending",
+              waiting: [{ body: RATTLES, heldBackAs: "rejected", published: live }],
+            };
+            const storefront = createPublicReads(pool);
+            const checkVisibility = async () => {
+              expect(await review(tenantId)).toEqual(expected);
+              const visible = await storefront.review(tenantId, reviewId);
+              const page = await storefront.productPage(tenantId, "101", {});
+              if (live) expect(visible).toMatchObject({ id: reviewId, body: LEAKS, rating });
+              else expect(visible).toBeNull();
+              expect(page.reviews).toEqual(visible ? [visible] : []);
+              expect(page.summary.count).toBe(visible ? 1 : 0);
+            };
+            await checkVisibility();
+            expect(await load(update)).toMatchObject({
+              accepted: 1,
+              updated: 0,
+              skippedStale: 1,
+              rejected: 0,
+            });
+            await checkPublish();
+            expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+            await checkVisibility();
+            const { rows } = await w.pool.query(
+              `select revision_n as n,action from decision where tenant_id=$1 and review_id=$2`,
+              [tenantId, reviewId],
+            );
+            expect(rows).toEqual(live ? [{ n: 1, action: "publish" }] : []);
+          } finally {
+            await pool.end();
+          }
+        },
+      );
+
+      it.each([1, 5] as const)(
+        `${host} queues ${first} first for a multi-record import and a four-item %i-star bulk publish`,
+        async (rating) => {
+          const pool = await reviewsAppPool(w.pool);
+          try {
+            const deps = { pool, clock: w.clock, keyring };
+            const core = createReviewCore(deps);
+            const canonical = createCanonicalImportService(deps);
+            const storefront = createPublicReads(pool);
+            const { id: tenantId } = await core.createTenant({
+              host,
+              shopKey: `multi-${host}-${first}-${rating}.example.org`,
+            });
+            const load = (rows: CanonicalReviewRecord[]) =>
+              canonical.importCanonicalNdjson(tenantId, {
+                ndjson: rows.map((row) => JSON.stringify(row)).join("\n"),
+              });
+            const seed = ["101", "102", "103", "104"].map((productId) =>
+              record({
+                status: "pending",
+                rating,
+                external_id: `review-${productId}`,
+                product_external_id: productId,
+                body: `Original ${productId}`,
+              }),
+            );
+            expect(await load(seed)).toMatchObject({ created: 4, rejected: 0 });
+            const { rows } = await w.pool.query<{ id: string; product: string }>(
+              "select id,product_id as product from review where tenant_id=$1 order by id",
+              [tenantId],
+            );
+            expect(rows).toHaveLength(4);
+            // The file locks both changed reviews in ID order. By the time it waits on
+            // the second, the first is already locked, even if publish won the second.
+            const earlier = rows[0]!;
+            const contested = rows[1]!;
+            const before = rows[2]!;
+            const after = rows[3]!;
+            const changes = [contested, earlier].map(({ product }) =>
+              record({
+                status: "rejected",
+                rating,
+                external_id: `review-${product}`,
+                product_external_id: product,
+                body: `Held ${product}`,
+              }),
+            );
+            const bulkCommand = {
+              action: "publish",
+              commandId: "multi-publish",
+              items: [before, contested, earlier, after].map(({ id }) => ({
+                reviewId: id,
+                expectedRevision: 1,
+              })),
+            };
+            const visible = first === "publish" ? [before, contested, after] : [before, after];
+            const stale = first === "publish" ? [earlier] : [contested, earlier];
+            let initial: BulkDecideResult | undefined;
+            const publish = async () => {
+              const result = await bulkDecide(core, tenantId, bulkCommand, lead);
+              expect(result.succeeded).toMatchObject(
+                visible.map(({ id }) => ({
+                  reviewId: id,
+                  decision: {
+                    id: expect.any(String),
+                    reviewId: id,
+                    revisionN: 1,
+                    action: "publish",
+                    commandId: `${bulkCommand.commandId}:${id}`,
+                  },
+                })),
+              );
+              expect(result.failed).toMatchObject(
+                stale.map(({ id }) => ({ reviewId: id, code: "stale_revision" })),
+              );
+              initial = result;
+            };
+            const apply = async () => {
+              expect(await load(changes)).toMatchObject({ accepted: 2, updated: 2, rejected: 0 });
+            };
+            if (first === "import") await raceOnReview(w, contested.id, apply, publish);
+            else await raceOnReview(w, contested.id, publish, apply);
+
+            const check = async () => {
+              const queue = await core.moderationQueue(tenantId);
+              expect(queue).toHaveLength(2);
+              for (const { id, product } of [earlier, contested]) {
+                const item = queue.find((entry) => entry.review.id === id);
+                expect(item?.review).toMatchObject({
+                  heldBackAs: "rejected",
+                  pending: { body: `Held ${product}` },
+                });
+              }
+              for (const row of rows) {
+                const publicReview = await storefront.review(tenantId, row.id);
+                const page = await storefront.productPage(tenantId, row.product, {});
+                if (visible.includes(row))
+                  expect(publicReview).toMatchObject({
+                    id: row.id,
+                    body: `Original ${row.product}`,
+                    rating,
+                  });
+                else expect(publicReview).toBeNull();
+                expect(page.reviews).toEqual(publicReview ? [publicReview] : []);
+                expect(page.summary.count).toBe(publicReview ? 1 : 0);
+              }
+              const decisions = await w.pool.query(
+                "select id, review_id, revision_n, action, command_id from decision where tenant_id=$1",
+                [tenantId],
+              );
+              expect(decisions.rows).toHaveLength(visible.length);
+              expect(decisions.rows).toEqual(
+                expect.arrayContaining(
+                  visible.map(({ id }, index) => ({
+                    id: initial?.succeeded[index]?.decision.id,
+                    review_id: id,
+                    revision_n: 1,
+                    action: "publish",
+                    command_id: `${bulkCommand.commandId}:${id}`,
+                  })),
+                ),
+              );
+            };
+            await check();
+            expect(await load(changes)).toMatchObject({
+              accepted: 2,
+              updated: 0,
+              skippedStale: 2,
+              rejected: 0,
+            });
+            await check();
+            expect(await bulkDecide(core, tenantId, bulkCommand, lead)).toEqual(initial);
+            await check();
+            expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+            await check();
+          } finally {
+            await pool.end();
+          }
+        },
+      );
+    }
+  }
 
   it("sees a decision that is being saved while the import starts", async () => {
     const { id: tenantId } = await w.tenant();
@@ -602,6 +905,18 @@ describe("a review that the old app held back", () => {
     });
     await decide(tenantId, held.id, { action: "publish" });
     expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+  });
+
+  it.each(["deleted", "removed"])("keeps a prior hold through a %s tombstone", async (status) => {
+    const { id } = await w.tenant();
+    await source(id, { status: "rejected" });
+    await source(id, { status, is_deleted: true, rating: null, body: null });
+    await source(id, { status: "approved" });
+    expect(await review(id)).toMatchObject({
+      state: "pending",
+      live: null,
+      waiting: [{ heldBackAs: "rejected" }],
+    });
   });
 
   it("still waits for a person when the old app called it spam, deleted it and brings it back as approved", async () => {

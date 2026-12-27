@@ -554,6 +554,45 @@ describe("API client", () => {
     expect(mock.calls[0]?.body).toEqual({ body: "Does it run small?", website: "" });
   });
 
+  it.each([
+    "",
+    "<html>Intercepted</html>",
+    "{}",
+    '{"state":"pending"}',
+    '{"id":" ","state":"pending"}',
+    '{"id":"one","state":"published"}',
+  ])("rejects an incomplete question acknowledgment %s", async (response) => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: (async () => new Response(response, { status: 201 })) as typeof fetch,
+    });
+    await expect(
+      api.askQuestion("p1", {
+        body: "Is this washable?",
+        email: "",
+        authorDisplayName: "",
+        website: "",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("accepts the silent honeypot response without requiring a public receipt", async () => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: (async () => new Response('{"accepted":true}', { status: 202 })) as typeof fetch,
+    });
+    await expect(
+      api.askQuestion("p1", {
+        body: "Is this washable?",
+        email: "",
+        authorDisplayName: "",
+        website: "spam",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("dates a question from submittedAt, else publishedAt", async () => {
     const mock = createMockApi({
       publicKey: "pk_test",
@@ -727,6 +766,22 @@ describe("<archway-media-lightbox>", () => {
     expect(box.hasAttribute("theme")).toBe(false);
     box.close();
     expect(document.activeElement).toBe(plain);
+  });
+
+  it("keeps focus in the gallery when a new photo replaces a focused disclosure", async () => {
+    const review = await parsedReview({ media: photos(2), insiderLabel: "Affiliated" });
+    const box = openLightbox(mediaItems([review]), 0);
+    const root = box.shadowRoot!;
+    const summary = root.querySelector("summary")!;
+    summary.focus();
+    expect(root.activeElement).toBe(summary);
+    press(summary, "ArrowRight");
+    expect(root.activeElement).toBe(root.querySelector(".ar-lb-next"));
+    const close = root.querySelector<HTMLButtonElement>(".ar-lb-close")!;
+    close.focus();
+    press(close, "ArrowLeft");
+    expect(root.activeElement).toBe(close);
+    box.close();
   });
 
   it("restores focus to an opener the caller names", async () => {

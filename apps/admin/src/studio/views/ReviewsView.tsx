@@ -34,7 +34,7 @@ export function ReviewsView() {
   const tabCounts = counts
     ? {
         queue: counts.pendingModeration,
-        published: counts.publishedReviews,
+        published: counts.decidedReviews,
         qa: counts.pendingQuestions,
       }
     : undefined;

@@ -4,8 +4,10 @@ import {
   type SendEmailResult,
 } from "@archwayai/sender-port";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -13,10 +15,15 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { createCampaignsMailProvider } from "../../src/service/mail-providers.ts";
 import { createReplyService, type ReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { escapeReplyHtml } from "../../src/service/replies.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import {
+  createPgSendIdempotencyStore,
+  keepAcceptedSends,
+} from "../../src/service/sender-stores.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
@@ -238,8 +245,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     }
   }
 
-  async function replyWorld(shop: string) {
-    const { id: tenantId } = await w.tenant(shop);
+  async function replyWorld(shop: string, host: "shopify" | "commerce" = "shopify") {
+    const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
     const capture = new HtmlCaptureMailProvider();
     const requests = createRequestService({
@@ -259,7 +266,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
     });
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
-    await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shop}`);
+    const decision = await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shop}`);
+    const expectedSource = { revision: 1, decisionId: decision.id };
     const replyCount = async () =>
       Number(
         (
@@ -269,8 +277,201 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
           )
         ).rows[0]!.n,
       );
-    return { tenantId, reviewId, capture, requests, replies, replyCount, keyring };
+    return { tenantId, reviewId, capture, requests, replies, replyCount, keyring, expectedSource };
   }
+
+  async function checkedReplyWorld(host: "shopify" | "commerce") {
+    const t = await replyWorld(randomUUID() + ".example.org", host);
+    const handler = createAdminModerationHandler({
+      clock: w.clock,
+      core: w.core,
+      requests: t.requests,
+      replies: t.replies,
+      authenticate: async () => ({ tenantId: t.tenantId, actor: moderator }),
+    });
+    const post = (body: unknown) =>
+      handler(
+        new Request(`https://reviews.example.org/v1/admin/reviews/${t.reviewId}/replies`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+      );
+    const effects = async () => {
+      const { rows } = await w.pool.query<{ replies: number; commands: number; events: number }>(
+        `select (select count(*)::int from reply where review_id=$1) as replies,
+                  (select count(*)::int from reply_command where review_id=$1) as commands,
+                  (select count(*)::int from outbox where review_id=$1) as events`,
+        [t.reviewId],
+      );
+      return { ...rows[0]!, sends: t.capture.sent.length };
+    };
+    const input = {
+      ...emailedReply("sam@example.com"),
+      shownOnSite: true,
+      commandId: randomUUID(),
+      expectedSource: t.expectedSource,
+    };
+    return { ...t, post, effects, input };
+  }
+
+  describe("posting a reply against the checked review", () => {
+    const destinations = [
+      [true, false],
+      [false, true],
+      [true, true],
+    ] as const;
+
+    it("refuses malformed source and missing retry identity before any effect", async () => {
+      const t = await checkedReplyWorld("commerce");
+      const before = await t.effects();
+      const { decisionId } = t.expectedSource;
+      for (const expectedSource of [
+        null,
+        [],
+        { decisionId },
+        { revision: 0, decisionId },
+        { revision: 1, decisionId: "bad" },
+        { ...t.expectedSource, extra: true },
+      ]) {
+        const result = await t.post({ ...t.input, expectedSource });
+        expect(result.status).toBe(400);
+        expect(await result.json()).toMatchObject({ error: "invalid_command" });
+      }
+      expect((await t.post({ ...t.input, commandId: undefined })).status).toBe(400);
+      const wrongRevision = await t.post({
+        ...t.input,
+        expectedSource: { decisionId, revision: 2 },
+      });
+      expect(wrongRevision.status).toBe(409);
+      expect(await wrongRevision.json()).toEqual({ error: "stale_revision" });
+      await expect(
+        t.replies.postReply(
+          t.tenantId,
+          t.reviewId,
+          {
+            ...t.input,
+            expectedSource: { revision: 1.2, decisionId },
+          },
+          moderator,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_command" });
+      expect(await t.effects()).toEqual(before);
+    });
+
+    it.each(["shopify", "commerce"] as const)(
+      "checks the current %s source before recovering a stored Studio reply",
+      async (host) => {
+        const t = await checkedReplyWorld(host);
+        const input = { ...t.input, replyId: randomUUID(), shownOnSite: false };
+        expect((await t.post(input)).status).toBe(201);
+        const before = await t.effects();
+        const stale = await t.post({
+          ...input,
+          shownOnSite: true,
+          expectedSource: { ...t.expectedSource, revision: t.expectedSource.revision + 1 },
+        });
+        expect(stale.status).toBe(409);
+        expect(await stale.json()).toEqual({ error: "stale_revision" });
+        expect(await t.effects()).toEqual(before);
+      },
+    );
+
+    it.each(["shopify", "commerce"] as const)(
+      "withholds all %s destinations after publication or redecision and refuses private evidence",
+      async (host) => {
+        for (const change of ["edit", "unrelated", "personal_info"] as const) {
+          const t = await checkedReplyWorld(host);
+          if (change === "edit") {
+            await w.core.submitRevision(t.tenantId, t.reviewId, {
+              rating: 2,
+              body: "My mug broke.",
+            });
+            await w.decide(t.tenantId, t.reviewId, { action: "publish" }, lead, "revised");
+          } else {
+            const decision = await w.decide(
+              t.tenantId,
+              t.reviewId,
+              {
+                action: "unpublish",
+                reason: change,
+                evidence: { kind: "span", quote: "tea" },
+              },
+              lead,
+              "changed",
+            );
+            if (change === "personal_info")
+              t.input.expectedSource = { revision: 1, decisionId: decision.id };
+          }
+          const before = await t.effects();
+          for (const [shownOnSite, emailed] of destinations) {
+            const result = await t.post({ ...t.input, shownOnSite, emailed });
+            if (change === "personal_info") {
+              expect(result.status).toBe(422);
+              expect(await result.json()).toMatchObject({
+                detail: { reason: "personal_info_redacted" },
+              });
+            } else {
+              expect(result.status).toBe(409);
+              expect(await result.json()).toEqual({ error: "stale_revision" });
+            }
+          }
+          expect(await t.effects()).toEqual(before);
+        }
+      },
+    );
+
+    it.each(["shopify", "commerce"] as const)(
+      "allows one checked %s send per command against the decided version despite a pending edit",
+      async (host) => {
+        const t = await checkedReplyWorld(host);
+        await w.core.submitRevision(t.tenantId, t.reviewId, {
+          rating: 1,
+          body: "Awaiting moderation.",
+        });
+        for (const [shownOnSite, emailed] of destinations) {
+          const input = { ...t.input, commandId: randomUUID(), shownOnSite, emailed };
+          const first = await t.post(input);
+          expect(first.status).toBe(201);
+          expect(await first.json()).toMatchObject({ shownOnSite, emailed });
+          const before = await t.effects();
+          expect((await t.post(input)).status).toBe(409);
+          expect(await t.effects()).toEqual(before);
+        }
+        expect(await t.effects()).toMatchObject({ replies: 3, commands: 3, sends: 2 });
+      },
+    );
+
+    it("keeps an accepted email private after a mid-send change without sending again", async () => {
+      const t = await checkedReplyWorld("shopify");
+      let events = -1;
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring: t.keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send(input) {
+            const accepted = await t.requests.sender.send(input);
+            await w.core.submitRevision(t.tenantId, t.reviewId, { rating: 5, body: "It arrived." });
+            await w.decide(t.tenantId, t.reviewId, { action: "publish" }, lead, "revised");
+            events = (await t.effects()).events;
+            return accepted;
+          },
+        },
+      });
+      const post = () => replies.postReply(t.tenantId, t.reviewId, t.input, moderator);
+      await expect(post()).resolves.toMatchObject({
+        emailed: true,
+        shownOnSite: false,
+        notice: expect.stringContaining("do not send it again"),
+      });
+      await expect(post()).rejects.toMatchObject({ code: "stale_revision" });
+      expect(await t.effects()).toEqual({ replies: 1, commands: 1, sends: 1, events });
+      expect(await replies.listReplies(t.tenantId, t.reviewId)).toMatchObject([
+        { shownOnSite: false },
+      ]);
+    });
+  });
 
   it("[7.2] locks the parent review so a reply racing an erasure is refused", async () => {
     const { tenantId, reviewId, replies, replyCount } = await replyWorld("reply-race.example.com");
@@ -581,9 +782,661 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       arguments: { reviewId, body: "Hi", shownOnSite: true, emailed: false },
     });
     expect(legacyRefused.status).toBe(403);
+    const draft = {
+      reviewId,
+      body: "Thanks!",
+      shownOnSite: false,
+      emailed: false,
+      commandId: randomUUID(),
+    };
+    const post = () => rpc("lead", { tool: "reviews_reply_post", arguments: draft });
+    expect((await post()).status).toBe(200);
+    expect((await post()).status).toBe(409);
   });
 
+  it.runIf(process.env.REVIEWS_REPLY_BENCH === "1")(
+    "measures repeated reply claims under RLS",
+    async () => {
+      const { tenantId, reviewId, replyCount, expectedSource } =
+        await replyWorld("claim-cost.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const replies = createReplyService({ pool, clock: w.clock });
+      const times = {
+        legacy: [] as number[],
+        claimed: [] as number[],
+        replay: [] as number[],
+        sourceChecked: [] as number[],
+      };
+      const cpu = process.cpuUsage();
+      try {
+        const base = { body: "Thank you.", shownOnSite: false, emailed: false };
+        for (let i = -5; i < 125; i++) {
+          const commandId = randomUUID();
+          const checked = { ...base, commandId: randomUUID(), expectedSource };
+          const paths =
+            i % 2
+              ? (["legacy", "claimed", "sourceChecked", "replay"] as const)
+              : (["sourceChecked", "claimed", "legacy", "replay"] as const);
+          for (const path of paths) {
+            const start = performance.now();
+            const pending = replies.postReply(
+              tenantId,
+              reviewId,
+              path === "legacy"
+                ? base
+                : path === "sourceChecked"
+                  ? checked
+                  : { ...base, commandId },
+              moderator,
+            );
+            const result = await pending.catch((error: unknown) => error);
+            if (i >= 0) times[path].push(performance.now() - start);
+            if (path === "replay") expect(result).toMatchObject({ code: "command_conflict" });
+            else expect(result).toMatchObject({ reviewId });
+          }
+        }
+        expect(await replyCount()).toBe(390);
+        const usage = process.cpuUsage(cpu);
+        for (const [path, values] of Object.entries(times)) {
+          const sorted = values.toSorted((a, b) => a - b);
+          console.info(
+            JSON.stringify({
+              path,
+              n: values.length,
+              p50: sorted[62],
+              p95: sorted[118],
+              p99: sorted[123],
+              combinedNodeCpuMs: (usage.user + usage.system) / 1000,
+              peakKiB: process.resourceUsage().maxRSS,
+            }),
+          );
+        }
+      } finally {
+        await pool.end();
+      }
+    },
+    120000,
+  );
+
+  it.runIf(process.env.REVIEWS_RECEIPT_BENCH === "1")(
+    "measures accepted replies and history reload under the application role",
+    async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("receipt-bench.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      const core = createReviewCore({ pool, clock: w.clock, keyring });
+      const mailProvider = new HtmlCaptureMailProvider();
+      const { sender } = createRequestService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+        mailProvider,
+      });
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret,
+        sender,
+      });
+      const samples = { post: [] as number[], history: [] as number[], replay: [] as number[] };
+      try {
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 106; i++) {
+          const input = { ...emailedReply("sam@example.com"), commandId: randomUUID() };
+          const post = () => replies.postReply(tenantId, reviewId, input, moderator);
+          const start = performance.now();
+          const posted = await post();
+          const read = performance.now();
+          const page = await core.listReviewReplies(tenantId, reviewId, { limit: 20, offset: 0 });
+          const replay = performance.now();
+          const outcome = await post().catch((error: unknown) => error);
+          const end = performance.now();
+          expect(outcome).toMatchObject({ code: "command_conflict" });
+          expect(posted.shownOnSite).toBe(false);
+          expect(page.total).toBe(i + 1);
+          expect(page.items.every((reply) => reply.emailStatus === "accepted")).toBe(true);
+          if (i >= 5) {
+            samples.post.push(read - start);
+            samples.history.push(replay - read);
+            samples.replay.push(end - replay);
+          }
+        }
+        expect(mailProvider.htmls).toHaveLength(106);
+        const usage = process.cpuUsage(cpu);
+        console.info(
+          JSON.stringify({
+            phase: "reply-email",
+            samples,
+            accepted: mailProvider.htmls.length,
+            nodeCpuMs: (usage.user + usage.system) / 1000,
+            peakKiB: process.resourceUsage().maxRSS,
+          }),
+        );
+      } finally {
+        await pool.end();
+      }
+    },
+    120000,
+  );
+
   describe("emailed reply hardening", () => {
+    it.each(["unmapped", "suppressed"] as const)(
+      "does not leave a pending receipt for a %s Campaigns request",
+      async (reason) => {
+        const { tenantId, reviewId, keyring } = await replyWorld(reason + "-email.example.com");
+        const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+        const pool = await reviewsAppPool(w.pool);
+        try {
+          const provider = createCampaignsMailProvider({
+            baseUrl: "https://campaigns.example.com",
+            adminKey: randomUUID(),
+            stream: "support",
+            workspaceIdsByTenant:
+              reason === "unmapped" ? new Map() : new Map([[tenantId, randomUUID()]]),
+            fetch: async () => Response.json({ ok: false, status: "suppressed" }),
+          });
+          const { sender } = createRequestService({
+            pool,
+            clock: w.clock,
+            keyring,
+            core: w.core,
+            senderHmacSecret,
+            appBaseUrl: "https://reviews.example.com",
+            transactionalMailProvider: provider,
+          });
+          const replies = createReplyService({
+            pool,
+            clock: w.clock,
+            keyring,
+            senderHmacSecret,
+            sender,
+          });
+          await expect(
+            replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+          ).rejects.toThrow(/Campaigns/);
+          const review = await w.core.decidedReview(tenantId, reviewId);
+          expect(review.replyCount).toBe(0);
+          expect(review).not.toHaveProperty("unconfirmedEmail");
+          expect(
+            (
+              await w.pool.query("select email_status from reply_command where tenant_id=$1", [
+                tenantId,
+              ])
+            ).rows,
+          ).toEqual([{ email_status: "refused" }]);
+        } finally {
+          await pool.end();
+        }
+      },
+    );
+
+    it("observes the original local delivery without re-entering the sender", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("retry-observe.example.com");
+      const pool = await reviewsAppPool(w.pool, 1);
+      const input = { ...emailedReply("sam@example.com"), replyId: randomUUID() };
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      let repeat: ReturnType<ReplyService["postReply"]> | undefined;
+      const { sender } = createRequestService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+        transactionalMailProvider: {
+          provider: "capture",
+          async sendRaw() {
+            const read = once(pool, "release");
+            repeat = replies.postReply(tenantId, reviewId, input, moderator);
+            await read;
+            return { providerMessageId: "original" };
+          },
+        },
+      });
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret,
+        sender,
+      });
+      const calls = vi.spyOn(sender, "send");
+      try {
+        const first = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(await repeat).toEqual(first);
+        expect(first).not.toHaveProperty("emailUnconfirmed");
+        expect(calls).toHaveBeenCalledOnce();
+      } finally {
+        await pool.end();
+      }
+    });
+
+    it("never redispatches or restores a receipt removed after another replica read it", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("retry-redact.example.com");
+      const primary = await reviewsAppPool(w.pool);
+      const replica = await reviewsAppPool(w.pool, 1);
+      const settings = {
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        appBaseUrl: "https://reviews.example.com",
+      };
+      const input = {
+        ...emailedReply("sam@example.com"),
+        replyId: randomUUID(),
+        shownOnSite: true,
+      };
+      const captured = new CaptureMailProvider();
+      const retryRequests = createRequestService({
+        ...settings,
+        pool: replica,
+        mailProvider: captured,
+      });
+      const retrySend = vi.spyOn(retryRequests.sender, "send");
+      const retry = createReplyService({
+        ...settings,
+        pool: replica,
+        sender: retryRequests.sender,
+      });
+      let repeated: Awaited<ReturnType<ReplyService["postReply"]>> | undefined;
+      const sends = keepAcceptedSends(createPgSendIdempotencyStore(primary, w.clock));
+      const requests = createRequestService({
+        ...settings,
+        pool: primary,
+        idempotencyStore: sends.store,
+        transactionalMailProvider: {
+          provider: "capture",
+          async sendRaw() {
+            repeated = await retry.postReply(tenantId, reviewId, input, moderator);
+            return { providerMessageId: "original" };
+          },
+        },
+      });
+      // The legacy suppression and deletion commit before the sender tombstone is recorded.
+      const failure = new Error("synthetic interruption before the sender suppression");
+      const suppression = vi
+        .spyOn(requests.sender, "recordSuppression")
+        .mockRejectedValueOnce(failure);
+      replica.once("connect", (client) => {
+        const query = client.query.bind(client);
+        let first = true;
+        client.query = (async (sql: string, params?: unknown[]) => {
+          const result = await query(sql, params);
+          if (sql === "commit" && first) {
+            first = false;
+            await expect(
+              requests.handleCustomerRedact(tenantId, "cust-1", input.recipientEmail),
+            ).rejects.toBe(failure);
+          }
+          return result;
+        }) as typeof client.query;
+      });
+      try {
+        const replies = createReplyService({
+          ...settings,
+          pool: primary,
+          sender: { send: (req) => sends.send(() => requests.sender.send(req)) },
+        });
+        const original = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(suppression).toHaveBeenCalledOnce();
+        expect.soft(original).toMatchObject({ emailUnconfirmed: true, shownOnSite: false });
+        expect.soft(captured.sent).toHaveLength(0);
+        expect.soft(retrySend).not.toHaveBeenCalled();
+        expect.soft(repeated).toMatchObject({ emailUnconfirmed: true, shownOnSite: false });
+        expect((await w.core.listReviewReplies(tenantId, reviewId)).items).toMatchObject([
+          { id: input.replyId, shownOnSite: false, emailStatus: "unconfirmed" },
+        ]);
+        const ledger = await w.pool.query(
+          "select 1 from mail_send_idempotency where tenant_id=$1",
+          [tenantId],
+        );
+        expect(ledger.rows).toEqual([]);
+      } finally {
+        await replica.end();
+        await primary.end();
+      }
+    });
+
+    for (const phase of ["before claim", "inside transport"] as const) {
+      it(`keeps the sender ledger erased when removal completes ${phase}`, async () => {
+        const { tenantId, reviewId, keyring } = await replyWorld(randomUUID() + ".example.com");
+        const erase = async () => {
+          await w.core.eraseReview(tenantId, reviewId);
+          const jobs = await w.core.outbox(tenantId, { open: true });
+          await w.core.markOutboxDone(
+            tenantId,
+            jobs.map((job) => job.id),
+          );
+          await w.core.finalizeErasure(tenantId, reviewId);
+        };
+        let calls = 0;
+        const pool = await reviewsAppPool(w.pool);
+        const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+        try {
+          const requests = createRequestService({
+            pool,
+            clock: w.clock,
+            keyring,
+            core: w.core,
+            senderHmacSecret,
+            appBaseUrl: "https://reviews.example.com",
+            transactionalMailProvider: {
+              provider: "capture",
+              async sendRaw() {
+                calls++;
+                if (phase === "inside transport") await erase();
+                return { providerMessageId: "capture" };
+              },
+            },
+          });
+          const replies = createReplyService({
+            pool,
+            clock: w.clock,
+            keyring,
+            senderHmacSecret,
+            sender: {
+              async send(req) {
+                if (phase === "before claim") await erase();
+                return requests.sender.send(req);
+              },
+            },
+          });
+          const post = replies.postReply(
+            tenantId,
+            reviewId,
+            { ...emailedReply("sam@example.com"), shownOnSite: true },
+            moderator,
+          );
+          if (phase === "inside transport") {
+            await expect(post).resolves.toMatchObject({
+              shownOnSite: false,
+              notice: expect.stringMatching(/do not send/i),
+            });
+          } else {
+            await expect(post).rejects.toMatchObject({ code: "not_found" });
+          }
+          expect(calls).toBe(phase === "inside transport" ? 1 : 0);
+          expect(
+            (
+              await w.pool.query(
+                "select 1 from mail_send_idempotency where tenant_id=$1 union all select 1 from reply_command where tenant_id=$1 union all select 1 from reply where tenant_id=$1",
+                [tenantId],
+              )
+            ).rows,
+          ).toEqual([]);
+        } finally {
+          await pool.end();
+        }
+      });
+    }
+
+    it("preserves concurrent Campaigns queue and acceptance outcomes through the shared sender", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("queued.example.com");
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const provider = createCampaignsMailProvider({
+          baseUrl: "https://campaigns.example.com",
+          adminKey: randomUUID(),
+          stream: "support",
+          workspaceIdsByTenant: new Map([[tenantId, randomUUID()]]),
+          fetch: async (url, options) => {
+            const { text } = (await new Request(url, options).json()) as { text: string };
+            return Response.json({
+              ok: true,
+              status: text === "Processing." ? "queued" : "sent",
+              delivery_id: randomUUID(),
+            });
+          },
+        });
+        const { sender } = createRequestService({
+          pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          senderHmacSecret,
+          appBaseUrl: "https://reviews.example.com",
+          transactionalMailProvider: provider,
+        });
+        const replies = createReplyService({
+          pool,
+          clock: w.clock,
+          keyring,
+          senderHmacSecret,
+          sender,
+        });
+        await Promise.all(
+          ["Processing.", "Complete."].map((body) =>
+            replies.postReply(
+              tenantId,
+              reviewId,
+              { ...emailedReply("sam@example.com"), body },
+              moderator,
+            ),
+          ),
+        );
+        const { items } = await w.core.listReviewReplies(tenantId, reviewId);
+        expect(Object.fromEntries(items.map((r) => [r.body, r.emailStatus]))).toEqual({
+          "Processing.": "queued",
+          "Complete.": "accepted",
+        });
+      } finally {
+        await pool.end();
+      }
+    });
+
+    for (const host of ["shopify", "commerce"] as const) {
+      it(`gates publication on a durable email result for ${host}`, async () => {
+        const { tenantId, reviewId, keyring } = await replyWorld(
+          `receipt-${host}.example.com`,
+          host,
+        );
+        const pool = await reviewsAppPool(w.pool);
+        const core = createReviewCore({ pool, clock: w.clock, keyring });
+        const detail = () => core.decidedReview(tenantId, reviewId);
+        const history = () => core.listReviewReplies(tenantId, reviewId);
+        const current = async () => (await core.listDecidedReviews(tenantId)).items[0];
+        const status = host === "shopify" ? "queued" : "sent";
+        let calls = 0;
+        const replies: ReplyService = createReplyService({
+          pool,
+          clock: w.clock,
+          keyring,
+          senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+          sender: {
+            async send(req) {
+              calls++;
+              const id = req.idempotencyKey.split(":")[1]!;
+              await expect(replies.showReply(tenantId, id, moderator)).rejects.toMatchObject({
+                code: "command_conflict",
+                detail: { reason: "reply_email_unconfirmed" },
+              });
+              expect((await history()).items).toMatchObject([
+                { id, shownOnSite: false, emailStatus: "unconfirmed" },
+              ]);
+              expect(await detail()).toMatchObject({ replyCount: 1, unconfirmedEmail: true });
+              expect(await current()).toMatchObject({ unconfirmedEmail: true });
+              return { ok: true, status, deliveryId: "capture", provider: "capture" } as never;
+            },
+          },
+        });
+        try {
+          const input = {
+            ...emailedReply("sam@example.com"),
+            ...(host === "shopify" ? { commandId: randomUUID() } : {}),
+          };
+          const posted = await replies.postReply(tenantId, reviewId, input, moderator);
+          expect(posted.shownOnSite).toBe(false);
+          expect((await history()).items).toMatchObject([
+            {
+              id: posted.id,
+              shownOnSite: false,
+              emailStatus: status === "sent" ? "accepted" : status,
+            },
+          ]);
+          expect(await detail()).not.toHaveProperty("unconfirmedEmail");
+          expect(await current()).not.toHaveProperty("unconfirmedEmail");
+          await expect(replies.showReply(tenantId, posted.id, moderator)).resolves.toMatchObject({
+            shownOnSite: true,
+          });
+          expect(calls).toBe(1);
+          expect(
+            (
+              await pool.query(
+                "select has_column_privilege('reply_command','command_id','update') as identity, has_column_privilege('reply_command','email_status','update') as receipt",
+              )
+            ).rows,
+          ).toEqual([{ identity: false, receipt: true }]);
+        } finally {
+          await pool.end();
+        }
+      });
+    }
+
+    it("keeps a queued reply private if recording acceptance fails and refuses a replay", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("receipt-fault.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const input = {
+        ...emailedReply("sam@example.com"),
+        commandId: randomUUID(),
+        shownOnSite: true,
+      };
+      let calls = 0;
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send() {
+            calls++;
+            return {
+              ok: true,
+              status: "queued",
+              deliveryId: "capture",
+              provider: "capture",
+            } as never;
+          },
+        },
+      });
+      try {
+        await w.pool.query(
+          "alter table reply_command add constraint simulate_receipt_failure check (email_status <> 'queued') not valid",
+        );
+        const posted = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(posted).toMatchObject({
+          shownOnSite: false,
+          notice: expect.stringMatching(/do not send/i),
+        });
+        expect((await w.core.listReviewReplies(tenantId, reviewId)).items).toMatchObject([
+          { emailStatus: "unconfirmed", shownOnSite: false },
+        ]);
+        await expect(replies.showReply(tenantId, posted.id, lead)).rejects.toMatchObject({
+          detail: { reason: "reply_email_unconfirmed" },
+        });
+        await expect(replies.postReply(tenantId, reviewId, input, moderator)).rejects.toMatchObject(
+          { detail: { reason: "reply_already_attempted" } },
+        );
+        expect(calls).toBe(1);
+      } finally {
+        await w.pool.query(
+          "alter table reply_command drop constraint if exists simulate_receipt_failure",
+        );
+        await pool.end();
+      }
+    });
+
+    it("claims one command per store before dispatch and keeps the claim through an ambiguous failure", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-attempt.example.com",
+      );
+      const other = await replyWorld("other-attempt.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const commandId = "8ef4bc6a-47a8-4773-a668-e52ec38a2991";
+      const input = { ...emailedReply("sam@example.com"), commandId };
+      let calls = 0;
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send() {
+            calls++;
+            throw new Error("Unknown provider outcome");
+          },
+        },
+      });
+      const attempt = () => replies.postReply(tenantId, reviewId, input, moderator);
+      try {
+        await expect(
+          replies.postReply(tenantId, reviewId, { ...input, commandId: " " }, moderator),
+        ).rejects.toMatchObject({ code: "invalid_command" });
+        await expect(
+          replies.postReply(
+            tenantId,
+            reviewId,
+            { ...input, recipientEmail: "other@example.org" },
+            moderator,
+          ),
+        ).rejects.toMatchObject({ code: "invalid_content" });
+        const settled = await Promise.allSettled([attempt(), attempt()]);
+        expect(settled.every((r) => r.status === "rejected")).toBe(true);
+        expect(calls).toBe(1);
+        await expect(attempt()).rejects.toMatchObject({
+          code: "command_conflict",
+          detail: { reason: "reply_already_attempted" },
+        });
+        await expect(
+          replies.postReply(
+            tenantId,
+            reviewId,
+            { ...input, emailed: false, shownOnSite: true },
+            lead,
+          ),
+        ).rejects.toMatchObject({ code: "command_conflict" });
+        expect(calls).toBe(1);
+        expect(await replyCount()).toBe(0);
+        expect(await w.core.decidedReview(tenantId, reviewId)).toMatchObject({
+          replyCount: 0,
+          unconfirmedEmail: true,
+        });
+        expect(await w.core.decidedReview(other.tenantId, other.reviewId)).not.toHaveProperty(
+          "unconfirmedEmail",
+        );
+        await expect(
+          replies.postReply(
+            other.tenantId,
+            other.reviewId,
+            { ...input, emailed: false, shownOnSite: true },
+            lead,
+          ),
+        ).resolves.toMatchObject({ shownOnSite: true });
+        const commands = async () =>
+          (
+            await w.pool.query("select tenant_id from reply_command where command_id=$1", [
+              commandId,
+            ])
+          ).rows;
+        expect(await commands()).toHaveLength(2);
+        await w.core.eraseReview(tenantId, reviewId);
+        const open = await w.core.outbox(tenantId, { open: true });
+        await w.core.markOutboxDone(
+          tenantId,
+          open.map((job) => job.id),
+        );
+        await w.core.finalizeErasure(tenantId, reviewId);
+        expect(await commands()).toEqual([{ tenant_id: other.tenantId }]);
+      } finally {
+        await pool.end();
+      }
+    });
+
     it("refuses to relay to an address that is neither the review author nor the order email", async () => {
       const { tenantId, reviewId, capture, replies, replyCount } =
         await replyWorld("reply-relay.example.com");
@@ -845,7 +1698,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         clock: w.clock,
         sender: {
           async send(req) {
-            await replies.showReply(tenantId, req.idempotencyKey.replace("reply:", ""), moderator);
+            // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
+            await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
+              tenantId,
+              req.idempotencyKey.split(":")[1],
+            ]);
             outboxWhileShown = await outboxCount();
             return {
               ok: false,
@@ -876,7 +1733,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         clock: w.clock,
         sender: {
           async send(req) {
-            await replies.showReply(tenantId, req.idempotencyKey.replace("reply:", ""), moderator);
+            // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
+            await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
+              tenantId,
+              req.idempotencyKey.split(":")[1],
+            ]);
             await importer.query("begin");
             await importer.query("select 1 from review where id = $1 for update", [reviewId]);
             return {
@@ -962,7 +1823,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       expect(await replyCount()).toBe(0);
     });
 
-    it("leaves the reply of the first call alone when only its repeat fails", async () => {
+    it("keeps the original reply and never calls a second sender before a dispatch record exists", async () => {
       const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
         "reply-repeat-fails.example.com",
       );
@@ -981,7 +1842,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
           async send() {
             if (repeat) throw new Error("database gone");
             repeat = replies.postReply(tenantId, reviewId, input, moderator);
-            await expect(repeat).rejects.toThrow("database gone");
+            await expect(repeat).resolves.toMatchObject({
+              id: input.replyId,
+              emailUnconfirmed: true,
+              shownOnSite: false,
+            });
             return sent;
           },
         },

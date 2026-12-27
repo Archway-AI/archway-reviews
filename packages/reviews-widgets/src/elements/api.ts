@@ -4,7 +4,7 @@
 //
 // Routes (query and body shapes match the server parsers in src/domain and src/api):
 //   GET  /v1/:pk/products/:id/reviews?sort&rating&withMedia&verifiedOnly&q&attributeKey
-//        &attributeValue&topic&translateTo&limit&cursor
+//        &attributeValue&attribute.<key>&variantId&topic&translateTo&limit&cursor
 //        { reviews, summary, filteredCount, nextCursor, config }
 //   GET  /v1/:pk/reviews?scope=all|store|product&...  same filters but no `q`
 //        { reviews, nextCursor, summary, config }
@@ -82,13 +82,13 @@ export const MEDIA_LIMITS = {
 } as const;
 
 /** Abuse report reasons, exactly as the API accepts them. */
-export const REPORT_REASONS: readonly (readonly [string, string])[] = [
+export const REPORT_REASONS = [
   ["spam", "Spam or advertising"],
   ["abusive", "Abusive or offensive"],
   ["personal_info", "Shares personal information"],
   ["fake", "Fake or misleading"],
   ["unrelated", "Not about this product or store"],
-];
+] as const;
 
 /**
  * True when the API will run this search: 2 to 100 characters after trimming, with at least one
@@ -462,10 +462,12 @@ function querySearch(options: ListOptions): URLSearchParams {
   if (query.verifiedOnly) params.set("verifiedOnly", "true");
   // The API answers 400 to a search it cannot run, so such a search is never sent.
   if (searchable(query.search)) params.set("q", query.search.trim());
+  if (query.variantId) params.set("variantId", query.variantId);
   if (query.attribute) {
     params.set("attributeKey", query.attribute.key);
     params.set("attributeValue", query.attribute.value);
   }
+  for (const { key, value } of query.attributes ?? []) params.append("attribute." + key, value);
   if (query.topic) params.set("topic", query.topic);
   if (translateTo) params.set("translateTo", translateTo);
   return params;
@@ -476,13 +478,14 @@ export function createApi(config: ApiConfig): ReviewsApi {
   const pk = encodeURIComponent(config.publicKey);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  async function request(path: string, init?: { method: string; body: unknown }) {
+  async function request(path: string, payload?: object, signal?: AbortSignal) {
     const res = await doFetch(`${origin}${path}`, {
-      method: init?.method ?? "GET",
-      headers: init
+      method: payload ? "POST" : "GET",
+      headers: payload
         ? { accept: "application/json", "content-type": "application/json" }
         : { accept: "application/json" },
-      ...(init ? { body: JSON.stringify(init.body) } : {}),
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+      ...(signal ? { signal } : {}),
     });
     const text = await res.text();
     let body: unknown = null;
@@ -527,12 +530,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async ratingsBatch(productIds) {
       if (productIds.length === 0) return new Map();
-      return parseRatingsBatch(
-        await request(`/v1/${pk}/products/ratings-batch`, {
-          method: "POST",
-          body: { productIds },
-        }),
-      );
+      return parseRatingsBatch(await request(`/v1/${pk}/products/ratings-batch`, { productIds }));
     },
     questions: (productId) =>
       optional(
@@ -565,10 +563,10 @@ export function createApi(config: ApiConfig): ReviewsApi {
         [],
       ),
     async submitReview({ customAnswers, ...input }) {
-      const body = await request(`/v1/${pk}/reviews`, {
-        method: "POST",
-        body: Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
-      });
+      const body = await request(
+        `/v1/${pk}/reviews`,
+        Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
+      );
       const rec = isRec(body) ? body : {};
       return {
         state: rec.state === "published" ? "published" : "pending",
@@ -576,31 +574,34 @@ export function createApi(config: ApiConfig): ReviewsApi {
         uploadToken: str(rec.uploadToken),
       };
     },
-    async askQuestion(productId, { body, authorDisplayName, email, website }) {
-      await request(`${product(productId)}/questions`, {
-        method: "POST",
-        // A blank name or email is left out, never sent as an empty string.
-        body: {
+    async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
+      const result = await request(
+        `${product(productId)}/questions`,
+        // JSON omits absent keys and blank optional fields.
+        {
           body,
-          ...(authorDisplayName ? { authorDisplayName } : {}),
-          ...(email ? { email } : {}),
+          submissionId,
+          authorDisplayName: authorDisplayName || undefined,
+          email: email || undefined,
           website,
         },
-      });
+        // Retrying a timed-out post reuses the same receipt.
+        globalThis.AbortSignal?.timeout?.(30_000),
+      );
+      if (
+        !website.trim() &&
+        (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
+      ) {
+        throw new ApiError(502, null);
+      }
     },
     async vote(reviewId, vote) {
       return parseVote(
-        await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, {
-          method: "POST",
-          body: { vote },
-        }),
+        await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, { vote }),
       );
     },
     async report(reviewId, reason) {
-      await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, {
-        method: "POST",
-        body: { reason },
-      });
+      await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, { reason });
     },
     async uploadReviewMedia(reviewId, file, uploadToken) {
       const res = await doFetch(

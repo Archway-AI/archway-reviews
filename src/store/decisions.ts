@@ -1,4 +1,4 @@
-import type { DecisionRecord } from "../domain/decision.ts";
+import type { DecisionLookup, DecisionRecord } from "../domain/decision.ts";
 import type { Db } from "./db.ts";
 
 const COLUMNS = `id, review_id as "reviewId", revision_n as "revisionN", scope, action,
@@ -136,6 +136,36 @@ export async function revisionWasRejected(db: Db, reviewId: string, n: number): 
     [reviewId, n],
   );
   return (rowCount ?? 0) > 0;
+}
+
+export async function decisionHistory(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  lookup: DecisionLookup,
+): Promise<DecisionRecord[]> {
+  const { rows } = await db.query<DecisionDbRow>(
+    `with target as (
+       select id as target_id from decision
+       where tenant_id=$1 and review_id=$2 and actor_kind='person'
+         and action in ('publish','reject') and (id=$3 or command_id=$4)
+     )
+     select id, review_id as "reviewId", revision_n as "revisionN", scope, action,
+       reason_code as reason, null as evidence, actor_kind as "actorKind", null as "actorId",
+       actor_role as "actorRole", rule, policy_version as "policyVersion",
+       state_before as "stateBefore", state_after as "stateAfter",
+       reverts_decision_id as "revertsDecisionId", command_id as "commandId", at
+     from decision join target on id=target_id or reverts_decision_id=target_id
+     where tenant_id=$1 and review_id=$2 and actor_kind='person'
+     order by seq limit 2`,
+    [
+      tenantId,
+      reviewId,
+      lookup.decisionId ?? null,
+      lookup.batchId ? `${lookup.batchId}:${reviewId}` : null,
+    ],
+  );
+  return rows.map(toRecord);
 }
 
 export async function decisionsForReview(

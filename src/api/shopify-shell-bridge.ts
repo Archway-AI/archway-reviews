@@ -20,10 +20,11 @@ import type { IncentiveService } from "../service/incentives.ts";
 import type { SamplingService } from "../service/sampling.ts";
 import {
   extractCheckoutAttribution,
-  extractDeliveredOrderId,
+  extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isFulfilledOrderPayload,
+  extractOrderFulfillment,
+  canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
   removeReviewAttribution,
@@ -342,6 +343,10 @@ export function createShopifyShellBridgeHandler(
           if (!isOrderPayload(orderBody)) return respond(200, { status: "ignored", tenantId });
           const orderInput = extractOrderCreatedInput(orderBody);
           await deps.requests.recordOrderCreated(tenantId, orderInput);
+          if (orderInput.cancelled) {
+            await removeReviewAttribution(deps.attribution, tenantId, orderInput.orderId);
+            return respond(200, { status: "accepted", tenantId, orderId: orderInput.orderId });
+          }
           const attribution = extractCheckoutAttribution(orderBody, orderInput.orderId);
           if (attribution) {
             await deps.cro.recordOrderAttribution(tenantId, attribution);
@@ -351,17 +356,21 @@ export function createShopifyShellBridgeHandler(
         }
 
         if (topic === "orders/fulfilled") {
-          if (!isFulfilledOrderPayload(orderBody)) {
-            return respond(200, { status: "ignored", tenantId });
+          const fulfillment = extractOrderFulfillment(orderBody);
+          if (!fulfillment) return respond(200, { status: "ignored", tenantId });
+          const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
+          const version = snapshot
+            ? await deps.requests.recordOrderCreated(tenantId, snapshot)
+            : undefined;
+          if (cancelled) {
+            if (!snapshot)
+              await deps.requests.handleOrderCancelled(tenantId, orderId, {
+                rememberIfMissing: canRememberCancellation(orderBody),
+              });
+            await removeReviewAttribution(deps.attribution, tenantId, orderId);
+          } else if (fulfilled) {
+            await deps.requests.handleOrderFulfilled(tenantId, orderId, version);
           }
-          const orderId = String(orderBody.id);
-          // Seed the order context idempotently when Shopify sends the full order payload so orders
-          // placed right before Reviews was turned on still schedule review requests on fulfillment.
-          if (isOrderPayload(orderBody)) {
-            const orderInput = extractOrderCreatedInput(orderBody);
-            await deps.requests.recordOrderCreated(tenantId, orderInput);
-          }
-          await deps.requests.handleOrderFulfilled(tenantId, orderId);
           return respond(200, { status: "accepted", tenantId, orderId });
         }
 
@@ -370,14 +379,17 @@ export function createShopifyShellBridgeHandler(
             return respond(200, { status: "ignored", tenantId });
           }
           const orderId = String(orderBody.id);
-          await deps.requests.handleOrderCancelled(tenantId, orderId);
+          await deps.requests.handleOrderCancelled(tenantId, orderId, {
+            rememberIfMissing: canRememberCancellation(orderBody),
+          });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return respond(200, { status: "accepted", tenantId, orderId });
         }
 
-        const orderId = extractDeliveredOrderId(topic, orderBody);
-        if (!orderId) return respond(200, { status: "ignored", tenantId });
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
+        const shipment = extractDeliveredShipment(topic, orderBody);
+        if (!shipment) return respond(200, { status: "ignored", tenantId });
+        const { orderId, quantities } = shipment;
+        await deps.requests.handleFulfillmentDelivered(tenantId, orderId, quantities);
         return respond(200, { status: "accepted", tenantId, orderId });
       } catch (error) {
         if (isTenantInactiveError(error)) {

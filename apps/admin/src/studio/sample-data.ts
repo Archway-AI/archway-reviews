@@ -24,6 +24,8 @@ import type {
   ReviewsConfigValidationResult,
 } from "../../../../src/domain/config-v1.ts";
 import { trimTrailingSlashes } from "../../../../src/domain/base-url.ts";
+import type { ReplySource } from "../../../../src/domain/reply-source.ts";
+import { isUuid, sameId } from "../../../../src/domain/uuid.ts";
 import {
   isCheckoutBlockSlot,
   isCheckoutBlockSpec,
@@ -44,13 +46,15 @@ import {
   parsePlanHashValue,
   validateProfilePlainText,
 } from "../../../../src/domain/config-preconditions.ts";
+import { hasCapability } from "../../../../src/domain/billing.ts";
 import { ReviewError } from "../../../../src/domain/errors.ts";
-import type { ExperimentLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
+import type { CheckoutLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
   type EmailTemplateConfig,
-  PREVIEW_COLLECT_PATH,
+  previewCollectPath,
   parseEmailTemplate,
+  previewEmailStep,
   renderReviewRequestEmail,
   SAMPLE_EMAIL_ITEMS,
 } from "../../../../src/domain/email-template.ts";
@@ -84,6 +88,11 @@ import {
 } from "../../../../src/domain/qr-link.ts";
 import { validateSyndicationTargetInput } from "../../../../src/domain/retail-syndication-input.ts";
 import { validateReviewAttributes } from "../../../../src/domain/review-attributes.ts";
+import {
+  parseCustomQuestionCreate,
+  parseCustomQuestionPatch,
+  questionLimitReason,
+} from "../../../../src/domain/custom-questions.ts";
 import { isSafeKey } from "../../../../src/domain/safe-key.ts";
 import { validateHttpsMediaUrl } from "../../../../src/domain/ssrf.ts";
 import {
@@ -131,7 +140,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
-import type { Locale } from "../../../../src/domain/locales.ts";
+import { isLocale, type Locale, SUPPORTED_LOCALES } from "../../../../src/domain/locales.ts";
 import {
   campaignMetrics,
   campaignTransition,
@@ -186,12 +195,12 @@ import {
   type AdminReviewAttribute,
   type AdminReviewReplyPage,
   type AdminSetupStatus,
+  type AdminShopIntake,
   type AdminSyndicationDelivery,
   type AdminSyndicationTarget,
   type AdminSyndicationTargetInput,
   type CustomQuestion,
   type CustomQuestionInput,
-  type CustomQuestionKind,
   type CustomQuestionPatch,
   type AdminTranslateReviewResult,
   type FeedTokenRotation,
@@ -242,6 +251,8 @@ type StoredAttribute = DecidedItem["attributes"][number];
 export interface SampleReviewsAdminClientOptions {
   readonly now?: () => Date;
   readonly latencyMs?: number;
+  /** Simulates a provider response only for a newly saved email, never a replay. */
+  readonly replyEmailStatus?: () => "accepted" | "unconfirmed";
 }
 
 function fail(status: number, code: string, detail?: unknown): never {
@@ -376,7 +387,16 @@ interface QuestionRecord {
 
 type SampleAlert = Omit<AdminModerationAlert, "active">;
 
+import {
+  emptyFollowUp,
+  updatePendingEscalation,
+  parsePendingEscalation,
+  updateFollowUp,
+  visibleFollowUp,
+  type FollowUpRecord,
+} from "../../../../src/domain/review-follow-up.ts";
 interface State {
+  followUps: Map<string, FollowUpRecord>;
   seq: number;
   reviews: Map<string, ReviewRecord>;
   /** FTC 16 CFR 465: a waiting review's rating stays here, out of every queue view, until a decision. */
@@ -406,6 +426,7 @@ interface State {
   outgoingShares: AdminProductGroupShare[];
   incomingShares: AdminProductGroupShare[];
   feedRotatedAt: Map<SyndicationChannel, Date>;
+  readonly shopIntake: AdminShopIntake;
   targets: AdminSyndicationTarget[];
   deliveries: AdminSyndicationDelivery[];
   summaries: Map<string, AdminAiSummary>;
@@ -418,6 +439,7 @@ interface State {
 interface Ctx {
   readonly state: State;
   readonly now: () => Date;
+  readonly replyEmailStatus: () => "accepted" | "unconfirmed";
 }
 
 function nextId(state: State, prefix: string): string {
@@ -713,6 +735,7 @@ function emptyState(now: Date): State {
   return {
     seq: 1000,
     reviews: new Map(),
+    followUps: new Map(),
     pendingRatings: new Map(),
     commands: new Map(),
     alerts: [],
@@ -751,6 +774,7 @@ function emptyState(now: Date): State {
     outgoingShares: [],
     incomingShares: [],
     feedRotatedAt: new Map([["google_v2_4", new Date(now.getTime() - 12 * DAY_MS)]]),
+    shopIntake: seedShopIntake(now),
     targets: [],
     deliveries: [],
     summaries: new Map(),
@@ -898,6 +922,34 @@ function seedProfile(): ReviewsProfileV1 {
         },
       ],
     },
+  };
+}
+
+function seedShopIntake(now: Date): AdminShopIntake {
+  const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+  return {
+    batches: [
+      { status: "running", startedAt: minutesAgo(2), finishedAt: null, counts: null },
+      {
+        status: "completed",
+        startedAt: minutesAgo(120),
+        finishedAt: minutesAgo(119),
+        counts: {
+          created: 8,
+          queuedForModeration: 8,
+          merged: 2,
+          tombstoneSkipped: 1,
+          unmapped: 0,
+          conflicts: 0,
+        },
+      },
+      {
+        status: "failed",
+        startedAt: minutesAgo(240),
+        finishedAt: minutesAgo(238),
+        counts: null,
+      },
+    ],
   };
 }
 
@@ -1184,6 +1236,7 @@ function seedQuestions(state: State, now: Date): void {
       body: "Can the walnut tray be washed in the dishwasher?",
       state: "pending",
       ageHours: 30,
+      answer: "Please wash the tray by hand and dry it right away.",
     },
     {
       id: "qa-3",
@@ -1236,7 +1289,7 @@ function seedQuestions(state: State, now: Date): void {
                 authorKind: "merchant" as const,
                 authorDisplayName: "Fieldwork Goods",
                 body: row.answer,
-                state: "published" as const,
+                state: published ? ("published" as const) : ("hidden" as const),
                 createdAt: new Date(submittedAt.getTime() + 4 * HOUR_MS),
               },
             ]),
@@ -1628,13 +1681,16 @@ function blindRevision(revision: Revision): BlindRevisionView {
   };
 }
 
-function moderationItem(review: ReviewRecord): ModerationItem | null {
+function moderationItem(review: ReviewRecord, team?: FollowUpRecord): ModerationItem | null {
   if (!isAwaitingDecision(review)) return null;
   const published =
     review.decided !== null && review.state === "published"
       ? { n: review.decided.n, title: review.decided.title, body: review.decided.body }
       : null;
   return out({
+    ...(team && review.state === "pending"
+      ? { escalation: { version: team.version, escalated: team.escalated } }
+      : {}),
     review: {
       id: review.id,
       subjectKind: "product",
@@ -1688,6 +1744,7 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
       actorRole: decision.actor.role,
     },
     replyCount: review.replies.length,
+    ...(review.replies.some((reply) => reply.emailUnconfirmed) ? { unconfirmedEmail: true } : {}),
     latestReply:
       review.replies
         .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -2033,7 +2090,11 @@ function applyCommand(
 function decideReview(
   ctx: Ctx,
   reviewId: string,
-  input: { readonly decision: unknown; readonly commandId: string },
+  input: {
+    readonly decision: unknown;
+    readonly commandId: string;
+    readonly requireNoPendingMedia?: true;
+  },
 ): DecisionRecord {
   const { commandId } = input;
   if (typeof commandId !== "string" || commandId.trim() === "") fail(400, "invalid_command_id");
@@ -2050,6 +2111,8 @@ function decideReview(
     return out(prior.record);
   }
   const review = requireReview(ctx.state, reviewId);
+  if (input.requireNoPendingMedia && review.media.some((item) => item.status === "pending"))
+    fail(409, "pending_media");
   const record = applyCommand(ctx, review, parsed.value, commandId);
   ctx.state.commands.set(commandId, { fingerprint, record });
   return out(record);
@@ -2057,6 +2120,7 @@ function decideReview(
 
 const MAX_BULK_ITEMS = 50;
 const BULK_FAILURE_COPY: Readonly<Record<string, string>> = {
+  pending_media: "Review the pending attachments in the queue before publishing.",
   not_found: "The review was not found.",
   stale_revision: "The review changed after it was read. Read it again before deciding.",
   illegal_transition: "The review is not in a state this action applies to.",
@@ -2081,6 +2145,11 @@ function bulkFlagId(
 }
 
 function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResult {
+  if (
+    "requireNoPendingMedia" in input &&
+    (input.action !== "publish" || input.requireNoPendingMedia !== true || input.items.length !== 1)
+  )
+    fail(400, "invalid_command");
   const ids = new Set(input.items.map((item) => item.reviewId));
   if (
     input.items.length < 1 ||
@@ -2116,7 +2185,13 @@ function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResul
       const commandId = `${input.commandId}:${item.reviewId}`;
       succeeded.push({
         reviewId: item.reviewId,
-        decision: decideReview(ctx, item.reviewId, { decision, commandId }),
+        decision: decideReview(ctx, item.reviewId, {
+          decision,
+          commandId,
+          ...(input.action === "publish" && input.requireNoPendingMedia
+            ? { requireNoPendingMedia: true }
+            : {}),
+        }),
       });
     } catch (error) {
       const code = error instanceof ReviewsAdminApiError ? error.code : "internal_error";
@@ -2167,6 +2242,8 @@ function showReply(ctx: Ctx, reviewId: string, replyId: string): AdminReply {
   const review = requireDecided(ctx.state, reviewId);
   const index = review.replies.findIndex((reply) => reply.id === replyId);
   const current = review.replies[index] ?? fail(404, "not_found");
+  if (current.emailUnconfirmed)
+    fail(409, "command_conflict", { reason: "reply_email_unconfirmed" });
   if (!current.emailed) fail(409, "command_conflict", { reason: "reply_not_emailed" });
   review.replies[index] = { ...current, shownOnSite: true };
   return {
@@ -2228,32 +2305,109 @@ function assertReplyAllowed(body: string, leadOverride: boolean | undefined): vo
   if (!lint.clean && leadOverride !== true) fail(422, "reply_lint_blocked", { hits: lint.hits });
 }
 
+function requireReplySource(state: State, reviewId: string, expected?: ReplySource) {
+  const review = requireDecided(state, reviewId);
+  const decision = effectiveDecision(review);
+  if (decision?.reason === "personal_info")
+    fail(422, "invalid_content", { reason: "personal_info_redacted" });
+  if (expected === undefined) return review;
+  // Sample decisions use synthetic string IDs in place of production UUIDs.
+  if (
+    !isRecord(expected) ||
+    Object.keys(expected).length !== 2 ||
+    !Number.isSafeInteger(expected.revision) ||
+    expected.revision < 1 ||
+    expected.revision > 2147483647 ||
+    typeof expected.decisionId !== "string" ||
+    !expected.decisionId.trim()
+  )
+    fail(400, "invalid_command", { field: "expectedSource" });
+  if (
+    !decision ||
+    expected.revision !== review.decided.n ||
+    !sameId(expected.decisionId, decision.id)
+  )
+    fail(409, "stale_revision");
+  return review;
+}
+
+interface SampleReplyReceipt {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly recipient: string | null;
+}
+
+function replyResult(reviewId: string, reply: StoredReply): ReplyResult {
+  return {
+    id: reply.id,
+    reviewId,
+    shownOnSite: reply.shownOnSite,
+    emailed: reply.emailed,
+    ...(reply.emailUnconfirmed
+      ? {
+          emailUnconfirmed: true,
+          notice:
+            "We could not confirm the email. It may have arrived, so we will not send it again by ourselves.",
+        }
+      : {}),
+  };
+}
+
 function postReply(
   ctx: Ctx,
   reviewId: string,
   input: Parameters<ReviewsAdminClient["postReply"]>[1],
+  replyCommands: Map<string, SampleReplyReceipt>,
 ): ReplyResult {
-  const review = requireDecided(ctx.state, reviewId);
+  const review =
+    input.expectedSource === undefined
+      ? requireDecided(ctx.state, reviewId)
+      : requireReplySource(ctx.state, reviewId, input.expectedSource);
   if (review.state !== "published") fail(409, "illegal_transition");
   const body = cleanBody(input.body, 2000);
   assertReplyAllowed(body, input.leadOverride);
   if (input.emailed && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(input.recipientEmail ?? "")) {
     fail(422, "invalid_content", { reason: "recipient_required" });
   }
+  if (input.replyId !== undefined && (typeof input.replyId !== "string" || !isUuid(input.replyId)))
+    fail(400, "invalid_command", { field: "replyId" });
+  const replyId = input.replyId?.toLowerCase();
+  const key = input.commandId?.toLowerCase() ?? replyId;
+  const recipient = input.emailed ? input.recipientEmail!.trim().toLowerCase() : null;
+  const receipt = key ? replyCommands.get(key) : undefined;
+  if (receipt) {
+    if (!replyId || receipt.id !== replyId)
+      fail(409, "command_conflict", { reason: "reply_already_attempted" });
+    const prior = review.replies.find((reply) => reply.id === replyId);
+    if (
+      !prior ||
+      receipt.reviewId !== reviewId ||
+      prior.body !== body ||
+      receipt.recipient !== recipient ||
+      (!prior.emailed && prior.shownOnSite !== input.shownOnSite)
+    )
+      fail(409, "command_conflict", { reason: "reply_id_taken" });
+    if (input.shownOnSite && !prior.shownOnSite && !prior.emailUnconfirmed) {
+      showReply(ctx, reviewId, replyId);
+      return replyResult(reviewId, { ...prior, shownOnSite: true });
+    }
+    return replyResult(reviewId, prior);
+  }
+  if (replyId && Array.from(replyCommands.values()).some((saved) => saved.id === replyId))
+    fail(409, "command_conflict", { reason: "reply_id_taken" });
+  const emailStatus = input.emailed ? ctx.replyEmailStatus() : undefined;
   const reply: StoredReply = {
-    id: nextId(ctx.state, "reply"),
+    id: replyId ?? nextId(ctx.state, "reply"),
     body,
-    shownOnSite: input.shownOnSite,
+    shownOnSite: input.shownOnSite && emailStatus !== "unconfirmed",
     emailed: input.emailed,
+    ...(emailStatus ? { emailStatus } : {}),
+    ...(emailStatus === "unconfirmed" ? { emailUnconfirmed: true as const } : {}),
     createdAt: ctx.now(),
   };
   review.replies.push(reply);
-  return {
-    id: reply.id,
-    reviewId,
-    shownOnSite: reply.shownOnSite,
-    emailed: reply.emailed,
-  };
+  if (key) replyCommands.set(key, { id: reply.id, reviewId, recipient });
+  return replyResult(reviewId, reply);
 }
 
 function setAttributes(
@@ -2323,8 +2477,12 @@ function generateSummary(ctx: Ctx, productId: string, force: boolean | undefined
   return out(summary);
 }
 
-function draftReply(state: State, reviewId: string): AdminAiReplyDraft {
-  const review = requireDecided(state, reviewId);
+function draftReply(
+  state: State,
+  reviewId: string,
+  expectedSource?: ReplySource,
+): AdminAiReplyDraft {
+  const review = requireReplySource(state, reviewId, expectedSource);
   const name = firstName(review.authorDisplayName);
   const product = productTitle(review.productId).toLowerCase();
   const draftBody =
@@ -2413,6 +2571,8 @@ function updateAnswer(
     const current = entry.answers[index];
     if (current === undefined) continue;
     if (current.state === "erased") fail(404, "not_found");
+    if (patch.state === "published" && entry.question.state !== "published")
+      fail(409, "illegal_transition", { reason: "question_not_published" });
     let body = current.body;
     if (patch.body !== undefined) {
       if (current.authorKind !== "merchant")
@@ -2573,178 +2733,33 @@ function createWebhook(
   return { endpoint: out(endpoint), signingSecret: `whsec_sample_${randomHex(16)}` };
 }
 
-const QUESTION_KEY = /^[a-z0-9][a-z0-9_-]{0,48}$/;
-const MAX_ENABLED_QUESTIONS = 25;
-const MAX_QUESTIONS = 100;
-const QUESTION_COMMON_FIELDS = [
-  "label",
-  "helpText",
-  "required",
-  "enabled",
-  "sortOrder",
-  "scope",
-  "productIds",
-] as const;
-const QUESTION_KIND_FIELDS: Readonly<Record<CustomQuestionKind, readonly string[]>> = {
-  scale_1_5: ["lowLabel", "midLabel", "highLabel"],
-  single_choice: ["options"],
-  multi_choice: ["options", "maxSelections"],
-  profile_attribute: ["options", "displayOnReviewCard"],
-};
-
-interface QuestionIssue {
-  readonly field: string;
-  readonly code: string;
-}
-
-function textIssue(value: unknown, field: string, min: number, max: number): QuestionIssue[] {
-  if (value === undefined) return [{ field, code: "required" }];
-  if (typeof value !== "string") return [{ field, code: "invalid_type" }];
-  if (value.trim().length < min) return [{ field, code: "too_short" }];
-  return value.length > max ? [{ field, code: "too_long" }] : [];
-}
-
-function optionIssues(options: unknown): QuestionIssue[] {
-  if (!Array.isArray(options)) return [{ field: "options", code: "invalid_type" }];
-  const issues: QuestionIssue[] = [];
-  if (options.length < 2) issues.push({ field: "options", code: "too_few_options" });
-  if (options.length > 12) issues.push({ field: "options", code: "too_many_options" });
-  const seen = new Set<string>();
-  options.forEach((option: unknown, index) => {
-    const field = `options[${index}]`;
-    const bad = textIssue(option, field, 1, 40);
-    issues.push(...bad);
-    if (bad.length > 0) return;
-    const key = (option as string).trim().toLowerCase();
-    if (seen.has(key)) issues.push({ field, code: "duplicate_option" });
-    seen.add(key);
-  });
-  return issues;
-}
-
-function scopeIssues(scope: unknown, productIds: unknown): QuestionIssue[] {
-  if (scope !== "store" && scope !== "products") return [{ field: "scope", code: "invalid_type" }];
-  if (!Array.isArray(productIds)) return [{ field: "productIds", code: "invalid_type" }];
-  if (scope === "store")
-    return productIds.length > 0 ? [{ field: "productIds", code: "out_of_range" }] : [];
-  const issues: QuestionIssue[] = [];
-  if (productIds.length === 0) issues.push({ field: "productIds", code: "required" });
-  if (productIds.length > 500) issues.push({ field: "productIds", code: "too_many_product_ids" });
-  if (new Set(productIds).size !== productIds.length)
-    issues.push({ field: "productIds", code: "duplicate_product_id" });
-  return issues;
-}
-
-function maxSelectionsIssues(maxSelections: unknown, options: unknown): QuestionIssue[] {
-  const field = "maxSelections";
-  if (typeof maxSelections !== "number" || !Number.isInteger(maxSelections))
-    return [{ field, code: "invalid_type" }];
-  const tooMany = Array.isArray(options) && maxSelections > options.length;
-  return maxSelections < 1 || maxSelections > 5 || tooMany ? [{ field, code: "out_of_range" }] : [];
-}
-
-/** Mirrors the API's definition rules closely enough for the sample panel to show real refusals. */
-function questionIssues(candidate: Rec): QuestionIssue[] {
-  const issues: QuestionIssue[] = [
-    ...textIssue(candidate.attributeKey, "attributeKey", 1, 49),
-    ...textIssue(candidate.label, "label", 1, 60),
-    ...scopeIssues(candidate.scope, candidate.productIds),
-  ];
-  if (typeof candidate.attributeKey === "string" && !QUESTION_KEY.test(candidate.attributeKey))
-    issues.push({ field: "attributeKey", code: "invalid_pattern" });
-  if (candidate.helpText !== null)
-    issues.push(...textIssue(candidate.helpText, "helpText", 0, 200));
-  for (const field of ["required", "enabled"])
-    if (typeof candidate[field] !== "boolean") issues.push({ field, code: "invalid_type" });
-  const { sortOrder } = candidate;
-  if (typeof sortOrder !== "number" || !Number.isInteger(sortOrder))
-    issues.push({ field: "sortOrder", code: "invalid_type" });
-  else if (sortOrder < 0 || sortOrder > 10_000)
-    issues.push({ field: "sortOrder", code: "out_of_range" });
-  if (candidate.kind === "scale_1_5") {
-    for (const field of ["lowLabel", "midLabel", "highLabel"])
-      issues.push(...textIssue(candidate[field], field, 1, 36));
-  } else {
-    issues.push(...optionIssues(candidate.options));
-  }
-  if (candidate.kind === "multi_choice")
-    issues.push(...maxSelectionsIssues(candidate.maxSelections, candidate.options));
-  if (candidate.kind === "profile_attribute" && typeof candidate.displayOnReviewCard !== "boolean")
-    issues.push({ field: "displayOnReviewCard", code: "invalid_type" });
-  const wording = {
-    attributeKey: candidate.attributeKey,
-    label: candidate.label,
-    helpText: candidate.helpText,
-    options: candidate.options,
-    lowLabel: candidate.lowLabel,
-    midLabel: candidate.midLabel,
-    highLabel: candidate.highLabel,
-  };
-  for (const field of findForbiddenSignals(JSON.parse(JSON.stringify(wording)) as unknown))
-    issues.push({ field, code: "forbidden_signal" });
-  return issues;
-}
-
-function refuseQuestion(issues: readonly QuestionIssue[]): void {
-  if (issues.length > 0) fail(400, "invalid_command", { reason: "invalid_question", issues });
-}
-
-function unknownFields(body: Rec, allowed: ReadonlySet<string>): QuestionIssue[] {
-  return Object.keys(body)
-    .filter((field) => !allowed.has(field))
-    .map((field) => ({
-      field,
-      code: ["kind", "attributeKey", "id"].includes(field) ? "immutable_field" : "unknown_field",
-    }));
+function checkQuestionLimit(
+  questions: readonly CustomQuestion[],
+  addsQuestion: boolean,
+  enablesQuestion: boolean,
+) {
+  const reason = questionLimitReason(
+    { total: questions.length, enabled: questions.filter((q) => q.enabled).length },
+    { addsQuestion, enablesQuestion },
+  );
+  if (reason) fail(400, "invalid_command", { reason });
 }
 
 function createCustomQuestion(ctx: Ctx, input: CustomQuestionInput): CustomQuestion {
-  const body: Rec = isRecord(input) ? input : {};
-  const kind = body.kind as CustomQuestionKind;
-  if (!Object.hasOwn(QUESTION_KIND_FIELDS, kind))
-    return fail(400, "invalid_command", {
-      reason: "invalid_question",
-      issues: [{ field: "kind", code: "invalid_type" }],
-    });
-  const allowed = new Set<string>([
-    "kind",
-    "attributeKey",
-    ...QUESTION_COMMON_FIELDS,
-    ...QUESTION_KIND_FIELDS[kind],
-  ]);
-  refuseQuestion(
-    unknownFields(body, allowed).map((issue) => ({ ...issue, code: "unknown_field" })),
-  );
-  const optionCount = Array.isArray(body.options) ? body.options.length : 0;
-  const candidate: Rec = {
-    helpText: null,
-    required: false,
-    enabled: true,
-    sortOrder: 0,
-    scope: "store",
-    productIds: [],
-    ...(kind === "multi_choice" ? { maxSelections: Math.min(5, optionCount) } : {}),
-    ...(kind === "profile_attribute" ? { displayOnReviewCard: false } : {}),
-    ...body,
-  };
-  refuseQuestion(questionIssues(candidate));
+  const parsed = parseCustomQuestionCreate(input);
+  if (!parsed.ok)
+    return fail(400, "invalid_command", { reason: "invalid_question", issues: parsed.error });
   const questions = ctx.state.customQuestions;
-  if (questions.some((question) => question.attributeKey === candidate.attributeKey))
+  if (questions.some((question) => question.attributeKey === parsed.value.attributeKey))
     fail(409, "command_conflict", { reason: "attribute_key_taken" });
-  if (questions.length >= MAX_QUESTIONS)
-    fail(400, "invalid_command", { reason: "too_many_questions" });
-  if (
-    candidate.enabled === true &&
-    questions.filter((q) => q.enabled).length >= MAX_ENABLED_QUESTIONS
-  )
-    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  checkQuestionLimit(questions, true, parsed.value.enabled);
   const at = ctx.now();
   const question = {
-    ...candidate,
+    ...parsed.value,
     id: nextId(ctx.state, "cq"),
     createdAt: at,
     updatedAt: at,
-  } as unknown as CustomQuestion;
+  };
   questions.push(question);
   return out(question);
 }
@@ -2758,21 +2773,16 @@ function updateCustomQuestion(
   const index = questions.findIndex((question) => question.id === questionId);
   const current = questions[index];
   if (current === undefined) return fail(404, "not_found");
-  const body: Rec = isRecord(patch) ? patch : {};
-  refuseQuestion(
-    unknownFields(
-      body,
-      new Set<string>([...QUESTION_COMMON_FIELDS, ...QUESTION_KIND_FIELDS[current.kind]]),
-    ),
-  );
-  const next = { ...current, ...body, updatedAt: ctx.now() } as unknown as CustomQuestion;
-  refuseQuestion(questionIssues(next as unknown as Rec));
-  if (
-    next.enabled &&
-    !current.enabled &&
-    questions.filter((question) => question.enabled).length >= MAX_ENABLED_QUESTIONS
-  )
-    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  const parsed = parseCustomQuestionPatch(current, patch);
+  if (!parsed.ok)
+    return fail(400, "invalid_command", { reason: "invalid_question", issues: parsed.error });
+  checkQuestionLimit(questions, false, parsed.value.enabled && !current.enabled);
+  const next = {
+    ...parsed.value,
+    id: current.id,
+    createdAt: current.createdAt,
+    updatedAt: ctx.now(),
+  };
   questions[index] = next;
   return out(next);
 }
@@ -2950,11 +2960,12 @@ function attributionSummary(now: Date, days: number): AdminAttributionSummary {
   };
 }
 
-function experimentLift(experimentId: string): ExperimentLiftReport {
+function experimentLift(experimentId: string): CheckoutLiftReport {
   const totals = EXPERIMENT_TOTALS[experimentId] ?? fail(404, "not_found");
   const control = totals[0] ?? fail(404, "not_found");
   return {
     experimentId,
+    currencyCode: "USD",
     controlVariantKey: control.variantKey,
     variants: totals.map((row) =>
       row === control
@@ -3587,6 +3598,7 @@ const REQUEST_POLICY_PROFILE_KEYS = [
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
+  "defaultLocale",
   "pageSize",
   "showVerifiedBadge",
   "showPhotos",
@@ -3978,8 +3990,17 @@ function parseWidgets(
   for (const message of themeIssues) {
     issues.push({ path: "widgets.theme", code: "invalid_value", message });
   }
+  const defaultLocale = raw.defaultLocale === undefined ? base.defaultLocale : raw.defaultLocale;
+  if (defaultLocale !== undefined && !isLocale(defaultLocale)) {
+    issues.push({
+      path: "widgets.defaultLocale",
+      code: "invalid_value",
+      message: `Use one of: ${SUPPORTED_LOCALES.join(", ")}.`,
+    });
+  }
   return {
     defaultSort: read.choice(raw, "defaultSort", base.defaultSort, ["most_recent"]),
+    ...(isLocale(defaultLocale) ? { defaultLocale } : {}),
     pageSize: read.int(raw, "pageSize", base.pageSize, 1, 50),
     showVerifiedBadge: read.bool(raw, "showVerifiedBadge", base.showVerifiedBadge),
     showPhotos: read.bool(raw, "showPhotos", base.showPhotos),
@@ -4807,16 +4828,23 @@ function renderRequestEmail(state: State, input: RequestEmailPreviewInput): Requ
     "emailTemplate",
     issues,
   );
-  const step = input.step ?? "first";
-  if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+  const step = previewEmailStep(input.step, issues);
+  if (input.locale !== undefined && !isLocale(input.locale)) {
+    issues.push(`locale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
+  }
   if (issues.length > 0) fail(400, "invalid_content", { issues });
+  const locale = input.locale ?? state.profile.widgets.defaultLocale;
   return renderReviewRequestEmail({
     template,
     step,
+    ...(locale ? { locale } : {}),
     storeName: policy.senderName ?? "Your store",
-    collectUrl: `${SAMPLE_API_URL}${PREVIEW_COLLECT_PATH}`,
+    collectUrl: `${SAMPLE_API_URL}${previewCollectPath(locale)}`,
     items: SAMPLE_EMAIL_ITEMS,
-    incentiveDisclosure: state.program.enabled ? state.program.disclosureText : null,
+    incentiveDisclosure:
+      state.program.enabled && hasCapability(state.billing.entitlements, "incentiveCoupons")
+        ? state.program.disclosureText
+        : null,
     postalAddress: policy.postalAddress,
     unsubscribeUrl: null,
   });
@@ -5028,6 +5056,7 @@ function emailTemplateFromConfig(raw: unknown, issues: ConfigValidationIssue[]):
 }
 const WIDGETS_CONFIG_KEYS = [
   "default_sort",
+  "default_locale",
   "page_size",
   "show_verified_badge",
   "show_photos",
@@ -5401,6 +5430,7 @@ function configResources(
     },
     widgets: {
       default_sort: w.defaultSort,
+      ...(w.defaultLocale !== undefined ? { default_locale: w.defaultLocale } : {}),
       page_size: w.pageSize,
       show_verified_badge: w.showVerifiedBadge,
       show_photos: w.showPhotos,
@@ -6662,6 +6692,8 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     else slot.setUTCDate(slot.getUTCDate() + (unit === "week" ? 7 : 1));
   }
   const products = [...new Set(current.map((review) => review.productId))];
+  const requests = SAMPLE_REQUESTS[range];
+  const publishedOrders = Math.floor(requests.reviewed * 0.85);
   return {
     range,
     sinceAt: since,
@@ -6677,7 +6709,38 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
       stars: [stars(1), stars(2), stars(3), stars(4), stars(5)],
     },
     overall: rate(published),
-    requests: SAMPLE_REQUESTS[range],
+    requests,
+    requestCohort: {
+      measuredAt: at,
+      schedule: {
+        due: requests.sent + 9,
+        sent: requests.sent,
+        late: 8,
+        skipped: 5,
+        failed: 1,
+        unconfirmed: 3,
+      },
+      delivered: Math.floor(requests.sent * 0.92),
+      opened: Math.floor(requests.sent * 0.61),
+      clicked: Math.floor(requests.sent * 0.4),
+      bounced: Math.floor(requests.sent * 0.03),
+      published: publishedOrders,
+      // A single order can include several reviewed products.
+      products: [
+        { productId: KETTLE, share: 0.5 },
+        { productId: MUG, share: 0.4 },
+        { productId: TRAY, share: 0.25 },
+        {
+          productId:
+            "fieldwork-goods/home/kitchen-and-dining/barware/espresso-cups/stoneware/sea-blue/hand-glazed-ceramic-espresso-cup-and-saucer-set",
+          share: 0.15,
+        },
+      ].map(({ productId, share }) => ({
+        productId,
+        submitted: Math.floor(requests.reviewed * share),
+        published: Math.floor(publishedOrders * share),
+      })),
+    },
     timeline: slots.map((startAt, index) => ({
       startAt: since !== null && startAt < since ? since : startAt,
       count: written.filter(
@@ -6753,6 +6816,8 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   const limit = readLimit(options.limit, 25, 100);
   const offset = readOffset(options.offset);
   const { state: wanted, rating, productId, subject, replied } = options;
+  if (replied !== undefined && typeof replied !== "boolean" && !isReplyScope(replied))
+    fail(400, "invalid_command");
   if (wanted !== undefined && !DECIDED_STATES.includes(wanted)) fail(400, "invalid_command");
   if (rating !== undefined && ![1, 2, 3, 4, 5].includes(rating)) fail(400, "invalid_command");
   const search = options.search?.trim().toLowerCase();
@@ -6760,9 +6825,41 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   const matches = decidedReviews(state)
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
+    .filter(() => !options.source || options.source === "request_email")
+    .filter((review) => {
+      const item = state.followUps.get(review.id);
+      return (
+        (!options.tag || !!item?.tags.includes(options.tag)) &&
+        (!options.escalation || !!item?.escalated === (options.escalation === "open")) &&
+        (!options.assignment ||
+          (options.assignment === "mine"
+            ? item?.owner === "demo"
+            : !!item?.owner === (options.assignment === "assigned")))
+      );
+    })
+    .filter((review) => !options.buyer || review.verifiedBuyer === (options.buyer === "verified"))
+    .filter((review) =>
+      options.media === "image" || options.media === "video"
+        ? review.media.some((m) => m.kind === options.media)
+        : !options.media || review.media.length > 0 === (options.media === "with"),
+    )
+    .filter(
+      (review) => !options.products || options.products.split(",").includes(review.productId ?? ""),
+    )
+    .filter(
+      (review) => !options.from || review.submittedAt.toISOString().slice(0, 10) >= options.from,
+    )
+    .filter(
+      (review) =>
+        !options.through || review.submittedAt.toISOString().slice(0, 10) <= options.through,
+    )
     .filter((review) => rating === undefined || review.decided.rating === rating)
     .filter(() => subject !== "store")
-    .filter((review) => replied === undefined || review.replies.length > 0 === replied)
+    .filter(({ replies }) => {
+      if (replied === undefined) return true;
+      if (typeof replied === "boolean") return replies.length > 0 === replied;
+      return replies.length > 0 && replies.some((r) => r.shownOnSite) === (replied === "site");
+    })
     .filter(
       (review) =>
         search === undefined ||
@@ -6772,7 +6869,16 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
         ),
     )
     .toSorted((a, b) => b.submittedAt.getTime() - a.submittedAt.getTime())
-    .map(decidedItem);
+    .map((review) => {
+      const item = decidedItem(review);
+      const team = state.followUps.get(review.id);
+      return team
+        ? {
+            ...item,
+            followUp: { tags: [...team.tags], escalated: team.escalated, assigned: !!team.owner },
+          }
+        : item;
+    });
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }
 
@@ -6803,14 +6909,154 @@ function listQuestions(
   );
 }
 
+import { validTemplateSet, type ReplyTemplates } from "../../../../src/domain/reply-templates.ts";
+import {
+  isReplyScope,
+  isSavedView,
+  type ReviewWorkspace,
+} from "../../../../src/domain/review-views.ts";
+import { streamCsvRecords } from "../../../../src/domain/streaming-import.ts";
+import {
+  importRowConflict,
+  normalizeJudgemeRecord,
+  normalizeOkendoRecord,
+  normalizeYotpoRecord,
+} from "../../../../src/domain/csv-vendors.ts";
+import { planChanges } from "../../../../src/domain/bulk-follow-up.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
+  const replyCommands = new Map<string, SampleReplyReceipt>();
+  let replySet: ReplyTemplates = { version: 0, templates: [], canManage: true };
+  let previewKey = "",
+    previewId = 0;
+  let workspace: ReviewWorkspace = { version: 0, views: [], shared: [] };
   const { state } = ctx;
   return {
     async getModerationQueue() {
-      return waitingReviews(state).flatMap((review) => moderationItem(review) ?? []);
+      return waitingReviews(state).flatMap(
+        (review) => moderationItem(review, state.followUps.get(review.id) ?? emptyFollowUp()) ?? [],
+      );
     },
     async getModerationItem(reviewId) {
-      return moderationItem(requireReview(state, reviewId)) ?? fail(404, "not_found");
+      return (
+        moderationItem(
+          requireReview(state, reviewId),
+          state.followUps.get(reviewId) ?? emptyFollowUp(),
+        ) ?? fail(404, "not_found")
+      );
+    },
+    async bulkReviewFollowUp(filters, cmd) {
+      const rows = listDecided(state, { ...filters, limit: 100 }).items.map((item) => ({
+        id: item.id,
+        ...(state.followUps.get(item.id) ?? emptyFollowUp()),
+      }));
+      const key = JSON.stringify([
+        filters,
+        cmd.action,
+        cmd.tag,
+        cmd.exclude,
+        rows.map((r) => [r.id, r.version]),
+      ]);
+      if (!cmd.confirm) {
+        previewKey = key;
+        previewId++;
+      }
+      const selection = previewId.toString(16).padStart(64, "0");
+      if (cmd.confirm && (cmd.confirm !== selection || key !== previewKey))
+        fail(409, "command_conflict");
+      const changes = planChanges(rows, cmd);
+      if (cmd.confirm) {
+        for (const { row, tags, escalated, event } of changes) {
+          state.followUps.set(row.id, {
+            version: row.version + 1,
+            tags,
+            escalated,
+            owner: row.owner,
+            note: row.note,
+            history: [
+              { by: "demo", whenMs: ctx.now().getTime(), changes: [event] },
+              ...row.history.slice(0, 19),
+            ],
+          });
+        }
+      }
+      return {
+        changes: changes.length,
+        matched: rows.length,
+        excluded: cmd.exclude.length,
+        applied: !!cmd.confirm,
+        selection,
+      };
+    },
+    async setPendingEscalation(id, edit) {
+      const review = requireReview(state, id);
+      if (review.state !== "pending" || !review.pending) return fail(404, "not_found");
+      const current = state.followUps.get(id) ?? emptyFollowUp();
+      if (review.pending.n !== edit.revision || current.version !== edit.version)
+        return fail(409, "command_conflict");
+      const record = updatePendingEscalation(
+        current,
+        parsePendingEscalation(edit),
+        review.pending.n,
+        "demo",
+        ctx.now().getTime(),
+      );
+      state.followUps.set(id, record);
+      return { version: record.version, escalated: record.escalated };
+    },
+    async getReviewFollowUp(id) {
+      requireDecided(state, id);
+      return structuredClone(
+        visibleFollowUp(state.followUps.get(id) ?? emptyFollowUp(), id, "demo", true),
+      );
+    },
+    async saveReviewFollowUp(id, edit) {
+      const review = requireDecided(state, id);
+      const record = updateFollowUp(
+        state.followUps.get(id) ?? emptyFollowUp(),
+        edit,
+        "demo",
+        true,
+        ctx.now().getTime(),
+        {
+          state: review.state,
+          published: review.decided.n,
+          product: review.productId,
+          variant: null,
+        },
+      );
+      state.followUps.set(id, record);
+      return structuredClone(visibleFollowUp(record, id, "demo", true));
+    },
+    async exportReviewRows(options = {}) {
+      const rows = [];
+      for (let offset = 0; ; offset += 100) {
+        const page = listDecided(state, { ...options, offset, limit: 100 });
+        for (const {
+          id,
+          subjectKind,
+          productId,
+          state: status,
+          revisionN,
+          rating,
+          submittedAt,
+        } of page.items)
+          rows.push({ id, subjectKind, productId, state: status, revisionN, rating, submittedAt });
+        if (offset + page.items.length >= page.total) return rows;
+      }
+    },
+    async exportReviewRatings(options = {}) {
+      const products = new Map<string, number[]>();
+      for (let offset = 0; ; offset += 100) {
+        const page = listDecided(state, { ...options, offset, limit: 100 });
+        for (const row of page.items) {
+          const id = row.productId!;
+          const stars = products.get(id) ?? [0, 0, 0, 0, 0];
+          stars[row.rating - 1] = (stars[row.rating - 1] ?? 0) + 1;
+          products.set(id, stars);
+        }
+        if (offset + page.items.length >= page.total) break;
+      }
+      return [...products].map(([id, stars]) => ({ scope: "product" as const, id, stars }));
     },
     async listDecidedReviews(options = {}) {
       return listDecided(state, options);
@@ -6826,6 +7072,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         revision: { n, title, body, rating },
         decision,
         replyCount: review.replies.length,
+        ...(review.replies.some((reply) => reply.emailUnconfirmed)
+          ? { unconfirmedEmail: true }
+          : {}),
         flags: review.decided.flags,
       });
     },
@@ -6846,8 +7095,32 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         offset,
       });
     },
-    async getReviewTimeline(reviewId) {
+    async getReviewTimeline(reviewId, options) {
       const review = requireReview(state, reviewId);
+      if (options) {
+        const target = review.decisions.find(
+          (row) =>
+            row.actor.kind === "person" &&
+            (row.action === "publish" || row.action === "reject") &&
+            (options.batchId !== undefined
+              ? row.commandId === `${options.batchId}:${reviewId}`
+              : row.id === options.decisionId),
+        );
+        if (!target) return fail(404, "not_found");
+        const records = review.decisions.filter(
+          (row) =>
+            row.actor.kind === "person" &&
+            (row.id === target.id || row.revertsDecisionId === target.id),
+        );
+        return out({
+          reviewId,
+          entries: records.map((row): AdminAuditEntry => ({
+            kind: "decision",
+            at: row.at,
+            decision: { ...row, evidence: null, actor: { ...row.actor, id: null } },
+          })),
+        });
+      }
       const entries = review.timeline.toSorted((a, b) => a.at.getTime() - b.at.getTime());
       return out({ reviewId, entries });
     },
@@ -6993,6 +7266,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async getSyndicationAnalytics(days) {
       return syndicationAnalytics(state, ctx.now(), days);
     },
+    async getShopIntake() {
+      return out(state.shopIntake);
+    },
     async syncShopApp(input) {
       if (!SAMPLE_PRODUCTS.some((product) => product.id === input.productId))
         fail(404, "not_found");
@@ -7063,13 +7339,41 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return { contentType: "image/svg+xml", bytes: new TextEncoder().encode(PREVIEW_SVG) };
     },
     async postReply(reviewId, input) {
-      return postReply(ctx, reviewId, input);
+      if (
+        (input.expectedSource !== undefined || input.commandId !== undefined) &&
+        (typeof input.commandId !== "string" || !isUuid(input.commandId))
+      )
+        fail(400, "invalid_command", { field: "commandId" });
+      return postReply(ctx, reviewId, input, replyCommands);
     },
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);
     },
     async showReply(reviewId, replyId) {
       return showReply(ctx, reviewId, replyId);
+    },
+    async getFitEvidence(_productId, _variantId, language = "en") {
+      const end = ctx.now().getTime(),
+        span = 28 * 86400000;
+      const period = (until: number) => ({
+        from: new Date(until - span).toISOString(),
+        untilExclusive: new Date(until).toISOString(),
+        sampled: 0,
+        truncated: false,
+        matched: 0,
+        mentions: { narrow: 0, wide: 0, standard: 0 },
+        citations: [],
+      });
+      return {
+        topic: "width",
+        language,
+        current: period(end),
+        previous: period(end - span),
+        status: "insufficient",
+        narrowShareChangePoints: null,
+        recurringNarrowFit: false,
+        fallback: "read_reviews",
+      };
     },
     async listQaQueue(options) {
       return listQuestions(state, options);
@@ -7089,8 +7393,8 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async generateAiSummary(productId, options) {
       return generateSummary(ctx, productId, options?.force);
     },
-    async draftAiReply(reviewId) {
-      return draftReply(state, reviewId);
+    async draftAiReply(reviewId, expectedSource) {
+      return draftReply(state, reviewId, expectedSource);
     },
     async translateReview(reviewId, targetLang) {
       return translateReview(ctx, reviewId, targetLang);
@@ -7352,6 +7656,68 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async getAttributionSummary(options = {}) {
       return attributionSummary(ctx.now(), options.days ?? 30);
     },
+    async getReplyTemplates() {
+      return structuredClone(replySet);
+    },
+    async setReplyTemplates(input) {
+      if (!validTemplateSet(input)) fail(400, "invalid_command");
+      if (input.version !== replySet.version) fail(409, "command_conflict");
+      replySet = {
+        templates: structuredClone(input.templates),
+        version: input.version + 1,
+        canManage: true,
+      };
+      return structuredClone(replySet);
+    },
+    async getReviewViews() {
+      return structuredClone(workspace);
+    },
+    async setReviewViews(input) {
+      if (input.version !== workspace.version) fail(409, "command_conflict");
+      if (
+        input.views.length > 12 ||
+        !input.views.every(isSavedView) ||
+        input.views.filter((v) => v.defaultView).length > 1
+      )
+        fail(400, "invalid_command");
+      workspace = {
+        version: workspace.version + 1,
+        views: structuredClone(input.views),
+        shared: [],
+      };
+      return structuredClone(workspace);
+    },
+    async previewImport(input) {
+      const rows = [];
+      const parse =
+        input.format === "judgeme"
+          ? normalizeJudgemeRecord
+          : input.format === "okendo"
+            ? normalizeOkendoRecord
+            : normalizeYotpoRecord;
+      for await (const { record, rowIndex } of streamCsvRecords([input.payload], {
+        strictColumns: true,
+        source: importSource(input.format),
+      })) {
+        const row = parse(record);
+        const conflict = row && importRowConflict(row);
+        rows.push({
+          row: rowIndex + 1 + (input.part?.offset ?? 0),
+          action:
+            !row || conflict
+              ? ("reject" as const)
+              : row.sourceStatus === "published"
+                ? ("create" as const)
+                : ("hold" as const),
+          reason: conflict ?? row?.sourceStatus ?? "invalid_content",
+          productId: row?.productId ?? null,
+          sourceVariantId: null,
+          rating: row?.scoreConflict ? null : (row?.rating ?? null),
+          privateReply: !!row?.replyBody && !row.replyIsPublic,
+        });
+      }
+      return { id: "sample", rows };
+    },
     async runImport(input) {
       const report = runImport(input);
       const at = ctx.now();
@@ -7410,7 +7776,11 @@ export function createSampleReviewsAdminClient(
   options: SampleReviewsAdminClientOptions = {},
 ): ReviewsAdminClient {
   const now = options.now ?? (() => new Date());
-  const ctx: Ctx = { state: createState(now()), now };
+  const ctx: Ctx = {
+    state: createState(now()),
+    now,
+    replyEmailStatus: options.replyEmailStatus ?? (() => "accepted"),
+  };
   const client = buildClient(ctx);
   return options.latencyMs !== undefined && options.latencyMs > 0
     ? withLatency(client, options.latencyMs)

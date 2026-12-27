@@ -3,6 +3,7 @@ export type ReviewErrorCode =
   | "illegal_transition"
   | "actor_not_allowed"
   | "no_pending_revision"
+  | "pending_media"
   | "command_conflict"
   | "invalid_command_id"
   | "invalid_content"

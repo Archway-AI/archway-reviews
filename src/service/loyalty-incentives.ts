@@ -7,7 +7,7 @@
 import type { LoyaltyProvider, LoyaltySettings } from "../domain/ecosystem-integrations.ts";
 import { signOutboundWebhookPayload } from "../domain/outbound-webhooks.ts";
 import { getIssuance } from "../store/incentives.ts";
-import type { DeliveryHandler } from "./integration-handlers.ts";
+import type { DeliveryHandler, ReviewSubject } from "./integration-handlers.ts";
 
 export const LOYALTY_AWARD_TOPIC = "loyalty.points_awarded";
 export const LOYALTY_USER_AGENT = "ArchwayReviews-Loyalty/1";
@@ -18,7 +18,8 @@ export interface LoyaltyAwardInput {
   readonly reviewId: string;
   readonly productId: string | null;
   readonly points: number;
-  readonly shopifyCustomerId: string | null;
+  readonly host: ReviewSubject["host"];
+  readonly customerId: string | null;
   readonly email: string | null;
   readonly occurredAt: Date;
 }
@@ -31,7 +32,11 @@ export interface LoyaltyAwardBody {
   readonly productId: string | null;
   readonly points: number;
   readonly reason: "product_review";
-  readonly customer: { readonly shopifyCustomerId: string | null; readonly email: string | null };
+  readonly customer: {
+    readonly shopifyCustomerId: string | null;
+    readonly commerceCustomerId?: string | null;
+    readonly email: string | null;
+  };
   readonly disclosure: { readonly kind: "points"; readonly disclosed: true };
   readonly occurredAt: string;
 }
@@ -45,7 +50,10 @@ export function buildLoyaltyAwardBody(input: LoyaltyAwardInput): LoyaltyAwardBod
     productId: input.productId,
     points: input.points,
     reason: "product_review",
-    customer: { shopifyCustomerId: input.shopifyCustomerId, email: input.email },
+    customer:
+      input.host === "shopify"
+        ? { shopifyCustomerId: input.customerId, email: input.email }
+        : { shopifyCustomerId: null, commerceCustomerId: input.customerId, email: input.email },
     disclosure: { kind: "points", disclosed: true },
     occurredAt: input.occurredAt.toISOString(),
   };
@@ -79,9 +87,10 @@ export const prepareLoyaltyAward: DeliveryHandler = async (ctx) => {
       reviewId: subject.reviewId,
       productId: subject.productId,
       points: issuance.rewardValue,
-      shopifyCustomerId: subject.customerId,
+      host: subject.host,
+      customerId: subject.customerId,
       email: subject.email,
-      occurredAt: ctx.now,
+      occurredAt: issuance.issuedAt,
     }),
   );
   const timestampSec = Math.floor(ctx.now.getTime() / 1000);

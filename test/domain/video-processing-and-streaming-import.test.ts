@@ -5,6 +5,7 @@ import { ReviewError } from "../../src/domain/errors.ts";
 import { csvRecords } from "../../src/domain/import-key.ts";
 import {
   batchByCountAndBytes,
+  replayableCsv,
   streamCsvRecordBatches,
   streamCsvRecords,
   type StreamingCsvOptions,
@@ -212,6 +213,31 @@ function retainedHeap() {
 }
 
 describe("streaming CSV", () => {
+  it("preserves split Unicode and copies reused bytes for replay without lifting the upload cap", async () => {
+    const csv = "\uFEFFid,body\n1,🥄" + "é".repeat(19_000);
+    const split = csv.indexOf("🥄") + 1;
+    expect(await replayableCsv([csv.slice(0, split), csv.slice(split)])).toBe(csv);
+    async function* reused() {
+      const data = Buffer.from(csv);
+      const part = Buffer.alloc(111);
+      for (let i = 0; i < data.length; i += part.length) {
+        const n = data.copy(part, 0, i, i + part.length);
+        yield part.subarray(0, n);
+      }
+    }
+    expect(await replayableCsv(reused())).toBe(csv);
+    await expect(replayableCsv([Uint8Array.of(0xff)])).rejects.toMatchObject({
+      detail: { reason: "csv_invalid_utf8" },
+    });
+    await expect(replayableCsv(["雪".repeat(6 * 1024 * 1024)])).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+    const mib = new Uint8Array(1024 * 1024);
+    await expect(replayableCsv(Array.from({ length: 17 }, () => mib))).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+  });
+
   it("parses BOM, multiline/escaped values, and UTF-8 across 7-byte chunks", async () => {
     const csv = Buffer.from(
       '\uFEFF ID ,Body,Rating\r\n1,"A🥄 café\r\n""Nice, mug""",5\n\n2,雪,4\r3,Works',
@@ -261,6 +287,28 @@ describe("streaming CSV", () => {
     expect(Object.hasOwn(row!.record, "__proto__")).toBe(true);
     expect(row!.record["__proto__"]).toBe("x");
     expect(row!.record["constructor"]).toBe("y");
+  });
+
+  it("keeps independent rows with repeated and special headers across a short record", async () => {
+    const csv = "ID,Body,__proto__,body,constructor,1\n1,first,x,last,c,y\n2,second";
+    const [full, short] = await collect([csv]);
+    expect(Object.keys(full!.record)).toEqual(["1", "id", "body", "__proto__", "constructor"]);
+    expect(Object.values(full!.record)).toEqual(["y", "1", "last", "x", "c"]);
+    expect(Object.values(short!.record)).toEqual(["", "2", "", "", ""]);
+    expect(Object.getPrototypeOf(short!.record)).toBe(Object.prototype);
+    await expect(collect([csv], { strictColumns: true })).rejects.toMatchObject({
+      detail: { reason: "csv_duplicate_columns" },
+    });
+  });
+
+  it("counts a non-BMP field as four bytes even across the text slice boundary", async () => {
+    const padding = "a".repeat(16 * 1024 - 3);
+    const csv = "h\n" + padding + "🍵";
+    const maxFieldBytes = padding.length + 4;
+    expect((await collect([csv], { maxFieldBytes }))[0]!.record.h).toBe(padding + "🍵");
+    await expect(collect([csv], { maxFieldBytes: maxFieldBytes - 1 })).rejects.toMatchObject({
+      detail: { reason: "csv_field_too_large" },
+    });
   });
 
   it("enforces the default column, field-byte, and row-byte caps", async () => {

@@ -1,3 +1,11 @@
+import {
+  MAX_DECIDED_RESPONSE_BYTES,
+  REVIEW_EXPORT_LIMIT,
+  type ReviewExportRow,
+} from "../domain/review-export.ts";
+import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
+import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
+import type { ExtraReviewFilters, ReplyFilter } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
 import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
@@ -7,16 +15,18 @@ import { storedProductNames } from "./product-names.ts";
 import { takeWithinByteBudget } from "./reads.ts";
 
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
-export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
+export { MAX_DECIDED_RESPONSE_BYTES };
 const PAGE_ENVELOPE_BYTES = 256;
 const REPLY_PREVIEW_CHARS = 2_000;
 
-export interface DecidedReviewFilter {
+export interface DecidedReviewFilter extends ExtraReviewFilters {
+  /** From the signed actor only. Never deserialize this value from query parameters. */
+  readonly operatorId?: string;
   readonly state?: DecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
   readonly subject?: "product" | "store";
-  readonly replied?: boolean;
+  readonly replied?: ReplyFilter;
   readonly search?: string;
   readonly limit: number;
   readonly offset: number;
@@ -27,6 +37,7 @@ export interface DecidedReviewReply {
   readonly body: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
+  readonly emailStatus?: "unconfirmed" | "queued" | "accepted";
   /** The mail service may or may not have the email. */
   readonly emailUnconfirmed?: true;
   readonly createdAt: Date;
@@ -62,10 +73,12 @@ export interface DecidedReviewListItem {
     readonly actorRole: string | null;
   };
   readonly replyCount: number;
+  readonly unconfirmedEmail?: boolean | undefined;
   /** The start of the newest reply. Absent from an API older than the Studio. */
   readonly latestReply?: Pick<DecidedReviewReply, "body" | "shownOnSite" | "createdAt"> | null;
   /** Where the review came from, as in `review_source`. Absent from an API older than the Studio. */
   readonly source?: string;
+  readonly followUp?: { tags: readonly string[]; assigned: boolean; escalated: boolean } | null;
   readonly mediaCount: number;
   readonly attributes: readonly DecidedReviewAttribute[];
   /** Screening flags of the decided revision only, never of a pending edit. */
@@ -87,10 +100,10 @@ export interface DecidedReviewReplyPage {
   readonly offset: number;
 }
 
-type ItemRow = Omit<
-  DecidedReviewListItem,
-  "decision" | "attributes" | "flags" | "latestReply" | "productName"
-> & {
+type ItemRow = Omit<DecidedReviewListItem, "decision" | "latestReply" | "productName"> & {
+  readonly replyBody: string | null;
+  readonly replyOnSite: boolean | null;
+  readonly replyAt: Date | null;
   readonly decisionId: string;
   readonly decisionKind: DecisionAction;
   readonly decisionReason: RejectionReason | null;
@@ -103,7 +116,8 @@ export const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (c
 const DECIDED_REVIEW = `r.tenant_id = $1 and r.state in ('published', 'rejected', 'unpublished')`;
 
 /** A decision `d` that can be effective: review scope, not a revert, and not undone by one. */
-const CANDIDATE_DECISION = `d.scope = 'review' and d.action <> 'revert'
+const REVIEW_DECISION = `d.scope = 'review' and d.action <> 'revert'`;
+const CANDIDATE_DECISION = `${REVIEW_DECISION}
   and not exists (select 1 from decision x where x.tenant_id = d.tenant_id
     and x.review_id = d.review_id and x.reverts_decision_id = d.id)`;
 
@@ -111,10 +125,18 @@ const CANDIDATE_DECISION = `d.scope = 'review' and d.action <> 'revert'
  * Only the decided revision (16 CFR 465): the published revision for published and unpublished
  * reviews, the rejected one for rejected reviews. A pending edit is never selected, matched or
  * filtered on.
+ *
+ * Probe the (review_id, n) primary key once. Joining on tenant inside the probe can
+ * build a tenant-wide bitmap per review before statistics refresh. LIMIT keeps the
+ * unique lookup separate. Both the tenant join and row security still apply.
  */
-const DECIDED_REVISION = `join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
-  and v.n = case when r.state = 'rejected' then eff.revision_n
-                 else coalesce(r.published_revision, eff.revision_n) end`;
+const DECIDED_REVISION = `join lateral (
+    select tenant_id, n, rating, title, body from review_revision
+    where review_id = r.id
+      and n = case when r.state = 'rejected' then eff.revision_n
+                   else coalesce(r.published_revision, eff.revision_n) end
+    limit 1
+  ) v on v.tenant_id = r.tenant_id`;
 
 const EFFECTIVE_DECISION = `join lateral (
     select d.id, d.action, d.reason_code, d.at, d.actor_role, d.revision_n
@@ -141,38 +163,108 @@ const DECIDED_FROM_REVISIONS = `from review r
  * `limit 1`: an `exists` becomes a semi-join, which the planner may hash over a full scan of
  * `decision`.
  */
-const DECIDED_FROM_REVIEWS = `from review r
-  join lateral (select 1 from decision d
+const HAS_DECISION = `join lateral (select 1 from decision d
     where d.tenant_id = r.tenant_id and d.review_id = r.id and ${CANDIDATE_DECISION}
-    limit 1) decided on true
+    limit 1) decided on true`;
+const DECIDED_FROM_REVIEWS = `from review r ${HAS_DECISION}
   where ${DECIDED_REVIEW}`;
 
-/** A published review's rating is `r.published_rating`, so only other ratings and search read `v`. */
-function filterSql(
-  filter: DecidedReviewFilter,
-  params: unknown[],
-): { readonly sql: string; readonly readsRevision: boolean } {
+/**
+ * A published review identifies its revision without a decision walk.
+ * Start with this tenant's matching ratings. Check the actual publication
+ * pointer before probing for a surviving decision, even if a cached rating
+ * has drifted. LIMIT keeps the review lookup on its unique key.
+ */
+const PUBLISHED_BY_RATING = `from review_revision v
+  join lateral (
+    select id, tenant_id, published_revision, submitted_at, state, product_id,
+           subject_kind, source, app_verification_status
+    from review where id = v.review_id limit 1
+  ) r on r.tenant_id = v.tenant_id and r.published_revision = v.n
+  ${HAS_DECISION}
+  where v.tenant_id = $1 and ${DECIDED_REVIEW}`;
+
+/**
+ * Start the partial decision index at this tenant's lowest review ID.
+ * Filtering the lower bound by state can scan a pending-only store.
+ * EXCEPT removes exact reversal targets. INTERSECT counts each decided
+ * review with a surviving decision once.
+ */
+const COUNT_INBOX = `select count(*)::int as total from (
+  select r.id from review r where ${DECIDED_REVIEW}
+  intersect
+  select review_id from (
+    select d.review_id, d.id from decision d
+    where d.tenant_id = $1 and ${REVIEW_DECISION}
+      and d.review_id >= (select id from review where tenant_id = $1 order by id limit 1)
+    except
+    select review_id, reverts_decision_id from decision
+    where tenant_id = $1 and reverts_decision_id is not null
+  ) effective
+) decided`;
+
+/** Match rating and text against the same decided revision the operator sees. */
+function filterSql(filter: DecidedReviewFilter, params: unknown[]) {
   const clauses: string[] = [];
   let readsRevision = false;
   const param = (value: unknown) => {
     params.push(value);
     return `$${params.length}`;
   };
+  if (filter.assignment || filter.escalation || filter.tag) {
+    const follow =
+      "select 1 from review_follow_up f where f.tenant_id=r.tenant_id and f.review_id=r.id";
+    const present: string[] = [];
+    if (filter.tag) present.push(`f.tags @> array[${param(filter.tag)}]::text[]`);
+    if (filter.assignment === "mine") present.push(`f.owner_id=${param(filter.operatorId)}`);
+    if (filter.assignment === "assigned") present.push("f.owner_id is not null");
+    if (filter.escalation === "open") present.push("f.escalated");
+    if (present.length) clauses.push(`exists(${follow} and ${present.join(" and ")})`);
+    // Untouched reviews have no follow-up row and are unassigned with no escalation.
+    if (filter.assignment === "unassigned")
+      clauses.push(`not exists(${follow} and f.owner_id is not null)`);
+    if (filter.escalation === "none") clauses.push(`not exists(${follow} and f.escalated)`);
+  }
+  if (filter.source) clauses.push(`r.source = ${param(filter.source)}::review_source`);
+  if (filter.products)
+    clauses.push(`r.product_id = any(${param(filter.products.split(","))}::text[])`);
+  if (filter.from)
+    clauses.push(`r.submitted_at >= ${param(filter.from + "T00:00:00Z")}::timestamptz`);
+  if (filter.through)
+    clauses.push(
+      `r.submitted_at < (${param(filter.through + "T00:00:00Z")}::timestamptz + interval '24 hours')`,
+    );
+  if (filter.buyer)
+    clauses.push(
+      `r.app_verification_status ${filter.buyer === "verified" ? "=" : "<>"} 'verified_buyer'`,
+    );
+  if (filter.media) {
+    const kind =
+      filter.media === "image" || filter.media === "video"
+        ? ` and m.kind=${param(filter.media)}::media_kind`
+        : "";
+    clauses.push(
+      `${filter.media === "without" ? "not " : ""}exists(select 1 from review_media m where m.tenant_id=r.tenant_id and m.review_id=r.id${kind})`,
+    );
+  }
   if (filter.state !== undefined)
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
-  if (filter.rating !== undefined && filter.state === "published") {
-    clauses.push(`r.published_rating = ${param(filter.rating)}`);
-  } else if (filter.rating !== undefined) {
+  if (filter.rating !== undefined) {
     clauses.push(`v.rating = ${param(filter.rating)}`);
     readsRevision = true;
   }
   if (filter.subject !== undefined)
     clauses.push(`r.subject_kind = ${param(filter.subject)}::subject_kind`);
-  if (filter.replied !== undefined)
-    clauses.push(
-      `${filter.replied ? "" : "not "}exists (select 1 from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id)`,
-    );
+  if (filter.replied !== undefined) {
+    const replies = "select 1 from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id";
+    if (filter.replied !== "site")
+      clauses.push(`${filter.replied ? "" : "not "}exists (${replies})`);
+    if (filter.replied === "site" || filter.replied === "private")
+      clauses.push(
+        `${filter.replied === "site" ? "" : "not "}exists (${replies} and p.shown_on_site)`,
+      );
+  }
   if (filter.search !== undefined) {
     const p = param(`%${escapeLike(filter.search)}%`);
     clauses.push(
@@ -183,6 +275,76 @@ function filterSql(
   return { sql: clauses.map((clause) => ` and ${clause}`).join(""), readsRevision };
 }
 
+const DECIDED_FROM_EFFECTIVE_REVISION = `from review r ${EFFECTIVE_DECISION} ${DECIDED_REVISION}
+  where ${DECIDED_REVIEW}`;
+
+/** Aggregate the whole selection in one snapshot. No review text, replies or buyer fields.
+ * Never return a truncated file that would look like a complete reconciliation. */
+export async function decidedRatingSnapshot(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<RatingSnapshot[] | null> {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  const { rows } = await db.query<RatingSnapshot>(
+    `select r.subject_kind::text as scope, coalesce(r.product_id,'site') as id,
+      array[count(*) filter(where v.rating=1), count(*) filter(where v.rating=2),
+            count(*) filter(where v.rating=3), count(*) filter(where v.rating=4),
+            count(*) filter(where v.rating=5)]::int[] as stars
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
+     group by r.subject_kind,r.product_id
+     order by r.subject_kind,r.product_id
+     limit 10001`,
+    params,
+  );
+  if (rows.length > 10000 || Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES)
+    return null;
+  return rows;
+}
+
+/** One database snapshot. Refuse overflow rather than return a plausible partial file.
+ * Use the page's ordering and effective revision, including when a newer edit is pending. */
+export async function decidedReviewExport(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<ReviewExportRow[] | null> {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  const { rows } = await db.query<ReviewExportRow>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
+      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
+     order by r.submitted_at desc,r.id desc limit ${REVIEW_EXPORT_LIMIT + 1}`,
+    params,
+  );
+  return rows.length > REVIEW_EXPORT_LIMIT ||
+    Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES
+    ? null
+    : rows;
+}
+
+/** Read just identities and team flags. No reviewer or private note content enters a bulk plan. */
+export async function followUpSelection(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+) {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  const { rows } = await db.query<TeamRow & { revision: number; state: string }>(
+    `select chosen.*,coalesce(f.version,0) as version,coalesce(f.tags,'{}'::text[]) as tags,coalesce(f.escalated,false) as escalated
+   from (select r.id,r.state,v.n as revision
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
+     order by r.id limit ${FOLLOW_UP_LIMIT + 1}) chosen
+   left join review_follow_up f on f.tenant_id=$1 and f.review_id=chosen.id order by chosen.id`,
+    params,
+  );
+  return rows;
+}
+
+/** Keep ID selection, hydration and flags in the same repeatable-read tenant transaction. */
 export async function decidedReviewPage(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -190,16 +352,38 @@ export async function decidedReviewPage(
 ): Promise<DecidedReviewPage> {
   const params: unknown[] = [tenantId];
   const filters = filterSql(filter, params);
-  const matched =
-    (filters.readsRevision ? DECIDED_FROM_REVISIONS : DECIDED_FROM_REVIEWS) + filters.sql;
-  const { rows: counted } = await db.query<{ total: number }>(
-    `select count(*)::int as total ${matched}`,
-    params,
+  const publishedRating =
+    filter.state === "published" && filter.rating !== undefined && filter.search === undefined;
+  const revisionSource = publishedRating ? PUBLISHED_BY_RATING : DECIDED_FROM_REVISIONS;
+  const matched = (filters.readsRevision ? revisionSource : DECIDED_FROM_REVIEWS) + filters.sql;
+  const pageOrder = `order by r.submitted_at desc, r.id desc
+    limit $${params.length + 1} offset $${params.length + 2}`;
+  const pageParams = [...params, filter.limit, filter.offset];
+  // Search and rating already read every matching revision to count the result.
+  // Retain only IDs and timestamps in PostgreSQL, then hydrate the selected IDs.
+  const count = filters.sql ? `select count(*)::int as total ${matched}` : COUNT_INBOX;
+  const { rows: counted } = await db.query<{ total: number; ids?: string[] }>(
+    filters.readsRevision
+      ? `with matches as materialized (select r.id, r.submitted_at ${matched})
+          select count(*)::int as total, array(select r.id from matches r ${pageOrder}) as ids
+          from matches`
+      : count,
+    filters.readsRevision ? pageParams : params,
   );
+  // The count and page share a snapshot. Avoid walking the skipped decisions
+  // for a deep unfiltered window the count already proves empty.
+  const total = counted[0]?.total ?? 0;
+  if (!filters.sql && filter.offset >= 1_000 && filter.offset >= total)
+    return { items: [], total, limit: filter.limit, offset: filter.offset };
+  const ids = counted[0]?.ids;
+  const selection = ids
+    ? "unnest($2::uuid[]) page(id)"
+    : `(select r.id ${matched} ${pageOrder}) page`;
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
        r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       case when f.review_id is not null then jsonb_build_object('tags',f.tags,'assigned',f.owner_id is not null,'escalated',f.escalated) end as "followUp",
        r.affiliation::text as affiliation,
        (coalesce(r.incentive ->> 'kind' = 'free_product', false)
          or coalesce((r.incentive ->> 'disclosed')::boolean, false)) as "incentiveDisclosed",
@@ -207,58 +391,38 @@ export async function decidedReviewPage(
        v.n as "revisionN", v.rating, v.title, v.body,
        eff.id as "decisionId", eff.action as "decisionKind", eff.reason_code as "decisionReason",
        eff.at as "decisionAt", eff.actor_role as "decisionActorRole",
+       latest.body as "replyBody", latest.shown_on_site as "replyOnSite", latest.posted_at as "replyAt",
+       coalesce((select json_agg(json_build_object('id',sf.id,'check',sf.check_kind,'span',sf.span,'status',sf.status)
+                       order by sf.created_at,sf.id)
+          from screening_flag sf where sf.tenant_id=r.tenant_id and sf.review_id=r.id
+          and sf.revision_n=v.n), '[]'::json) as flags,
+       coalesce((select json_agg(json_build_object('attributeKey',a.attribute_key,'attributeLabel',a.attribute_label,
+                                   'valueText',a.value_text,'numericScale',a.numeric_scale) order by a.attribute_key)
+          from review_attribute a where a.tenant_id=r.tenant_id and a.review_id=r.id), '[]'::json) as attributes,
+       exists (select 1 from reply_command c
+               where c.tenant_id=r.tenant_id and c.review_id=r.id and c.email_status='unconfirmed') as "unconfirmedEmail",
        (select count(*)::int from reply p
          where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
        (select count(*)::int from review_media m
          where m.tenant_id = r.tenant_id and m.review_id = r.id) as "mediaCount"
-     from (
-       select r.id ${matched}
-       order by r.submitted_at desc, r.id desc
-       limit $${params.length + 1} offset $${params.length + 2}
-     ) page
+     from ${selection}
      join review r on r.tenant_id = $1 and r.id = page.id
+     left join review_follow_up f on f.tenant_id=r.tenant_id and f.review_id=r.id
      ${EFFECTIVE_DECISION}
      ${DECIDED_REVISION}
+     left join lateral (
+       select left(p.body, ${REPLY_PREVIEW_CHARS}) as body, p.shown_on_site, p.posted_at
+       from reply p where p.tenant_id=r.tenant_id and p.review_id=r.id
+       order by p.posted_at desc,p.id desc limit 1
+     ) latest on true
      order by r.submitted_at desc, r.id desc`,
-    [...params, filter.limit, filter.offset],
+    ids ? [tenantId, ids] : pageParams,
   );
-  const ids = rows.map((row) => row.id);
-  const attributes = new Map<string, DecidedReviewAttribute[]>();
-  const flags = new Map<string, FlagView[]>();
-  const replies = new Map<string, NonNullable<DecidedReviewListItem["latestReply"]>>();
-  if (ids.length > 0) {
-    const { rows: replyRows } = await db.query<
-      NonNullable<DecidedReviewListItem["latestReply"]> & { reviewId: string }
-    >(
-      `select distinct on (review_id) review_id as "reviewId", left(body, $3) as body,
-         shown_on_site as "shownOnSite", posted_at as "createdAt"
-       from reply where tenant_id = $1 and review_id = any($2::uuid[])
-       order by review_id, posted_at desc, id desc`,
-      [tenantId, ids, REPLY_PREVIEW_CHARS],
-    );
-    for (const { reviewId, ...reply } of replyRows) replies.set(reviewId, reply);
-    const { rows: flagRows } = await db.query<FlagView & { reviewId: string }>(
-      `select f.review_id as "reviewId", f.id, f.check_kind as "check", f.span, f.status
-       from unnest($2::uuid[], $3::int[]) as page(review_id, revision_n)
-       join screening_flag f on f.tenant_id = $1 and f.review_id = page.review_id
-         and f.revision_n = page.revision_n
-       order by f.created_at, f.id`,
-      [tenantId, ids, rows.map((row) => row.revisionN)],
-    );
-    for (const { reviewId, ...flag } of flagRows) {
-      flags.set(reviewId, [...(flags.get(reviewId) ?? []), flag]);
-    }
-    const { rows: attributeRows } = await db.query<DecidedReviewAttribute & { reviewId: string }>(
-      `select review_id as "reviewId", attribute_key as "attributeKey",
-         attribute_label as "attributeLabel", value_text as "valueText",
-         numeric_scale as "numericScale"
-       from review_attribute where tenant_id = $1 and review_id = any($2::uuid[])
-       order by attribute_key`,
-      [tenantId, ids],
-    );
-    for (const { reviewId, ...attribute } of attributeRows) {
-      attributes.set(reviewId, [...(attributes.get(reviewId) ?? []), attribute]);
-    }
+  // A repeatable-read page can be short if a chosen revision is missing.
+  // Reject it before byte budgeting. Refilling from later IDs would duplicate
+  // items when the caller advances its offset on the original result set.
+  if (rows.length !== Math.max(0, Math.min(filter.limit, total - filter.offset))) {
+    throw new Error("Decided review page does not match the selected window");
   }
   // One lookup for the page: in the select list it would also run for every row `offset` skips.
   const names = await storedProductNames(
@@ -268,8 +432,20 @@ export async function decidedReviewPage(
   );
   const items = takeWithinByteBudget(
     rows.map(
-      ({ decisionId, decisionKind, decisionReason, decisionAt, decisionActorRole, ...row }) => ({
+      ({
+        decisionId,
+        decisionKind,
+        decisionReason,
+        decisionAt,
+        decisionActorRole,
+        replyBody,
+        replyOnSite,
+        replyAt,
+        unconfirmedEmail,
+        ...row
+      }) => ({
         ...row,
+        ...(unconfirmedEmail ? { unconfirmedEmail } : {}),
         productName: names.get(row.productId ?? "") ?? null,
         decision: {
           id: decisionId,
@@ -278,9 +454,10 @@ export async function decidedReviewPage(
           at: decisionAt,
           actorRole: decisionActorRole,
         },
-        latestReply: replies.get(row.id) ?? null,
-        attributes: attributes.get(row.id) ?? [],
-        flags: flags.get(row.id) ?? [],
+        latestReply:
+          replyAt && replyBody !== null && replyOnSite !== null
+            ? { body: replyBody, shownOnSite: replyOnSite, createdAt: replyAt }
+            : null,
       }),
     ),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
@@ -288,22 +465,24 @@ export async function decidedReviewPage(
   );
   return {
     items,
-    total: counted[0]?.total ?? 0,
+    total,
     limit: items.length < rows.length ? items.length : filter.limit,
     offset: filter.offset,
   };
 }
 
-export async function decidedReviewReplyCount(
+export async function decidedReviewReplyStats(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
-): Promise<number> {
-  const { rows } = await db.query<{ total: number }>(
-    `select count(*)::int as total from reply where tenant_id = $1 and review_id = $2`,
+) {
+  const { rows } = await db.query<{ total: number; unconfirmedEmail: boolean }>(
+    `select count(*)::int as total,
+       exists(select 1 from reply_command where tenant_id=$1 and review_id=$2 and email_status='unconfirmed') as "unconfirmedEmail"
+     from reply where tenant_id = $1 and review_id = $2`,
     [tenantId, reviewId],
   );
-  return rows[0]?.total ?? 0;
+  return rows[0]!;
 }
 
 export async function decidedReviewReplyPage(
@@ -312,23 +491,27 @@ export async function decidedReviewReplyPage(
   reviewId: string,
   page: { readonly limit: number; readonly offset: number },
 ): Promise<DecidedReviewReplyPage> {
-  const total = await decidedReviewReplyCount(db, tenantId, reviewId);
-  const { rows } = await db.query<DecidedReviewReply & { unconfirmed: boolean }>(
-    `select id, body, shown_on_site as "shownOnSite", emailed, posted_at as "createdAt",
-       exists (
-         select 1 from mail_send_idempotency s
-         where s.tenant_id = $1 and s.scoped_key = reply.tenant_id || ':reply:' || reply.id
-           and s.record->>'state' <> 'completed'
-       ) as unconfirmed
-     from reply where tenant_id = $1 and review_id = $2
-     order by posted_at, id
+  const { total } = await decidedReviewReplyStats(db, tenantId, reviewId);
+  const { rows } = await db.query<
+    Omit<DecidedReviewReply, "emailStatus"> & {
+      emailStatus: NonNullable<DecidedReviewReply["emailStatus"]> | null;
+    }
+  >(
+    `select r.id, r.body, r.shown_on_site as "shownOnSite", r.emailed, r.posted_at as "createdAt",
+       case when c.email_status='refused' then 'unconfirmed' else c.email_status end as "emailStatus"
+     from reply r left join reply_command c on c.tenant_id=r.tenant_id and c.review_id=r.review_id
+       and c.reply_id=r.id and c.email_status is not null
+     where r.tenant_id = $1 and r.review_id = $2
+     order by r.posted_at, r.id
      limit $3 offset $4`,
     [tenantId, reviewId, page.limit, page.offset],
   );
   const items = takeWithinByteBudget(
-    rows.map(({ unconfirmed, ...reply }) =>
-      unconfirmed ? { ...reply, emailUnconfirmed: true as const } : reply,
-    ),
+    rows.map(({ emailStatus, ...reply }) => ({
+      ...reply,
+      ...(emailStatus ? { emailStatus } : {}),
+      ...(emailStatus === "unconfirmed" ? { emailUnconfirmed: true as const } : {}),
+    })),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
     page.limit,
   );

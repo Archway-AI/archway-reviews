@@ -15,10 +15,12 @@ import {
   type DecisionRecord,
   parseDecisionCommand,
   type DecisionCommand,
+  type DecisionLookup,
 } from "../domain/decision.ts";
 import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { reconcileExpiredMediaUploadIntentsInTx } from "./media-storage.ts";
+import { replyMailKeys } from "./reply-mail-key.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
@@ -28,6 +30,7 @@ import {
   type IntegrityReport,
 } from "../domain/integrity.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { preserveErasedOrderReward } from "../store/incentives.ts";
 import type { ModerationAlertRecord } from "../domain/moderation-alerts.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
@@ -92,7 +95,9 @@ import { productList, type ListedProduct } from "../store/product-list.ts";
 import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
-  decidedReviewReplyCount,
+  decidedRatingSnapshot,
+  decidedReviewExport,
+  decidedReviewReplyStats,
   decidedReviewReplyPage,
   MAX_DECIDED_RESPONSE_BYTES,
   type DecidedReviewFilter,
@@ -102,6 +107,7 @@ import {
 import {
   decisionByCommandId,
   decisionById,
+  decisionHistory,
   decisionsForReview,
   effectiveReviewDecisionId,
   insertDecision,
@@ -200,6 +206,7 @@ import {
   lockTenantRedactionGateShared,
   lockTenantState,
   readPolicyVersion,
+  readTenantStateWithGeneration,
   tenantExists,
   type TenantRow,
 } from "../store/tenants.ts";
@@ -303,6 +310,8 @@ export interface SubmitReviewInput {
   readonly incentive?: {
     readonly kind: "none" | "coupon" | "points" | "product" | "free_product";
     readonly disclosed: boolean;
+    readonly offerRef?: string;
+    readonly awardBlocked?: true;
   };
 }
 
@@ -342,6 +351,7 @@ export interface DecidedReviewView {
   readonly flags: readonly FlagView[];
   /** Reply bodies are paged through `listReviewReplies`, never embedded. */
   readonly replyCount: number;
+  readonly unconfirmedEmail?: boolean;
 }
 
 export interface ReviewReplyListOptions {
@@ -367,11 +377,18 @@ export const DECIDED_REVIEW_LIMITS = {
   maxSearchChars: 120,
 } as const;
 
-function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
+import { isReplyScope, validExtraFilters } from "../domain/review-views.ts";
+export function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
   const { limit = DECIDED_REVIEW_LIMITS.defaultLimit, offset = 0, ...filters } = options;
   if (
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
+    !validExtraFilters(filters) ||
+    (filters.replied !== undefined &&
+      typeof filters.replied !== "boolean" &&
+      !isReplyScope(filters.replied)) ||
+    (filters.assignment === "mine" && !filters.operatorId) ||
+    !!(filters.products && filters.productId) ||
     limit > DECIDED_REVIEW_LIMITS.maxLimit ||
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
@@ -469,6 +486,7 @@ export interface ReviewCore {
     command: unknown,
     actor: DecideActor,
     commandId: string,
+    guard?: "no_pending_media",
   ): Promise<DecisionRecord>;
   resolveFlag(tenantId: string, flagId: string, event: FlagEvent, actor: Actor): Promise<void>;
   setReviewAffiliation(
@@ -586,8 +604,8 @@ export interface ReviewCore {
   }>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
-  moderationQueue(tenantId: string, limit?: number): Promise<ModerationItem[]>;
-  moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
+  moderationQueue(tenantId: string, limit?: number, team?: boolean): Promise<ModerationItem[]>;
+  moderationItem(tenantId: string, reviewId: string, team?: boolean): Promise<ModerationItem>;
   /** Person-only, rating-blind per-media reject/restore without rejecting the entire review. */
   moderateMedia(
     tenantId: string,
@@ -608,6 +626,14 @@ export interface ReviewCore {
     options?: ProductListOptions,
   ): Promise<{ readonly items: readonly ListedProduct[] }>;
   /** Published, rejected and unpublished reviews only; never pending, received or erased. */
+  exportReviewRows(
+    tenantId: string,
+    options?: DecidedReviewListOptions,
+  ): ReturnType<typeof decidedReviewExport>;
+  exportReviewRatings(
+    tenantId: string,
+    options?: DecidedReviewListOptions,
+  ): ReturnType<typeof decidedRatingSnapshot>;
   listDecidedReviews(
     tenantId: string,
     options?: DecidedReviewListOptions,
@@ -617,7 +643,11 @@ export interface ReviewCore {
     reviewId: string,
     options?: ReviewReplyListOptions,
   ): Promise<DecidedReviewReplyPage>;
-  auditTimeline(tenantId: string, reviewId: string): Promise<AuditEntry[]>;
+  auditTimeline(
+    tenantId: string,
+    reviewId: string,
+    filter?: string | { readonly batchId: string },
+  ): Promise<AuditEntry[]>;
   integrityReport(
     tenantId: string,
     window: { from: Date; to: Date },
@@ -847,6 +877,7 @@ async function applyDecision(
   actor: Actor,
   commandId: string,
   now: Date,
+  guard?: "no_pending_media",
 ): Promise<{ readonly record: DecisionRecord; readonly replayed: boolean }> {
   if (review.state === "erased") throw new ReviewError("illegal_transition");
   const replay = await decisionByCommandId(db, review.tenantId, commandId);
@@ -900,6 +931,16 @@ async function applyDecision(
         current: covered,
       });
     }
+  }
+
+  // Collection and import lock this same tenant/review before attaching media. A text
+  // revision alone cannot tell us whether a new upload arrived since the moderator read it.
+  if (command.action === "publish" && guard === "no_pending_media") {
+    const pending = await db.query(
+      "select 1 from review_media where tenant_id = $1 and review_id = $2 and status = 'pending' limit 1",
+      [review.tenantId, review.id],
+    );
+    if (pending.rows.length > 0) throw new ReviewError("pending_media");
   }
 
   let revisionN = review.currentRevision;
@@ -958,8 +999,9 @@ async function applyDecision(
       });
   }
 
-  // The auto_publish rule screens text only. A photo nobody has looked at keeps waiting.
+  // Later uploads require a decision by media ID, even on an ordinary publish or revert.
   if (
+    guard !== "no_pending_media" &&
     !(actor.kind === "rule" && actor.name === "auto_publish") &&
     (event === "publish" ||
       event === "publish_revision" ||
@@ -967,7 +1009,7 @@ async function applyDecision(
   ) {
     await db.query(
       `update review_media set status = 'published'
-       where tenant_id = $1 and review_id = $2 and status = 'pending'`,
+       where tenant_id = $1 and review_id = $2 and status = 'pending' and not requires_media_approval`,
       [review.tenantId, review.id],
     );
   }
@@ -1244,6 +1286,7 @@ function toModerationItem(row: QueueRow): ModerationItem {
       ? { n: row.pubN, title: row.pubTitle, body: row.pubBody }
       : null;
   return {
+    ...(row.escalation ? { escalation: row.escalation } : {}),
     review: {
       id: row.id,
       subjectKind: row.subjectKind,
@@ -1298,6 +1341,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     if (!isUuid(tenantId)) throw new ReviewError("not_found");
     return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
   };
+
+  // A decision between the count and the page must not change the list's snapshot.
+  function readDecided<T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> {
+    if (!isUuid(tenantId)) throw new ReviewError("not_found");
+    return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
+      const tenant = await readTenantStateWithGeneration(db, tenantId);
+      if (!tenant || tenant.state !== "active") throw new ReviewError("not_found");
+      return fn(db);
+    });
+  }
 
   async function emitPublished(
     tenantId: string,
@@ -1774,7 +1827,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async decide(tenantId, reviewId, rawCommand, actor, commandId) {
+    async decide(tenantId, reviewId, rawCommand, actor, commandId, guard) {
       const parsed = parseDecisionCommand(rawCommand);
       if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
       if ((actor as Actor).kind === "rule") throw new ReviewError("actor_not_allowed");
@@ -1788,7 +1841,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const { record: decision, replayed } =
             command.action === "change_reason"
               ? await applyChangeReason(db, review, command, actor, commandId, clock.now())
-              : await applyDecision(db, review, command, actor, commandId, clock.now());
+              : await applyDecision(db, review, command, actor, commandId, clock.now(), guard);
           let meta:
             | {
                 customerId: string | null;
@@ -1958,7 +2011,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       await ttx(tenantId, async (db) => {
         // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
         // redaction itself finalizes erasures.
-        await lockTenantState(db, tenantId);
+        const tenantState = await lockTenantState(db, tenantId);
+        // Erasure takes the exclusive gate before changing review state. Under the shared
+        // gate an erased review cannot gain another reservation. Lock its order before
+        // its review, as collection does. The order flag and the scrub commit together.
+        await lockTenantRedactionGateShared(db, tenantId);
+        if (tenantState !== "redacting") {
+          await preserveErasedOrderReward(db, tenantId, reviewId, keyring);
+        }
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -1997,15 +2057,30 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("select set_config('reviews.erasing', 'off', true)");
         await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         const replies = await db.query<{ id: string }>(
-          "delete from reply where review_id = $1 returning id",
-          [reviewId],
+          `with removed as (
+             delete from reply where tenant_id = $1 and review_id = $2 returning id
+           ), attempts as (
+             delete from reply_command where tenant_id = $1 and review_id = $2 returning reply_id
+           )
+           select id from removed union select reply_id from attempts`,
+          [tenantId, reviewId],
         );
         if (replies.rows.length > 0) {
           await db.query(
             "delete from mail_send_idempotency where tenant_id = $1 and scoped_key = any($2::text[])",
-            [tenantId, replies.rows.map((reply) => `${tenantId}:reply:${reply.id}`)],
+            [
+              tenantId,
+              replies.rows.flatMap((reply) => {
+                const { scopedKey, legacyKey } = replyMailKeys(tenantId, reviewId, reply.id);
+                return [scopedKey, legacyKey];
+              }),
+            ],
           );
         }
+        await db.query("delete from collection_command where tenant_id=$1 and review_id=$2", [
+          tenantId,
+          reviewId,
+        ]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
           tenantId,
@@ -2027,7 +2102,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query(
           `update incentive_issuance
            set state = 'erased',
-               coupon_code = null,
+               coupon_code = null, emailed_at = null,
                erased_at = $3,
                revocation_pending = (external_discount_id is not null and revoked_at is null)
            where tenant_id = $1 and review_id = $2 and state <> 'erased'`,
@@ -2268,10 +2343,27 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_erased_order_key where tenant_id = $1", [tenantId]);
         await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
         await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
+        // A bounded redaction pass can reach this sweep before every review has
+        // been erased. Scrub retained reservations before awaiting late receipts.
+        if (!hostGrantEnded) {
+          await db.query(
+            `update incentive_issuance
+                set state = 'erased', coupon_code = null, emailed_at = null,
+                    erased_at = coalesce(erased_at, $2),
+                    revocation_pending = (external_discount_id is not null and revoked_at is null)
+              where tenant_id = $1 and state <> 'erased'`,
+            [tenantId, clock.now()],
+          );
+        }
         await db.query(
-          "delete from incentive_issuance where tenant_id = $1 and (not revocation_pending or $2)",
+          `delete from incentive_issuance i where i.tenant_id = $1 and
+            ($2 or (i.unresolved_creates = 0 and not i.revocation_pending and not exists (
+              select 1 from incentive_additional_receipt a
+              where a.tenant_id = i.tenant_id and a.review_id = i.review_id and a.revocation_pending
+            )))`,
           [tenantId, hostGrantEnded],
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
@@ -2280,6 +2372,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
+        await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
+        await db.query("delete from collection_command where tenant_id = $1", [tenantId]);
+        await db.query("delete from reply_command where tenant_id = $1", [tenantId]);
+        await db.query("delete from reply_templates where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_follow_up where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_workspace where tenant_id = $1", [tenantId]);
+        await db.query("delete from import_reply_restriction where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(
           "delete from product_rating_summary where tenant_id = $1 and published_count = 0",
@@ -2618,17 +2717,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         ? ttx(tenantId, (db) => tombstoneHits(db, tenantId, probe))
         : Promise.resolve({ importKey: false, refs: [] }),
 
-    async moderationQueue(tenantId, limit = MAX_QUEUE_ITEMS) {
+    async moderationQueue(tenantId, limit = MAX_QUEUE_ITEMS, team = false) {
       if (!isUuid(tenantId)) return [];
       const rows = await ttx(tenantId, (db) =>
-        queueRows(db, tenantId, Math.min(MAX_QUEUE_ITEMS, limit)),
+        queueRows(db, tenantId, Math.min(MAX_QUEUE_ITEMS, limit), team),
       );
       return takeWithinByteBudget(rows.map(toModerationItem), MAX_QUEUE_RESPONSE_BYTES, limit);
     },
 
-    async moderationItem(tenantId, reviewId) {
+    async moderationItem(tenantId, reviewId, team = false) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId));
+      const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId, { team }));
       if (!row) throw new ReviewError("not_found");
       return toModerationItem(row);
     },
@@ -2802,7 +2901,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const revision = await revisionWithRating(db, reviewId, n);
         if (!revision) throw new ReviewError("not_found");
         const flags = await flagsFor(db, reviewId, n);
-        const replyCount = await decidedReviewReplyCount(db, tenantId, reviewId);
+        const { total: replyCount, unconfirmedEmail } = await decidedReviewReplyStats(
+          db,
+          tenantId,
+          reviewId,
+        );
         const names = await storedProductNames(db, tenantId, [review.productId]);
         const view = {
           id: review.id,
@@ -2815,6 +2918,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           },
           decision: shownDecision(effective),
           replyCount,
+          ...(unconfirmedEmail ? { unconfirmedEmail } : {}),
         };
         const shownFlags = flags.map((flag) => ({
           ...flag,
@@ -2845,7 +2949,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async listDecidedReviews(tenantId, options = {}) {
       const filter = checkedDecidedReviewFilter(options);
-      return ttx(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+      return readDecided(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+    },
+    async exportReviewRows(tenantId, options = {}) {
+      if (options.limit !== undefined || options.offset !== undefined)
+        throw new ReviewError("invalid_command");
+      const filter = checkedDecidedReviewFilter(options);
+      return readDecided(tenantId, (db) => decidedReviewExport(db, tenantId, filter));
+    },
+    async exportReviewRatings(tenantId, options = {}) {
+      if (options.limit !== undefined || options.offset !== undefined)
+        throw new ReviewError("invalid_command");
+      const filter = checkedDecidedReviewFilter(options);
+      return readDecided(tenantId, (db) => decidedRatingSnapshot(db, tenantId, filter));
     },
 
     async listProducts(tenantId, options = {}) {
@@ -2865,8 +2981,22 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }));
     },
 
-    async auditTimeline(tenantId, reviewId) {
+    async auditTimeline(tenantId, reviewId, filter) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      if (filter !== undefined) {
+        const lookup: DecisionLookup = typeof filter === "string" ? { decisionId: filter } : filter;
+        if (!isUuid(lookup.batchId === undefined ? lookup.decisionId : lookup.batchId))
+          throw new ReviewError("invalid_command");
+        const records = await ttx(tenantId, (db) =>
+          decisionHistory(db, tenantId, reviewId, lookup),
+        );
+        if (!records.length) throw new ReviewError("not_found");
+        return records.map((decision): AuditEntry => ({
+          kind: "decision",
+          at: decision.at,
+          decision,
+        }));
+      }
       const { revisions, decisions, erased } = await ttx(tenantId, async (db) => {
         const revs = await timelineRevisions(db, tenantId, reviewId);
         const decs = await decisionsForReview(db, tenantId, reviewId);

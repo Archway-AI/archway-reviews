@@ -588,15 +588,13 @@ function mapCanonicalReviewStatus(
     targetState: "pending" as const,
     heldBackAs,
   });
-  // A deleted review may come back, so it keeps the mark that its status gives.
+  // A tombstone alone conveys no moderation decision. It cannot clear an existing hold.
+  if (isDeleted && (status === "deleted" || status === "removed"))
+    return { targetState: "unpublished", heldBackAs: null };
+  // A deletion can be reversed. Preserve any restriction for a later reimport.
   if (isDeleted) return { ...mapCanonicalReviewStatus(status, false), targetState: "unpublished" };
-  if (
-    status === "" ||
-    status === "published" ||
-    status === "approved" ||
-    status === "ok" ||
-    status === "active"
-  ) {
+  if (status === "") return waits("hidden");
+  if (status === "published" || status === "approved" || status === "ok" || status === "active") {
     return { targetState: "published", heldBackAs: null };
   }
   if (status === "rejected" || status === "declined") return waits("rejected");
@@ -609,7 +607,7 @@ function mapCanonicalReviewStatus(
   ) {
     return waits("hidden");
   }
-  return waits(null);
+  return waits(["pending", "not-yet", "in_review"].includes(status) ? null : "hidden");
 }
 
 /**

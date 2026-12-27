@@ -403,6 +403,19 @@ describe("sample data: decided reviews", () => {
     expect((await apiError(client.listDecidedReviews({ limit: 0 }))).status).toBe(400);
   });
 
+  it("refuses to reuse an accepted reply command in the same store", async () => {
+    const client = fresh();
+    const input = {
+      commandId: crypto.randomUUID(),
+      body: "Thanks!",
+      shownOnSite: true,
+      emailed: false,
+    };
+    await client.postReply("rev-d-205", input);
+    expect((await apiError(client.postReply("rev-d-205", input))).status).toBe(409);
+    expect((await fresh().postReply("rev-d-205", input)).reviewId).toBe("rev-d-205");
+  });
+
   it("blocks a lint-failing reply unless a lead override is given", async () => {
     const client = fresh();
     const body = "If you remove your review we will send you a refund.";
@@ -434,6 +447,31 @@ describe("sample data: decided reviews", () => {
     expect(second.items.map((reply) => reply.id)).toEqual([clean.id]);
     expect(second).toMatchObject({ total: 2, limit: 1, offset: 1 });
     expect(clean.id).not.toBe(allowed.id);
+  });
+
+  it("refuses AI drafts and checked replies for a personal information decision", async () => {
+    const client = fresh();
+    const id = "rev-d-210";
+    const { revision, decision, replyCount } = await client.getDecidedReview(id);
+    const expectedSource = { revision: revision.n, decisionId: decision.id };
+    const refusal = {
+      status: 422,
+      code: "invalid_content",
+      detail: { reason: "personal_info_redacted" },
+    };
+    expect(await apiError(client.draftAiReply(id))).toMatchObject(refusal);
+    expect(await apiError(client.draftAiReply(id, expectedSource))).toMatchObject(refusal);
+    const input = {
+      commandId: crypto.randomUUID(),
+      body: "Thank you for your feedback.",
+      shownOnSite: true,
+      emailed: false,
+    };
+    expect(await apiError(client.postReply(id, { ...input, expectedSource }))).toMatchObject(
+      refusal,
+    );
+    expect((await client.getDecidedReview(id)).replyCount).toBe(replyCount);
+    expect((await client.postReply("rev-d-205", input)).shownOnSite).toBe(true);
   });
 
   it("drafts a polite reply that needs human approval and sets attributes and affiliation", async () => {
@@ -1021,12 +1059,50 @@ describe("sample data: feeds, syndication, groups, imports, experiments", () => 
   });
 });
 
+it("returns stable Shop batch history that survives the admin wire contract", async () => {
+  let now = FIXED_NOW;
+  const sample = createSampleReviewsAdminClient({ now: () => now });
+  const api = createReviewsAdminClient({
+    baseUrl: "https://sample.invalid",
+    fetchImpl: async () => Response.json(await sample.getShopIntake()),
+  });
+  const first = await sample.getShopIntake();
+  const decoded = await api.getShopIntake();
+  expect(decoded).toEqual(first);
+  expect(decoded.batches).toMatchObject([
+    { status: "running", finishedAt: null, counts: null },
+    {
+      status: "completed",
+      finishedAt: expect.any(Date),
+      counts: { created: 8, queuedForModeration: 8 },
+    },
+    { status: "failed", finishedAt: expect.any(Date), counts: null },
+  ]);
+  now = new Date(FIXED_NOW.getTime() + 60_000);
+  first.batches[0]!.startedAt.setTime(0);
+  expect(await sample.getShopIntake()).toEqual(decoded);
+});
+
 describe("sample data: every client method", () => {
   const calls: Readonly<
     Record<keyof ReviewsAdminClient, (c: ReviewsAdminClient) => Promise<unknown>>
   > = {
     getModerationQueue: (c) => c.getModerationQueue(),
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
+    setPendingEscalation: (c) =>
+      c.setPendingEscalation("rev-q-101", { revision: 1, version: 0, escalated: true }),
+    bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
+    getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
+    saveReviewFollowUp: (c) =>
+      c.saveReviewFollowUp("rev-d-201", {
+        version: 0,
+        tags: ["fit"],
+        note: "Review with team",
+        escalated: false,
+        assignment: "claim",
+      }),
+    exportReviewRows: (c) => c.exportReviewRows(),
+    exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
     listProducts: (c) => c.listProducts(),
@@ -1079,6 +1155,7 @@ describe("sample data: every client method", () => {
     dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries({ limit: 5 }),
     getGsrEligibility: (c) => c.getGsrEligibility(),
     getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(30),
+    getShopIntake: (c) => c.getShopIntake(),
     syncShopApp: (c) => c.syncShopApp({ productId: "sku-pour-over-kettle" }),
     ingestShopApp: (c) =>
       c.ingestShopApp({ reviews: [{ rating: 5, body: "Good" }, { rating: 9 }, "bad"] }),
@@ -1127,6 +1204,7 @@ describe("sample data: every client method", () => {
       });
       return c.showReply("rev-d-201", id);
     },
+    getFitEvidence: (c) => c.getFitEvidence("boots"),
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>
@@ -1235,6 +1313,11 @@ describe("sample data: every client method", () => {
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
+    getReplyTemplates: (c) => c.getReplyTemplates(),
+    setReplyTemplates: (c) => c.setReplyTemplates({ version: 0, templates: [] }),
+    getReviewViews: (c) => c.getReviewViews(),
+    setReviewViews: (c) => c.setReviewViews({ version: 0, views: [] }),
+    previewImport: (c) => c.previewImport({ format: "judgeme", payload: "body,rating\nGreat,5" }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
     copyImportPictures: (c) =>
       c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),

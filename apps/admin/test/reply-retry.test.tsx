@@ -91,6 +91,37 @@ async function composer(...answers: Answer[]) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe("sending a reply again", () => {
+  it("recovers a sample reply only for the original command, ID and recipient", async () => {
+    const client = createSampleReviewsAdminClient();
+    const [item] = (await client.listDecidedReviews({ state: "published", limit: 1 })).items;
+    if (!item) throw new Error("No published sample review");
+    const input = {
+      replyId: crypto.randomUUID(),
+      commandId: crypto.randomUUID(),
+      body: "Sorry.",
+      emailed: true,
+      recipientEmail: "sam@example.com",
+      shownOnSite: false,
+    };
+    const first = await client.postReply(item.id, input);
+    expect(await client.postReply(item.id, input)).toEqual(first);
+    await expect(
+      client.postReply(item.id, { ...input, commandId: "invalid" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      detail: { field: "commandId" },
+    });
+    for (const changed of [
+      { commandId: crypto.randomUUID() },
+      { replyId: crypto.randomUUID() },
+      { recipientEmail: "other@example.com" },
+    ]) {
+      await expect(client.postReply(item.id, { ...input, ...changed })).rejects.toMatchObject({
+        status: 409,
+      });
+    }
+    expect((await client.listReviewReplies(item.id)).total).toBe(item.replyCount + 1);
+  });
   it.each([
     ["the Studio's server stopped waiting", gaveUp],
     ["the answer was lost", offline],
@@ -100,11 +131,13 @@ describe("sending a reply again", () => {
     expect(first).toMatch(UUID);
     expect(view.text()).not.toContain(WARNING);
     expect(await view.send()).toBe(first);
-    // Where the reply is shown does not make it another email.
+    // A private retry cannot change the destination.
     view.toggleSite();
     expect(await view.send()).toBe(first);
+    expect(view.posted.map((input) => input.shownOnSite)).toEqual([false, false, false]);
 
     view.write("Sorry.");
+    view.writeTo("sam@example.com");
     expect(await view.send()).not.toBe(first);
   });
 
@@ -167,20 +200,115 @@ describe("sending a reply again", () => {
     },
   );
 
-  it("stays the same reply when the server could not confirm the email", async () => {
-    const view = await composer(inDoubt, inDoubt, sent, sent);
-    const first = await view.send();
-    expect(view.text()).not.toContain(WARNING);
-    view.write("Sorry.");
-    expect(await view.send()).toBe(first);
+  it("refuses edited retries until the operator clears the draft and starts a new command", async () => {
+    const replyEmailStatus = vi
+      .fn<() => "accepted" | "unconfirmed">()
+      .mockReturnValueOnce("unconfirmed")
+      .mockReturnValue("accepted");
+    const client = createSampleReviewsAdminClient({ replyEmailStatus });
+    const published = await client.listDecidedReviews({ state: "published", limit: 100 });
+    const item = published.items.find((row) => !row.replyCount);
+    if (!item) throw new Error("Missing published sample review without replies");
+    const postReply = vi.fn(client.postReply);
+    const view = mount(<ReplyComposer item={item} />, { client: { ...client, postReply } });
+    mounted.push(view);
+    const { container, runtime } = view;
+    const body = textareaByLabel(container, "Your reply");
+    const send = async () => {
+      click(byText(container, "button", "Send reply"));
+      await settle();
+    };
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    const address = container.querySelector<HTMLInputElement>('input[type="email"]')!;
+    setValue(address, "sam@example.com");
+    setValue(body, "Sorry.");
+    await send();
+    const first = postReply.mock.calls[0]![1];
+    expect(first.commandId).toMatch(UUID);
+    expect(first.replyId).toMatch(UUID);
+    expect(body.value).toBe("Sorry.");
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    await send();
+    expect(postReply.mock.calls[1]![1]).toEqual(first);
+    expect(replyEmailStatus).toHaveBeenCalledOnce();
 
-    view.write("Sorry, Sam.");
-    expect(view.text()).toContain(WARNING);
-    expect(await view.send()).not.toBe(first);
+    setValue(body, "Sorry, Sam.");
+    expect(container.textContent).toContain(WARNING);
+    await send();
+    const edited = postReply.mock.calls[2]![1];
+    expect(edited.commandId).toBe(first.commandId);
+    expect(edited.replyId).not.toBe(first.replyId);
+    await expect(postReply.mock.results[2]!.value).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+      detail: { reason: "reply_already_attempted" },
+    });
+    expect(runtime.notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        tone: "err",
+        title: "This reply was already attempted",
+      }),
+    );
+    expect((await client.listReviewReplies(item.id)).total).toBe(1);
+    expect(replyEmailStatus).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain(WARNING);
+    expect(body.value).toBe("Sorry, Sam.");
+    expect(
+      container.querySelector('[aria-label="Show publicly on site"]')?.hasAttribute("disabled"),
+    ).toBe(true);
 
-    // The buyer has this one, and what comes next is another message.
-    view.write("One more thing.");
-    expect(view.text()).not.toContain(WARNING);
+    setValue(body, "");
+    expect(address.value).toBe("");
+    setValue(body, "Sorry, Sam.");
+    setValue(address, "sam@example.com");
+    expect(container.textContent).toContain(WARNING);
+    await send();
+    const fresh = postReply.mock.calls[3]![1];
+    expect(fresh.commandId).not.toBe(first.commandId);
+    expect(fresh.replyId).not.toBe(first.replyId);
+    expect(fresh.shownOnSite).toBe(false);
+    expect(replyEmailStatus).toHaveBeenCalledTimes(2);
+    expect(body.value).toBe("");
+    expect((await client.listReviewReplies(item.id)).items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: first.replyId,
+          emailStatus: "unconfirmed",
+          shownOnSite: false,
+        }),
+        expect.objectContaining({ id: fresh.replyId, emailStatus: "accepted", shownOnSite: false }),
+      ]),
+    );
+    expect(await client.getDecidedReview(item.id)).toMatchObject({
+      replyCount: 2,
+      unconfirmedEmail: true,
+    });
+    expect(
+      (await client.listDecidedReviews({ state: "published", limit: 100 })).items.find(
+        (row) => row.id === item.id,
+      )?.unconfirmedEmail,
+    ).toBe(true);
+    await expect(client.showReply(item.id, first.replyId!)).rejects.toMatchObject({
+      status: 409,
+      detail: { reason: "reply_email_unconfirmed" },
+    });
+    await expect(client.postReply(item.id, { ...first, shownOnSite: true })).resolves.toMatchObject(
+      {
+        id: first.replyId,
+        emailUnconfirmed: true,
+        shownOnSite: false,
+      },
+    );
+    expect(replyEmailStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires the provisional notice when the same private retry is confirmed", async () => {
+    const view = await composer(inDoubt, sent);
+    const id = await view.send();
+    expect(view.text()).toContain("It may have arrived.");
+    expect(await view.send()).toBe(id);
+    expect(view.text()).not.toContain("It may have arrived.");
+    expect(view.text()).not.toContain("The last attempt may have succeeded.");
   });
 
   it("still knows the email in doubt after a reply that was only for the site", async () => {
@@ -188,9 +316,12 @@ describe("sending a reply again", () => {
     const email = () =>
       click(view.container.querySelector('[aria-label="Email privately to buyer"]') as Element);
     const first = await view.send();
+    // Releasing a private draft requires an explicit clear before a site-only reply.
+    view.write("");
     email();
     if (!view.container.querySelector('[aria-label="Show publicly on site"][aria-checked="true"]'))
       view.toggleSite();
+    view.write("Public answer.");
     expect(await view.send()).not.toBe(first);
 
     email();
@@ -206,7 +337,9 @@ describe("sending a reply again", () => {
     await view.send();
     view.write("Sorry, Sam.");
     expect(view.text()).toContain(WARNING);
+    view.write("");
     click(view.container.querySelector('[aria-label="Email privately to buyer"]') as Element);
+    view.write("Site only.");
     expect(view.text()).not.toContain(WARNING);
   });
 
@@ -216,11 +349,14 @@ describe("sending a reply again", () => {
     view.rerender(<ReplyComposer item={view.other} />);
     expect(view.text()).not.toContain(WARNING);
     expect(await view.send()).not.toBe(first);
+    expect(view.posted[1]?.commandId).not.toBe(view.posted[0]?.commandId);
 
     // Back on the first review, its reply is still the one in doubt.
     view.rerender(<ReplyComposer item={view.item} />);
     view.write("Sorry.");
+    view.writeTo("sam@example.com");
     expect(await view.send()).toBe(first);
+    expect(view.posted[2]?.commandId).toBe(view.posted[0]?.commandId);
   });
 
   it("does not say the email was sent when that could not be confirmed", async () => {
@@ -241,7 +377,7 @@ describe("the list of replies", () => {
     const reply = { body: "Sorry.", shownOnSite: true, emailed: true, createdAt };
     const listReviewReplies = async (): Promise<AdminReviewReplyPage> => ({
       items: [
-        { ...reply, id: "sure" },
+        { ...reply, id: "sure", emailStatus: "accepted" },
         { ...reply, id: "doubt", emailUnconfirmed: true },
       ],
       total: 2,
@@ -254,7 +390,7 @@ describe("the list of replies", () => {
     mounted.push(view);
     await settle();
     const row = (id: string) => view.container.querySelector(`[data-reply="${id}"]`)?.textContent;
-    expect(row("sure")).toContain("Emailed to buyer");
+    expect(row("sure")).toContain("Accepted by email service");
     expect(row("doubt")).toContain("Email not confirmed");
     expect(row("doubt")).not.toContain("Emailed to buyer");
   });

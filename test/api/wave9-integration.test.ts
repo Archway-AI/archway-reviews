@@ -23,7 +23,7 @@ import { SHOP_APP_SYNC_KEY } from "../../src/service/shop-app-sync.ts";
 import type { VideoProcessorAdapter } from "../../src/service/video-processing.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, installTestShop, lead, reviewInput, type World } from "../support/world.ts";
 
 const APP = "https://reviews.example.org";
 const adminSecret = randomSecret();
@@ -143,9 +143,13 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     path: string,
     tenantId: string,
     body = "",
-    actorKind: "person" | "agent" = "person",
+    role: "lead" | "moderator" | "agent" = "lead",
   ): Request {
     const timestamp = Math.floor(w.clock.now().getTime() / 1000);
+    const actor =
+      role === "agent"
+        ? ({ actorKind: "agent", role } as const)
+        : ({ actorKind: "person", role } as const);
     const signature = signAdminS2SRequest({
       secret: adminSecret,
       timestamp,
@@ -154,9 +158,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       rawBody: body,
       tenantId,
       actorId: lead.id,
-      ...(actorKind === "agent"
-        ? { actorKind, role: "agent" as const }
-        : { actorKind, role: "lead" as const }),
+      ...actor,
     });
     return new Request(APP + path, {
       method,
@@ -165,8 +167,8 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         "x-archway-timestamp": String(timestamp),
         "x-archway-tenant": tenantId,
         "x-archway-actor": lead.id,
-        "x-archway-actor-kind": actorKind,
-        "x-archway-role": actorKind === "agent" ? "agent" : "lead",
+        "x-archway-actor-kind": actor.actorKind,
+        "x-archway-role": role,
         "x-archway-admin-signature": signature,
       },
       ...(body ? { body } : {}),
@@ -319,10 +321,24 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       host: "shopify",
       shopKey: "w9-shopapp.myshopify.com",
     });
+    const priorCalls = metafieldCalls.length;
+    const syncBody = JSON.stringify({ productId: "gid://shopify/Product/123456" });
+    const manualSync = () => app(admin("POST", "/v1/admin/shop-app/sync", tenant.id, syncBody));
+    expect((await manualSync()).status).toBe(404);
+    await installTestShop(w, tenant.id);
+    await w.pool.query(
+      "update host_install set shop_domain='different.myshopify.com' where tenant_id=$1",
+      [tenant.id],
+    );
+    expect((await manualSync()).status).toBe(404);
+    expect(metafieldCalls).toHaveLength(priorCalls);
+    await w.pool.query(
+      "update host_install set shop_domain='w9-shopapp.myshopify.com' where tenant_id=$1",
+      [tenant.id],
+    );
     await publishedReview(tenant.id, "123456", "sa-a");
     await publishedReview(tenant.id, "123456", "sa-b");
 
-    const syncBody = JSON.stringify({ productId: "gid://shopify/Product/123456" });
     expect(
       (await app(new Request(`${APP}/v1/admin/shop-app/sync`, { method: "POST", body: syncBody })))
         .status,
@@ -331,7 +347,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       (await app(admin("POST", "/v1/admin/shop-app/sync", tenant.id, syncBody, "agent"))).status,
     ).toBe(403);
 
-    const synced = await app(admin("POST", "/v1/admin/shop-app/sync", tenant.id, syncBody));
+    const synced = await manualSync();
     expect(synced.status).toBe(200);
     expect(await synced.json()).toEqual({ productId: "123456", reviewCount: 2 });
     const metafield = (
@@ -382,6 +398,94 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     expect(
       (await app(admin("POST", "/v1/admin/shop-app/ingest", tenant.id, '{"reviews":{}}'))).status,
     ).toBe(400);
+  });
+
+  it("limits Shop intake to a lead reading their own active Shopify store without parameters", async () => {
+    const path = "/v1/admin/shop-app/intake";
+    const { id } = await w.tenant();
+    const commerce = await w.core.createTenant({ host: "commerce", shopKey: "intake.example.com" });
+    expect((await app(new Request(APP + path))).status).toBe(401);
+    for (const role of ["moderator", "agent"] as const) {
+      expect((await app(admin("GET", path, id, "", role))).status).toBe(403);
+    }
+    for (const query of ["?limit=1", "?source=", `?tenantId=${commerce.id}`]) {
+      expect((await app(admin("GET", path + query, id))).status).toBe(400);
+    }
+    expect((await app(admin("POST", path, id))).status).toBe(404);
+    expect((await app(admin("GET", path, id))).status).toBe(404);
+    await installTestShop(w, id);
+    expect((await app(admin("GET", path, id))).status).toBe(200);
+    await w.pool.query("update tenant set redact_requested_at = $2 where id = $1", [
+      id,
+      w.clock.now(),
+    ]);
+    for (const tenant of [commerce.id, id]) {
+      const response = await app(admin("GET", path, tenant));
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ error: "not_found" });
+    }
+  });
+
+  it("shows recorded Shop batches after filtering and replay, without issuing a new sync", async () => {
+    const { id } = await w.tenant();
+    await installTestShop(w, id);
+    const calls = fetchSpy.mock.calls.length;
+    const ingest = async (reviews: unknown[]) => {
+      const response = await app(
+        admin("POST", "/v1/admin/shop-app/ingest", id, JSON.stringify({ reviews })),
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const intake = async () => {
+      const response = await app(admin("GET", "/v1/admin/shop-app/intake", id));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    await ingest([]);
+    await ingest([{ id: "invalid" }]);
+    expect(await intake()).toEqual({ batches: [] });
+    const first = w.clock.now().toISOString();
+    const review = {
+      id: "private-shop-id",
+      productId: "777",
+      authorName: "Private author",
+      body: "This must stay out of the batch report.",
+      rating: 1,
+      verifiedPurchase: false,
+      createdAt: first,
+    };
+    expect(await ingest([review, review, {}])).toMatchObject({
+      imported: 1,
+      skippedDuplicate: 1,
+      invalid: 1,
+    });
+    w.clock.advance(1000);
+    const second = w.clock.now().toISOString();
+    expect(await ingest([review])).toMatchObject({ imported: 0, skippedDuplicate: 1 });
+    const skipped = { tombstoneSkipped: 0, unmapped: 0, conflicts: 0 };
+    const expected = {
+      batches: [
+        {
+          startedAt: second,
+          finishedAt: second,
+          status: "completed",
+          counts: { created: 0, queuedForModeration: 0, merged: 1, ...skipped },
+        },
+        {
+          startedAt: first,
+          finishedAt: first,
+          status: "completed",
+          counts: { created: 1, queuedForModeration: 1, merged: 0, ...skipped },
+        },
+      ],
+    };
+    expect(await intake()).toEqual(expected);
+    expect(await intake()).toEqual(expected);
+    expect(await tenantCount("import_batch", id)).toBe(2);
+    expect(await tenantCount("review", id)).toBe(1);
+    expect(await tenantCount("shop_app_sync_lease", id)).toBe(0);
+    expect(fetchSpy).toHaveBeenCalledTimes(calls);
   });
 
   it("applies signed Cloudflare Stream and Mux webhooks and exposes only ready playback", async () => {
@@ -648,6 +752,37 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         deps.importer.importCsvStream(streamed.id, { ...input, chunks: [JUDGEME_CSV] }),
       ).rejects.toMatchObject({ code: "invalid_command" });
     }
+  });
+
+  it("rejects ambiguous translated columns before creating a batch", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "commerce",
+      shopKey: "translated-import.example.com",
+    });
+    const send = (column: string) =>
+      app(
+        admin(
+          "POST",
+          "/v1/admin/imports",
+          tenant.id,
+          JSON.stringify({
+            format: "yotpo",
+            payload: `Review ID,Review Score,Review Content,Estado de la reseña,${column}\na,5,Hola,oculta,true`,
+          }),
+        ),
+      );
+    for (const [column, reason] of [
+      ["Review Status", "csv_duplicate_columns"],
+      ["Estado", "csv_unsupported_column"],
+    ] as const) {
+      const response = await send(column);
+      expect(response.status).toBe(422);
+      expect(await response.json()).toEqual({ error: "invalid_content", detail: { reason } });
+    }
+    expect(await deps.importer.listImports(tenant.id)).toEqual([]);
+    const response = await send("Published");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ counts: { created: 1, publishedOnImport: 0 } });
   });
 
   it("routes POST /v1/admin/imports CSV through importCsvStream and refuses a file already imported whole", async () => {
