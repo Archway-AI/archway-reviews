@@ -39,9 +39,9 @@ const COUPON_REFUSALS = {
     "This review was written for a free product. It keeps that disclosure, so no coupon is issued.",
   tenant_inactive: "The shop was uninstalled while the coupon was made, so it was withdrawn.",
   checks_not_passed:
-    "This review did not pass the automatic checks. It earns the coupon once it is published.",
+    "This review did not pass the automatic checks. The coupon can be issued once it is published.",
   order_already_rewarded:
-    "This order already has its one thank-you reward. This review was written under the same offer, so it is labeled as incentivized too.",
+    "Another review of this order has its one thank-you reward, or is about to get it. This review was written under the same offer, so it is labeled as incentivized too.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";

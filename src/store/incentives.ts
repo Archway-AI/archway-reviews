@@ -137,6 +137,7 @@ export async function passedChecks(db: Db, tenantId: string, reviewId: string): 
 
 /**
  * Whether another review of this order already holds a reward: issued, revoked or still being made.
+ * An earlier release could leave an order with several unfinished ones, and the oldest counts.
  * The lock makes two reviews of one order take turns. The caller already holds its review's lock
  * and takes no other review's lock after this one, so two callers cannot wait on each other.
  */
@@ -155,11 +156,32 @@ export async function orderHasReward(
     `select exists (
        select 1 from incentive_issuance i
        join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+       left join incentive_issuance own on own.tenant_id = i.tenant_id and own.review_id = $3
        where i.tenant_id = $1 and r.order_id = $2 and i.review_id <> $3
+         and (own.id is null or i.state <> 'pending'
+           or (i.issued_at, i.id) < (own.issued_at, own.id))
      ) as rewarded`,
     [tenantId, orderId, reviewId],
   );
   return rows[0]!.rewarded;
+}
+
+/** The review whose reward this review's order still waits for, if there is one. */
+export async function unfinishedOrderReward(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+): Promise<string | null> {
+  const { rows } = await db.query<{ reviewId: string }>(
+    `select i.review_id as "reviewId"
+     from review asked
+     join review r on r.tenant_id = asked.tenant_id and r.order_id = asked.order_id
+     join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
+     where asked.tenant_id = $1 and asked.id = $2 and i.review_id <> $2 and i.state = 'pending'
+     order by i.issued_at, i.id limit 1`,
+    [tenantId, reviewId],
+  );
+  return rows[0]?.reviewId ?? null;
 }
 
 /**

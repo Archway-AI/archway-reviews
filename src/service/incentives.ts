@@ -551,6 +551,25 @@ export function createIncentiveService(deps: {
           if (!program?.enabled) {
             return { done: true, result: { issued: false, reason: "program_disabled" } };
           }
+          const refuseSecondReward = async () => {
+            if (
+              !review.orderId ||
+              !(await store.orderHasReward(db, tenantId, review.orderId, reviewId))
+            ) {
+              return null;
+            }
+            await store.discloseOffer(db, tenantId, {
+              reviewId,
+              productId: review.productId,
+              reviewState: review.state,
+              disclosureKind: program.rewardType === "loyalty_points" ? "points" : "coupon",
+              now: clock.now(),
+            });
+            return {
+              done: true,
+              result: { issued: false, reason: "order_already_rewarded" },
+            } as const;
+          };
           const existing = await store.getIssuance(db, tenantId, reviewId);
           if (existing) {
             if (existing.state === "erased") {
@@ -565,6 +584,8 @@ export function createIncentiveService(deps: {
             }
             // Existing `pending` reservation: retry remote creation with the SAME reserved code.
             if (existing.couponCode) {
+              const refused = await refuseSecondReward();
+              if (refused) return refused;
               return {
                 done: false,
                 reservation: {
@@ -585,19 +606,8 @@ export function createIncentiveService(deps: {
           if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
             return { done: true, result: { issued: false, reason: "media_required" } };
           }
-          if (
-            review.orderId &&
-            (await store.orderHasReward(db, tenantId, review.orderId, reviewId))
-          ) {
-            await store.discloseOffer(db, tenantId, {
-              reviewId,
-              productId: review.productId,
-              reviewState: review.state,
-              disclosureKind: program.rewardType === "loyalty_points" ? "points" : "coupon",
-              now: clock.now(),
-            });
-            return { done: true, result: { issued: false, reason: "order_already_rewarded" } };
-          }
+          const refused = await refuseSecondReward();
+          if (refused) return refused;
           if (program.rewardType === "loyalty_points") {
             return {
               done: true,
@@ -765,10 +775,11 @@ export function createIncentiveService(deps: {
 export const WORKFLOW_ISSUE_INCENTIVE = "reviews.issue_incentive";
 
 /**
- * What starts an automatic issuance: the review itself, its first photo or video, or passing the
- * checks after it was held back.
+ * What starts an automatic issuance: the review itself, its first photo or video, passing the checks
+ * after it was held back, or another review of its order that waits for its unfinished reward.
  */
-export type IncentiveTrigger = "submitted" | "media_attached" | "published" | `revised:${number}`;
+export type IncentiveTrigger =
+  "submitted" | "media_attached" | "published" | `revised:${number}` | `order:${string}`;
 
 export interface IncentiveAutomationDeps {
   readonly pool: pg.Pool;
@@ -842,7 +853,16 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     if (!verified) return { issued: false, reason: "not_verified_buyer" };
     try {
       const result = await incentives.issueForReview(tenantId, reviewId);
-      if (!result.issued) return { issued: false, reason: result.reason };
+      if (!result.issued) {
+        if (result.reason === "order_already_rewarded") {
+          // A provider that was down may have used up the tries of the order's one reward.
+          const unfinished = await withTenantTransaction(pool, tenantId, (db) =>
+            store.unfinishedOrderReward(db, tenantId, reviewId),
+          );
+          if (unfinished) await enqueue(tenantId, unfinished, `order:${reviewId}`);
+        }
+        return { issued: false, reason: result.reason };
+      }
       return {
         issued: true,
         issuanceId: result.issuance.id,

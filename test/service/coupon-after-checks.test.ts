@@ -262,6 +262,42 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     expect(s.issued()).toBe(1);
   });
 
+  it("still gives the order its coupon when the provider was down for the first review", async () => {
+    const s = await shop();
+    provider.down = true;
+    const first = await s.send(CLEAN);
+    await s.work();
+    provider.down = false;
+    expect(s.issued()).toBe(0);
+
+    await s.send("The jug pours well.", 5, "prod-2");
+    await s.work();
+    expect(s.issued()).toBe(1);
+    expect(await s.issue(first)).toMatchObject({ issued: true, alreadyIssued: true });
+    // The request for the review, and one coupon.
+    expect(capture.payloads.filter((p) => p.toEmail === s.email)).toHaveLength(2);
+  });
+
+  it("finishes only the older of two coupons that an order was left with", async () => {
+    const s = await shop();
+    const ids = [await s.send(CLEAN), await s.send("The jug pours well.", 5, "prod-2")];
+    // An earlier release reserved one for each review.
+    const setOrder = (orderId: string | null) =>
+      db.pool.query("update review set order_id = $2 where id = $1", [ids[1], orderId]);
+    provider.down = true;
+    await expect(s.issue(ids[0]!)).rejects.toThrow("provider down");
+    clock.advance(1000);
+    await setOrder(null);
+    await expect(s.issue(ids[1]!)).rejects.toThrow("provider down");
+    await setOrder("1001");
+    provider.down = false;
+
+    expect(await s.issue(ids[1]!)).toEqual({ issued: false, reason: "order_already_rewarded" });
+    expect(await s.issue(ids[0]!)).toMatchObject({ issued: true, alreadyIssued: false });
+    expect(await s.issue(ids[1]!)).toEqual({ issued: false, reason: "order_already_rewarded" });
+    expect(s.issued()).toBe(1);
+  });
+
   it("gives one coupon when two reviews of an order ask at the same time", async () => {
     for (let round = 0; round < 2; round++) {
       const s = await shop();
