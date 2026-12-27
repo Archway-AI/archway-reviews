@@ -4,9 +4,9 @@ A human must review and send every reply. Generating a draft never saves or send
 
 The [service](../src/service/qa-and-ai.ts) checks that the tenant is active and that a decided review is eligible. The provider receives the review ID, revision, rating, and redacted title and body. The moderation decision and reason stay inside Reviews. The provider runs once, outside the database transaction.
 
-If a budget limiter is configured, Reviews checks the source again after admission and before calling the provider. Before returning the draft, Reviews reads the [effective decision](../src/store/qa-and-ai.ts) again under the same tenant. A new revision or a different decision on the same revision invalidates the draft. An erased review, an inactive or reinstalled tenant and a personal information restriction also prevent a result. A pending edit does not replace the decided source. A budget reservation still counts if the source changes while admission is pending. No model call runs for a source already erased at the admission recheck.
+If a budget limiter is configured, Reviews checks the source again after admission and before calling the provider. Before returning the draft, Reviews reads the [effective decision](../src/store/qa-and-ai.ts) again under the same tenant. A new revision or a different decision on the same revision invalidates the draft. An erased review, an inactive or reinstalled store, or a personal information restriction also prevents a result. A pending edit does not replace the decided source. A budget reservation still counts if the source changes while admission is pending. No model call runs for a source already erased at the admission recheck.
 
-This check applies at the second read. It cannot cancel information already sent to a provider, prevent subsequent changes, or substantiate a generated refund, replacement or shipment claim. A merchant must check those claims separately.
+The final check covers changes visible at the last database read. It cannot cancel information already sent to a provider, prevent subsequent changes, or substantiate a generated refund, replacement or shipment claim. A merchant must check those claims separately.
 
 ## Reproduce with PostgreSQL 18
 
