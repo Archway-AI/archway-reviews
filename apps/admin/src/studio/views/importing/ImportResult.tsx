@@ -1,5 +1,13 @@
-import { Button, Card, CardContent } from "@archwayai/ui";
-import { Check, Info } from "lucide-react";
+import {
+  Disclosure,
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  CardDescription,
+  CardContent,
+} from "@archwayai/ui";
+
 import { useEffect, useRef } from "react";
 import type { AdminImportFormat } from "../../../client.ts";
 import type { ImportOutcome } from "./job.ts";
@@ -37,7 +45,7 @@ function describePictures(
       ? `${count(pictures.unverifiedRows, "row", "rows")} reached the requested count or the copy limit. Compare the files before assuming they match.`
       : null,
     ended === "refused"
-      ? `${vendor} does not hand over its pictures, so copying stopped. Import the same file again to try once more.`
+      ? `${vendor} does not hand over its pictures, so copying stopped. Use Retry pictures to try once more.`
       : refused > 0
         ? `${vendor} refused ${count(refused, "picture", "pictures")}.`
         : null,
@@ -45,7 +53,7 @@ function describePictures(
       ? `${count(failed, "picture", "pictures")} could not be copied. Check the link, the review status and the limit of 5 pictures per review.`
       : null,
     ended === "stopped"
-      ? "Copying pictures stopped early. Import the same file again to get the rest."
+      ? "Copying pictures stopped early. Use Retry pictures to get the rest."
       : null,
   ].filter((note) => note !== null);
 }
@@ -68,6 +76,7 @@ export function describeImport(
   }: Pick<ImportOutcome, "counts" | "rejectedMediaUrls" | "pictures" | "previouslyCompletedRows">,
   vendor: string,
   rowsInFile: number | null,
+  canCopy = false,
 ): { readonly title: string; readonly summary: string; readonly notes: readonly string[] } {
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread =
@@ -76,7 +85,7 @@ export function describeImport(
     created === 0 &&
     (counts.merged > 0 || previouslyCompletedRows > 0) &&
     (pictures?.added ?? 0) > 0;
-  const repeats = counts.merged - counts.conflicts;
+
   let summary: string;
   if (created > 0) {
     if (waiting === 0) summary = created === 1 ? "It is published." : "All of them are published.";
@@ -105,12 +114,9 @@ export function describeImport(
     pictures?.added
       ? "Check reuse permission for each new picture before choosing Approve media."
       : null,
-    (created > 0 || counts.conflicts > 0 || previouslyCompletedRows > 0) && repeats > 0
-      ? `${count(repeats, "row repeats", "rows repeat")} a review that is already here, so ${repeats === 1 ? "it was" : "they were"} not added again.`
-      : null,
     ...describePictures(
       onlyPictures && pictures ? { ...pictures, added: 0 } : pictures,
-      counts.mediaNotImported ?? 0,
+      canCopy && !pictures ? 0 : (counts.mediaNotImported ?? 0),
       vendor,
     ),
     rejectedMediaUrls.length > 0
@@ -119,7 +125,7 @@ export function describeImport(
     unread > 0
       ? `${count(unread, "row holds", "rows hold")} no review we could read, so ${unread === 1 ? "it was" : "they were"} left out.`
       : null,
-    counts.unmapped > 0 ? `${count(counts.unmapped, "row was", "rows were")} left out.` : null,
+
     counts.remoderationOpened > 0
       ? `${count(counts.remoderationOpened, "review is", "reviews are")} live in one place and not in the other. Yours was kept.`
       : null,
@@ -195,65 +201,89 @@ export function ImportProgress(props: {
 }
 
 export function ImportResult(props: {
+  readonly details?: React.ReactNode;
   readonly report: ImportOutcome;
   readonly format: AdminImportFormat;
   readonly rowsInFile: number | null;
   readonly onSeePublished: () => void;
   readonly onSeeQueue: () => void;
+  readonly date?: string | undefined;
   readonly onAgain: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
   const { counts } = props.report;
-  const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
+  const copy = describeImport(
+    props.report,
+    sourceVendor(props.format),
+    props.rowsInFile,
+    props.format !== "powerreviews_xml",
+  );
+
   const hasNewPictures = (props.report.pictures?.added ?? 0) > 0;
   const hasEarlierParts = (props.report.previouslyCompletedRows ?? 0) > 0;
   const worked =
     (counts.created > 0 || hasNewPictures) && counts.conflicts === 0 && !hasEarlierParts;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
-      <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
-        <span
-          aria-hidden="true"
-          className={`flex size-12 items-center justify-center rounded-full ${worked ? "bg-ds-success-soft text-ds-success" : "bg-ds-subtle text-ds-muted"}`}
-        >
-          {worked ? <Check className="size-6" /> : <Info className="size-6" />}
-        </span>
-        <div className="space-y-1">
-          <h2
-            ref={heading}
-            tabIndex={-1}
-            className="text-2xl font-semibold tracking-tight text-ds-foreground tabular-nums outline-none"
-          >
-            {copy.title}
+      <CardHeader>
+        <div className="flex justify-between gap-2">
+          <h2 ref={heading} tabIndex={-1} className="text-sm font-medium">
+            {worked ? "Last import" : copy.title}
           </h2>
-          <p className="text-sm text-ds-muted">{copy.summary}</p>
+          {worked ? <Badge tone="ok">Done</Badge> : null}
         </div>
+        <CardDescription>
+          {props.date ? props.date + ", from " : ""}
+          {sourceVendor(props.format)}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <dl className="space-y-2 text-[0.8125rem] leading-[1.125rem]">
+          {[
+            ["Rows in the file", props.rowsInFile ?? "—"],
+            ["Published", counts.publishedOnImport],
+            ["Waiting for a decision", counts.queuedForModeration],
+            ["Already here", counts.merged],
+            [
+              "Left out",
+              counts.unmapped +
+                counts.tombstoneSkipped +
+                Math.max(
+                  0,
+                  (props.rowsInFile ?? counts.total) -
+                    counts.total -
+                    (props.report.previouslyCompletedRows ?? 0),
+                ),
+            ],
+          ].map(([label, value]) => (
+            <div key={label} className="flex justify-between gap-3">
+              <dt className="text-ds-muted">{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        {props.details}
+        {!worked ? <p className="text-sm text-ds-muted">{copy.summary}</p> : null}
         {copy.notes.length > 0 ? (
-          <ul
-            data-import-notes=""
-            className="w-full max-w-lg space-y-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-left text-sm text-ds-foreground"
-          >
+          <ul data-import-notes="" className="space-y-1 text-xs text-ds-muted">
             {copy.notes.map((note) => (
               <li key={note}>{note}</li>
             ))}
           </ul>
         ) : null}
-        <div className="flex flex-wrap items-center justify-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {counts.queuedForModeration > 0 ? (
-            <Button variant="primary" onClick={props.onSeeQueue}>
+            <Button variant="secondary" onClick={props.onSeeQueue}>
               Decide on {count(counts.queuedForModeration, "review", "reviews")}
             </Button>
           ) : hasNewPictures ? (
-            <Button variant="primary" onClick={props.onSeeQueue}>
+            <Button variant="secondary" onClick={props.onSeeQueue}>
               Review pending media
             </Button>
           ) : null}
           {counts.publishedOnImport > 0 || counts.merged > 0 || hasEarlierParts ? (
-            <Button
-              variant={counts.queuedForModeration > 0 || hasNewPictures ? "secondary" : "primary"}
-              onClick={props.onSeePublished}
-            >
+            <Button variant="secondary" onClick={props.onSeePublished}>
               See published reviews
             </Button>
           ) : null}
@@ -262,10 +292,16 @@ export function ImportResult(props: {
               See waiting reviews
             </Button>
           ) : null}
+        </div>
+        <Disclosure summary="More">
+          {props.report.batchId ? (
+            <p className="break-all text-xs text-ds-muted">Batch ID · {props.report.batchId}</p>
+          ) : null}
+          {worked ? <p className="text-sm text-ds-muted">{copy.summary}</p> : null}
           <Button variant="secondary" onClick={props.onAgain}>
             Import another file
           </Button>
-        </div>
+        </Disclosure>
       </CardContent>
     </Card>
   );

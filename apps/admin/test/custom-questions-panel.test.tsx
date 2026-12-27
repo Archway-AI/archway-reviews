@@ -13,7 +13,7 @@ import {
   QUESTION_TEMPLATES,
   questionFailure,
 } from "../src/studio/views/settings/CustomQuestionsPanel.tsx";
-import { byText, click, mount, selectValue, setValue, settle } from "./dom-harness.tsx";
+import { byText, click, mount, chooseOption, setValue, settle } from "./dom-harness.tsx";
 
 const NOW = new Date("2026-12-01T12:00:00Z");
 
@@ -27,7 +27,7 @@ async function show(client: Partial<ReviewsAdminClient>) {
   const view = mount(<CustomQuestionsPanel />, { client });
   mounted.push(view);
   await settle();
-  return view;
+  return { ...view, container: document.body };
 }
 
 /** The sample client with its write methods wrapped so a test can see what the panel sent. */
@@ -68,7 +68,7 @@ async function submit(root: ParentNode) {
 
 const rowLabels = (root: ParentNode): string[] =>
   [...root.querySelectorAll("[data-question-id]")].map(
-    (row) => row.querySelector("p")?.textContent ?? "",
+    (row) => row.querySelector("p")?.textContent?.replace("On the review card as ", "") ?? "",
   );
 
 function refused(detail: unknown, status = 400): ReviewsAdminApiError {
@@ -89,8 +89,8 @@ describe("Custom questions panel: the list", () => {
     const text = container.textContent ?? "";
     expect(text).toContain("3 of 25 questions on");
     expect(text).toContain("Scale from 1 to 5");
-    expect(text).toContain("Reviewer trait");
-    expect(text).toContain("Every product");
+    expect(text).toContain("Profile attribute");
+    expect(text).toContain("All");
     expect(text).toContain("On review card");
   });
 
@@ -133,10 +133,11 @@ describe("Custom questions panel: the list", () => {
   it("asks before deleting, then calls deleteCustomQuestion", async () => {
     const { client } = spied();
     const { container } = await show(client);
-    click(byText(container.querySelector("[data-question-id='cq-2']")!, "button", "Delete"));
+    click(container.querySelector("[data-question-id='cq-2']")!.querySelector("button")!);
+    click(byText(document.body, "button", "Delete"));
     expect(client.deleteCustomQuestion).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Delete this question?");
-    click(byText(container, "button", "Delete question"));
+    expect(document.body.textContent).toContain("Delete this buyer question?");
+    click(byText(document.body, "button", "Delete question"));
     await settle();
     expect(client.deleteCustomQuestion).toHaveBeenCalledWith("cq-2");
     expect((await client.listCustomQuestions()).map((q) => q.id)).toEqual(["cq-1", "cq-3"]);
@@ -145,8 +146,9 @@ describe("Custom questions panel: the list", () => {
   it("keeps the question when the merchant backs out of a delete", async () => {
     const { client } = spied();
     const { container } = await show(client);
-    click(byText(container.querySelector("[data-question-id='cq-1']")!, "button", "Delete"));
-    click(byText(container, "button", "Keep it"));
+    click(container.querySelector("[data-question-id='cq-1']")!.querySelector("button")!);
+    click(byText(document.body, "button", "Delete"));
+    click(byText(document.body, "button", "Cancel"));
     expect(client.deleteCustomQuestion).not.toHaveBeenCalled();
   });
 
@@ -174,7 +176,7 @@ describe("Custom questions panel: templates and the editor", () => {
     const { client } = spied();
     const { container } = await show(client);
     click(labelled(container, "Use the Apparel fit template"));
-    expect(control<HTMLInputElement>(container, "Key").value).toBe("fit");
+    expect(control<HTMLInputElement>(container, "Attribute key").value).toBe("fit");
     await submit(container);
     expect(client.createCustomQuestion).toHaveBeenCalledWith({
       kind: "scale_1_5",
@@ -198,9 +200,12 @@ describe("Custom questions panel: templates and the editor", () => {
     const { client } = spied();
     const { container, rerender, runtime } = await show(client);
     const edit = () =>
-      click(byText(container.querySelector("[data-question-id='cq-1']")!, "button", "Edit"));
+      click(container.querySelector("[data-question-id='cq-1']")!.querySelector("button")!);
     edit();
-    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "variants");
+    chooseOption(
+      control<HTMLButtonElement>(container, "Where it shows"),
+      "Only these purchased variants",
+    );
     setValue(control<HTMLInputElement>(container, "Product ID"), "boots");
     const variants = control<HTMLTextAreaElement>(container, "Variant IDs");
     setValue(variants, "small, small");
@@ -225,7 +230,7 @@ describe("Custom questions panel: templates and the editor", () => {
     edit();
     expect(control<HTMLInputElement>(container, "Product ID").value).toBe("boots");
     expect(control<HTMLTextAreaElement>(container, "Variant IDs").value).toBe("small\nmedium");
-    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "store");
+    chooseOption(control<HTMLButtonElement>(container, "Where it shows"), "Every product");
     await submit(container);
     await settle();
     const edited = (await client.listCustomQuestions()).find((q) => q.id === "cq-1");
@@ -268,20 +273,19 @@ describe("Custom questions panel: templates and the editor", () => {
     const { client } = spied();
     const { container } = await show(client);
     click(labelled(container, "Use the Product usage template"));
-    expect(control<HTMLInputElement>(container, "Key").value).toBe("usage-2");
+    expect(control<HTMLInputElement>(container, "Attribute key").value).toBe("usage-2");
   });
 
   it("builds a blank question and fills the key from the label", async () => {
     const { client } = spied();
     const { container } = await show(client);
-    click(byText(container, "button", "Blank question"));
+    click(byText(container, "button", "New question"));
     setValue(control<HTMLInputElement>(container, "Label"), "Arch support");
     setValue(control<HTMLInputElement>(container, "Question"), "How is the arch support?");
-    expect(control<HTMLInputElement>(container, "Key").value).toBe("arch-support");
-    selectValue(control<HTMLSelectElement>(container, "Type"), "single_choice");
-    setValue(labelled(container, "Option 1") as HTMLInputElement, "Low");
-    setValue(labelled(container, "Option 2") as HTMLInputElement, "High");
-    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "products");
+    expect(control<HTMLInputElement>(container, "Attribute key").value).toBe("arch-support");
+    chooseOption(control<HTMLButtonElement>(container, "Answers"), "Single choice");
+    setValue(control<HTMLTextAreaElement>(container, "Choices"), "Low, High");
+    chooseOption(control<HTMLButtonElement>(container, "Where it shows"), "Only these products");
     setValue(control<HTMLTextAreaElement>(container, "Product IDs"), "sku-a, sku-b\nsku-c");
     await submit(container);
     expect(client.createCustomQuestion).toHaveBeenCalledWith({
@@ -301,13 +305,13 @@ describe("Custom questions panel: templates and the editor", () => {
   it("edits a question: the key and type are locked and only changes the API allows are sent", async () => {
     const { client } = spied();
     const { container } = await show(client);
-    click(byText(container.querySelector("[data-question-id='cq-3']")!, "button", "Edit"));
-    expect(control<HTMLInputElement>(container, "Key").disabled).toBe(true);
-    expect(control<HTMLSelectElement>(container, "Type").disabled).toBe(true);
-    expect(control<HTMLInputElement>(container, "Most choices").value).toBe("2");
-    setValue(control<HTMLInputElement>(container, "Most choices"), "3");
-    click(byText(container, "button", "Add option"));
-    setValue(labelled(container, "Option 5") as HTMLInputElement, "Gym");
+    click(container.querySelector("[data-question-id='cq-3']")!.querySelector("button")!);
+    expect(control<HTMLInputElement>(container, "Attribute key").disabled).toBe(true);
+    expect(control<HTMLButtonElement>(container, "Answers").disabled).toBe(true);
+    expect(control<HTMLInputElement>(container, "Maximum selections").value).toBe("2");
+    setValue(control<HTMLInputElement>(container, "Maximum selections"), "3");
+    const choices = control<HTMLTextAreaElement>(container, "Choices");
+    setValue(choices, choices.value + ", Gym");
     await submit(container);
     expect(client.updateCustomQuestion).toHaveBeenCalledWith("cq-3", {
       label: "Usage",
@@ -338,7 +342,9 @@ describe("Custom questions panel: the shopper preview", () => {
     click(labelled(container, "Use the Apparel fit template"));
     const preview = container.querySelector("[data-question-preview]")!;
     expect(preview.textContent).toContain("How did it fit?");
-    expect(preview.querySelectorAll("input[type='radio']")).toHaveLength(5);
+    expect(preview.querySelectorAll("[data-slot='radio-group'] input[type='radio']")).toHaveLength(
+      5,
+    );
     const anchor = (name: string) =>
       preview.querySelector(`[data-scale-anchor='${name}']`)?.textContent;
     expect([anchor("low"), anchor("mid"), anchor("high")]).toEqual([
@@ -346,7 +352,7 @@ describe("Custom questions panel: the shopper preview", () => {
       "True to Size",
       "Runs Large",
     ]);
-    setValue(control<HTMLInputElement>(container, "Low end"), "Too tight");
+    setValue(control<HTMLInputElement>(container, "Lowest label"), "Too tight");
     expect(anchor("low")).toBe("Too tight");
   });
 
@@ -355,7 +361,7 @@ describe("Custom questions panel: the shopper preview", () => {
     const { container } = await show(client);
     click(labelled(container, "Use the Beauty skin type template"));
     const preview = container.querySelector("[data-question-preview]")!;
-    const radios = [...preview.querySelectorAll("input[type='radio']")];
+    const radios = [...preview.querySelectorAll("[data-slot='radio-group'] input[type='radio']")];
     expect(radios).toHaveLength(5);
     expect(preview.textContent).toContain("Combination");
     expect(preview.textContent).toContain("Shown on the review card as Skin type");
@@ -366,9 +372,7 @@ describe("Custom questions panel: the shopper preview", () => {
     const { container } = await show(client);
     click(labelled(container, "Use the Product usage template"));
     const boxes = [
-      ...container.querySelectorAll<HTMLInputElement>(
-        "[data-question-preview] input[type='checkbox']",
-      ),
+      ...container.querySelectorAll<HTMLButtonElement>("[data-question-preview] [role='checkbox']"),
     ];
     expect(boxes).toHaveLength(4);
     click(boxes[0]!);
@@ -567,7 +571,7 @@ describe("Collect tabs", () => {
   it("lists Custom questions last in Collect, and no longer in Settings", () => {
     expect(STUDIO_ROUTES.collect.tabs.at(-1)).toEqual({
       id: "questions",
-      label: "Custom questions",
+      label: "Questions for buyers",
     });
     expect(STUDIO_ROUTES.settings.tabs.some((tab) => tab.id === "questions")).toBe(false);
   });

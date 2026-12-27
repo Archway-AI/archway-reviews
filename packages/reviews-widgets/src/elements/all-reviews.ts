@@ -134,7 +134,11 @@ export function ratingHead(
         "span",
         { class: "ar-sum-meta" },
         stars(summary.average, { size: 20, shape }),
-        h("span", { class: "ar-muted" }, reviewCount(summary.count, "Based on ")),
+        h(
+          "span",
+          { class: "ar-muted" },
+          reviewCount(summary.count, filter === undefined ? "Based on " : ""),
+        ),
         summary.verifiedCount === undefined
           ? null
           : h(

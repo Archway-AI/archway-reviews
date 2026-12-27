@@ -14,7 +14,7 @@ import {
 import { Field, SectionCard, inputClass, useShellDisplay, useStoreTime } from "../../ui.tsx";
 
 function BatchHistory({ batches }: ShopIntake) {
-  const time = useStoreTime();
+  const time = useStoreTime("full");
   if (!batches.length) return <p role="status">No Shop batches recorded for this store.</p>;
   return (
     <ol aria-label="Recent Shop batches" className="divide-y divide-ds-line">

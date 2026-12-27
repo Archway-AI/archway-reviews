@@ -60,6 +60,12 @@ const row = (body: string, pictures: readonly string[], curated = "ok", product 
   `T,${body},5,2026-12-01 10:00:00 UTC,Ada,${body}@example.com,${product},"${pictures.join(",")}",${curated}`;
 const file = (...rows: string[]) => [HEADER, ...rows].join("\n");
 
+const pictureRow = (product: string, variant: string, status: string) =>
+  [
+    "id,product_id,variant_id,rating,body,curated,picture_urls",
+    `x,${product},${variant},4,Great,${status},${picture(6)}`,
+  ].join("\n");
+
 describe("pictures of imported reviews", () => {
   let w: World;
   beforeAll(async () => {
@@ -298,22 +304,17 @@ describe("pictures of imported reviews", () => {
 
   it("rechecks visibility and product and variant identity before fetching by vendor ID", async () => {
     const s = await setup("picture-identity");
-    const input = (product: string, variant: string, status: string) =>
-      [
-        "id,product_id,variant_id,rating,body,curated,picture_urls",
-        `x,${product},${variant},4,Great,${status},${picture(6)}`,
-      ].join("\n");
-    await s.import(input("42", "a", "ok"));
+    await s.import(pictureRow("42", "a", "ok"));
     for (const payload of [
-      input("43", "a", "ok"),
-      input("42", "b", "ok"),
-      input("42", "a", "spam"),
-      input("42", "a", ""),
+      pictureRow("43", "a", "ok"),
+      pictureRow("42", "b", "ok"),
+      pictureRow("42", "a", "spam"),
+      pictureRow("42", "a", ""),
     ]) {
       expect(await s.copy(payload)).toMatchObject({ added: 0 });
     }
     expect(s.fetched).toEqual([]);
-    expect(await s.copy(input("42", "a", "ok"))).toMatchObject({ added: 1 });
+    expect(await s.copy(pictureRow("42", "a", "ok"))).toMatchObject({ added: 1 });
   });
 
   it("withholds mixed visibility on a public target regardless of row order and resume offset", async () => {

@@ -145,9 +145,9 @@ describe("buildActivityEntries", () => {
     expect(ACTIVITY_FILTERS.map((option) => option.label)).toEqual([
       "All",
       "Imports",
-      "Moderation alerts",
-      "Webhook deliveries",
-      "Syndication deliveries",
+      "Review reminders",
+      "Events sent",
+      "Shared review deliveries",
     ]);
   });
 });
@@ -163,10 +163,13 @@ describe("ActivityLog markup", () => {
     );
     expect(html).toContain("Decision overdue for a review");
     expect(html).toContain("Retail delivery failed");
-    expect(html).toContain("Webhook delivered for");
-    expect(html).toContain("Mar 3, 2026, 3:00 AM");
+    expect(html).toContain("A decision is late, sent to your address");
+    expect(html).toContain("3\u00a0Mar");
     expect(html).toContain('aria-pressed="true"');
-    expect(html).toContain("View technical details");
+    expect(html).not.toContain("Delivery details");
+    expect(html).toContain("Delivery ID");
+    expect(html).toContain("attempt");
+    expect(html.match(/For developers/g)?.length ?? 0).toBeLessThanOrEqual(1);
   });
 
   it.each([
@@ -192,8 +195,8 @@ describe("ActivityLog markup", () => {
         ]}
       />,
     );
-    expect(html).toContain("Couldn&#x27;t load syndication deliveries.");
-    expect(html).toContain("Webhook delivered for");
+    expect(html).toContain("Shared review deliveries could not load.");
+    expect(html).toContain("A decision is late, sent to your address");
   });
 
   it("never renders a rating or star", () => {
@@ -284,6 +287,12 @@ describe("catalog view", () => {
           lastRotatedAt: new Date("2026-03-03T18:00:00Z"),
           publishedReviewCount: 42,
         }}
+        pull={{
+          channel: "tiktok_shop",
+          pullCount: 1,
+          reviewsLastPull: 42,
+          lastPulledAt: new Date("2026-03-03T18:00:00Z"),
+        }}
         rotating={false}
         onRotate={() => undefined}
       />,
@@ -291,9 +300,10 @@ describe("catalog view", () => {
       "catalog",
     );
     expect(html).toContain("TikTok Shop");
-    expect(html).toContain("Configured");
-    expect(html).toContain("Mar 3, 2026, 12:00 PM");
-    expect(html).toContain("Rotate feed token");
+    expect(html).toContain("Set up");
+    expect(html).toContain("3\u00a0Mar");
+    expect(html).toContain("12:00");
+    expect(html).toContain("New link");
   });
 
   it("renders every tab without exposing the package scope", () => {
@@ -327,12 +337,14 @@ describe("catalog view", () => {
       expect(html).not.toContain("<script");
     }
     const feeds = render(<CatalogView />, data, "catalog", "syndication");
-    expect(feeds).toContain("Google Seller Ratings");
+    expect(feeds).toContain("Google store rating");
     expect(feeds).toContain("Not yet eligible");
-    expect(feeds).toContain("Send queued deliveries");
-    expect(feeds).toContain("View Shop batches");
+    expect(feeds).toContain("Send due deliveries");
+    expect(feeds).toContain("Add partner");
+    expect(feeds).toContain("Send reviews now");
+    expect(feeds).toContain("Shop app");
     expect(feeds).not.toContain("Ingest Shop reviews");
-    expect(feeds).toContain("Review product sync");
+    expect(feeds).toContain("Open");
     expect(feeds).not.toContain("Confirm product sync");
     expect(resolveStudioLocation("/catalog", "?tab=syndication").tab).toBe("syndication");
   });
@@ -343,7 +355,7 @@ describe("catalog view", () => {
     expect(html).not.toContain("Supported formats");
     expect(html).not.toContain("data-format=");
     expect(html).toContain('data-import-dropzone=""');
-    expect(html).toContain("Paste CSV or XML instead");
+    expect(html).toContain("Paste instead");
     expect(html).not.toContain("<textarea");
     expect(html).toContain(
       "Check ratings, dates and publication status in the source file before importing.",

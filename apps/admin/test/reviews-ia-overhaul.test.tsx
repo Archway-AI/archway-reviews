@@ -33,8 +33,7 @@ function showReviews(client: Partial<ReviewsAdminClient>, tab: string | null) {
   return view;
 }
 
-const activePanel = (root: ParentNode) =>
-  root.querySelector('[role="tabpanel"][data-state="active"]') as HTMLElement;
+const activePanel = (root: ParentNode) => root.querySelector("[data-review-list]") as HTMLElement;
 
 const never = () => new Promise<never>(() => undefined);
 
@@ -63,8 +62,8 @@ describe("Reviews routes", () => {
   });
 
   it("renames the Collect and Catalog menu items without moving them", () => {
-    expect(STUDIO_ROUTES.collect).toMatchObject({ path: "/collect", label: "Collect" });
-    expect(STUDIO_ROUTES.catalog).toMatchObject({ path: "/catalog", label: "Catalog & feeds" });
+    expect(STUDIO_ROUTES.collect).toMatchObject({ path: "/collect", label: "Requests" });
+    expect(STUDIO_ROUTES.catalog).toMatchObject({ path: "/catalog", label: "Catalog and feeds" });
   });
 });
 
@@ -78,7 +77,7 @@ describe("Needs review tab", () => {
     await settle();
     await settle();
 
-    const pill = view.container.querySelector('[data-tab="queue"] [data-tab-count]');
+    const pill = view.container.querySelector('[data-status-chip="queue"] [data-tab-count]');
     expect(pill?.getAttribute("data-tab-count")).toBe("queue");
     expect(pill?.textContent).toBe(pending.toLocaleString("en-US"));
     expect(pill?.className).toContain("tabular-nums");
@@ -88,7 +87,10 @@ describe("Needs review tab", () => {
     expect(panel.querySelector("[data-rating]")).toBeNull();
     expect(panel.querySelector(".lucide-star")).toBeNull();
     expect(panel.textContent).not.toMatch(/out of 5|[1-5]\.0\b/);
-    expect(panel.textContent).toContain("FTC compliant");
+    expect(panel.textContent).not.toContain("FTC compliant");
+    expect(panel.textContent).toContain("Star ratings stay hidden until you decide");
+    expect(panel.textContent).toContain("Has a phone number");
+    expect(panel.textContent).toContain("Has a link");
     // Rated data is never requested while the merchant moderates.
     expect(listDecidedReviews).not.toHaveBeenCalled();
   });
@@ -108,12 +110,15 @@ describe("Needs review tab", () => {
       "queue",
     );
     await settle();
-    expect(zero.container.querySelector('[data-tab="queue"]')?.textContent).toBe("Needs review0");
+    expect(zero.container.querySelector('[data-status-chip="queue"]')?.textContent).toBe(
+      "Waiting0",
+    );
     expect(zero.container.querySelector('[data-tab-count="queue"]')?.textContent).toBe("0");
   });
 
   it("offers All reviews from an empty queue", async () => {
     const runtime = runtimeFor({
+      listProducts: async () => [],
       getModerationQueue: () => Promise.resolve([]),
       getModerationAlerts: () => Promise.resolve([]),
       getSetupStatus: never,
@@ -121,30 +126,32 @@ describe("Needs review tab", () => {
     const view = mount(<QueueTab />, { runtime });
     mounted.push(view);
     await settle();
-    expect(view.container.textContent).toContain("All caught up.");
-    click(byText(view.container, "button", "View all reviews"));
+    expect(view.container.textContent).toContain("No reviews waiting");
+    expect(view.container.textContent).not.toContain("View all reviews");
+    click(view.container.querySelector<HTMLElement>('[data-status-chip="all"]')!);
     expect(runtime.setTab).toHaveBeenCalledWith("published");
   });
 });
 
 describe("All reviews tab", () => {
-  it("is the default panel, with summary, status chips and review cards", async () => {
+  it("defaults to a table with status filters and review totals", async () => {
     const sample = createSampleReviewsAdminClient();
     const view = showReviews(sample, null);
     await settle();
     await settle();
 
-    const tab = view.container.querySelector('[data-tab="published"]');
-    expect(tab?.firstElementChild?.textContent).toBe("All reviews");
+    const tab = view.container.querySelector('[data-status-chip="published"]');
+    expect(tab?.textContent).toMatch(/^Published/);
     expect(tab?.querySelector('[data-tab-count="published"]')?.textContent).toMatch(/^[\d,]+$/);
     const panel = activePanel(view.container);
     expect(panel.querySelector("[data-reviews-summary]")).not.toBeNull();
     expect(
-      [...panel.querySelectorAll("[data-status-chip]")].map((chip) => chip.textContent),
-    ).toEqual(["All", "Published", "Hidden", "Rejected"]);
-    expect(panel.querySelectorAll("[data-review-card]").length).toBeGreaterThan(0);
-    expect(panel.querySelector("table")).toBeNull();
-    expect(panel.querySelector('[data-view-toggle="cards"]')?.getAttribute("aria-pressed")).toBe(
+      [...panel.querySelectorAll("[data-status-chip]")].map((chip) => chip.firstChild?.textContent),
+    ).toEqual(["Waiting", "All", "Published", "Rejected", "Hidden"]);
+    expect(panel.querySelectorAll("tbody tr").length).toBeGreaterThan(0);
+    expect(panel.querySelector("[data-review-card]")).toBeNull();
+    click(byText(panel, "button", "Filter"));
+    expect(document.querySelector('[data-view-toggle="table"]')?.getAttribute("aria-pressed")).toBe(
       "true",
     );
     expect(view.container.textContent).not.toMatch(/\bDecided\b|Unpublished/);
@@ -154,12 +161,14 @@ describe("All reviews tab", () => {
     const view = showReviews(createSampleReviewsAdminClient(), "published");
     await settle();
     const panel = () => activePanel(view.container);
-    click(panel().querySelector('[data-view-toggle="table"]') as HTMLElement);
+    click(byText(panel(), "button", "Filter"));
+    expect(document.querySelector("[data-card-preview]")).not.toBeNull();
+    click(document.querySelector('[data-view-toggle="table"]') as HTMLElement);
     expect(panel().querySelector("[data-review-card]")).toBeNull();
     const headers = [...panel().querySelectorAll("th")].map((th) => th.textContent);
-    expect(headers).toEqual(["Rating", "Review", "Author", "Product", "Status", "Reviewed"]);
+    expect(headers).toEqual(["Rating", "Review", "Customer", "Product", "Status", "Date"]);
     expect(panel().textContent).not.toMatch(/\bDecided\b|Unpublished/);
-    click(panel().querySelector('[data-view-toggle="cards"]') as HTMLElement);
+    click(document.querySelector('[data-view-toggle="cards"]') as HTMLElement);
     expect(panel().querySelector("[data-review-card]")).not.toBeNull();
   });
 
@@ -180,7 +189,7 @@ describe("All reviews tab", () => {
     expect(listDecidedReviews).toHaveBeenLastCalledWith({ limit: 25, offset: 0 });
     expect(view.container.textContent).not.toContain("Clear filters");
 
-    click(button("Next"));
+    click(button("Show more"));
     await settle();
     expect(listDecidedReviews).toHaveBeenLastCalledWith({ limit: 25, offset: 25 });
     expect(button("Previous").disabled).toBe(false);
@@ -192,13 +201,13 @@ describe("All reviews tab", () => {
       limit: 25,
       offset: 0,
     });
-    expect(button("Previous").disabled).toBe(true);
+    expect(view.container.textContent).not.toContain("Previous");
     expect(view.container.querySelector("[data-active-filters]")?.textContent).toContain(
       "1 filter on",
     );
 
     const search = view.container.querySelector<HTMLInputElement>(
-      'input[placeholder="Search reviews, titles, or authors..."]',
+      'input[placeholder="Search reviews, titles or authors"]',
     );
     setValue(search as HTMLInputElement, "not submitted");
     click(button("Clear filters"));
@@ -211,6 +220,10 @@ describe("All reviews tab", () => {
   it("opens the drawer in the reply box from a card's Reply button", async () => {
     const view = showReviews(createSampleReviewsAdminClient(), "published");
     await settle();
+    click(byText(view.container, "button", "Filter"));
+    click(byText(document.body, "button", "Cards"));
+    click(byText(document.body, "button", "Done"));
+    await settle();
     const replied = [...view.container.querySelectorAll<HTMLElement>("[data-review-card]")].find(
       (card) => /\d+ repl(y|ies)/.test(card.textContent ?? ""),
     );
@@ -222,7 +235,7 @@ describe("All reviews tab", () => {
     const active = document.activeElement as HTMLElement | null;
     expect(active?.tagName).toBe("TEXTAREA");
     const label = drawer?.querySelector(`label[for="${active?.id}"]`);
-    expect(label?.textContent).toBe("Your reply");
+    expect(label?.textContent).toBe("Reply");
     expect(drawer?.textContent).not.toMatch(/\bDecided\b|Unpublish/);
   });
 
@@ -237,7 +250,7 @@ describe("All reviews tab", () => {
   it("shows - in every summary tile while counts load", () => {
     const view = showReviews({ listDecidedReviews: never, getSetupStatus: never }, "published");
     const tiles = [...view.container.querySelectorAll("[data-reviews-summary] [data-kpi]")];
-    expect(tiles).toHaveLength(4);
+    expect(tiles).toHaveLength(7);
     for (const tile of tiles) {
       expect(tile.getAttribute("data-unavailable")).toBe("true");
       expect(tile.textContent).not.toMatch(/\b0\b/);
@@ -326,7 +339,8 @@ describe("review card", () => {
   it("labels products without raw ids", () => {
     expect(productLabel(null)).toBe("Whole store");
     expect(productLabel("gid://shopify/Product/42")).toBe("Product 42");
-    expect(productLabel("sku-ceramic-mug-12oz")).toBe("sku-ceramic-mug-12oz");
+    expect(productLabel("sku-ceramic-mug-12oz")).toBe("Unnamed product");
+    expect(productLabel("sku-ceramic-mug-12oz", "Ceramic mug")).toBe("Ceramic mug");
   });
 });
 
@@ -343,4 +357,23 @@ describe("Archway New v3 type rules in Studio", () => {
     expect(html).toMatch(/font-sans[^"]*tabular-nums[^>]*>4</);
     expect(html).not.toContain("font-mono");
   });
+});
+
+it("keeps all review columns while waiting for the first page", async () => {
+  const { container } = showReviews({ listDecidedReviews: never }, "published");
+  await settle();
+  const panel = activePanel(container);
+  for (const label of ["Rating", "Review", "Customer", "Product", "Status", "Date"])
+    expect(panel.textContent).toContain(label);
+  expect(panel.textContent).not.toContain("No reviews yet");
+});
+
+it("opens a reply from the card preview and closes the filter panel", async () => {
+  const view = showReviews(createSampleReviewsAdminClient(), "published");
+  await settle();
+  click(byText(activePanel(view.container), "button", "Filter"));
+  click(byText(document.querySelector<HTMLElement>("[data-card-preview]")!, "button", "Reply"));
+  await settle();
+  expect(document.querySelector("[data-card-preview]")).toBeNull();
+  expect(document.querySelector("[data-review-drawer] textarea")).not.toBeNull();
 });

@@ -1,3 +1,7 @@
+import { TriangleAlert } from "lucide-react";
+import { DraftGuard } from "../DraftGuard.tsx";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@archwayai/ui";
+import { PageActions } from "@archwayai/ui/frame";
 import { useRef, useState } from "react";
 import type {
   ProfileChange,
@@ -35,14 +39,21 @@ export function sectionProposal<K extends ProfileSectionKey>(
   return { schemaVersion: exported.profile.schemaVersion, [section]: value } as never;
 }
 
-export const CONFLICT_COPY =
-  "This changed since you opened it. Refresh to load the latest settings.";
+export const CONFLICT_COPY = "Settings changed. Reload the latest settings before applying.";
 
 export function isConflict(error: unknown): boolean {
   return error instanceof ReviewsAdminApiError && error.status === 409;
 }
 
-const PATH_LABELS: Readonly<Record<string, string>> = {
+export const PATH_LABELS: Readonly<Record<string, string>> = {
+  "publishPolicy.auto_publish_clean": "Publish clean reviews right away",
+  "publishPolicy.decision_sla_hours": "Decide within (hours)",
+  "publishPolicy.deadline_days": "Publish without a decision after (days)",
+  "publishPolicy.checks.profanity": "Profanity screening",
+  "publishPolicy.checks.personal_info": "Personal information screening",
+  "publishPolicy.checks.spam_links": "Spam link screening",
+  "publishPolicy.checks.duplicate": "Duplicate screening",
+
   "widgets.pageSize": "Reviews per page",
   "widgets.showVerifiedBadge": "Verified buyer badge",
   "widgets.showPhotos": "Photos and video",
@@ -207,23 +218,32 @@ export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
       </p>
     );
   return (
-    <ul data-plan-changes="" className="min-w-0 space-y-2 text-sm">
-      {props.plan.changes.flatMap(widgetThemePlanChanges).map((change) => {
-        const plain = describeChange(change);
-        return (
-          <li
-            key={change.path}
-            className="min-w-0 rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2"
-          >
-            <p className="font-medium text-ds-foreground">{plain.label}</p>
-            <p className="text-ds-muted [overflow-wrap:anywhere]">
-              <span className="line-through">{plain.before}</span> to{" "}
-              <span className="text-ds-foreground">{plain.after}</span>
-            </p>
-          </li>
-        );
-      })}
-    </ul>
+    <div className="overflow-hidden rounded-ds-md border border-ds-line [&_td]:px-3 [&_th]:p-3 [&_th]:text-xs [&_th]:font-normal [&_th]:text-ds-muted">
+      <table
+        data-plan-changes=""
+        className="w-full table-fixed text-left text-sm [overflow-wrap:anywhere]"
+      >
+        <thead>
+          <tr>
+            <th className="w-1/2">Setting</th>
+            <th>Now</th>
+            <th>New</th>
+          </tr>
+        </thead>
+        <tbody>
+          {props.plan.changes
+            .flatMap(widgetThemePlanChanges)
+            .map(describeChange)
+            .map((c) => (
+              <tr key={c.path} className="border-t border-ds-line">
+                <td className="py-2">{c.label}</td>
+                <td>{c.before}</td>
+                <td>{c.after}</td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -288,6 +308,7 @@ export function useProfilePlanner(version: number, draft: string) {
     },
     {
       invalidate: false,
+      errorShownInline: isConflict,
       onSuccess: ({ ticket, proposal, plan }) => {
         if (guard.current!.accepts(ticket))
           setPlanned({ draftKey: ticket.draftKey, proposal, plan });
@@ -314,11 +335,14 @@ export function ConflictNotice(props: { readonly onRefresh: () => void }) {
   return (
     <div
       role="alert"
-      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+      className="min-w-0 flex items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
     >
-      <p className="text-ds-foreground">{CONFLICT_COPY}</p>
+      <p className="text-ds-foreground">
+        <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
+        <strong>Settings changed.</strong> Reload the latest settings before applying.
+      </p>
       <Button className="mt-2" size="sm" variant="secondary" onClick={props.onRefresh}>
-        Refresh
+        Reload
       </Button>
     </div>
   );
@@ -329,6 +353,8 @@ export function ConflictNotice(props: { readonly onRefresh: () => void }) {
  * plan discards it and the merchant always approves what they see.
  */
 export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
+  readonly onDiscard?: () => void;
+  readonly headerActions?: import("react").ReactNode;
   readonly exported: ProfileExport;
   readonly section: K;
   readonly draft: ProfileSectionValue[K];
@@ -338,59 +364,146 @@ export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
 }) {
   const { client, invalidate } = useStudio();
   const planner = useProfilePlanner(props.exported.version, JSON.stringify(props.draft));
+  const [refused, setRefused] = useState<PlannedProfile | null>(null);
   const applyAction = useAction(
-    (entry: PlannedProfile) =>
-      client.applyProfile({
-        profile: entry.proposal,
-        expectedVersion: props.exported.version,
-        planHash: entry.plan.planHash,
-      }),
-    { success: `${props.subject} saved.`, onSuccess: () => planner.clear() },
+    async (entry: PlannedProfile) => {
+      try {
+        return await client.applyProfile({
+          profile: entry.proposal,
+          expectedVersion: props.exported.version,
+          planHash: entry.plan.planHash,
+        });
+      } catch (error) {
+        if (isConflict(error) || (error instanceof ReviewsAdminApiError && error.status === 403))
+          setRefused(entry);
+        throw error;
+      }
+    },
+    {
+      errorShownInline: (e) =>
+        isConflict(e) || (e instanceof ReviewsAdminApiError && e.status === 403),
+      success: `${props.subject} saved.`,
+      onSuccess: () => planner.clear(),
+    },
   );
   const planned = planner.planned;
   const plan = planned?.plan ?? null;
   const stale = plan !== null && planIsStale(plan, props.exported);
-  const conflict = stale || isConflict(planner.error) || isConflict(applyAction.error);
+  const held = planned !== null && refused === planned;
+  const conflict = stale || isConflict(planner.error) || (held && isConflict(applyAction.error));
 
+  const review = plan ? null : (
+    <Button
+      variant={props.onDiscard ? "primary" : "secondary"}
+      size="sm"
+      disabled={props.invalid || !props.dirty || planner.planning}
+      onClick={() => void planner.plan(sectionProposal(props.exported, props.section, props.draft))}
+    >
+      {planner.planning ? "Checking…" : "Review changes"}
+    </Button>
+  );
   return (
     <div className="min-w-0 space-y-3">
-      {conflict ? <ConflictNotice onRefresh={invalidate} /> : null}
+      {props.onDiscard ? (
+        <DraftGuard
+          dirty={props.dirty}
+          discard={() => {
+            planner.clear();
+            props.onDiscard?.();
+          }}
+        />
+      ) : null}
+      {conflict && !plan ? <ConflictNotice onRefresh={invalidate} /> : null}
       {plan && planned ? (
-        <>
-          <PlanChangeList plan={plan} />
-          <ApplyApproval
-            summary={
-              <p>
-                Apply the {props.subject.toLowerCase()} changes above to this store. They go live
-                right away.
-              </p>
-            }
-            pending={applyAction.pending}
-            disabled={props.invalid || stale || plan.changes.length === 0}
-            onApprove={() => {
-              if (planner.isCurrent(planned)) void applyAction.run(planned);
-            }}
-          />
-          <TechnicalDetails>
-            <p>
-              Plan hash: <Mono>{plan.planHash}</Mono>
-            </p>
-            <p>
-              Based on version <span className="tabular-nums">{plan.baseVersion}</span>
-            </p>
-          </TechnicalDetails>
-        </>
-      ) : (
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={props.invalid || !props.dirty || planner.planning}
-          onClick={() =>
-            void planner.plan(sectionProposal(props.exported, props.section, props.draft))
-          }
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !applyAction.pending) planner.clear();
+          }}
         >
-          {planner.planning ? "Checking…" : "Review changes"}
-        </Button>
+          <DialogContent className="max-h-[90dvh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>What would change</DialogTitle>
+            </DialogHeader>
+            {conflict ? <ConflictNotice onRefresh={invalidate} /> : null}
+            {held && !conflict ? (
+              <p
+                role="alert"
+                className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+              >
+                <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
+                <strong>A Reviews lead must apply</strong> these changes.
+              </p>
+            ) : null}
+
+            <PlanChangeList plan={plan} />
+            <DialogDescription>
+              {props.section === "requestPolicy"
+                ? "Applies to future orders."
+                : "Check the proposed changes before applying."}
+            </DialogDescription>
+            <TechnicalDetails label="Change details">
+              <p>
+                Plan hash: <Mono>{plan.planHash}</Mono>
+              </p>
+              <p>
+                Based on version <span className="tabular-nums">{plan.baseVersion}</span>
+              </p>
+            </TechnicalDetails>
+            <ApplyApproval
+              {...(props.section === "requestPolicy" ? { approveLabel: "Apply changes" } : {})}
+              cancel={
+                <Button disabled={applyAction.pending} onClick={() => planner.clear()}>
+                  Cancel
+                </Button>
+              }
+              summary={
+                <p>
+                  Apply the {props.subject.toLowerCase()} changes above to this store. They go live
+                  right away.
+                </p>
+              }
+              pending={applyAction.pending}
+              disabled={props.invalid || held || conflict || plan.changes.length === 0}
+              onApprove={() => {
+                if (planner.isCurrent(planned)) void applyAction.run(planned);
+              }}
+            />
+          </DialogContent>
+        </Dialog>
+      ) : null}
+      {props.onDiscard ? (
+        <PageActions>
+          {props.section !== "requestPolicy" ? props.headerActions : null}
+          {props.dirty ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={planner.planning || applyAction.pending}
+              onClick={() => {
+                planner.clear();
+                props.onDiscard?.();
+              }}
+            >
+              Discard
+            </Button>
+          ) : null}
+          {props.section === "requestPolicy" ? (
+            <span className="text-[13px] leading-[18px] text-ds-muted">
+              Changes apply to future orders only
+            </span>
+          ) : null}
+          {props.section === "requestPolicy" && props.headerActions ? (
+            <div className="flex max-w-full flex-wrap items-center gap-2">
+              {props.headerActions}
+              {review}
+            </div>
+          ) : (
+            review
+          )}
+        </PageActions>
+      ) : (
+        review
       )}
       {props.invalid ? (
         <p className="text-xs text-ds-muted">Fix the highlighted fields to review your changes.</p>

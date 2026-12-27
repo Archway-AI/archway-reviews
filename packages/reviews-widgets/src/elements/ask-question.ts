@@ -36,10 +36,13 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
   });
   const email = h("input", { type: "email", dir: "ltr", class: "ar-in", autocomplete: "email" });
   const questionField = field(t("qa_body", "Your question (required)"), question, {
-    hint: t("qa_public_hint", "Your question may be public. Leave out personal details."),
+    hint: t(
+      "qa_public_hint",
+      "Up to 1,000 characters. Your question may be public. Leave out personal details.",
+    ),
   });
   const emailField = field(t("qa_email", "Email (optional)"), email, {
-    hint: t("qa_email_hint", "The store may use this to contact you. Shoppers won’t see it."),
+    hint: t("qa_email_hint", "For a reply notification. It is kept private."),
   });
   const trap = honeypot();
   const alert = h("div");
@@ -71,7 +74,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     emailField.el,
     trap.el,
     alert,
-    h("div", { class: "ar-act" }, cancel, send),
+    h("div", { class: "ar-act" }, send, cancel),
   );
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -150,11 +153,17 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     }
     const restoreFocus = form.matches(":focus-within");
     toggle.disabled = false;
+    const received = t(
+      "qa_received",
+      "Question received. The store checks it before it can appear.",
+    );
+    const split = received.indexOf(". ") + 1;
     slot.replaceChildren(
       h(
         "p",
         { class: "ar-empty", role: "status" },
-        t("qa_received", "Thanks! The store will review your question before it can appear."),
+        h("strong", null, received.slice(0, split)),
+        received.slice(split),
       ),
     );
     toggle.setAttribute("aria-expanded", "false");

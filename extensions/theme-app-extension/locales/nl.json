@@ -70,7 +70,7 @@
       "qa_unanswered": "Nog geen antwoorden.",
       "qa_load_error": "Het formulier voor vragen kon niet worden geladen. Probeer het opnieuw.",
       "qa_body": "Je vraag (verplicht)",
-      "qa_public_hint": "Je vraag kan openbaar worden. Vermeld geen persoonlijke gegevens.",
+      "qa_public_hint": "Maximaal 1.000 tekens. Je vraag kan openbaar worden. Vermeld geen persoonlijke gegevens.",
       "qa_name": "Naam (optioneel)",
       "qa_name_hint": "Laat dit veld leeg als je niet wilt dat andere klanten je naam zien.",
       "qa_email": "E-mailadres (optioneel)",

@@ -1,11 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModerationItem } from "../../../src/domain/views.ts";
-import {
-  BlindQueueList,
-  MEDIA_ONLY_COPY,
-  QueueTab,
-} from "../src/studio/views/reviews/QueueTab.tsx";
+import { BlindQueueList, QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { click, mount, settle } from "./dom-harness.tsx";
 
@@ -49,9 +45,11 @@ const pendingReview: ModerationItem = {
 };
 
 const labels = (root: ParentNode, id: string) =>
-  [...root.querySelectorAll<HTMLButtonElement>(`[data-queue-item="${id}"] button`)].map(
-    (button) => button.textContent,
-  );
+  [
+    ...root.querySelectorAll<HTMLButtonElement>(
+      `[data-queue-item="${id}"] button:not([data-expand-review])`,
+    ),
+  ].map((button) => button.textContent);
 
 describe("queue item that waits only on media", () => {
   it("offers Approve and Reject for the pending photo and hides the review decision", () => {
@@ -67,20 +65,18 @@ describe("queue item that waits only on media", () => {
     );
     mounted.push(view);
 
-    expect(labels(view.container, "rev-photo")).toEqual([
-      "Preview media",
-      "Approve media",
-      "Reject media",
-    ]);
-    expect(view.container.textContent).toContain(MEDIA_ONLY_COPY);
+    expect(labels(view.container, "rev-photo")).toEqual(["Photo 1", "Publish media"]);
+    expect(view.container.querySelector("[data-media-id] details")).toBeNull();
+    expect(view.container.textContent).toContain("Media waiting");
     expect(view.container.textContent).not.toContain("Pending edit");
 
     const approve = [...view.container.querySelectorAll("button")].find(
-      (button) => button.textContent === "Approve media",
+      (button) => button.textContent === "Publish media",
     )!;
     click(approve);
     expect(onMediaDecision).toHaveBeenCalledWith("rev-photo", "media-photo", "restore");
-    const reject = [...view.container.querySelectorAll("button")].find(
+    click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Photo 1")!);
+    const reject = [...document.querySelectorAll("button")].find(
       (button) => button.textContent === "Reject media",
     )!;
     click(reject);
@@ -88,13 +84,33 @@ describe("queue item that waits only on media", () => {
     expect(onPublish).not.toHaveBeenCalled();
   });
 
+  it("offers only a retry beside an unavailable preview and opens the selected attachment", () => {
+    const preview = vi.fn();
+    const view = mount(
+      <BlindQueueList
+        items={[photoOnly]}
+        previewFailures={new Set(["media-photo"])}
+        onPreviewMedia={preview}
+      />,
+    );
+    mounted.push(view);
+    expect(labels(view.container, "rev-photo")).toEqual(["Photo 1", "Try again"]);
+    click(
+      [...view.container.querySelectorAll("button")].find(
+        (button) => button.textContent === "Try again",
+      )!,
+    );
+    expect(preview).toHaveBeenCalledWith("rev-photo", photoOnly.review.media![0]);
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Preview unavailable");
+  });
+
   it("keeps the review decision for a pending review", () => {
     const view = mount(
       <BlindQueueList items={[pendingReview]} onPublish={vi.fn()} onReject={vi.fn()} />,
     );
     mounted.push(view);
-    expect(labels(view.container, "rev-pending")).toEqual(["Publish", "Reject…"]);
-    expect(view.container.textContent).not.toContain(MEDIA_ONLY_COPY);
+    expect(labels(view.container, "rev-pending")).toEqual(["Publish", "Reject"]);
+    expect(view.container.textContent).not.toContain("Media waiting");
   });
 
   it("leaves the media-only item out of bulk selection", async () => {
@@ -109,7 +125,7 @@ describe("queue item that waits only on media", () => {
     expect(box("rev-pending")).not.toBeNull();
   });
 
-  it("offers no Approve media on a review that is still pending", () => {
+  it("offers no Publish media on a review that is still pending", () => {
     const withPhoto: ModerationItem = {
       ...pendingReview,
       review: { ...pendingReview.review, media: photoOnly.review.media ?? [] },
@@ -117,10 +133,10 @@ describe("queue item that waits only on media", () => {
     const view = mount(<BlindQueueList items={[withPhoto]} onMediaDecision={vi.fn()} />);
     mounted.push(view);
     expect(labels(view.container, "rev-pending")).toEqual([
-      "Preview media",
+      "Photo 1",
       "Reject media",
       "Publish",
-      "Reject…",
+      "Reject",
     ]);
   });
 

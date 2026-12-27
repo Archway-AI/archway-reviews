@@ -1,5 +1,17 @@
-import { Badge, Button, Checkbox, SelectField, Switch } from "@archwayai/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { productLabel } from "./product.ts";
+import { TriangleAlert } from "lucide-react";
+import { DraftGuard } from "../../DraftGuard.tsx";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogFooter,
+  DialogTitle,
+  DialogDescription,
+} from "@archwayai/ui";
+import { Badge, Button, Checkbox, SelectField } from "@archwayai/ui";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
@@ -48,7 +60,8 @@ export const reviewRepliesKey = (reviewId: string, offset: number): string =>
   `listReviewReplies:${JSON.stringify({ reviewId, limit: REPLIES_PAGE_SIZE, offset })}`;
 
 function describeEntry(entry: AdminAuditEntry): string {
-  if (entry.kind === "revision") return `Revision ${entry.n} was submitted.`;
+  if (entry.kind === "revision")
+    return entry.n === 1 ? "Review received" : `Revision ${entry.n} was submitted.`;
   if (entry.kind === "erased") return "The reviewer's personal data was erased.";
   const { action, reason, actor } = entry.decision;
   const who =
@@ -70,46 +83,85 @@ function describeEntry(entry: AdminAuditEntry): string {
   }
 }
 
-export function AuditTimeline(props: { readonly reviewId: string }) {
+export function AuditTimeline(props: {
+  readonly item: DecidedItem;
+  readonly children?: ReactNode;
+}) {
+  const [limit, setLimit] = useState(2);
+  const { item } = props;
+  const source =
+    item.source === "request_email"
+      ? "Review request email"
+      : item.source?.replaceAll("_", " ") || "Not known";
   const { client } = useStudio();
   const formatTime = useStoreTime();
-  const timeline = useResource(reviewTimelineKey(props.reviewId), () =>
-    client.getReviewTimeline(props.reviewId),
-  );
+  const timeline = useResource(reviewTimelineKey(item.id), () => client.getReviewTimeline(item.id));
   return (
-    <SectionCard title="History">
+    <div className="space-y-3">
       <ResourceView resource={timeline} label="history">
         {({ entries }) => (
           <ol className="min-w-0 space-y-3">
-            {entries.map((entry, index) => (
-              <li key={`${entry.kind}-${index}`} className="min-w-0 space-y-1 text-sm">
-                <p className="text-ds-foreground">{describeEntry(entry)}</p>
-                <p className="text-xs text-ds-muted tabular-nums">{formatTime(entry.at)}</p>
-                {entry.kind === "decision" ? (
-                  <TechnicalDetails>
-                    <CodeBlock label="Decision details">
-                      {JSON.stringify(
-                        {
-                          decisionId: entry.decision.id,
-                          commandId: entry.decision.commandId,
-                          revision: entry.decision.revisionN,
-                          stateBefore: entry.decision.stateBefore,
-                          stateAfter: entry.decision.stateAfter,
-                          revertsDecisionId: entry.decision.revertsDecisionId,
-                          evidence: entry.decision.evidence,
-                        },
-                        null,
-                        2,
-                      )}
-                    </CodeBlock>
-                  </TechnicalDetails>
-                ) : null}
-              </li>
-            ))}
+            {entries
+              .toSorted((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())
+              .slice(0, limit)
+              .map((entry, index) => (
+                <li key={`${entry.kind}-${index}`} className="min-w-0 space-y-1 text-sm">
+                  <p className="float-right text-xs text-ds-muted tabular-nums">
+                    {formatTime(entry.at)}
+                  </p>
+                  <p className="text-ds-foreground">{describeEntry(entry)}</p>
+                  {entry.kind === "revision" && entry.n === 1 ? (
+                    <p className="text-xs text-ds-muted">
+                      {item.verifiedBuyer ? "Buyer · " : ""}
+                      {source}
+                    </p>
+                  ) : null}
+                  {entry.kind === "decision" ? (
+                    <p className="text-xs text-ds-muted">
+                      Moderation{entry.decision.actor.role ? " · " + entry.decision.actor.role : ""}
+                    </p>
+                  ) : null}
+                  {entry.kind === "decision" ? (
+                    <TechnicalDetails>
+                      <CodeBlock label="Decision details">
+                        {JSON.stringify(
+                          {
+                            decisionId: entry.decision.id,
+                            commandId: entry.decision.commandId,
+                            revision: entry.decision.revisionN,
+                            stateBefore: entry.decision.stateBefore,
+                            stateAfter: entry.decision.stateAfter,
+                            revertsDecisionId: entry.decision.revertsDecisionId,
+                            evidence: entry.decision.evidence,
+                          },
+                          null,
+                          2,
+                        )}
+                      </CodeBlock>
+                    </TechnicalDetails>
+                  ) : null}
+                </li>
+              ))}
           </ol>
         )}
       </ResourceView>
-    </SectionCard>
+      <dl className="grid grid-cols-[auto_1fr] gap-2 text-sm [&_dt]:text-ds-muted [&_dd]:text-right">
+        <dt>Source</dt>
+        <dd>{source}</dd>
+        <dt>Buyer evidence</dt>
+        <dd>{item.verifiedBuyer ? "Verified purchase" : "Not verified"}</dd>
+        <dt>Product</dt>
+        <dd>{productLabel(item.productId, item.productName)}</dd>
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        {timeline.status === "ready" && timeline.data.entries.length > limit ? (
+          <Button variant="secondary" size="sm" onClick={() => setLimit((n) => n + 10)}>
+            Load older entries
+          </Button>
+        ) : null}
+        {props.children}
+      </div>
+    </div>
   );
 }
 
@@ -242,6 +294,7 @@ export function ReplyHistory(props: {
                             reply.shownOnSite ||
                             !props.reviewPublished ? null : (
                               <ShowOnSite
+                                body={reply.body}
                                 reviewId={props.reviewId}
                                 replyId={reply.id}
                                 onShown={() => {
@@ -305,6 +358,7 @@ export function ReplyHistory(props: {
 
 /** A shown reply cannot be taken off again, so the first click only asks. */
 function ShowOnSite(props: {
+  readonly body: string;
   readonly reviewId: string;
   readonly replyId: string;
   readonly onShown: () => void;
@@ -313,10 +367,13 @@ function ShowOnSite(props: {
   const [confirming, setConfirming] = useState(false);
   const show = useAction(() => client.showReply(props.reviewId, props.replyId), {
     success: "Reply is on your site. No email was sent.",
-    onSuccess: props.onShown,
+    onSuccess: () => {
+      setConfirming(false);
+      props.onShown();
+    },
   });
-  if (!confirming) {
-    return (
+  return (
+    <>
       <Button
         size="sm"
         variant="secondary"
@@ -325,38 +382,50 @@ function ShowOnSite(props: {
       >
         Show on site
       </Button>
-    );
-  }
-  return (
-    <div role="alert" className="min-w-0 basis-full space-y-2">
-      <p>
-        Show this reply on your site? Everyone will be able to read it, and it cannot be taken off
-        again on its own.
-      </p>
-      {contentErrorCopy(show.error)?.map((line) => (
-        <p key={line} className="text-ds-danger">
-          {line}
-        </p>
-      ))}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={show.disabled}
-          onClick={() => void show.run()}
-        >
-          {show.pending ? "Showing…" : "Yes, show it"}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={show.pending}
-          onClick={() => setConfirming(false)}
-        >
-          Cancel
-        </Button>
-      </div>
-    </div>
+      <Dialog
+        open={confirming}
+        onOpenChange={(open) => {
+          if (!show.pending) setConfirming(open);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Show on site?</DialogTitle>
+            <DialogDescription>
+              This sends no email. Everyone will be able to read it, and it cannot be taken off
+              again on its own.
+            </DialogDescription>
+          </DialogHeader>
+          <blockquote className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {props.body}
+          </blockquote>
+          {contentErrorCopy(show.error)?.map((line) => (
+            <p key={line} className="text-ds-danger">
+              {line}
+            </p>
+          ))}
+          <DialogFooter>
+            {" "}
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={show.pending}
+              onClick={() => setConfirming(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={show.disabled}
+              onClick={() => void show.run()}
+            >
+              {show.pending ? "Showing…" : "Show on site"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 
@@ -381,62 +450,78 @@ function ReplyEditor(props: {
   const refused = contentErrorCopy(save.error);
   const changed = body.trim() !== "" && body.trim() !== props.reply.body.trim();
   return (
-    <div className="min-w-0 space-y-2" data-reply-editor="">
-      <Field label="Edit reply">
-        {(id) => (
-          <textarea
-            id={id}
-            rows={4}
-            className={inputClass}
-            value={body}
-            readOnly={save.pending}
-            onChange={(event) => {
-              setBody(event.target.value);
-              setOverride(false);
-            }}
-          />
-        )}
-      </Field>
-      {!lint.clean ? (
-        <div className="min-w-0 space-y-2">
-          {lint.hits.map((hit) => (
-            <p key={hit.rule} className="text-ds-warning">
-              {LINT_COPY[hit.rule]}
-            </p>
-          ))}
-          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
-            <Checkbox
-              checked={override}
-              onCheckedChange={(value) => setOverride(value === true)}
-              aria-label="Save anyway"
-            />
-            <span>I reviewed this warning and want to save the reply anyway.</span>
-          </label>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !save.pending) props.onClose();
+      }}
+    >
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>Edit a public reply</DialogTitle>
+          <DialogDescription>
+            Save changes to the existing reply. No email will be sent.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="min-w-0 space-y-2" data-reply-editor="">
+          <Field label="Reply">
+            {(id) => (
+              <textarea
+                id={id}
+                rows={4}
+                className={inputClass}
+                value={body}
+                readOnly={save.pending}
+                onChange={(event) => {
+                  setBody(event.target.value);
+                  setOverride(false);
+                }}
+              />
+            )}
+          </Field>
+          {!lint.clean ? (
+            <div className="min-w-0 space-y-2">
+              {lint.hits.map((hit) => (
+                <p key={hit.rule} className="text-ds-warning">
+                  {LINT_COPY[hit.rule]}
+                </p>
+              ))}
+              <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+                <Checkbox
+                  checked={override}
+                  onCheckedChange={(value) => setOverride(value === true)}
+                  aria-label="Save anyway"
+                />
+                <span>I reviewed this warning and want to save the reply anyway.</span>
+              </label>
+            </div>
+          ) : null}
+          {refused ? (
+            <div role="alert" data-reply-edit-error="" className="min-w-0 space-y-1">
+              {refused.map((line) => (
+                <p key={line} className="text-ds-danger">
+                  {line}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          <DialogFooter>
+            {" "}
+            <Button size="sm" variant="ghost" disabled={save.pending} onClick={props.onClose}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!changed || (!lint.clean && !override) || save.disabled}
+              onClick={() => void save.run()}
+            >
+              {save.pending ? "Saving…" : "Save edit"}
+            </Button>
+          </DialogFooter>
         </div>
-      ) : null}
-      {refused ? (
-        <div role="alert" data-reply-edit-error="" className="min-w-0 space-y-1">
-          {refused.map((line) => (
-            <p key={line} className="text-ds-danger">
-              {line}
-            </p>
-          ))}
-        </div>
-      ) : null}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={!changed || (!lint.clean && !override) || save.disabled}
-          onClick={() => void save.run()}
-        >
-          {save.pending ? "Saving…" : "Save"}
-        </Button>
-        <Button size="sm" variant="ghost" disabled={save.pending} onClick={props.onClose}>
-          Cancel
-        </Button>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -483,12 +568,23 @@ const DRAFT_TERMS = [
 ] as const;
 
 export function ReplyComposer(props: {
+  readonly footer?: HTMLDivElement | null | undefined;
+  readonly history?: React.ReactNode;
+  readonly onReadyChange?: (ready: boolean) => void;
+  readonly onPosted?: () => void;
   readonly item: DecidedItem;
   readonly autoFocus?: boolean;
   readonly sourceUnavailable?: boolean;
 }) {
-  const { client, invalidate } = useStudio();
+  const { client, invalidate, notify } = useStudio();
   const [body, setBody] = useState("");
+  const posted = useRef(false);
+  useEffect(() => {
+    if (posted.current && !body) {
+      posted.current = false;
+      props.onPosted?.();
+    }
+  }, [body, props.onPosted]);
   const [privateDraft, setPrivateDraft] = useState(false);
   const [publicChoice, setShownOnSite] = useState<boolean | null>(null);
   const shownOnSite = publicChoice ?? !props.item.unconfirmedEmail;
@@ -550,6 +646,7 @@ export function ReplyComposer(props: {
     aiReview === "manual" ||
     (typeof aiReview === "object" && aiReview.checked && !sourceUnavailable && !stale);
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
+  const showEmailError = !emailOk && recipientEmail.length > 0;
   const canSend =
     (!privateDraft || (!shownOnSite && emailed)) &&
     body.trim() !== "" &&
@@ -557,6 +654,9 @@ export function ReplyComposer(props: {
     emailOk &&
     (lint.clean || override) &&
     reviewed;
+
+  const { onReadyChange } = props;
+  useEffect(() => onReadyChange?.(canSend), [canSend, onReadyChange]);
 
   function finishCommand() {
     commandId.current = null;
@@ -651,13 +751,19 @@ export function ReplyComposer(props: {
       }
     },
     {
-      success: (reply) =>
-        reply.emailUnconfirmed
-          ? "Reply saved. We could not confirm the email."
-          : reply.notice
-            ? "Check the reply and email status."
-            : "Reply saved",
       onSuccess: (reply) => {
+        const postedPublicly =
+          reply.shownOnSite && !reply.notice && !reply.emailed && !reply.emailUnconfirmed;
+        notify({
+          tone: postedPublicly ? "ink" : "ok",
+          title: postedPublicly
+            ? `Your reply to ${props.item.authorDisplayName || "the buyer"} is posted`
+            : reply.emailUnconfirmed
+              ? "Reply saved. We could not confirm the email."
+              : reply.notice
+                ? "Check the reply and email status."
+                : "Reply saved",
+        });
         setHasPosted(true);
         const message = reply.notice;
         if (message) setNotices((current) => new Map(current).set(reply.id, message));
@@ -666,8 +772,10 @@ export function ReplyComposer(props: {
           setHistoryCheck((previous) => previous + 1);
           return;
         }
-        if (bodyRef.current === submittedRef.current) clearDraft();
-        else finishCommand();
+        if (bodyRef.current === submittedRef.current) {
+          posted.current = reply.shownOnSite && !reply.notice && !reply.emailed;
+          clearDraft();
+        } else finishCommand();
       },
     },
   );
@@ -687,6 +795,7 @@ export function ReplyComposer(props: {
     },
     {
       invalidate: false,
+      errorShownInline: (error) => !(error instanceof ReviewsAdminApiError) || error.status >= 500,
       success: ({ fresh }) =>
         fresh()
           ? "AI draft added. Review it before sending."
@@ -702,6 +811,22 @@ export function ReplyComposer(props: {
 
   // The action clears its last error as soon as a retry starts. Delivery is still uncertain.
   const checkDelivery = historyCheck > 0;
+  const submit = (
+    <Button
+      size="sm"
+      variant={canSend ? "primary" : "secondary"}
+      disabled={!canSend || send.disabled || draft.pending}
+      onClick={() => void send.run()}
+    >
+      {send.pending
+        ? "Sending…"
+        : shownOnSite && emailed
+          ? "Post and email"
+          : shownOnSite
+            ? "Post reply"
+            : "Send reply"}
+    </Button>
+  );
   return (
     <SectionCard
       title="Reply to this review"
@@ -751,7 +876,18 @@ export function ReplyComposer(props: {
           to change destinations.
         </p>
       )}
-      <Field label="Your reply">
+      <DraftGuard dirty={body !== "" || recipientEmail !== ""} discard={clearDraft} />
+      <div>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={sourceUnavailable || privateDraft || draft.disabled || send.pending}
+          onClick={() => void draft.run()}
+        >
+          {draft.pending ? "Drafting…" : "Draft reply"}
+        </Button>
+      </div>
+      <Field label="Reply">
         {(id) => (
           <textarea
             ref={editor}
@@ -870,62 +1006,38 @@ export function ReplyComposer(props: {
           </Button>
         </div>
       ) : null}
-      {!lint.clean ? (
-        <div
-          role="alert"
-          data-reply-lint=""
-          className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
-        >
-          {lint.hits.map((hit) => (
-            <p key={hit.rule} className="text-ds-warning">
-              {LINT_COPY[hit.rule]}
-            </p>
-          ))}
-          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
-            <Checkbox
-              checked={override}
-              onCheckedChange={(value) => setOverride(value === true)}
-              aria-label="Send anyway"
-            />
-            <span>I reviewed this warning and want to send the reply anyway.</span>
-          </label>
-        </div>
-      ) : null}
-
       <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-3">
         <label className="flex items-center gap-2 text-sm">
-          <Switch
+          <Checkbox
             checked={shownOnSite}
             disabled={privateDraft || send.pending}
-            onCheckedChange={setShownOnSite}
+            onCheckedChange={(v) => setShownOnSite(v === true)}
             aria-label="Show publicly on site"
           />
-          Show publicly on site
+          Show under the review
         </label>
         <label className="flex items-center gap-2 text-sm">
-          <Switch
+          <Checkbox
             checked={emailed}
             disabled={privateDraft || send.pending}
             onCheckedChange={(enabled) => {
-              setEmailed(enabled);
+              setEmailed(enabled === true);
               if (enabled) setShownOnSite(false);
             }}
             aria-label="Email privately to buyer"
           />
-          Email privately to buyer
+          Email it privately to the buyer
         </label>
       </div>
       {emailed ? (
-        <Field
-          label="Buyer's email address"
-          error={emailOk ? null : "Enter a valid email address."}
-        >
+        <Field label="Buyer email" error={showEmailError ? "Enter a valid email address." : null}>
           {(id) => (
             <input
               id={id}
               type="email"
               autoComplete="off"
-              className={inputClass}
+              aria-invalid={showEmailError}
+              className={`${inputClass} aria-invalid:border-ds-danger aria-invalid:focus-visible:outline-ds-danger`}
               readOnly={send.pending}
               value={recipientEmail}
               onChange={(event) => setRecipientEmail(event.target.value)}
@@ -934,10 +1046,41 @@ export function ReplyComposer(props: {
         </Field>
       ) : null}
 
-      <p className="text-sm font-medium" role="status">
+      {!lint.clean ? (
+        <>
+          <div
+            role="alert"
+            data-reply-lint=""
+            className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.8125rem] leading-[1.125rem]"
+          >
+            <p className="text-ds-muted">
+              <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+              <strong className="font-semibold text-ds-foreground">
+                Check the reply before sending
+              </strong>{" "}
+              A lead can review the warning and send.
+            </p>
+            {lint.hits.map((hit) => (
+              <p key={hit.rule} className="text-ds-warning">
+                {LINT_COPY[hit.rule]}
+              </p>
+            ))}
+          </div>
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={override}
+              onCheckedChange={(value) => setOverride(value === true)}
+              aria-label="Send anyway"
+            />
+            <span className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">Send anyway</span>
+          </label>
+        </>
+      ) : null}
+
+      <p className="text-[13px] leading-[18px] text-ds-muted" role="status">
         {shownOnSite
           ? emailed
-            ? "Visible publicly and emailed to the buyer"
+            ? "Visible publicly and emailed to the buyer."
             : "Visible publicly on the storefront"
           : emailed
             ? "Private email to the buyer only"
@@ -955,24 +1098,21 @@ export function ReplyComposer(props: {
         </p>
       ) : null}
 
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={sourceUnavailable || privateDraft || draft.disabled || send.pending}
-          onClick={() => void draft.run()}
+      {draft.error &&
+      (!(draft.error instanceof ReviewsAdminApiError) || draft.error.status >= 500) ? (
+        <p
+          role="alert"
+          className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[0.8125rem] text-ds-muted"
         >
-          {draft.pending ? "Drafting…" : "Draft with AI"}
-        </Button>
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={!canSend || send.disabled || draft.pending}
-          onClick={() => void send.run()}
-        >
-          {send.pending ? "Sending…" : "Send reply"}
-        </Button>
-      </div>
+          <TriangleAlert className="inline size-4 text-ds-warning" aria-hidden />{" "}
+          <strong className="text-sm font-medium text-ds-foreground">
+            Could not draft a reply.
+          </strong>{" "}
+          Your text is still here. Try again or write your reply.
+        </p>
+      ) : null}
+      {props.history}
+      {props.footer ? createPortal(submit, props.footer) : submit}
     </SectionCard>
   );
 }
@@ -993,8 +1133,8 @@ function translateFailure(error: unknown): TranslateOutcome | null {
     const wait =
       typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
         ? `Try again in ${Math.ceil(seconds)} ${Math.ceil(seconds) === 1 ? "second" : "seconds"}.`
-        : "Try again in a moment.";
-    return { kind: "failure", message: `Too many translations. ${wait}`, final: false };
+        : "Try again later or read the original.";
+    return { kind: "failure", message: `Translation limit reached. ${wait}`, final: false };
   }
   if (error.status === 502)
     return {
@@ -1006,7 +1146,10 @@ function translateFailure(error: unknown): TranslateOutcome | null {
 }
 
 /** Moderator tool: translate one review into a chosen language. The original stays on screen above. */
-export function TranslateReview(props: { readonly item: DecidedItem }) {
+export function TranslateReview(props: {
+  readonly item: DecidedItem;
+  readonly onShowOriginal: () => void;
+}) {
   const { client } = useStudio();
   const [targetLang, setTargetLang] = useState<Locale>(DEFAULT_LOCALE);
   const [outcome, setOutcome] = useState<TranslateOutcome | null>(null);
@@ -1028,8 +1171,8 @@ export function TranslateReview(props: { readonly item: DecidedItem }) {
 
   return (
     <SectionCard
-      title="Translate"
-      description="Read this review in another language. The translation is for you and is labelled as machine-translated."
+      title={props.item.title || "Translate"}
+      description="Read the machine translation here. The original review stays on your site."
     >
       {unavailable ? (
         <p role="status" data-translate-status="" className="text-sm text-ds-muted">
@@ -1044,29 +1187,30 @@ export function TranslateReview(props: { readonly item: DecidedItem }) {
                 className={`${inputClass} sm:max-w-64`}
                 value={targetLang}
                 disabled={translate.pending}
-                onChange={(event) => setTargetLang(event.currentTarget.value as Locale)}
+                onChange={(event) => {
+                  setOutcome(null);
+                  setTargetLang(event.currentTarget.value as Locale);
+                }}
               >
                 {LOCALE_OPTIONS.map((option) => (
                   <option key={option.code} value={option.code}>
-                    {option.label}
+                    {languageDisplayName(option.code, "en")}
                   </option>
                 ))}
               </select>
             )}
           </Field>
-          <div>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={translate.disabled}
-              onClick={() => void translate.run(targetLang)}
-            >
-              {translate.pending ? "Translating…" : "Translate"}
-            </Button>
-          </div>
           {outcome?.kind === "failure" ? (
-            <p role="alert" data-translate-status="" className="text-sm text-ds-warning">
-              {outcome.message}
+            <p
+              role="alert"
+              data-translate-status=""
+              className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[0.8125rem] text-ds-muted"
+            >
+              <TriangleAlert aria-hidden className="inline size-4 text-ds-danger" />{" "}
+              <strong className="text-sm font-medium text-ds-foreground">
+                {outcome.message.split(". ")[0]}.
+              </strong>{" "}
+              {outcome.message.split(". ").slice(1).join(". ")}
             </p>
           ) : null}
         </>
@@ -1075,6 +1219,18 @@ export function TranslateReview(props: { readonly item: DecidedItem }) {
         <p data-translate-status="" className="text-sm text-ds-muted">
           This review is already in {languageDisplayName(result.sourceLang, "en")}.
         </p>
+      ) : null}
+      {!unavailable && result?.status !== "translated" ? (
+        <div>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={translate.disabled}
+            onClick={() => void translate.run(targetLang)}
+          >
+            {translate.pending ? "Translating…" : "Translate"}
+          </Button>
+        </div>
       ) : null}
       {result?.status === "translated" ? (
         <div
@@ -1096,6 +1252,16 @@ export function TranslateReview(props: { readonly item: DecidedItem }) {
             Translated into {languageDisplayName(result.translation.translatedTo, "en")}. The
             original review stays above.
           </p>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setOutcome(null);
+              props.onShowOriginal();
+            }}
+          >
+            Show original
+          </Button>
         </div>
       ) : null}
     </SectionCard>
@@ -1461,6 +1627,7 @@ const payloadSignature = (rows: readonly AttributeRow[]): string =>
   );
 
 export function AttributesEditor(props: {
+  readonly secondary?: boolean;
   readonly item: DecidedItem;
   readonly hold?: MetadataHold | null;
   readonly listFetchGen?: MetadataFetchGen | undefined;
@@ -1609,7 +1776,7 @@ export function AttributesEditor(props: {
   const editingLocked = blocked || save.pending;
   return (
     <SectionCard
-      title="Buyer details"
+      title="Review attributes"
       description="Details such as size or skin type that appear beside the review."
     >
       {hold === "refreshing" ? (
@@ -1708,15 +1875,15 @@ export function AttributesEditor(props: {
           disabled={editingLocked || rows.length >= REVIEW_ATTRIBUTE_LIMITS.maxCount}
           onClick={() => editRows((all) => [...all, { key: "", label: "", value: "" }])}
         >
-          Add detail
+          Add attribute
         </Button>
         <Button
           size="sm"
-          variant="primary"
+          variant={props.secondary ? "secondary" : "primary"}
           disabled={blocked || issue !== null || unchanged || stale || save.disabled}
           onClick={() => void save.run()}
         >
-          {save.pending ? "Saving…" : "Save details"}
+          {save.pending ? "Saving…" : "Save attributes"}
         </Button>
       </div>
     </SectionCard>

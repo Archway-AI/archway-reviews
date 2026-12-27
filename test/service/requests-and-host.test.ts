@@ -1358,7 +1358,8 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       [tenantId, "ord-rem-1"],
     );
     const reminderHtml = capture.htmls[1]!;
-    const token = /\/v1\/collect\/([^"]+)"/.exec(reminderHtml)?.[1];
+    // The order CTA follows any product-specific links.
+    const token = [...reminderHtml.matchAll(/\/v1\/collect\/([^"?]+)[?"]/g)].at(-1)?.[1];
     expect(token).toBeTruthy();
     const claims = verifyCollectionLinkToken(
       hardeningKeyring,
@@ -1381,7 +1382,8 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(sentTo()).toEqual(["opened@example.com", "quiet@example.com"]);
 
     const mail = capture.sent.findIndex(({ toEmail }) => toEmail === "opened@example.com");
-    const token = /\/v1\/collect\/([^"?]+)/.exec(capture.htmls[mail]!)![1]!;
+    // The order CTA follows any product-specific links.
+    const token = [...capture.htmls[mail]!.matchAll(/\/v1\/collect\/([^"?]+)[?"]/g)].at(-1)![1]!;
     const form = (pool: pg.Pool) =>
       createCollectionService({ pool, clock: w.clock, keyring: hardeningKeyring, core: w.core });
 

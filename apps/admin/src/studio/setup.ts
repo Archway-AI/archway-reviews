@@ -36,7 +36,7 @@ export interface SetupStep {
   readonly links: readonly SetupLink[];
   /** In-app route to finish the step, when there is one. */
   readonly route?: {
-    readonly route: "settings" | "widgets" | "collect" | "reviews";
+    readonly route: "catalog" | "settings" | "widgets" | "collect" | "reviews";
     readonly tab?: string;
   };
 }
@@ -93,8 +93,10 @@ export function setupProgress(
     },
     {
       id: "app_embed",
-      title: shopify ? "Turn on the Reviews app embed" : "Add the storefront widget embed",
-      description: "Loads review widgets and structured data on storefront pages.",
+      title: shopify ? "Turn on the Reviews app embed" : "Add the storefront widgets",
+      description: shopify
+        ? "Loads review widgets and structured data on storefront pages."
+        : "Star rating and reviews list on product pages.",
       done: confirmed.has("app_embed"),
       manual: true,
       links:
@@ -130,7 +132,7 @@ export function setupProgress(
     },
     {
       id: "requests",
-      title: "Schedule review requests",
+      title: "Turn on review requests",
       description:
         status.requests.enabled && status.requests.senderConfigured
           ? `Requests send ${status.requests.delayDays} days after ${status.requests.delayBasis}.`
@@ -142,8 +144,10 @@ export function setupProgress(
     },
     {
       id: "first_decision",
-      title: "Moderate your first review",
-      description: "Publish or reject a review in the queue.",
+      title: "Decide your first review",
+      description: status.counts.pendingModeration
+        ? `${status.counts.pendingModeration} waiting`
+        : "Publish or reject a review in the queue.",
       done: status.counts.decidedReviews > 0,
       manual: false,
       links: [],

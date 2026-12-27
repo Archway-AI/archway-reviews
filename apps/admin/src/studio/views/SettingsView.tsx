@@ -8,10 +8,7 @@ import { SetupPanel } from "./settings/SetupPanel.tsx";
 export function SettingsView() {
   return (
     <Page>
-      <PageHeader
-        title="Settings"
-        description="Manage storefront setup, moderation policy, integrations, billing, and config."
-      />
+      <PageHeader title="Settings" />
       <RouteTabs
         panels={{
           setup: <SetupPanel />,

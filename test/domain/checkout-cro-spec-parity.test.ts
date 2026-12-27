@@ -78,6 +78,8 @@ const cases: readonly (readonly [string, unknown])[] = [
   ["banner unknown key", { ...banner, extra: true }],
   ["banner countFormat fuzzy", { ...banner, countFormat: "fuzzy" }],
   ["grid", grid],
+  ["grid with heading", { ...grid, heading: "Shop with confidence" }],
+  ["grid heading too long", { ...grid, heading: text(81) }],
   [
     "grid one column, six items",
     { ...grid, columns: 1, items: Array.from({ length: 6 }, () => item) },

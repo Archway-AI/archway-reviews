@@ -13,21 +13,37 @@ export function openReport(wrap: HTMLElement, report: (reason: string) => Promis
     { type: "button", class: "ar-link", part: "report-submit" },
     t("report_submit", "Send report"),
   );
+  const opener = wrap.querySelector("button")!;
+  const cancel = h(
+    "button",
+    {
+      type: "button",
+      class: "ar-link",
+      part: "report-cancel",
+      onClick: () => {
+        opener.removeAttribute("aria-busy");
+        wrap.replaceChildren(opener);
+        opener.focus();
+      },
+    },
+    t("qa_cancel", "Cancel"),
+  );
   const form = h(
     "span",
     { class: "ar-report", role: "group", "aria-label": t("report_group", "Report review") },
     select,
     send,
+    cancel,
   );
   send.addEventListener("click", async () => {
-    send.disabled = true;
+    send.disabled = cancel.disabled = true;
     try {
       await report(select.value);
       wrap.replaceChildren(
         h("span", { role: "status" }, t("report_sent", "Thanks. We will look at this review.")),
       );
     } catch {
-      send.disabled = false;
+      send.disabled = cancel.disabled = false;
       wrap.replaceChildren(
         form,
         h("span", { role: "alert" }, t("report_error", "Could not send. Try again.")),

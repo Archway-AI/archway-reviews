@@ -3,12 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdminIncentiveProgramInput } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import {
+  CollectView,
   IncentiveForm,
   incentiveSubmission,
   rewardLabel,
   validateIncentive,
 } from "../src/studio/views/CollectView.tsx";
-import { mount, selectValue } from "./dom-harness.tsx";
+import {
+  byText,
+  runtimeFor,
+  settle,
+  click,
+  mount,
+  chooseOption,
+  optionLabels,
+} from "./dom-harness.tsx";
 
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
@@ -42,11 +51,24 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
     const onChange = vi.fn();
     const view = mount(<IncentiveForm draft={PERCENT} onChange={onChange} errors={{}} />);
     mounted.push(view);
-    const reward = view.container.querySelector("select") as HTMLSelectElement;
-    expect([...reward.options].map((option) => option.textContent)).toContain("Loyalty points");
+    const reward = view.container.querySelector<HTMLButtonElement>(
+      '[role="combobox"]',
+    ) as HTMLButtonElement;
+    expect(optionLabels(reward)).toContain("Loyalty points");
     expect(labels(view.container)).toContain("Minimum order");
+    for (const label of [
+      "Percent",
+      "Code starts with",
+      "Days until it ends",
+      "Shown beside the review",
+    ])
+      expect(labels(view.container)).toContain(label);
+    const media = view.container.querySelector<HTMLElement>('[role="checkbox"]')!;
+    expect(view.container.textContent).toContain("Ask for a photo or video first");
+    click(media);
+    expect(onChange).toHaveBeenCalledWith({ ...PERCENT, requireMedia: true });
 
-    selectValue(reward, "loyalty_points");
+    chooseOption(reward, "Loyalty points");
     expect(onChange).toHaveBeenCalledWith({
       ...PERCENT,
       rewardType: "loyalty_points",
@@ -61,6 +83,7 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
     expect(shown).not.toContain("Minimum order");
     expect(shown).not.toContain("Currency");
     expect(shown).not.toContain("Percent off");
+    expect(shown).not.toContain("Percent");
     expect(view.container.textContent).toContain("Every reviewer gets the same points");
     const points = view.container.querySelector<HTMLInputElement>('input[type="number"]');
     expect(points?.value).toBe("250");
@@ -104,4 +127,139 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
     expect(saved).toMatchObject({ rewardType: "loyalty_points", rewardValue: 250 });
     expect((await client.getIncentiveProgram()).rewardType).toBe("loyalty_points");
   });
+});
+
+it.each([true, false])(
+  "describes saving disabled rewards when previously enabled is %s",
+  async (enabled) => {
+    const client = createSampleReviewsAdminClient();
+    const runtime = runtimeFor(client);
+    const program = await client.getIncentiveProgram();
+    client.getIncentiveProgram = async () => ({ ...program, enabled });
+    const save = vi.spyOn(client, "updateIncentiveProgram");
+    const view = mount(<CollectView />, {
+      runtime: {
+        ...runtime,
+        location: { ...runtime.location, route: "collect", tab: "incentives" },
+      },
+      tenant: {
+        state: "verified",
+        store: { name: "Shop", domain: "shop.example", timezone: "UTC" },
+        tenantId: "shop",
+      },
+    });
+    mounted.push(view);
+    await settle();
+    const root = view.container;
+    click(
+      root.querySelector<HTMLElement>(
+        enabled ? '[aria-label="Enable the reward"]' : '[role="checkbox"]',
+      )!,
+    );
+    click(byText(root, "button", "Save"));
+    await settle();
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(enabled ? "Turn off rewards" : "Rewards will stay off");
+    expect(dialog.textContent).not.toContain("New reviews follow it right away");
+    if (!enabled) {
+      expect(dialog.textContent).not.toContain("Turn off rewards");
+      expect(dialog.textContent).toContain("Photo or video required");
+    }
+    click(byText(dialog, "button", "Approve and apply"));
+    await settle();
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: false, requireMedia: !enabled }),
+    );
+  },
+);
+
+it("shows the saved reward and asks for approval before changing eligibility", async () => {
+  const client = createSampleReviewsAdminClient();
+  const runtime = runtimeFor(client);
+  const save = vi.spyOn(client, "updateIncentiveProgram");
+  const view = mount(<CollectView />, {
+    runtime: { ...runtime, location: { ...runtime.location, route: "collect", tab: "incentives" } },
+    tenant: {
+      state: "verified",
+      store: { name: "Shop", domain: "shop.example", timezone: "UTC" },
+      tenantId: "shop",
+    },
+  });
+  mounted.push(view);
+  await settle();
+  const root = view.container;
+  expect(root.textContent).toContain("The reward");
+  expect(root.querySelector("fieldset [data-equal-reward]")?.textContent).toContain("FTC rules");
+  const media = root.querySelector<HTMLElement>('[role="checkbox"]')!;
+  const saved = await client.getIncentiveProgram();
+  expect(media.getAttribute("aria-checked")).toBe(String(saved.requireMedia));
+  click(media);
+  click(byText(root, "button", "Save"));
+  await settle();
+  expect(save).not.toHaveBeenCalled();
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("New reviews follow it right away");
+  expect(dialog.textContent).toContain("10% off");
+  expect(dialog.textContent).toContain("Photo or video required");
+  click(byText(dialog, "button", "Approve and apply"));
+  await settle();
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({ requireMedia: !saved.requireMedia }));
+});
+it("shows the next codes without dropping the first five or guessing a total", async () => {
+  const client = createSampleReviewsAdminClient();
+  const runtime = runtimeFor(client);
+  const [first] = await client.listIncentiveIssuances();
+  const rows = Array.from({ length: 7 }, (_, i) => ({
+    ...first!,
+    id: String(i),
+    couponCode: "THANKS-" + i,
+  }));
+  client.listIncentiveIssuances = async ({ offset = 0, limit = 50 } = {}) =>
+    rows.slice(offset, offset + limit);
+  const view = mount(<CollectView />, {
+    runtime: { ...runtime, location: { ...runtime.location, route: "collect", tab: "incentives" } },
+  });
+  mounted.push(view);
+  await settle();
+  expect(view.container.textContent).toContain("THANKS-4");
+  expect(view.container.textContent).not.toContain("THANKS-5");
+  click(byText(view.container, "button", "Show more"));
+  await settle();
+  expect(view.container.textContent).toContain("THANKS-0");
+  expect(view.container.textContent).toContain("THANKS-6");
+  expect(view.container.textContent).not.toContain("Show more");
+});
+it("keeps the plan restriction and Billing action above the read-only reward", async () => {
+  const client = createSampleReviewsAdminClient();
+  const runtime = runtimeFor(client);
+  const snapshot = await client.getBillingSubscription();
+  client.getBillingSubscription = async () => ({
+    ...snapshot,
+    entitlements: {
+      ...snapshot.entitlements,
+      capabilities: { ...snapshot.entitlements.capabilities, incentiveCoupons: false },
+    },
+  });
+  const view = mount(<CollectView />, {
+    runtime: { ...runtime, location: { ...runtime.location, route: "collect", tab: "incentives" } },
+  });
+  mounted.push(view);
+  await settle();
+  const alert = view.container.querySelector<HTMLElement>('[role="alert"]')!;
+  expect(alert.textContent).toContain("Your plan does not include thank-you rewards");
+  expect(alert.querySelector("svg")).toBeTruthy();
+  expect(view.container.querySelector("fieldset")?.disabled).toBe(true);
+  expect(view.container.querySelector("[data-issuances]")).toBeTruthy();
+  click(byText(alert, "button", "Open Billing"));
+  expect(runtime.navigate).toHaveBeenCalledWith("settings", { tab: "billing" });
+});
+
+it.each([
+  ["JPY", "¥12.34 off"],
+  ["USD", "$12.34 off"],
+  ["KWD", "KWD 12.340 off"],
+])("shows the fixed hundredths sent to the discount provider for %s", (currencyCode, label) => {
+  expect(
+    rewardLabel({ rewardType: "fixed_amount_off", rewardValue: 1234, currencyCode: currencyCode! }),
+  ).toBe(label);
 });

@@ -24,6 +24,21 @@ function input(overrides: Partial<ReviewRequestEmailInput> = {}): ReviewRequestE
 }
 
 describe("review request email locale", () => {
+  it("localizes the former default without rewriting a custom reminder", () => {
+    const order = input();
+    const render = (reminderSubjectTemplate: string) =>
+      renderReviewRequestEmail({
+        ...order,
+        template: { ...DEFAULT_EMAIL_TEMPLATE, reminderSubjectTemplate },
+        step: "reminder",
+        locale: "de",
+      }).subject;
+    expect(render("Quick reminder: share your review with {{storeName}}")).toBe(
+      EMAIL_STRINGS.de.reminderSubject.replace("{{storeName}}", "Fieldwork Goods"),
+    );
+    expect(render("A personal note")).toBe("A personal note");
+  });
+
   it("keeps English output when no locale is given, and for an explicit en", () => {
     const base = renderReviewRequestEmail(input());
     expect(base.subject).toBe("How was your order from Fieldwork Goods?");
@@ -32,7 +47,7 @@ describe("review request email locale", () => {
       "How did we do?",
       "Share your honest feedback on your recent order.",
       "Write a review",
-      "Tap a star to start your review.",
+      "&#9734;",
       "About our thank-you reward",
       "You are receiving this because you ordered from Fieldwork Goods.",
       "Unsubscribe",
@@ -56,7 +71,7 @@ describe("review request email locale", () => {
     expect(mail.subject).toBe(de.subject.replace("{{storeName}}", "Fieldwork Goods"));
     expect(mail.subject).not.toBe("How was your order from Fieldwork Goods?");
     expect(mail.html).toContain('<html lang="de" dir="ltr">');
-    for (const text of [de.heading, de.intro, de.cta, de.tapStar, de.rewardTitle, de.unsubscribe]) {
+    for (const text of [de.heading, de.intro, de.cta, de.rewardTitle, de.unsubscribe]) {
       expect(mail.html, text).toContain(text);
     }
     expect(mail.html).not.toContain("Tap a star to start your review.");

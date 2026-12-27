@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { Button } from "@archwayai/ui";
 import type {
   ReviewWorkspace,
@@ -10,6 +11,7 @@ import { Field, inputClass } from "../../ui.tsx";
 import type { DecidedFilters, DecidedView } from "./DecidedTab.tsx";
 
 export function SavedViews(props: {
+  alertTarget?: HTMLElement | null;
   client: ReviewsAdminClient;
   filters: DecidedFilters;
   layout: DecidedView;
@@ -61,6 +63,7 @@ export function SavedViews(props: {
 }
 
 function StoreViews({
+  alertTarget,
   client,
   filters,
   layout,
@@ -110,8 +113,8 @@ function StoreViews({
     };
   }, [client, reload, onDefault]);
   if (state?.client !== client) return null;
-  if (state.error)
-    return (
+  if (state.error) {
+    const alert = (
       <div role="alert">
         {state.error}{" "}
         <Button size="sm" variant="ghost" onClick={() => setReload((x) => x + 1)}>
@@ -119,6 +122,8 @@ function StoreViews({
         </Button>
       </div>
     );
+    return alertTarget ? createPortal(alert, alertTarget) : alert;
+  }
   const workspace = state.workspace;
   if (!workspace) return <span className="text-xs text-ds-muted">Loading views…</span>;
   const { views, version, shared } = workspace;

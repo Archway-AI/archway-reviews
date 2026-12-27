@@ -70,7 +70,7 @@
       "qa_unanswered": "Inga svar än.",
       "qa_load_error": "Det gick inte att ladda frågeformuläret. Försök igen.",
       "qa_body": "Din fråga (obligatorisk)",
-      "qa_public_hint": "Din fråga kan visas offentligt. Ta inte med personuppgifter.",
+      "qa_public_hint": "Upp till 1 000 tecken. Din fråga kan visas offentligt. Ta inte med personuppgifter.",
       "qa_name": "Namn (valfritt)",
       "qa_name_hint": "Lämna fältet tomt om du inte vill att andra kunder ska se ditt namn.",
       "qa_email": "E-postadress (valfritt)",

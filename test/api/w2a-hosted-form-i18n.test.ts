@@ -325,7 +325,7 @@ describe("unsubscribe page language", () => {
     expect(ar).toContain(escapeHtml(FORM_STRINGS.ar.unsubscribe.confirmTitle));
     const en = await (await handler(page(`${APP}/v1/unsubscribe/tok`))).text();
     expect(langOf(en)).toEqual(["en", "ltr"]);
-    expect(en).toContain("Unsubscribe from review requests?");
+    expect(en).toContain("Unsubscribe?");
   });
 
   it("localizes the result page after a browser POST, done and invalid", async () => {

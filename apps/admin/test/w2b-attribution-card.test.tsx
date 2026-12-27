@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import {
   type AdminAttributionSummary,
   ReviewsAdminApiError,
@@ -76,6 +76,11 @@ const serving = (summary: AdminAttributionSummary) => ({
 });
 
 describe("AttributionCard", () => {
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 11, 26));
+    return () => clock.mockRestore();
+  });
+
   it("loads 30 days and shows revenue, orders, rates and views", async () => {
     const client = serving(SUMMARY);
     const { container } = await showCard(client);
@@ -85,22 +90,22 @@ describe("AttributionCard", () => {
     expect(container.textContent).toContain("Review-influenced revenue");
     expect(tile(container, "Influenced revenue")).toContain("$5,234.00");
     expect(tile(container, "Influenced orders")).toContain("64");
-    expect(tile(container, "Influenced conversion rate")).toContain("8.6%");
+    expect(tile(container, "Influenced conversion")).toContain("8.6%");
     expect(tile(container, "Interaction rate")).toContain("23.9%");
     expect(tile(container, "Interaction rate")).toContain("742 of 3,110 viewing sessions");
     expect(tile(container, "Widget views")).toContain("4,820");
-    expect(container.textContent).toContain("2026-02-03 to 2026-03-04");
+    expect(container.textContent).toContain("3\u00a0Feb to 4\u00a0Mar");
   });
 
   it("shows view-only orders apart from influenced orders, with the method line", async () => {
     const { container } = await showCard(serving(SUMMARY));
 
     const label = byText(container, "dt", VIEW_ONLY_LABEL);
-    expect(VIEW_ONLY_LABEL).toBe("Viewed reviews only (not counted as influenced)");
+    expect(VIEW_ONLY_LABEL).toBe("View-only orders");
     expect(label.parentElement?.textContent).toContain("38 orders");
     expect(tile(container, "Influenced orders")).not.toContain("38");
     expect(ATTRIBUTION_METHOD_COPY).toBe(
-      "Counts orders where the shopper used the reviews widget for a product they then bought, within 7 days. Revenue includes only those products' line items.",
+      "Counts orders where the shopper used the reviews widget for a product they then bought, within 7 days. Revenue includes only those products' line items. View-only orders are not counted as influenced.",
     );
     expect(byText(container, "p", ATTRIBUTION_METHOD_COPY)).toBeTruthy();
   });
@@ -132,10 +137,8 @@ describe("AttributionCard", () => {
 
     expectUnavailable(container, "Influenced revenue");
     expect(tile(container, "Influenced revenue")).toContain("No influenced orders yet");
-    expectUnavailable(container, "Influenced conversion rate");
-    expect(tile(container, "Influenced conversion rate")).toContain(
-      "0 orders from 0 engaged sessions",
-    );
+    expectUnavailable(container, "Influenced conversion");
+    expect(tile(container, "Influenced conversion")).toContain("0 orders from 0 engaged sessions");
     expectUnavailable(container, "Interaction rate");
     expect(tile(container, "Interaction rate")).toContain("0 of 9 viewing sessions");
     expect(tile(container, "Influenced orders")).toContain("0");
@@ -229,7 +232,7 @@ describe("AttributionCard", () => {
     const sample = createSampleReviewsAdminClient({ now: () => new Date("2026-06-15T12:00:00Z") });
     const { container } = await showCard(sample);
     expect(tile(container, "Influenced revenue")).toContain("$5,234.00");
-    expect(container.textContent).toContain("2026-05-17 to 2026-06-15");
+    expect(container.textContent).toContain("17\u00a0May to 15\u00a0Jun");
   });
 });
 
@@ -267,7 +270,7 @@ describe("Overview", () => {
     await settle();
 
     const text = view.container.textContent ?? "";
-    const moderation = text.indexOf("Star ratings stay hidden until you decide.");
+    const moderation = text.indexOf("Needs you");
     const attribution = text.indexOf("Review-influenced revenue");
     expect(moderation).toBeGreaterThan(-1);
     expect(attribution).toBeGreaterThan(moderation);

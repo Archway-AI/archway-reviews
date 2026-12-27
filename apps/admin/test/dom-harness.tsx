@@ -12,6 +12,19 @@ import { parseStudioSession } from "../src/studio/session.ts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+// happy-dom lacks the section rows collection used to focus newly loaded table rows.
+if (
+  typeof HTMLTableSectionElement !== "undefined" &&
+  !("rows" in HTMLTableSectionElement.prototype)
+) {
+  Object.defineProperty(HTMLTableSectionElement.prototype, "rows", {
+    configurable: true,
+    get(this: HTMLTableSectionElement) {
+      return this.getElementsByTagName("tr");
+    },
+  });
+}
+
 export function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -112,4 +125,22 @@ export function selectValue(element: HTMLSelectElement, value: string) {
     element.value = value;
     element.dispatchEvent(new Event("change", { bubbles: true }));
   });
+}
+
+function openChoices(trigger: HTMLElement) {
+  act(() => {
+    trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+}
+export function chooseOption(trigger: HTMLElement, label: string | RegExp) {
+  openChoices(trigger);
+  click(byText(document.body, '[role="option"]', label));
+}
+export function optionLabels(trigger: HTMLElement) {
+  openChoices(trigger);
+  const options = [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent);
+  act(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  return options;
 }

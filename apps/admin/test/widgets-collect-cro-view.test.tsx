@@ -152,10 +152,12 @@ describe("WidgetsView", () => {
   );
 
   it("renders Display tab with compliance indicators, device switcher, focus mode, and no install clutter", () => {
-    expect(displayHtml).toContain("Sorted newest first so every rating gets equal placement.");
-    expect(displayHtml).toContain("Store-wide review rich snippets stay off per Google policy.");
+    expect(displayHtml).toContain(
+      "The newest reviews always come first, so every rating gets the same place.",
+    );
+    expect(displayHtml).toContain("Store-wide ratings stay out of search results.");
     expect(displayHtml).toContain("Focus mode");
-    for (const label of ["Desktop", "Mobile", "Side by side"]) expect(displayHtml).toContain(label);
+    for (const label of ["Desktop", "Phone", "Side by side"]) expect(displayHtml).toContain(label);
     expect(displayHtml).toContain('aria-pressed="true"');
     expect(displayHtml).not.toContain("archway-order-reviews");
     expect(displayHtml).not.toContain("hydrateReviewsWidgets");
@@ -189,7 +191,7 @@ describe("WidgetsView", () => {
         <WidgetsView />
       </StudioProvider>,
     );
-    expect(commerceHtml).not.toContain("View embed code");
+    expect(commerceHtml).toContain("For developers");
     expect(commerceHtml.indexOf("Headless &amp; Archway Commerce")).toBeLessThan(
       commerceHtml.indexOf("Order status page"),
     );
@@ -208,7 +210,7 @@ describe("WidgetsView", () => {
         <WidgetsView />
       </StudioProvider>,
     );
-    expect(focused).toContain("lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]");
+    expect(focused).toContain("lg:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]");
   });
 });
 
@@ -268,8 +270,20 @@ describe("request policy validation", () => {
         errors={{}}
       />,
     );
-    expect(html).toContain('value="campaigns"');
+    expect(html).toContain('data-slot="select-field"');
+    for (const range of ["0 to 365 days", "1 to 90 days", "0 to 2 reminders", "1 to 7 products"])
+      expect(html).toContain(range);
     expect(html).toContain("Archway Campaigns");
+    for (const label of [
+      "First email",
+      "Reminder",
+      "If delivery is never confirmed",
+      "Ask the same person again",
+      "Leave out these products",
+    ])
+      expect(html).toContain(">" + label + "<");
+    expect(html.split("<details")[0]).toContain("Postal address");
+    expect(html).toContain("Sending method");
     expect(formatValue("campaigns")).toBe("Archway Campaigns");
   });
 });
@@ -289,6 +303,23 @@ describe("CollectView", () => {
     updatedAt: new Date("2026-12-01T12:00:00Z"),
   };
 
+  it("shows the saved reward next to the schedule without editing it", () => {
+    const html = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("collect", "requests")}
+        preload={
+          new Map<string, unknown>([
+            ["exportProfile", exported()],
+            ["getIncentiveProgram", program],
+          ])
+        }
+      >
+        <CollectView />
+      </StudioProvider>,
+    );
+    expect(html).toContain("10% off");
+    expect(html).toContain("When to ask");
+  });
   it("shows the equal-reward notice and recent issuances", () => {
     const html = renderToStaticMarkup(
       <StudioProvider
@@ -325,6 +356,10 @@ describe("CollectView", () => {
     );
     expect(html).toContain(EQUAL_REWARD_NOTICE);
     expect(html).toContain("THANKS-AB12CD");
+    expect(html).toMatch(
+      /<details[^>]*><summary>.*Review ID.*<\/summary>Review .*rev-1.*<\/details>/s,
+    );
+    expect(html).toContain(">Ends<");
     expect(html).toContain("10% off");
   });
 

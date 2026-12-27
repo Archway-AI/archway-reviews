@@ -135,7 +135,7 @@ describe("Console opens Studio for another store than the tab is signed in for",
 
     expect(browser.askedFor()).toBe(STORE_B);
     expect(page.querySelector("[data-view]")).toBeNull();
-    expect(page.textContent).toContain("Connecting to Archway Console");
+    expect(page.textContent).toContain("Opening Archway Console");
     expect((await browser.comeBack(STORE_B)).querySelector("[data-view]")).not.toBeNull();
   });
 

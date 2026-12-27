@@ -43,7 +43,7 @@
       {%- endfor -%}
     </span>
     {% if block.settings.show_rating_value != false %}<span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>{% endif %}
-    {% if block.settings.show_count != false %}<span class="archway-rating-count">({{ 'reviews.count' | t: count: rating_count }})</span>{% endif %}
+    {% if block.settings.show_count != false %}<span class="archway-rating-count">{% if block.settings.show_rating_value != false %}· {% endif %}{{ 'reviews.count' | t: count: rating_count }}</span>{% endif %}
   </div>
   </archway-star-badge>
 {% elsif hide_empty == false %}

@@ -1,4 +1,5 @@
 import {
+  Badge,
   Button,
   Checkbox,
   Dialog,
@@ -38,6 +39,7 @@ export type BulkIntent =
   { readonly action: "publish" } | { readonly action: "reject"; readonly reason: RejectionReason };
 
 export interface BulkTarget extends AdminBulkDecideItem {
+  readonly title?: string;
   readonly label: string;
 }
 
@@ -136,10 +138,10 @@ export function BulkBar(props: {
   return (
     <div
       data-bulk-bar=""
-      className="sticky top-0 z-10 mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3"
+      className={`${props.selected ? "" : "hidden sm:block"} sticky top-0 z-10 mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3`}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <label className="flex items-center gap-2 text-sm text-ds-foreground">
+        <label className="hidden sm:flex items-center gap-2 text-sm text-ds-foreground">
           <Checkbox
             checked={all ? true : props.selected > 0 ? "indeterminate" : false}
             disabled={props.pending || props.onPage === 0}
@@ -192,6 +194,7 @@ export function BulkOutcomeNotice(props: {
   readonly onRetry: () => void;
   readonly onConfirm: (receipt: BulkReceipt) => void;
   readonly onUndo: (decisionId: string) => void;
+  readonly onRefresh?: () => void;
   readonly onDismiss: () => void;
 }) {
   const { intent, succeeded, failed } = props.outcome;
@@ -215,7 +218,7 @@ export function BulkOutcomeNotice(props: {
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="font-medium text-ds-foreground">
           {succeeded.length} {intent.action === "publish" ? "published" : "rejected"}
-          {refused > 0 ? `, ${refused} not applied` : ""}
+          {refused > 0 ? `, ${refused} could not be decided` : ""}
           {unknown > 0 ? `, ${unknown} unconfirmed` : ""}
           {undone > 0 ? `, ${undone} undone` : ""}
         </p>
@@ -223,6 +226,48 @@ export function BulkOutcomeNotice(props: {
           Dismiss
         </Button>
       </div>
+      <div className="overflow-x-auto rounded-ds-md border border-ds-line">
+        <table className="w-full text-left text-sm [&_td]:p-2 [&_th]:p-2 [&_th]:font-medium [&_tr]:border-b [&_tr]:border-ds-line">
+          <thead>
+            <tr>
+              <th>Review</th>
+              <th>Result</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {succeeded.map((row) => (
+              <tr key={row.reviewId}>
+                <td>{row.title || row.label}</td>
+                <td>
+                  <Badge tone="ok">{intent.action === "publish" ? "Published" : "Rejected"}</Badge>
+                </td>
+                <td>
+                  {row.returned
+                    ? "Status changed"
+                    : intent.action === "publish"
+                      ? "Published on your store"
+                      : "Kept off your store"}
+                </td>
+              </tr>
+            ))}
+            {failed.map((row) => (
+              <tr key={row.reviewId}>
+                <td>{row.title || row.label}</td>
+                <td>
+                  <Badge tone="err">{unconfirmed(row.code) ? "Unconfirmed" : "Skipped"}</Badge>
+                </td>
+                <td>{unconfirmed(row.code) ? "Check the decision receipt." : row.message}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {props.onRefresh ? (
+        <Button size="sm" variant="secondary" disabled={props.disabled} onClick={props.onRefresh}>
+          Refresh Waiting
+        </Button>
+      ) : null}
       {failed.length > 0 ? (
         <>
           {unknown > 0 ? (
@@ -234,7 +279,17 @@ export function BulkOutcomeNotice(props: {
           ) : null}
           <ul className="min-w-0 space-y-1">
             {failed.map((failure) => (
-              <li key={failure.reviewId} data-bulk-failed={failure.reviewId} className="min-w-0">
+              <li
+                key={failure.reviewId}
+                data-bulk-failed={failure.reviewId}
+                className={
+                  !unconfirmed(failure.code) &&
+                  failure.code !== "pending_media" &&
+                  !props.offPage.has(failure.reviewId)
+                    ? "sr-only"
+                    : "min-w-0"
+                }
+              >
                 <span className="font-medium text-ds-foreground">{failure.label}</span> ·{" "}
                 <Mono>{failure.reviewId}</Mono>:{" "}
                 <span className="text-ds-muted">

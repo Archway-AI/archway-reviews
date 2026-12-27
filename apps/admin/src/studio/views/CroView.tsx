@@ -1,6 +1,19 @@
-import { Badge, Button, SelectField as UiSelectField, Switch } from "@archwayai/ui";
-import { ArrowDown, ArrowUp } from "lucide-react";
-import { type Dispatch, useId, useReducer, useState } from "react";
+import { ConfirmAction } from "./ConfirmAction.tsx";
+import { PageActions } from "@archwayai/ui/frame";
+import { variantName } from "./cro/model.ts";
+import { DraftGuard } from "../DraftGuard.tsx";
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  CardTitle,
+  DataTable,
+  SidePanel,
+  Switch,
+} from "@archwayai/ui";
+import { GripVertical, Trash2, TriangleAlert } from "lucide-react";
+import { type Dispatch, type ReactNode, useReducer, useRef, useState } from "react";
 import {
   CHECKOUT_BLOCK_SLOTS,
   MAX_STATIC_CHECKOUT_BLOCKS,
@@ -27,14 +40,13 @@ import {
 import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
 import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import { useProfileExport } from "./profile-edit.tsx";
-import { BlockFields, SelectField } from "./cro/BlockEditor.tsx";
+import { BlockFields } from "./cro/BlockEditor.tsx";
 import { type CroDraftAction, croDraftReducer, sameConfig, sortConfig } from "./cro/draft.ts";
 import { ExperimentForm } from "./cro/ExperimentForm.tsx";
 import { LifecycleActions } from "./cro/Lifecycle.tsx";
 import {
   BLOCK_TYPE_LABELS,
   BLOCK_TYPES,
-  type BlockType,
   describeBlock,
   newBlockSpec,
   newExperiment,
@@ -127,6 +139,7 @@ export function CheckoutEditorGuide(props: {
 
 function BlockRow(props: {
   readonly entry: StaticCheckoutBlockEntry;
+  readonly drag: { current: string | null };
   readonly position: number;
   readonly count: number;
   readonly editing: boolean;
@@ -140,64 +153,190 @@ function BlockRow(props: {
   return (
     <li
       data-checkout-block=""
+      onDragOver={(event) => {
+        if (props.drag.current) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        const id = props.drag.current;
+        if (!id) return;
+        event.preventDefault();
+        props.drag.current = null;
+        dispatch({ type: "placeBlock", id, target: entry.id });
+      }}
       data-block-id={entry.id}
-      className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-subtle px-3 py-2 text-sm"
+      className={`min-w-0 space-y-3 px-4 py-2.5 text-sm ${props.editing ? "bg-ds-subtle" : ""}`}
     >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
+        <button
+          type="button"
+          className="self-center cursor-grab text-ds-dim disabled:cursor-default disabled:opacity-50"
+          disabled={props.count < 2}
+          draggable={props.count > 1}
+          aria-label={`Reorder ${name} by dragging or using the up and down arrow keys`}
+          title="Drag or use the up and down arrow keys"
+          onDragStart={(event) => {
+            props.drag.current = entry.id;
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", name);
+          }}
+          onDragEnd={() => {
+            props.drag.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+              event.preventDefault();
+              dispatch({
+                type: "moveBlock",
+                id: entry.id,
+                direction: event.key === "ArrowUp" ? "up" : "down",
+              });
+            }
+          }}
+        >
+          <GripVertical className="size-4" />
+        </button>
+        <div className="min-w-0 flex-1">
           <p className="font-medium text-ds-foreground">{info.kind}</p>
-          <p className="text-ds-muted [overflow-wrap:anywhere]">{info.detail}</p>
+          <p className="text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]">
+            {entry.block.type === "trust_grid"
+              ? `${entry.block.items.length} ${entry.block.items.length === 1 ? "item" : "items"} in ${entry.block.columns === 2 ? "two columns" : "one column"}`
+              : info.detail}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           {hasFieldErrors(errors) ? <Badge tone="warn">Needs attention</Badge> : null}
-          <Switch
-            checked={entry.enabled}
-            aria-label={`Show ${name} at checkout`}
-            onCheckedChange={(enabled) => dispatch({ type: "toggleBlock", id: entry.id, enabled })}
-          />
+          {!entry.enabled ? <Badge tone="idle">Off</Badge> : null}{" "}
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={props.editing}
+            onClick={props.onToggleEdit}
+          >
+            Edit
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => dispatch({ type: "removeBlock", id: entry.id })}
+          >
+            <Trash2 className="size-4" />
+            <span className="sr-only">Delete</span>
+          </Button>
         </div>
       </div>
-      <div className="flex min-w-0 flex-wrap gap-1">
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Move ${name} up`}
-          disabled={props.position === 0}
-          onClick={() => dispatch({ type: "moveBlock", id: entry.id, direction: "up" })}
-        >
-          <ArrowUp aria-hidden="true" className="size-3.5" />
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Move ${name} down`}
-          disabled={props.position === props.count - 1}
-          onClick={() => dispatch({ type: "moveBlock", id: entry.id, direction: "down" })}
-        >
-          <ArrowDown aria-hidden="true" className="size-3.5" />
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-expanded={props.editing}
-          onClick={props.onToggleEdit}
-        >
-          {props.editing ? "Done" : "Edit"}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => dispatch({ type: "removeBlock", id: entry.id })}
-        >
-          Delete
-        </Button>
-      </div>
       {props.editing ? (
-        <BlockFields
-          block={entry.block}
-          errors={errors}
-          onChange={(block) => dispatch({ type: "updateBlock", id: entry.id, block })}
-        />
+        <SidePanel
+          title={info.kind}
+          onClose={props.onToggleEdit}
+          footer={
+            <div className="flex gap-2">
+              <Button variant="primary" onClick={props.onToggleEdit}>
+                Done
+              </Button>
+              <Button
+                variant="ghost"
+                onClick={() => dispatch({ type: "removeBlock", id: entry.id })}
+              >
+                Remove
+              </Button>
+            </div>
+          }
+        >
+          <div className="mb-4 flex flex-wrap items-center gap-1 text-sm">
+            Show at checkout{" "}
+            <Switch
+              checked={entry.enabled}
+              aria-label={`Show ${name} at checkout`}
+              onCheckedChange={(enabled) =>
+                dispatch({ type: "toggleBlock", id: entry.id, enabled })
+              }
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              className="px-1.5"
+              aria-label={`Move ${name} up`}
+              disabled={props.position === 0}
+              onClick={() => dispatch({ type: "moveBlock", id: entry.id, direction: "up" })}
+            >
+              Move up
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="px-1.5"
+              aria-label={`Move ${name} down`}
+              disabled={props.position === props.count - 1}
+              onClick={() => dispatch({ type: "moveBlock", id: entry.id, direction: "down" })}
+            >
+              Move down
+            </Button>
+          </div>
+          {entry.block.type === "rating_banner" ? (
+            <section
+              aria-label="Shopper preview"
+              className="mb-5 rounded-ds-md border border-ds-line p-3 text-center text-sm [overflow-wrap:anywhere]"
+            >
+              <div
+                aria-hidden="true"
+                className="rounded-ds-sm py-1"
+                style={{
+                  backgroundColor: errors.backgroundColor ? undefined : entry.block.backgroundColor,
+                  color: errors.starColor ? undefined : entry.block.starColor,
+                }}
+              >
+                {entry.block.starStyle === "stars"
+                  ? "★★★★★"
+                  : [1, 2, 3, 4, 5].map((star) => (
+                      <span key={star} className="mx-px inline-block size-5 border">
+                        ★
+                      </span>
+                    ))}
+              </div>
+              {info.detail}
+            </section>
+          ) : null}
+          {entry.block.type === "callout_banner" ||
+          entry.block.type === "quote_card" ||
+          entry.block.type === "trust_grid" ? (
+            <section
+              className="mb-5 space-y-2 border-b border-ds-line pb-4 text-sm [overflow-wrap:anywhere]"
+              aria-label="Shopper preview"
+            >
+              <h3 className="font-medium">Preview</h3>
+              {entry.block.type === "callout_banner" ? (
+                <div className="rounded-ds-sm border border-ds-line p-3">
+                  <strong>{entry.block.title}</strong>
+                  <p>{entry.block.body}</p>
+                </div>
+              ) : entry.block.type === "trust_grid" ? (
+                <div
+                  className={entry.block.columns === 2 ? "grid grid-cols-2 gap-3" : "grid gap-3"}
+                >
+                  {entry.block.heading ? (
+                    <strong className="col-span-full">{entry.block.heading}</strong>
+                  ) : null}
+                  {entry.block.items.map((item, i) => (
+                    <div key={i}>
+                      <strong>{item.title}</strong>
+                      <p>{item.subtitle}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p role="status" className="rounded-ds-md border border-ds-line p-3">
+                  <TriangleAlert className="inline size-4" /> There is no eligible quote. The quote
+                  is hidden when no review meets these settings.
+                </p>
+              )}
+            </section>
+          ) : null}
+          <BlockFields
+            block={entry.block}
+            errors={errors}
+            onChange={(block) => dispatch({ type: "updateBlock", id: entry.id, block })}
+          />
+        </SidePanel>
       ) : null}
     </li>
   );
@@ -218,20 +357,56 @@ function SlotGroup(props: {
   readonly setEditing: (id: string | null) => void;
   readonly dispatch: Dispatch<CroDraftAction>;
 }) {
-  const [type, setType] = useState<BlockType>("trust_grid");
+  const [choosing, setChoosing] = useState(false);
+  const drag = useRef<string | null>(null);
   const count = props.blocks.length;
   return (
-    <SectionCard
-      title={props.label}
-      badge={<Badge tone="neutral">{count === 1 ? "1 block" : `${count} blocks`}</Badge>}
-    >
-      <div data-checkout-slot={props.slot} className="min-w-0 space-y-3">
+    <div data-checkout-slot={props.slot}>
+      <Card className="min-w-0">
+        <CardHeader className="flex-row items-center justify-between gap-2">
+          <CardTitle>{props.label}</CardTitle>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={props.full}
+            aria-expanded={choosing}
+            onClick={() => setChoosing(!choosing)}
+          >
+            Add block
+          </Button>
+        </CardHeader>
+        {choosing ? (
+          <div className="flex flex-wrap gap-2 px-4 py-3">
+            {BLOCK_TYPE_OPTIONS.map(({ value: type, label }) => (
+              <Button
+                key={type}
+                variant="secondary"
+                size="sm"
+                disabled={props.full}
+                onClick={() => {
+                  const id = nextId(type.replaceAll("_", "-"), props.allIds);
+                  props.dispatch({
+                    type: "addBlock",
+                    id,
+                    slot: props.slot,
+                    block: newBlockSpec(type),
+                  });
+                  props.setEditing(id);
+                  setChoosing(false);
+                }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+        ) : null}{" "}
         {count === 0 ? (
-          <p className="text-sm text-ds-muted">No blocks here yet.</p>
+          <p className="px-4 py-3 text-[13px] leading-[18px] text-ds-dim">No blocks here</p>
         ) : (
-          <ol className="min-w-0 space-y-2">
+          <ol className="min-w-0 divide-y divide-ds-line">
             {props.blocks.map((entry, position) => (
               <BlockRow
+                drag={drag}
                 key={entry.id}
                 entry={entry}
                 position={position}
@@ -243,30 +418,8 @@ function SlotGroup(props: {
             ))}
           </ol>
         )}
-        <div className="flex min-w-0 flex-wrap items-end gap-2">
-          <div className="min-w-0 sm:w-56">
-            <SelectField
-              label="New block"
-              value={type}
-              options={BLOCK_TYPE_OPTIONS}
-              onChange={setType}
-            />
-          </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={props.full}
-            onClick={() => {
-              const id = nextId(type.replaceAll("_", "-"), props.allIds);
-              props.dispatch({ type: "addBlock", id, slot: props.slot, block: newBlockSpec(type) });
-              props.setEditing(id);
-            }}
-          >
-            Add block
-          </Button>
-        </div>
-      </div>
-    </SectionCard>
+      </Card>
+    </div>
   );
 }
 
@@ -280,31 +433,26 @@ function BlocksTab(props: {
   const allIds = props.draft.blocks.map((b) => b.id);
   return (
     <>
-      <SectionCard
-        title="Checkout blocks"
-        description="Blocks shown at each checkout step. Edits stay unsaved until you review and apply them."
-      >
-        {countProblem ? (
-          <p role="alert" className="text-sm text-ds-danger">
-            {countProblem}
-          </p>
-        ) : null}
-        <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-          {groupBlocksBySlot(props.draft.blocks).map((group) => (
-            <SlotGroup
-              key={group.slot}
-              slot={group.slot}
-              label={group.label}
-              blocks={group.blocks}
-              allIds={allIds}
-              full={props.draft.blocks.length >= MAX_STATIC_CHECKOUT_BLOCKS}
-              editing={editing}
-              setEditing={setEditing}
-              dispatch={props.dispatch}
-            />
-          ))}
-        </div>
-      </SectionCard>
+      {countProblem ? (
+        <p role="alert" className="text-sm text-ds-danger">
+          {countProblem}
+        </p>
+      ) : null}
+      <div className="grid min-w-0 gap-3">
+        {groupBlocksBySlot(props.draft.blocks).map((group) => (
+          <SlotGroup
+            key={group.slot}
+            slot={group.slot}
+            label={group.label}
+            blocks={group.blocks}
+            allIds={allIds}
+            full={props.draft.blocks.length >= MAX_STATIC_CHECKOUT_BLOCKS}
+            editing={editing}
+            setEditing={setEditing}
+            dispatch={props.dispatch}
+          />
+        ))}
+      </div>
       <CheckoutEditorGuide
         publicApiUrl={session.publicApiUrl}
         allowedOrigins={session.checkoutAllowedOrigins}
@@ -328,7 +476,13 @@ export function BayesianExplainer() {
   );
 }
 
-function ExperimentLift(props: { readonly experimentId: string }) {
+function ExperimentLift(props: {
+  readonly controls: ReactNode;
+  readonly end: ReactNode;
+  readonly experiment: CheckoutCroExperimentConfig;
+  readonly name: string;
+  readonly experimentId: string;
+}) {
   const { client } = useStudio();
   const report = useResource<CheckoutLiftReport>(experimentLiftKey(props.experimentId), () =>
     client.getExperimentLift(props.experimentId),
@@ -337,39 +491,117 @@ function ExperimentLift(props: { readonly experimentId: string }) {
     success: (result) => `Rollups refreshed (${result.upsertedRows} rows updated).`,
   });
   return (
-    <ResourceView resource={report} label="experiment results">
-      {(data) => (
-        <CheckoutCroLiftDashboard
-          report={data}
-          {...(refresh.blocked ? {} : { onRefreshRollups: () => void refresh.run() })}
-        />
-      )}
-    </ResourceView>
+    <>
+      {report.status !== "ready" ? (
+        <div className="flex justify-between">
+          {props.controls}
+          {props.end}
+        </div>
+      ) : null}
+      <ResourceView resource={report} label="experiment results">
+        {(data) => (
+          <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]">
+            <div className="space-y-3">
+              <ExperimentSummary
+                experiment={props.experiment}
+                applied
+                report={data}
+                controls={props.controls}
+              />
+              <details>
+                <summary>More</summary>
+                <CheckoutCroLiftDashboard
+                  name={props.name}
+                  report={data}
+                  {...(refresh.blocked ? {} : { onRefreshRollups: () => void refresh.run() })}
+                />
+              </details>
+            </div>
+            <SectionCard title="Result">
+              {data.variants
+                .filter((v) => v.variantKey !== data.controlVariantKey)
+                .map((v) => (
+                  <div key={v.variantKey} className="space-y-1 text-sm">
+                    {v.sessions &&
+                    v.liftVsControl &&
+                    data.variants.some(
+                      (c) => c.variantKey === data.controlVariantKey && c.sessions > 0,
+                    ) ? (
+                      <>
+                        <p className="font-medium">
+                          {variantName(v.variantKey)},{" "}
+                          {(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}% likely
+                          better
+                        </p>
+                        <Badge tone={v.liftVsControl.isStatisticallySignificant ? "ok" : "neutral"}>
+                          {v.liftVsControl.isStatisticallySignificant
+                            ? "Significant"
+                            : "Collecting"}
+                        </Badge>
+                        <progress
+                          className="w-full accent-(--ds-chart-teal) [&::-webkit-progress-value]:bg-(--ds-chart-teal)"
+                          aria-label={variantName(v.variantKey)}
+                          max={1}
+                          value={v.liftVsControl.bayesianProbToBeatControl}
+                        />
+                      </>
+                    ) : (
+                      <p>{variantName(v.variantKey)} · Not enough data yet.</p>
+                    )}
+                  </div>
+                ))}
+              {props.end}
+            </SectionCard>
+          </div>
+        )}
+      </ResourceView>
+    </>
   );
 }
 
 export function ExperimentSwitcher(props: {
   readonly experiments: readonly CheckoutCroExperimentConfig[];
   readonly value: string;
-  readonly onChange: (id: string) => void;
+  readonly onChange?: (id: string) => void;
 }) {
-  const id = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
-        Experiment
-      </label>
-      <UiSelectField
-        id={id}
-        triggerClassName="sm:max-w-sm"
-        options={props.experiments.map((experiment) => ({
-          value: experiment.experimentId,
-          label: `${experiment.name} (${STATUS_LABELS[experiment.status]})`,
-        }))}
-        value={props.value}
-        onValueChange={props.onChange}
-      />
-    </div>
+    <DataTable
+      label="Experiments"
+      rows={props.experiments}
+      rowId={(row) => row.experimentId}
+      currentId={props.value}
+      {...(props.onChange
+        ? { onOpen: (row: CheckoutCroExperimentConfig) => props.onChange?.(row.experimentId) }
+        : {})}
+      rowLabel={(row) => row.name + " (" + STATUS_LABELS[row.status] + ")"}
+      columns={[
+        {
+          id: "name",
+          label: "Experiment",
+          phone: "primary",
+          cell: (row) => <span className="font-medium">{row.name}</span>,
+        },
+        { id: "slot", label: "Where", phone: "secondary", cell: (row) => slotLabel(row.slot) },
+        {
+          id: "state",
+          label: "Status",
+          phone: "state",
+          cell: (row) => (
+            <Badge tone={row.status === "running" ? "ok" : "neutral"}>
+              {STATUS_LABELS[row.status]}
+            </Badge>
+          ),
+        },
+        // Lift counts sessions, not unique shoppers. Only a recorded winner is known here.
+        { id: "shoppers", label: "Shoppers", phone: "value", cell: () => "—" },
+        {
+          id: "best",
+          label: "Best so far",
+          phone: "extra",
+          cell: (row) => (row.winnerVariantKey ? variantName(row.winnerVariantKey) : "—"),
+        },
+      ]}
+    />
   );
 }
 
@@ -381,6 +613,8 @@ function variantShows(variant: CheckoutCroExperimentConfig["variants"][number]):
 function ExperimentSummary(props: {
   readonly experiment: CheckoutCroExperimentConfig;
   readonly applied: boolean;
+  readonly controls?: ReactNode;
+  readonly report?: CheckoutLiftReport;
 }) {
   const { experiment } = props;
   return (
@@ -391,23 +625,51 @@ function ExperimentSummary(props: {
           {STATUS_LABELS[experiment.status]}
         </Badge>
         {props.applied ? null : <Badge tone="warn">Not applied yet</Badge>}
+        <div className="ml-auto">{props.controls}</div>
       </div>
-      <ul className="min-w-0 space-y-1.5 text-sm">
-        {experiment.variants.map((variant) => (
-          <li
-            key={variant.variantKey}
-            data-variant-row={variant.variantKey}
-            className="flex min-w-0 flex-wrap items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2"
-          >
-            <span className="font-mono text-xs">{variant.variantKey}</span>
-            <span className="text-ds-muted tabular-nums">{variant.weight}%</span>
-            <span className="min-w-0 text-ds-muted">{variantShows(variant)}</span>
-            {experiment.winnerVariantKey === variant.variantKey ? (
-              <Badge tone="ok">Winner</Badge>
-            ) : null}
-          </li>
-        ))}
-      </ul>
+      <table className="w-full text-left text-sm">
+        <thead className="text-xs text-ds-muted">
+          <tr>
+            <th>Variant</th>
+            <th className="text-right">Share</th>
+            <th className="text-right">Shoppers</th>
+            <th className="text-right">Orders</th>
+            <th className="text-right">Order rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          {experiment.variants.map((variant) => (
+            <tr
+              key={variant.variantKey}
+              data-variant-row={variant.variantKey}
+              className="border-t border-ds-line"
+            >
+              <td className="py-2">
+                <span className="font-medium">{variantName(variant.variantKey)}</span>{" "}
+                {experiment.winnerVariantKey === variant.variantKey ? (
+                  <Badge tone="ok">Winner</Badge>
+                ) : null}
+                {variantShows(variant) !== variantName(variant.variantKey) ? (
+                  <div className="text-[0.8125rem] text-ds-muted">{variantShows(variant)}</div>
+                ) : null}
+              </td>
+              <td className="text-right tabular-nums">{variant.weight}%</td>
+              <td className="text-right">—</td>
+              {(() => {
+                const row = props.report?.variants.find((v) => v.variantKey === variant.variantKey);
+                return (
+                  <>
+                    <td className="text-right">{row?.orders ?? "—"}</td>
+                    <td className="text-right">
+                      {row?.sessions ? (100 * row.completionRate).toFixed(1) + "%" : "—"}
+                    </td>
+                  </>
+                );
+              })()}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -425,34 +687,55 @@ function ExperimentsTab(props: {
     readonly isNew: boolean;
   } | null>(null);
   const ids = draft.experiments.map((e) => e.experimentId);
-  if (form)
-    return (
-      <ExperimentForm
-        initial={form.experiment}
-        isNew={form.isNew}
-        blocks={draft.blocks}
-        takenIds={ids.filter((id) => form.isNew || id !== form.experiment.experimentId)}
-        onSave={(experiment) => {
-          dispatch({
-            type: "upsertExperiment",
-            experiment,
-            ...(form.isNew ? {} : { replaces: form.experiment.experimentId }),
-          });
-          setSelected(experiment.experimentId);
-          setForm(null);
-        }}
-        onCancel={() => setForm(null)}
-      />
-    );
-  const newButton = (
-    <Button
-      size="sm"
-      variant="primary"
-      onClick={() => setForm({ experiment: newExperiment(ids), isNew: true })}
-    >
+  const [formVersion, setFormVersion] = useState(0);
+  const startNew = () => {
+    setFormVersion((version) => version + 1);
+    setForm({ experiment: newExperiment(ids), isNew: true });
+  };
+  const newButton = form ? (
+    <ConfirmAction
+      label="New experiment"
+      title="Start a new experiment?"
+      description="Unsaved edits in this form will be lost."
+      confirmLabel="Start new experiment"
+      confirmVariant="primary"
+      disabled={false}
+      onConfirm={startNew}
+    />
+  ) : (
+    <Button size="sm" variant="secondary" onClick={startNew}>
       New experiment
     </Button>
   );
+  if (form)
+    return (
+      <>
+        <PageActions>{newButton}</PageActions>
+        {draft.experiments.length ? (
+          <ExperimentSwitcher
+            experiments={draft.experiments}
+            value={form.experiment.experimentId}
+          />
+        ) : null}
+        <ExperimentForm
+          key={formVersion}
+          initial={form.experiment}
+          isNew={form.isNew}
+          blocks={draft.blocks}
+          takenIds={ids.filter((id) => form.isNew || id !== form.experiment.experimentId)}
+          onSave={(experiment) => {
+            dispatch({
+              type: "upsertExperiment",
+              experiment,
+              ...(form.isNew ? {} : { replaces: form.experiment.experimentId }),
+            });
+            setSelected(experiment.experimentId);
+            setForm(null);
+          }}
+          onCancel={() => setForm(null)}
+        />
+      </>
+    );
   const current =
     draft.experiments.find((experiment) => experiment.experimentId === selected) ??
     draft.experiments[0];
@@ -471,17 +754,33 @@ function ExperimentsTab(props: {
   );
   return (
     <>
-      <SectionCard
-        title="Experiments"
-        description={`Shown ${slotLabel(current.slot).toLowerCase()}.`}
-        actions={newButton}
-      >
-        <ExperimentSwitcher
-          experiments={draft.experiments}
-          value={current.experimentId}
-          onChange={setSelected}
-        />
-        <ExperimentSummary experiment={current} applied={live !== undefined} />
+      <PageActions>{newButton}</PageActions>{" "}
+      <ExperimentSwitcher
+        experiments={draft.experiments}
+        value={current.experimentId}
+        onChange={setSelected}
+      />
+      <div className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4">
+        {live && live.status !== "draft" ? (
+          <LifecycleActions
+            key={live.experimentId}
+            exported={exported}
+            experimentId={live.experimentId}
+            locked={props.dirty}
+            layout={(controls, end) => (
+              <ExperimentLift
+                controls={controls}
+                end={end}
+                experiment={live}
+                name={live.name}
+                key={live.experimentId}
+                experimentId={live.experimentId}
+              />
+            )}
+          />
+        ) : (
+          <ExperimentSummary experiment={current} applied={live !== undefined} />
+        )}
         {current.status === "draft" ? (
           <div className="flex min-w-0 flex-wrap gap-2">
             <Button
@@ -498,20 +797,22 @@ function ExperimentsTab(props: {
                 dispatch({ type: "removeExperiment", experimentId: current.experimentId })
               }
             >
-              Delete
+              <Trash2 className="size-4" />
+              <span className="sr-only">Delete</span>
             </Button>
           </div>
         ) : null}
-        <LifecycleActions
-          key={current.experimentId}
-          exported={exported}
-          experimentId={current.experimentId}
-          locked={props.dirty}
-        />
-      </SectionCard>
+        {!live || live.status === "draft" ? (
+          <LifecycleActions
+            key={current.experimentId}
+            exported={exported}
+            experimentId={current.experimentId}
+            locked={props.dirty}
+          />
+        ) : null}
+      </div>
       {live && live.status !== "draft" ? (
         <>
-          <ExperimentLift key={live.experimentId} experimentId={live.experimentId} />
           <BayesianExplainer />
         </>
       ) : null}
@@ -526,12 +827,18 @@ function CroEditor(props: { readonly exported: ProfileExport }) {
   const dirty = !sameConfig(draft, live);
   return (
     <>
-      <DraftReview
-        exported={props.exported}
-        draft={draft}
-        onDiscard={() => dispatch({ type: "reset", config: sortConfig(live) })}
+      <DraftGuard
+        dirty={dirty}
+        discard={() => dispatch({ type: "reset", config: sortConfig(live) })}
       />
       <RouteTabs
+        notice={
+          <DraftReview
+            exported={props.exported}
+            draft={draft}
+            onDiscard={() => dispatch({ type: "reset", config: sortConfig(live) })}
+          />
+        }
         panels={{
           experiments: (
             <ExperimentsTab
@@ -552,10 +859,7 @@ export function CroView() {
   const exported = useProfileExport();
   return (
     <Page>
-      <PageHeader
-        title="Checkout CRO"
-        description="Test review blocks at checkout and measure conversion lift."
-      />
+      <PageHeader title="Checkout" />
       <ResourceView resource={exported} label="checkout settings">
         {(data) => <CroEditor key={data.version} exported={data} />}
       </ResourceView>

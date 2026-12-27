@@ -25,11 +25,11 @@ import {
   FLOW_TRIGGERS,
   IntegrationsPanel,
   WEBHOOK_TOPICS,
-  WebhookSecretBanner,
   webhookUrlError,
 } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import {
   describeProfileChange,
+  IntegrityReportView,
   ModerationPanel,
 } from "../src/studio/views/settings/ModerationPanel.tsx";
 
@@ -174,7 +174,7 @@ describe("SetupChecklistCard", () => {
   it("shows the Overview checklist while setup is unfinished", () => {
     const html = render(<SetupChecklist variant="overview" />, [["getSetupStatus", status()]]);
     expect(html).toContain("4 of 6 done");
-    expect(html).toContain("Go to Install");
+    expect(html).toContain("Add to your store");
   });
 });
 
@@ -192,10 +192,10 @@ describe("Overview", () => {
 
   it("shows four numbers without monospace", () => {
     const html = render(<OverviewView />, ready);
-    expect(html.match(/data-kpi=""/g)).toHaveLength(4);
+    expect(html.match(/<dt /g)).toHaveLength(4);
     for (const text of ["120", "4.8", "2,460", "Up 510% from 403", "78", "17 led to a review"])
       expect(html).toContain(text);
-    expect(html).toContain("tabular-nums");
+    expect(html).toContain("aui-num");
     expect(html).not.toContain("font-mono");
   });
 
@@ -209,7 +209,7 @@ describe("Overview", () => {
   it("keeps the page when the server has no analytics yet", () => {
     const html = render(<OverviewView />, [["getSetupStatus", status()]]);
     expect(html).toContain("120");
-    expect(html.match(/data-unavailable="true"/g)).toHaveLength(3);
+    expect(html.match(/Loading…/g)).toHaveLength(3);
     expect(html).toContain("Needs you");
   });
 
@@ -238,20 +238,29 @@ describe("Overview", () => {
     );
   });
 
-  it("shows the sample banner and says that ratings stay hidden", () => {
+  it("shows sample mode and a row for each action", () => {
     const html = render(<OverviewView />, ready);
     expect(SAMPLE_MODE_COPY).toBe(
       "Sample mode. Changes stay in this preview and never reach customers.",
     );
     expect(html).toContain(SAMPLE_MODE_COPY);
-    expect(html).toContain("Star ratings stay hidden until you decide");
+    expect(html).toContain("Star ratings stay hidden until you decide.");
     expect(html).toContain("Aim to decide within 48 hours.");
     expect(html).toContain(
       "goes live on its own after 14 days, unless your old app had held it back.",
     );
-    for (const label of ["Open queue", "Open questions", "See all reviews", "See analytics"])
-      expect(html).toContain(label);
+    expect(html).not.toContain("See reports");
+    for (const label of ["Review", "Answer", "Open", "Needs you"]) expect(html).toContain(label);
     expect(html).not.toContain("font-mono");
+  });
+
+  it("mentions immediate publication only when clean reviews skip the queue", () => {
+    const enabled = status({
+      publishPolicy: { ...status().publishPolicy, autoPublishClean: true },
+    });
+    const message = "Reviews that pass all checks go live immediately.";
+    expect(render(<OverviewView />, [["getSetupStatus", enabled]])).toContain(message);
+    expect(render(<OverviewView />, ready)).not.toContain(message);
   });
 
   it("names no decision target that lies after the deadline", () => {
@@ -278,13 +287,20 @@ describe("Settings", () => {
   it("lists the five tabs and the connected store summary", () => {
     const rt = runtime({ location: { route: "settings", tab: "setup" } });
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
-    for (const label of ["Setup", "Moderation", "Integrations", "Billing", "Config"])
+    for (const label of ["Setup", "Review rules", "Services", "Billing", "Import and export"])
       expect(html).toContain(label);
     // Custom questions moved to Collect.
     expect(html).not.toContain("Custom questions");
     expect(html).toContain("fieldwork-goods.myshopify.com");
     expect(html).toContain("Connected store");
     expect(html).not.toContain("Go to Setup");
+  });
+
+  it("warns when a fairness comparison has too few decisions", () => {
+    const html = render(<IntegrityReportView report={{ countsRedacted: true } as never} />);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Too few decisions to compare");
+    expect(html).toContain("Choose a longer period.");
   });
 
   it("renders the moderation policy editor from the exported profile", () => {
@@ -301,11 +317,13 @@ describe("Settings", () => {
       },
     };
     const html = render(<ModerationPanel />, [["exportProfile", profile]]);
-    expect(html).toContain("Decision target (hours)");
-    expect(html).toContain('value="48"');
-    expect(html).toContain("Spam links");
+    expect(html).toContain("Decide within");
+    expect(html).toContain("48 hours");
+    expect(html).toContain("14 days");
+    expect(html.match(/role="combobox"/g)).toHaveLength(2);
+    expect(html).toContain("Links and ads");
     expect(html).toContain("Review changes");
-    expect(html).toContain("Moderation fairness report");
+    expect(html).toContain("Fairness check");
   });
 
   it("describes a profile change in plain language", () => {
@@ -315,7 +333,7 @@ describe("Settings", () => {
       before: 48,
       after: 24,
     };
-    expect(describeProfileChange(change)).toBe("Decision target (hours) changed from 48 to 24");
+    expect(describeProfileChange(change)).toBe("Decide within (hours) changed from 48 to 24");
     expect(
       describeProfileChange({
         path: "publishPolicy.auto_publish_clean",
@@ -323,7 +341,7 @@ describe("Settings", () => {
         before: false,
         after: true,
       }),
-    ).toBe("Auto-publish clean reviews changed from off to on");
+    ).toBe("Publish clean reviews right away changed from off to on");
   });
 });
 
@@ -338,19 +356,6 @@ describe("Integrations", () => {
     expect(webhookUrlError("http://hooks.fieldworkgoods.example.com")).toMatch(/https/);
     expect(webhookUrlError("https://u:p@hooks.fieldworkgoods.example.com")).toMatch(/username/);
     expect(webhookUrlError("https://hooks.fieldworkgoods.example.com/reviews")).toBeNull();
-  });
-
-  it("reveals the signing secret once, with a copy field and a dismiss button", () => {
-    const html = render(
-      <WebhookSecretBanner
-        url="https://hooks.fieldworkgoods.example.com/reviews"
-        secret="whsec_demo_secret_value"
-        onDismiss={() => undefined}
-      />,
-    );
-    expect(html.match(/whsec_demo_secret_value/g)).toHaveLength(1);
-    expect(html).toContain("shown again");
-    expect(html).toContain("Copy");
   });
 
   it("does not render a secret on a fresh page load, and lists endpoints, topics and Flow triggers", () => {
@@ -390,7 +395,7 @@ describe("Integrations", () => {
     for (const topic of WEBHOOK_TOPICS) expect(html).toContain(`>${topic}<`);
     expect(FLOW_TRIGGERS).toHaveLength(4);
     for (const trigger of FLOW_TRIGGERS) expect(html).toContain(trigger.name);
-    expect(html).toContain("View technical details");
+    expect(html).toContain("For developers");
     expect(html).toContain("list_reviews");
   });
 });
@@ -419,7 +424,7 @@ const snapshot = (inGracePeriod: boolean): AdminBillingSnapshot => ({
       mcpAccess: false,
       videoReviews: false,
       incentiveCoupons: true,
-      syndicationChannels: [],
+      syndicationChannels: ["google_v2_4", "meta_commerce"],
     },
   },
 });
@@ -430,7 +435,10 @@ describe("Billing", () => {
     expect(grace).toContain("data-billing-grace");
     expect(grace).toContain("Your payment is past due.");
     expect(grace).toContain("5,000");
-    expect(grace).toContain("Apr 1, 2026");
+    expect(grace).toContain("$149 a month");
+    expect(grace).toContain("Google Product Reviews feed");
+    expect(grace).toContain("Meta Commerce feed");
+    expect(grace).toContain("1\u00a0Apr");
     expect(render(<BillingSummary snapshot={snapshot(false)} />)).not.toContain(
       "data-billing-grace",
     );
@@ -464,15 +472,43 @@ describe("Advanced config", () => {
       has_changes: true,
       risk: { level: "high", reasons: ["Turns off a screening check."] },
       operations: [
-        { resource: "publish_policy", action: "update", before: {}, after: {} },
+        {
+          resource: "publish_policy",
+          action: "update",
+          before: { checks: { spam: true }, sender: "old.example", excluded: ["a"] },
+          after: { checks: { spam: false }, sender: "new.example", excluded: ["b"] },
+        },
         { resource: "widgets", action: "unchanged", before: {}, after: {} },
       ],
       unmanaged: ["incentive_program"],
     } as unknown as ReviewsConfigDiffPlan;
     const html = render(<ConfigDiffView plan={plan} />);
     expect(html).toContain("High risk");
-    expect(html).toContain("Change: publish policy");
-    expect(html).not.toContain("Unchanged: widgets");
-    expect(html.indexOf("View technical details")).toBeLessThan(html.indexOf("hash-abc"));
+    expect(html).toContain("Check for spam</td><td>On</td><td>Off");
+    expect(html).toContain("Other review rules");
+    expect(html).toContain("2 settings would change.");
+    const schedule = render(
+      <ConfigDiffView
+        plan={
+          {
+            ...plan,
+            operations: [
+              {
+                resource: "request_policy",
+                action: "update",
+                before: { delay_days: 5, reminders: 0 },
+                after: { delay_days: 7, reminders: 1 },
+              },
+            ],
+          } as unknown as ReviewsConfigDiffPlan
+        }
+      />,
+    );
+    expect(schedule).toContain("Days before the first email</td><td>5</td><td>7");
+    expect(schedule).toContain("Reminders</td><td>0</td><td>1");
+    expect(schedule).toContain("2 settings would change.");
+    expect(html).not.toContain("new.example");
+    expect(html).not.toContain("<td>widgets</td>");
+    expect(html.indexOf("For developers")).toBeLessThan(html.indexOf("hash-abc"));
   });
 });

@@ -46,6 +46,10 @@ export interface SetupStatus {
     readonly publishedReviews: number;
     readonly decidedReviews: number;
     readonly pendingQuestions: number;
+    readonly rejectedReviews?: number;
+    readonly hiddenReviews?: number;
+    readonly publishedQuestions?: number;
+    readonly hiddenQuestions?: number;
     readonly productGroups: number;
     readonly runningExperiments: number;
     readonly outboundWebhooks: number;

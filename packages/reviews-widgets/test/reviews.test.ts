@@ -107,12 +107,32 @@ describe("progressive upgrade", () => {
     const el = await mountHub({}, "Server rendered reviews");
     expect(el.shadowRoot!.querySelector("slot")).not.toBeNull();
     expect(el.shadowRoot!.querySelector(".ar-hub")).toBeNull();
+    expect(q(el, "[part=write-review]")).not.toBeNull();
     expect(el.querySelector("#ssr")?.textContent).toBe("Server rendered reviews");
     await until(() => !!q(el, ".ar-hub"));
     expect(el.shadowRoot!.querySelector("slot")).toBeNull();
     expect(el.querySelector("#ssr")).not.toBeNull();
   });
 
+  it("keeps the open review and the draft when the first page arrives", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setup({}, async (input, init) => {
+      await gate;
+      return mock.fetch(input, init);
+    });
+    const el = await mountHub();
+    expect(qa(el, ".ar-skeleton")).toHaveLength(2);
+    const form = await openForm(el);
+    release();
+    await until(() => !!q(el, ".ar-hub"));
+    expect(q(el, ".ar-dlg form")).toBe(form);
+    expect(form.querySelector("textarea")?.value).toBe("Love these.");
+    byText(el, "button", "Cancel")!.click();
+    expect(el.shadowRoot!.activeElement).toBe(q(el, "[part=write-review]"));
+  });
   it("keeps only the slot when no public key is configured", async () => {
     setup();
     ArchwayElement.defaults = {};
@@ -128,6 +148,11 @@ describe("progressive upgrade", () => {
     await wait(50);
     expect(el.shadowRoot!.querySelector("slot")).not.toBeNull();
     expect(q(el, ".ar-hub")).toBeNull();
+    expect(q(el, "[role=alert] strong")?.textContent).toBe("Reviews could not load");
+    expect(q(el, "[part=write-review]")).not.toBeNull();
+    expect(el.shadowRoot!.textContent).toContain("Try again");
+    (q(el, "button") as HTMLButtonElement).click();
+    expect(q(el, ".ar-skeleton")).not.toBeNull();
   });
 
   it("renders in an open shadow root and adds no style to document.head", async () => {
@@ -141,18 +166,43 @@ describe("progressive upgrade", () => {
 });
 
 describe("summary, list and filters", () => {
+  it("filters by rating from the menu and resets the choice", async () => {
+    setup();
+    const el = await ready();
+    const menu = () => q<HTMLSelectElement>(el, "[data-k=rating]")!;
+    menu().value = "1";
+    menu().dispatchEvent(new Event("change"));
+    await until(() => cardCount(el) === 1);
+    expect(lastList().get("rating")).toBe("1");
+    expect(menu().value).toBe("1");
+    expect(el.shadowRoot!.activeElement).toBe(menu());
+    q(el, "[data-k=all]")!.click();
+    await until(() => cardCount(el) === 3);
+    expect(menu().value).toBe("");
+  });
   it("sends the default sort explicitly and shows 1-star reviews", async () => {
     setup();
     const el = await ready({ "page-size": "10" });
     expect(lastList().get("sort")).toBe("most_recent");
     expect(lastList().get("limit")).toBe("10");
     expect(q(el, "[part=summary]")?.textContent).toContain("3.0");
-    expect(q(el, "[part=summary]")?.textContent).toContain("Based on 3 reviews");
+    expect(q(el, "[part=summary]")?.textContent).toContain("3 reviews");
     // The product page summary has no verified count, so none is shown or guessed.
     expect(q(el, "[part=summary]")?.textContent).not.toContain("verified");
     expect(q(el, "[aria-label='Sort reviews']")).toHaveProperty("value", "most_recent");
     expect(qa(el, ".ar-card[data-rating='1']")).toHaveLength(1);
     expect(q(el, "[aria-live=polite]")?.textContent).toBe("Showing 3 of 3 reviews");
+  });
+
+  it("uses the rating breakdown and resets the active filter", async () => {
+    setup();
+    const el = await ready();
+    expect(qa(el, ".ar-hist-head span").map((e) => e.textContent)).toEqual(["Rating", "Reviews"]);
+    q(el, "[data-k=h1]")!.click();
+    await until(() => lastList().get("rating") === "1");
+    q(el, "[data-k=all]")!.click();
+    await until(() => !lastList().has("rating"));
+    expect(q(el, "[data-k=h1]")?.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("sends the chosen sort", async () => {
@@ -211,7 +261,7 @@ describe("summary, list and filters", () => {
     expect(q(el, ".ar-track")).not.toBeNull();
     expect(q(el, ".ar-scale")?.textContent).toContain("Average 2.0 out of 5");
 
-    byText(el, ".ar-chip", "With photos & video")!.click();
+    byText(el, ".ar-chip", "Photos & videos")!.click();
     await until(() => lastList().get("withMedia") === "true");
     byText(el, ".ar-chip", "Verified buyers")!.click();
     await until(() => lastList().get("verifiedOnly") === "true");
@@ -229,7 +279,7 @@ describe("summary, list and filters", () => {
     // M7: the status counts what the filters keep (filteredCount), not the whole summary.
     expect(q(el, "[aria-live=polite]")?.textContent).toBe("Showing 1 of 1 review");
 
-    byText(el, ".ar-chip", "All")!.click();
+    byText(el, ".ar-chip", "Reset")!.click();
     await until(() => !lastList().has("withMedia") && !lastList().has("attributeKey"));
     expect(lastList().get("sort")).toBe("most_helpful");
     expect(lastList().has("verifiedOnly")).toBe(false);
@@ -303,14 +353,14 @@ describe("summary, list and filters", () => {
     await until(() => cardCount(el) === 2);
     expect(qa(el, ".ar-card").map((c) => c.id)).toEqual(["review-r1", "review-r6"]);
     expect(lastList().has("cursor")).toBe(true);
-    expect(q(el, "[role=tab]")?.textContent).toBe("Reviews (6)");
+    expect(q(el, "#ar-panel-reviews")?.getAttribute("aria-label")).toBe("Reviews (6)");
     expect(el.querySelector("script")?.textContent).toBe(jsonLd);
     q(el, "[aria-label='Remove Fit filter']")!.click();
     await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 3 reviews");
     expect(lastList().has("cursor")).toBe(false);
     expect(lastList().get("attributeKey")).toBe("style");
     expect(el.shadowRoot!.activeElement).toBe(q(el, "[data-k=all]"));
-    byText(el, ".ar-chip", "All")!.click();
+    byText(el, ".ar-chip", "Reset")!.click();
     await until(() => q(el, "[aria-live=polite]")?.textContent === "Showing 1 of 6 reviews");
     expect(picker!.value).toBe("");
     expect(Object.fromEntries(lastList())).toEqual({ limit: "1", sort: "most_recent" });
@@ -420,7 +470,7 @@ describe("summary, list and filters", () => {
   it("shows an empty state with Clear filters when filters hide everything", async () => {
     setup();
     const el = await ready();
-    byText(el, ".ar-chip", "With photos & video")!.click();
+    byText(el, ".ar-chip", "Photos & videos")!.click();
     await until(
       () => q(el, ".ar-empty")?.textContent?.includes("No reviews match these filters.") ?? false,
     );
@@ -432,7 +482,7 @@ describe("summary, list and filters", () => {
     setup({ reviews: [] });
     const el = await ready();
     expect(q(el, ".ar-empty[role=status]")?.textContent).toBe(
-      "No reviews yet. Be the first to write one.",
+      "No published reviews yet Be the first to review this product.",
     );
   });
 
@@ -538,7 +588,7 @@ describe("rich sections", () => {
     });
     expect(q(el, "[part=ai-summary]")).toBeNull();
     expect(q(el, "[part=histogram]")).toBeNull();
-    expect(q(el, "[role=tab][id='ar-tab-qa']")).toBeNull();
+    expect(q(el, "#ar-panel-qa")).toBeNull();
     expect(q(el, "[part=write-review]")).toBeNull();
   });
 
@@ -565,7 +615,7 @@ describe("rich sections", () => {
     strip.querySelector<HTMLButtonElement>("button")!.click();
     const box = document.querySelector("archway-media-lightbox")!;
     expect(box.shadowRoot!.querySelector("[role=dialog]")).not.toBeNull();
-    expect(box.shadowRoot!.querySelector("time")?.textContent).toBe(expectedDate);
+    expect(box.shadowRoot!.querySelector("time")).toBeNull();
     expect(box.shadowRoot!.querySelector("img")?.getAttribute("src")).toBe(
       "https://cdn.example/1.jpg",
     );
@@ -638,7 +688,11 @@ describe("review cards", () => {
     await until(() => mock.calls.some((c) => c.path.endsWith("/vote")));
     const vote = mock.calls.find((c) => c.path.endsWith("/vote"))!;
     expect(vote.body).toEqual({ vote: "yes" });
-    await until(() => q(el, "[part=vote-up]")?.textContent === "1");
+    await until(() => q(el, "[part=vote-up]")?.textContent === "Yes 1");
+    q(el, "[part=report]")!.click();
+    q(el, "[part=report-cancel]")!.click();
+    expect(el.shadowRoot!.activeElement).toBe(q(el, "[part=report]"));
+    expect(mock.reports.length).toBe(0);
     q(el, "[part=report]")!.click();
     const reasons = qa<HTMLOptionElement>(el, ".ar-report option");
     expect(reasons.map((o) => [o.value, o.textContent])).toEqual([
@@ -648,7 +702,7 @@ describe("review cards", () => {
       ["fake", "Fake or misleading"],
       ["unrelated", "Not about this product or store"],
     ]);
-    q<HTMLSelectElement>(el, ".ar-report select")!.value = "personal_info";
+    q<HTMLSelectElement>(el, ".ar-report select")!.value = reasons[2]!.value;
     q(el, "[part=report-submit]")!.click();
     await until(() => mock.reports.length === 1);
     expect(mock.reports[0]).toEqual({ reviewId: "r1", reason: "personal_info" });
@@ -670,33 +724,22 @@ describe("tabs and Q&A", () => {
     ],
   };
 
-  it("labels tabs with counts and moves between them with the arrow keys", async () => {
+  it("shows questions below the reviews without a tab switch", async () => {
     setup({ questions });
     const el = await ready();
-    const tabs = qa(el, "[role=tab]");
-    expect(tabs.map((t) => t.textContent)).toEqual(["Reviews (3)", "Questions & Answers (1)"]);
-    expect(tabs[0]?.getAttribute("aria-controls")).toBe("ar-panel-reviews");
-    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
-    tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    expect(q(el, "#ar-tab-qa")?.getAttribute("aria-selected")).toBe("true");
+    expect(q(el, "[role=tablist]")).toBeNull();
+    expect(q(el, "#ar-panel-reviews")?.hasAttribute("hidden")).toBe(false);
     expect(q(el, "#ar-panel-qa")?.hasAttribute("hidden")).toBe(false);
-    expect(q(el, "#ar-panel-reviews")?.hasAttribute("hidden")).toBe(true);
-    expect(el.shadowRoot!.activeElement?.id).toBe("ar-tab-qa");
-    q(el, "#ar-tab-qa")!.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
-    );
-    expect(q(el, "#ar-tab-reviews")?.getAttribute("aria-selected")).toBe("true");
-    expect(q(el, "[role=tablist]")).not.toBeNull();
-    expect(qa(el, "[role=tabpanel]")).toHaveLength(2);
+    expect(q(el, "#ar-panel-qa h2")?.textContent).toBe("Questions and answers");
   });
 
-  it("shows answers with Store and Verified Buyer badges", async () => {
+  it("shows answers with Seller and Buyer badges", async () => {
     setup({ questions });
     const el = await ready();
     const text = q(el, "#ar-panel-qa")!.textContent!;
     expect(text).toContain("Does it run small?");
-    expect(text).toContain("Store");
-    expect(text).toContain("Verified Buyer");
+    expect(text).toContain("Seller");
+    expect(text).toContain("Buyer");
     expect(text).toContain("Runs a bit small.");
   });
 
@@ -719,10 +762,7 @@ describe("tabs and Q&A", () => {
     setup({ questions: mixed });
     const on = await ready();
     expect(qa(on, ".ar-ans")).toHaveLength(4);
-    expect(qa(on, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual([
-      "Store",
-      "Verified Buyer",
-    ]);
+    expect(qa(on, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual(["Seller", "Buyer"]);
     expect(qa(on, ".ar-ans strong").map((n) => n.textContent)).toEqual([
       "Shop",
       "Lee",
@@ -741,7 +781,7 @@ describe("tabs and Q&A", () => {
       },
     });
     const off = await ready();
-    expect(qa(off, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual(["Store"]);
+    expect(qa(off, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual(["Seller"]);
   });
 
   it("shows No questions yet when there are none", async () => {
@@ -766,10 +806,9 @@ describe("tabs and Q&A", () => {
     expect(hint("input[autocomplete=name]")).toEqual([
       "Leave this blank to hide your name from shoppers.",
     ]);
-    expect(hint("input[type=email]")).toEqual([
-      "The store may use this to contact you. Shoppers won’t see it.",
-    ]);
-    const publicHint = "Your question may be public. Leave out personal details.";
+    expect(hint("input[type=email]")).toEqual(["For a reply notification. It is kept private."]);
+    const publicHint =
+      "Up to 1,000 characters. Your question may be public. Leave out personal details.";
     expect(hint("textarea")).toEqual([publicHint]);
     const area = form.querySelector<HTMLTextAreaElement>("textarea")!;
     expect(area.getAttribute("maxlength")).toBe("1000");
@@ -793,7 +832,7 @@ describe("tabs and Q&A", () => {
     });
     await until(() =>
       q(el, "#ar-panel-qa")!.textContent!.includes(
-        "Thanks! The store will review your question before it can appear.",
+        "Question received. The store checks it before it can appear.",
       ),
     );
     expect(events).toEqual([{ productId: "p1" }]);
@@ -1057,7 +1096,7 @@ describe("write a review", () => {
     const el = await ready();
     await open(el);
     const group = (key: string) => q(el, `.ar-dlg input[name='cq-${key}']`)!.closest("fieldset")!;
-    expect(group("fit").querySelector("legend")?.textContent).toBe("Fit (required)");
+    expect(group("fit").querySelector("legend")?.textContent).toBe("Fit");
     expect(group("fit").textContent).toContain("How did the size feel?");
     expect(qa<HTMLInputElement>(el, "input[name='cq-fit']").map((i) => i.type)).toEqual([
       "radio",
@@ -1080,7 +1119,7 @@ describe("write a review", () => {
       "checkbox",
       "checkbox",
     ]);
-    expect(group("height").textContent).toContain("Tall");
+    expect(q(el, "select[name=cq-height]")?.textContent).toContain("Tall");
   });
 
   it("refuses more choices than a multi-choice question allows", async () => {
@@ -1104,8 +1143,12 @@ describe("write a review", () => {
     expect(q(el, `#${labelled}`)?.textContent).toBe("Write a review");
     expect(dialog.getAttribute("part")).toBe("write-review-dialog");
     const radios = qa(el, "[role=radiogroup] [role=radio]");
-    expect(radios.map((r) => r.getAttribute("aria-label"))).toContain("4 stars: Very good");
+    expect(radios.map((r) => r.getAttribute("aria-label"))).toContain("4 stars: Good");
     expect(radios).toHaveLength(5);
+    radios[3]!.click();
+    expect(dialog.querySelector("output")?.textContent).toBe("Good");
+    radios[4]!.click();
+    expect(dialog.querySelector("output")?.textContent).toBe("Excellent");
     const hp = q<HTMLInputElement>(el, "input[name=website]")!;
     expect(hp.getAttribute("tabindex")).toBe("-1");
     expect(hp.getAttribute("autocomplete")).toBe("off");
@@ -1198,7 +1241,7 @@ describe("write a review", () => {
     });
     await until(() => !!q(el, ".ar-dlg h2")?.textContent?.startsWith("Thank you"));
     const text = q(el, ".ar-dlg")!.textContent!;
-    expect(text).toContain("Thank you! Your review was submitted.");
+    expect(text).toContain("Thank you. We received your review.");
     expect(text).toContain("Reviews are checked before they are published.");
     expect(events).toEqual([{ state: "pending", reviewId: "submitted-1" }]);
   });
@@ -1234,8 +1277,10 @@ describe("write a review", () => {
     });
     input.dispatchEvent(new Event("change"));
     form.dispatchEvent(new Event("submit", { cancelable: true }));
-    await until(() => (q(el, ".ar-dlg")?.textContent ?? "").includes("Thank you!"));
-    expect(q(el, ".ar-dlg")!.textContent).toContain("Some photos or videos could not be uploaded.");
+    await until(() => (q(el, ".ar-dlg")?.textContent ?? "").includes("Thank you."));
+    expect(q(el, ".ar-dlg")!.textContent).toContain(
+      "One attachment could not be added. Your review is already saved.",
+    );
   });
 });
 
@@ -1648,7 +1693,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
     expect(byText(el, "[part=topics] .ar-chip", "Shipping")!.getAttribute("aria-pressed")).toBe(
       "true",
     );
-    byText(el, ".ar-chip", "All")!.click();
+    byText(el, ".ar-chip", "Reset")!.click();
     await until(() => cardCount(el) === 3, "cleared");
     expect(lastList().has("topic")).toBe(false);
   });
@@ -1688,7 +1733,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
     );
     const el = await ready();
     byText(el, "[part=topics] .ar-chip", "Fit")!.click();
-    byText(el, ".ar-tab", "Questions & Answers (0)")!.click();
+    byText(el, "#ar-panel-qa button", "Ask a question")!.click();
     const events = () => sent.flatMap((s) => s.body.events as unknown[]);
     await until(() => events().length >= 3, "beacons");
     expect(events()).toEqual([

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { ExperimentForm } from "../src/studio/views/cro/ExperimentForm.tsx";
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -23,7 +24,15 @@ import {
 import { newBlockSpec } from "../src/studio/views/cro/model.ts";
 import { blockErrors, experimentErrors } from "../src/studio/views/cro/validate.ts";
 import { CroView } from "../src/studio/views/CroView.tsx";
-import { byText, click, mount, runtimeFor, selectValue, setValue, settle } from "./dom-harness.tsx";
+import {
+  byText,
+  click,
+  mount,
+  runtimeFor,
+  chooseOption,
+  setValue,
+  settle,
+} from "./dom-harness.tsx";
 
 const TENANT = "00000000-0000-4000-8000-000000000001";
 
@@ -98,7 +107,9 @@ describe("checkout draft reducer", () => {
   });
 
   it("moves a block within its slot and renumbers that slot only", () => {
+    expect(reduce(base, { type: "placeBlock", id: "a", target: "c" })).toBe(base);
     const down = reduce(base, { type: "moveBlock", id: "a", direction: "down" });
+    expect(reduce(base, { type: "placeBlock", id: "a", target: "b" })).toEqual(down);
     const slot = down.blocks.filter((b) => b.slot === "before_pay_button");
     expect(slot.map((b) => [b.id, b.order])).toEqual([
       ["b", 1],
@@ -306,12 +317,6 @@ function slotPanel(root: ParentNode, name: string): HTMLElement {
 }
 
 const button = (root: ParentNode, text: string) => byText<HTMLButtonElement>(root, "button", text);
-function chooseOption(trigger: HTMLElement, label: string) {
-  act(() => {
-    trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-  });
-  click(byText(document.body, '[role="option"]', label));
-}
 const labelled = (root: ParentNode, label: string) => {
   const found = root.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
   if (!found) throw new Error(`No control labelled ${label}`);
@@ -348,12 +353,20 @@ describe("Blocks tab", () => {
     const view = show(config, "blocks");
     const pay = slotPanel(view.container, "before_pay_button");
     click(button(pay, "Add block"));
+    click(button(pay, "Trust grid"));
+    setValue(field(document.body, "Heading (optional)"), "Shop with confidence");
     expect(view.container.querySelector("[data-cro-draft]")).not.toBeNull();
-    setValue(field(pay, "Item 1 title"), "Free shipping");
-    setValue(field(pay, "Item 1 subtitle"), "On every order");
-    selectValue(field(pay, "Item 2 icon"), "lock");
-    setValue(field(pay, "Item 2 title"), "Secure checkout");
-    setValue(field(pay, "Item 2 subtitle"), "Encrypted payments");
+    setValue(field(document.querySelectorAll("[data-trust-item]")[0]!, "Title"), "Free shipping");
+    setValue(
+      field(document.querySelectorAll("[data-trust-item]")[0]!, "Subtitle"),
+      "On every order",
+    );
+    chooseOption(field(document.querySelectorAll("[data-trust-item]")[1]!, "Icon"), "Lock");
+    setValue(field(document.querySelectorAll("[data-trust-item]")[1]!, "Title"), "Secure checkout");
+    setValue(
+      field(document.querySelectorAll("[data-trust-item]")[1]!, "Subtitle"),
+      "Encrypted payments",
+    );
     await reviewAndApply(view);
 
     const proposal = {
@@ -368,6 +381,7 @@ describe("Blocks tab", () => {
             enabled: true,
             block: {
               type: "trust_grid",
+              heading: "Shop with confidence",
               columns: 2,
               items: [
                 { icon: "truck", title: "Free shipping", subtitle: "On every order" },
@@ -391,13 +405,24 @@ describe("Blocks tab", () => {
     });
   });
 
+  it("shows the example rating inside the banner editor", () => {
+    const view = show(config, "blocks");
+    const slot = slotPanel(view.container, "after_order_summary");
+    click(button(slot, "Add block"));
+    click(button(slot, "Rating banner"));
+    const preview = document.body.querySelector('[aria-label="Shopper preview"]');
+    expect(preview?.textContent).toContain("For example");
+    expect(preview?.textContent).toContain("4.8");
+  });
+
   it("blocks Review while a field is invalid", () => {
     const view = show(config, "blocks");
     click(button(slotPanel(view.container, "after_order_summary"), "Add block"));
+    click(button(slotPanel(view.container, "after_order_summary"), "Trust grid"));
     expect(button(view.container, "Review changes").disabled).toBe(true);
     expect(view.container.textContent).toContain("Needs attention");
     expect(
-      [...view.container.querySelectorAll('[role="alert"]')].some(
+      [...document.body.querySelectorAll('[role="alert"]')].some(
         (node) => node.textContent === "Required.",
       ),
     ).toBe(true);
@@ -405,11 +430,33 @@ describe("Blocks tab", () => {
     expect(view.planProfile).not.toHaveBeenCalled();
   });
 
+  it("keeps the editor closed when activating the reorder handle", () => {
+    const view = show(config, "blocks");
+    const pay = slotPanel(view.container, "before_pay_button");
+    const grip = pay.querySelector<HTMLElement>('[draggable="true"]')!;
+    click(grip);
+    expect(document.querySelector('[aria-label="Shopper preview"]')).toBeNull();
+    expect(grip.getAttribute("aria-label")).toContain("arrow keys");
+  });
+
+  it("moves a block from its row handle without opening the editor", () => {
+    const view = show(config, "blocks");
+    const pay = slotPanel(view.container, "before_pay_button");
+    const grip = pay.querySelector<HTMLElement>('[draggable="true"]');
+    expect(grip).toBeTruthy();
+    act(() => {
+      grip!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(pay.querySelector("[data-block-id]")?.getAttribute("data-block-id")).toBe("second");
+  });
+
   it("reorders blocks within a slot", async () => {
     const view = show(config, "blocks");
     const pay = slotPanel(view.container, "before_pay_button");
-    expect(labelled(pay, "Move callout up").disabled).toBe(true);
-    click(pay.querySelectorAll<HTMLButtonElement>('[aria-label="Move callout down"]')[0]!);
+    click(button(pay, "Edit"));
+    expect(labelled(document.body, "Move callout up").disabled).toBe(true);
+    click(labelled(document.body, "Move callout down"));
+    click(button(document.body, "Done"));
     const ids = [...pay.querySelectorAll("[data-block-id]")].map((n) =>
       n.getAttribute("data-block-id"),
     );
@@ -426,7 +473,9 @@ describe("Blocks tab", () => {
   it("deletes and turns off blocks", async () => {
     const view = show(config, "blocks");
     const pay = slotPanel(view.container, "before_pay_button");
-    click(pay.querySelectorAll<HTMLButtonElement>('[aria-label="Show callout at checkout"]')[1]!);
+    click(button(pay.querySelector('[data-block-id="second"]')!, "Edit"));
+    click(labelled(document.body, "Show callout at checkout"));
+    click(button(document.body, "Done"));
     click(button(pay.querySelector('[data-block-id="first"]')!, "Delete"));
     await reviewAndApply(view);
     const sent = { checkoutCro: sentConfig(view) };
@@ -467,16 +516,23 @@ describe("Experiments tab", () => {
     click(button(view.container, "New experiment"));
     const form = view.container.querySelector<HTMLElement>("[data-experiment-form]")!;
     setValue(field(form, "Experiment name"), "Returns callout");
-    selectValue(field(form, "Variant 1 shows"), "holdout");
-    selectValue(field(form, "Variant 2 shows"), "block:free-returns");
-    setValue(field(form, "Variant 2 weight"), "40");
+    expect(form.textContent).not.toContain("Shares add up to 100%");
+    chooseOption(
+      field(form.querySelectorAll<HTMLElement>("li[data-variant]")[0]!, "Shows"),
+      "Nothing (holdout)",
+    );
+    chooseOption(
+      field(form.querySelectorAll<HTMLElement>("li[data-variant]")[1]!, "Shows"),
+      /Free returns/,
+    );
+    setValue(field(form.querySelectorAll("li[data-variant]")[1]!, "Share of shoppers"), "40");
     expect(form.querySelector("[data-weight-total]")?.textContent).toBe(
       "Weights add up to 90. They must add up to 100.",
     );
-    expect(button(form, "Add to changes").disabled).toBe(true);
+    expect(button(form, "Save to changes").disabled).toBe(true);
 
-    setValue(field(form, "Variant 2 weight"), "50");
-    click(button(form, "Add to changes"));
+    setValue(field(form.querySelectorAll("li[data-variant]")[1]!, "Share of shoppers"), "50");
+    click(button(form, "Save to changes"));
     await reviewAndApply(view);
     const sent = { checkoutCro: sentConfig(view) };
     expect(sent.checkoutCro.experiments).toEqual([
@@ -526,11 +582,16 @@ describe("Experiments tab", () => {
 
   it("concludes an experiment with the chosen winner", async () => {
     const view = show({ blocks, experiments: [experiment("exp-a", "running")] }, "experiments");
-    selectValue(field(view.container, "Winning variant"), "variant-b");
-    click(button(view.container, "Conclude and pick winner"));
+    click(button(view.container, "End and keep Variant b"));
     await settle();
     expect(planned(view)).toMatchObject([{ status: "concluded", winnerVariantKey: "variant-b" }]);
-    click(button(view.container, "Approve and apply"));
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Variant b");
+    chooseOption(field(dialog, "Winning variant"), "Control");
+    await settle();
+    expect(view.applyProfile).not.toHaveBeenCalled();
+    expect(view.planProfile).toHaveBeenCalledTimes(2);
+    click(button(dialog, "End with no block"));
     await settle();
     expect(view.applyProfile).toHaveBeenCalledOnce();
   });
@@ -540,7 +601,9 @@ describe("Experiments tab", () => {
       { blocks, experiments: [experiment("exp-a", "running"), experiment("exp-b", "draft")] },
       "experiments",
     );
-    chooseOption(field(view.container, "Experiment"), "Test exp-b (Draft)");
+    click(
+      view.container.querySelector<HTMLElement>('[data-row-id="exp-b"] [data-slot="table-open"]')!,
+    );
     const start = button(view.container, "Start");
     expect(start.disabled).toBe(true);
     expect(view.container.querySelector("[data-start-blocked]")?.textContent).toContain(
@@ -556,11 +619,36 @@ describe("Experiments tab", () => {
       { blocks, experiments: [experiment("exp-a", "draft"), experiment("exp-b", "draft")] },
       "experiments",
     );
-    chooseOption(field(view.container, "Experiment"), "Test exp-b (Draft)");
+    click(
+      view.container.querySelector<HTMLElement>('[data-row-id="exp-b"] [data-slot="table-open"]')!,
+    );
     click(button(view.container, "Delete"));
     expect(button(view.container, "Start").disabled).toBe(true);
     expect(view.container.textContent).toContain("Apply or discard your unsaved changes first.");
-    click(button(view.container, "Discard changes"));
+    click(button(view.container, "Discard"));
     expect(button(view.container, "Start").disabled).toBe(false);
   });
+});
+
+it("reveals an experiment ID taken while the editor is open", async () => {
+  const initial = experiment("taken", "draft");
+  const form = (takenIds: string[]) => (
+    <ExperimentForm
+      initial={initial}
+      isNew
+      blocks={[]}
+      takenIds={takenIds}
+      onCancel={vi.fn()}
+      onSave={vi.fn()}
+    />
+  );
+  const view = mount(form([]));
+  mounted.push(view);
+  const input = field<HTMLInputElement>(view.container, "Experiment ID");
+  const details = input.closest("details")!;
+  expect(details.open).toBe(false);
+  view.rerender(form(["taken"]));
+  await vi.waitFor(() => expect(details.open).toBe(true));
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  expect(details.textContent).toContain("Another experiment already uses this ID.");
 });

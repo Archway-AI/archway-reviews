@@ -54,6 +54,13 @@ function hrefs(html: string): string[] {
 }
 
 describe("renderReviewRequestEmail", () => {
+  it("puts the invitation below every product in both requests", () => {
+    for (const step of ["first", "reminder"] as const) {
+      const { html, text } = renderReviewRequestEmail(input({ step }));
+      for (const part of [html, text])
+        expect(part.indexOf("Write a review")).toBeGreaterThan(part.indexOf("Walnut Tray"));
+    }
+  });
   it("links every star 1..5 to the same hosted form, differing only in the rating (FTC 465)", () => {
     const { html } = renderReviewRequestEmail(input());
     for (const item of ["mug/1", "tray-2"]) {
@@ -68,9 +75,13 @@ describe("renderReviewRequestEmail", () => {
     }
   });
 
-  it("puts the plain order link first so it is the primary call to action", () => {
+  it("keeps the order link after the individual product links", () => {
     const { html } = renderReviewRequestEmail(input());
-    expect(/\/v1\/collect\/([^"]+)"/.exec(html)?.[1]).toBe("tok_abc");
+    expect(
+      hrefs(html)
+        .filter((h) => h.startsWith(COLLECT))
+        .at(-1),
+    ).toBe(COLLECT);
   });
 
   it("uses default copy, fills placeholders, and picks the reminder subject", () => {
@@ -78,7 +89,7 @@ describe("renderReviewRequestEmail", () => {
       "How was your order from Fieldwork Goods?",
     );
     expect(renderReviewRequestEmail(input({ step: "reminder" })).subject).toBe(
-      "Quick reminder: share your review with Fieldwork Goods",
+      "A quick reminder from Fieldwork Goods",
     );
     const subject = (subjectTemplate: string) =>
       renderReviewRequestEmail(input({ template: { ...DEFAULT_EMAIL_TEMPLATE, subjectTemplate } }))

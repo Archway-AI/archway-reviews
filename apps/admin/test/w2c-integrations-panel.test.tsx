@@ -1,10 +1,28 @@
 // @vitest-environment happy-dom
+import { act } from "react";
+import { FeedTokenRevealDialog } from "../src/studio/views/CatalogView.tsx";
+import { HELPDESK_FTC_REMINDER } from "../../../src/domain/ecosystem-integrations.ts";
+import { WebhookSecretBanner } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ReviewsAdminClient } from "../src/client.ts";
+import { ReviewsAdminApiError, type ReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { IntegrationsPanel } from "../src/studio/views/settings/IntegrationsPanel.tsx";
-import { byText, click, mount, selectValue, setValue, settle } from "./dom-harness.tsx";
+import {
+  byText,
+  click,
+  mount,
+  chooseOption,
+  optionLabels,
+  setValue,
+  settle,
+} from "./dom-harness.tsx";
 
+function selectTab(root: ParentNode, name: string) {
+  const tab = byText(root, '[role="tab"]', name);
+  act(() => {
+    tab.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true }));
+  });
+}
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
   for (const view of mounted.splice(0)) view.unmount();
@@ -24,11 +42,20 @@ async function open() {
   mounted.push(view);
   await settle();
   await settle();
-  return { client, spies, view, root: view.container };
+  return { client, spies, view, root: document.body };
 }
 
 /** The card that holds `title`, found by climbing from its heading to the first ancestor with `inner`. */
 function card(root: HTMLElement, title: string, inner: string): HTMLElement {
+  const kind = (
+    {
+      "Klaviyo profile sync": "klaviyo",
+      "Helpdesk routing": "gorgias",
+      "Loyalty points hook": "loyalty",
+    } as Record<string, string>
+  )[title];
+  if (kind && ![...root.querySelectorAll("h2,h3")].some((h) => h.textContent === title))
+    click(root.querySelector<HTMLElement>(`[data-row-id="${kind}"] button`)!);
   let node: HTMLElement | null = byText(root, "h1,h2,h3,div,p,span", title);
   while (node && !node.querySelector(inner)) node = node.parentElement;
   if (!node) throw new Error(`No card titled ${title}`);
@@ -49,16 +76,30 @@ const submit = (scope: ParentNode) =>
 describe("W2-C Integrations panel", () => {
   it("renders every card and keeps the existing ones", async () => {
     const { root } = await open();
-    const text = root.textContent ?? "";
+    expect(root.querySelector('[data-row-id="gorgias"]')?.textContent).toContain("Set up");
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("Trying again");
+    const failure = byText(root, "button", "View failed deliveries");
+    expect(failure.closest("[hidden]")).toBeNull();
+    click(failure);
+    await settle();
+    expect(byText(root, "h2,h3", "Recent connector deliveries").closest("[hidden]")).toBeNull();
+    selectTab(root, "Apps");
+    await settle();
+    const text = [
+      root.textContent,
+      ...["Klaviyo profile sync", "Helpdesk routing", "Loyalty points hook"].map(
+        (title) => card(root, title, "form").textContent,
+      ),
+    ].join(" ");
     for (const title of [
       "Klaviyo profile sync",
       "Helpdesk routing",
       "Loyalty points hook",
-      "Connector delivery log",
-      "Outbound webhooks",
+      "Recent connector deliveries",
+      "Addresses",
       "Shopify Flow",
-      "Flow action runs",
-      "MCP server",
+      "Recent runs",
+      "For developers",
     ]) {
       expect(text, title).toContain(title);
     }
@@ -70,17 +111,19 @@ describe("W2-C Integrations panel", () => {
     ]) {
       expect(text).toContain(copy);
     }
-    for (const name of ["Send review request", "Issue review incentive", "Refresh AI summary"]) {
+    for (const name of [
+      "Send review request",
+      "Issue review incentive",
+      "Refresh review summary",
+    ]) {
       expect(text).toContain(name);
     }
-    expect(text).toContain("FTC 16 CFR 465 reminder: Do not offer incentives");
-    expect(text).toContain("Requests, then Coupons");
+    expect(text).toContain(HELPDESK_FTC_REMINDER);
+    expect(text).toContain("Requests, then Thank-you codes");
     expect(text).toContain("Loyalty points");
     expect(text).toContain("the review shows the incentive disclosure");
     const loyalty = card(root, "Loyalty points hook", "form");
-    const providers = [...field<HTMLSelectElement>(loyalty, "Provider").options].map(
-      (option) => option.textContent,
-    );
+    const providers = optionLabels(field(loyalty, "Provider"));
     expect(providers).toEqual([
       "LoyaltyLion",
       "Smile",
@@ -93,8 +136,8 @@ describe("W2-C Integrations panel", () => {
   it("shows a saved key as saved and never renders its value", async () => {
     const { root } = await open();
     const klaviyo = card(root, "Klaviyo profile sync", "form");
-    expect(klaviyo.textContent).toContain("Key saved");
-    const key = field<HTMLInputElement>(klaviyo, "Klaviyo private API key");
+    expect(field<HTMLInputElement>(klaviyo, "Private API key").placeholder).toBe("Saved");
+    const key = field<HTMLInputElement>(klaviyo, "Private API key");
     expect(key.type).toBe("password");
     expect(key.value).toBe("");
   });
@@ -115,7 +158,7 @@ describe("W2-C Integrations panel", () => {
     const { root, spies } = await open();
     const klaviyo = card(root, "Klaviyo profile sync", "form");
     const secret = "pk_live_w2c_test_secret_123";
-    setValue(field<HTMLInputElement>(klaviyo, "Klaviyo private API key"), `  ${secret}  `);
+    setValue(field<HTMLInputElement>(klaviyo, "Private API key"), `  ${secret}  `);
     submit(klaviyo);
     await settle();
     expect(spies.save).toHaveBeenCalledTimes(1);
@@ -154,17 +197,29 @@ describe("W2-C Integrations panel", () => {
     click(byText(klaviyo, "button", "Test connection"));
     await settle();
     expect(spies.test).toHaveBeenCalledWith("klaviyo");
-    expect(klaviyo.textContent).toContain("Connection works.");
+    expect(klaviyo.textContent).toContain("Connection test passed.");
     expect(klaviyo.textContent).toContain("Shadow mode is on");
   });
 
   it("asks before removing a connector", async () => {
     const { root, spies } = await open();
     const klaviyo = card(root, "Klaviyo profile sync", "form");
-    click(byText(klaviyo, "button", "Remove"));
+    click(byText(klaviyo, "button", "Disconnect"));
     expect(spies.remove).not.toHaveBeenCalled();
-    expect(klaviyo.textContent).toContain("Remove Klaviyo?");
-    click(byText(klaviyo, "button", "Remove Klaviyo"));
+    expect(
+      [...document.querySelectorAll('[role="dialog"]')].some((dialog) =>
+        dialog.textContent?.includes("Disconnect Klaviyo?"),
+      ),
+    ).toBe(true);
+    click(
+      byText(
+        [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+          el.textContent?.includes("Disconnect Klaviyo?"),
+        )!,
+        "button",
+        "Disconnect",
+      ),
+    );
     await settle();
     expect(spies.remove).toHaveBeenCalledWith("klaviyo");
   });
@@ -172,26 +227,27 @@ describe("W2-C Integrations panel", () => {
   it("states that a low-rating ticket never holds publication", async () => {
     const { root } = await open();
     const helpdesk = card(root, "Helpdesk routing", "form");
-    const trigger = field<HTMLSelectElement>(helpdesk, "Create a ticket for");
-    expect([...trigger.options].map((option) => option.textContent)).toEqual([
+    const trigger = field<HTMLButtonElement>(helpdesk, "Make a ticket for");
+    expect(optionLabels(trigger)).toEqual([
       "All published reviews",
       "Published reviews rated 2★ or lower",
       "New questions",
     ]);
     expect(helpdesk.textContent).toContain("only after a review is published");
     expect(helpdesk.textContent).toContain("never hold, delay or change the review");
-    selectValue(trigger, "low_rating_published");
+    chooseOption(trigger, "Published reviews rated 2★ or lower");
     expect(helpdesk.textContent).toContain("Publication never waits for the ticket");
   });
 
   it("checks helpdesk fields before it saves and shows field errors", async () => {
     const { root, spies } = await open();
     const helpdesk = card(root, "Helpdesk routing", "form");
-    selectValue(field<HTMLSelectElement>(helpdesk, "Provider"), "gorgias");
+    chooseOption(field<HTMLButtonElement>(helpdesk, "Help desk"), /^Gorgias/);
     await settle();
     const fresh = card(root, "Helpdesk routing", "form");
-    setValue(field<HTMLInputElement>(fresh, "Gorgias account"), "Not A Name");
-    setValue(field<HTMLInputElement>(fresh, "API user email"), "nope");
+    expect(field<HTMLInputElement>(fresh, "Key").type).toBe("password");
+    setValue(field<HTMLInputElement>(fresh, "Subdomain"), "Not A Name");
+    setValue(field<HTMLInputElement>(fresh, "Agent email"), "nope");
     submit(fresh);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
@@ -203,13 +259,13 @@ describe("W2-C Integrations panel", () => {
   it("saves a Zendesk connector with its fields and the key", async () => {
     const { root, spies } = await open();
     const helpdesk = card(root, "Helpdesk routing", "form");
-    selectValue(field<HTMLSelectElement>(helpdesk, "Provider"), "zendesk");
+    chooseOption(field<HTMLButtonElement>(helpdesk, "Help desk"), /^Zendesk/);
     await settle();
     const fresh = card(root, "Helpdesk routing", "form");
-    selectValue(field<HTMLSelectElement>(fresh, "Create a ticket for"), "new_question");
-    setValue(field<HTMLInputElement>(fresh, "Zendesk subdomain"), "Acme");
+    chooseOption(field<HTMLButtonElement>(fresh, "Make a ticket for"), "New questions");
+    setValue(field<HTMLInputElement>(fresh, "Subdomain"), "Acme");
     setValue(field<HTMLInputElement>(fresh, "API user email"), "help@acme.com");
-    setValue(field<HTMLInputElement>(fresh, "Zendesk API token"), "zd-token-1");
+    setValue(field<HTMLInputElement>(fresh, "API token"), "zd-token-1");
     submit(fresh);
     await settle();
     expect(spies.save).toHaveBeenCalledWith("zendesk", {
@@ -222,14 +278,18 @@ describe("W2-C Integrations panel", () => {
   it("refuses an http loyalty endpoint and saves a good one", async () => {
     const { root, spies } = await open();
     const loyalty = card(root, "Loyalty points hook", "form");
-    selectValue(field<HTMLSelectElement>(loyalty, "Provider"), "smile");
-    setValue(field<HTMLInputElement>(loyalty, "Endpoint URL"), "http://points.example.com/a");
-    setValue(field<HTMLInputElement>(loyalty, "Loyalty webhook signing secret"), "whsec-1");
+    chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
+    setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "http://points.example.com/a");
+    expect(
+      field(loyalty, "Signing key").closest("details")?.querySelector("summary")?.textContent,
+    ).toContain("Signing settings");
+    click(field(loyalty, "Signing key").closest("details")!.querySelector("summary")!);
+    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec-1");
     submit(loyalty);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
     expect(loyalty.textContent).toContain("Use a full public https:// address.");
-    setValue(field<HTMLInputElement>(loyalty, "Endpoint URL"), "https://points.example.com/a");
+    setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "https://points.example.com/a");
     submit(loyalty);
     await settle();
     expect(spies.save).toHaveBeenCalledWith("loyalty", {
@@ -242,18 +302,20 @@ describe("W2-C Integrations panel", () => {
   it("does not save a new loyalty connector without its signing secret", async () => {
     const { root, spies } = await open();
     const loyalty = card(root, "Loyalty points hook", "form");
-    selectValue(field<HTMLSelectElement>(loyalty, "Provider"), "smile");
-    setValue(field<HTMLInputElement>(loyalty, "Endpoint URL"), "https://points.example.com/a");
+    chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
+    setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "https://points.example.com/a");
     submit(loyalty);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
+    expect(field(loyalty, "Signing key").closest("details")?.open).toBe(true);
+    expect(field(loyalty, "Signing key").getAttribute("aria-invalid")).toBe("true");
     expect(loyalty.textContent).toContain("Paste your loyalty webhook signing secret.");
   });
 
   it("does not save a new helpdesk connector without its key", async () => {
     const { root, spies } = await open();
     const helpdesk = card(root, "Helpdesk routing", "form");
-    selectValue(field<HTMLSelectElement>(helpdesk, "Provider"), "archway_helpdesk");
+    chooseOption(field<HTMLButtonElement>(helpdesk, "Help desk"), /^Archway Helpdesk/);
     await settle();
     const fresh = card(root, "Helpdesk routing", "form");
     setValue(field<HTMLInputElement>(fresh, "Endpoint URL"), "https://help.example.com/tickets");
@@ -263,30 +325,198 @@ describe("W2-C Integrations panel", () => {
     expect(fresh.textContent).toContain("Paste your Archway Helpdesk signing secret.");
   });
 
+  it("surfaces failures beyond the first 25 attempts and states the window", async () => {
+    const client = createSampleReviewsAdminClient();
+    const list = await client.listIntegrationDeliveries();
+    const rows = [
+      ...Array.from({ length: 25 }, (_, i) => ({
+        ...list.find((d) => d.status === "delivered")!,
+        id: String(i),
+      })),
+      list.find((d) => d.status === "dead_letter")!,
+    ];
+    client.listIntegrationDeliveries = async (options) => rows.slice(0, options?.limit);
+    const view = mount(<IntegrationsPanel />, { client });
+    mounted.push(view);
+    await settle();
+    const alert = view.container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Failed deliveries");
+    expect(alert?.textContent).toContain("Latest 200 attempts");
+    click(byText(view.container, "button", "View failed deliveries"));
+    await settle();
+    const log = card(view.container, "Recent connector deliveries", "table");
+    expect(log.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(log.querySelector("tbody")?.textContent).toContain("Klaviyo refused the key");
+    chooseOption(field<HTMLButtonElement>(log, "Status"), "All statuses");
+    await settle();
+    expect(log.querySelectorAll("tbody tr")).toHaveLength(25);
+    click(byText(log, "button", "Show more"));
+    expect(log.querySelectorAll("tbody tr")).toHaveLength(26);
+    expect(log.textContent).not.toContain("Show more");
+    click(byText(view.container, "button", "View failed deliveries"));
+    await settle();
+    expect(
+      card(view.container, "Recent connector deliveries", "table").querySelectorAll("tbody tr"),
+    ).toHaveLength(1);
+  });
+
+  it("keeps connector deliveries in Apps and preserves the webhook form", async () => {
+    const { root } = await open();
+    selectTab(root, "Your own systems");
+    await settle();
+    expect(byText(root, "h2,h3", "Addresses").closest("[hidden]")).toBeNull();
+    const deliveries = byText(root, "h2,h3", "Recent connector deliveries");
+    expect(deliveries.closest("[hidden]")).not.toBeNull();
+    expect(deliveries.closest("[hidden]")?.textContent).toContain("Klaviyo");
+    const form = card(root, "Add an address", "form");
+    expect(form.querySelector("label")?.textContent).toContain("Address");
+    expect(form.querySelector("fieldset")?.textContent).not.toContain("review.published");
+    expect(form.querySelectorAll('fieldset [role="checkbox"]')).toHaveLength(12);
+    selectTab(root, "Apps");
+    click(byText(root, "button", "View failed deliveries"));
+    await settle();
+    expect(byText(root, "h2,h3", "Recent connector deliveries").closest("[hidden]")).toBeNull();
+    expect(card(root, "Add an address", "form")).toBe(form);
+  });
+
+  it("opens retrying deliveries when none failed", async () => {
+    const client = createSampleReviewsAdminClient();
+    const rows = await client.listIntegrationDeliveries();
+    client.listIntegrationDeliveries = async () =>
+      rows.filter((row) => row.status !== "dead_letter");
+    const view = mount(<IntegrationsPanel />, { client });
+    mounted.push(view);
+    await settle();
+    click(byText(view.container, "button", "View deliveries"));
+    await settle();
+    const log = card(view.container, "Recent connector deliveries", "table");
+    expect(log.querySelector("tbody")?.textContent).toContain("Trying again");
+    expect(log.querySelector("tbody")?.textContent).not.toContain("Delivered");
+  });
+
+  it("keeps a delivery-only refusal visible after the Apps list with retry", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "listIntegrationDeliveries").mockRejectedValueOnce(
+      new ReviewsAdminApiError(403, "actor_not_allowed", "denied"),
+    );
+    const view = mount(<IntegrationsPanel />, { client });
+    mounted.push(view);
+    await settle();
+    const alert = view.container.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toContain("access to connector deliveries");
+    expect(alert.closest("[hidden]")).toBeNull();
+    expect(
+      view.container.querySelector('[data-row-id="gorgias"]')!.compareDocumentPosition(alert) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    click(byText(alert, "button", "Try again"));
+    await settle();
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Failed deliveries",
+    );
+  });
+
+  it("keeps a refused delivery read with the log and shows one services gate", async () => {
+    const client = createSampleReviewsAdminClient();
+    const denied = vi
+      .fn()
+      .mockRejectedValue(new ReviewsAdminApiError(403, "actor_not_allowed", "denied"));
+    client.listIntegrations = denied;
+    client.listIntegrationDeliveries = denied;
+    const view = mount(<IntegrationsPanel />, { client });
+    mounted.push(view);
+    await settle();
+    const alerts = [...view.container.querySelectorAll('[role="alert"]')].filter(
+      (el) => !el.closest("[hidden]"),
+    );
+    expect(alerts.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("access to services"),
+    ]);
+    expect(view.container.textContent).toContain("access to connector deliveries");
+    selectTab(view.container, "Your own systems");
+    await settle();
+    expect(byText(view.container, "h2,h3", "Addresses").closest("[hidden]")).toBeNull();
+  });
+
   it("lists connector deliveries with their statuses and filters by connector", async () => {
     const { root, spies } = await open();
-    const log = card(root, "Connector delivery log", "table");
-    for (const label of ["Delivered", "Retrying", "Skipped", "Failed"]) {
+    click(byText(root, "button", "View failed deliveries"));
+    await settle();
+    const log = card(root, "Recent connector deliveries", "table");
+    expect(log.querySelector("tbody")?.textContent).not.toContain("Delivered");
+    const attempts = log.querySelector("tbody")!;
+    expect(attempts.textContent).toContain("Failed");
+    expect(attempts.textContent).toContain("Trying again");
+    expect(attempts.textContent).not.toContain("Skipped");
+    expect(field(log, "Status").textContent).toContain("Failed and retrying");
+    chooseOption(field<HTMLButtonElement>(log, "Status"), "All statuses");
+    await settle();
+    for (const label of ["Delivered", "Trying again", "Skipped", "Failed"]) {
       expect(log.textContent, label).toContain(label);
     }
     expect(log.textContent).toContain("Klaviyo profile");
     expect(log.textContent).toContain("Klaviyo refused the key");
-    expect(spies.deliveries).toHaveBeenCalledWith({ limit: 25 });
-    selectValue(field<HTMLSelectElement>(log, "Connector"), "gorgias");
+    expect(spies.deliveries).toHaveBeenCalledWith({ limit: 200 });
+    chooseOption(field<HTMLButtonElement>(log, "Provider"), /^Gorgias/);
     await settle();
-    expect(spies.deliveries).toHaveBeenLastCalledWith({ limit: 25, kind: "gorgias" });
-    expect(card(root, "Connector delivery log", "select").textContent).toContain(
-      "No deliveries yet",
-    );
+    expect(spies.deliveries).toHaveBeenLastCalledWith({ limit: 200, kind: "gorgias" });
+    expect(log.textContent).toContain("No deliveries yet");
   });
 
-  it("lists Flow action runs", async () => {
+  it("lists Recent runs", async () => {
     const { root } = await open();
-    const runs = card(root, "Flow action runs", "table");
+    const runs = card(root, "Recent runs", "table");
     expect(runs.textContent).toContain("Send review request");
     expect(runs.textContent).toContain("Completed");
     expect(runs.textContent).toContain("Rejected");
     expect(runs.textContent).toContain("Accepted");
-    expect(runs.textContent).toContain("review_not_published");
+    expect(runs.textContent).toContain("The review has not been published.");
+    expect(runs.querySelector("details")?.textContent).toContain("review_not_published");
   });
+});
+
+it("reveals the signing secret once, with a copy field and a dismiss button", async () => {
+  const view = mount(
+    <WebhookSecretBanner
+      url="https://hooks.fieldworkgoods.example.com/reviews"
+      secret="whsec_demo_secret_value"
+      onDismiss={() => undefined}
+    />,
+  );
+  mounted.push(view);
+  await settle();
+  const html = document.body.textContent ?? "";
+  expect(html.match(/whsec_demo_secret_value/g)).toHaveLength(1);
+  expect(html).toContain("shown again");
+  expect(html).toContain("New event address");
+  expect(html).toContain("Copy signing key");
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  click(byText(dialog, "button", "Done"));
+  expect(dialog.textContent).toContain("Close without copying?");
+  click(byText(dialog, "button", "Keep open"));
+  expect(dialog.textContent).toContain("Copy signing key");
+  expect(html).toContain("Done");
+});
+
+it("keeps a new feed link available until copied or explicitly dismissed", async () => {
+  const onClose = vi.fn();
+  mounted.push(
+    mount(
+      <FeedTokenRevealDialog
+        reveal={{ channel: "google_v2_4", url: "https://example.invalid/feed" }}
+        onClose={onClose}
+      />,
+      { client: {} },
+    ),
+  );
+  await settle();
+  const panel = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(panel.textContent).toContain("Copy link");
+  click(byText(panel, "button", "Done"));
+  expect(onClose).not.toHaveBeenCalled();
+  click(byText(panel, "button", "Keep open"));
+  expect(panel.textContent).toContain("https://example.invalid/feed");
+  click(byText(panel, "button", "Done"));
+  click(byText(panel, "button", "Close without copying"));
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

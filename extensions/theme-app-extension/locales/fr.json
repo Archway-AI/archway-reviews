@@ -70,7 +70,7 @@
       "qa_unanswered": "Aucune réponse pour le moment.",
       "qa_load_error": "Impossible de charger le formulaire pour poser une question. Réessayez.",
       "qa_body": "Votre question (obligatoire)",
-      "qa_public_hint": "Votre question pourrait être publiée. N’indiquez aucune donnée personnelle.",
+      "qa_public_hint": "1 000 caractères maximum. Votre question pourrait être publiée. N’indiquez aucune donnée personnelle.",
       "qa_name": "Nom (facultatif)",
       "qa_name_hint": "Laissez ce champ vide pour masquer votre nom aux autres clients.",
       "qa_email": "Adresse e-mail (facultative)",

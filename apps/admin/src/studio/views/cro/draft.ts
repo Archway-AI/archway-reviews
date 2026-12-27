@@ -21,6 +21,7 @@ export type CroDraftAction =
       readonly block: CheckoutCroBlockSpec;
     }
   | { readonly type: "updateBlock"; readonly id: string; readonly block: CheckoutCroBlockSpec }
+  | { readonly type: "placeBlock"; readonly id: string; readonly target: string }
   | { readonly type: "moveBlock"; readonly id: string; readonly direction: "up" | "down" }
   | { readonly type: "toggleBlock"; readonly id: string; readonly enabled: boolean }
   | { readonly type: "removeBlock"; readonly id: string }
@@ -128,16 +129,22 @@ export function croProposal(exported: ProfileExport, config: CheckoutCroConfig) 
 function moveBlock(
   blocks: readonly StaticCheckoutBlockEntry[],
   id: string,
-  direction: "up" | "down",
+  action: Extract<CroDraftAction, { type: "moveBlock" | "placeBlock" }>,
 ): readonly StaticCheckoutBlockEntry[] {
   const entry = blocks.find((b) => b.id === id);
   if (!entry) return blocks;
   const slot = blocks.filter((b) => b.slot === entry.slot);
   const from = slot.indexOf(entry);
-  const to = direction === "up" ? from - 1 : from + 1;
-  if (to < 0 || to >= slot.length) return blocks;
+  const to =
+    action.type === "placeBlock"
+      ? slot.findIndex((b) => b.id === action.target)
+      : action.direction === "up"
+        ? from - 1
+        : from + 1;
+  if (from === to || to < 0 || to >= slot.length) return blocks;
   const reordered = [...slot];
-  [reordered[from], reordered[to]] = [reordered[to]!, reordered[from]!];
+  reordered.splice(from, 1);
+  reordered.splice(to, 0, entry);
   const order = new Map(reordered.map((b, index) => [b.id, index + 1]));
   return blocks.map((b) => (order.has(b.id) ? { ...b, order: order.get(b.id)! } : b));
 }
@@ -164,8 +171,9 @@ function apply(state: CheckoutCroConfig, action: CroDraftAction): CheckoutCroCon
         ...state,
         blocks: state.blocks.map((b) => (b.id === action.id ? { ...b, block: action.block } : b)),
       };
+    case "placeBlock":
     case "moveBlock": {
-      const blocks = moveBlock(state.blocks, action.id, action.direction);
+      const blocks = moveBlock(state.blocks, action.id, action);
       return blocks === state.blocks ? state : { ...state, blocks };
     }
     case "toggleBlock":

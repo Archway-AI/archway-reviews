@@ -44,7 +44,7 @@ function show(...args: Parameters<typeof mount>) {
   return view;
 }
 
-describe("P2-2 Draft with AI follows the tenant gate", () => {
+describe("P2-2 Draft reply follows the tenant gate", () => {
   it.each(tenants)(
     "is disabled and never calls the AI while the tenant is %s",
     async (_name, tenant) => {
@@ -54,7 +54,7 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
         client: { ...sample, draftAiReply },
         tenant,
       });
-      const button = byText<HTMLButtonElement>(container, "button", "Draft with AI");
+      const button = byText<HTMLButtonElement>(container, "button", "Draft reply");
       expect(button.disabled).toBe(true);
       click(button);
       await settle();
@@ -77,7 +77,7 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
       .fn<ReviewsAdminClient["postReply"]>()
       .mockRejectedValue(new Error("lost response"));
     const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
-    const draft = textareaByLabel(container, "Your reply");
+    const draft = textareaByLabel(container, "Reply");
     click(container.querySelector('[aria-label="Email privately to buyer"]')!);
     setValue(
       container.querySelector<HTMLInputElement>('input[type="email"]')!,
@@ -107,8 +107,8 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
       .fn<ReviewsAdminClient["postReply"]>()
       .mockRejectedValue(new Error("offline"));
     const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
-    const draft = textareaByLabel(container, "Your reply");
-    const send = () => click(byText(container, "button", "Send reply"));
+    const draft = textareaByLabel(container, "Reply");
+    const send = () => click(byText(container, "button", "Post reply"));
     setValue(draft, "Thanks.");
     send();
     await settle();
@@ -133,13 +133,13 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
       client: { ...sample, draftAiReply },
       tenant: { state: "verified", store, tenantId: "t1" },
     });
-    click(byText(container, "button", "Draft with AI"));
+    click(byText(container, "button", "Draft reply"));
     await settle();
     expect(draftAiReply).toHaveBeenCalledExactlyOnceWith(item.id, {
       revision: item.revisionN,
       decisionId: item.decision.id,
     });
-    expect(textareaByLabel(container, "Your reply").value).not.toBe("");
+    expect(textareaByLabel(container, "Reply").value).not.toBe("");
   });
 });
 
@@ -160,7 +160,7 @@ async function draftReply(draftBody: string) {
   });
   const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
   const generate = async () => {
-    click(button("Draft with AI"));
+    click(button("Draft reply"));
     await settle();
   };
   await generate();
@@ -172,8 +172,8 @@ async function draftReply(draftBody: string) {
     draftAiReply,
     postReply,
     generate,
-    send: button("Send reply"),
-    field: textareaByLabel(container, "Your reply"),
+    send: button("Post reply"),
+    field: textareaByLabel(container, "Reply"),
     check: () =>
       byText(
         container,
@@ -210,7 +210,7 @@ describe("Checking AI replies against the buyer's review", () => {
       replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.any(String),
     });
-    expect(textareaByLabel(container, "Your reply").value).toBe("");
+    expect(textareaByLabel(container, "Reply").value).toBe("");
     expect(container.textContent).not.toContain("Compare with the review");
   });
 
@@ -345,7 +345,7 @@ describe("Checking AI replies against the buyer's review", () => {
       click(check());
       expect(send.disabled).toBe(true);
       click(byText(container, "button", "Discard AI draft"));
-      setValue(textareaByLabel(container, "Your reply"), "Manual reply.");
+      setValue(textareaByLabel(container, "Reply"), "Manual reply.");
       click(send);
       await settle();
       expect(postReply).toHaveBeenLastCalledWith(item.id, {
@@ -392,8 +392,10 @@ describe("Checking AI replies against the buyer's review", () => {
       expect(runtime.invalidate).toHaveBeenCalledOnce();
       expect(container.textContent).not.toContain("Compare with the review");
       expect(container.textContent).not.toContain("The last attempt may have succeeded");
-      expect(container.querySelector('[role="checkbox"][aria-checked="true"]')).toBeNull();
-      expect(container.querySelector('[role="checkbox"]:enabled')).toBeNull();
+      expect(
+        container.querySelector('[role="checkbox"]:not([aria-label])[aria-checked="true"]'),
+      ).toBeNull();
+      expect(container.querySelector('[role="checkbox"]:not([aria-label]):enabled')).toBeNull();
       expect(send.disabled).toBe(true);
       click(send);
       await settle();
@@ -471,7 +473,7 @@ describe("Checking AI replies against the buyer's review", () => {
       "buyer@example.test",
     );
     listReviewReplies.mockRejectedValueOnce(new Error("Offline"));
-    const body = textareaByLabel(container, "Your reply");
+    const body = textareaByLabel(container, "Reply");
     setValue(body, "Committed before the connection dropped.");
     click(byText(container, "button", "Send reply"));
     await settle();
@@ -538,7 +540,7 @@ describe("Checking AI replies against the buyer's review", () => {
     await settle();
     expect(container.textContent).toContain("The last attempt may have succeeded");
     expect(container.textContent).toContain("Discard this draft to start over.");
-    expect(byText<HTMLButtonElement>(container, "button", "Draft with AI").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(container, "button", "Draft reply").disabled).toBe(true);
     expect(send.disabled).toBe(true);
     expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
   });
@@ -551,13 +553,13 @@ describe("Checking AI replies against the buyer's review", () => {
     const { container, runtime } = show(<ReplyComposer item={item} />, {
       client: { ...sample, draftAiReply },
     });
-    setValue(textareaByLabel(container, "Your reply"), "A manual reply.");
-    click(byText(container, "button", "Draft with AI"));
+    setValue(textareaByLabel(container, "Reply"), "A manual reply.");
+    click(byText(container, "button", "Draft reply"));
     await settle();
     expect(runtime.invalidate).toHaveBeenCalledOnce();
-    expect(textareaByLabel(container, "Your reply").value).toBe("A manual reply.");
+    expect(textareaByLabel(container, "Reply").value).toBe("A manual reply.");
     expect(container.textContent).not.toContain("Discard AI draft");
-    expect(byText<HTMLButtonElement>(container, "button", "Send reply").disabled).toBe(false);
+    expect(byText<HTMLButtonElement>(container, "button", "Post reply").disabled).toBe(false);
   });
 
   it("keeps restored AI text under review until the operator discards the draft", async () => {
@@ -570,7 +572,7 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(check().getAttribute("aria-checked")).toBe("false");
     click(byText(container, "button", "Discard AI draft"));
     expect(postReply).not.toHaveBeenCalled();
-    const manual = textareaByLabel(container, "Your reply");
+    const manual = textareaByLabel(container, "Reply");
     expect(manual.value).toBe("");
     setValue(manual, "Thank you for letting us know.");
     expect(send.disabled).toBe(false);
@@ -582,6 +584,7 @@ describe("Checking AI replies against the buyer's review", () => {
     );
     setValue(field, "We'll refund you if you change your review.");
     const override = container.querySelector('[aria-label="Send anyway"]')!;
+    expect(override.closest("[data-reply-lint]")).toBeNull();
     click(override);
     expect(send.disabled).toBe(true);
     click(check());
@@ -620,9 +623,9 @@ describe("Checking AI replies against the buyer's review", () => {
     const { container, rerender } = show(<ReplyComposer item={item} />, {
       client: { ...sample, draftAiReply: () => gate.promise },
     });
-    const field = textareaByLabel(container, "Your reply");
+    const field = textareaByLabel(container, "Reply");
     setValue(field, "We're checking on your delivery.");
-    click(byText(container, "button", "Draft with AI"));
+    click(byText(container, "button", "Draft reply"));
     rerender(<ReplyComposer item={{ ...item, body: "My delivery just arrived." }} />);
     gate.resolve(await sample.draftAiReply(item.id));
     await settle();
@@ -683,9 +686,9 @@ describe("P2-9 late replies never erase a newer draft", () => {
     const gate = deferred<Awaited<ReturnType<ReviewsAdminClient["postReply"]>>>();
     const postReply = vi.fn(() => gate.promise);
     const { container } = show(<ReplyComposer item={item} />, { client: { ...sample, postReply } });
-    const field = textareaByLabel(container, "Your reply");
+    const field = textareaByLabel(container, "Reply");
     setValue(field, "Thanks for the kind words.");
-    click(byText(container, "button", "Send reply"));
+    click(byText(container, "button", "Post reply"));
     expect(postReply).toHaveBeenCalledOnce();
     expect(field.readOnly).toBe(true);
     setValue(field, "A second thought entirely.");
@@ -698,15 +701,17 @@ describe("P2-9 late replies never erase a newer draft", () => {
   it("clears the box when nothing changed while sending", async () => {
     const item = await publishedItem();
     const gate = deferred<Awaited<ReturnType<ReviewsAdminClient["postReply"]>>>();
-    const { container } = show(<ReplyComposer item={item} />, {
+    const onPosted = vi.fn();
+    const { container } = show(<ReplyComposer item={item} onPosted={onPosted} />, {
       client: { ...sample, postReply: () => gate.promise },
     });
-    const field = textareaByLabel(container, "Your reply");
+    const field = textareaByLabel(container, "Reply");
     setValue(field, "Thanks for the kind words.");
-    click(byText(container, "button", "Send reply"));
+    click(byText(container, "button", "Post reply"));
     gate.resolve({ id: "reply-1", reviewId: item.id, shownOnSite: true, emailed: false });
     await settle();
     expect(field.value).toBe("");
+    expect(onPosted).toHaveBeenCalledOnce();
   });
 
   it("keeps text edited while an AI draft is loading", async () => {
@@ -715,8 +720,8 @@ describe("P2-9 late replies never erase a newer draft", () => {
     const { container } = show(<ReplyComposer item={item} />, {
       client: { ...sample, draftAiReply: () => gate.promise },
     });
-    const field = textareaByLabel(container, "Your reply");
-    click(byText(container, "button", "Draft with AI"));
+    const field = textareaByLabel(container, "Reply");
+    click(byText(container, "button", "Draft reply"));
     expect(field.readOnly).toBe(true);
     setValue(field, "My own wording.");
     gate.resolve({ ...(await sample.draftAiReply(item.id)), draftBody: "Machine wording." });
@@ -731,12 +736,12 @@ describe("P2-9 late replies never erase a newer draft", () => {
     const { container } = show(<ReplyComposer item={item} />, {
       client: { ...sample, draftAiReply: () => gate.promise },
     });
-    const field = textareaByLabel(container, "Your reply");
+    const field = textareaByLabel(container, "Reply");
     setValue(field, "Starting point");
-    click(byText(container, "button", "Draft with AI"));
+    click(byText(container, "button", "Draft reply"));
     gate.resolve({ ...(await sample.draftAiReply(item.id)), draftBody: "Machine wording." });
     await settle();
-    expect(textareaByLabel(container, "Your reply").value).toBe("Machine wording.");
+    expect(textareaByLabel(container, "Reply").value).toBe("Machine wording.");
     expect(container.textContent).toContain("AI draft, review before sending");
   });
 
@@ -781,6 +786,13 @@ describe("P2-9 late replies never erase a newer draft", () => {
   });
 });
 
+it("reports an oldest date only for a complete pending list", async () => {
+  const { oldestPending } = await import("../src/studio/views/OverviewView.tsx");
+  const dates = [NOW, new Date("2026-11-10T00:00:00Z")];
+  expect(oldestPending(dates, 2)).toEqual(dates[1]);
+  expect(oldestPending(dates, 3)).toBeNull();
+  expect(oldestPending([], 0)).toBeNull();
+});
 describe("Team templates", () => {
   const previous = [
     { name: "Refund", channel: "private" as const, body: "Te demandaremos." },
@@ -832,7 +844,7 @@ describe("Team templates", () => {
     });
     expect(insertions()).toHaveLength(3);
     click(button("Use draft"));
-    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias por escribir.");
+    expect(textareaByLabel(container, "Reply").value).toBe("Gracias por escribir.");
     expect(container.textContent).toContain("Private email only.");
     expect(post).not.toHaveBeenCalled();
   });
@@ -865,7 +877,7 @@ describe("Team templates", () => {
     expect(container.textContent).not.toContain("Revise");
     expect(container.textContent).not.toContain("Edit template");
     click(button("Use draft"));
-    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias.");
+    expect(textareaByLabel(container, "Reply").value).toBe("Gracias.");
     expect(write).toHaveBeenCalledTimes(1);
   });
 
@@ -883,7 +895,7 @@ describe("Team templates", () => {
     expect(container.textContent).not.toContain(previous[2]!.body);
     expect(container.textContent).not.toContain("Revise");
     click(byText(container, "button", "Use draft"));
-    expect(textareaByLabel(container, "Your reply").value).toBe("Gracias.");
+    expect(textareaByLabel(container, "Reply").value).toBe("Gracias.");
   });
   it("creates a private draft, requires a new recipient, and only sends on explicit action", async () => {
     const client = createSampleReviewsAdminClient();
@@ -903,7 +915,7 @@ describe("Team templates", () => {
       version: 1,
       templates: [{ name: "Delivery", channel: "private" }],
     });
-    const draft = textareaByLabel(container, "Your reply");
+    const draft = textareaByLabel(container, "Reply");
     setValue(draft, "Unfinished");
     expect(button("Use draft").disabled).toBe(true);
     setValue(draft, "");
@@ -947,7 +959,7 @@ describe("Team templates", () => {
     expect(container.textContent).not.toContain("New template");
     expect(container.textContent).not.toContain("Edit template");
     click(byText(container, "button", "Use draft"));
-    expect(textareaByLabel(container, "Your reply").value).toBe("Thanks for the feedback.");
+    expect(textareaByLabel(container, "Reply").value).toBe("Thanks for the feedback.");
     expect(container.textContent).toContain("Visible publicly on the storefront");
     expect(postReply).not.toHaveBeenCalled();
   });
@@ -958,4 +970,23 @@ describe("Team templates", () => {
     });
     expect(container.textContent).not.toContain("Open reply templates");
   });
+});
+
+it("keeps a failed draft beside the reply without repeating the warning", async () => {
+  const item = await publishedItem();
+  const { container, runtime } = show(<ReplyComposer item={item} />, {
+    client: {
+      ...sample,
+      draftAiReply: async () => {
+        throw new ReviewsAdminApiError(503, "unavailable", "offline");
+      },
+    },
+  });
+  const field = textareaByLabel(container, "Reply");
+  setValue(field, "Thanks for the feedback.");
+  click(byText(container, "button", "Draft reply"));
+  await settle();
+  expect(field.value).toBe("Thanks for the feedback.");
+  expect(container.textContent).toContain("Could not draft a reply.");
+  expect(runtime.notify).not.toHaveBeenCalled();
 });

@@ -143,7 +143,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     clock.advance(7 * DAY);
     await app.requests.processDueJobs("w");
     const mail = capture.payloads.find((p) => p.toEmail === email)!;
-    const token = /\/v1\/collect\/([^"]+)"/.exec(mail.html)![1]!;
+    const token = /\/v1\/collect\/([^"?]+)"/.exec(mail.html)![1]!;
 
     /** The buyer's form: a second send for the same product edits the review. */
     const send = async (body: string, rating = 4, productId = "prod-1") =>

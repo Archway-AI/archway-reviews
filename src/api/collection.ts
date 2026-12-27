@@ -1,3 +1,4 @@
+import { unavailableReviewLink } from "./unavailable-review-link.ts";
 import { createHash } from "node:crypto";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -20,6 +21,7 @@ import {
   contrastText,
   escapeHtml,
   isEmailAccentColor,
+  safeHttpsUrl,
 } from "../domain/email-template.ts";
 import {
   MAX_IMAGE_BYTES,
@@ -133,14 +135,19 @@ const STAR_FILL_RULES = Array.from(
 const FORM_STYLE = `
 *,*::before,*::after{box-sizing:border-box}
 [hidden]{display:none!important}
-:root{--ink:#1C1917;--body:#44403C;--muted:#69635F;--line:#E7E5E4;--canvas:#F8F7F5;--surface:#FFFFFF;--subtle:#FAFAF9;--edge:#88827E;--selection:var(--selection-light);--star:#B45309;--danger:#B91C1C;--ok:#15803D;color-scheme:light}
+:root{--ink:#1C1917;--body:#44403C;--muted:#69635F;--line:#E7E5E4;--canvas:#F5F5F4;--surface:#FFFFFF;--subtle:#FAFAF9;--edge:#88827E;--selection:var(--selection-light);--star:var(--ink);--danger:#B91C1C;--ok:#15803D;color-scheme:light}
 @media (prefers-color-scheme:dark){
-  :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:#FBBF24;--danger:#FCA5A5;--ok:#86EFAC}
+  :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:var(--ink);--danger:#FCA5A5;--ok:#86EFAC}
 }
 body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
 .wrap{max-width:560px;margin:0 auto;padding:16px 16px 48px}
-.brand{display:flex;align-items:center;min-height:48px;padding:4px 0 16px}
-.brand img{display:block;height:40px;width:auto;max-width:200px;object-fit:contain}
+.brand{display:flex;align-items:center;gap:20px;min-height:64px;padding:12px 6%;border-bottom:1px solid var(--line);background:var(--surface)}
+.brand>:first-child{margin-inline-end:auto;overflow-wrap:anywhere;min-width:0}
+.brand a,.brand button{color:var(--body);font:inherit;text-decoration:none;border:0;background:none;cursor:pointer;padding:4px 0}
+.brand a:hover,.brand button:hover{text-decoration:underline}
+#review-help{inset:70px 5% auto auto;margin:0;width:min(340px,90%);padding:16px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:14px}
+#review-help p{margin:4px 0}
+.brand img{display:block;height:40px;width:auto;max-width:min(200px,45vw);object-fit:contain}
 .brand span{font-size:18px;font-weight:600}
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
 h1,h2{font-size:24px;font-weight:600;letter-spacing:-.025em;line-height:1.25;margin:0 0 4px}
@@ -212,12 +219,15 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 [data-tone="ok"]{color:var(--ok)}
 .done-view{text-align:center}
 .done-view:focus{outline:none}
-.tick{width:56px;height:56px;margin:4px auto 12px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:28px;line-height:56px}
+#all-done::before{content:"";display:inline-block;width:8px;height:8px;margin-inline-end:8px;border-radius:50%;background:var(--ok)}
+#uploads .failed{padding:12px;border:1px solid var(--line);background:var(--subtle);border-radius:8px}
+.failed [data-tone=error]{color:var(--body);order:-1}
+.failed [data-tone=error]::before{content:"⚠";color:var(--danger);margin-inline-end:8px;font-weight:700}
 .uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
-.uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+.uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:13px;line-height:18px;overflow-wrap:anywhere}
 .uploads progress{width:100%;height:8px;accent-color:var(--selection)}
 .note{margin:12px 0 0;color:var(--body);font-size:14px}
-.done-view .submit{margin-top:20px}
+.done-view .submit{margin:20px auto 0;width:auto;max-width:100%}
 @media (min-width:600px){.wrap{padding-top:32px}.panel{padding:28px}}
 @media (prefers-reduced-motion:reduce){.star-row label{transition:none}}
 `;
@@ -628,7 +638,16 @@ const FORM_SCRIPT = `(function () {
             var problem = UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other;
             if (later && (code === 410 || code === 401)) problem = SUBMIT_ERRORS[code];
             if (later && code === 404) problem = UPLOAD_ERRORS[409];
-            state.textContent = later ? problem : problem + " " + msg.stillSent;
+            if (later) {
+              state.textContent = problem;
+            } else {
+              li.className = "failed";
+              bar.hidden = true;
+              var lead = document.createElement("strong");
+              lead.textContent = UPLOAD_ERRORS.other;
+              state.replaceChildren(lead, " " + msg.stillSent);
+              if (problem !== UPLOAD_ERRORS.other) name.append(": " + problem);
+            }
             state.dataset.tone = "error";
           }
         });
@@ -977,6 +996,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   const accept = [...IMAGE_TYPES, ...(view.allowVideo ? VIDEO_TYPES : [])].join(",");
   const preview = endpoints === null;
 
+  const shopUrl = safeHttpsUrl(view.shopUrl);
   const brand = view.logoUrl
     ? `<img src="${escapeHtml(view.logoUrl)}" alt="${escapeHtml(storeName ?? s.logoAlt)}" height="40">`
     : `<span>${escapeHtml(storeName ?? s.brandFallback)}</span>`;
@@ -1047,8 +1067,17 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
 <style>${style}</style>
 </head>
 <body>
+<header class="brand">
+${brand}
+${shopUrl ? `<a href="${escapeHtml(shopUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.shop)}</a>` : ""}
+<button type="button" popovertarget="review-help">${escapeHtml(s.help)}</button>
+</header>
+<div id="review-help" popover>
+<strong>${escapeHtml(s.heading)}</strong>
+<p>${escapeHtml(s.lede)}</p>
+<p>${escapeHtml(mediaHint)}</p>
+</div>
 <main class="wrap">
-<header class="brand">${brand}</header>
 ${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
@@ -1108,12 +1137,11 @@ ${rewardBanner}
 </form>
 </section>
 <section id="done-view" class="panel done-view" tabindex="-1" aria-labelledby="done-title" hidden>
-<div class="tick" aria-hidden="true">&#10003;</div>
 <h2 id="done-title">${escapeHtml(s.doneTitle)}</h2>
 <p class="lede">${withSlot(s.doneBody, "product", `<strong id="done-product"></strong>`)}</p>
 <p class="note" id="recovery-note" hidden>${escapeHtml(s.client.recovered)}</p>
-<ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 ${rewardNotes}
+<ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 <button class="submit" type="button" id="next-btn" hidden>${withSlot(s.nextItem, "title", `<span id="next-title"></span>`)}</button>
 <p class="note" id="all-done" hidden>${escapeHtml(s.allDone)}</p>
 </section>
@@ -1137,7 +1165,7 @@ ${rewardNotes}
   return { html, csp };
 }
 
-const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#F5F5F4;color:#1C1917;font:16px/1.5 ${PAGE_FONT}}main{max-width:440px;margin:0 auto;padding:48px 16px}.panel{padding:24px;border:1px solid #E7E5E4;border-radius:16px;background:#FFFFFF}h1{margin:0 0 8px;font-size:22px;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{width:100%;padding:14px 20px;border:0;border-radius:12px;background:#1C1917;color:#FFFFFF;font:inherit;font-weight:700;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
+const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:15px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:22px;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{padding:10px 18px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-weight:700;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
 
 const UNSUBSCRIBE_CSP = [
   "default-src 'none'",
@@ -1767,7 +1795,7 @@ export function createCollectionHandler(
 
       return respond(404, { error: "not_found" });
     } catch (error) {
-      return mapError(error);
+      return unavailableReviewLink(request, error, "collect") ?? mapError(error);
     }
   };
 }

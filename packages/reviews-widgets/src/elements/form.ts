@@ -6,10 +6,18 @@ import { h } from "./dom.ts";
 export const FORM_CSS = `
 .ar-form{display:grid;gap:.9rem}
 .ar-f{display:grid;gap:.3rem;margin:0;padding:0;border:0;min-width:0}
-.ar-f label,.ar-f legend{font-weight:600;padding:0}
+.ar-f label,.ar-f legend{font-size:13px;line-height:18px;font-weight:500;padding:0}
+.ar-f:has(.ar-pick) legend,.ar-f:has(input[type=file]) label{font-size:14px;line-height:20px}
+.ar-hint{font-size:13px;line-height:18px;color:var(--_dim)}
+.ar-hint:empty{position:absolute}
+.ar-f output{font-size:13px;line-height:18px}
+.ar-f output:empty{display:none}
 textarea.ar-in{min-height:6rem;resize:vertical}
 [aria-invalid=true].ar-in{border:2px solid var(--ar-error,var(--_accent))}
 .ar-err{margin:0;font-size:.85rem;font-weight:600;color:var(--ar-error,var(--_text))}
+.ar-ask{display:grid;gap:.9rem}
+.ar-ask .ar-btn:not(.ar-btn-primary){color:var(--_muted)}
+.ar-ask .ar-act{justify-content:start}
 .ar-act{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:flex-end}
 `;
 

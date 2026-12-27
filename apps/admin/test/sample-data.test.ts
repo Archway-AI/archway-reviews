@@ -74,6 +74,14 @@ describe("sample data: rating-blind queue", () => {
     expect(keysAtAnyDepth(await client.getModerationAlerts()).has("rating")).toBe(false);
   });
 
+  it("keeps sample queue fields aligned with the live responses", async () => {
+    const client = fresh();
+    const waiting = keysAtAnyDepth(await client.getModerationQueue());
+    expect(waiting.has("productName")).toBe(false);
+    expect(waiting.has("verifiedBuyer")).toBe(false);
+    expect(keysAtAnyDepth(await client.listQaQueue()).has("productName")).toBe(false);
+  });
+
   it("seeds clean and flagged items, media, and an edit of a published review", async () => {
     const queue = await fresh().getModerationQueue();
     const screenings = new Set(queue.map((item) => item.review.pending.screening));
@@ -542,6 +550,10 @@ describe("sample data: questions, incentives, webhooks, billing", () => {
 
   it("starts a subscription at the store's admin charge page without changing the active plan", async () => {
     const client = fresh();
+    const current = await client.getBillingSubscription();
+    expect(current.subscription.monthlyOrderLimit).toBe(15_000);
+    expect(current.entitlements.monthlyOrderLimit).toBe(15_000);
+    expect(current.entitlements.capabilities.syndicationChannels).toContain("tiktok_shop");
     const result = await client.createBillingSubscription({
       planTier: "scale",
       billingInterval: "annual",
@@ -551,6 +563,7 @@ describe("sample data: questions, incentives, webhooks, billing", () => {
       result.confirmationUrl.startsWith("https://fieldworkgoods.myshopify.com/admin/charges/"),
     ).toBe(true);
     expect(result.subscription.status).toBe("pending");
+    expect(result.subscription.monthlyOrderLimit).toBeNull();
     expect((await client.getBillingSubscription()).subscription.planTier).toBe("growth");
   });
 

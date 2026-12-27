@@ -495,7 +495,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(html.indexOf(DISCLOSURE)).toBeGreaterThan(0);
     expect(html.indexOf(DISCLOSURE)).toBeLessThan(html.indexOf('id="submit-btn"'));
     expect(html).toContain(
-      "Your thank-you reward is sent after your review passes our standard checks",
+      "If it qualifies for a reward, watch for an email after our standard checks",
     );
     // Starter has no video reviews: the picker takes photos only.
     const accept = /id="media-input" accept="([^"]*)"/.exec(html)![1]!;
@@ -532,6 +532,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
   it("escapes hostile view and query values and refuses an unsafe accent", async () => {
     const view: CollectionFormView = {
       orderId: "o-1",
+      shopUrl: "https://shop.example.com/",
       storeName: `</title><script>alert(1)</script>`,
       accentColor: "red;}body{display:none" as CollectionFormView["accentColor"],
       logoUrl: null,
@@ -579,6 +580,18 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       htmlGet(`${APP}/v1/collect/tok?productId=${encodeURIComponent(`p"1`)}&rating=-3`),
     );
     const html = await res.text();
+    expect(html).toContain(
+      'href="https://shop.example.com/" target="_blank" rel="noopener noreferrer">Shop</a>',
+    );
+    expect(html).toContain('popovertarget="review-help">Help</button>');
+    const unsafe = await createCollectionHandler({
+      collection: {
+        ...collection,
+        loadFormByToken: async () => ({ ...view, shopUrl: "javascript:alert(1)" }),
+      },
+      requests: { handleOneClickUnsubscribe: async () => ({ ok: false, error: "x" }) },
+    })(htmlGet(`${APP}/v1/collect/tok`));
+    expect(await unsafe.text()).not.toContain(">Shop</a>");
     expectHashOnlyCsp(html, res.headers.get("content-security-policy")!);
     expect(html.match(/<script>/g)).toHaveLength(1);
     expect(html).not.toContain("<script>alert");
@@ -858,7 +871,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
     expectHashOnlyCsp(html, res.headers.get("content-security-policy")!);
-    expect(html).toContain("Preview: submissions are turned off");
+    expect(html).toContain("Preview only. This test link cannot send a review.");
     expect(html).toContain("<span>Your store</span>");
     expect(html).toMatch(/<button class="submit" type="submit" id="submit-btn" disabled>/);
     expect(html).toContain('data-submit-url=""');

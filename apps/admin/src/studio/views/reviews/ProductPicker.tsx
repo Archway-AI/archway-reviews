@@ -22,6 +22,7 @@ const SEARCH_DELAY_MS = 200;
 const RESULT_LIMIT = 20;
 
 export function ProductPicker(props: {
+  readonly placeholder?: string;
   readonly id: string;
   readonly value: ProductChoice | null;
   /** Offered instead of a search when the API has none. */
@@ -31,7 +32,9 @@ export function ProductPicker(props: {
   const [open, setOpen] = useState(false);
   const [searchMissing, setSearchMissing] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const label = props.value ? productLabel(props.value.id, props.value.name) : "All products";
+  const label = props.value
+    ? productLabel(props.value.id, props.value.name)
+    : (props.placeholder ?? "All products");
   return (
     <div className="flex min-w-0 items-start gap-2">
       <Popover open={open} onOpenChange={setOpen}>

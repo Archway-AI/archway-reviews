@@ -13,60 +13,16 @@
 }
 
 [data-ds-surface="app"] {
-  color-scheme: light;
   --font-sans: "Instrument Sans Variable", "Instrument Sans", sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", monospace;
   --ds-font-sans: var(--font-sans);
   --ds-font-display: var(--font-sans);
   --ds-font-mono: var(--font-mono);
-  --ds-ground: #f8f7f5;
-  --ds-background: #f8f7f5;
-  --ds-rail: #f3f2ef;
-  --ds-surface: #f3f2ef;
-  --ds-card: #ffffff;
-  --ds-subtle: #f0f0ed;
-  --ds-hover: #eae8e3;
-  --ds-foreground: #1c1917;
-  --ds-muted: #57534e;
-  --ds-dim: #78716c;
-  --ds-accent: #0f766e;
-  --ds-accent-soft: #eef9f7;
-  --ds-success: #156032;
-  --ds-success-soft: #ecf6ef;
-  --ds-warning: #8a4b08;
-  --ds-warning-soft: #fdf4e5;
-  --ds-danger: #b42318;
-  --ds-danger-soft: #fdf0ef;
-}
-
-[data-ds-surface="app"][data-ds-mode="dark"] {
-  color-scheme: dark;
-  --ds-ground: #09090b;
-  --ds-background: #09090b;
-  --ds-rail: #111114;
-  --ds-surface: #111114;
-  --ds-card: #16161a;
-  --ds-subtle: #1c1c21;
-  --ds-hover: #24242b;
-  --ds-foreground: #fafaf9;
-  --ds-muted: #d4d4d8;
-  --ds-dim: #a1a1aa;
-  --ds-accent: #5eead4;
-  --ds-brand: #5eead4;
-  --ds-on-brand: #09090b;
-  --ds-accent-soft: rgb(94 234 212 / 14%);
-  --ds-success: #86efac;
-  --ds-success-soft: rgb(134 239 172 / 14%);
-  --ds-warning: #fcd34d;
-  --ds-warning-soft: rgb(252 211 77 / 14%);
-  --ds-danger: #fda4af;
-  --ds-danger-soft: rgb(253 164 175 / 14%);
 }
 
 html,
 body {
   max-width: 100%;
-  overflow-x: hidden;
   background: var(--ds-ground);
   color: var(--ds-foreground);
   font-family: var(--font-sans);
@@ -90,21 +46,6 @@ select.studio-field {
   line-height: 1.25rem;
 }
 
-select.studio-field {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 2.25rem;
-  background-repeat: no-repeat;
-  background-position: right 0.75rem center;
-  background-size: 1rem 1rem;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2357534e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  cursor: pointer;
-}
-
-[data-ds-surface="app"][data-ds-mode="dark"] select.studio-field {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-}
-
 input.studio-field[type="number"] {
   appearance: textfield;
   -moz-appearance: textfield;
@@ -124,9 +65,17 @@ textarea.studio-field {
   resize: vertical;
 }
 
-[data-ds-surface="app"] input[type="checkbox"],
-[data-ds-surface="app"] input[type="radio"] {
-  accent-color: var(--ds-accent);
+.question-scale .aui-radio-group {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.question-scale .aui-radio-group label {
+  margin: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .archway-shell {
@@ -165,4 +114,93 @@ textarea.studio-field {
 /* Shopify Admin draws this menu. The page never does. */
 ui-nav-menu {
   display: none;
+}
+
+/* The six review columns still fit alongside One review on a desktop. */
+@media (min-width: 85rem) {
+  [data-review-list] [data-slot="data-table"][data-wide] {
+    --aui-table-wide: 0;
+  }
+}
+
+/* The five counts fit beside the name even with the campaign panel open. */
+@media (min-width: 75rem) {
+  .campaign-list [data-wide] {
+    --aui-table-wide: 0;
+  }
+}
+
+.metric-rows [data-kpi] {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.125rem 1rem;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  background: transparent;
+  padding: 0.65rem 0;
+}
+.metric-rows [data-kpi] > span:nth-child(2) {
+  grid-area: 1 / 2 / 3;
+}
+.metric-rows [data-kpi] > span:nth-child(2) > span {
+  font-size: 0.875rem;
+}
+
+@media (min-width: 64rem) {
+  body:has(.archway-shell[data-embedded="true"]) .aui-side-panel[aria-modal="true"] {
+    left: auto;
+    width: min(100%, 24rem);
+    box-shadow: 0 0 0 100vmax rgb(0 0 0 / 20%);
+    .aui-side-panel__heading button {
+      order: 0;
+      span:first-of-type {
+        display: none;
+      }
+      > svg,
+      span:last-child {
+        display: block;
+      }
+    }
+  }
+}
+
+.aui-side-panel:has([data-view-toggle]) .aui-side-panel__footer > button:only-child {
+  background: var(--ds-foreground);
+  color: var(--ds-card);
+}
+
+details.summary-card {
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md, 8px);
+  padding: 0.375rem 1rem;
+  background: var(--ds-card);
+}
+details.summary-card > summary {
+  justify-content: space-between;
+  color: var(--ds-foreground);
+  font-weight: 500;
+}
+details.summary-card > summary > svg {
+  order: 1;
+}
+
+@media (max-width: 48rem), (pointer: coarse) {
+  .aui-table tr:has([data-decided-row]) [data-phone="secondary"] {
+    grid-row: 1;
+    font-weight: 500;
+    color: var(--ds-foreground);
+  }
+  .aui-table tr:has([data-decided-row]) [data-phone="primary"] {
+    grid-row: 2;
+    color: var(--ds-muted);
+    font-weight: 400;
+  }
+}
+
+table:not(.aui-table) thead th {
+  height: 2.25rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 400;
+  color: var(--ds-dim);
 }

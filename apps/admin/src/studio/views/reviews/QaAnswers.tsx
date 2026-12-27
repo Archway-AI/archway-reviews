@@ -14,11 +14,11 @@ const AUTHOR_LABELS: Readonly<Record<AdminQaListedAnswer["authorKind"], string>>
 const ANSWER_STATES: Readonly<
   Record<
     AdminQaListedAnswer["state"],
-    { readonly label: string; readonly tone: "ok" | "neutral" | "warn" }
+    { readonly label: string; readonly tone: "ok" | "idle" | "warn" }
   >
 > = {
   published: { label: "Published", tone: "ok" },
-  hidden: { label: "Hidden", tone: "neutral" },
+  hidden: { label: "Hidden", tone: "idle" },
   erased: { label: "Erased", tone: "warn" },
 };
 

@@ -31,12 +31,13 @@ export type Resource<T> =
 
 export interface Notice {
   readonly id: number;
-  readonly tone: "ok" | "warn" | "err";
+  readonly tone: "ok" | "warn" | "err" | "ink";
   readonly title: string;
   readonly description?: string;
 }
 
 export interface NavigateOptions {
+  readonly target?: StudioLocation["target"];
   readonly tab?: string | null;
   readonly focus?: boolean;
 }
@@ -221,6 +222,8 @@ export function useMetaWrites(): MetaWriteTracker {
  * keyed per consumer, so one consumer's successful refresh never hides another consumer's stale data.
  */
 interface RefreshState {
+  readonly slow: ReadonlySet<() => void>;
+  setSlow(reload: () => void, pending: boolean): void;
   /** The first refresh error among stale resources, or null when every resource is fresh. */
   readonly refreshError: unknown;
   readonly stale: boolean;
@@ -261,7 +264,20 @@ export function useRefreshState(): Pick<RefreshState, "refreshError" | "stale"> 
 /** Warns that what is on screen may be out of date, with a way to try loading it again. */
 export function RefreshBanner() {
   const { stale, retry } = useRefreshState();
-  return stale ? <RefreshNotice onRetry={retry} /> : null;
+  const slow = useContext(RefreshContext)?.slow;
+  return (
+    <>
+      {stale ? <RefreshNotice onRetry={retry} /> : null}
+      {slow?.size ? (
+        <div role="status" className="mb-4 flex flex-wrap items-center gap-3 text-sm">
+          Loading is taking longer than usual.
+          <Button size="sm" variant="secondary" onClick={() => slow.forEach((reload) => reload())}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 export function RefreshNotice(props: { readonly onRetry: () => void }) {
@@ -370,13 +386,25 @@ export function StudioProvider(props: {
     (key: string, error: unknown) => setFailures((prev) => recordRefresh(prev, key, error)),
     [],
   );
+  const [slow, setPendingReads] = useState<ReadonlySet<() => void>>(new Set());
+  const setSlow = useCallback((reload: () => void, pending: boolean) => {
+    setPendingReads((prev) => {
+      if (prev.has(reload) === pending) return prev;
+      const next = new Set(prev);
+      if (pending) next.add(reload);
+      else next.delete(reload);
+      return next;
+    });
+  }, []);
   const refresh = useMemo<RefreshState>(
     () => ({
+      slow,
+      setSlow,
       refreshError: failures.size > 0 ? [...failures.values()][0] : null,
       stale: failures.size > 0,
       report,
     }),
-    [failures, report],
+    [failures, report, slow, setSlow],
   );
   return (
     <RuntimeContext value={props.runtime}>
@@ -486,6 +514,16 @@ export function useResource<T>(
   const resource =
     state.key === key ? state.resource : (cached ?? ({ status: "loading" } as const));
   const reload = useCallback(() => setLocal((n) => n + 1), []);
+  const setSlow = useContext(RefreshContext)?.setSlow;
+  useEffect(() => {
+    if (!refreshing || !setSlow) return;
+    // Offer another read without cancelling the one in progress.
+    const timer = setTimeout(() => setSlow(reload, true), 5000);
+    return () => {
+      clearTimeout(timer);
+      setSlow(reload, false);
+    };
+  }, [refreshing, setSlow, reload, key, local, revision]);
   const currentFetchId = useCallback(() => fetchSeqRef.current, []);
   const refreshError = failed?.key === key ? failed.error : null;
   const fetchId = fetchGen.key === key ? fetchGen.started : fetchSeqRef.current;
@@ -503,6 +541,7 @@ export function useResource<T>(
 }
 
 interface ActionOptions<R> {
+  readonly errorShownInline?: (error: unknown) => boolean;
   readonly success?: string | ((result: R) => string);
   readonly invalidate?: boolean;
   readonly onSuccess?: (result: R) => void;
@@ -544,6 +583,7 @@ function useActionRunner<A extends readonly unknown[], R>(
         return result;
       } catch (caught) {
         setError(caught);
+        if (optionsRef.current.errorShownInline?.(caught)) return undefined;
         const { title, description } = describeError(caught);
         notify({ tone: "err", title, description });
         return undefined;
@@ -677,6 +717,14 @@ export function describeError(error: unknown): ErrorCopy {
       return {
         title: "This changed since you opened it",
         description: "Refresh to see the latest version, then try again.",
+      };
+    if (
+      error.code === "invalid_content" &&
+      (error.detail as { reason?: unknown } | null)?.reason === "insufficient_reviews"
+    )
+      return {
+        title: "Too few published reviews to summarize",
+        description: "Try again after at least three reviews are published.",
       };
     if (error.status === 422 || error.code === "invalid_command")
       return {

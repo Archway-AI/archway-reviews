@@ -37,7 +37,8 @@ export interface EmailTemplateConfig {
   readonly showQuickStarLinks: boolean;
 }
 
-const DEFAULT_REMINDER_SUBJECT = "Quick reminder: share your review with {{storeName}}";
+const LEGACY_REMINDER_SUBJECT = "Quick reminder: share your review with {{storeName}}";
+const DEFAULT_REMINDER_SUBJECT = EMAIL_STRINGS[DEFAULT_LOCALE].reminderSubject;
 
 export const DEFAULT_EMAIL_TEMPLATE: EmailTemplateConfig = {
   subjectTemplate: "How was your order from {{storeName}}?",
@@ -223,6 +224,8 @@ export function resolveEmailTemplate(raw: unknown): EmailTemplateConfig {
   if (!isRecord(raw)) return DEFAULT_EMAIL_TEMPLATE;
   const text = (field: EmailTextField): string => {
     const value = raw[field];
+    if (field === "reminderSubjectTemplate" && value === LEGACY_REMINDER_SUBJECT)
+      return DEFAULT_REMINDER_SUBJECT;
     return typeof value === "string" && emailCopyProblem(field, value) === null
       ? value.trim()
       : DEFAULT_EMAIL_TEMPLATE[field];
@@ -373,12 +376,12 @@ function headerRow(t: EmailTemplateConfig, storeName: string): string {
   const inner = t.logoUrl
     ? `<img src="${escapeHtml(t.logoUrl)}" alt="${escapeHtml(storeName)}" height="40" style="display:block;height:40px;max-width:200px;border:0;outline:none;">`
     : `<span style="font-family:${FONT};font-size:18px;line-height:24px;font-weight:600;color:${INK};">${escapeHtml(storeName)}</span>`;
-  return `<tr><td style="padding:28px 32px 0;">${inner}</td></tr>`;
+  return `<tr><td align="center" style="padding:28px 32px 0;">${inner}</td></tr>`;
 }
 
 function ctaRow(t: EmailTemplateConfig, href: string): string {
   const color = contrastText(t.accentColor);
-  return `<tr><td style="padding:8px 32px 28px;">
+  return `<tr><td align="center" style="padding:8px 32px 28px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${t.accentColor}" style="border-radius:8px;background:${t.accentColor};">
 <a href="${escapeHtml(href)}" style="display:inline-block;padding:14px 28px;font-family:${FONT};font-size:16px;line-height:20px;font-weight:600;color:${color};text-decoration:none;border-radius:8px;">${escapeHtml(t.ctaLabel)}</a>
 </td></tr></table>
@@ -406,9 +409,9 @@ function starsHtml(
   const gap = dir === "rtl" ? "0 0 0 4px" : "0 4px 0 0";
   const stars = QUICK_RATINGS.map((rating) => {
     const label = escapeHtml(formatMessage(s.starTitle, { rating }));
-    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9733;</a>`;
+    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9734;</a>`;
   }).join("");
-  return `<div style="margin:6px 0 0;">${stars}</div><p style="margin:2px 0 0;font-size:12px;line-height:16px;color:${MUTED};">${escapeHtml(s.tapStar)}</p>`;
+  return `<div style="margin:6px 0 0;">${stars}</div>`;
 }
 
 function itemRow(
@@ -507,10 +510,10 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
 <tr><td align="center" style="padding:24px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;background:#FFFFFF;border:1px solid ${LINE};border-radius:12px;border-collapse:separate;">
 ${headerRow(t, storeName)}
-<tr><td style="padding:20px 32px 8px;font-family:${FONT};"><h1 style="margin:0;font-size:24px;line-height:32px;font-weight:700;color:${INK};">${escapeHtml(heading)}</h1></td></tr>
-<tr><td style="padding:0 32px 8px;font-family:${FONT};font-size:16px;line-height:24px;color:${BODY_INK};">${paragraphsHtml(intro)}</td></tr>
-${ctaRow(filled, collectHref)}
+<tr><td align="center" style="padding:20px 32px 8px;font-family:${FONT};"><h1 style="margin:0;font-size:24px;line-height:32px;font-weight:700;color:${INK};">${escapeHtml(heading)}</h1></td></tr>
+<tr><td align="center" style="padding:0 32px 8px;font-family:${FONT};font-size:16px;line-height:24px;color:${BODY_INK};">${paragraphsHtml(intro)}</td></tr>
 ${input.items.map((item) => itemRow(t, s, dir, input.collectUrl, item)).join("\n")}
+${ctaRow(filled, collectHref)}
 ${disclosure ? disclosureRow(s.rewardTitle, disclosure) : ""}
 <tr><td style="padding:16px 0 0;"></td></tr>
 ${footerRow(s, storeName, unsubscribeHref, postal)}
@@ -525,11 +528,12 @@ ${footerRow(s, storeName, unsubscribeHref, postal)}
     "",
     intro.trim(),
     "",
-    `${cta.trim()}: ${collectHref}`,
     ...input.items.flatMap((item) => [
       "",
       `${oneLine(item.title)}: ${safeHref(itemReviewUrl(input.collectUrl, item.productId))}`,
     ]),
+    "",
+    `${cta.trim()}: ${collectHref}`,
     ...(disclosure ? ["", `${s.rewardTitle}: ${disclosure}`] : []),
     "",
     "--",

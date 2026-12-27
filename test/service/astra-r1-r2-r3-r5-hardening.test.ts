@@ -146,6 +146,7 @@ async function enableSamplingMailPolicy(w: World, tenantId: string): Promise<voi
 }
 
 describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
+  let nextShopId = 400_000;
   const adminUrl = inject("pgAdminUrl");
   let w: World;
   let appPool: pg.Pool;
@@ -299,7 +300,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("deletes sampling recipients, email-only reviews/Q&A, and writes erasure-locked suppression via Shopify Shell Bridge after ciphertext expiration", async () => {
       const shopDomain = `r1-shell-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(100_000 + Math.floor(Math.random() * 800_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
 
@@ -487,7 +488,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("recovers persisted emails and HMACs after a crash following request scrubbing and completes deletion on retry", async () => {
       const shopDomain = `r1-crash-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(200_000 + Math.floor(Math.random() * 700_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
 
@@ -736,7 +737,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL-P1-01: late-arriving order B between beginCustomerRedactionJob and handleCustomerRedact is captured before scrub under reviews_app and delivers 0 sampling invites", async () => {
       const shopDomain = `final-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(300_000 + Math.floor(Math.random() * 600_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -890,7 +891,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL-P1-01: crash right after handleCustomerRedact scrubs late order B still preserves email B in customer_redaction_job so retry deletes sampling B", async () => {
       const shopDomain = `final-p1-01-crash-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -1112,7 +1113,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("SIGNOFF-P1-01: background worker runTick right after eraseReviewsForCustomer cannot scrub late review C before recovery or let C receive a sampling invite (reviews_app)", async () => {
       const shopDomain = `signoff-p1-01-worker-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -1306,7 +1307,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("SIGNOFF-P1-01 (order-only/collection-link variant): background worker after eraseReviewsForOrders cannot destroy C's email linkage before sampling erasure", async () => {
       const shopDomain = `signoff-p1-01-link-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -1455,7 +1456,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("SIGNOFF-P1-02: overlapping job completion before late-order B scrub aborts scrub, opens a fresh durable job, and survives crash+retry with zero surviving B sampling or review PII (reviews_app)", async () => {
       const shopDomain = `signoff-p1-02-overlap-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -1725,7 +1726,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL2-P1-01: atomic in-tx job reopen leaves zero rollback window for a racing signed orders/paid update replacing order B's address with A (reviews_app)", async () => {
       const shopDomain = `final2-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -1974,7 +1975,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL2-P1-02: an interrupted customer A redaction job NEVER blocks unrelated customer B's review from finalizing on the first worker tick (reviews_app)", async () => {
       const shopDomain = `final2-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
 
@@ -2187,7 +2188,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("post-handleCustomerRedact job reopen re-runs handleCustomerRedact before completing so late order B is captured and scrubbed before a subsequent orders/paid overwrite (reviews_app)", async () => {
       const shopDomain = `post-handle-reopen-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -2414,7 +2415,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         const domainTag =
           overwriteTiming === "after_reopen_before_second_scrub" ? "after-reopen" : "before-reopen";
         const shopDomain = `final3-p1-${domainTag}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -2683,7 +2684,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL3-P1 (single-invocation pre-scrub overwrite): signed orders/paid replacing late order B email with A while job1 is open (before any erasure_locked row exists) still merges B into job1 and erases B's review & sampling (reviews_app)", async () => {
       const shopDomain = `final3-p1-prescrub-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -2878,7 +2879,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       "FINAL4-P1-01 (%s order): preserving B's email on orders/paid for erasure-locked A never transfers A's marketing consent to nonconsenting B and fails closed for delivery (reviews_app)",
       async (orderKind) => {
         const shopDomain = `final4-p1-01-${orderKind}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -3050,7 +3051,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL4-P1-02: beginCustomerRedactionJob atomically revokes, captures, and opens the job in one transaction with zero pre-job gap against orders/create B + orders/paid B->A (reviews_app)", async () => {
       const shopDomain = `final4-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -3276,7 +3277,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL4-LOCK-ORDER: live 2-session PG18 concurrency on late guest order has zero 40P01 deadlocks and completely scrubs order B, review B, and sampling B (reviews_app)", async () => {
       const shopDomain = `final4-lock-guest-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -3632,7 +3633,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL5-P1: late guest orders/create with already-known orderId and email right before job completion bumps revision and gets completely scrubbed (reviews_app)", async () => {
       const shopDomain = `final5-late-guest-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -3799,7 +3800,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL5-P1 (unlisted guest by email_hmac): late guest orders/create NOT listed in ordersToRedact still matches open job by email_hmacs and gets completely scrubbed (reviews_app)", async () => {
       const shopDomain = `final5-late-unlisted-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -3949,7 +3950,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       "FINAL7-P1-01 (%s): live 2-session PG18 redaction blocks on EXCLUSIVE tenant gate while guest orders/create is uncommitted, then sees and scrubs it (reviews_app)",
       async (listing) => {
         const shopDomain = `final7-p1-01-${listing}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -4177,7 +4178,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL7-P1-02: listed guest order carrying a brand-new emailC concurrent with completeCustomerRedactionJob durably merges emailC and erases order, review, sampling, and suppression (reviews_app)", async () => {
       const shopDomain = `final7-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -4474,7 +4475,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL7-P1-03: 10 live 2-session PG18 rounds of shared-email customers C & D redacting concurrently with orders/paid produce zero 40P01 deadlocks and complete erasure (reviews_app)", async () => {
       const shopDomain = `final7-p1-03-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -4670,7 +4671,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL8-P1-01: sampling review submitted after Pass 1 review erasure and before sampling cleanup bumps open job revision and is erased & scrubbed before completion (reviews_app)", async () => {
       const shopDomain = `final8-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -4865,7 +4866,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       "FINAL8-P1-02 (%s): live 2-session PG18 Level 1.5 per-order lock serializes absent-row guest orders/create (B) vs orders/paid (A) with zero stale overwrite and strict redaction-scope isolation (reviews_app)",
       async (ordering) => {
         const shopDomain = `final8-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -5235,7 +5236,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL9-P1-01: mixed batch enrollRecipients (redacted A + unrelated B) bumps A's job and erases A without leaking B's hash or erasing B's review, recipient, or suppression (reviews_app)", async () => {
       const shopDomain = `final9-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -5419,7 +5420,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL9-P1-02: late rotated-key enrollRecipients (k2) after clearExpiredRecipientEmails matches older-key (k1) open redaction job and is erased before completion (reviews_app)", async () => {
       const shopDomain = `final9-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -5586,7 +5587,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL10-P1-01: late unlisted rotated-key guest orders/create (k2) matches older-key (k1) open redaction job, bumps revision, scrubs guest order, and creates k2 erasure_locked suppression (reviews_app)", async () => {
       const shopDomain = `final10-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -5777,7 +5778,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL10-P1-01 (pre-existing): unlisted rotated-key guest order (k2) created before k1 expired-ciphertext omitted-email redaction is reconciled, scrubbed, and suppressed (reviews_app)", async () => {
       const shopDomain = `final10-p1-01-pre-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -5918,7 +5919,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL10-P1-02: existing rotated-key shipped sampling recipient (k2) and k2 email-only review are reconciled and erased during k1 expired-ciphertext omitted-email redaction with k2 suppression and 0 invites (reviews_app)", async () => {
       const shopDomain = `final10-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -6165,7 +6166,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL11-P1-01: revoked rotated-key guest order retaining residual encrypted email from preserveExistingEmail is reconciled, scrubbed, and suppressed on omitted-email redaction (reviews_app)", async () => {
       const shopDomain = `final11-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -6389,7 +6390,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (reviewKind) => {
         const slug = reviewKind.replace("_", "-");
         const shopDomain = `final11-p1-02-${slug}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -6659,7 +6660,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL12-P1-01: same-email guest order replay after k1 retirement preserves retained_email_hmacs [h2, h1] across day-91 clear so omitted-email redaction erases review, scrubs guest order, and writes k2 suppression (reviews_app)", async () => {
       const shopDomain = `final12-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -6877,7 +6878,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL12-P1-02: duplicate enrollRecipients backfills retained_email_hmacs on pre-0046 scrubbed k2 recipient without changing duplicate counts or status, enabling complete omitted-email erasure (reviews_app)", async () => {
       const shopDomain = `final12-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -7074,7 +7075,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL12-P1-03: retired review/Q&A key (k1) never aborts omitted-email redaction when k2 guest order decrypts plaintext email, erasing k1 review/Q&A, scrubbing both orders, and writing both suppressions (reviews_app)", async () => {
       const shopDomain = `final12-p1-03-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -7276,7 +7277,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL12-P1-04: preserved order with expired ciphertext never grafts another address's ciphertext, customer_id, or hashes, preserving B's independent review and suppression status (reviews_app)", async () => {
       const shopDomain = `final12-p1-04-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -7468,7 +7469,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL12-CONCURRENCY: live 2-session PG18 interleaving of clearExpiredRecipientEmails & scrubExpiredRecipients (L0.5 SHARED) with concurrent executeCustomerRedaction (L0.5 EXCLUSIVE) produces zero deadlocks, zero lost backfills, and zero escaped rows (reviews_app)", async () => {
       const shopDomain = `final12-conc-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -8033,7 +8034,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-");
         const shopDomain = `final13-p1-02-${modeSlug}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -8313,7 +8314,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-");
         const shopDomain = `final14-p1-01-${modeSlug}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -8619,7 +8620,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-");
         const shopDomain = `final15-p1-01-${modeSlug}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -8867,7 +8868,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-");
         const shopDomain = `final15-p1-02-${modeSlug}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -9237,7 +9238,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-").toLowerCase();
         const shopDomain = `final16-${modeSlug.slice(0, 32)}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -9652,7 +9653,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-").toLowerCase();
         const shopDomain = `final17-01-${modeSlug.slice(0, 28)}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -10064,7 +10065,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-").toLowerCase();
         const shopDomain = `final18-01-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(500_000 + Math.floor(Math.random() * 400_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);
@@ -10495,7 +10496,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
 
     it("FINAL19-P1-01: different-customer replace with an overlapping address unconditionally replaces retained_email_hmacs so previous customer's historical a1 never transfers to B (reviews_app)", async () => {
       const shopDomain = `final19-01-${randomBytes(4).toString("hex")}.myshopify.com`;
-      const shopId = String(510_000 + Math.floor(Math.random() * 390_000));
+      const shopId = String(nextShopId++);
       const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
       expect(tenantId).toBeTruthy();
       await enableSamplingMailPolicy(w, tenantId!);
@@ -10943,7 +10944,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       async (mode) => {
         const modeSlug = mode.replaceAll("_", "-").toLowerCase();
         const shopDomain = `final20-01-${modeSlug.slice(0, 26)}-${randomBytes(4).toString("hex")}.myshopify.com`;
-        const shopId = String(520_000 + Math.floor(Math.random() * 380_000));
+        const shopId = String(nextShopId++);
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
         await enableSamplingMailPolicy(w, tenantId!);

@@ -1,3 +1,4 @@
+import { formatDay } from "../../ui.tsx";
 import type {
   AnalyticsRange,
   AnalyticsUnit,
@@ -48,8 +49,13 @@ export const percent = (part: number, whole: number): string =>
 
 const date = (options: Intl.DateTimeFormatOptions) =>
   new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" });
-const DAY = { tick: date({ month: "short", day: "numeric" }), label: date({ dateStyle: "long" }) };
-const FORMATS: Readonly<Record<AnalyticsUnit, typeof DAY>> = {
+const DAY = { tick: { format: formatDay }, label: { format: formatDay } };
+const FORMATS: Readonly<
+  Record<
+    AnalyticsUnit,
+    { tick: { format: (date: Date) => string }; label: { format: (date: Date) => string } }
+  >
+> = {
   day: DAY,
   week: DAY,
   month: { tick: date({ month: "short" }), label: date({ month: "long", year: "numeric" }) },

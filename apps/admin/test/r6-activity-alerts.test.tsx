@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReviewsAdminApiError } from "../src/client.ts";
 import type { ReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { TenantContext } from "../src/studio/runtime.tsx";
@@ -80,6 +81,7 @@ describe("R7 P2-02 Activity reads alert status from one full-history query", () 
     await settle();
 
     expect(getModerationAlerts.mock.calls).toEqual([[{ activeOnly: false }]]);
+    for (let i = 0; i < Math.ceil(100 / 25); i++) click(byText(container, "button", "Show more"));
     expect(alertRows(container)).toHaveLength(100);
     expect(statusCount(container, "Needs a decision")).toBe(99);
     expect(statusCount(container, "Resolved")).toBe(1);
@@ -105,7 +107,7 @@ describe("R7 P2-02 Activity reads alert status from one full-history query", () 
     pending[0]?.reject(new Error("offline"));
     await settle();
     expect(container.textContent).toContain("Status unavailable");
-    expect(container.textContent).toContain("Couldn't load the status of moderation alerts.");
+    expect(container.textContent).toContain("The status of moderation alerts could not load.");
     expect(container.textContent).not.toContain("Resolved");
 
     click(byText(container, "button", "Try again"));
@@ -132,7 +134,7 @@ describe("R7 P2-02 Activity reads alert status from one full-history query", () 
       .mockResolvedValueOnce([{ ...alert, active: false }]);
     const { container } = open(getModerationAlerts);
     await settle();
-    expect(container.textContent).toContain("Couldn't load moderation alerts.");
+    expect(container.textContent).toContain("Review reminders could not load.");
 
     click(byText(container, "button", "Try again"));
     await settle();
@@ -143,4 +145,15 @@ describe("R7 P2-02 Activity reads alert status from one full-history query", () 
       [{ activeOnly: false }],
     ]);
   });
+});
+
+it("shows a permission refusal without offering to repeat the forbidden read", async () => {
+  const { container } = open(async () => {
+    throw new ReviewsAdminApiError(403, "forbidden", "Forbidden");
+  });
+  await settle();
+  const alert = container.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain("could not load");
+  expect(alert.querySelector("details")).toBeNull();
+  expect(alert.textContent).not.toContain("Try again");
 });

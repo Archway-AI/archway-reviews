@@ -1,8 +1,27 @@
 import { RequestPreview } from "./RequestPreview.tsx";
-import { Badge, Button, Switch } from "@archwayai/ui";
-import { Scale } from "lucide-react";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@archwayai/ui/ui";
+import { RadioGroup, Disclosure } from "@archwayai/ui";
+import { fromHundredths, toHundredths } from "../../hundredths.ts";
+import { rewardLabel } from "./reward.ts";
+export { rewardLabel } from "./reward.ts";
+import { DraftGuard } from "../DraftGuard.tsx";
+import { catalogName, useCatalogProducts } from "./catalog/products.ts";
+import { ProductPicker } from "./reviews/ProductPicker.tsx";
+import { Segmented } from "../ui.tsx";
+import { PageActions } from "@archwayai/ui/frame";
+import {
+  Button,
+  Switch,
+  SelectField,
+  Checkbox,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from "@archwayai/ui";
+import { Scale, TriangleAlert } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
-import { hasCapability } from "../../../../../src/domain/billing.ts";
 import { trimTrailingSlashes } from "../../../../../src/domain/base-url.ts";
 import {
   DEFAULT_EMAIL_TEMPLATE,
@@ -45,10 +64,18 @@ import {
   type RequestHealthSnapshot,
   ReviewsAdminApiError,
 } from "../../client.ts";
-import { RequestHealthCard } from "../../index.tsx";
+import { RequestHealthCard, RequestHealthDetails } from "../../index.tsx";
 import { activeTab } from "../routes.ts";
 import { CustomQuestionsPanel } from "./settings/CustomQuestionsPanel.tsx";
-import { describeError, useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
+import {
+  describeError,
+  useTenant,
+  tenantBlock,
+  useAction,
+  useReadAction,
+  useResource,
+  useStudio,
+} from "../runtime.tsx";
 import {
   ApplyApproval,
   CopyField,
@@ -78,29 +105,9 @@ export const INCENTIVE_ISSUANCES_KEY = "listIncentiveIssuances";
 
 export const EQUAL_REWARD_NOTICE = "Every reviewer gets the same reward whatever their rating.";
 
-function ToggleField(props: {
-  readonly label: string;
-  readonly description: string;
-  readonly checked: boolean;
-  readonly onChange: (checked: boolean) => void;
-}) {
-  const id = useId();
-  return (
-    <div className="flex min-w-0 items-start justify-between gap-3">
-      <div className="min-w-0">
-        <label htmlFor={id} className="text-sm font-medium text-ds-foreground">
-          {props.label}
-        </label>
-        <p className="text-xs text-ds-muted">{props.description}</p>
-      </div>
-      <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
-    </div>
-  );
-}
-
 function NumberField(props: {
   readonly label: string;
-  readonly hint: string;
+  readonly hint?: string;
   readonly value: number;
   readonly min: number;
   readonly max: number;
@@ -108,7 +115,7 @@ function NumberField(props: {
   readonly onChange: (value: number) => void;
 }) {
   return (
-    <Field label={props.label} hint={props.hint} error={props.error ?? null}>
+    <Field label={props.label} hint={props.hint ?? ""} error={props.error ?? null}>
       {(id) => (
         <input
           id={id}
@@ -125,7 +132,7 @@ function NumberField(props: {
   );
 }
 
-function SelectField<T extends string>(props: {
+function PolicySelect<T extends string>(props: {
   readonly label: string;
   readonly hint?: string;
   readonly value: T;
@@ -135,49 +142,122 @@ function SelectField<T extends string>(props: {
   return (
     <Field label={props.label} hint={props.hint ?? ""}>
       {(id) => (
-        <select
+        <SelectField
           id={id}
-          className={inputClass}
           value={props.value}
-          onChange={(event) => props.onChange(event.currentTarget.value as T)}
-        >
-          {props.options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+          options={props.options}
+          onValueChange={(v) => props.onChange(v as T)}
+        />
       )}
     </Field>
   );
 }
 
+function ScheduleMenu(props: {
+  label: string;
+  min: number;
+  max: number;
+  value: number;
+  error?: string | undefined;
+  hint: string;
+  compact?: boolean;
+  format: (n: number) => string;
+  onChange: (n: number) => void;
+}) {
+  const id = useId();
+  const options = Array.from({ length: props.max - props.min + 1 }, (_, i) => {
+    const n = i + props.min;
+    return { value: String(n), label: props.format(n) };
+  });
+  const selection = {
+    value: String(props.value),
+    onValueChange: (value: string) => props.onChange(Number(value)),
+  };
+  if (props.compact)
+    return (
+      <div className="border-t border-ds-line pt-2">
+        <div className="flex items-center justify-between gap-2 text-sm">
+          <div>
+            <label className="text-[0.8125rem] leading-[1.125rem] text-ds-muted" htmlFor={id}>
+              {props.label}
+            </label>
+            <p className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">{props.hint}</p>
+          </div>
+          <Select {...selection}>
+            <SelectTrigger id={id}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {options.map(({ value, label }) => (
+                <SelectItem key={value} value={value}>
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        {props.error ? (
+          <p role="alert" className="text-xs text-ds-danger">
+            {props.error}
+          </p>
+        ) : null}
+      </div>
+    );
+  return (
+    <Field label={props.label} hint={props.hint} error={props.error ?? null}>
+      {(fieldId) => <SelectField id={fieldId} {...selection} options={options} />}
+    </Field>
+  );
+}
 function ExcludedProductsField(props: {
+  readonly setText: (text: string) => void;
+  readonly products?: ReturnType<typeof useCatalogProducts> | undefined;
   readonly value: readonly string[];
   readonly onChange: (value: readonly string[]) => void;
 }) {
-  const [text, setText] = useState(props.value.join("\n"));
+  const [names, setNames] = useState<Record<string, string>>({});
   return (
-    <Field
-      label="Products left out"
-      hint="One product ID per line. Customers who bought only these get no request."
-    >
+    <Field label="Leave out these products" hint="Customers who bought only these get no request.">
       {(id) => (
-        <textarea
-          id={id}
-          rows={3}
-          className={`${inputClass} font-mono text-xs`}
-          value={text}
-          onChange={(event) => {
-            setText(event.currentTarget.value);
-            props.onChange(
-              event.currentTarget.value
-                .split(/[\s,]+/)
-                .map((entry) => entry.trim())
-                .filter(Boolean),
+        <div className="space-y-2">
+          <ProductPicker
+            id={id}
+            placeholder="Choose a product"
+            value={null}
+            pageReviews={[]}
+            onChange={(product) => {
+              if (!product) return;
+              if (product.name)
+                setNames((current) => ({ ...current, [product.id]: product.name! }));
+              const next = [...new Set([...props.value, product.id])];
+              props.setText(next.join("\n"));
+              props.onChange(next);
+            }}
+          />
+          {props.value.map((value, i) => {
+            const label =
+              names[value] ||
+              (props.products && catalogName(props.products, value)) ||
+              "Product " + (i + 1);
+            return (
+              <div key={i} className="flex items-center justify-between text-sm">
+                {label}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={"Remove " + label}
+                  onClick={() => {
+                    const next = props.value.filter((_, index) => index !== i);
+                    props.setText(next.join("\n"));
+                    props.onChange(next);
+                  }}
+                >
+                  Remove
+                </Button>
+              </div>
             );
-          }}
-        />
+          })}
+        </div>
       )}
     </Field>
   );
@@ -195,186 +275,324 @@ const SENDER_OPTIONS = [
 }[];
 
 export function RequestPolicyForm(props: {
+  readonly products?: ReturnType<typeof useCatalogProducts>;
+  readonly details?: React.ReactNode;
+  readonly seeEmail?: () => void;
+  readonly reward?: import("react").ReactNode;
   readonly draft: RequestPolicyConfig;
   readonly onChange: (next: RequestPolicyConfig) => void;
   readonly errors: FieldErrors<RequestPolicyConfig>;
 }) {
   const { draft, onChange, errors } = props;
+  const [text, setText] = useState(draft.excludedProductIds.join("\n"));
   const set = <K extends keyof RequestPolicyConfig>(key: K, value: RequestPolicyConfig[K]) =>
     onChange({ ...draft, [key]: value });
   return (
-    <div className="min-w-0 space-y-4">
-      <ToggleField
-        label="Send review requests after delivery"
-        description="Customers get one email asking for a review, plus reminders if you set them."
-        checked={draft.enabled}
-        onChange={(enabled) => set("enabled", enabled)}
-      />
-      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <SelectField
-          label="Count the delay from"
-          value={draft.delayBasis}
-          options={[
-            { value: "delivered", label: "Delivery" },
-            { value: "fulfilled", label: "Fulfilment" },
-          ]}
-          onChange={(value) => set("delayBasis", value)}
-        />
-        <NumberField
-          label="Days before the first email"
-          hint="0 to 365."
-          value={draft.delayDays}
-          min={0}
-          max={365}
-          error={errors.delayDays}
-          onChange={(value) => set("delayDays", value)}
-        />
-        <NumberField
-          label="Fallback days"
-          hint="Used when there is no delivery date. 0 to 365."
-          value={draft.fallbackDays}
-          min={0}
-          max={365}
-          error={errors.fallbackDays}
-          onChange={(value) => set("fallbackDays", value)}
-        />
-        <NumberField
-          label="Reminders"
-          hint="0 to 2 follow-up emails."
-          value={draft.reminders}
-          min={0}
-          max={2}
-          error={errors.reminders}
-          onChange={(value) => set("reminders", value)}
-        />
-        <NumberField
-          label="Days between reminders"
-          hint="1 to 90."
-          value={draft.reminderDelayDays}
-          min={1}
-          max={90}
-          error={errors.reminderDelayDays}
-          onChange={(value) => set("reminderDelayDays", value)}
-        />
-        <NumberField
-          label="Days before asking the same customer again"
-          hint="1 to 90."
-          value={draft.dedupWindowDays}
-          min={1}
-          max={90}
-          error={errors.dedupWindowDays}
-          onChange={(value) => set("dedupWindowDays", value)}
-        />
-        <NumberField
-          label="Products per email"
-          hint="1 to 7."
-          value={draft.maxProductsPerRequest}
-          min={1}
-          max={7}
-          error={errors.maxProductsPerRequest}
-          onChange={(value) => set("maxProductsPerRequest", value)}
-        />
-        <SelectField
-          label="Who can receive emails"
-          value={draft.consentMode}
-          options={[
-            { value: "subscribed_only", label: "Subscribed customers only" },
-            { value: "existing_customer_optout", label: "Existing customers unless they opt out" },
-          ]}
-          onChange={(value) => set("consentMode", value)}
-        />
-      </div>
-      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4 sm:grid-cols-2 lg:grid-cols-3">
-        <SelectField
-          label="Sending method"
-          value={draft.senderAdapter}
-          options={SENDER_OPTIONS}
-          onChange={(value) => set("senderAdapter", value)}
-        />
-        <Field label="Sender name" hint="The name customers see." error={errors.senderName ?? null}>
-          {(id) => (
-            <input
-              id={id}
-              className={inputClass}
-              value={draft.senderName ?? ""}
-              onChange={(event) =>
-                set(
-                  "senderName",
-                  event.currentTarget.value === "" ? null : event.currentTarget.value,
-                )
+    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-4">
+        <SectionCard
+          title="When to ask"
+          actions={
+            <Switch
+              aria-label={
+                draft.delayBasis === "delivered"
+                  ? "Send review requests after delivery"
+                  : "Send review requests after shipping"
               }
+              checked={draft.enabled}
+              onCheckedChange={(enabled) => set("enabled", enabled)}
             />
-          )}
-        </Field>
-        <Field
-          label="Sender domain"
-          hint="The domain emails come from, for example mail.fieldworkgoods.example.com."
-          error={errors.senderDomain ?? null}
+          }
         >
-          {(id) => (
-            <input
-              id={id}
-              className={inputClass}
-              autoComplete="off"
-              value={draft.senderDomain ?? ""}
-              onChange={(event) =>
-                set(
-                  "senderDomain",
-                  event.currentTarget.value === "" ? null : event.currentTarget.value,
-                )
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <ScheduleMenu
+              format={(n) =>
+                n + " days after " + (draft.delayBasis === "delivered" ? "delivery" : "shipping")
               }
+              label="First email"
+              hint="0 to 365 days"
+              value={draft.delayDays}
+              min={0}
+              max={365}
+              error={errors.delayDays}
+              onChange={(value) => set("delayDays", value)}
             />
-          )}
-        </Field>
+            <ScheduleMenu
+              format={(n) => n + " days later"}
+              label="Reminder"
+              hint="1 to 90 days"
+              value={draft.reminderDelayDays}
+              min={1}
+              max={90}
+              error={errors.reminderDelayDays}
+              onChange={(value) => set("reminderDelayDays", value)}
+            />
+            <ScheduleMenu
+              format={(n) => n + " days after shipping"}
+              label="If delivery is never confirmed"
+              hint="0 to 365 days from fulfilment"
+              value={draft.fallbackDays}
+              min={0}
+              max={365}
+              error={errors.fallbackDays}
+              onChange={(value) => set("fallbackDays", value)}
+            />
+            <ScheduleMenu
+              format={(n) => "After " + n + " days"}
+              label="Ask the same person again"
+              hint="1 to 90 days"
+              value={draft.dedupWindowDays}
+              min={1}
+              max={90}
+              error={errors.dedupWindowDays}
+              onChange={(value) => set("dedupWindowDays", value)}
+            />
+          </div>
+          <ScheduleMenu
+            compact
+            format={(n) => String(n)}
+            label="Reminders"
+            hint="0 to 2 reminders"
+            value={draft.reminders}
+            min={0}
+            max={2}
+            error={errors.reminders}
+            onChange={(value) => set("reminders", value)}
+          />
+        </SectionCard>
+        <SectionCard title="Who we ask">
+          <div>
+            <PolicySelect
+              label="Customers"
+              value={draft.consentMode}
+              options={[
+                { value: "subscribed_only", label: "Everyone who gets marketing email" },
+                {
+                  value: "existing_customer_optout",
+                  label: "Existing customers unless they opt out",
+                },
+              ]}
+              onChange={(value) => set("consentMode", value)}
+            />
+          </div>
+          <ExcludedProductsField
+            setText={setText}
+            products={props.products}
+            value={draft.excludedProductIds}
+            onChange={(value) => set("excludedProductIds", value)}
+          />
+        </SectionCard>
       </div>
-      <Field
-        label="Postal address"
-        hint="Printed in every email. Required to turn requests on."
-        error={errors.postalAddress ?? null}
-      >
-        {(id) => (
-          <textarea
-            id={id}
-            rows={2}
-            className={inputClass}
-            value={draft.postalAddress ?? ""}
-            onChange={(event) =>
-              set(
-                "postalAddress",
-                event.currentTarget.value === "" ? null : event.currentTarget.value,
+      <div className="min-w-0 space-y-4">
+        <SectionCard title="Email">
+          <Field label="From" error={errors.senderName ?? null}>
+            {(id) => (
+              <input
+                id={id}
+                className={inputClass}
+                value={draft.senderName ?? ""}
+                onChange={(event) =>
+                  set(
+                    "senderName",
+                    event.currentTarget.value === "" ? null : event.currentTarget.value,
+                  )
+                }
+              />
+            )}
+          </Field>
+          <p className="flex justify-between text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+            Sent by{" "}
+            <span>{SENDER_OPTIONS.find((o) => o.value === draft.senderAdapter)?.label}</span>
+          </p>
+          <ScheduleMenu
+            format={(n) => String(n)}
+            compact
+            label="Products in one email"
+            hint="1 to 7 products"
+            value={draft.maxProductsPerRequest}
+            min={1}
+            max={7}
+            error={errors.maxProductsPerRequest}
+            onChange={(value) => set("maxProductsPerRequest", value)}
+          />
+          <Field
+            label="Postal address"
+            hint="Printed in every email. Required to turn requests on."
+            error={errors.postalAddress ?? null}
+          >
+            {(id) => (
+              <textarea
+                id={id}
+                rows={2}
+                className={inputClass}
+                value={draft.postalAddress ?? ""}
+                onChange={(event) =>
+                  set(
+                    "postalAddress",
+                    event.currentTarget.value === "" ? null : event.currentTarget.value,
+                  )
+                }
+              />
+            )}
+          </Field>
+          {props.seeEmail ? (
+            <Button size="sm" variant="secondary" onClick={props.seeEmail}>
+              See the email
+            </Button>
+          ) : null}
+          <Disclosure
+            open={
+              !!(
+                !draft.senderDomain ||
+                errors.senderDomain ||
+                errors.excludedProductIds ||
+                errors.senderAdapter
               )
             }
-          />
-        )}
-      </Field>
-      <ExcludedProductsField
-        value={draft.excludedProductIds}
-        onChange={(value) => set("excludedProductIds", value)}
-      />
-      <RequestPreview policy={draft} />
+            openOnError
+            summary="More"
+          >
+            <div className="space-y-3 pt-3">
+              {" "}
+              <PolicySelect
+                label="Sending method"
+                value={draft.senderAdapter}
+                options={SENDER_OPTIONS}
+                onChange={(value) => set("senderAdapter", value)}
+              />
+              <PolicySelect
+                label="Count the delay from"
+                value={draft.delayBasis}
+                options={[
+                  { value: "delivered", label: "Delivery" },
+                  { value: "fulfilled", label: "Fulfilment" },
+                ]}
+                onChange={(value) => set("delayBasis", value)}
+              />
+              <Field
+                label="Sender domain"
+                hint="Use a verified sender domain for your own address."
+                error={errors.senderDomain ?? null}
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className={inputClass}
+                    autoComplete="off"
+                    value={draft.senderDomain ?? ""}
+                    onChange={(event) =>
+                      set(
+                        "senderDomain",
+                        event.currentTarget.value === "" ? null : event.currentTarget.value,
+                      )
+                    }
+                  />
+                )}
+              </Field>
+              <label className="block text-sm">
+                Product IDs to leave out, one per line
+                {errors.excludedProductIds ? (
+                  <span role="alert" className="block text-xs text-ds-danger">
+                    {errors.excludedProductIds}
+                  </span>
+                ) : null}
+                <textarea
+                  aria-label="Product IDs, one per line"
+                  rows={3}
+                  className={`${inputClass} font-mono text-xs`}
+                  value={text}
+                  onChange={(event) => {
+                    setText(event.currentTarget.value);
+                    set(
+                      "excludedProductIds",
+                      event.currentTarget.value
+                        .split(/[\s,]+/)
+                        .map((entry) => entry.trim())
+                        .filter(Boolean),
+                    );
+                  }}
+                />
+              </label>
+              <RequestPreview policy={draft} />
+              {props.details}
+            </div>
+          </Disclosure>
+        </SectionCard>
+        {props.reward}
+      </div>
     </div>
   );
 }
-
-function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
+function RequestPolicyEditor(props: {
+  readonly exported: ProfileExport;
+  readonly health: React.ReactNode;
+  readonly details: React.ReactNode;
+}) {
+  const products = useCatalogProducts();
+  const { client, setTab } = useStudio();
+  const program = useResource(INCENTIVE_PROGRAM_KEY, () => client.getIncentiveProgram());
+  const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
   const saved = props.exported.profile.requestPolicy;
   const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
+  const [epoch, reset] = useState(0);
   const errors = validateRequestPolicy(draft);
   return (
-    <SectionCard
-      title="Email schedule"
-      description="Changes apply to future orders only. Saving will not send emails right away."
-    >
-      <RequestPolicyForm draft={draft} onChange={setDraft} errors={errors} />
+    <>
+      {!draft.senderDomain ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm lg:col-span-2"
+        >
+          <span>
+            <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+            <strong>No custom sender domain.</strong> Requests use the default domain. Add a
+            verified domain to send from your store.
+          </span>
+          <Button size="sm" onClick={() => setTab("email")}>
+            Open Email
+          </Button>
+        </div>
+      ) : null}
+      {props.health}
+      <RequestPolicyForm
+        details={props.details}
+        products={products}
+        seeEmail={() => setTab("email")}
+        reward={
+          <ResourceView resource={program} label="thank-you code">
+            {(p) => (
+              <IncentiveEditor
+                key={new Date(p.updatedAt).getTime()}
+                program={p}
+                writable={
+                  billing.status === "ready" &&
+                  !billing.stale &&
+                  billing.data.entitlements.active &&
+                  billing.data.entitlements.capabilities.incentiveCoupons
+                }
+                openRewards={() => setTab("incentives")}
+              />
+            )}
+          </ResourceView>
+        }
+        key={epoch}
+        draft={draft}
+        onChange={setDraft}
+        errors={errors}
+      />
       <ProfileApplyFlow
         exported={props.exported}
         section="requestPolicy"
         draft={draft}
         invalid={hasErrors(errors)}
         dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+        onDiscard={() => {
+          reset((n) => n + 1);
+          setDraft(saved);
+        }}
         subject="Request policy"
       />
-    </SectionCard>
+    </>
   );
 }
 
@@ -396,13 +614,18 @@ function smsErrors(sms: SmsRequestSettings): Partial<Record<keyof SmsRequestSett
   for (const issue of issues) {
     const match = /^sms\.([A-Za-z]+) (.*)$/.exec(issue);
     const key = match?.[1] as keyof SmsRequestSettings | undefined;
-    if (key && match && !errors[key]) errors[key] = `This ${match[2]}.`;
+    if (key && match && !errors[key])
+      errors[key] =
+        match[2] === "must include {{link}}"
+          ? "Add the review link using {{link}}."
+          : `This ${match[2]}.`;
   }
   return errors;
 }
 
 export function SmsPolicyForm(props: {
   readonly sms: SmsRequestSettings;
+  readonly children?: ReactNode;
   readonly onChange: (next: SmsRequestSettings) => void;
 }) {
   const { sms, onChange } = props;
@@ -427,94 +650,101 @@ export function SmsPolicyForm(props: {
     </Field>
   );
   return (
-    <div className="min-w-0 space-y-4">
-      <ToggleField
-        label="Send review requests by text"
-        description="Only to customers who agreed to texts at checkout. Each text ends with “Reply STOP to opt out.”"
-        checked={sms.enabled}
-        onChange={(enabled) => set("enabled", enabled)}
-      />
-      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <SelectField
-          label="Sending method"
-          value={sms.provider}
-          options={SMS_PROVIDER_OPTIONS}
-          onChange={(value) => set("provider", value)}
-        />
+    <div className="grid gap-5 items-start lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <SectionCard
+        title="Send review requests by text"
+        description="Only to customers who agreed to texts at checkout. Texts follow the email schedule outside quiet hours. Changes apply to future orders only."
+        actions={
+          <Switch
+            aria-label="Send review requests by text"
+            checked={sms.enabled}
+            onCheckedChange={(enabled) => set("enabled", enabled)}
+          />
+        }
+      >
+        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+          <PolicySelect
+            label="Sending method"
+            value={sms.provider}
+            options={SMS_PROVIDER_OPTIONS}
+            onChange={(value) => set("provider", value)}
+          />
+          <Field
+            label="Sender number"
+            hint="In international format, for example +15551234567."
+            error={errors.senderNumber ?? null}
+          >
+            {(id) => (
+              <input
+                id={id}
+                className={`${inputClass} font-mono`}
+                inputMode="tel"
+                autoComplete="off"
+                value={sms.senderNumber ?? ""}
+                onChange={(event) =>
+                  set(
+                    "senderNumber",
+                    event.currentTarget.value === "" ? null : event.currentTarget.value,
+                  )
+                }
+              />
+            )}
+          </Field>
+        </div>
+        <div className="grid gap-3 md:grid-cols-3">
+          {text("quietHoursStart", "Quiet hours start", "24-hour time from 18:00 to 21:00.")}
+          {text("quietHoursEnd", "Quiet hours end", "24-hour time from 08:00 to 10:00.")}
+          {text("timeZone", "Time zone", "For example America/New_York.")}
+        </div>
         <Field
-          label="Sender number"
-          hint="In international format, for example +15551234567."
-          error={errors.senderNumber ?? null}
+          label="Message"
+          hint={`Up to ${SMS_TEMPLATE_MAX} characters. Use {{storeName}} and {{link}}. Invite honest reviews only. We add the STOP line.`}
+          error={errors.messageTemplate ?? null}
         >
           {(id) => (
-            <input
+            <textarea
               id={id}
-              className={`${inputClass} font-mono`}
-              inputMode="tel"
-              autoComplete="off"
-              value={sms.senderNumber ?? ""}
-              onChange={(event) =>
-                set(
-                  "senderNumber",
-                  event.currentTarget.value === "" ? null : event.currentTarget.value,
-                )
-              }
+              rows={3}
+              className={inputClass}
+              value={sms.messageTemplate}
+              onChange={(event) => set("messageTemplate", event.currentTarget.value)}
             />
           )}
         </Field>
-        {text("quietHoursStart", "Quiet hours start", "24-hour time from 18:00 to 21:00.")}
-        {text("quietHoursEnd", "Quiet hours end", "24-hour time from 08:00 to 10:00.")}
-        {text("timeZone", "Time zone", "For example America/New_York.")}
-      </div>
-      <Field
-        label="Message"
-        hint={`Up to ${SMS_TEMPLATE_MAX} characters. Use {{storeName}} and {{link}}. Invite honest reviews only.`}
-        error={errors.messageTemplate ?? null}
-      >
-        {(id) => (
-          <textarea
-            id={id}
-            rows={3}
-            className={inputClass}
-            value={sms.messageTemplate}
-            onChange={(event) => set("messageTemplate", event.currentTarget.value)}
-          />
-        )}
-      </Field>
-      <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2.5">
-        <p className="text-xs font-medium text-ds-muted">Preview</p>
-        <p className="text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]">
-          {renderSmsRequestText({
-            template: sms.messageTemplate,
-            storeName: "Your store",
-            link: "https://r.example/abc123",
-          })}
-        </p>
-      </div>
+        {props.children}
+      </SectionCard>
+      <SectionCard title="Preview">
+        <div className="min-w-0 rounded-ds-md bg-ds-subtle px-3 py-2.5">
+          <p className="text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]">
+            {renderSmsRequestText({
+              template: sms.messageTemplate,
+              storeName: "Your store",
+              link: "https://r.example/abc123",
+            })}
+          </p>
+        </div>
+      </SectionCard>
     </div>
   );
 }
-
 function SmsPolicyEditor(props: { readonly exported: ProfileExport }) {
   const saved = props.exported.profile.requestPolicy;
   const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
   const sms = draft.sms ?? DEFAULT_SMS_SETTINGS;
   const errors = smsErrors(sms);
   return (
-    <SectionCard
-      title="Text messages"
-      description="Texts follow the email schedule and never arrive during quiet hours. Changes apply to future orders only."
-    >
-      <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })} />
+    <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })}>
+      {" "}
       <ProfileApplyFlow
         exported={props.exported}
         section="requestPolicy"
         draft={draft}
         invalid={Object.keys(errors).length > 0}
         dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+        onDiscard={() => setDraft(saved)}
         subject="SMS requests"
       />
-    </SectionCard>
+    </SmsPolicyForm>
   );
 }
 
@@ -533,13 +763,29 @@ function RequestsTab() {
     client.getRequestHealth(),
   );
   const exported = useProfileExport();
+  const healthCard = (
+    <ResourceView resource={health} label="request health">
+      {(data) => (
+        <RequestHealthCard
+          summaryOnly={exported.status === "ready"}
+          byState={data.byState}
+          byExitReason={data.byExitReason}
+        />
+      )}
+    </ResourceView>
+  );
   return (
     <>
-      <ResourceView resource={health} label="request health">
-        {(data) => <RequestHealthCard byState={data.byState} byExitReason={data.byExitReason} />}
-      </ResourceView>
+      {exported.status !== "ready" ? healthCard : null}
       <ResourceView resource={exported} label="request policy">
-        {(data) => <RequestPolicyEditor key={data.version} exported={data} />}
+        {(data) => (
+          <RequestPolicyEditor
+            details={health.status === "ready" ? <RequestHealthDetails {...health.data} /> : null}
+            health={healthCard}
+            key={data.version}
+            exported={data}
+          />
+        )}
       </ResourceView>
     </>
   );
@@ -575,7 +821,7 @@ const COPY_FIELDS: readonly {
     label: "Message",
     hint: "A short note under the heading. Leave a blank line to start a new paragraph.",
   },
-  { field: "ctaLabel", label: "Button label", hint: "The text on the main button." },
+  { field: "ctaLabel", label: "Button", hint: "The text on the main button." },
 ];
 
 export function validateEmailTemplate(
@@ -614,6 +860,9 @@ export function SameFormNotice() {
 }
 
 function EmailTemplateForm(props: {
+  readonly step: RequestEmailStep;
+  readonly onStep: (step: RequestEmailStep) => void;
+
   readonly draft: EmailTemplateConfig;
   readonly onChange: (next: EmailTemplateConfig) => void;
   readonly errors: FieldErrors<EmailTemplateConfig>;
@@ -632,10 +881,34 @@ function EmailTemplateForm(props: {
         Any text can use {"{{storeName}}"} for your sender name and {"{{productTitle}}"} for the
         first product in the order.
       </p>
+      <div className="flex items-center gap-2 text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+        Email
+        <Segmented
+          label="Which email"
+          options={PREVIEW_STEPS}
+          value={props.step}
+          onChange={props.onStep}
+        />
+      </div>
       {COPY_FIELDS.map(({ field, label, hint }) => {
+        if (
+          (field === "subjectTemplate" && props.step !== "first") ||
+          (field === "reminderSubjectTemplate" && props.step !== "reminder")
+        ) {
+          return errors[field] ? (
+            <p key={field} role="alert">
+              {label}: {errors[field]}
+            </p>
+          ) : null;
+        }
         const { max, multiline } = EMAIL_TEXT_FIELDS[field];
         return (
-          <Field key={field} label={label} hint={hint} error={errors[field] ?? null}>
+          <Field
+            key={field}
+            label={field === "reminderSubjectTemplate" ? "Subject" : label}
+            hint={hint}
+            error={errors[field] ?? null}
+          >
             {(id) =>
               multiline ? (
                 <textarea
@@ -659,9 +932,9 @@ function EmailTemplateForm(props: {
           </Field>
         );
       })}
-      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4">
         <Field
-          label="Logo URL"
+          label="Logo address"
           hint="Optional. An https:// link to your logo. Without one, the email shows your sender name."
           error={errors.logoUrl ?? null}
         >
@@ -711,40 +984,13 @@ function EmailTemplateForm(props: {
           )}
         </Field>
       </div>
-      <ToggleField
-        label="Show product images"
-        description="Adds each product's photo next to its name."
-        checked={draft.showProductThumbnails}
-        onChange={(checked) => set("showProductThumbnails", checked)}
-      />
-      <ToggleField
-        label="Show 1-click star links"
-        description="Each product gets five stars. Any star opens the same review form with that rating picked."
-        checked={draft.showQuickStarLinks}
-        onChange={(checked) => set("showQuickStarLinks", checked)}
-      />
-    </div>
-  );
-}
-
-function Segmented<T extends string>(props: {
-  readonly label: string;
-  readonly options: readonly { readonly id: T; readonly label: string }[];
-  readonly value: T;
-  readonly onChange: (value: T) => void;
-}) {
-  return (
-    <div role="group" aria-label={props.label} className="flex min-w-0 flex-wrap gap-1">
-      {props.options.map((option) => (
-        <Button
-          key={option.id}
-          size="sm"
-          variant={props.value === option.id ? "ink" : "secondary"}
-          aria-pressed={props.value === option.id}
-          onClick={() => props.onChange(option.id)}
-        >
-          {option.label}
-        </Button>
+      {(["showProductThumbnails", "showQuickStarLinks"] as const).map((key) => (
+        <label key={key} className="flex items-center gap-2 text-sm">
+          <Checkbox checked={draft[key]} onCheckedChange={(v) => set(key, v === true)} />
+          {key === "showProductThumbnails"
+            ? "Show product pictures"
+            : "Show stars that open the form"}
+        </label>
       ))}
     </div>
   );
@@ -754,7 +1000,7 @@ type PreviewDevice = "desktop" | "mobile";
 
 const PREVIEW_DEVICES = [
   { id: "desktop", label: "Desktop" },
-  { id: "mobile", label: "Mobile" },
+  { id: "mobile", label: "Phone" },
 ] as const satisfies readonly { readonly id: PreviewDevice; readonly label: string }[];
 
 /** Common inbox widths: a 600px desktop email column and a 375px phone screen. */
@@ -764,7 +1010,7 @@ const FRAME_WIDTH: Readonly<Record<PreviewDevice, string>> = {
 };
 
 const PREVIEW_STEPS = [
-  { id: "first", label: "First email" },
+  { id: "first", label: "First" },
   { id: "reminder", label: "Reminder" },
   { id: "reminder_2", label: "Last reminder" },
 ] as const satisfies readonly { readonly id: RequestEmailStep; readonly label: string }[];
@@ -787,8 +1033,42 @@ function EmailPreview(props: {
   return (
     <SectionCard
       title="Preview"
-      description="Preview the email with sample products. Custom text stays as written."
+      actions={
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <Segmented
+            label="Screen size"
+            options={PREVIEW_DEVICES}
+            value={device}
+            onChange={setDevice}
+          />
+        </div>
+      }
     >
+      <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
+        <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
+          <span className="text-ds-muted">Subject: </span>
+          <span
+            data-email-subject=""
+            dir="auto"
+            lang={props.override ?? props.storeLocale}
+            className="font-medium text-ds-foreground"
+          >
+            {props.subject}
+          </span>
+        </p>
+        <div className="overflow-x-auto sm:p-3">
+          <iframe
+            title="Email preview"
+            sandbox=""
+            srcDoc={props.html.replace(
+              "</head>",
+              "<style>body>table>tbody>tr>td>table{max-width:440px!important}td{text-align:center}table{margin-inline:auto}</style></head>",
+            )}
+            data-preview-device={device}
+            className={`mx-auto block h-[720px] shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
+          />
+        </div>
+      </div>
       <Field
         label="Preview language"
         hint="Applies to this preview and test email only. Customer emails use the store language."
@@ -812,43 +1092,7 @@ function EmailPreview(props: {
             ))}
           </select>
         )}
-      </Field>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <Segmented
-          label="Which email"
-          options={PREVIEW_STEPS}
-          value={props.step}
-          onChange={props.onStep}
-        />
-        <Segmented
-          label="Screen size"
-          options={PREVIEW_DEVICES}
-          value={device}
-          onChange={setDevice}
-        />
-      </div>
-      <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
-        <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
-          <span className="text-ds-muted">Subject: </span>
-          <span
-            data-email-subject=""
-            dir="auto"
-            lang={props.override ?? props.storeLocale}
-            className="font-medium text-ds-foreground"
-          >
-            {props.subject}
-          </span>
-        </p>
-        <div className="overflow-x-auto sm:p-3">
-          <iframe
-            title="Email preview"
-            sandbox=""
-            srcDoc={props.html}
-            data-preview-device={device}
-            className={`mx-auto block h-[720px] shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
-          />
-        </div>
-      </div>
+      </Field>{" "}
     </SectionCard>
   );
 }
@@ -877,7 +1121,7 @@ export function testSendMessage(outcome: TestSendOutcome): string {
   if (result.sent && result.status === "queued")
     return `Queued for ${to} through ${formatValue(result.provider)}. Delivery is pending.`;
   if (result.sent)
-    return `Sent to ${to} through ${formatValue(result.provider)}. Look for "${result.subject}".`;
+    return `Test email sent. Sent to ${to} through ${formatValue(result.provider)}. Look for "${result.subject}".`;
   return `Not sent. ${formatValue(result.provider)} refused it: ${plainCode(result.suppressReason ?? result.status)}.`;
 }
 
@@ -888,10 +1132,18 @@ export function testSendError(error: unknown): string {
     if (error.status === 400) return "Check the email address and the template, then try again.";
   }
   const copy = describeError(error);
-  return `${copy.title}. ${copy.description}`;
+  if (
+    error instanceof ReviewsAdminApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  )
+    return `${copy.title}. ${copy.description}`;
+  return "Test email could not be confirmed";
 }
 
 function TestSendCard(props: {
+  readonly onStep: (step: RequestEmailStep) => void;
   readonly eventOnly: boolean;
   readonly locale: Locale;
   readonly draft: EmailTemplateConfig;
@@ -912,7 +1164,7 @@ function TestSendCard(props: {
       locale: input.locale,
       result: await client.sendTestRequestEmail(input),
     }),
-    { invalidate: false, onSuccess: setOutcome },
+    { invalidate: false, errorShownInline: () => true, onSuccess: setOutcome },
   );
   const address = to.trim();
   return (
@@ -936,25 +1188,19 @@ function TestSendCard(props: {
               value={to}
               onChange={(event) => setTo(event.currentTarget.value)}
             />
-            <Button
-              variant="secondary"
-              size="md"
-              disabled={props.invalid || !EMAIL_ADDRESS.test(address) || send.disabled}
-              onClick={() => {
-                setOutcome(null);
-                void send.run({
-                  to: address,
-                  emailTemplate: props.draft,
-                  step: props.step,
-                  locale: props.locale,
-                });
-              }}
-            >
-              {send.pending ? "Sending…" : "Send test email"}
-            </Button>
           </div>
         )}
       </Field>
+      <PolicySelect
+        label="Which email"
+        value={props.step}
+        options={[
+          { value: "first", label: "First request" },
+          { value: "reminder", label: "Reminder" },
+          { value: "reminder_2", label: "Last reminder" },
+        ]}
+        onChange={props.onStep}
+      />
       {props.invalid ? (
         <p className="text-xs text-ds-muted">Fix the highlighted fields to send a test.</p>
       ) : null}
@@ -964,7 +1210,25 @@ function TestSendCard(props: {
           data-test-send-result={outcome.result.sent ? outcome.result.status : "refused"}
           className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm text-ds-foreground"
         >
-          {localeOptionLabel(outcome.locale)} · {testSendMessage(outcome)}
+          {outcome.result.provider === "capture" ? (
+            <>
+              <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+              <strong>Test email captured</strong> The test was recorded. No email was sent.{" "}
+              {localeOptionLabel(outcome.locale)}
+            </>
+          ) : (
+            <>
+              {outcome.result.status === "sent" &&
+              outcome.result.sent &&
+              outcome.result.provider !== "klaviyo_event" ? (
+                <span
+                  aria-hidden
+                  className="mr-1 inline-block size-1.5 rounded-full bg-emerald-700"
+                />
+              ) : null}
+              {localeOptionLabel(outcome.locale)} · {testSendMessage(outcome)}
+            </>
+          )}
         </p>
       ) : null}
       {send.error ? (
@@ -973,9 +1237,33 @@ function TestSendCard(props: {
           data-test-send-result="error"
           className="min-w-0 rounded-ds-md border border-ds-danger bg-ds-card p-3 text-sm text-ds-foreground"
         >
-          {testSendError(send.error)}
+          <TriangleAlert className="mr-1 inline size-4 text-ds-danger" aria-hidden />
+          {testSendError(send.error) === "Test email could not be confirmed" ? (
+            <>
+              <strong>Test email could not be confirmed</strong> Check your inbox and sender before
+              you send another.
+            </>
+          ) : (
+            testSendError(send.error)
+          )}
         </p>
       ) : null}
+      <Button
+        variant="secondary"
+        size="md"
+        disabled={props.invalid || !EMAIL_ADDRESS.test(address) || send.disabled}
+        onClick={() => {
+          setOutcome(null);
+          void send.run({
+            to: address,
+            emailTemplate: props.draft,
+            step: props.step,
+            locale: props.locale,
+          });
+        }}
+      >
+        {send.pending ? "Sending…" : "Send test"}
+      </Button>
     </SectionCard>
   );
 }
@@ -1011,34 +1299,38 @@ function EmailTemplateEditor(props: {
     <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <div className="min-w-0 space-y-6">
         <SectionCard
-          title="Email template"
+          title="Words and look"
           description="What customers see in review request emails. Changes apply to emails sent after you save."
-          actions={
-            <Button size="sm" variant="secondary" onClick={() => setDraft(DEFAULT_EMAIL_TEMPLATE)}>
-              Reset to defaults
-            </Button>
-          }
         >
           <SameFormNotice />
-          <EmailTemplateForm draft={draft} onChange={setDraft} errors={errors} />
+          <EmailTemplateForm
+            step={step}
+            onStep={setStep}
+            draft={draft}
+            onChange={setDraft}
+            errors={errors}
+          />
           <ProfileApplyFlow
             exported={props.exported}
             section="requestPolicy"
             draft={{ ...policy, emailTemplate: draft }}
             invalid={invalid}
             dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+            onDiscard={() => setDraft(saved)}
             subject="Email template"
+            headerActions={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setDraft(DEFAULT_EMAIL_TEMPLATE)}
+              >
+                Use defaults
+              </Button>
+            }
           />
         </SectionCard>
-        <TestSendCard
-          eventOnly={policy.senderAdapter === "klaviyo_event"}
-          locale={locale}
-          draft={draft}
-          step={step}
-          invalid={invalid}
-        />
       </div>
-      <div className="min-w-0 lg:sticky lg:top-4 lg:self-start">
+      <div className="min-w-0 space-y-4 lg:self-start">
         <EmailPreview
           storeLocale={storeLocale}
           override={override}
@@ -1047,6 +1339,14 @@ function EmailTemplateEditor(props: {
           html={email.html}
           step={step}
           onStep={setStep}
+        />
+        <TestSendCard
+          onStep={setStep}
+          eventOnly={policy.senderAdapter === "klaviyo_event"}
+          locale={locale}
+          draft={draft}
+          step={step}
+          invalid={invalid}
         />
       </div>
     </div>
@@ -1067,7 +1367,8 @@ function EmailTab() {
     program.data.enabled &&
     billing.status === "ready" &&
     !billing.stale &&
-    hasCapability(billing.data.entitlements, "incentiveCoupons")
+    billing.data.entitlements.active &&
+    billing.data.entitlements.capabilities.incentiveCoupons
       ? program.data.disclosureText
       : null;
   return (
@@ -1137,42 +1438,23 @@ export function validateIncentive(
   return errors;
 }
 
-export function rewardLabel(row: {
-  readonly rewardType: AdminIncentiveProgramInput["rewardType"];
-  readonly rewardValue: number;
-  readonly currencyCode: string | null;
-}): string {
-  if (row.rewardType === "free_shipping") return "Free shipping";
-  if (row.rewardType === "percentage_off") return `${row.rewardValue}% off`;
-  if (row.rewardType === "loyalty_points") {
-    return `${row.rewardValue.toLocaleString("en-US")} ${row.rewardValue === 1 ? "point" : "points"}`;
-  }
-  return `${new Intl.NumberFormat("en-US", { style: "currency", currency: row.currencyCode ?? "USD" }).format(row.rewardValue / 100)} off`;
+function amountText(cents: number | null): string {
+  return cents === null || !Number.isFinite(cents) ? "" : fromHundredths(cents).toFixed(2);
 }
 
-function centsToDollars(cents: number | null): string {
-  return cents === null || !Number.isFinite(cents) ? "" : (cents / 100).toFixed(2);
-}
-
-function dollarsToCents(text: string): number | null {
+function parseHundredths(text: string): number | null {
   if (text.trim() === "") return null;
   const value = Number(text);
-  return Number.isFinite(value) ? Math.round(value * 100) : Number.NaN;
+  return Number.isFinite(value) ? toHundredths(value) : Number.NaN;
 }
 
 export function EqualRewardNotice() {
   return (
-    <div
-      data-equal-reward=""
-      className="flex min-w-0 items-start gap-2 rounded-ds-md border border-ds-line bg-ds-accent-soft px-3 py-2 text-sm text-ds-foreground"
-    >
+    <div data-equal-reward="" className="flex min-w-0 items-start gap-2 text-xs text-ds-muted">
       <Scale aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
       <div className="min-w-0">
         <p className="font-medium">{EQUAL_REWARD_NOTICE}</p>
-        <p className="text-xs text-ds-muted">
-          Offer the same reward regardless of rating. Tying coupons to positive reviews breaks FTC
-          rules.
-        </p>
+        <p className="text-xs text-ds-muted">Tying coupons to positive reviews breaks FTC rules.</p>
       </div>
     </div>
   );
@@ -1206,24 +1488,22 @@ export function IncentiveForm(props: {
     });
   return (
     <div className="min-w-0 space-y-4">
-      <ToggleField
-        label="Thank reviewers with a coupon"
-        description="A coupon is issued after a review is submitted and passes checks, one per order."
-        checked={draft.enabled}
-        onChange={(enabled) => set("enabled", enabled)}
+      <PolicySelect
+        label="Reward"
+        value={draft.rewardType}
+        options={[
+          { value: "percentage_off", label: "Percent off" },
+          { value: "fixed_amount_off", label: "Amount off" },
+          { value: "free_shipping", label: "Free shipping" },
+          { value: "loyalty_points", label: "Loyalty points" },
+        ]}
+        onChange={changeType}
       />
+      <p className="text-sm">
+        A coupon is issued after a review is submitted and passes checks, one per order.
+      </p>
+      <EqualRewardNotice />
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <SelectField
-          label="Reward"
-          value={draft.rewardType}
-          options={[
-            { value: "percentage_off", label: "Percent off" },
-            { value: "fixed_amount_off", label: "Amount off" },
-            { value: "free_shipping", label: "Free shipping" },
-            { value: "loyalty_points", label: "Loyalty points" },
-          ]}
-          onChange={changeType}
-        />
         {draft.rewardType === "loyalty_points" ? (
           <NumberField
             label="Points"
@@ -1237,7 +1517,7 @@ export function IncentiveForm(props: {
         ) : null}
         {draft.rewardType === "percentage_off" ? (
           <NumberField
-            label="Percent off"
+            label="Percent"
             hint={`1 to ${MAX_PERCENT}.`}
             value={draft.rewardValue}
             min={1}
@@ -1258,9 +1538,9 @@ export function IncentiveForm(props: {
                   id={id}
                   inputMode="decimal"
                   className={`${inputClass} tabular-nums`}
-                  defaultValue={centsToDollars(draft.rewardValue)}
+                  defaultValue={amountText(draft.rewardValue)}
                   onChange={(event) => {
-                    const cents = dollarsToCents(event.currentTarget.value);
+                    const cents = parseHundredths(event.currentTarget.value);
                     set("rewardValue", cents ?? Number.NaN);
                   }}
                 />
@@ -1286,7 +1566,7 @@ export function IncentiveForm(props: {
         {draft.rewardType === "loyalty_points" ? null : (
           <Field
             label="Minimum order"
-            hint="Optional. Leave empty for no minimum."
+
             error={errors.minOrderCents ?? null}
           >
             {(id) => (
@@ -1294,19 +1574,16 @@ export function IncentiveForm(props: {
                 id={id}
                 inputMode="decimal"
                 className={`${inputClass} tabular-nums`}
-                defaultValue={centsToDollars(draft.minOrderCents)}
+                placeholder="None"
+                defaultValue={amountText(draft.minOrderCents)}
                 onChange={(event) =>
-                  set("minOrderCents", dollarsToCents(event.currentTarget.value))
+                  set("minOrderCents", parseHundredths(event.currentTarget.value))
                 }
               />
             )}
           </Field>
         )}
-        <Field
-          label="Coupon prefix"
-          hint="Codes start with this, for example THANKS."
-          error={errors.codePrefix ?? null}
-        >
+        <Field label="Code starts with" error={errors.codePrefix ?? null}>
           {(id) => (
             <input
               id={id}
@@ -1318,7 +1595,7 @@ export function IncentiveForm(props: {
           )}
         </Field>
         <NumberField
-          label="Days until the coupon expires"
+          label="Days until it ends"
           hint="1 to 365."
           value={draft.expiresInDays}
           min={1}
@@ -1327,17 +1604,19 @@ export function IncentiveForm(props: {
           onChange={(value) => set("expiresInDays", value)}
         />
       </div>
-      <ToggleField
-        label="Require a photo or video"
-        description="Reviewers must attach media to get the coupon, whatever their rating."
-        checked={draft.requireMedia}
-        onChange={(requireMedia) => set("requireMedia", requireMedia)}
-      />
-      <Field
-        label="Disclosure shown with the review"
-        hint="Shoppers see this next to reviews written by rewarded customers."
-        error={errors.disclosureText ?? null}
-      >
+      <label className="flex items-center gap-2 text-sm">
+        <Checkbox
+          checked={draft.requireMedia}
+          onCheckedChange={(value) => set("requireMedia", value === true)}
+        />
+        Ask for a photo or video first
+      </label>
+      {draft.requireMedia ? (
+        <p className="text-xs text-ds-muted">
+          Reviewers must attach media to earn the reward, whatever their rating.
+        </p>
+      ) : null}
+      <Field label="Shown beside the review" error={errors.disclosureText ?? null}>
         {(id) => (
           <textarea
             id={id}
@@ -1383,8 +1662,14 @@ export function incentiveSubmission(
   return { blocking: {}, payload: hasErrors(errors) ? { ...saved, enabled: false } : draft };
 }
 
-function IncentiveEditor(props: { readonly program: AdminIncentiveProgram }) {
+function IncentiveEditor(props: {
+  readonly program: AdminIncentiveProgram;
+  writable: boolean;
+  openRewards?: () => void;
+}) {
   const { client } = useStudio();
+  const [confirm, setConfirm] = useState(false);
+  const block = tenantBlock(useTenant());
   const saved = toInput(props.program);
   const [draft, setDraft] = useState<AdminIncentiveProgramInput>(saved);
   const errors = validateIncentive(draft);
@@ -1393,24 +1678,135 @@ function IncentiveEditor(props: { readonly program: AdminIncentiveProgram }) {
     (input: AdminIncentiveProgramInput) => client.updateIncentiveProgram(input),
     {
       success: "Incentive program saved.",
+      onSuccess: () => setConfirm(false),
     },
   );
   return (
     <SectionCard
-      title="Thank-you coupons"
-      description="Thank customers for honest reviews with the same reward for every rating."
-      badge={<Badge tone={saved.enabled ? "ok" : "neutral"}>{saved.enabled ? "On" : "Off"}</Badge>}
+      title={props.openRewards ? "Thank-you code" : "The reward"}
+      {...(!props.openRewards ? { description: "The same for every rating" } : {})}
+      actions={
+        <Switch
+          aria-label="Enable the reward"
+          disabled={!props.writable || save.pending}
+          checked={draft.enabled}
+          onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
+        />
+      }
     >
-      <EqualRewardNotice />
-      <IncentiveForm draft={draft} onChange={setDraft} errors={errors} />
-      <ApplyApproval
-        summary={
-          <p>Save the incentive program for this store. New reviews follow it right away.</p>
-        }
-        pending={save.pending}
-        disabled={hasErrors(blocking) || JSON.stringify(payload) === JSON.stringify(saved)}
-        onApprove={() => void save.run(payload)}
+      <DraftGuard
+        dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+        discard={() => setDraft(saved)}
       />
+      {props.openRewards ? (
+        <>
+          <p className="text-sm">
+            {draft.enabled
+              ? rewardLabel(props.program) +
+                (props.program.requireMedia
+                  ? ", for a review with a photo or video."
+                  : ", for any review.") +
+                (draft.rewardType === "loyalty_points"
+                  ? " The review shows that points were given."
+                  : " The review shows that a code was given.")
+              : "Off"}
+          </p>
+        </>
+      ) : (
+        <fieldset disabled={!props.writable || save.pending}>
+          <IncentiveForm draft={draft} onChange={setDraft} errors={errors} />
+        </fieldset>
+      )}
+      {block && props.writable ? (
+        <div role="alert" className="text-sm">
+          <p>{block.title}</p>
+          <p>{block.description}</p>
+        </div>
+      ) : null}
+      {props.writable &&
+      (!props.openRewards || JSON.stringify(payload) !== JSON.stringify(saved)) ? (
+        <>
+          {props.openRewards ? (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={
+                hasErrors(blocking) ||
+                save.disabled ||
+                JSON.stringify(payload) === JSON.stringify(saved)
+              }
+              onClick={() => setConfirm(true)}
+            >
+              Save reward
+            </Button>
+          ) : (
+            <PageActions>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={
+                  hasErrors(blocking) ||
+                  save.disabled ||
+                  JSON.stringify(payload) === JSON.stringify(saved)
+                }
+                onClick={() => setConfirm(true)}
+              >
+                Save
+              </Button>
+            </PageActions>
+          )}
+          <Dialog open={confirm} onOpenChange={setConfirm}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Save the reward?</DialogTitle>
+                <DialogDescription>
+                  {payload.enabled
+                    ? "New reviews follow it right away."
+                    : saved.enabled
+                      ? "Only the enabled setting will change."
+                      : "Rewards will stay off for new reviews."}
+                </DialogDescription>
+              </DialogHeader>
+              <ApplyApproval
+                summary={
+                  payload.enabled || !saved.enabled ? (
+                    <div>
+                      <p>{rewardLabel(payload)} for every eligible rating.</p>
+                      {payload.minOrderCents !== null ? (
+                        <p>
+                          Minimum order {amountText(payload.minOrderCents)} {payload.currencyCode}
+                        </p>
+                      ) : null}
+                      {payload.requireMedia ? <p>Photo or video required.</p> : null}
+                      <p>Expires in {payload.expiresInDays} days.</p>
+                    </div>
+                  ) : (
+                    "Turn off rewards for new reviews."
+                  )
+                }
+                cancel={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={save.pending}
+                    onClick={() => setConfirm(false)}
+                  >
+                    Cancel
+                  </Button>
+                }
+                pending={save.pending}
+                disabled={hasErrors(blocking) || JSON.stringify(payload) === JSON.stringify(saved)}
+                onApprove={() => void save.run(payload)}
+              />
+              {save.error ? (
+                <p role="alert" className="text-sm text-ds-danger">
+                  {describeError(save.error).title}
+                </p>
+              ) : null}
+            </DialogContent>
+          </Dialog>
+        </>
+      ) : null}
     </SectionCard>
   );
 }
@@ -1438,20 +1834,25 @@ export function IssuancesTable(props: { readonly rows: readonly AdminIncentiveIs
       >
         <thead>
           <tr className="border-b border-ds-line text-ds-muted">
-            <th className="px-2 py-2 font-medium">Coupon</th>
-            <th className="px-2 py-2 font-medium">Reward</th>
+            <th className="px-2 py-2 font-medium">Code</th>
             <th className="px-2 py-2 font-medium">Status</th>
-            <th className="px-2 py-2 font-medium">Issued</th>
-            <th className="px-2 py-2 font-medium">Expires</th>
+            <th className="px-2 py-2 font-medium">Ends</th>
           </tr>
         </thead>
         <tbody>
           {props.rows.map((row) => (
             <tr key={row.id} className="border-b border-ds-line last:border-0">
-              <td className="px-2 py-2 font-mono">{row.couponCode ?? "-"}</td>
-              <td className="px-2 py-2">{rewardLabel(row)}</td>
+              <td className="px-2 py-2 font-mono">
+                {row.couponCode ?? rewardLabel(row)}
+                <div className="text-xs font-sans text-ds-muted">
+                  {row.couponCode ? rewardLabel(row) + " · " : null}
+                  {formatTime(row.issuedAt)}
+                </div>
+                <Disclosure className="text-xs font-sans text-ds-muted" summary="Review ID">
+                  Review <code className="whitespace-normal break-all">{row.reviewId}</code>
+                </Disclosure>
+              </td>
               <td className="px-2 py-2">{STATE_LABELS[row.state]}</td>
-              <td className="px-2 py-2">{formatTime(row.issuedAt)}</td>
               <td className="px-2 py-2">{formatTime(row.expiresAt)}</td>
             </tr>
           ))}
@@ -1461,36 +1862,97 @@ export function IssuancesTable(props: { readonly rows: readonly AdminIncentiveIs
   );
 }
 
-function IncentivesTab() {
+const CODE_PAGE_SIZE = 5;
+function CodeHistory({ first }: { first: readonly AdminIncentiveIssuance[] }) {
   const { client } = useStudio();
+  const [rows, setRows] = useState(first);
+  const [shown, setShown] = useState(CODE_PAGE_SIZE);
+  const more = useReadAction(
+    async () => client.listIncentiveIssuances({ offset: rows.length, limit: CODE_PAGE_SIZE }),
+    {
+      onSuccess: (next) => {
+        setRows([...rows, ...next]);
+        setShown(shown + CODE_PAGE_SIZE);
+      },
+    },
+  );
+  return (
+    <div className="min-w-0 space-y-3 rounded-ds-md border border-ds-line p-3">
+      <IssuancesTable rows={rows.slice(0, shown)} />
+      {rows.length ? (
+        <div className="flex items-center justify-between text-sm text-ds-muted">
+          <span>{Math.min(shown, rows.length)} shown</span>
+          {rows.length > shown ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={more.pending}
+              onClick={() => void more.run()}
+            >
+              {more.pending ? "Loading…" : "Show more"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {more.error ? <p role="alert">{describeError(more.error).title}</p> : null}
+    </div>
+  );
+}
+
+function IncentivesTab() {
+  const { client, navigate } = useStudio();
+  const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
+  const writable =
+    billing.status === "ready" &&
+    !billing.stale &&
+    billing.data.entitlements.active &&
+    billing.data.entitlements.capabilities.incentiveCoupons;
   const program = useResource<AdminIncentiveProgram>(INCENTIVE_PROGRAM_KEY, () =>
     client.getIncentiveProgram(),
   );
   const issuances = useResource<readonly AdminIncentiveIssuance[]>(INCENTIVE_ISSUANCES_KEY, () =>
-    client.listIncentiveIssuances(),
+    client.listIncentiveIssuances({ limit: CODE_PAGE_SIZE + 1 }),
   );
   return (
-    <>
-      <ResourceView resource={program} label="incentive program">
-        {(data) => <IncentiveEditor key={new Date(data.updatedAt).getTime()} program={data} />}
+    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-2">
+      <ResourceView resource={billing} label="reward permissions">
+        {(snapshot) =>
+          snapshot.entitlements.active &&
+          snapshot.entitlements.capabilities.incentiveCoupons ? null : (
+            <div
+              role="alert"
+              className="col-span-full flex items-center gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+            >
+              <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-warning" />
+              <strong className="mr-auto">Your plan does not include thank-you rewards.</strong>
+              <Button variant="secondary" onClick={() => navigate("settings", { tab: "billing" })}>
+                Open Billing
+              </Button>
+            </div>
+          )
+        }
       </ResourceView>
-      <SectionCard title="Recent coupons" description="Latest thank-you coupons sent to customers.">
-        <ResourceView resource={issuances} label="issued coupons">
-          {(rows) => <IssuancesTable rows={rows} />}
+      <div className="min-w-0">
+        <ResourceView resource={program} label="incentive program">
+          {(data) => (
+            <IncentiveEditor
+              key={new Date(data.updatedAt).getTime()}
+              program={data}
+              writable={writable}
+            />
+          )}
         </ResourceView>
-      </SectionCard>
-    </>
+      </div>
+      <ResourceView resource={issuances} label="issued coupons">
+        {(rows) => <CodeHistory key={issuances.settledFetchId} first={rows} />}
+      </ResourceView>
+    </div>
   );
 }
 
 export const QR_HELPER_COPY = "Print this on packaging or in store. It opens your review page.";
 
 type QrKind = "store" | "product";
-
-const QR_KINDS = [
-  { id: "store", label: "Store" },
-  { id: "product", label: "Product" },
-] as const satisfies readonly { readonly id: QrKind; readonly label: string }[];
 
 /** A data URL for an `<img>`: the SVG never enters the page's DOM, so it cannot run script. */
 export function svgDataUrl(svg: string): string {
@@ -1523,17 +1985,35 @@ export function qrError(error: unknown): string {
 }
 
 function QrTab() {
+  const products = useCatalogProducts();
   const { client } = useStudio();
   const [kind, setKind] = useState<QrKind>("store");
   const [productId, setProductId] = useState("");
-  const [code, setCode] = useState<AdminQrCode | null>(null);
+  const [productName, setProductName] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ code: AdminQrCode; alt: string; path: string } | null>(
+    null,
+  );
+  const code = preview?.code;
   const [pagePath, setPagePath] = useState("");
+  const selectedName = productName ?? catalogName(products, productId.trim()) ?? null;
   const generate = useReadAction(
-    (subject: { readonly kind: QrKind; readonly productId: string; readonly path: string }) =>
-      subject.kind === "store"
+    async (subject: {
+      readonly kind: QrKind;
+      readonly productId: string;
+      readonly path: string;
+    }) => ({
+      code: await (subject.kind === "store"
         ? client.getStoreQrCode()
-        : client.getProductQrCode(subject.productId, subject.path || undefined),
-    { onSuccess: setCode },
+        : client.getProductQrCode(subject.productId, subject.path || undefined)),
+      alt:
+        subject.kind === "store"
+          ? "QR code for your store"
+          : selectedName
+            ? `QR code for ${selectedName}`
+            : "QR code for the selected product",
+      path: subject.path,
+    }),
+    { onSuccess: setPreview },
   );
   const id = productId.trim();
   const idError = kind === "product" && id !== "" && !isSafeKey(id);
@@ -1541,40 +2021,71 @@ function QrTab() {
   const pathError = kind === "product" && path !== "" && !isStorefrontPath(path);
   const choose = (next: QrKind) => {
     setKind(next);
-    setCode(null);
+    setPreview(null);
   };
   return (
     <div className="grid min-w-0 gap-6 lg:grid-cols-2">
       <SectionCard
-        title="QR codes"
-        description="A printable code shoppers scan to share an honest review of your store or a product."
+        title="New code"
+        description="Shoppers scan it to review your store or a product."
       >
-        <Segmented label="What the code is for" options={QR_KINDS} value={kind} onChange={choose} />
+        {products.status === "error" ? (
+          <ResourceView resource={products} label="product names">
+            {() => null}
+          </ResourceView>
+        ) : null}
+        <RadioGroup
+          name="qr-kind"
+          legend="What the code is for"
+          options={[
+            { value: "store", label: "The store" },
+            { value: "product", label: "A product" },
+          ]}
+          value={kind}
+          onValueChange={(v) => choose(v === "store" ? "store" : "product")}
+        />
         {kind === "product" ? (
-          <Field
-            label="Product ID or SKU"
-            hint="The ID your store uses for the product."
-            error={idError ? "Use up to 128 letters, numbers and _ : . / - only." : null}
-          >
-            {(inputId) => (
-              <input
-                id={inputId}
-                autoComplete="off"
-                spellCheck={false}
-                maxLength={128}
-                className={`${inputClass} font-mono`}
-                value={productId}
-                onChange={(event) => {
-                  setProductId(event.currentTarget.value);
-                  setCode(null);
-                }}
-              />
-            )}
-          </Field>
+          <div className="space-y-3">
+            <Field label="Product">
+              {(inputId) => (
+                <ProductPicker
+                  id={inputId}
+                  value={id ? { id, name: selectedName } : null}
+                  pageReviews={[]}
+                  onChange={(item) => {
+                    setProductId(item?.id ?? "");
+                    setProductName(item?.name ?? null);
+                    setPreview(null);
+                  }}
+                />
+              )}
+            </Field>
+            <Field
+              label="Product ID or SKU"
+              hint="The ID your store uses for the product."
+              error={idError ? "Use up to 128 letters, numbers and _ : . / - only." : null}
+            >
+              {(inputId) => (
+                <input
+                  id={inputId}
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={128}
+                  className={`${inputClass} font-mono`}
+                  value={productId}
+                  onChange={(event) => {
+                    setProductId(event.currentTarget.value);
+                    setProductName(null);
+                    setPreview(null);
+                  }}
+                />
+              )}
+            </Field>
+          </div>
         ) : null}
         {kind === "product" ? (
           <Field
-            label="Product page path"
+            label="Product page (optional)"
             hint="Optional. The product's page on your store, so a scan opens it at the reviews. Without it, a scan opens your home page."
             error={
               pathError
@@ -1593,7 +2104,6 @@ function QrTab() {
                 value={pagePath}
                 onChange={(event) => {
                   setPagePath(event.currentTarget.value);
-                  setCode(null);
                 }}
               />
             )}
@@ -1602,20 +2112,19 @@ function QrTab() {
         <p className="text-sm text-ds-muted">{QR_HELPER_COPY}</p>
         <div>
           <Button
-            variant="ink"
+            variant={code ? "secondary" : "ink"}
             size="md"
             disabled={
               generate.pending || (kind === "product" && (id === "" || idError || pathError))
             }
             onClick={() => {
-              setCode(null);
               void generate.run({ kind, productId: id, path });
             }}
           >
-            {generate.pending ? "Generating…" : "Generate code"}
+            {generate.pending ? "Generating…" : "Make code"}
           </Button>
         </div>
-        {generate.error && !code ? (
+        {generate.error ? (
           <p
             role="alert"
             className="min-w-0 rounded-ds-md border border-ds-danger bg-ds-card p-3 text-sm text-ds-foreground"
@@ -1624,27 +2133,36 @@ function QrTab() {
           </p>
         ) : null}
       </SectionCard>
-      <SectionCard
-        title="Preview"
-        description="The code links through Archway Reviews, so printed codes keep working if your store's address changes."
-      >
-        {code ? (
+      <SectionCard title={preview?.alt.replace(/^QR code for /, "") ?? "Preview"}>
+        {code && preview ? (
           <div className="min-w-0 space-y-4">
+            {kind === "product" && path !== preview.path ? (
+              <p role="status">
+                This is the last code you made. Download and copy still use the link below.
+              </p>
+            ) : null}
             <img
               data-qr-preview=""
               src={svgDataUrl(code.svg)}
-              alt={kind === "store" ? "QR code for your store" : `QR code for product ${id}`}
+              alt={preview.alt}
               className="mx-auto block size-56 rounded-ds-sm border border-ds-line bg-white"
             />
-            <CopyField label="Link in the code" value={code.targetUrl} />
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Button variant="secondary" size="md" onClick={() => downloadSvg(code)}>
-                Download SVG
-              </Button>
-              <Mono>{code.filename}</Mono>
-            </div>
+            <CopyField
+              copyLabel="Copy link"
+              label="Link in the code"
+              value={code.targetUrl}
+              action={
+                <Button variant="primary" size="md" onClick={() => downloadSvg(code)}>
+                  Download
+                </Button>
+              }
+            />
+            <p className="text-xs text-ds-muted">
+              Check the link before printing or changing the product page.
+            </p>
+            <Mono>{code.filename}</Mono>
           </div>
-        ) : (
+        ) : products.status !== "ready" ? null : (
           <Empty
             title="No code yet"
             description="Choose the store or a product, then generate a code."
@@ -1660,10 +2178,7 @@ export function CollectView(): ReactNode {
   // The email editor sits beside a 600px preview, so that tab uses the full width.
   return (
     <Page wide={activeTab(location) === "email"}>
-      <PageHeader
-        title="Collect"
-        description="Send review requests after delivery by email or text, manage thank-you coupons, print QR codes, and ask custom questions."
-      />
+      <PageHeader title="Requests" />
       <RouteTabs
         panels={{
           requests: <RequestsTab />,

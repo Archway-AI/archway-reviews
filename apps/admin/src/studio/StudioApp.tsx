@@ -1,5 +1,14 @@
+import { ArchwayMark } from "@archwayai/ui/brand";
+import { productLabel } from "./views/reviews/product.ts";
+import { DraftNavigation } from "./DraftGuard.tsx";
+import type { UnsavedChangesHandle } from "@archwayai/ui";
+import { FrameSearchControl } from "@archwayai/ui/frame";
 import {
-  ArchwayMark,
+  Card,
+  CardHeader,
+  CardTitle,
+  CardContent,
+  Toast,
   Badge,
   Button,
   Dialog,
@@ -8,7 +17,21 @@ import {
   DialogTitle,
 } from "@archwayai/ui";
 import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
-import { ArrowLeft, LogIn, Moon, Search, Sun } from "lucide-react";
+import {
+  ArrowLeft,
+  Moon,
+  Search,
+  Sun,
+  Star,
+  Package,
+  MessageCircle,
+  Reply,
+  LayoutGrid,
+  Upload,
+  Settings,
+  ListChecks,
+  ArrowUpRight,
+} from "lucide-react";
 import {
   Suspense,
   type ComponentType,
@@ -29,6 +52,7 @@ import {
   isOtherStore,
   planSilentSignIn,
   safeLocalStorage,
+  safeGetItem,
   safeSetItem,
   StorageUnavailableError,
   storeIdParam,
@@ -71,8 +95,9 @@ import {
   isShadowModeActive,
   resolveActiveStoreDisplay,
   resolveOperatorDisplayName,
+  resolveOperatorEmail,
 } from "./shell-chrome.ts";
-import { ShellDisplayContext, useShellDisplay } from "./ui.tsx";
+import { useDialogFocus, ShellDisplayContext, useShellDisplay } from "./ui.tsx";
 
 declare module "react" {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -103,43 +128,55 @@ function currentLocation(basePath = ""): StudioLocation {
   );
 }
 
-function readThemeMode(): "light" | "dark" {
-  if (typeof document === "undefined") return "light";
-  return document.documentElement.getAttribute("data-ds-mode") === "dark" ? "dark" : "light";
-}
-
-function useThemeMode(): readonly ["light" | "dark", () => void] {
-  const [mode, setMode] = useState<"light" | "dark">("light");
-  useEffect(() => setMode(readThemeMode()), []);
-  const toggle = useCallback(() => {
-    const next = readThemeMode() === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-ds-mode", next);
-    // Storage may be blocked in an embedded frame; the toggle still applies to this page.
-    safeSetItem(safeLocalStorage(), THEME_STORAGE_KEY, next);
-    setMode(next);
-  }, []);
-  return [mode, toggle];
+type ThemeMode = "light" | "dark" | "auto";
+function useThemeMode() {
+  const [value, setMode] = useState<ThemeMode>(() => {
+    const saved = safeGetItem(safeLocalStorage(), THEME_STORAGE_KEY);
+    return saved === "light" || saved === "dark" ? saved : "auto";
+  });
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const apply = () =>
+      document.documentElement.setAttribute(
+        "data-ds-mode",
+        value === "auto" ? (media?.matches ? "dark" : "light") : value,
+      );
+    apply();
+    if (value !== "auto") return;
+    media?.addEventListener?.("change", apply);
+    return () => media?.removeEventListener?.("change", apply);
+  }, [value]);
+  return {
+    value,
+    onChange: (next: ThemeMode) => {
+      safeSetItem(safeLocalStorage(), THEME_STORAGE_KEY, next);
+      setMode(next);
+    },
+  };
 }
 
 function ThemeToggle() {
-  const [mode, toggle] = useThemeMode();
-  const label = mode === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  const theme = useThemeMode();
+  const dark =
+    theme.value === "dark" ||
+    (theme.value === "auto" &&
+      typeof document !== "undefined" &&
+      document.documentElement.getAttribute("data-ds-mode") === "dark");
+  const label = dark ? "Switch to light mode" : "Switch to dark mode";
   return (
-    <Button size="sm" variant="ghost" aria-label={label} title={label} onClick={toggle}>
-      {mode === "dark" ? (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={label}
+      title={label}
+      onClick={() => theme.onChange(dark ? "light" : "dark")}
+    >
+      {dark ? (
         <Sun aria-hidden="true" className="size-4" />
       ) : (
         <Moon aria-hidden="true" className="size-4" />
       )}
     </Button>
-  );
-}
-
-function ModeBadge({ session }: { readonly session: StudioSession }) {
-  return (
-    <Badge tone={session.mode === "live" ? "ok" : "accent"} data-workspace-mode={session.mode}>
-      {session.mode === "live" ? "Live store" : "Sample data"}
-    </Badge>
   );
 }
 
@@ -164,14 +201,16 @@ function StoreLabel() {
 const AuthContext = createContext<StudioAuth | null>(null);
 
 interface Command {
+  readonly detail?: string;
+  readonly icon?: React.ReactNode;
   readonly id: string;
   readonly label: string;
-  readonly group: "Sections" | "Actions";
+  readonly group: "Sections" | "Actions" | "Reviews" | "Products" | "Questions";
   readonly run: () => void;
 }
 
 function useCommands(setupIncomplete: boolean): readonly Command[] {
-  const { navigate, setFocus, session } = useStudio();
+  const { navigate, session } = useStudio();
   return useMemo(() => {
     const sections: Command[] = [];
     for (const route of [...PRIMARY_ROUTE_IDS, ...UTILITY_ROUTE_IDS]) {
@@ -193,33 +232,37 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
     const actions: Command[] = [
       {
         id: "act:queue",
+        icon: <Star size={16} />,
         label: "Moderate pending reviews",
         group: "Actions",
         run: () => navigate("reviews", { tab: "queue" }),
       },
       {
         id: "act:reply",
+        icon: <Reply size={16} />,
         label: "Reply to a published review",
         group: "Actions",
         run: () => navigate("reviews", { tab: "published" }),
       },
       {
         id: "act:widgets",
+        icon: <LayoutGrid size={16} />,
         label: "Edit widgets in focus mode",
         group: "Actions",
         run: () => {
-          navigate("widgets");
-          setFocus(true);
+          navigate("widgets", { focus: true });
         },
       },
       {
         id: "act:import",
+        icon: <Upload size={16} />,
         label: "Import reviews from another app",
         group: "Actions",
         run: () => navigate("catalog", { tab: "importers" }),
       },
       {
         id: "act:config",
+        icon: <Settings size={16} />,
         label: "Edit advanced config",
         group: "Actions",
         run: () => navigate("settings", { tab: "config" }),
@@ -228,6 +271,7 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
         ? [
             {
               id: "act:setup",
+              icon: <ListChecks size={16} />,
               label: "Finish setup",
               group: "Actions" as const,
               run: () => navigate("settings", { tab: "setup" }),
@@ -238,6 +282,7 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
         ? [
             {
               id: "act:console",
+              icon: <ArrowUpRight size={16} />,
               label: "Return to Archway Console",
               group: "Actions" as const,
               run: () => window.location.assign(session.consoleUrl ?? "/"),
@@ -246,42 +291,156 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
         : []),
     ];
     return [...sections, ...actions];
-  }, [navigate, setFocus, session.consoleUrl, setupIncomplete]);
+  }, [navigate, session.consoleUrl, setupIncomplete]);
 }
 
+async function searchRecords(
+  client: ReviewsAdminClient,
+  navigate: ReturnType<typeof useStudio>["navigate"],
+  needle: string,
+  questionsPage: { current: ReturnType<typeof client.listQaQueue> | null },
+) {
+  const [reviews, products, questions] = await Promise.allSettled([
+    client.listDecidedReviews({ search: needle, limit: 5 }),
+    client.listProducts({ search: needle, limit: 5 }),
+    (questionsPage.current ??= client.listQaQueue({ state: "all", limit: 50 })),
+  ]);
+
+  if (questions.status === "rejected") questionsPage.current = null;
+  const rows: Command[] = [];
+  if (reviews.status === "fulfilled")
+    for (const r of reviews.value.items)
+      rows.push({
+        id: "review-" + r.id,
+        label: r.title || r.body,
+        icon: <Star size={16} />,
+        detail: [
+          r.authorDisplayName ?? "Anonymous",
+          r.rating === 1 ? "1 star" : r.rating + " stars",
+          productLabel(r.productId, r.productName),
+        ].join(", "),
+        group: "Reviews",
+        run: () =>
+          navigate("reviews", {
+            tab: "published",
+            target: { kind: "review", id: r.id, query: needle },
+          }),
+      });
+  if (products.status === "fulfilled")
+    for (const p of products.value)
+      rows.push({
+        id: "product-" + p.productId,
+        label:
+          p.name &&
+          products.value.some((other) => other.name === p.name && other.productId !== p.productId)
+            ? p.name + " · " + p.productId
+            : productLabel(p.productId, p.name),
+        group: "Products",
+        icon: <Package size={16} />,
+        detail: p.reviewCount === 1 ? "1 review" : p.reviewCount + " reviews",
+        run: () =>
+          navigate("reviews", {
+            tab: "published",
+            target: { kind: "product", id: p.productId, name: p.name },
+          }),
+      });
+  if (questions.status === "fulfilled")
+    for (const q of questions.value
+      .filter((question) =>
+        [question.body, question.authorDisplayName].some((v) => v?.toLowerCase().includes(needle)),
+      )
+      .slice(0, 5))
+      rows.push({
+        id: "question-" + q.id,
+        label: q.body,
+        group: "Questions",
+        icon: <MessageCircle size={16} />,
+        detail: q.authorDisplayName ?? "Anonymous",
+        run: () => navigate("reviews", { tab: "qa", target: { kind: "question", id: q.id } }),
+      });
+  return { rows, failed: [reviews, products, questions].some((r) => r.status === "rejected") };
+}
 export function CommandDialog(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly commands: readonly Command[];
 }) {
+  const focus = useDialogFocus();
+  const selectedCommand = useRef<Command | undefined>(undefined);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const needle = query.trim().toLowerCase();
-  const matches = needle
+  const { client, navigate } = useStudio();
+  // Only questions need a local text match. Reuse one page per open dialog.
+  const questionsPage = useRef<ReturnType<typeof client.listQaQueue> | null>(null);
+  useEffect(() => {
+    questionsPage.current = null;
+  }, [client, props.open]);
+  const [results, setResults] = useState<{
+    query: string;
+    rows: Command[];
+    failed: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (!props.open || !needle || needle.length > 120) return;
+    let live = true;
+    const timer = setTimeout(async () => {
+      const { rows, failed } = await searchRecords(client, navigate, needle, questionsPage);
+      if (!live) return;
+      setResults({
+        query: needle,
+        rows,
+        failed,
+      });
+    }, 250);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [needle, props.open, client, navigate]);
+  const found = needle && results?.query === needle ? results : null;
+  const pages = needle
     ? props.commands.filter((c) => c.label.toLowerCase().includes(needle))
     : props.commands;
+  const matches = [...pages, ...(found?.rows ?? [])];
+  const active = matches[cursor]?.id;
+  useEffect(() => {
+    if (active) document.getElementById("cmd-" + active)?.scrollIntoView?.({ block: "nearest" });
+  }, [active]);
   const close = (command?: Command) => {
+    selectedCommand.current = command;
     props.onOpenChange(false);
+    setResults(null);
     setQuery("");
     setCursor(0);
-    command?.run();
   };
   return (
     <Dialog open={props.open} onOpenChange={(open) => (open ? props.onOpenChange(true) : close())}>
-      <DialogContent className="w-[calc(100vw-2rem)] max-w-lg p-0">
-        <DialogTitle className="sr-only">Quick jump</DialogTitle>
+      <DialogContent
+        onOpenAutoFocus={focus.onOpenAutoFocus}
+        onCloseAutoFocus={(event) => {
+          // Release the dialog focus trap before a record takes focus.
+          focus.onCloseAutoFocus(event);
+          const selected = selectedCommand.current;
+          selectedCommand.current = undefined;
+          selected?.run();
+        }}
+        className="w-[calc(100vw-2rem)] max-w-2xl p-0 sm:!top-[10vh] sm:!translate-y-0"
+      >
+        <DialogTitle className="px-4 pt-4 text-base font-semibold">Search Reviews</DialogTitle>
         <DialogDescription className="sr-only">
           Search sections and actions, then press Enter.
         </DialogDescription>
         <div className="flex items-center gap-2 border-b border-ds-line px-3 py-2.5">
           <Search aria-hidden="true" className="size-4 shrink-0 text-ds-muted" />
           <input
-            autoFocus
             role="combobox"
             aria-expanded="true"
             aria-controls="studio-command-list"
             aria-activedescendant={matches[cursor] ? `cmd-${matches[cursor].id}` : undefined}
-            placeholder="Jump to a section or action…"
+            aria-label="Search Reviews"
+            maxLength={120}
+            placeholder="Search reviews, products, questions and pages"
             className="min-w-0 flex-1 bg-transparent text-sm text-ds-foreground outline-none"
             value={query}
             onChange={(event) => {
@@ -306,10 +465,12 @@ export function CommandDialog(props: {
           id="studio-command-list"
           role="listbox"
           aria-label="Results"
-          className="max-h-80 overflow-y-auto p-1.5"
+          className="max-h-[60dvh] overflow-y-auto p-1.5"
         >
           {matches.length === 0 ? (
-            <li className="px-3 py-6 text-center text-sm text-ds-muted">No matches.</li>
+            <li className="px-3 py-6 text-center text-sm text-ds-muted">
+              {needle && !found ? "Searching…" : "No matches."}
+            </li>
           ) : (
             matches.map((command, index) => (
               <li
@@ -317,7 +478,7 @@ export function CommandDialog(props: {
                 id={`cmd-${command.id}`}
                 role="option"
                 aria-selected={index === cursor}
-                className={`flex cursor-pointer items-center justify-between gap-3 rounded-ds-sm px-3 py-2 text-sm ${index === cursor ? "bg-ds-hover text-ds-foreground" : "text-ds-muted"}`}
+                className={`flex cursor-pointer flex-col gap-0.5 rounded-ds-sm px-3 py-2 text-sm ${index === cursor ? "bg-ds-hover text-ds-foreground" : "text-ds-muted"}`}
                 onMouseEnter={() => setCursor(index)}
                 onClick={() => close(command)}
               >
@@ -327,26 +488,20 @@ export function CommandDialog(props: {
             ))
           )}
         </ul>
+        <div className="flex gap-4 border-t border-ds-line px-4 py-2 text-xs text-ds-muted">
+          <span>↑ ↓ Move</span>
+          <span>Enter Open</span>
+          <span>Esc Close</span>
+        </div>
+        {needle ? (
+          <p role="status" className="border-t border-ds-line px-4 py-2 text-xs text-ds-muted">
+            {found?.failed
+              ? "Some records could not be loaded."
+              : "Decided reviews, products and the latest 50 questions"}
+          </p>
+        ) : null}
       </DialogContent>
     </Dialog>
-  );
-}
-
-function QuickJumpButton({ onOpen }: { readonly onOpen: () => void }) {
-  return (
-    <Button
-      size="sm"
-      variant="secondary"
-      onClick={onOpen}
-      aria-label="Quick jump"
-      aria-keyshortcuts="Meta+K Control+K"
-    >
-      <Search aria-hidden="true" className="size-3.5" />
-      <span className="hidden sm:inline">Jump to</span>
-      <kbd className="hidden rounded border border-ds-line px-1 text-[0.6875rem] text-ds-muted md:inline">
-        ⌘K
-      </kbd>
-    </Button>
   );
 }
 
@@ -360,21 +515,30 @@ export function EmbeddedNav() {
       className="min-w-0 overflow-x-auto border-b border-ds-line px-3"
     >
       <ul className="flex w-max min-w-full gap-1 py-1.5">
-        {[...PRIMARY_ROUTE_IDS, ...UTILITY_ROUTE_IDS].map((route) => {
+        {(session.shopifyEmbedded
+          ? PRIMARY_ROUTE_IDS.filter((r) => r !== "analytics")
+          : [...PRIMARY_ROUTE_IDS, ...UTILITY_ROUTE_IDS]
+        ).map((route) => {
           const active = location.route === route;
           return (
             <li key={route}>
               <a
                 href={studioHref(route, {
                   embedded: true,
+                  ...(session.shopifyEmbedded && route === "catalog" ? { tab: "syndication" } : {}),
                   basePath: session.basePath ?? "",
                   storeId: addressStoreId(),
                 })}
                 aria-current={active ? "page" : undefined}
-                onClick={onClick(route)}
-                className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-card font-medium text-ds-foreground shadow-sm" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
+                onClick={onClick(
+                  route,
+                  session.shopifyEmbedded && route === "catalog" ? { tab: "syndication" } : {},
+                )}
+                className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-selected font-medium text-ds-foreground" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
               >
-                {STUDIO_ROUTES[route].label}
+                {session.shopifyEmbedded && route === "catalog"
+                  ? "Shared reviews"
+                  : STUDIO_ROUTES[route].label}
               </a>
             </li>
           );
@@ -450,8 +614,15 @@ function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
             <span>Shadow</span>
           </Badge>
         ) : null}
-        <ModeBadge session={session} />
-        <QuickJumpButton onOpen={props.onOpenCommands} />
+        {session.mode === "live" ? (
+          <Badge tone="ok" data-workspace-mode="live">
+            Live store
+          </Badge>
+        ) : null}
+        <FrameSearchControl
+          appName="Reviews"
+          search={{ label: "Search Reviews", shortcut: "⌘K", onOpen: props.onOpenCommands }}
+        />
         <ThemeToggle />
       </div>
     </header>
@@ -468,31 +639,18 @@ function NoticeRegion({
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed top-14 right-3 left-3 z-50 flex flex-col items-end gap-2 sm:left-auto sm:w-96"
+      className="pointer-events-none fixed bottom-5 left-1/2 z-50 flex w-[min(24rem,94vw)] -translate-x-1/2 flex-col items-center gap-2"
     >
       {notices.map((notice) => (
-        <div
+        <Toast
           key={notice.id}
           role={notice.tone === "err" ? "alert" : "status"}
-          className={`pointer-events-auto w-full min-w-0 rounded-ds-md border bg-ds-card p-3 text-sm shadow-md [overflow-wrap:anywhere] ${notice.tone === "err" ? "border-ds-danger" : notice.tone === "warn" ? "border-ds-warning" : "border-ds-line"}`}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="font-medium text-ds-foreground">{notice.title}</p>
-              {notice.description ? (
-                <p className="mt-0.5 text-ds-muted">{notice.description}</p>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              aria-label="Dismiss"
-              className="text-ds-muted hover:text-ds-foreground"
-              onClick={() => dismiss(notice.id)}
-            >
-              ×
-            </button>
-          </div>
-        </div>
+          tone={notice.tone}
+          title={notice.title}
+          description={notice.description}
+          {...(notice.tone === "ink" ? {} : { onDismiss: () => dismiss(notice.id) })}
+          className="pointer-events-auto w-full min-w-0 [overflow-wrap:anywhere]"
+        />
       ))}
     </div>
   );
@@ -510,11 +668,10 @@ function StudioFrame(props: {
   const progress = setupData
     ? setupProgress(setupData, confirmedSteps, session.shopifyApiKey)
     : null;
-  const pendingCount = setupData ? setupData.counts.pendingModeration : null;
   const commands = useCommands(progress !== null && !progress.complete);
   const auth = useContext(AuthContext);
   const authStatus = useAuthStatus(auth);
-  const [themeMode, toggleTheme] = useThemeMode();
+  const theme = useThemeMode();
   const signedIn = auth?.oidc != null && authStatus === "signed-in";
   const accessToken = signedIn ? auth.getAccessToken() : null;
   const consoleFrame = useConsoleFrame({
@@ -554,19 +711,44 @@ function StudioFrame(props: {
     }
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setCommandsOpen((open) => !open);
+  const { client, navigate } = useStudio();
+  const search = useCallback(
+    async (query: string, signal: AbortSignal) => {
+      const needle = query.trim().toLowerCase();
+      const matches = commands.filter((c) =>
+        needle ? c.label.toLowerCase().includes(needle) : c.group === "Actions",
+      );
+      if (needle && needle.length <= 120) {
+        const { rows, failed } = await searchRecords(client, navigate, needle, { current: null });
+        if (signal.aborted) return [];
+        if (failed && !rows.length && !matches.length) throw Error("Search failed");
+        matches.push(...rows);
+        return matches.map((c) => ({
+          id: c.id,
+          label: c.label,
+          group: c.group === "Actions" ? "Do" : c.group,
+          icon: c.icon ?? <Search size={16} />,
+          detail: c.detail,
+          onSelect: c.run,
+          ...(failed
+            ? {
+                detail: [c.detail, "Some records could not be loaded."].filter(Boolean).join(" · "),
+              }
+            : {}),
+        }));
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
+      return matches.map((c) => ({
+        id: c.id,
+        label: c.label,
+        group: "Do",
+        icon: c.icon,
+        onSelect: c.run,
+      }));
+    },
+    [client, navigate, commands],
+  );
   const View = props.views[location.route];
-  const openCommands = () => setCommandsOpen(true);
+  const openCommands = useCallback(() => setCommandsOpen(true), []);
   const page = (
     <>
       <RefreshBanner />
@@ -595,23 +777,14 @@ function StudioFrame(props: {
           storeName={storeDisplay.name}
           operatorName={operatorName}
           shadowMode={shadowMode}
-          progress={progress}
-          pendingCount={pendingCount}
-          focusBackLabel={location.focus ? FOCUS_BACK[location.route] : undefined}
-          onOpenCommands={openCommands}
-          accountItems={[
-            {
-              label: themeMode === "dark" ? "Use light mode" : "Use dark mode",
-              onSelect: toggleTheme,
-            },
-            ...(signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []),
-          ]}
+          focusBackLabel={
+            location.focus && location.route !== "widgets" ? FOCUS_BACK[location.route] : undefined
+          }
+          theme={theme}
+          email={resolveOperatorEmail(accessToken, consoleFrame)}
+          search={search}
+          accountItems={signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []}
         >
-          {session.mode === "sample" ? (
-            <p className="mb-4">
-              <ModeBadge session={session} />
-            </p>
-          ) : null}
           {page}
         </ReviewsFrame>
         {dialog}
@@ -635,7 +808,8 @@ function StudioFrame(props: {
           className="archway-shell__content min-w-0"
           data-route={location.route}
         >
-          {session.shopifyEmbedded ? <ShopifyNavMenu /> : <EmbeddedNav />}
+          {session.shopifyEmbedded ? <ShopifyNavMenu /> : null}
+          <EmbeddedNav />
           {page}
         </main>
         {dialog}
@@ -686,24 +860,23 @@ function AuthScreen(props: {
   readonly gate: "sign-in" | "unauthenticated";
 }) {
   return (
-    <main
-      data-auth-screen={props.gate}
-      className="grid min-h-svh place-items-center bg-ds-ground p-6 text-ds-foreground"
-    >
-      <div className="w-full max-w-sm min-w-0 space-y-5 rounded-ds-lg border border-ds-line bg-ds-card p-6 shadow-sm">
-        <div className="flex items-center gap-2">
-          <ArchwayMark />
-          <span className="text-sm font-medium text-ds-muted">Archway Reviews</span>
-        </div>
-        <h1 className="text-xl font-semibold tracking-tight">{props.title}</h1>
-        {props.children}
-      </div>
+    <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
+      <Card data-auth-screen={props.gate} className="mx-auto w-full max-w-md">
+        <CardHeader>
+          <CardTitle>{props.title}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid size-10 place-items-center rounded-ds-md bg-black text-white">
+            <ArchwayMark size={28} title="Archway" />
+          </div>
+          {props.children}
+        </CardContent>
+      </Card>
     </main>
   );
 }
 
-export const STORAGE_BLOCKED_COPY =
-  "Browser storage is blocked. Allow site storage or open in a regular window to sign in.";
+export const STORAGE_BLOCKED_COPY = "Allow browser storage for Reviews and try again.";
 
 export function SignInScreen(props: {
   readonly auth: StudioAuth;
@@ -774,15 +947,20 @@ export function SignInScreen(props: {
 
   if (autoRedirecting) {
     return (
-      <AuthScreen title="Connecting to Archway Console…" gate="sign-in">
+      <AuthScreen title="Opening Archway Console" gate="sign-in">
         <p
           role="status"
           aria-live="polite"
           data-sign-in-redirecting=""
           className="text-sm text-ds-muted"
         >
-          Signing you in with your Archway Console session.
+          Use your Console account to open Reviews.
         </p>
+        <div className="border-t border-ds-line pt-3">
+          <Button disabled variant="secondary">
+            Opening Archway Console…
+          </Button>
+        </div>
       </AuthScreen>
     );
   }
@@ -797,15 +975,19 @@ export function SignInScreen(props: {
 
   return (
     <AuthScreen
-      title={isSignedOut ? "You're signed out" : "Sign in with Archway Console"}
+      title={
+        props.expired || reason === "expired"
+          ? "Your session ended"
+          : isSignedOut
+            ? "You're signed out"
+            : "Sign in to Reviews"
+      }
       gate="sign-in"
     >
       <p data-sign-in-reason={reason ?? undefined} className="text-sm text-ds-muted">
         {props.expired || reason === "expired"
-          ? "Your session ended. Sign in again to keep working on your store's reviews."
-          : isSignedOut
-            ? "Sign in with Archway Console whenever you're ready to reopen your store's reviews."
-            : "Use your Archway Console account to open your store's Reviews Studio."}
+          ? "Sign in again to keep working on your store."
+          : null}
       </p>
       {errorText ? (
         <p role="alert" data-sign-in-error="" className="text-sm text-ds-danger">
@@ -813,7 +995,7 @@ export function SignInScreen(props: {
         </p>
       ) : null}
       {storageBlocked ? (
-        <p role="alert" data-sign-in-storage="" className="text-sm text-ds-danger">
+        <p role="alert" data-sign-in-storage="" className="text-sm text-ds-muted">
           {STORAGE_BLOCKED_COPY}
         </p>
       ) : null}
@@ -831,38 +1013,42 @@ export function SignInScreen(props: {
           .
         </p>
       ) : null}
-      <Button
-        variant="primary"
-        className="w-full"
-        data-sign-in=""
-        disabled={pending}
-        onClick={() => {
-          setPending(true);
-          setStorageBlocked(false);
-          setLocalError(null);
-          void props.auth.signIn().then(
-            (result) => {
-              if (result !== "redirected") setPending(false);
-              setFramed(result === "framed");
-            },
-            (error: unknown) => {
-              setPending(false);
-              if (error instanceof StorageUnavailableError) setStorageBlocked(true);
-              else throw error;
-            },
-          );
-        }}
-      >
-        <LogIn aria-hidden="true" className="size-4" />
-        {pending ? "Opening Archway Console…" : "Sign in with Archway Console"}
-      </Button>
-      {props.storesUrl ? (
-        <p className="text-center text-sm">
-          <a href={props.storesUrl} className="font-medium text-ds-accent underline">
-            Choose another store
-          </a>
-        </p>
-      ) : null}
+      <div className="flex flex-wrap items-center gap-4 border-t border-ds-line pt-3">
+        <Button
+          variant="primary"
+          data-sign-in=""
+          disabled={pending}
+          onClick={() => {
+            setPending(true);
+            setStorageBlocked(false);
+            setLocalError(null);
+            void props.auth.signIn().then(
+              (result) => {
+                if (result !== "redirected") setPending(false);
+                setFramed(result === "framed");
+              },
+              (error: unknown) => {
+                setPending(false);
+                if (error instanceof StorageUnavailableError) setStorageBlocked(true);
+                else setLocalError("Console sign-in could not be started. Try again.");
+              },
+            );
+          }}
+        >
+          {pending
+            ? "Opening Console…"
+            : props.expired || reason === "expired"
+              ? "Sign in"
+              : "Continue with Archway"}
+        </Button>
+        {props.storesUrl ? (
+          <p className="text-center text-sm">
+            <a href={props.storesUrl} className="font-medium text-ds-foreground">
+              Choose another store
+            </a>
+          </p>
+        ) : null}
+      </div>
     </AuthScreen>
   );
 }
@@ -870,18 +1056,12 @@ export function SignInScreen(props: {
 export function UnauthenticatedScreen() {
   return (
     <AuthScreen title="You're not signed in" gate="unauthenticated">
-      <p className="text-sm text-ds-muted">
-        Your session was rejected. Reload to sign in again, or ask an admin to check your Console
-        sign-in settings.
-      </p>
-      <Button
-        variant="primary"
-        className="w-full"
-        data-auth-reload=""
-        onClick={() => window.location.reload()}
-      >
-        Reload
-      </Button>
+      <p className="text-sm text-ds-muted">Reload or ask an admin to check your access.</p>
+      <div className="border-t border-ds-line pt-3">
+        <Button variant="primary" data-auth-reload="" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </div>
     </AuthScreen>
   );
 }
@@ -987,7 +1167,8 @@ function StudioWorkspace(props: StudioAppProps) {
     };
   }, [props.initialLocation, basePath]);
 
-  const go = useCallback(
+  const guard = useRef<UnsavedChangesHandle>(null);
+  const commitLocation = useCallback(
     (next: StudioLocation, replace = false) => {
       setLocation(next);
       if (typeof window === "undefined" || props.initialLocation) return;
@@ -1007,6 +1188,23 @@ function StudioWorkspace(props: StudioAppProps) {
     [embedded, props.initialLocation, basePath],
   );
 
+  const go = useCallback(
+    (next: StudioLocation, replace = false) => {
+      if (guard.current) guard.current.requestLeave(() => commitLocation(next, replace));
+      else commitLocation(next, replace);
+    },
+    [commitLocation],
+  );
+  const follow = (href: string) => {
+    const url = new URL(href, window.location.href);
+    const root = basePath.replace(/\/$/, "");
+    if (
+      Object.values(STUDIO_ROUTES).some((route) => root + route.path === url.pathname) ||
+      url.pathname === root
+    ) {
+      commitLocation(resolveStudioLocation(url.pathname, url.search, url.hash, basePath));
+    } else window.location.assign(href);
+  };
   const runtime = useMemo<StudioRuntime>(
     () => ({
       client: props.client,
@@ -1016,24 +1214,41 @@ function StudioWorkspace(props: StudioAppProps) {
         go({
           route,
           tab: validTab(route, options.tab),
+          ...(options.target ? { target: options.target } : {}),
           focus: options.focus ?? false,
           embedded: location.embedded,
         }),
-      setTab: (tab) => go({ ...location, tab }, true),
-      setFocus: (focus) => go({ ...location, focus }),
+      setTab: (tab) =>
+        go(
+          { route: location.route, focus: location.focus, embedded: location.embedded, tab },
+          true,
+        ),
+      setFocus: (focus) => commitLocation({ ...location, focus }),
       notify,
       confirmedSteps,
       setStepConfirmed,
       revision,
       invalidate: () => setRevision((n) => n + 1),
     }),
-    [props.client, props.session, location, go, notify, confirmedSteps, setStepConfirmed, revision],
+    [
+      props.client,
+      props.session,
+      location,
+      go,
+      commitLocation,
+      notify,
+      confirmedSteps,
+      setStepConfirmed,
+      revision,
+    ],
   );
 
   return (
     <StudioProvider runtime={runtime} {...(props.preload ? { preload: props.preload } : {})}>
       <ConfirmationKeyBridge onKey={setConfirmationKey} />
-      <StudioFrame views={props.views} notices={notices} dismiss={dismiss} />
+      <DraftNavigation.Provider value={{ guard, follow }}>
+        <StudioFrame views={props.views} notices={notices} dismiss={dismiss} />
+      </DraftNavigation.Provider>
     </StudioProvider>
   );
 }

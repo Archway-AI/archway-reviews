@@ -43,6 +43,10 @@ const WARNING = "The buyer may get two emails";
 
 /** The composer for a published review, with the email address filled in. */
 async function composer(...answers: Answer[]) {
+  return openComposer("sam@example.com", ...answers);
+}
+
+async function openComposer(recipient: string, ...answers: Answer[]) {
   const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
   const [first, second] = page.items;
   if (!first || !second) throw new Error("sample has too few published reviews");
@@ -65,9 +69,9 @@ async function composer(...answers: Answer[]) {
   mounted.push(view);
   const { container, runtime } = view;
   const address = () => container.querySelector('input[type="email"]') as HTMLInputElement;
-  const write = (text: string) => setValue(textareaByLabel(container, "Your reply"), text);
+  const write = (text: string) => setValue(textareaByLabel(container, "Reply"), text);
   click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
-  setValue(address(), "sam@example.com");
+  if (recipient) setValue(address(), recipient);
   write("Sorry.");
   return {
     ...view,
@@ -80,8 +84,8 @@ async function composer(...answers: Answer[]) {
     toggleSite: () =>
       click(container.querySelector('[aria-label="Show publicly on site"]') as Element),
     text: () => container.textContent ?? "",
-    async send() {
-      click(byText(container, "button", "Send reply"));
+    async send(label: "Send reply" | "Post reply" = "Send reply") {
+      click(byText(container, "button", label));
       await settle();
       return posted.at(-1)?.replyId;
     },
@@ -91,6 +95,36 @@ async function composer(...answers: Answer[]) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe("sending a reply again", () => {
+  it("leaves an empty buyer address unmarked before typing and after sending", async () => {
+    const view = await openComposer("", sent);
+    const expectEmpty = () => {
+      const address = view.container.querySelector<HTMLInputElement>('input[type="email"]');
+      expect(address?.value).toBe("");
+      expect(address?.getAttribute("aria-invalid")).toBe("false");
+      expect(view.text()).not.toContain("Enter a valid email address.");
+      expect(byText<HTMLButtonElement>(view.container, "button", "Send reply").disabled).toBe(true);
+    };
+    expectEmpty();
+    view.writeTo("sam@example.com");
+    await view.send();
+    expect(view.posted).toHaveLength(1);
+    expectEmpty();
+  });
+
+  it("marks an invalid buyer address and blocks sending to both destinations", async () => {
+    const view = await composer(sent);
+    view.toggleSite();
+    view.writeTo("buyer@");
+    const address = view.container.querySelector('input[type="email"]');
+    expect(address?.getAttribute("aria-invalid")).toBe("true");
+    expect(view.text()).toContain("Enter a valid email address.");
+    const send = byText<HTMLButtonElement>(view.container, "button", "Post and email");
+    expect(send.disabled).toBe(true);
+    view.writeTo("buyer@example.com");
+    expect(address?.getAttribute("aria-invalid")).toBe("false");
+    expect(send.disabled).toBe(false);
+  });
+
   it("recovers a sample reply only for the original command, ID and recipient", async () => {
     const client = createSampleReviewsAdminClient();
     const [item] = (await client.listDecidedReviews({ state: "published", limit: 1 })).items;
@@ -213,7 +247,7 @@ describe("sending a reply again", () => {
     const view = mount(<ReplyComposer item={item} />, { client: { ...client, postReply } });
     mounted.push(view);
     const { container, runtime } = view;
-    const body = textareaByLabel(container, "Your reply");
+    const body = textareaByLabel(container, "Reply");
     const send = async () => {
       click(byText(container, "button", "Send reply"));
       await settle();
@@ -322,7 +356,7 @@ describe("sending a reply again", () => {
     if (!view.container.querySelector('[aria-label="Show publicly on site"][aria-checked="true"]'))
       view.toggleSite();
     view.write("Public answer.");
-    expect(await view.send()).not.toBe(first);
+    expect(await view.send("Post reply")).not.toBe(first);
 
     email();
     view.writeTo("sam@example.com");

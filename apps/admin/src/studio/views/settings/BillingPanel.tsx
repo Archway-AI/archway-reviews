@@ -1,3 +1,8 @@
+import { Disclosure } from "@archwayai/ui";
+import { TriangleAlert } from "lucide-react";
+import { CHANNEL_LABELS } from "../catalog/channels.ts";
+import { SidePanel } from "@archwayai/ui";
+import { SelectField } from "@archwayai/ui";
 import { Badge, Button } from "@archwayai/ui";
 import type { BadgeTone } from "@archwayai/ui";
 import { useRef, useState } from "react";
@@ -6,10 +11,10 @@ import type {
   AdminBillingSubscription,
   ReviewsAdminClient,
 } from "../../../client.ts";
-import { PLAN_CATALOG } from "../../../../../../src/domain/billing.ts";
-import { useAction, useResource, useStudio } from "../../runtime.tsx";
+import { PLAN_CATALOG, planCyclePriceUsd } from "../../../../../../src/domain/billing.ts";
+import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
 import { safeHttpsUrl, type StudioSession } from "../../session.ts";
-import { Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
+import { Field, inputClass, ResourceView, useStoreTime } from "../../ui.tsx";
 
 type Tier = AdminBillingSubscription["planTier"];
 type Interval = AdminBillingSubscription["billingInterval"];
@@ -19,6 +24,7 @@ const TIERS: readonly Tier[] = ["free", "starter", "growth", "scale", "enterpris
 const INTERVALS: readonly Interval[] = ["monthly", "annual"];
 
 const STATUS: Readonly<Record<Status, { readonly label: string; readonly tone: BadgeTone }>> = {
+  unknown: { label: "Unknown status", tone: "warn" },
   trial: { label: "Free trial", tone: "ok" },
   pending: { label: "Waiting for confirmation", tone: "warn" },
   active: { label: "Active", tone: "ok" },
@@ -60,12 +66,13 @@ function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-const COMPARISON_CAPABILITIES = [
-  ["checkoutCro", "Checkout experiments"],
-  ["qaAndAi", "Q&A and AI"],
-  ["videoReviews", "Video reviews"],
-  ["incentiveCoupons", "Incentive coupons"],
-] as const;
+const PLAN_FEATURES: Record<Tier, string> = {
+  free: "Reviews, widgets, Google feed",
+  starter: "Thank-you codes",
+  growth: "Video, questions, checkout, groups, Meta and TikTok",
+  scale: "Everything, with agent access",
+  enterprise: "Everything, on your own contract",
+};
 
 function formatPrice(monthlyPriceUsd: number | null): string {
   if (monthlyPriceUsd === null) return "Custom";
@@ -77,67 +84,123 @@ export function isFreeTier(tier: Tier): boolean {
   return PLAN_CATALOG[tier].monthlyPriceUsd === 0;
 }
 
-export function PlanComparison() {
+type CurrentPlan = Pick<AdminBillingSubscription, "planTier" | "billingInterval" | "status">;
+
+function isCurrentPlan(current: CurrentPlan, tier: Tier, period = current.billingInterval) {
   return (
-    <SectionCard title="Compare plans" description="Prices are per month, billed monthly.">
+    (current.status === "active" || current.status === "past_due") &&
+    current.planTier === tier &&
+    (isFreeTier(tier) || SALES_ONLY_TIERS.includes(tier) || current.billingInterval === period)
+  );
+}
+
+export function PlanComparison({
+  choose,
+  current,
+  period = "monthly",
+}: {
+  period?: Interval;
+  choose?: (tier: Tier) => void;
+  current?: CurrentPlan;
+} = {}) {
+  return (
+    <div className="rounded-ds-md border border-ds-line p-4">
       <div className="min-w-0 overflow-x-auto">
-        <table data-billing-comparison="" className="w-full min-w-0 text-left text-sm">
+        <table
+          data-billing-comparison=""
+          className="w-full min-w-0 text-left text-sm [overflow-wrap:normal] max-sm:block max-sm:[&_tbody]:block max-sm:[&_thead]:block max-sm:[&_tr]:grid max-sm:[&_tr]:grid-cols-3 max-sm:[&_td:nth-child(4)]:col-span-2 max-sm:[&_thead_th:nth-child(n+4)]:sr-only"
+        >
           <thead>
             <tr className="text-xs text-ds-muted">
               <th scope="col" className="py-1 pr-3 font-normal">
                 Plan
               </th>
-              <th scope="col" className="py-1 pr-3 font-normal">
-                Price per month
+              <th scope="col" className="py-1 pr-3 text-right font-normal">
+                A month
               </th>
-              <th scope="col" className="py-1 pr-3 font-normal">
-                Orders per month
+              <th scope="col" className="py-1 pr-3 text-right font-normal">
+                Orders a month
               </th>
               <th scope="col" className="py-1 font-normal">
-                Key features
+                What you get
               </th>
+              {choose ? (
+                <th scope="col">
+                  <span className="sr-only">Change plan</span>
+                </th>
+              ) : null}
             </tr>
           </thead>
           <tbody>
             {TIERS.map((tier) => {
               const plan = PLAN_CATALOG[tier];
-              const included = COMPARISON_CAPABILITIES.filter(
-                ([key]) => plan.capabilities[key],
-              ).map(([, label]) => label);
+              const sameTier = tier === current?.planTier;
+              const upgrade = current && TIERS.indexOf(tier) > TIERS.indexOf(current.planTier);
+              const sales = SALES_ONLY_TIERS.includes(tier);
+              const action = () => {
+                if (sales) return "Contact sales";
+                if (sameTier && isCurrentPlan(current, tier)) return "Change period";
+                if (sameTier && !isFreeTier(tier)) return "Subscribe";
+                return upgrade ? "Upgrade" : "Switch";
+              };
               return (
                 <tr key={tier} data-billing-tier={tier} className="border-t border-ds-line">
                   <th scope="row" className="py-2 pr-3 font-medium text-ds-foreground">
                     {plan.name}
                   </th>
-                  <td className="py-2 pr-3 tabular-nums">{formatPrice(plan.monthlyPriceUsd)}</td>
-                  <td className="py-2 pr-3 tabular-nums">
+                  <td className="py-2 pr-3 text-right tabular-nums">
+                    {formatPrice(
+                      period === "annual" ? plan.annualMonthlyPriceUsd : plan.monthlyPriceUsd,
+                    )}
+                  </td>
+                  <td className="py-2 pr-3 text-right tabular-nums">
                     {plan.monthlyOrderLimit === null
                       ? "No limit"
                       : plan.monthlyOrderLimit.toLocaleString("en-US")}
                   </td>
-                  <td className="py-2 text-ds-muted">
-                    {included.length > 0 ? included.join(", ") : "Core reviews and widgets"}
-                    {plan.capabilities.syndicationChannels.length > 1
-                      ? `, ${plan.capabilities.syndicationChannels.length} feeds`
-                      : ""}
-                  </td>
+                  <td className="py-2 text-ds-muted">{PLAN_FEATURES[tier]}</td>
+                  {choose ? (
+                    <td className="py-2 text-right">
+                      {current && isCurrentPlan(current, tier, period) ? (
+                        <span
+                          aria-current="true"
+                          className="inline-flex items-center gap-1.5 text-xs text-ds-muted"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="size-1.5 rounded-full bg-ds-success"
+                          />
+                          Your plan
+                        </span>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant={upgrade && !sales ? "primary" : "secondary"}
+                          onClick={() => choose(tier)}
+                        >
+                          {action()}
+                        </Button>
+                      )}
+                    </td>
+                  ) : null}
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
-    </SectionCard>
+    </div>
   );
 }
 
 export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot }) {
   const formatTime = useStoreTime();
   const { subscription, entitlements } = props.snapshot;
-  const status = STATUS[subscription.status];
+  const status = STATUS[subscription.status] ?? STATUS.unknown;
   const channels = entitlements.capabilities.syndicationChannels;
+  const price = planCyclePriceUsd(subscription.planTier, subscription.billingInterval);
   return (
-    <SectionCard title="Current plan" badge={<Badge tone={status.tone}>{status.label}</Badge>}>
+    <div className="space-y-3">
       {entitlements.inGracePeriod ? (
         <div
           role="alert"
@@ -151,48 +214,60 @@ export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot 
           </p>
         </div>
       ) : null}
-      <dl className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <dl className="grid min-w-0 divide-ds-line rounded-ds-md border border-ds-line sm:grid-cols-3 sm:divide-x [&>div]:p-4 [&_dd]:text-lg">
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Plan</dt>
+          <dt className="text-xs text-ds-muted">Your plan</dt>
           <dd className="text-sm font-medium text-ds-foreground">
             {capitalize(subscription.planTier)}
           </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Billing</dt>
-          <dd className="text-sm font-medium text-ds-foreground">
-            {capitalize(subscription.billingInterval)}
+          <dd className="text-xs! text-ds-muted">
+            {price === null
+              ? "Custom"
+              : formatPrice(price) +
+                (subscription.billingInterval === "annual" ? " a year" : " a month")}
+          </dd>
+          <dd className="text-xs! text-ds-muted">
+            {capitalize(subscription.billingInterval)} ·{" "}
+            <Badge tone={status.tone}>{status.label}</Badge>
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Current period ends</dt>
-          <dd className="text-sm font-medium text-ds-foreground">
-            {formatTime(subscription.currentPeriodEnd)}
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Orders per month</dt>
-          <dd className="text-sm font-medium tabular-nums text-ds-foreground">
+          <dt className="text-xs text-ds-muted">Orders this month</dt>
+          <dd>—</dd>
+          <dd className="text-xs! text-ds-muted">
+            Plan limit{" "}
             {entitlements.monthlyOrderLimit === null
               ? "No limit"
               : entitlements.monthlyOrderLimit.toLocaleString("en-US")}
           </dd>
         </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-ds-muted">
+            {subscription.status === "active" && !isFreeTier(subscription.planTier)
+              ? "Renews"
+              : "Current period ends"}
+          </dt>
+          <dd className="text-sm font-medium text-ds-foreground">
+            {formatTime(subscription.currentPeriodEnd)}
+          </dd>
+        </div>
       </dl>
-      <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Included features">
-        {CAPABILITIES.map(([key, label]) => (
-          <Badge key={key} tone={entitlements.capabilities[key] ? "ok" : "neutral"}>
-            {label}
-            {entitlements.capabilities[key] ? "" : " (not included)"}
-          </Badge>
-        ))}
-        {channels.map((channel) => (
-          <Badge key={channel} tone="ok">
-            {channel} feed
-          </Badge>
-        ))}
-      </div>
-    </SectionCard>
+      <Disclosure summary="Included features">
+        <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Included features">
+          {CAPABILITIES.map(([key, label]) => (
+            <Badge key={key} tone={entitlements.capabilities[key] ? "ok" : "neutral"}>
+              {label}
+              {entitlements.capabilities[key] ? "" : " (not included)"}
+            </Badge>
+          ))}
+          {channels.map((channel) => (
+            <Badge key={channel} tone="ok">
+              {CHANNEL_LABELS[channel]} feed
+            </Badge>
+          ))}
+        </div>
+      </Disclosure>
+    </div>
   );
 }
 
@@ -282,13 +357,18 @@ export async function runSubscribe(
 }
 
 export function PlanForm(props: {
+  readonly initialTier?: Tier;
+  readonly initialPeriod?: Interval;
+  readonly cancel?: () => void;
   readonly current: AdminBillingSubscription;
   /** Called after a switch to Free, which takes effect at once with no Shopify confirmation. */
   readonly onPlanChanged?: () => void;
 }) {
   const { client, session } = useStudio();
-  const [tier, setTier] = useState<Tier>(props.current.planTier);
-  const [period, setPeriod] = useState<Interval>(props.current.billingInterval);
+  const [tier, setTier] = useState<Tier>(props.initialTier ?? props.current.planTier);
+  const [period, setPeriod] = useState<Interval>(
+    props.initialPeriod ?? props.current.billingInterval,
+  );
   const [trial, setTrial] = useState("");
   const [confirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
   const requestRef = useRef(0);
@@ -311,19 +391,41 @@ export function PlanForm(props: {
         requested,
       ),
   );
+  const failure = subscribe.error ? describeError(subscribe.error) : null;
   const salesOnly = SALES_ONLY_TIERS.includes(tier);
   const free = isFreeTier(tier);
-  const changing = props.current.status === "active" || props.current.status === "trial";
+  const unchanged = isCurrentPlan(props.current, tier, period);
+  const outside = !session.shopifyEmbedded && !free && !salesOnly;
   return (
-    <SectionCard
-      title={changing ? "Change plan" : "Upgrade"}
-      description="Pick a plan and billing period. Paid plans ask you to confirm the charge in Shopify."
-    >
+    <div className="flex min-h-full flex-col gap-4">
+      {props.current.status === "past_due" ? (
+        <p
+          role="alert"
+          className="flex items-center gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-danger" />
+          <span>
+            <strong>Payment past due. </strong>Check your billing details in Shopify.
+          </span>
+        </p>
+      ) : null}
+      {outside ? (
+        <p
+          role="alert"
+          className="flex items-center gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-warning" />
+          <span>
+            <strong>Shopify approval is required. </strong>
+            Open Reviews from Apps in Shopify admin to change paid plans.
+          </span>
+        </p>
+      ) : null}
       <form
-        className="min-w-0 space-y-4"
+        className="flex min-w-0 flex-1 flex-col gap-4"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!trialValid || salesOnly) return;
+          if (!trialValid || salesOnly || outside || unchanged) return;
           void subscribe
             .run(
               {
@@ -339,49 +441,37 @@ export function PlanForm(props: {
             });
         }}
       >
-        <div className="grid min-w-0 gap-4 sm:grid-cols-3">
+        <div className="grid min-w-0 gap-4">
           <Field label="Plan">
             {(id) => (
-              <select
+              <SelectField
                 id={id}
-                className={inputClass}
                 value={tier}
-                onChange={(e) => {
-                  setTier(e.target.value as Tier);
+                onValueChange={(v) => {
+                  setTier(v as Tier);
                   discardConfirmation();
                 }}
-              >
-                {TIERS.map((option) => (
-                  <option key={option} value={option}>
-                    {capitalize(option)}
-                  </option>
-                ))}
-              </select>
+                options={TIERS.map((value) => ({ value, label: capitalize(value) }))}
+              />
             )}
           </Field>
           <Field label="Billing period">
             {(id) => (
-              <select
+              <SelectField
                 id={id}
-                className={inputClass}
                 value={period}
-                onChange={(e) => {
-                  setPeriod(e.target.value as Interval);
+                onValueChange={(v) => {
+                  setPeriod(v as Interval);
                   discardConfirmation();
                 }}
-              >
-                {INTERVALS.map((option) => (
-                  <option key={option} value={option}>
-                    {capitalize(option)}
-                  </option>
-                ))}
-              </select>
+                options={INTERVALS.map((value) => ({ value, label: capitalize(value) }))}
+              />
             )}
           </Field>
           {free ? null : (
             <Field
               label="Free trial days (optional)"
-              hint="0 to 30."
+              hint="0 to 30 days."
               error={trialValid ? null : "Enter a whole number from 0 to 30."}
             >
               {(id) => (
@@ -391,6 +481,7 @@ export function PlanForm(props: {
                   inputMode="numeric"
                   min={0}
                   max={30}
+                  placeholder="0"
                   className={`${inputClass} tabular-nums`}
                   value={trial}
                   onChange={(e) => {
@@ -402,34 +493,55 @@ export function PlanForm(props: {
             </Field>
           )}
         </div>
-        {salesOnly ? (
-          <div data-billing-contact-sales="" className="min-w-0 space-y-2 text-sm">
-            <p className="text-ds-muted">
-              Enterprise uses a custom contract and volume pricing, so it cannot be bought here.
+        <div className="mt-auto flex flex-wrap gap-2 border-t border-ds-line pt-4">
+          {failure ? (
+            <p className="w-full text-sm" role="alert">
+              <strong>{failure.title}. </strong>
+              {failure.description}
             </p>
-            <a
-              href={SALES_CONTACT_URL}
-              className="inline-flex items-center rounded-ds-sm bg-ds-foreground px-3 py-1.5 text-sm font-medium text-ds-card"
+          ) : null}
+          {unchanged && !salesOnly ? (
+            <p className="w-full text-sm text-ds-muted">
+              You already have this plan and billing period.
+            </p>
+          ) : null}
+          {subscribe.blocked && !salesOnly ? (
+            <p className="w-full text-sm text-ds-muted">Verify your store before changing plans.</p>
+          ) : null}
+          {salesOnly ? (
+            <div data-billing-contact-sales="" className="min-w-0 space-y-2 text-sm">
+              <p className="text-ds-muted">
+                Enterprise uses a custom contract and volume pricing, so it cannot be bought here.
+              </p>
+              <a
+                href={SALES_CONTACT_URL}
+                className="inline-flex items-center rounded-ds-sm bg-ds-foreground px-3 py-1.5 text-sm font-medium text-ds-card"
+              >
+                Contact sales
+              </a>
+            </div>
+          ) : (
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={subscribe.disabled || !trialValid || outside || unchanged}
             >
-              Contact sales
-            </a>
-          </div>
-        ) : (
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={subscribe.disabled || !trialValid}
-          >
-            {subscribe.pending
-              ? "Starting…"
-              : free
-                ? "Switch to Free"
-                : changing
-                  ? "Change plan"
-                  : "Upgrade"}
-          </Button>
-        )}
+              {subscribe.pending ? "Starting…" : free ? "Switch to Free" : "Continue to Shopify"}
+            </Button>
+          )}
+          {props.cancel ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={props.cancel}
+              disabled={subscribe.pending}
+            >
+              Cancel
+            </Button>
+          ) : null}
+        </div>
       </form>
       {confirmationUrl && free ? (
         <p role="status" data-billing-free-done="" className="text-sm text-ds-muted">
@@ -438,7 +550,7 @@ export function PlanForm(props: {
       ) : confirmationUrl ? (
         <ConfirmationLink url={confirmationUrl} topLevel={session.shopifyEmbedded} />
       ) : null}
-    </SectionCard>
+    </div>
   );
 }
 
@@ -448,12 +560,58 @@ export function BillingPanel() {
   return (
     <ResourceView resource={resource} label="billing">
       {(snapshot) => (
-        <>
-          <BillingSummary snapshot={snapshot} />
-          <PlanComparison />
-          <PlanForm current={snapshot.subscription} onPlanChanged={resource.reload} />
-        </>
+        <BillingOptions
+          key={snapshot.subscription.billingInterval}
+          snapshot={snapshot}
+          reload={resource.reload}
+        />
       )}
     </ResourceView>
+  );
+}
+
+function BillingOptions({
+  snapshot,
+  reload,
+}: {
+  snapshot: AdminBillingSnapshot;
+  reload: () => void;
+}) {
+  const [period, setPeriod] = useState(snapshot.subscription.billingInterval);
+  const [selected, select] = useState<Tier | null>(null);
+  return (
+    <>
+      <BillingSummary snapshot={snapshot} />
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        Billing period
+        {INTERVALS.map((v) => (
+          <Button
+            key={v}
+            size="sm"
+            aria-pressed={period === v}
+            variant={period === v ? "secondary" : "ghost"}
+            onClick={() => setPeriod(v)}
+          >
+            {v === "monthly" ? "Monthly" : "Yearly"}
+          </Button>
+        ))}
+      </div>
+      <PlanComparison period={period} choose={select} current={snapshot.subscription} />
+      <p className="text-sm text-ds-muted">
+        {period === "annual" ? "Monthly prices are billed yearly. " : ""}Paid plans ask you to
+        confirm the charge before anything changes.
+      </p>
+      {selected ? (
+        <SidePanel title="Change plan" onClose={() => select(null)}>
+          <PlanForm
+            cancel={() => select(null)}
+            initialTier={selected}
+            initialPeriod={period}
+            current={snapshot.subscription}
+            onPlanChanged={reload}
+          />
+        </SidePanel>
+      ) : null}
+    </>
   );
 }

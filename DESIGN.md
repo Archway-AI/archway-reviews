@@ -4,7 +4,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 `DESIGN.md` in `archway-console` lists the agreed drawings. This app's are 4.4 Reviews with Commerce and 4.2 Reviews inside Shopify.
 
-## Today, 25 December 2026
+## Today, 26 December 2026
 
 - In its own window, every page is in the shared frame, with or without Console. Without Console the frame gets `console="none"`.
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
@@ -12,6 +12,11 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - The setup list has only steps the merchant can finish. "Schedule review requests" is left out where the deployment has no mail provider.
 - Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
 - Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
+- Reviews opens a table of decided reviews with optional cards in Filter. Waiting hides ratings. Questions and Samples have menu entries, and settings has a separate menu. Search uses the existing review and product search methods and the latest 50 questions. Results stay in memory.
+- Standalone Studio uses the tenant store name for its single organization. The session supplies no separate organization name. Console supplies the organization and app names when available. Settings that require a plan keep their approval step.
+- Overview shows unfinished setup as one row under Needs you. The full checklist lives in Setup.
+- Dates use the store time zone. The review panel adds the time and keeps reply and moderation actions in its footer. The list beside it keeps four columns at 460 px and above.
+- Request counts describe current states across the store, including reminders. The most common exit reason comes from the same snapshot.
 - Reviews opens on All reviews. The inbox offers shortcuts for published reviews without replies and store reviews. Save view keeps the applied filters and layout for the signed-in store and operator. Sharing is opt-in. Search text stays out of saved views. Advanced filters use UTC days, source, purchase verification, images, video, media presence and up to 20 products. Export ratings gives leads star counts for all matching decisions with a reminder to select Published for live totals. Needs review stays separate and rating-blind.
 - Personal defaults restore filters and layout only before interaction. The All reviews drawer offers team-only follow-up on demand. Claim and release work, escalate, add tags and update one shared internal note. The feed shows assignment, escalation and tags. Note text stays out of the list and public replies. A stale draft requires an explicit reload.
 - In product fit excerpts, **Check follow-up** shows whether another review is available. **Assign to me** claims that review after an explicit check. The open review keeps one team editor. Preserve keyboard focus and draft text during a list refresh.
@@ -52,3 +57,11 @@ What the shared design asks of this app and not of every app. It is not a list o
 `pnpm start` for the API and `pnpm start:admin` for the Studio.
 
 Change this file in the same pull request as the screens.
+
+## Queue, checkout and reply controls
+
+Questions opens on Waiting. When the queue is empty, See all questions clears the filters. Only an empty, unfiltered first page says “No questions yet”. The navigation shows loading counts while setup refreshes and leaves stale counts out.
+
+Drag a checkout block within its placement or focus the handle and use the up and down arrow keys. Edit opens the panel. Move up and Move down sit beside Show at checkout.
+
+A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes, Send reply emails privately, and Post and email does both.

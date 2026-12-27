@@ -72,6 +72,10 @@ export interface SetupCountsRow {
   readonly publishedReviews: number;
   readonly decidedReviews: number;
   readonly pendingQuestions: number;
+  readonly rejectedReviews?: number;
+  readonly hiddenReviews?: number;
+  readonly publishedQuestions?: number;
+  readonly hiddenQuestions?: number;
   readonly productGroups: number;
   readonly outboundWebhooks: number;
   readonly retailTargets: number;
@@ -87,17 +91,24 @@ export async function setupCounts(
        (select count(*)::int from moderation_alert a
          join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
          where a.tenant_id = $1 and a.kind = 'decision_sla' and ${ALERT_ACTIVE}) as "activeAlerts",
-       (select count(*)::int from review
-         where tenant_id = $1 and state = 'published') as "publishedReviews",
-       (select count(*)::int from review
-         where tenant_id = $1 and state in ('published', 'rejected', 'unpublished')) as "decidedReviews",
-       (select count(*)::int from product_question
-         where tenant_id = $1 and state = 'pending') as "pendingQuestions",
+       decisions.*, questions.*,
        (select count(*)::int from product_review_group where tenant_id = $1) as "productGroups",
        (select count(*)::int from outbound_webhook_endpoint
          where tenant_id = $1 and enabled) as "outboundWebhooks",
        (select count(*)::int from retail_syndication_target
-         where tenant_id = $1 and enabled) as "retailTargets"`,
+         where tenant_id = $1 and enabled) as "retailTargets"
+     from (
+       select count(*)::int as "decidedReviews",
+              (count(*) filter (where state = 'published'))::int as "publishedReviews",
+              (count(*) filter (where state = 'rejected'))::int as "rejectedReviews",
+              (count(*) filter (where state = 'unpublished'))::int as "hiddenReviews"
+       from review where tenant_id = $1 and state in ('published','rejected','unpublished')
+     ) decisions cross join (
+       select (count(*) filter (where state = 'pending'))::int as "pendingQuestions",
+              (count(*) filter (where state = 'published'))::int as "publishedQuestions",
+              (count(*) filter (where state = 'hidden'))::int as "hiddenQuestions"
+       from product_question where tenant_id = $1
+     ) questions`,
     [tenantId],
   );
   return requiredRow(rows);

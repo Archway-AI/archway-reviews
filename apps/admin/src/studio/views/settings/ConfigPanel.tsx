@@ -1,11 +1,25 @@
-import { Badge, Button } from "@archwayai/ui";
+import { isConflict, formatValue, PATH_LABELS } from "../profile-edit.tsx";
+import { PageActions } from "@archwayai/ui/frame";
+import { DraftGuard } from "../../DraftGuard.tsx";
+import {
+  Badge,
+  Button,
+  Disclosure,
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+  DialogHeader,
+  DialogFooter,
+  DialogTrigger,
+} from "@archwayai/ui";
 import { useRef, useState } from "react";
 import type {
   AdminConfigApplyReceipt,
   AdminConfigDiffPlan,
   AdminConfigValidation,
 } from "../../../client.ts";
-import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { describeError, useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
 import {
   ApplyApproval,
   Field,
@@ -51,9 +65,94 @@ function humanize(resource: string): string {
   return resource.replaceAll("_", " ");
 }
 
+// Only expand switches and counts. Endpoint and credential settings stay redacted.
+function changedSettings(
+  label: string,
+  before: unknown,
+  after: unknown,
+): { label: string; now: string; next: string }[] {
+  const rows: { label: string; now: string; next: string }[] = [];
+  let omitted = false;
+  function visit(path: string, left: unknown, right: unknown) {
+    if (left === right) return;
+    if (
+      (typeof left === "boolean" && typeof right === "boolean") ||
+      (typeof left === "number" && typeof right === "number")
+    ) {
+      const key = path.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+      const name =
+        PATH_LABELS[path] ??
+        PATH_LABELS[key] ??
+        (path.startsWith("publishPolicy.checks.") ? "Check for " : "") +
+          humanize(path.split(".").at(-1)!)
+            .replace(/([a-z])([A-Z])/g, "$1 $2")
+            .toLowerCase();
+      rows.push({ label: capitalize(name), now: formatValue(left), next: formatValue(right) });
+      return;
+    }
+    if (
+      left &&
+      right &&
+      typeof left === "object" &&
+      typeof right === "object" &&
+      !Array.isArray(left) &&
+      !Array.isArray(right)
+    ) {
+      for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+        if (!Object.hasOwn(left, key) || !Object.hasOwn(right, key)) {
+          omitted = true;
+          continue;
+        }
+        visit(
+          path + "." + key,
+          (left as Record<string, unknown>)[key],
+          (right as Record<string, unknown>)[key],
+        );
+      }
+    } else if (JSON.stringify(left) !== JSON.stringify(right)) omitted = true;
+  }
+  visit(label, before, after);
+  if (omitted)
+    rows.push({
+      label:
+        label === "publishPolicy"
+          ? "Other review rules"
+          : label === "requestPolicy"
+            ? "Other request settings"
+            : "Other widget settings",
+      now: "—",
+      next: "Updated",
+    });
+  return rows;
+}
+
+function changeRows(plan: AdminConfigDiffPlan) {
+  return plan.operations
+    .filter((operation) => operation.action !== "unchanged")
+    .flatMap((operation) => {
+      const label = humanize(operation.resource);
+      const rows =
+        operation.action === "update" &&
+        (operation.resource === "publish_policy" ||
+          operation.resource === "request_policy" ||
+          operation.resource === "widgets")
+          ? changedSettings(
+              operation.resource === "publish_policy"
+                ? "publishPolicy"
+                : operation.resource === "request_policy"
+                  ? "requestPolicy"
+                  : "widgets",
+              operation.before,
+              operation.after,
+            )
+          : [];
+      return rows.length ? rows : [{ label, now: "—", next: ACTION_LABEL[operation.action] }];
+    });
+}
+
 export function ConfigDiffView(props: { readonly plan: AdminConfigDiffPlan }) {
   const { plan } = props;
-  const changes = plan.operations.filter((operation) => operation.action !== "unchanged");
+  const changes = changeRows(plan);
   return (
     <div className="min-w-0 space-y-3" data-config-diff="">
       <div className="flex flex-wrap items-center gap-2">
@@ -72,15 +171,26 @@ export function ConfigDiffView(props: { readonly plan: AdminConfigDiffPlan }) {
         </ul>
       ) : null}
       {changes.length > 0 ? (
-        <ul className="min-w-0 list-disc space-y-1 pl-5 text-sm text-ds-foreground">
-          {changes.map((operation) => (
-            <li key={`${operation.resource}:${operation.action}`}>
-              {ACTION_LABEL[operation.action]}: {humanize(operation.resource)}
-            </li>
-          ))}
-        </ul>
+        <table className="w-full text-left text-sm [&_tr]:border-b [&_tr]:border-ds-line [&_td]:py-3">
+          <thead>
+            <tr>
+              <th>Setting</th>
+              <th>Now</th>
+              <th>New</th>
+            </tr>
+          </thead>
+          <tbody>
+            {changes.map((row) => (
+              <tr key={row.label}>
+                <td>{row.label}</td>
+                <td>{row.now}</td>
+                <td>{row.next}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       ) : null}
-      <TechnicalDetails>
+      <TechnicalDetails label="Plan details">
         <p className="text-xs">
           Plan hash: <Mono>{plan.plan_hash}</Mono>
         </p>
@@ -162,7 +272,9 @@ export function planFieldsFor(
 export function DryRunResult(props: { readonly receipt: AdminConfigApplyReceipt }) {
   return (
     <div className="min-w-0 space-y-3" role="status" data-config-dry-run="">
-      <p className="text-sm text-ds-foreground">Dry run complete. Nothing was changed.</p>
+      <p className="text-sm text-ds-foreground">
+        Check without applying complete. Nothing was changed.
+      </p>
       <ConfigDiffView plan={props.receipt.plan} />
     </div>
   );
@@ -199,7 +311,7 @@ export function ConfigTextarea(props: {
 }
 
 function ConfigEditor(props: { readonly initial: string }) {
-  const { client, location, setFocus } = useStudio();
+  const { client, location, setFocus, invalidate } = useStudio();
   const [edited, setEdited] = useState<string | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
   const [validation, setValidation] = useState<SourceBound<AdminConfigValidation> | null>(null);
@@ -272,18 +384,26 @@ function ConfigEditor(props: { readonly initial: string }) {
     },
     { invalidate: false },
   );
+  const [confirming, setConfirming] = useState<DiffState | null>(null);
+  const [failedPlan, setFailedPlan] = useState<DiffState | null>(null);
   const apply = useAction(
-    (doc: unknown, current: DiffState) => {
+    async (doc: unknown, current: DiffState) => {
       submittedRef.current = current.text;
-      return client.applyConfigV1({
-        config: doc,
-        dryRun: false,
-        expectedRevision: current.plan.base_revision,
-        planHash: current.plan.plan_hash,
-        idempotencyKey: crypto.randomUUID(),
-      });
+      try {
+        return await client.applyConfigV1({
+          config: doc,
+          dryRun: false,
+          expectedRevision: current.plan.base_revision,
+          planHash: current.plan.plan_hash,
+          idempotencyKey: crypto.randomUUID(),
+        });
+      } catch (error) {
+        setFailedPlan(current);
+        throw error;
+      }
     },
     {
+      errorShownInline: isConflict,
       success: "Configuration applied",
       onSuccess: () => {
         // Compare against the latest draft, not the one captured when Apply started.
@@ -295,6 +415,7 @@ function ConfigEditor(props: { readonly initial: string }) {
     },
   );
 
+  const rejected = isConflict(apply.error) ? failedPlan : null;
   const shownValidation = boundTo(validation, text);
   const shownDiff = diff && diff.text === text ? diff : null;
   const shownDryRun = boundTo(dryRun, text);
@@ -302,55 +423,95 @@ function ConfigEditor(props: { readonly initial: string }) {
 
   const editor = (
     <SectionCard
-      title="Store config JSON"
-      description="Validate and preview changes before applying."
+      title="Settings file"
+      description="Edit, then check. Nothing changes until you apply."
       actions={
-        focus ? null : (
-          <Button size="sm" variant="secondary" onClick={() => setFocus(true)}>
-            Focus mode
+        <>
+          {" "}
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => {
+              const doc = parse();
+              if (doc !== undefined) void diffAction.run(doc, text);
+            }}
+          >
+            Check
           </Button>
-        )
+          {focus ? null : (
+            <Button size="sm" variant="secondary" onClick={() => setFocus(true)}>
+              Focus mode
+            </Button>
+          )}
+        </>
       }
     >
-      <Field
-        label="archway.reviews.config.v1"
-        error={parseError}
-        hint="Edit the JSON, then choose Validate or Diff."
+      {parseError ? (
+        <p role="alert" className="text-sm text-ds-danger">
+          {parseError}
+        </p>
+      ) : null}
+      <Disclosure summary="For developers">
+        <Field
+          label="Settings (JSON)"
+          error={parseError}
+          hint="Edit the JSON, then choose Check to compare it with this store."
+        >
+          {(id) => (
+            <ConfigTextarea
+              id={id}
+              value={text}
+              applying={apply.pending}
+              focus={focus}
+              invalid={parseError !== null}
+              onChange={change}
+            />
+          )}
+        </Field>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => {
+              const doc = parse();
+              if (doc !== undefined) void validate.run(doc, text);
+            }}
+          >
+            Validate
+          </Button>
+        </div>
+      </Disclosure>{" "}
+    </SectionCard>
+  );
+
+  const changeCount = shownDiff ? changeRows(shownDiff.plan).length : undefined;
+  const results = (
+    <>
+      <SectionCard
+        title="What would change"
+        badge={
+          shownDiff ? (
+            <Badge tone="warn">
+              {changeCount} {changeCount === 1 ? "change" : "changes"}
+            </Badge>
+          ) : null
+        }
       >
-        {(id) => (
-          <ConfigTextarea
-            id={id}
-            value={text}
-            applying={apply.pending}
-            focus={focus}
-            invalid={parseError !== null}
-            onChange={change}
-          />
-        )}
-      </Field>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={busy}
-          onClick={() => {
-            const doc = parse();
-            if (doc !== undefined) void validate.run(doc, text);
-          }}
-        >
-          Validate
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={busy}
-          onClick={() => {
-            const doc = parse();
-            if (doc !== undefined) void diffAction.run(doc, text);
-          }}
-        >
-          Diff
-        </Button>
+        {" "}
+        {shownValidation ? <ValidationView result={shownValidation} /> : null}
+        {shownDiff ? <ConfigDiffView plan={shownDiff.plan} /> : null}
+        {shownDryRun ? <DryRunResult receipt={shownDryRun} /> : null}
+        {!shownValidation && !shownDiff && !shownDryRun ? (
+          <p className="text-sm text-ds-muted">Nothing checked yet.</p>
+        ) : null}
+        <p className="text-[0.8125rem] leading-[1.125rem] text-ds-dim">
+          Addresses for your own systems are under Services and are not in this file.
+        </p>{" "}
+      </SectionCard>
+      <div className="flex items-center justify-between rounded-ds-md border border-ds-line p-4 text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+        Check without applying{" "}
         <Button
           size="sm"
           variant="secondary"
@@ -360,44 +521,99 @@ function ConfigEditor(props: { readonly initial: string }) {
             if (doc !== undefined) void dryRunAction.run(doc, text);
           }}
         >
-          Dry run
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => downloadText("reviews-config.json", text)}>
-          Export JSON
+          Check
         </Button>
       </div>
-    </SectionCard>
-  );
-
-  const results = (
-    <SectionCard title="Results" description="What Validate, Diff and Dry run found.">
-      {shownValidation ? <ValidationView result={shownValidation} /> : null}
-      {shownDiff ? <ConfigDiffView plan={shownDiff.plan} /> : null}
-      {shownDryRun ? <DryRunResult receipt={shownDryRun} /> : null}
-      {!shownValidation && !shownDiff && !shownDryRun ? (
-        <p className="text-sm text-ds-muted">Nothing checked yet.</p>
-      ) : null}
-      {shownDiff && shownDiff.plan.has_changes ? (
-        <ApplyApproval
-          summary="Apply this configuration to your store."
-          pending={apply.pending}
-          disabled={busy}
-          onApprove={() => {
-            const doc = parse();
-            if (doc !== undefined) void apply.run(doc, shownDiff);
-          }}
-        />
-      ) : null}
-    </SectionCard>
+    </>
   );
 
   return (
     <div
-      className={`grid min-w-0 gap-6 ${focus ? "lg:grid-cols-2" : ""}`}
-      data-config-layout={focus ? "focus" : "stacked"}
+      className="grid min-w-0 items-start gap-6 lg:grid-cols-2"
+      data-config-layout={focus ? "focus" : "columns"}
     >
+      <DraftGuard dirty={text !== props.initial} discard={() => change(props.initial)} />
+      <PageActions>
+        {text !== props.initial ? (
+          <Button size="sm" disabled={busy} onClick={() => change(props.initial)}>
+            Discard
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => downloadText("reviews-config.json", text)}
+        >
+          Export
+        </Button>
+        {shownDiff && shownDiff.plan.has_changes ? (
+          <Dialog
+            open={confirming === shownDiff}
+            onOpenChange={(open) => {
+              if (!busy) setConfirming(open ? shownDiff : null);
+            }}
+          >
+            <DialogTrigger asChild>
+              <Button size="sm" variant="primary" disabled={busy}>
+                {rejected === shownDiff ? "Check the settings again" : "Save"}
+              </Button>
+            </DialogTrigger>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>
+                  {rejected === shownDiff ? "Check the settings again" : "Apply these settings?"}
+                </DialogTitle>
+                <DialogDescription>
+                  {rejected === shownDiff
+                    ? "The file changed after the last check. Reload the latest store settings and check your draft again."
+                    : "Only the changes in the checked file will be applied."}
+                </DialogDescription>
+              </DialogHeader>
+              {rejected === shownDiff ? (
+                <DialogFooter>
+                  <Button
+                    onClick={() => {
+                      setConfirming(null);
+                      discardResults();
+                      invalidate();
+                    }}
+                  >
+                    Reload
+                  </Button>
+                  <Button variant="primary" disabled>
+                    Apply
+                  </Button>
+                </DialogFooter>
+              ) : (
+                <>
+                  {apply.error && failedPlan === shownDiff ? (
+                    <p role="alert">
+                      {describeError(apply.error).title}. {describeError(apply.error).description}
+                    </p>
+                  ) : null}
+                  <ApplyApproval
+                    approveLabel="Apply"
+                    summary="Apply this configuration to your store."
+                    pending={apply.pending}
+                    disabled={busy}
+                    cancel={
+                      <Button disabled={busy} onClick={() => setConfirming(null)}>
+                        Cancel
+                      </Button>
+                    }
+                    onApprove={() => {
+                      const doc = parse();
+                      if (doc !== undefined) void apply.run(doc, shownDiff);
+                    }}
+                  />
+                </>
+              )}
+            </DialogContent>
+          </Dialog>
+        ) : null}
+      </PageActions>
       {editor}
-      {results}
+      <div className="min-w-0 space-y-4">{results}</div>
     </div>
   );
 }

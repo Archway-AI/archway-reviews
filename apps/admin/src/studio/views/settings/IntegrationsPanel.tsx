@@ -1,5 +1,13 @@
+import { TriangleAlert } from "lucide-react";
+import { OneTimeDialog } from "../OneTimeDialog.tsx";
+import { Card, Checkbox, EmptyState } from "@archwayai/ui";
+import { ConfirmAction } from "../ConfirmAction.tsx";
+import { DraftGuard, useLeaveDraft } from "../../DraftGuard.tsx";
+import { DataTable, SidePanel, Tabs, TabsList, TabsTrigger } from "@archwayai/ui";
+import { SelectField } from "@archwayai/ui";
 import { Badge, Button, Switch } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
+import { ReviewsAdminApiError } from "../../../client.ts";
 import type {
   AdminFlowActionRun,
   AdminIntegrationConnector,
@@ -12,7 +20,6 @@ import type {
 } from "../../../client.ts";
 import {
   FLOW_ACTION_HANDLES,
-  HELPDESK_FTC_REMINDER,
   HELPDESK_KINDS,
   HELPDESK_TRIGGERS,
   INTEGRATION_CREDENTIAL_LABELS,
@@ -27,9 +34,8 @@ import {
   type IntegrationDeliveryStatus,
   type IntegrationKind,
 } from "../../../integrations.ts";
-import { useAction, useResource, useStudio } from "../../runtime.tsx";
+import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
 import {
-  CopyField,
   Field,
   inputClass,
   Mono,
@@ -39,37 +45,8 @@ import {
   useStoreTime,
 } from "../../ui.tsx";
 
-/** Mirrors `OUTBOUND_WEBHOOK_TOPICS` in src/domain/outbound-webhooks.ts; a test keeps them equal. */
-export const WEBHOOK_TOPICS = [
-  "review.submitted",
-  "review.published",
-  "review.rejected",
-  "question.submitted",
-  "question.published",
-  "answer.published",
-  "checkout.experiment_converted",
-  "incentive.issued",
-  "moderation.sla_breached",
-  "moderation.flagged_day_3",
-  "moderation.flagged_day_10",
-  "moderation.abuse_reported",
-] as const;
-
-const TOPIC_LABELS: Readonly<Record<(typeof WEBHOOK_TOPICS)[number], string>> = {
-  "review.submitted": "Review submitted",
-  "review.published": "Review published",
-  "review.rejected": "Review rejected",
-  "question.submitted": "Question submitted",
-  "question.published": "Question published",
-  "answer.published": "Answer published",
-  "checkout.experiment_converted": "Checkout experiment converted",
-  "incentive.issued": "Incentive issued",
-  "moderation.sla_breached": "Decision target missed",
-  "moderation.flagged_day_3": "Flagged review waiting 3 days",
-  "moderation.flagged_day_10": "Flagged review waiting 10 days",
-  "moderation.abuse_reported": "Shoppers reported a review",
-};
-
+import { WEBHOOK_TOPICS, TOPIC_LABELS } from "../webhook-topics.ts";
+export { WEBHOOK_TOPICS };
 /** Source: extensions/flow-triggers/shopify.extension.toml. None carries a rating or sentiment. */
 export const FLOW_TRIGGERS = [
   {
@@ -105,25 +82,27 @@ export function WebhookSecretBanner(props: {
   readonly onDismiss: () => void;
 }) {
   return (
-    <div
-      role="status"
-      data-webhook-secret=""
-      className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-accent-soft p-4 text-sm"
+    <OneTimeDialog
+      title="New event address"
+      value={props.secret}
+      copyLabel="Copy signing key"
+      onDismiss={props.onDismiss}
+      description="Copy the signing key before closing this view. It won't be shown again. If you lose it, revoke the address and make a new one."
     >
-      <div className="min-w-0">
-        <p className="font-medium text-ds-foreground">
-          Endpoint added. Copy your signing secret now.
+      <section
+        data-webhook-secret=""
+        className="space-y-2 rounded-ds-md border border-ds-line p-3 text-sm"
+      >
+        <h3>For developers</h3>
+        <p>Signing key</p>
+        <code className="block select-all break-all rounded-ds-sm border border-ds-line p-2">
+          {props.secret}
+        </code>
+        <p className="text-xs text-ds-muted [overflow-wrap:anywhere]">
+          Use it to check that events sent to {props.url} came from Reviews.
         </p>
-        <p className="text-ds-muted [overflow-wrap:anywhere]">
-          This secret won&apos;t be shown again. Use it to check that events sent to {props.url}{" "}
-          really come from Reviews.
-        </p>
-      </div>
-      <CopyField label="Signing secret" value={props.secret} />
-      <Button size="sm" variant="secondary" onClick={props.onDismiss}>
-        I&apos;ve saved it
-      </Button>
-    </div>
+      </section>
+    </OneTimeDialog>
   );
 }
 
@@ -160,7 +139,7 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
       }}
     >
       <Field
-        label="Endpoint address"
+        label="Address"
         hint="Events are sent here as signed HTTPS requests."
         error={touched ? urlError : null}
       >
@@ -178,27 +157,20 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
         )}
       </Field>
       <fieldset className="min-w-0 space-y-2">
-        <legend className="text-[0.8125rem] font-medium text-ds-foreground">Events to send</legend>
-        <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+        <legend className="sr-only">Events to send</legend>
+        <div className="grid min-w-0 gap-3">
           {WEBHOOK_TOPICS.map((topic) => (
-            <label
-              key={topic}
-              className="flex min-w-0 items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-card p-2 text-sm"
-            >
-              <input
-                type="checkbox"
+            <label key={topic} className="flex min-w-0 items-start gap-2 text-sm">
+              <Checkbox
                 className="mt-0.5"
                 checked={topics.includes(topic)}
-                onChange={(event) =>
+                onCheckedChange={(checked) =>
                   setTopics(
-                    event.target.checked ? [...topics, topic] : topics.filter((t) => t !== topic),
+                    checked === true ? [...topics, topic] : topics.filter((t) => t !== topic),
                   )
                 }
               />
-              <span className="min-w-0">
-                <span className="block text-ds-foreground">{TOPIC_LABELS[topic]}</span>
-                <span className="block font-mono text-xs break-all text-ds-dim">{topic}</span>
-              </span>
+              <span className="min-w-0 text-ds-foreground">{TOPIC_LABELS[topic]}</span>
             </label>
           ))}
         </div>
@@ -215,7 +187,7 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
         </label>
       </div>
       <Button type="submit" variant="primary" size="sm" disabled={create.disabled}>
-        {create.pending ? "Adding…" : "Add endpoint"}
+        {create.pending ? "Adding…" : "Add address"}
       </Button>
     </form>
   );
@@ -223,85 +195,81 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
 
 function EndpointRow(props: { readonly endpoint: AdminOutboundWebhookEndpoint }) {
   const { client } = useStudio();
-  const [confirming, setConfirming] = useState(false);
   const remove = useAction(() => client.deleteOutboundWebhook(props.endpoint.id), {
     success: "Webhook endpoint removed",
   });
   const { endpoint } = props;
   return (
-    <li className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <p className="min-w-0 text-sm font-medium break-all text-ds-foreground">{endpoint.url}</p>
-        <Badge tone={endpoint.enabled ? "ok" : "neutral"}>
-          {endpoint.enabled ? "On" : "Paused"}
-        </Badge>
-      </div>
-      <div className="flex min-w-0 flex-wrap gap-1.5">
-        {endpoint.topics.map((topic) => (
-          <Badge key={topic} tone="neutral">
-            {TOPIC_LABELS[topic as keyof typeof TOPIC_LABELS] ?? topic}
-          </Badge>
-        ))}
-      </div>
-      {confirming ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-ds-foreground">Remove this endpoint? Events stop going to it.</span>
-          <Button
-            size="sm"
-            variant="danger"
-            disabled={remove.disabled}
-            onClick={() => void remove.run()}
-          >
-            {remove.pending ? "Removing…" : "Remove endpoint"}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
-            Keep it
-          </Button>
-        </div>
-      ) : (
-        <Button size="sm" variant="secondary" onClick={() => setConfirming(true)}>
-          Remove
-        </Button>
-      )}
-    </li>
+    <tr className="border-t border-ds-line">
+      <td>
+        <details>
+          <summary className="cursor-pointer break-all text-sm">{endpoint.url}</summary>
+          <ul className="text-sm">
+            {endpoint.topics.map((topic) => (
+              <li key={topic}>{TOPIC_LABELS[topic as keyof typeof TOPIC_LABELS] ?? topic}</li>
+            ))}
+          </ul>
+        </details>
+        {!endpoint.enabled ? <Badge tone="idle">Paused</Badge> : null}
+      </td>
+      <td className="px-3 text-center">{endpoint.topics.length}</td>{" "}
+      <td>
+        <ConfirmAction
+          label="Remove"
+          triggerVariant="ghost"
+          title="Remove this address?"
+          confirmVariant="primary"
+          confirmLabel="Remove address"
+          description={`Events will stop going to ${endpoint.url}. Earlier attempts remain in delivery history.`}
+          disabled={remove.disabled}
+          onConfirm={() => void remove.run()}
+        />
+        {remove.error ? (
+          <p role="alert" className="text-sm text-ds-danger">
+            {describeError(remove.error).title}. {describeError(remove.error).description}
+          </p>
+        ) : null}
+      </td>
+    </tr>
   );
 }
 
 const DELIVERY_TONE = { delivered: "ok", pending: "warn", dead_letter: "err" } as const;
 const DELIVERY_LABEL = {
   delivered: "Delivered",
-  pending: "Retrying",
+  pending: "Trying again",
   dead_letter: "Failed",
 } as const;
+
+const logTableClass =
+  "w-full text-left text-sm max-sm:block max-sm:[&_thead]:sr-only max-sm:[&_tbody]:block max-sm:[&_tbody_tr]:grid max-sm:[&_tbody_tr]:grid-cols-[minmax(0,1fr)_auto] max-sm:[&_tbody_tr]:py-2 max-sm:[&_td:nth-child(n+3)]:col-span-2 max-sm:[&_td]:py-0.5";
 
 export function DeliveryLog(props: {
   readonly deliveries: readonly AdminOutboundWebhookDelivery[];
 }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime(true);
   if (props.deliveries.length === 0)
     return (
-      <p className="text-sm text-ds-muted">
-        No deliveries yet. Events appear here once they are sent.
-      </p>
+      <EmptyState title="No deliveries yet." description="Events appear here once they are sent." />
     );
   return (
     <div className="min-w-0 overflow-x-auto">
-      <table className="w-full min-w-[32rem] text-left text-sm">
+      <table className={logTableClass}>
         <thead>
-          <tr className="text-xs text-ds-muted">
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Event
+          <tr className="text-xs text-ds-dim">
+            <th scope="col" className="h-9 pr-3 font-normal">
+              Recent deliveries
             </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
+            <th scope="col" className="h-9 pr-3 font-normal">
               Status
             </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Attempts
+            <th scope="col" className="h-9 pr-3 font-normal">
+              Tries
             </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
+            <th scope="col" className="h-9 pr-3 font-normal">
               Response
             </th>
-            <th scope="col" className="py-1 font-medium">
+            <th scope="col" className="h-9 font-normal">
               Sent
             </th>
           </tr>
@@ -315,14 +283,25 @@ export function DeliveryLog(props: {
                   {DELIVERY_LABEL[delivery.status]}
                 </Badge>
               </td>
-              <td className="py-1.5 pr-3">{delivery.attempts}</td>
-              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {delivery.lastStatusCode ?? "-"}
-                {delivery.lastError ? (
-                  <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
-                ) : null}
+              <td className="py-1.5 pr-3">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  Attempts{" "}
+                </span>
+                {delivery.attempts}
               </td>
-              <td className="py-1.5">{formatTime(delivery.deliveredAt ?? delivery.createdAt)}</td>
+              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  Response{" "}
+                </span>
+                {delivery.lastStatusCode ?? "-"}{" "}
+                {delivery.lastError ? <ServiceDetail reason={delivery.lastError} /> : null}
+              </td>
+              <td className="py-1.5">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  Sent{" "}
+                </span>
+                {formatTime(delivery.deliveredAt ?? delivery.createdAt)}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -342,47 +321,59 @@ function WebhooksCard() {
     client.listWebhookDeliveries({ limit: 25 }),
   );
   return (
-    <>
-      <SectionCard
-        title="Outbound webhooks"
-        description="Send review and question events to your own systems."
-      >
-        {revealed ? (
-          <WebhookSecretBanner
-            url={revealed.url}
-            secret={revealed.secret}
-            onDismiss={() => setRevealed(null)}
-          />
-        ) : null}
-        <ResourceView resource={endpoints} label="webhook endpoints">
-          {(list) =>
-            list.length === 0 ? (
-              <p className="text-sm text-ds-muted">No endpoints yet. Add one below.</p>
-            ) : (
-              <ul className="min-w-0 space-y-2">
-                {list.map((endpoint) => (
-                  <EndpointRow key={endpoint.id} endpoint={endpoint} />
-                ))}
-              </ul>
-            )
-          }
-        </ResourceView>
-      </SectionCard>
-      <SectionCard
-        title="Add endpoint"
-        description="Choose where events go and which ones to send."
-      >
+    <div className="grid min-w-0 gap-4 items-start lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      {" "}
+      <SectionCard title="Add an address" description="We send signed events to it">
         <AddEndpointForm onCreated={(url, secret) => setRevealed({ url, secret })} />
       </SectionCard>
-      <SectionCard
-        title="Delivery log"
-        description="The latest 25 attempts to reach your endpoints."
-      >
-        <ResourceView resource={deliveries} label="deliveries">
-          {(list) => <DeliveryLog deliveries={list} />}
-        </ResourceView>
-      </SectionCard>
-    </>
+      <div className="min-w-0 space-y-4">
+        {" "}
+        <Card className="min-w-0 px-4">
+          <h2 className="sr-only">Addresses</h2>
+          {revealed ? (
+            <WebhookSecretBanner
+              url={revealed.url}
+              secret={revealed.secret}
+              onDismiss={() => setRevealed(null)}
+            />
+          ) : null}
+          <ResourceView resource={endpoints} label="webhook endpoints">
+            {(list) =>
+              list.length === 0 ? (
+                <EmptyState
+                  title="No addresses yet."
+                  description="Add one to start receiving events."
+                />
+              ) : (
+                <table className="w-full text-left text-sm">
+                  <thead className="h-9 text-xs text-ds-dim [&_th]:font-normal">
+                    <tr>
+                      <th>Address</th>
+                      <th className="text-center whitespace-nowrap">Events</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {list.map((endpoint) => (
+                      <EndpointRow key={endpoint.id} endpoint={endpoint} />
+                    ))}
+                  </tbody>
+                </table>
+              )
+            }
+          </ResourceView>
+        </Card>
+        <Card className="min-w-0 px-4">
+          <h2 className="pt-3 text-sm font-medium sm:sr-only">Recent deliveries</h2>
+          <ResourceView resource={deliveries} label="deliveries">
+            {(list) => <DeliveryLog deliveries={list} />}
+          </ResourceView>
+          <p className="py-3 text-[13px] leading-[18px] text-ds-muted">
+            The latest 25 attempts to reach your endpoints.
+          </p>
+        </Card>
+      </div>
+    </div>
   );
 }
 
@@ -401,42 +392,65 @@ export const FLOW_ACTIONS: Readonly<
       "Gives a verified reviewer your thank-you reward. The reward is the same for every rating.",
   },
   "refresh-ai-summary": {
-    name: "Refresh AI summary",
+    name: "Refresh review summary",
     description: "Rebuilds a product's AI review summary.",
   },
 };
 
+function ServiceDetail({ reason, raw = false }: { reason: string; raw?: boolean }) {
+  const words = reason.replaceAll("_", " ");
+  return (
+    <>
+      {reason === "review_not_published"
+        ? "The review has not been published."
+        : words.charAt(0).toUpperCase() + words.slice(1)}
+      {raw ? (
+        <TechnicalDetails label="Service details">
+          <Mono>{reason}</Mono>
+        </TechnicalDetails>
+      ) : null}
+    </>
+  );
+}
 function FlowCard() {
   return (
     <SectionCard
       title="Shopify Flow"
       description="Use these triggers and actions in Shopify Flow to automate follow-ups. None of the triggers include a star rating or sentiment, so workflows can't favor happy reviewers."
     >
-      <div className="min-w-0 space-y-2">
-        <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Triggers</h3>
-        <ul className="min-w-0 space-y-2">
-          {FLOW_TRIGGERS.map((trigger) => (
-            <li
-              key={trigger.name}
-              className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3"
-            >
-              <p className="text-sm font-medium text-ds-foreground">{trigger.name}</p>
-              <p className="text-sm text-ds-muted">{trigger.description}</p>
-            </li>
-          ))}
-        </ul>
-      </div>
-      <div className="min-w-0 space-y-2">
-        <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Actions</h3>
-        <ul className="min-w-0 space-y-2">
-          {FLOW_ACTION_HANDLES.map((handle) => (
-            <li key={handle} className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3">
-              <p className="text-sm font-medium text-ds-foreground">{FLOW_ACTIONS[handle].name}</p>
-              <p className="text-sm text-ds-muted">{FLOW_ACTIONS[handle].description}</p>
-            </li>
-          ))}
-        </ul>
-      </div>
+      <div className="grid gap-4 md:grid-cols-2">
+        {" "}
+        <div className="min-w-0 space-y-2">
+          <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Triggers</h3>
+          <ul className="min-w-0 space-y-2">
+            {FLOW_TRIGGERS.map((trigger) => (
+              <li
+                key={trigger.name}
+                className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3"
+              >
+                <p className="text-sm font-medium text-ds-foreground">{trigger.name}</p>
+                <p className="text-sm text-ds-muted">{trigger.description}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div className="min-w-0 space-y-2">
+          <h3 className="text-[0.8125rem] font-medium text-ds-foreground">Actions</h3>
+          <ul className="min-w-0 space-y-2">
+            {FLOW_ACTION_HANDLES.map((handle) => (
+              <li
+                key={handle}
+                className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3"
+              >
+                <p className="text-sm font-medium text-ds-foreground">
+                  {FLOW_ACTIONS[handle].name}
+                </p>
+                <p className="text-sm text-ds-muted">{FLOW_ACTIONS[handle].description}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>{" "}
     </SectionCard>
   );
 }
@@ -455,7 +469,7 @@ const FLOW_RUN_LABEL = {
 } as const;
 
 export function FlowRunLog(props: { readonly runs: readonly AdminFlowActionRun[] }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime(true);
   if (props.runs.length === 0)
     return (
       <p className="text-sm text-ds-muted">
@@ -464,14 +478,14 @@ export function FlowRunLog(props: { readonly runs: readonly AdminFlowActionRun[]
     );
   return (
     <div className="min-w-0 overflow-x-auto">
-      <table className="w-full min-w-[28rem] text-left text-sm">
+      <table className={logTableClass}>
         <thead>
           <tr className="text-xs text-ds-muted">
             <th scope="col" className="py-1 pr-3 font-medium">
               Action
             </th>
             <th scope="col" className="py-1 pr-3 font-medium">
-              Status
+              Result
             </th>
             <th scope="col" className="py-1 pr-3 font-medium">
               Detail
@@ -491,9 +505,18 @@ export function FlowRunLog(props: { readonly runs: readonly AdminFlowActionRun[]
                 </Badge>
               </td>
               <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {typeof run.result.reason === "string" ? run.result.reason : "-"}
+                {typeof run.result.reason === "string" ? (
+                  <ServiceDetail raw reason={run.result.reason} />
+                ) : (
+                  "—"
+                )}
               </td>
-              <td className="py-1.5">{formatTime(run.createdAt)}</td>
+              <td className="py-1.5">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  Ran{" "}
+                </span>
+                {formatTime(run.createdAt)}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -508,11 +531,8 @@ function FlowRunsCard() {
     client.listFlowActionRuns({ limit: 25 }),
   );
   return (
-    <SectionCard
-      title="Flow action runs"
-      description="The latest 25 times Shopify Flow ran an action."
-    >
-      <ResourceView resource={runs} label="Flow action runs">
+    <SectionCard title="Recent runs" description="The latest 25 times Shopify Flow ran an action.">
+      <ResourceView resource={runs} label="Recent runs">
         {(list) => <FlowRunLog runs={list} />}
       </ResourceView>
     </SectionCard>
@@ -606,10 +626,18 @@ function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }
       className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
     >
       <p className="font-medium text-ds-foreground">
-        {result.ok ? "Connection works." : "Connection failed."}
+        {result.ok ? (
+          <span aria-hidden className="mr-2 inline-block size-1.5 rounded-full bg-emerald-700" />
+        ) : (
+          <TriangleAlert aria-hidden className="mr-2 inline size-4 text-ds-danger" />
+        )}
+        {result.ok
+          ? "Connection test passed."
+          : "Connection test failed. Check the saved address and credential."}
         {result.statusCode !== null ? ` The service answered ${result.statusCode}.` : ""}
       </p>
-      {result.error ? <p className="text-ds-muted">{result.error}</p> : null}
+      <p className="text-xs text-ds-muted">The test uses the saved settings.</p>
+      {result.error ? <ServiceDetail raw reason={result.error} /> : null}
       {result.shadow ? (
         <p className="text-ds-muted">
           Shadow mode is on, so this check did not send anything to the service.
@@ -629,7 +657,17 @@ function CredentialField(props: {
   return (
     <div className="min-w-0 space-y-1.5">
       <Field
-        label={INTEGRATION_CREDENTIAL_LABELS[props.kind]}
+        label={
+          props.kind === "gorgias"
+            ? "Key"
+            : props.kind === "loyalty"
+              ? "Signing key"
+              : props.kind === "klaviyo"
+                ? "Private API key"
+                : props.kind === "zendesk"
+                  ? "API token"
+                  : "Service token"
+        }
         hint={
           props.saved
             ? "Leave blank to keep the saved key, or paste a new one to replace it."
@@ -641,6 +679,7 @@ function CredentialField(props: {
           <input
             id={id}
             type="password"
+            placeholder={props.saved ? "Saved" : undefined}
             autoComplete="new-password"
             spellCheck={false}
             className={inputClass}
@@ -650,7 +689,6 @@ function CredentialField(props: {
           />
         )}
       </Field>
-      {props.saved ? <Badge tone="ok">Key saved</Badge> : null}
     </div>
   );
 }
@@ -660,67 +698,60 @@ function ConnectorFooter(props: {
   readonly actions: ReturnType<typeof useConnectorActions>;
 }) {
   const { connector, actions } = props;
-  const [confirming, setConfirming] = useState(false);
   return (
-    <div className="min-w-0 space-y-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Button type="submit" variant="primary" size="sm" disabled={actions.save.disabled}>
-          {actions.save.pending ? "Saving…" : "Save"}
-        </Button>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          disabled={connector === undefined || actions.test.disabled}
-          onClick={() => void actions.test.run()}
-        >
-          {actions.test.pending ? "Testing…" : "Test connection"}
-        </Button>
-        {connector !== undefined && !confirming ? (
-          <Button type="button" variant="secondary" size="sm" onClick={() => setConfirming(true)}>
-            Remove
+    <>
+      {" "}
+      {actions.testResult ? <TestResultNotice result={actions.testResult} /> : null}
+      <div className="sticky -bottom-5 z-10 mt-auto! space-y-2 border-t border-ds-line bg-ds-card py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 [&_button]:shrink-0">
+          <Button type="submit" variant="primary" size="sm" disabled={actions.save.disabled}>
+            {actions.save.pending ? "Saving…" : "Save"}
           </Button>
-        ) : null}
-      </div>
-      {connector === undefined ? (
-        <p className="text-xs text-ds-muted">Save first, then you can test the connection.</p>
-      ) : null}
-      {confirming ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-ds-foreground">
-            Remove {actions.name}? Its saved key is deleted and nothing more is sent.
-          </span>
           <Button
             type="button"
+            variant="secondary"
             size="sm"
-            variant="danger"
-            disabled={actions.remove.disabled}
-            onClick={() => void actions.remove.run()}
+            disabled={connector === undefined || actions.test.disabled}
+            onClick={() => void actions.test.run()}
           >
-            {actions.remove.pending ? "Removing…" : `Remove ${actions.name}`}
+            {actions.test.pending ? "Testing…" : "Test connection"}
           </Button>
-          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirming(false)}>
-            Keep it
-          </Button>
+          {connector ? (
+            <ConfirmAction
+              label="Disconnect"
+              title={"Disconnect " + actions.name + "?"}
+              confirmVariant="primary"
+              confirmLabel="Disconnect"
+              description="Its saved key is deleted and nothing more is sent. This does not undo previous deliveries."
+              disabled={actions.remove.disabled}
+              onConfirm={() => void actions.remove.run()}
+            />
+          ) : null}
         </div>
-      ) : null}
-      {actions.testResult ? <TestResultNotice result={actions.testResult} /> : null}
-    </div>
+        {connector === undefined ? (
+          <p className="text-xs text-ds-muted">Save first, then you can test the connection.</p>
+        ) : null}
+      </div>
+    </>
   );
 }
 
 function EnabledSwitch(props: {
   readonly label: string;
+  readonly description?: string;
   readonly checked: boolean;
   readonly onChange: (value: boolean) => void;
 }) {
   const id = useId();
   return (
-    <div className="flex items-center gap-3">
-      <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
+    <div className="flex items-center justify-between gap-3 border-b border-ds-line px-3 py-3">
       <label htmlFor={id} className="text-sm text-ds-foreground">
         {props.label}
+        {props.description ? (
+          <span className="block text-xs text-ds-muted">{props.description}</span>
+        ) : null}
       </label>
+      <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
     </div>
   );
 }
@@ -731,7 +762,7 @@ function ConnectorStatusBadge(props: {
   if (props.connector === undefined) return <Badge tone="neutral">Not set up</Badge>;
   return (
     <Badge tone={props.connector.enabled ? "ok" : "neutral"}>
-      {props.connector.enabled ? "On" : "Off"}
+      {props.connector.enabled ? "Connected" : "Off"}
     </Badge>
   );
 }
@@ -758,7 +789,7 @@ function KlaviyoForm(props: { readonly connector: AdminIntegrationConnector | un
   const needsKey = connector?.credentialSet !== true && secret === "";
   return (
     <form
-      className="min-w-0 space-y-4"
+      className="flex min-w-0 flex-1 flex-col gap-3"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
@@ -768,43 +799,65 @@ function KlaviyoForm(props: { readonly connector: AdminIntegrationConnector | un
         void actions.save.run(saveInput(enabled, { syncProfileAttributes: sync }, secret));
       }}
     >
-      <EnabledSwitch label="Send events to Klaviyo" checked={enabled} onChange={setEnabled} />
+      <EnabledSwitch
+        label="Send events to Klaviyo"
+        description="Review and question events go to customer profiles without ratings."
+        checked={enabled}
+        onChange={setEnabled}
+      />
       <EnabledSwitch
         label="Sync custom buyer attributes to profiles"
         checked={sync}
         onChange={setSync}
       />
-      <CredentialField
-        kind="klaviyo"
-        saved={connector?.credentialSet === true}
-        value={credential}
-        error={secretError ?? (touched && needsKey ? "Paste your Klaviyo private API key." : null)}
-        onChange={setCredential}
+      <SectionCard title="For developers">
+        <CredentialField
+          kind="klaviyo"
+          saved={connector?.credentialSet === true}
+          value={credential}
+          error={
+            secretError ?? (touched && needsKey ? "Paste your Klaviyo private API key." : null)
+          }
+          onChange={setCredential}
+        />
+      </SectionCard>
+      <DraftGuard
+        dirty={
+          credential !== "" ||
+          enabled !== (connector?.enabled ?? true) ||
+          sync !== (saved?.syncProfileAttributes ?? false)
+        }
+        discard={() => {
+          setCredential("");
+          setEnabled(connector?.enabled ?? true);
+          setSync(saved?.syncProfileAttributes ?? false);
+        }}
       />
       <ConnectorFooter connector={connector} actions={actions} />
     </form>
   );
 }
 
-function KlaviyoCard() {
-  const connectors = useConnectors();
+function KlaviyoCard({ connectors }: { connectors: ReturnType<typeof useConnectors> }) {
   return (
-    <SectionCard
-      title="Klaviyo profile sync"
-      description="Send review and question events to Klaviyo as events on the reviewer's profile. Events never include a star rating, so flows can't favor happy reviewers."
-      badge={
-        connectors.status === "ready" ? (
+    <div className="flex min-h-full flex-col gap-3">
+      <h2 className="sr-only">Klaviyo profile sync</h2>
+      {connectors.status === "ready" ? (
+        <div>
           <ConnectorStatusBadge connector={connectorOf(connectors.data, "klaviyo")} />
-        ) : null
-      }
-    >
+        </div>
+      ) : null}
+      <p className="text-sm text-ds-muted">
+        Send review and question events to Klaviyo as events on the reviewer&apos;s profile. Events
+        never include a star rating, so flows can&apos;t favor happy reviewers.
+      </p>{" "}
       <ResourceView resource={connectors} label="Klaviyo settings">
         {(list) => {
           const connector = connectorOf(list, "klaviyo");
           return <KlaviyoForm key={formKey("klaviyo", connector)} connector={connector} />;
         }}
       </ResourceView>
-    </SectionCard>
+    </div>
   );
 }
 
@@ -879,7 +932,7 @@ function HelpdeskForm(props: {
   );
   return (
     <form
-      className="min-w-0 space-y-4"
+      className="flex min-w-0 flex-1 flex-col gap-3"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
@@ -890,36 +943,10 @@ function HelpdeskForm(props: {
       }}
     >
       <EnabledSwitch
-        label={`Create tickets in ${HELPDESK_PROVIDER_LABELS[kind]}`}
+        label="Send tickets to your help desk"
         checked={enabled}
         onChange={setEnabled}
       />
-      <Field
-        label="Create a ticket for"
-        hint="Tickets are created only after a review is published. They never hold, delay or change the review."
-        error={errors.triggerOn ?? null}
-      >
-        {(id) => (
-          <select
-            id={id}
-            className={inputClass}
-            value={values.triggerOn}
-            onChange={(event) => set("triggerOn", event.target.value)}
-          >
-            {HELPDESK_TRIGGERS.map((trigger) => (
-              <option key={trigger} value={trigger}>
-                {HELPDESK_TRIGGER_LABELS[trigger]}
-              </option>
-            ))}
-          </select>
-        )}
-      </Field>
-      {values.triggerOn === "low_rating_published" ? (
-        <p className="text-sm text-ds-muted">
-          A review rated {LOW_RATING_MAX}★ or lower opens a ticket only after it is published.
-          Publication never waits for the ticket, and the ticket never changes the review.
-        </p>
-      ) : null}
       {kind === "archway_helpdesk"
         ? text(
             "endpointUrl",
@@ -928,15 +955,21 @@ function HelpdeskForm(props: {
             "Tickets are sent here as signed HTTPS requests.",
           )
         : null}
-      {kind === "gorgias"
-        ? text("account", "Gorgias account", "acme", "The acme of acme.gorgias.com.")
-        : null}
-      {kind === "zendesk"
-        ? text("subdomain", "Zendesk subdomain", "acme", "The acme of acme.zendesk.com.")
-        : null}
-      {kind === "gorgias" || kind === "zendesk"
-        ? text("apiUserEmail", "API user email", "support@example.com")
-        : null}
+      <div className="grid min-w-0 gap-3">
+        {kind === "gorgias"
+          ? text("account", "Subdomain", "acme", "The acme of acme.gorgias.com.")
+          : null}
+        {kind === "zendesk"
+          ? text("subdomain", "Subdomain", "acme", "The acme of acme.zendesk.com.")
+          : null}
+        {kind === "gorgias" || kind === "zendesk"
+          ? text(
+              "apiUserEmail",
+              kind === "gorgias" ? "Agent email" : "API user email",
+              "support@example.com",
+            )
+          : null}
+      </div>
       <CredentialField
         kind={kind}
         saved={connector?.credentialSet === true}
@@ -947,74 +980,108 @@ function HelpdeskForm(props: {
         }
         onChange={setCredential}
       />
+      <Field
+        label="Make a ticket for"
+        hint="Tickets are created only after a review is published. They never hold, delay or change the review."
+        error={errors.triggerOn ?? null}
+      >
+        {(id) => (
+          <SelectField
+            id={id}
+            value={values.triggerOn}
+            onValueChange={(v) => set("triggerOn", v)}
+            options={HELPDESK_TRIGGERS.map((value) => ({
+              value,
+              label: HELPDESK_TRIGGER_LABELS[value],
+            }))}
+          />
+        )}
+      </Field>
+      {values.triggerOn === "low_rating_published" ? (
+        <p className="text-sm text-ds-muted">
+          A review rated {LOW_RATING_MAX}★ or lower opens a ticket only after it is published.
+          Publication never waits for the ticket, and the ticket never changes the review.
+        </p>
+      ) : null}
+      <div
+        data-helpdesk-reminder=""
+        className="min-w-0 rounded-ds-md border border-ds-line bg-ds-accent-soft p-3 text-sm text-ds-foreground [overflow-wrap:anywhere]"
+      >
+        <p>
+          FTC 16 CFR 465 reminder: Do not offer incentives to alter or remove reviews. Help the
+          customer; the review stays as written.
+        </p>
+      </div>
+      <DraftGuard
+        dirty={
+          credential !== "" ||
+          enabled !== (connector?.enabled ?? true) ||
+          JSON.stringify(values) !== JSON.stringify(helpdeskValues(connector))
+        }
+        discard={() => {
+          setCredential("");
+          setEnabled(connector?.enabled ?? true);
+          setValues(helpdeskValues(connector));
+        }}
+      />
       <ConnectorFooter connector={connector} actions={actions} />
     </form>
   );
 }
 
-function HelpdeskCard() {
-  const connectors = useConnectors();
-  const [picked, setPicked] = useState<HelpdeskKind | null>(null);
+function HelpdeskCard({
+  connectors,
+  initial,
+  changeProvider,
+}: {
+  connectors: ReturnType<typeof useConnectors>;
+  initial: HelpdeskKind;
+  changeProvider: (kind: HelpdeskKind) => void;
+}) {
+  const picked = initial;
   const providerId = useId();
   return (
-    <SectionCard
-      title="Helpdesk routing"
-      description="Open a support ticket when a published review or a new question needs a person. Each provider is its own connection."
-      badge={
-        connectors.status === "ready" ? (
-          <ConnectorStatusBadge
-            connector={connectorOf(connectors.data, picked ?? firstHelpdesk(connectors.data))}
-          />
-        ) : null
-      }
-    >
-      <div
-        data-helpdesk-reminder=""
-        className="min-w-0 rounded-ds-md border border-ds-line bg-ds-accent-soft p-3 text-sm text-ds-foreground [overflow-wrap:anywhere]"
-      >
-        <p>{HELPDESK_FTC_REMINDER}</p>
-        <p className="mt-1 text-xs text-ds-muted">
-          This line is printed on every ticket. Each ticket links back to the review in Studio.
-        </p>
-      </div>
+    <div className="flex min-h-full flex-col gap-3">
+      <h2 className="sr-only">Helpdesk routing</h2>
+      {connectors.status === "ready" ? (
+        <div>
+          <ConnectorStatusBadge connector={connectorOf(connectors.data, picked)} />
+        </div>
+      ) : null}
       <ResourceView resource={connectors} label="helpdesk settings">
         {(list) => {
-          const kind = picked ?? firstHelpdesk(list);
+          const kind = picked;
           const connector = connectorOf(list, kind);
           return (
-            <div className="min-w-0 space-y-4">
-              <div className="min-w-0 space-y-1.5">
-                <label
-                  htmlFor={providerId}
-                  className="block text-[0.8125rem] font-medium text-ds-foreground"
-                >
-                  Provider
-                </label>
-                <select
-                  id={providerId}
-                  className={inputClass}
-                  value={kind}
-                  onChange={(event) => setPicked(event.target.value as HelpdeskKind)}
-                >
-                  {HELPDESK_KINDS.map((option) => (
-                    <option key={option} value={option}>
-                      {HELPDESK_PROVIDER_LABELS[option]}
-                      {connectorOf(list, option) ? " (set up)" : ""}
-                    </option>
-                  ))}
-                </select>
+            <div className="flex min-w-0 flex-1 flex-col gap-3">
+              <div>
+                <div className="min-w-0 space-y-1.5">
+                  <label
+                    htmlFor={providerId}
+                    className="block text-[0.8125rem] font-medium text-ds-foreground"
+                  >
+                    Help desk
+                  </label>
+                  <SelectField
+                    id={providerId}
+                    value={kind}
+                    onValueChange={(v) => changeProvider(v as HelpdeskKind)}
+                    options={HELPDESK_KINDS.map((value) => ({
+                      value,
+                      label:
+                        HELPDESK_PROVIDER_LABELS[value] +
+                        (connectorOf(list, value) ? " (set up)" : ""),
+                    }))}
+                  />
+                </div>
               </div>
               <HelpdeskForm key={formKey(kind, connector)} kind={kind} connector={connector} />
             </div>
           );
         }}
       </ResourceView>
-    </SectionCard>
+    </div>
   );
-}
-
-function firstHelpdesk(list: readonly AdminIntegrationConnector[]): HelpdeskKind {
-  return HELPDESK_KINDS.find((kind) => connectorOf(list, kind) !== undefined) ?? "archway_helpdesk";
 }
 
 function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | undefined }) {
@@ -1033,7 +1100,7 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
   const needsKey = connector?.credentialSet !== true && secret === "";
   return (
     <form
-      className="min-w-0 space-y-4"
+      className="flex min-w-0 flex-1 flex-col gap-3"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
@@ -1046,22 +1113,19 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       <EnabledSwitch label="Award loyalty points" checked={enabled} onChange={setEnabled} />
       <Field label="Provider" error={errors.provider ?? null}>
         {(id) => (
-          <select
+          <SelectField
             id={id}
-            className={inputClass}
             value={provider}
-            onChange={(event) => setProvider(event.target.value)}
-          >
-            {LOYALTY_PROVIDERS.map((option) => (
-              <option key={option} value={option}>
-                {LOYALTY_PROVIDER_LABELS[option]}
-              </option>
-            ))}
-          </select>
+            onValueChange={setProvider}
+            options={LOYALTY_PROVIDERS.map((value) => ({
+              value,
+              label: LOYALTY_PROVIDER_LABELS[value],
+            }))}
+          />
         )}
       </Field>
       <Field
-        label="Endpoint URL"
+        label="Delivery address"
         hint="Point awards are sent here as signed HTTPS requests."
         error={errors.endpointUrl ?? null}
       >
@@ -1078,34 +1142,53 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
           />
         )}
       </Field>
-      <CredentialField
-        kind="loyalty"
-        saved={connector?.credentialSet === true}
-        value={credential}
-        error={
-          secretError ?? (touched && needsKey ? "Paste your loyalty webhook signing secret." : null)
+      <TechnicalDetails label="Signing settings">
+        <CredentialField
+          kind="loyalty"
+          saved={connector?.credentialSet === true}
+          value={credential}
+          error={
+            secretError ??
+            (touched && needsKey ? "Paste your loyalty webhook signing secret." : null)
+          }
+          onChange={setCredential}
+        />
+      </TechnicalDetails>
+      <DraftGuard
+        dirty={
+          credential !== "" ||
+          enabled !== (connector?.enabled ?? true) ||
+          provider !== (saved?.provider ?? "loyaltylion") ||
+          endpointUrl !== (saved?.endpointUrl ?? "")
         }
-        onChange={setCredential}
+        discard={() => {
+          setCredential("");
+          setEnabled(connector?.enabled ?? true);
+          setProvider(saved?.provider ?? "loyaltylion");
+          setEndpointUrl(saved?.endpointUrl ?? "");
+        }}
       />
       <ConnectorFooter connector={connector} actions={actions} />
     </form>
   );
 }
 
-function LoyaltyCard() {
-  const connectors = useConnectors();
+function LoyaltyCard({ connectors }: { connectors: ReturnType<typeof useConnectors> }) {
   return (
-    <SectionCard
-      title="Loyalty points hook"
-      description="Give reviewers points in your loyalty program. Every reviewer gets the same points whatever the rating, and the review shows the incentive disclosure."
-      badge={
-        connectors.status === "ready" ? (
+    <div className="flex min-h-full flex-col gap-3">
+      <h2 className="sr-only">Loyalty points hook</h2>
+      {connectors.status === "ready" ? (
+        <div>
           <ConnectorStatusBadge connector={connectorOf(connectors.data, "loyalty")} />
-        ) : null
-      }
-    >
+        </div>
+      ) : null}
       <p className="text-sm text-ds-muted">
-        To use it, open Requests, then Coupons, and choose &quot;Loyalty points&quot; as the reward.
+        Give reviewers points in your loyalty program. Every reviewer gets the same points whatever
+        the rating, and the review shows the incentive disclosure.
+      </p>{" "}
+      <p className="text-sm text-ds-muted">
+        To use it, open Requests, then Thank-you codes, and choose &quot;Loyalty points&quot; as the
+        reward.
       </p>
       <ResourceView resource={connectors} label="loyalty settings">
         {(list) => {
@@ -1113,7 +1196,7 @@ function LoyaltyCard() {
           return <LoyaltyForm key={formKey("loyalty", connector)} connector={connector} />;
         }}
       </ResourceView>
-    </SectionCard>
+    </div>
   );
 }
 
@@ -1125,7 +1208,7 @@ const INTEGRATION_DELIVERY_TONE = {
 } as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
 const INTEGRATION_DELIVERY_LABEL = {
   delivered: "Delivered",
-  pending: "Retrying",
+  pending: "Trying again",
   skipped: "Skipped",
   dead_letter: "Failed",
 } as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
@@ -1136,10 +1219,18 @@ const INTEGRATION_ACTION_LABEL = {
   "loyalty.award": "Loyalty points",
 } as const satisfies Readonly<Record<IntegrationAction, string>>;
 
+function deliveryEvent(delivery: AdminIntegrationDelivery) {
+  const event = delivery.eventId.replace(/^ticket:/, "").split(":")[0];
+  if (event === "review.published") return "Review published";
+  if (event === "review.submitted") return "Review submitted";
+  if (event === "question.submitted") return "Question submitted";
+  return INTEGRATION_ACTION_LABEL[delivery.action];
+}
+
 export function IntegrationDeliveryLog(props: {
   readonly deliveries: readonly AdminIntegrationDelivery[];
 }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime(true);
   const { session } = useStudio();
   const base = (session.basePath ?? "").replace(/\/+$/, "");
   if (props.deliveries.length === 0)
@@ -1150,33 +1241,29 @@ export function IntegrationDeliveryLog(props: {
     );
   return (
     <div className="min-w-0 overflow-x-auto">
-      <table className="w-full min-w-[36rem] text-left text-sm">
+      <table className={logTableClass}>
         <thead>
           <tr className="text-xs text-ds-muted">
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Connector
-            </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Status
-            </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Attempts
-            </th>
-            <th scope="col" className="py-1 pr-3 font-medium">
-              Response
-            </th>
-            <th scope="col" className="py-1 font-medium">
-              Sent
-            </th>
+            {["When", "Provider", "Event", "State", "Tries"].map((label) => (
+              <th scope="col" className="py-1 pr-3 font-medium" key={label}>
+                {label}
+              </th>
+            ))}{" "}
           </tr>
         </thead>
         <tbody className="tabular-nums">
           {props.deliveries.map((delivery) => (
             <tr key={delivery.id} className="border-t border-ds-line align-top">
+              <td className="py-1.5">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  When{" "}
+                </span>
+                {formatTime(delivery.deliveredAt ?? delivery.createdAt)}
+              </td>
+              <td className="py-1.5 pr-3">{CONNECTOR_NAMES[delivery.connectorKind]}</td>
               <td className="py-1.5 pr-3">
-                {CONNECTOR_NAMES[delivery.connectorKind]}
-                <span className="block text-xs text-ds-muted">
-                  {INTEGRATION_ACTION_LABEL[delivery.action]}
+                <span className="block text-sm font-medium">
+                  {deliveryEvent(delivery)}
                   {delivery.reviewId ? (
                     <>
                       {" · "}
@@ -1200,6 +1287,12 @@ export function IntegrationDeliveryLog(props: {
                     </>
                   ) : null}
                 </span>
+                {delivery.lastStatusCode !== null || delivery.lastError ? (
+                  <div className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+                    Response {delivery.lastStatusCode ?? "Not known"}{" "}
+                    {delivery.lastError ? <ServiceDetail reason={delivery.lastError} /> : null}
+                  </div>
+                ) : null}
               </td>
               <td className="py-1.5 pr-3 whitespace-nowrap">
                 <Badge
@@ -1209,14 +1302,12 @@ export function IntegrationDeliveryLog(props: {
                   {INTEGRATION_DELIVERY_LABEL[delivery.status]}
                 </Badge>
               </td>
-              <td className="py-1.5 pr-3">{delivery.attempts}</td>
-              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {delivery.lastStatusCode ?? "-"}
-                {delivery.lastError ? (
-                  <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
-                ) : null}
+              <td className="py-1.5 pr-3">
+                <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                  Tries{" "}
+                </span>
+                {delivery.attempts}
               </td>
-              <td className="py-1.5">{formatTime(delivery.deliveredAt ?? delivery.createdAt)}</td>
             </tr>
           ))}
         </tbody>
@@ -1225,40 +1316,115 @@ export function IntegrationDeliveryLog(props: {
   );
 }
 
-function IntegrationDeliveriesCard() {
+const DELIVERY_LIMIT = 200;
+const DELIVERY_PAGE_SIZE = 25;
+
+function useDeliveries(kind: IntegrationKind | "") {
   const { client } = useStudio();
-  const [kind, setKind] = useState<IntegrationKind | "">("");
-  const filterId = useId();
-  const options = { limit: 25, ...(kind === "" ? {} : { kind }) };
-  const deliveries = useResource(`listIntegrationDeliveries:${JSON.stringify(options)}`, () =>
+  const options = { limit: DELIVERY_LIMIT, ...(kind ? { kind } : {}) };
+  return useResource(`listIntegrationDeliveries:${JSON.stringify(options)}`, () =>
     client.listIntegrationDeliveries(options),
   );
+}
+type DeliveryFilter = IntegrationDeliveryStatus | "all" | "issues";
+
+function IntegrationDeliveriesCard({
+  deliveries,
+  status,
+  setStatus,
+  kind,
+  setKind,
+}: {
+  deliveries: ReturnType<typeof useDeliveries>;
+  status: DeliveryFilter;
+  setStatus: (status: DeliveryFilter) => void;
+  kind: IntegrationKind | "";
+  setKind: (value: IntegrationKind | "") => void;
+}) {
+  const filterId = useId();
+  const statusId = useId();
+
+  const [limit, setLimit] = useState(DELIVERY_PAGE_SIZE);
   return (
     <SectionCard
-      title="Connector delivery log"
-      description="The latest 25 attempts to reach Klaviyo, your helpdesk and your loyalty program."
+      title="Recent connector deliveries"
+      actions={
+        <div className="flex flex-wrap gap-2">
+          <div className="min-w-0 space-y-1.5">
+            <label htmlFor={filterId} className="sr-only">
+              Provider
+            </label>
+            <SelectField
+              className="w-40 max-w-full"
+              id={filterId}
+              value={kind || "all"}
+              onValueChange={(v) => {
+                setKind(v === "all" ? "" : (v as IntegrationKind));
+                setLimit(DELIVERY_PAGE_SIZE);
+              }}
+              options={[
+                { value: "all", label: "All providers" },
+                ...INTEGRATION_KINDS.map((value) => ({ value, label: CONNECTOR_NAMES[value] })),
+              ]}
+            />
+          </div>
+          <div>
+            <label htmlFor={statusId} className="sr-only">
+              Status
+            </label>
+            <SelectField
+              className="w-40 max-w-full"
+              id={statusId}
+              value={status}
+              onValueChange={(value) => {
+                setStatus(value as typeof status);
+                setLimit(DELIVERY_PAGE_SIZE);
+              }}
+              options={[
+                { value: "all", label: "All statuses" },
+                { value: "issues", label: "Failed and retrying" },
+                ...Object.entries(INTEGRATION_DELIVERY_LABEL).map(([value, label]) => ({
+                  value,
+                  label,
+                })),
+              ]}
+            />
+          </div>
+        </div>
+      }
     >
-      <div className="min-w-0 space-y-1.5">
-        <label htmlFor={filterId} className="block text-[0.8125rem] font-medium text-ds-foreground">
-          Connector
-        </label>
-        <select
-          id={filterId}
-          className={inputClass}
-          value={kind}
-          onChange={(event) => setKind(event.target.value as IntegrationKind | "")}
-        >
-          <option value="">All connectors</option>
-          {INTEGRATION_KINDS.map((option) => (
-            <option key={option} value={option}>
-              {CONNECTOR_NAMES[option]}
-            </option>
-          ))}
-        </select>
-      </div>
+      {" "}
       <ResourceView resource={deliveries} label="connector deliveries">
-        {(list) => <IntegrationDeliveryLog deliveries={list} />}
+        {(list) => {
+          const rows = list.filter(
+            (row) =>
+              status === "all" ||
+              (status === "issues"
+                ? row.status === "dead_letter" || row.status === "pending"
+                : row.status === status),
+          );
+          if (!rows.length && list.length)
+            return <p className="text-sm text-ds-muted">No deliveries match this status.</p>;
+          return (
+            <>
+              <IntegrationDeliveryLog deliveries={rows.slice(0, limit)} />
+              {rows.length > limit ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setLimit((n) => n + DELIVERY_PAGE_SIZE)}
+                >
+                  Show more
+                </Button>
+              ) : null}
+            </>
+          );
+        }}
       </ResourceView>
+      <SectionCard title="For developers">
+        Delivery detail is redacted. This log reports the latest {DELIVERY_LIMIT} provider delivery
+        attempts.
+      </SectionCard>
     </SectionCard>
   );
 }
@@ -1272,7 +1438,7 @@ export function McpDetails(props: { readonly manifest: AdminMcpManifest }) {
         {manifest.tools.length} tools available: {readOnly} read-only,{" "}
         {manifest.tools.length - readOnly} that change settings and need your approval.
       </p>
-      <TechnicalDetails>
+      <TechnicalDetails label="Server details">
         <p className="text-xs">
           Server: <Mono>{`${manifest.server.name} ${manifest.server.version}`}</Mono>
         </p>
@@ -1283,19 +1449,28 @@ export function McpDetails(props: { readonly manifest: AdminMcpManifest }) {
             </li>
           ))}
         </ul>
-        <ul className="min-w-0 space-y-1 text-xs">
-          {manifest.tools.map((tool) => (
-            <li key={tool.name} className="min-w-0">
-              <Mono>{tool.name}</Mono>
-              <span className="text-ds-muted">
-                {" "}
-                {tool.readOnly ? "read-only" : tool.approvalRequired ? "needs approval" : "writes"}
-                {tool.personOnly ? ", people only" : ""}. {tool.description}
-              </span>
-            </li>
-          ))}
-        </ul>
       </TechnicalDetails>
+      <table className="w-full table-fixed text-left text-sm [overflow-wrap:anywhere]">
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Access</th>
+            <th>What it can do</th>
+          </tr>
+        </thead>
+        <tbody>
+          {manifest.tools.map((tool) => (
+            <tr className="border-t border-ds-line" key={tool.name}>
+              <td className="py-2">{tool.name}</td>
+              <td>
+                {tool.readOnly ? "read-only" : tool.approvalRequired ? "needs approval" : "writes"}
+                {tool.personOnly ? ", people only" : ""}
+              </td>
+              <td>{tool.description}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -1305,7 +1480,7 @@ function McpCard() {
   const resource = useResource("getMcpManifest", () => client.getMcpManifest());
   return (
     <SectionCard
-      title="MCP server"
+      title="For developers"
       description="Let approved AI assistants read your reviews data. Changes always need your approval."
     >
       <ResourceView resource={resource} label="MCP details">
@@ -1316,16 +1491,212 @@ function McpCard() {
 }
 
 export function IntegrationsPanel() {
+  const connectors = useConnectors();
+  const leave = useLeaveDraft();
+  const [tab, setTab] = useState("apps");
+  const [status, setStatus] = useState<DeliveryFilter>("all");
+  const [filterKind, setKind] = useState<IntegrationKind | "">("");
+  const deliveries = useDeliveries(filterKind);
+  const [picked, pick] = useState<IntegrationKind | null>(null);
+  const log = useRef<HTMLDivElement>(null);
   return (
     <>
-      <KlaviyoCard />
-      <HelpdeskCard />
-      <LoyaltyCard />
-      <IntegrationDeliveriesCard />
-      <WebhooksCard />
-      <FlowCard />
-      <FlowRunsCard />
-      <McpCard />
+      <Tabs
+        value={tab}
+        onValueChange={(value) => {
+          leave(() => {
+            setStatus("all");
+            setTab(value);
+            pick(null);
+          });
+        }}
+      >
+        <TabsList variant="page" aria-label="Services">
+          <TabsTrigger value="apps">Apps</TabsTrigger>
+          <TabsTrigger value="systems">Your own systems</TabsTrigger>
+          <TabsTrigger value="flow">Shopify Flow</TabsTrigger>
+          <TabsTrigger value="tools">For developers</TabsTrigger>
+        </TabsList>
+      </Tabs>
+      <div hidden={tab !== "apps"} className="min-w-0 space-y-4">
+        {tab === "apps" && deliveries.status === "ready" ? (
+          <ResourceView resource={deliveries} label="connector deliveries">
+            {(rows) => {
+              const failed = rows.filter((d) => d.status === "dead_letter");
+              const retrying = rows.filter((d) => d.status === "pending");
+              const services = (items: typeof rows) =>
+                [...new Set(items.map((d) => CONNECTOR_NAMES[d.connectorKind]))].join(", ");
+              return failed.length || retrying.length ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line p-3 text-sm"
+                >
+                  <div>
+                    <p className="text-xs text-ds-muted">Latest {DELIVERY_LIMIT} attempts</p>
+                    {failed.length ? <p>Failed deliveries · {services(failed)}</p> : null}
+                    {retrying.length ? <p>Trying again · {services(retrying)}</p> : null}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      leave(() => {
+                        pick(null);
+                        setKind("");
+                        setStatus("issues");
+                        log.current?.focus();
+                      })
+                    }
+                  >
+                    {failed.length ? "View failed deliveries" : "View deliveries"}
+                  </Button>
+                </div>
+              ) : null;
+            }}
+          </ResourceView>
+        ) : null}
+        <ResourceView resource={connectors} label="services">
+          {(list) => (
+            <DataTable
+              label="Apps"
+              rows={
+                ["klaviyo", "gorgias", "zendesk", "archway_helpdesk", "loyalty", "flow"] as const
+              }
+              rowId={(kind) => kind}
+              {...(picked ? { currentId: picked } : {})}
+              columns={[
+                {
+                  id: "service",
+                  label: "Service",
+                  phone: "primary",
+                  cell: (kind) => (
+                    <span className="font-medium">
+                      {kind === "flow" ? "Shopify Flow" : CONNECTOR_NAMES[kind]}
+                    </span>
+                  ),
+                },
+                {
+                  id: "purpose",
+                  width: "39%",
+                  label: "What it does",
+                  phone: "secondary",
+                  cell: (kind) =>
+                    kind === "flow"
+                      ? "Start workflows"
+                      : kind === "klaviyo"
+                        ? "Review events on profiles"
+                        : kind === "loyalty"
+                          ? "Points for a review"
+                          : "Tickets for new reviews or questions",
+                },
+                {
+                  id: "state",
+                  label: "Status",
+                  phone: "state",
+                  cell: (kind) =>
+                    kind === "flow" ? (
+                      <span className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+                        Shopify only
+                      </span>
+                    ) : (
+                      <ConnectorStatusBadge connector={connectorOf(list, kind)} />
+                    ),
+                },
+                {
+                  id: "action",
+                  label: "",
+                  phone: "value",
+                  cell: (kind) => (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        leave(() => {
+                          if (kind === "flow") {
+                            pick(null);
+                            setTab("flow");
+                          } else pick(kind);
+                        })
+                      }
+                    >
+                      {kind === "flow" ? "View" : connectorOf(list, kind) ? "Manage" : "Set up"}
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </ResourceView>
+        {tab === "apps" && deliveries.status === "error" ? (
+          <div
+            role={connectors.status === "error" ? "status" : "alert"}
+            className="flex flex-wrap items-center gap-2 text-sm"
+          >
+            <span>
+              {deliveries.error instanceof ReviewsAdminApiError && deliveries.error.status === 403
+                ? "You do not have access to connector deliveries. Ask a store admin to check your access."
+                : "Delivery status unavailable. " + describeError(deliveries.error).title}
+            </span>
+            <Button size="sm" variant="secondary" onClick={deliveries.reload}>
+              Try again
+            </Button>
+          </div>
+        ) : null}
+        <div ref={log} tabIndex={-1}>
+          {deliveries.status === "error" ? null : (
+            <IntegrationDeliveriesCard
+              status={status}
+              setStatus={setStatus}
+              deliveries={deliveries}
+              kind={filterKind}
+              setKind={setKind}
+            />
+          )}
+        </div>
+        {picked ? (
+          <SidePanel
+            recordKey={picked}
+            title={CONNECTOR_NAMES[picked]}
+            onClose={() => leave(() => pick(null))}
+          >
+            {picked === "klaviyo" ? (
+              <KlaviyoCard connectors={connectors} />
+            ) : picked === "loyalty" ? (
+              <LoyaltyCard connectors={connectors} />
+            ) : (
+              <HelpdeskCard
+                key={picked}
+                initial={picked}
+                changeProvider={(next) => leave(() => pick(next))}
+                connectors={connectors}
+              />
+            )}
+          </SidePanel>
+        ) : null}
+      </div>
+      <div hidden={tab !== "flow"} className="min-w-0 space-y-4">
+        <FlowCard />
+        <FlowRunsCard />
+        <SectionCard title="For developers">
+          <p className="text-sm">A duplicate run returns the prior result.</p>
+        </SectionCard>
+      </div>
+      <div hidden={tab !== "systems"} className="min-w-0 space-y-4">
+        <WebhooksCard />
+      </div>
+      <div hidden={tab !== "tools"} className="space-y-4">
+        <McpCard />{" "}
+        <SectionCard title="Event identifiers">
+          <dl className="space-y-2 text-xs">
+            {WEBHOOK_TOPICS.map((topic) => (
+              <div key={topic}>
+                <dt className="text-sm">{TOPIC_LABELS[topic]}</dt>
+                <dd className="font-mono break-all">{topic}</dd>
+              </div>
+            ))}
+          </dl>
+        </SectionCard>
+      </div>
     </>
   );
 }

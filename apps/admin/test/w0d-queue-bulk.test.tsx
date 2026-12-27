@@ -631,7 +631,8 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
     expect(view.container.querySelector('[data-queue-item="rev-q-102"]')).toBeNull();
     const notice = view.container.querySelector("[data-bulk-outcome]")!;
-    expect(notice.textContent).toContain("1 rejected, 1 not applied");
+    expect(notice.textContent).toContain("1 rejected, 1 could not be decided");
+    expect(notice.textContent).toContain("Skipped");
     const undo = byText(notice, "button", "Undo rejection");
     click(undo);
     expect(dialog()?.textContent).toContain("Marcus T.");
@@ -857,7 +858,7 @@ describe("W0d bulk moderation: submit", () => {
       expect(failure.textContent).toContain("Anonymous");
       expect(failure.textContent).toContain(review.id);
     }
-    expect(notice.textContent).not.toContain("not applied");
+    expect(notice.textContent).not.toContain("could not be decided");
     click(rowBox("rev-bulk-1"));
     click(byText(notice, "button", "Retry rejecting (1)"));
     const first: AdminBulkDecideInput = bulkDecide.mock.calls[0]![0];
@@ -923,7 +924,7 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
 
     const notice = view.container.querySelector("[data-bulk-outcome]") as HTMLElement;
-    expect(notice.textContent).toContain("2 published, 1 not applied");
+    expect(notice.textContent).toContain("2 published, 1 could not be decided");
     const failure = notice.querySelector('[data-bulk-failed="rev-bulk-2"]') as HTMLElement;
     expect(failure.textContent).toBe(
       "Buyer 2 · revision 1 · rev-bulk-2: The review changed after it was read.",

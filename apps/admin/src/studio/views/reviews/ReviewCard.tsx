@@ -18,8 +18,8 @@ export const REVIEW_STATE_LABELS: Readonly<Record<AdminDecidedState, string>> = 
 };
 export const REVIEW_STATE_TONES = {
   published: "ok",
-  unpublished: "warn",
-  rejected: "err",
+  unpublished: "idle",
+  rejected: "idle",
 } as const satisfies Record<AdminDecidedState, BadgeTone>;
 
 /** Review bodies longer than this start collapsed behind "Read full review". */
@@ -78,7 +78,7 @@ export function ReviewCard(props: {
       onClick={interactive ? () => props.onOpen?.(item) : undefined}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex items-center gap-1.5">
+        <div className="inline-flex items-center gap-1.5">
           <RatingStars rating={item.rating} />
           <span
             aria-hidden="true"
@@ -86,7 +86,7 @@ export function ReviewCard(props: {
           >
             {item.rating.toFixed(1)}
           </span>
-        </span>
+        </div>
         <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
           {REVIEW_STATE_LABELS[item.state]}
         </Badge>
@@ -183,17 +183,6 @@ export function ReviewCard(props: {
               <Button
                 size="sm"
                 variant="secondary"
-                aria-label={`Reply to the review by ${author}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  (props.onReply ?? props.onOpen)?.(item);
-                }}
-              >
-                Reply
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
                 aria-label={`Open the review by ${author}`}
                 onClick={(event) => {
                   event.stopPropagation();
@@ -201,6 +190,17 @@ export function ReviewCard(props: {
                 }}
               >
                 Details
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Reply to the review by ${author}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  (props.onReply ?? props.onOpen)?.(item);
+                }}
+              >
+                Reply
               </Button>
             </>
           ) : null}

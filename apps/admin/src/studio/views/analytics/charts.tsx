@@ -88,7 +88,7 @@ export function ColumnChart(props: {
               onPointerEnter={() => setActive(index)}
             >
               <span
-                className={`w-full max-w-6 rounded-t bg-ds-accent ${active === null || active === index ? "" : "opacity-50"}`}
+                className={`w-full max-w-6 rounded-t bg-(--ds-chart-teal) ${active === null || active === index ? "" : "opacity-50"}`}
                 style={{
                   height: `${(column.count / max) * 100}%`,
                   minHeight: column.count > 0 ? 2 : 0,
@@ -165,7 +165,7 @@ export function BarTable(props: {
             </th>
             <td aria-hidden="true" className="py-1.5">
               <span
-                className="block h-3 rounded-r bg-ds-accent"
+                className="block h-3 rounded-r bg-(--ds-chart-teal)"
                 style={{ width: `${(row.count / largest) * 100}%` }}
               />
             </td>

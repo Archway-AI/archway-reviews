@@ -17,8 +17,8 @@ export function RequestPreview({ policy }: { policy: RequestPolicyConfig }) {
     products: products.split(/[\s,]+/).filter(Boolean),
   });
   return (
-    <details className="space-y-3 rounded-ds-md border border-ds-line p-3 text-sm">
-      <summary className="cursor-pointer font-medium">Preview a sample order</summary>
+    <div className="space-y-3 border-t border-ds-line pt-3 text-sm">
+      <p className="font-medium">Sample order</p>
       <p className="text-ds-muted">
         Uses the draft above. No messages are sent. Use example product IDs only.
       </p>
@@ -92,6 +92,6 @@ export function RequestPreview({ policy }: { policy: RequestPolicyConfig }) {
         live sender also checks account limits, email availability, recent requests, reviews and
         suppression records.
       </p>
-    </details>
+    </div>
   );
 }

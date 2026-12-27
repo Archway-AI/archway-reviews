@@ -5,20 +5,19 @@ import {
   type FrameIconName,
   type FrameNavItem,
 } from "@archwayai/ui/frame";
-import { Children, isValidElement, type ComponentProps, type ReactNode } from "react";
+import { ReviewAccessContext } from "./views/reviews/ReviewAccessGate.tsx";
+import { type ComponentProps, type ReactNode, useState } from "react";
 import { addressStoreId } from "./auth.ts";
 import type { ConsoleFrameState } from "./console-frame.ts";
 import {
-  PRIMARY_ROUTE_IDS,
+  activeTab,
   resolveStudioLocation,
   STUDIO_ROUTES,
   studioHref,
   type StudioRouteId,
 } from "./routes.ts";
 import { useLinkHandler, useStudio, useTenant } from "./runtime.tsx";
-import type { SetupProgress } from "./setup.ts";
-import { formatCount } from "./shell-chrome.ts";
-import { InFrame, ShadowModeBanner } from "./ui.tsx";
+import { InFrame, SampleModeBadge, ShadowModeBanner } from "./ui.tsx";
 
 const ICONS: Readonly<Record<StudioRouteId, FrameIconName>> = {
   overview: "home",
@@ -32,38 +31,6 @@ const ICONS: Readonly<Record<StudioRouteId, FrameIconName>> = {
   settings: "gear",
 };
 
-function formatFrameLinkChildren(children: ReactNode): ReactNode {
-  return Children.map(children, (child) => {
-    if (!isValidElement(child) || typeof child.type !== "function") return child;
-    const props = child.props as Record<string, unknown>;
-    if (
-      typeof props["value"] === "number" &&
-      Number.isFinite(props["value"]) &&
-      props["value"] > 0 &&
-      !("href" in props) &&
-      !("name" in props) &&
-      !("slug" in props) &&
-      !("kind" in props)
-    ) {
-      const formatted = formatCount(props["value"]);
-      const atLeast = props["atLeast"] === true;
-      return (
-        <span className="aui-frame-count">
-          {atLeast ? (
-            <>
-              <span aria-hidden="true">{formatted}+</span>
-              <span className="aui-frame-sr">at least {formatted}</span>
-            </>
-          ) : (
-            formatted
-          )}
-        </span>
-      );
-    }
-    return child;
-  });
-}
-
 /** The app's own links stay client-side. Console's are whole addresses and leave the app. */
 function FrameLink({
   href,
@@ -73,7 +40,7 @@ function FrameLink({
 }: ComponentProps<"a"> & { readonly href: string }) {
   const { navigate, session } = useStudio();
   const handle = useLinkHandler(navigate);
-  const formattedChildren = formatFrameLinkChildren(children);
+
   return (
     <a
       {...rest}
@@ -86,7 +53,7 @@ function FrameLink({
         handle(to.route, { tab: to.tab, focus: to.focus })(event);
       }}
     >
-      {formattedChildren}
+      {children}
     </a>
   );
 }
@@ -97,38 +64,76 @@ export function ReviewsFrame(props: {
   readonly storeName?: string | undefined;
   readonly operatorName?: string | undefined;
   readonly shadowMode?: boolean | undefined;
-  readonly progress: SetupProgress | null;
-  readonly pendingCount: number | null;
+
   readonly focusBackLabel: string | undefined;
-  readonly onOpenCommands: () => void;
+  readonly theme: {
+    value: "light" | "dark" | "auto";
+    onChange: (value: "light" | "dark" | "auto") => void;
+  };
+  readonly email: string | undefined;
+  readonly search: import("@archwayai/ui/frame").AppSearch["onSearchApp"];
   readonly accountItems: readonly FrameAction[];
   readonly children: ReactNode;
 }) {
-  const { session, location } = useStudio();
+  const [denied, setDenied] = useState(false);
+  const { session, location, setup } = useStudio();
   const tenant = useTenant();
   const basePath = session.basePath ?? "";
   const storeId = addressStoreId();
   const href = (route: StudioRouteId, tab: string | null = null) =>
     studioHref(route, { tab, basePath, storeId });
+  const loading = setup.status === "loading" || setup.refreshing === true;
+  const counts =
+    setup.status === "ready" && !setup.stale && setup.refreshError == null
+      ? setup.data.counts
+      : null;
   const item = (route: StudioRouteId): FrameNavItem => ({
     id: route,
     label: STUDIO_ROUTES[route].label,
     href: href(route),
     icon: ICONS[route],
-    ...(route === "reviews" && props.pendingCount ? { count: props.pendingCount } : {}),
+    ...(route === "reviews"
+      ? { countLoading: loading, ...(counts ? { count: counts.pendingModeration } : {}) }
+      : {}),
   });
-  const { progress } = props;
-  const finishSetup: readonly FrameNavItem[] =
-    progress && !progress.complete
-      ? [
-          {
-            id: "finish-setup",
-            label: `Finish setup (${progress.completed}/${progress.total})`,
-            href: href("settings", "setup"),
-            icon: "check",
-          },
-        ]
-      : [];
+  const currentApp =
+    typeof props.console === "object"
+      ? props.console.apps.find((entry) => entry.slug === "reviews")
+      : undefined;
+  const questions: FrameNavItem = {
+    id: "qa",
+    label: "Questions",
+    href: href("reviews", "qa"),
+    icon: "contact",
+    countLoading: loading,
+    ...(counts ? { count: counts.pendingQuestions } : {}),
+  };
+  const samples: FrameNavItem = {
+    id: "sampling",
+    label: "Samples",
+    href: href("catalog", "sampling"),
+    icon: "grid",
+  };
+  const settingsIcons: Record<string, FrameIconName> = {
+    setup: "check",
+    moderation: "gear",
+    integrations: "chain",
+    billing: "receipt",
+    config: "refresh",
+  };
+  const settings = STUDIO_ROUTES.settings.tabs.map((tab) => ({
+    ...tab,
+    icon: settingsIcons[tab.id] ?? "page",
+    href: href("settings", tab.id),
+  }));
+  const current =
+    location.route === "settings"
+      ? (settings.find((t) => t.id === activeTab(location)) ?? settings[0]!)
+      : location.route === "reviews" && location.tab === "qa"
+        ? questions
+        : location.route === "catalog" && location.tab === "sampling"
+          ? samples
+          : item(location.route);
   // Console lists the other apps itself. Without its answer, show the ones this deployment names.
   const withoutConsole = props.console === "none" || props.console === "unavailable";
   const otherApps: readonly FrameNavItem[] = withoutConsole
@@ -137,25 +142,43 @@ export function ReviewsFrame(props: {
   return (
     <AppFrame
       appSlug="reviews"
-      appName="Reviews"
+      appName={currentApp?.name ?? "Reviews"}
       console={props.console}
-      nav={{
-        kind: "menu",
-        currentId: location.route,
-        groups: [
-          { items: [...PRIMARY_ROUTE_IDS.map(item), ...finishSetup] },
-          { items: [item("activity")] },
-          ...(otherApps.length > 0 ? [{ label: "Other apps", items: otherApps }] : []),
-        ],
-        settings: item("settings"),
-      }}
-      title={STUDIO_ROUTES[location.route].label}
+      appHome={currentApp?.url ?? href("overview")}
+      {...(props.console === "none" ? { organizationName: tenant.store.name } : {})}
+      nav={
+        denied
+          ? { kind: "menu", groups: [] }
+          : location.route === "settings"
+            ? {
+                kind: "menu",
+                currentId: current.id,
+                back: { label: "Reviews", href: href("reviews") },
+                groups: [{ items: settings }],
+              }
+            : {
+                kind: "menu",
+                currentId: current.id,
+                groups: [
+                  { items: [item("overview"), item("reviews"), questions] },
+                  { label: "Collect", items: [item("collect"), samples] },
+                  { label: "Show", items: [item("widgets"), item("cro"), item("catalog")] },
+                  { label: "Check", items: [item("analytics"), item("activity")] },
+                  ...(otherApps.length ? [{ label: "Other apps", items: otherApps }] : []),
+                ],
+                settings: { ...item("settings"), label: "Reviews settings" },
+              }
+      }
+      title={current.label}
+      titleBadge={session.mode === "sample" ? <SampleModeBadge /> : null}
       {...(props.focusBackLabel
         ? { back: { label: props.focusBackLabel, href: href(location.route, location.tab) } }
         : {})}
       store={{ kind: "fixed", name: props.storeName ?? tenant.store.name, host: props.host }}
-      search={{ label: "Jump to", shortcut: "⌘K", onOpen: props.onOpenCommands }}
+      search={{ label: "Search Reviews", shortcut: "⌘K", onSearchApp: props.search }}
       account={{
+        theme: props.theme,
+        ...(props.email ? { email: props.email } : {}),
         name: props.operatorName ?? session.operator.name,
         items: [
           ...(typeof props.console === "string" && session.consoleUrl
@@ -170,7 +193,7 @@ export function ReviewsFrame(props: {
       <InFrame value>
         <div data-route={location.route} className="min-w-0">
           <ShadowModeBanner active={props.shadowMode} />
-          {props.children}
+          <ReviewAccessContext value={setDenied}>{props.children}</ReviewAccessContext>
         </div>
       </InFrame>
     </AppFrame>

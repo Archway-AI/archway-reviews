@@ -8,7 +8,15 @@ import {
 } from "../src/client.ts";
 import { LINT_COPY } from "../src/studio/views/reviews/content-errors.ts";
 import { QaTab } from "../src/studio/views/reviews/QaTab.tsx";
-import { byText, click, mount, setValue, settle, textareaByLabel } from "./dom-harness.tsx";
+import {
+  byText,
+  chooseOption,
+  click,
+  mount,
+  setValue,
+  settle,
+  textareaByLabel,
+} from "./dom-harness.tsx";
 
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
@@ -56,6 +64,7 @@ async function mountQa(client: Partial<ReviewsAdminClient>) {
   const view = mount(<QaTab />, {
     client: {
       listQaQueue: async () => [QUESTION],
+      listProducts: async () => [],
       generateAiSummary: vi.fn(),
       ...client,
     },
@@ -70,6 +79,32 @@ async function mountQa(client: Partial<ReviewsAdminClient>) {
 }
 
 describe("W0d Q&A answers in Studio", () => {
+  it("distinguishes an empty waiting queue from a store with no questions", async () => {
+    const { view } = await mountQa({
+      listQaQueue: async (options) => (options?.state === "all" ? [QUESTION] : []),
+    });
+    expect(view.container.textContent).toContain("Nothing waiting for a decision");
+    expect(view.container.textContent).not.toContain("No questions yet");
+    click(byText(view.container, "button", "See all questions"));
+    await settle();
+    expect(view.container.textContent).toContain(QUESTION.body);
+  });
+
+  it.each(["Published", "Hidden"])("names an empty %s filter without a search", async (label) => {
+    const { view } = await mountQa({ listQaQueue: async () => [] });
+    click(byText(view.container, "button", new RegExp("^" + label)));
+    await settle();
+    expect(view.container.textContent).toContain("No " + label.toLowerCase() + " questions");
+    expect(view.container.textContent).not.toContain("No matches on this page");
+  });
+
+  it("shows the first-question message only on an empty unfiltered list", async () => {
+    const { view } = await mountQa({ listQaQueue: async () => [] });
+    click(byText(view.container, "button", "See all questions"));
+    await settle();
+    expect(view.container.textContent).toContain("No questions yet");
+  });
+
   it("lists each answer with its author kind and state, and how many are left out", async () => {
     const { view, row, buttons } = await mountQa({});
 
@@ -141,4 +176,27 @@ describe("W0d Q&A answers in Studio", () => {
     expect(view.container.querySelector("[data-answers]")).toBeNull();
     expect(view.container.textContent).toContain("Post answer");
   });
+});
+
+it("explains insufficient reviews beside the chosen product", async () => {
+  const { view } = await mountQa({
+    listProducts: async () => [{ productId: "sku-mug", name: "Blue mug", reviewCount: 1 }],
+    generateAiSummary: async () => {
+      throw new ReviewsAdminApiError(422, "invalid_content", "Invalid", {
+        reason: "insufficient_reviews",
+      });
+    },
+  });
+  const picker = byText(view.container, "[role=combobox]", "Choose a product");
+  chooseOption(picker, "Blue mug");
+  click(byText(view.container, "button", "Generate summary"));
+  await settle();
+  expect(view.container.textContent).toContain("Too few published reviews to summarize");
+  expect(view.container.textContent).toContain("Choose another product");
+});
+
+it("starts with questions waiting for a decision", async () => {
+  const listQaQueue = vi.fn().mockResolvedValue([]);
+  await mountQa({ listQaQueue });
+  expect(listQaQueue).toHaveBeenCalledWith(expect.objectContaining({ state: "pending" }));
 });

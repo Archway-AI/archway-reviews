@@ -70,7 +70,7 @@
       "qa_unanswered": "Henüz cevap yok.",
       "qa_load_error": "Soru formu yüklenemedi. Tekrar deneyin.",
       "qa_body": "Sorunuz (zorunlu)",
-      "qa_public_hint": "Sorunuz herkese açık olarak gösterilebilir. Kişisel bilgilerinizi paylaşmayın.",
+      "qa_public_hint": "En fazla 1.000 karakter. Sorunuz herkese açık olarak gösterilebilir. Kişisel bilgilerinizi paylaşmayın.",
       "qa_name": "Adınız (isteğe bağlı)",
       "qa_name_hint": "Diğer müşterilerin adınızı görmesini istemiyorsanız bu alanı boş bırakın.",
       "qa_email": "E-posta adresiniz (isteğe bağlı)",

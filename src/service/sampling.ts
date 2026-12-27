@@ -193,6 +193,14 @@ const escapeHtml = (text: string): string =>
     (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch,
   );
 
+export function sampleInvitationEmail(disclosure: string, url: string, postal: string) {
+  const neutral = "Share what you honestly think. Any rating is welcome.";
+  return {
+    html: `<p>${escapeHtml(disclosure)}</p><p>${neutral}</p><p><a href="${escapeHtml(url)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
+    text: `${disclosure}\n\n${neutral}\n\nWrite your review\n${url}\n\n${postal}`,
+  };
+}
+
 function unwrap<T>(result: SamplingValidation<T>): T {
   if (result.ok) return result.value;
   const { code, ...detail } = result.error;
@@ -422,7 +430,6 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     const fromName = policy.senderName ?? "Store Reviews";
     const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
     const postal = policy.postalAddress ?? "";
-    const neutral = "Share what you honestly think. Any rating is welcome.";
     try {
       // When backed by `RequestSender`, wrap the underlying transport with `samplingDispatch` so
       // tenant, campaign, recipient (`claim_token`), adapter, and suppression checks are re-verified
@@ -448,8 +455,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         fromName,
         fromEmail: `reviews@${fromDomain}`,
         subject: `Your honest review of the product from ${fromName}`,
-        html: `<p>${escapeHtml(recipient.disclosureText)}</p><p>${escapeHtml(neutral)} <a href="${escapeHtml(sampleUrl)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
-        text: `${recipient.disclosureText}\n\n${neutral}\n${sampleUrl}\n\n${postal}`,
+        ...sampleInvitationEmail(recipient.disclosureText, sampleUrl, postal),
         ...(contextHeaders
           ? {
               headers: archwayContextHeaders("sampling_invited", {

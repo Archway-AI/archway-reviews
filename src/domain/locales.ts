@@ -328,6 +328,8 @@ export const FORM_ANSWERS_EN: FormAnswerStrings = {
 export interface FormStrings {
   /** `{store}` is the merchant's sender name. */
   readonly pageTitleWithStore: string;
+  readonly shop: string;
+  readonly help: string;
   readonly pageTitle: string;
   readonly logoAlt: string;
   readonly brandFallback: string;
@@ -616,15 +618,17 @@ const FORM_ANSWERS_TR: FormAnswerStrings = {
 };
 
 const FORM_EN: FormStrings = {
+  shop: "Shop",
+  help: "Help",
   answers: FORM_ANSWERS_EN,
   pageTitleWithStore: "Review your order from {store}",
   pageTitle: "Review your order",
   logoAlt: "Store logo",
   brandFallback: "Your review",
-  previewBanner: "Preview: submissions are turned off",
+  previewBanner: "Preview only. This test link cannot send a review.",
   heading: "How was your order?",
   lede: "Share your honest experience to help other shoppers.",
-  chooseItem: "Choose an item to review",
+  chooseItem: "Other items in this order",
   yourItem: "Your item",
   reviewed: "Reviewed",
   ratingLegend: "Your rating",
@@ -660,12 +664,12 @@ const FORM_EN: FormStrings = {
   submit: "Submit review",
   noscript: "Turn on JavaScript to send your review.",
   doneTitle: "Thank you for your review",
-  doneBody: "Your review of {product} was sent.",
+  doneBody: "We received your review of {product}.",
   uploadsLabel: "Photo and video uploads",
-  rewardSent: "Your thank-you reward is sent after your review passes our standard checks.",
+  rewardSent: "If it qualifies for a reward, watch for an email after our standard checks.",
   rewardMediaMissing: "The reward needs a photo or video, and none was added to this review.",
   nextItem: "Review the next item: {title}",
-  allDone: "You have reviewed every item in this order.",
+  allDone: "You reviewed every eligible item.",
   client: {
     submitErrors: {
       "400": "Please check your review: choose a rating and keep each field within its limit.",
@@ -684,7 +688,7 @@ const FORM_EN: FormStrings = {
       "415": "This file type is not supported.",
       "429": "Too many uploads right now. Please wait a minute.",
       "0": "The upload stopped. Check your connection.",
-      other: "This file could not be added.",
+      other: "One attachment could not be added.",
     },
     chooseRating: "Choose a star rating.",
     writeBody: "Write a few words about this item.",
@@ -702,7 +706,7 @@ const FORM_EN: FormStrings = {
     waiting: "Waiting…",
     uploading: "Uploading…",
     added: "Added",
-    stillSent: "Your review was still sent.",
+    stillSent: "Your review is saved.",
     removeFile: "Remove {name}",
     photosOnly: "This store accepts photos only.",
     unsupportedType: "{name}: this file type is not supported.",
@@ -717,7 +721,7 @@ const FORM_EN: FormStrings = {
     },
   },
   unsubscribe: {
-    confirmTitle: "Unsubscribe from review requests?",
+    confirmTitle: "Unsubscribe?",
     confirmBody: "You will stop getting emails that ask you to review your orders from this store.",
     doneTitle: "You are unsubscribed",
     doneBody: "You will not get more review request emails from this store.",
@@ -730,7 +734,7 @@ const FORM_EN: FormStrings = {
 
 const EMAIL_EN: EmailStrings = {
   subject: "How was your order from {{storeName}}?",
-  reminderSubject: "Quick reminder: share your review with {{storeName}}",
+  reminderSubject: "A quick reminder from {{storeName}}",
   lastReminderSubject: "Last reminder: how was your order from {{storeName}}?",
   heading: "How did we do?",
   intro: "Share your honest feedback on your recent order.",
@@ -747,6 +751,8 @@ const EMAIL_EN: EmailStrings = {
 };
 
 const FORM_ES: FormStrings = {
+  shop: "Tienda",
+  help: "Ayuda",
   answers: FORM_ANSWERS_ES,
   pageTitleWithStore: "Valora tu pedido de {store}",
   pageTitle: "Valora tu pedido",
@@ -880,6 +886,8 @@ const EMAIL_ES: EmailStrings = {
 };
 
 const FORM_FR: FormStrings = {
+  shop: "Boutique",
+  help: "Aide",
   answers: FORM_ANSWERS_FR,
   pageTitleWithStore: "Donnez votre avis sur votre commande chez {store}",
   pageTitle: "Donnez votre avis sur votre commande",
@@ -1016,6 +1024,8 @@ const EMAIL_FR: EmailStrings = {
 };
 
 const FORM_IT: FormStrings = {
+  shop: "Negozio",
+  help: "Aiuto",
   answers: FORM_ANSWERS_IT,
   pageTitleWithStore: "Recensisci il tuo ordine da {store}",
   pageTitle: "Recensisci il tuo ordine",
@@ -1152,6 +1162,8 @@ const EMAIL_IT: EmailStrings = {
 };
 
 const FORM_SV: FormStrings = {
+  shop: "Butik",
+  help: "Hjälp",
   answers: FORM_ANSWERS_SV,
   pageTitleWithStore: "Recensera din beställning från {store}",
   pageTitle: "Recensera din beställning",
@@ -1288,6 +1300,8 @@ const EMAIL_SV: EmailStrings = {
 };
 
 const FORM_DA: FormStrings = {
+  shop: "Butik",
+  help: "Hjælp",
   answers: FORM_ANSWERS_DA,
   pageTitleWithStore: "Anmeld din ordre fra {store}",
   pageTitle: "Anmeld din ordre",
@@ -1422,6 +1436,8 @@ const EMAIL_DA: EmailStrings = {
 };
 
 const FORM_NO: FormStrings = {
+  shop: "Butikk",
+  help: "Hjelp",
   answers: FORM_ANSWERS_NO,
   pageTitleWithStore: "Vurder bestillingen din fra {store}",
   pageTitle: "Vurder bestillingen din",
@@ -1556,6 +1572,8 @@ const EMAIL_NO: EmailStrings = {
 };
 
 const FORM_JA: FormStrings = {
+  shop: "ショップ",
+  help: "ヘルプ",
   answers: FORM_ANSWERS_JA,
   pageTitleWithStore: "{store}でのご注文をレビュー",
   pageTitle: "ご注文のレビュー",
@@ -1675,6 +1693,8 @@ const EMAIL_JA: EmailStrings = {
 };
 
 const FORM_KO: FormStrings = {
+  shop: "스토어",
+  help: "도움말",
   answers: FORM_ANSWERS_KO,
   pageTitleWithStore: "{store} 주문 상품 리뷰",
   pageTitle: "주문 상품 리뷰",
@@ -1794,6 +1814,8 @@ const EMAIL_KO: EmailStrings = {
 };
 
 const FORM_ZH: FormStrings = {
+  shop: "商店",
+  help: "帮助",
   answers: FORM_ANSWERS_ZH,
   pageTitleWithStore: "评价您在{store}的订单",
   pageTitle: "评价您的订单",
@@ -1912,6 +1934,8 @@ const EMAIL_ZH: EmailStrings = {
 };
 
 const FORM_DE: FormStrings = {
+  shop: "Shop",
+  help: "Hilfe",
   answers: FORM_ANSWERS_DE,
   pageTitleWithStore: "Bewerten Sie Ihre Bestellung bei {store}",
   pageTitle: "Bewerten Sie Ihre Bestellung",
@@ -2051,6 +2075,8 @@ const EMAIL_DE: EmailStrings = {
 };
 
 const FORM_NL: FormStrings = {
+  shop: "Winkel",
+  help: "Hulp",
   answers: FORM_ANSWERS_NL,
   pageTitleWithStore: "Beoordeel je bestelling bij {store}",
   pageTitle: "Beoordeel je bestelling",
@@ -2187,6 +2213,8 @@ const EMAIL_NL: EmailStrings = {
 };
 
 const FORM_PT: FormStrings = {
+  shop: "Loja",
+  help: "Ajuda",
   answers: FORM_ANSWERS_PT,
   pageTitleWithStore: "Avalie seu pedido em {store}",
   pageTitle: "Avalie seu pedido",
@@ -2321,6 +2349,8 @@ const EMAIL_PT: EmailStrings = {
 };
 
 const FORM_AR: FormStrings = {
+  shop: "المتجر",
+  help: "مساعدة",
   answers: FORM_ANSWERS_AR,
   pageTitleWithStore: "قيّم طلبك من {store}",
   pageTitle: "قيّم طلبك",
@@ -2487,6 +2517,8 @@ const EMAIL_AR: EmailStrings = {
 };
 
 const FORM_HE: FormStrings = {
+  shop: "חנות",
+  help: "עזרה",
   answers: FORM_ANSWERS_HE,
   pageTitleWithStore: "חוות דעת על ההזמנה שלכם מ-{store}",
   pageTitle: "חוות דעת על ההזמנה שלכם",
@@ -2626,6 +2658,8 @@ const EMAIL_HE: EmailStrings = {
 };
 
 const FORM_FI: FormStrings = {
+  shop: "Kauppa",
+  help: "Ohje",
   answers: FORM_ANSWERS_FI,
   pageTitleWithStore: "Arvioi tilauksesi kaupasta {store}",
   pageTitle: "Arvioi tilauksesi",
@@ -2761,6 +2795,8 @@ const EMAIL_FI: EmailStrings = {
 };
 
 const FORM_PL: FormStrings = {
+  shop: "Sklep",
+  help: "Pomoc",
   answers: FORM_ANSWERS_PL,
   pageTitleWithStore: "Oceń zamówienie ze sklepu {store}",
   pageTitle: "Oceń zamówienie",
@@ -2917,6 +2953,8 @@ const EMAIL_PL: EmailStrings = {
 };
 
 const FORM_TR: FormStrings = {
+  shop: "Mağaza",
+  help: "Yardım",
   answers: FORM_ANSWERS_TR,
   pageTitleWithStore: "{store} siparişinizi değerlendirin",
   pageTitle: "Siparişinizi değerlendirin",
