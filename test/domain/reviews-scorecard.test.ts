@@ -150,6 +150,15 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
     const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
     const shopify = host === "Shopify Plus";
+    expect(files("Import marketplace content")).toEqual(
+      shopify
+        ? expect.arrayContaining([
+            "test/store/shop-intake.test.ts",
+            "scripts/check-shop-intake.mjs",
+          ])
+        : [],
+    );
+    expect(files("Obtain usage rights")).toEqual([]);
     expect(files("Parse translated headers")).toEqual([
       "test/domain/csv-headings.test.ts",
       "apps/admin/test/review-migration.test.tsx",

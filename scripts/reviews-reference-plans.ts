@@ -1067,6 +1067,21 @@ export const localChecks: LocalCheck[] = [
     files: ["test/api/multi-product-journey.test.ts"],
   },
   {
+    id: "S09",
+    host: "Shopify Plus",
+    tasks: ["Import marketplace content"],
+    scope:
+      "Shop fixtures only. Signed import, duplicate and invalid input, pending moderation, last ten local batches for an installed Shopify store, and read-only Studio refresh. No upstream pull, rights evidence, partner approval or live store.",
+    files: [
+      "test/api/managed-shopify-provision.test.ts",
+      "test/api/wave9-integration.test.ts",
+      "test/service/retail-syndication-delivery.test.ts",
+      "test/store/shop-intake.test.ts",
+      "apps/admin/test/shop-intake-panel.test.tsx",
+      "scripts/check-shop-intake.mjs",
+    ],
+  },
+  {
     id: "A01",
     tasks: ["Reconcile sends to publication", "Explain exclusions", "Export the same cohort"],
     scope:
