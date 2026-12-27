@@ -106,3 +106,48 @@ Rebuild the baseline at `462c0280` using the instructions above. Its digest star
 python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --large-reports --pairs 11
 python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --receipts --pairs 11
 ```
+
+## Receipt verification on Apple Silicon
+
+For 100,001 matched subjects, the median time to verify and compare pinned files fell from 144.121 ms to 95.133 ms. Median CPU fell 34.3%, from 142.073 to 93.275 ms. Peak RSS stayed at 23,648 KiB. With sparse changes CPU fell 34.0% and peak RSS stayed at 23,920 KiB. Across 11 measured pairs per case, elapsed times ranged from 132.905–156.452 versus 84.241–106.673 ms for matched files and 136.341–149.265 versus 88.034–102.944 ms for sparse files.
+
+The Rust command at `9c7cbe9e` uses RustCrypto `sha2` 0.11.3, which can select ARM SHA-256 instructions at runtime. The new digest type needs an explicit lowercase hex encoder. A fixed inventory pin from Python checks that a leading zero byte survives encoding. The command still hashes every approved byte. Separate 1 ms macOS profiles of 300,000 matched subjects found SHA-256 compression in 134 of 346 main samples before and 25 of 242 after. Parsing, matching and writing the report still take time.
+
+These local runs compared `57e61e9a` with `9c7cbe9e` on 26 December 2026 on a shared 12-core M2 Max Studio using Rust 1.95.0. The table gives medians for the previous and updated releases. Wins count pairs with lower elapsed time. Each synthetic case alternated execution order after two warm-up pairs. All 474 invocations including warm-ups returned the expected bytes and exit status. The final six cases use the same 64-part, 128-byte-ID fixture with different receipt labels. The one-minute host load ranged from 3.3 to 7.4.
+
+| Case               | Subjects |  Wins |           Wall ms |            CPU ms |         Peak KiB |
+| :----------------- | -------: | ----: | ----------------: | ----------------: | ---------------: |
+| v1 sparse          |        7 |  5/11 |     2.964 / 2.990 |     1.755 / 1.789 |    2,080 / 2,048 |
+| v1 sparse          |   10,000 | 11/11 |   17.441 / 12.357 |   15.718 / 10.797 |    4,512 / 4,480 |
+| v1 sparse          |  100,001 | 11/11 |  142.078 / 94.453 |  140.137 / 92.508 |  23,920 / 23,920 |
+| v1 dense           |   10,000 | 11/11 |   20.068 / 14.918 |   18.548 / 13.408 |    4,512 / 4,480 |
+| v1 matched         |  100,001 | 11/11 |  144.121 / 95.133 |  142.073 / 93.275 |  23,648 / 23,648 |
+| v1 dense           |  300,000 | 11/11 | 587.290 / 438.635 | 582.785 / 433.585 |  84,880 / 84,864 |
+| v2 disjoint        |  300,000 | 11/11 | 604.640 / 440.443 | 595.248 / 436.226 | 101,568 / 99,696 |
+| v2 sparse          |  300,000 | 11/11 | 480.618 / 329.696 | 475.934 / 325.415 |  74,240 / 74,240 |
+| v1 matched         |  300,000 |  9/11 | 493.628 / 331.738 | 488.702 / 327.537 |  74,144 / 74,128 |
+| Unpinned match     |        7 |  5/11 |     2.668 / 2.676 |     1.574 / 1.577 |    2,064 / 2,048 |
+| Unpinned sparse    |   10,000 |  6/11 |     9.007 / 8.945 |     7.737 / 7.603 |    4,496 / 4,480 |
+| Unpinned dense     |   10,000 |  7/11 |   12.770 / 12.658 |   11.318 / 11.208 |    4,496 / 4,480 |
+| Unpinned match     |  100,001 |  7/11 |   68.142 / 67.129 |   65.900 / 64.958 |  22,848 / 22,832 |
+| Unpinned sparse    |  100,001 |  7/11 |   71.199 / 67.890 |   69.423 / 65.947 |  23,120 / 23,104 |
+| Unpinned inventory |  100,001 |  5/11 |   91.806 / 91.533 |   89.938 / 88.874 |  24,480 / 24,464 |
+| Shopify Yotpo      |  100,001 |   5/5 | 282.649 / 160.797 | 280.482 / 158.248 |  35,232 / 35,232 |
+| Shopify Judge.me   |  100,001 |   5/5 | 265.675 / 147.877 | 263.201 / 145.823 |  35,216 / 34,944 |
+| Shopify Okendo     |  100,001 |   5/5 | 294.678 / 169.577 | 291.127 / 167.611 |  35,232 / 35,232 |
+| Commerce Yotpo     |  100,001 |   5/5 | 298.762 / 172.551 | 296.129 / 169.946 |  35,232 / 35,248 |
+| Commerce Judge.me  |  100,001 |   5/5 | 293.581 / 168.834 | 290.961 / 165.272 |  35,232 / 35,232 |
+| Commerce Okendo    |  100,001 |   5/5 | 280.827 / 163.690 | 278.408 / 161.154 |  35,232 / 35,216 |
+
+The seven-subject pinned case took 0.026 ms longer at the median. Unpinned runs skipped hashing and had overlapping timing ranges. The slowest 300,000-subject matched run took 631.451 ms with the update versus 551.073 ms before. Other work on the shared host included running Clippy and tests. These samples support lower CPU cost for large pinned inputs on this Mac. They establish neither tail latency nor a memory improvement. Other processors may select a different backend.
+
+A separate seven-pair prototype kept small counts inline and boxed larger ones. Against the updated library alone it reduced median peak RSS for 100,001 matched subjects from 24,416 to 21,616 KiB, but raised it from 26,160 to 28,912 KiB when every row had a count of 9,007,199,254,740,991. Median CPU rose 5.6% on the 10,000-subject dense receipt. We kept the existing 64-bit representation.
+
+To reproduce, build each checkout with Rust 1.95.0 and the locked dependencies as above. The updated library declares Rust 1.88 as its minimum. Set `BASELINE` to the earlier release executable. The Studio binary digests were `b0eeb64a740b1cd1979e70fd12d5eeab049190f1d23d8b189961bdccf7bc3002` and `1472d69270e1ad95f4be85b89e89f6e28b622e347418ff56bf3dc70fdecaf803`. Rollback uses the earlier verified executable with the same receipt and inputs. A rejected file still requires investigation.
+
+```sh
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --receipts --pairs 11
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --large-reports --pairs 11
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 11
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --full-pages --pairs 5
+```
