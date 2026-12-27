@@ -3,7 +3,7 @@ import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
-import type { Clock } from "../domain/deadline.ts";
+import { systemClock, type Clock } from "../domain/deadline.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { couponEmail } from "../domain/incentive-program.ts";
@@ -76,6 +76,11 @@ export function createMemoryCouponProvider() {
   };
 }
 
+function requireUnexpiredCoupon(expiresAt: Date, clock: Clock) {
+  if (expiresAt <= clock.now())
+    throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+}
+
 function validateShopDomain(domain: string): string {
   const match = /^(?:https:\/\/)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com)\/?$/i.exec(
     domain,
@@ -86,6 +91,7 @@ function validateShopDomain(domain: string): string {
 
 export function createShopifyDiscountCouponProvider(deps: {
   shopDomain: string;
+  clock?: Clock;
   accessToken: string;
   apiVersion?: string;
   fetchImpl?: typeof fetch;
@@ -139,6 +145,7 @@ export function createShopifyDiscountCouponProvider(deps: {
           throw new Error("Discount currency must match the shop currency");
         }
       }
+      requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
       const base = {
         title: `Review thank-you ${input.code}`,
         code: input.code,
@@ -209,6 +216,7 @@ export function createUnavailableCouponProvider(): CouponProvider {
 /** Tenant-session-backed Shopify Admin GraphQL discount coupon provider. */
 export function createSessionShopifyCouponProvider(deps: {
   readonly resolveShopSession: ResolveShopSession;
+  readonly clock?: Clock;
   readonly apiVersion?: string;
   readonly fetchImpl?: typeof fetch;
 }): CouponProvider {
@@ -229,8 +237,10 @@ export function createSessionShopifyCouponProvider(deps: {
     field: string,
     query: string,
     variables: Record<string, unknown>,
+    expiresAt?: Date,
   ): Promise<string> {
     const session = await requireSession(tenantId);
+    if (expiresAt) requireUnexpiredCoupon(expiresAt, deps.clock ?? systemClock);
     const data = await postAdminGraphql<Record<string, unknown>>(
       fetchImpl,
       session,
@@ -292,6 +302,7 @@ export function createSessionShopifyCouponProvider(deps: {
             discountCodeFreeShippingCreate(freeShippingCodeDiscount: $input) ${selection}
           }`,
           { input: { ...base, destination: { all: true } } },
+          input.expiresAt,
         );
         return { externalDiscountId };
       }
@@ -311,6 +322,7 @@ export function createSessionShopifyCouponProvider(deps: {
           discountCodeBasicCreate(basicCodeDiscount: $input) ${selection}
         }`,
         { input: { ...base, customerGets: { items: { all: true }, value } } },
+        input.expiresAt,
       );
       return { externalDiscountId };
     },
@@ -681,8 +693,7 @@ export function createIncentiveService(deps: {
           (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
         )
           return { issued: false, reason: "offer_changed" };
-        if (prep.reservation.expiresAt <= clock.now())
-          throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+        requireUnexpiredCoupon(prep.reservation.expiresAt, clock);
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
         const { externalDiscountId } = await provider.createSingleUseCoupon({
           tenantId,

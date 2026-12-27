@@ -1368,7 +1368,7 @@ export function composeReviewsApp(
     ? createShadowCouponProvider(shadowSinkOptions)
     : (adapters.couponProvider ??
       (shopify
-        ? createSessionShopifyCouponProvider({ resolveShopSession })
+        ? createSessionShopifyCouponProvider({ resolveShopSession, clock })
         : createUnavailableCouponProvider()));
   const incentives = createIncentiveService({
     pool,
