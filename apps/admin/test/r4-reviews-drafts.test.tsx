@@ -303,6 +303,91 @@ describe("Checking AI replies against the buyer's review", () => {
     },
   );
 
+  describe.each([
+    {
+      reason: "personal information",
+      error: new ReviewsAdminApiError(422, "invalid_content", "Redacted", {
+        reason: "personal_info_redacted",
+      }),
+    },
+    {
+      reason: "erased review",
+      error: new ReviewsAdminApiError(404, "not_found", "Not found"),
+    },
+    {
+      reason: "inactive store",
+      error: new ReviewsAdminApiError(409, "illegal_transition", "Inactive", {
+        reason: "tenant_inactive",
+      }),
+    },
+  ])("unavailable source due to $reason", ({ error }) => {
+    it.each(["regenerate", "send"])("withdraws approval on %s refusal", async (stage) => {
+      const { container, send, check, generate, draftAiReply, postReply, runtime } =
+        await draftReply("Thanks.");
+      click(check());
+      expect(send.disabled).toBe(false);
+      if (stage === "regenerate") {
+        draftAiReply.mockRejectedValueOnce(error);
+        await generate();
+      } else {
+        postReply.mockRejectedValueOnce(error);
+        click(send);
+        await settle();
+      }
+      expect(runtime.invalidate).toHaveBeenCalledOnce();
+      expect(container.textContent).not.toContain("Compare with the review");
+      expect(container.textContent).not.toContain("The last attempt may have succeeded");
+      expect(container.querySelector('[role="checkbox"][aria-checked="true"]')).toBeNull();
+      expect(container.querySelector('[role="checkbox"]:enabled')).toBeNull();
+      expect(send.disabled).toBe(true);
+      click(send);
+      await settle();
+      expect(postReply).toHaveBeenCalledTimes(stage === "regenerate" ? 0 : 1);
+    });
+
+    it("keeps the delivery warning when a private retry loses its source", async () => {
+      const { container, send, check, postReply, runtime } = await draftReply("Thanks.");
+      click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+      setValue(
+        container.querySelector<HTMLInputElement>('input[type="email"]')!,
+        "buyer@example.test",
+      );
+      postReply.mockRejectedValueOnce(new Error("lost response")).mockRejectedValueOnce(error);
+      click(check());
+      click(send);
+      await settle();
+      click(send);
+      await settle();
+      expect(runtime.invalidate).toHaveBeenCalledOnce();
+      expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
+      expect(container.textContent).toContain("The last attempt may have succeeded");
+      const site = container.querySelector('[aria-label="Show publicly on site"]');
+      expect(site?.getAttribute("aria-checked")).toBe("false");
+      expect(site?.hasAttribute("disabled")).toBe(true);
+      expect(send.disabled).toBe(true);
+    });
+  });
+
+  it("keeps approval when only the email recipient needs correcting", async () => {
+    const { container, send, check, postReply, runtime } = await draftReply("Thanks.");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    const recipient = container.querySelector<HTMLInputElement>('input[type="email"]')!;
+    setValue(recipient, "other@example.test");
+    postReply.mockRejectedValueOnce(
+      new ReviewsAdminApiError(422, "invalid_content", "Invalid recipient", {
+        reason: "recipient_not_review_author",
+      }),
+    );
+    click(check());
+    click(send);
+    await settle();
+    expect(postReply).toHaveBeenCalledOnce();
+    expect(runtime.invalidate).not.toHaveBeenCalled();
+    expect(check().getAttribute("aria-checked")).toBe("true");
+    setValue(recipient, "buyer@example.test");
+    expect(send.disabled).toBe(false);
+  });
+
   it("retains the command UUID and pinned source when an AI reply's receipt is lost", async () => {
     const { container, send, check, item, postReply } = await draftReply("Thanks.");
     postReply.mockRejectedValueOnce(new Error("lost response"));
