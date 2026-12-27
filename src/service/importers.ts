@@ -87,6 +87,9 @@ const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 // One distinct restriction per row of the largest supported overlap comparison.
 const MAX_STREAM_REPLY_RESTRICTIONS = 150_000;
+// Four full 500 × 500 batches of additional reference / variant pairs.
+// Ordinary per-slice checks and existing database references remain mandatory.
+const MAX_CSV_REPLY_CHECKS = 4 * IMPORT_TX_CHUNK_SIZE ** 2;
 const possibleEmailOnly = /email[ _-]?only/i;
 
 export const CSV_IMPORT_FORMATS = {
@@ -367,15 +370,38 @@ export function importKeyInput(
   };
 }
 
-// The writer rechecks permissions under the tenant lock. Keep only
-// accepted source references from the replay, never a previous grant.
+// A scope belongs to one canonical review and reply digest. All accepted
+// references can identify it, but only the same text can supply a variant.
+interface ReplyScope {
+  readonly aliases: ReadonlySet<string>;
+  readonly variants: ReadonlySet<string | null>;
+  readonly checks: number;
+}
+
 interface CsvReplyGuard {
-  readonly aliases: Map<number, ReadonlySet<string>>;
   // A future score conflict can withhold an insert, but only its own
   // transaction may save a durable restriction for the rejected source.
   readonly scoreHolds: Set<number>;
   hasPrivateScoreConflict?: boolean;
+  readonly scopes: Map<number, ReplyScope>;
+  readonly inserted: Set<string>;
+  checks: number;
   plan?: () => Promise<void>;
+}
+
+function csvReplyGuard(): CsvReplyGuard {
+  return { scopes: new Map(), inserted: new Set(), scoreHolds: new Set(), checks: 0 };
+}
+
+function countReplyChecks(current: number, additional: number) {
+  if (current + additional > MAX_CSV_REPLY_CHECKS)
+    throw new ReviewError("invalid_content", {
+      reason: "too_many_reply_permission_checks",
+      limit: MAX_CSV_REPLY_CHECKS,
+      action:
+        "Reconcile duplicate review IDs and reply variants before retrying. Keep aliases for each review together.",
+    });
+  return current + additional;
 }
 
 interface PreparedRow {
@@ -517,7 +543,10 @@ function replyCandidate(prep: MatchInput, match: MatchedReview, guard?: CsvReply
     sourceId: prep.row.sourceId,
     productId: match.productId,
     variantId: scoped ? null : (match.variantId ?? prep.row.variantId ?? null),
-    aliases: prep.index === undefined ? undefined : guard?.aliases.get(prep.index),
+    scope:
+      prep.index === undefined || guard?.inserted.has(match.id)
+        ? undefined
+        : guard?.scopes.get(prep.index),
     digest: !scoped && prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
   };
 }
@@ -859,6 +888,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await Promise.all(workers);
       }
 
+      const inserted: string[] = [];
       const writeSlice = async (db: pg.PoolClient) => {
         await assertTenantActive(db, tenantId);
         await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
@@ -1021,6 +1051,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         if (hits.hasReplyRestrictions || restrictionsToSave.length) {
           for (const { prep, matched } of replyMatches)
             candidates.push(replyCandidate(prep, matched, guard));
+        }
+        if (guard?.scopes.size) {
+          // Non-inserting merges may encounter the same scope again in a
+          // later slice. Charge those rechecks against the same upload.
+          const charged = new Map<string, Set<ReplyScope>>();
+          for (const { id, scope } of candidates) {
+            if (!scope) continue;
+            const checked = charged.get(id) ?? new Set<ReplyScope>();
+            if (checked.has(scope)) continue;
+            checked.add(scope);
+            charged.set(id, checked);
+            guard.checks = countReplyChecks(guard.checks, scope.checks);
+          }
         }
         const privateBodies = await restrictedReplies(db, tenantId, candidates);
         const canShow = (id: string, { row, index }: PreparedRow) =>
@@ -1221,6 +1264,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
             );
+            if (guard?.scopes.size) for (const p of withReply) inserted.push(p.reviewId);
           }
 
           const screenReviewIds: string[] = [];
@@ -1575,6 +1619,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   repliesToInsert.map((r) => r.postedAt),
                 ],
               );
+              if (guard?.scopes.size)
+                for (const reply of repliesToInsert) inserted.push(reply.reviewId);
             }
 
             if (mergeOutboxItems.length > 0) {
@@ -1607,6 +1653,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await plan();
         await withTenantTransaction(pool, tenantId, writeSlice);
       }
+      // Only after commit can we stop adding future aliases for this review.
+      // Every merge still checks current and linked IDs, and never re-shows a reply.
+      for (const id of inserted) guard?.inserted.add(id);
     }
 
     let total = 0;
@@ -1698,7 +1747,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       okendo_csv: parseOkendoCsv,
       yotpo_csv: parseYotpoCsv,
     }[format];
-    const guard: CsvReplyGuard = { aliases: new Map(), scoreHolds: new Set() };
+    const guard = csvReplyGuard();
     if (possibleEmailOnly.test(csv))
       return importWholeCsv(
         tenantId,
@@ -1796,7 +1845,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
       throw new ReviewError("invalid_command");
     const format = CSV_IMPORT_FORMATS[source];
-    const aliasesOnly = preflight !== undefined && !preflight.withheld;
+    const deferredPlan = preflight !== undefined && !preflight.withheld;
     const rows: PreviewRow[] = [];
     // Forecast restrictions across all groups in this preview, even if an alias arrives last.
     const publicReplies: (ReturnType<typeof replyCandidate> & {
@@ -1806,6 +1855,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       digest: string;
     })[] = [];
     const aliases = new Map<string, Set<string>>();
+    const replyVariants = new Map<string, Set<string | null>>();
+    let variantCount = 0;
     let hasSavedRestrictions = false;
     const emailOnly = new Set<string>();
     const scoreRestrictions = new Map<string, Set<string | undefined>>();
@@ -1857,7 +1908,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const ready: { item: PreparedRow; index: number }[] = [];
         const vetoes: MatchInput[] = [];
         for (const { record, rowIndex } of group) {
-          if (!aliasesOnly && rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
+          if (!deferredPlan && rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
             throw new ReviewError("invalid_command");
           const row = withRecordLanguage(format.normalize(record), record);
           const item = row
@@ -1865,7 +1916,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             : null;
           // Earlier rejected rows already participate in the locked slice check.
           // Only a later veto can arrive too late to protect a proposed insert.
-          if (aliasesOnly) {
+          if (deferredPlan) {
             if (!item || typeof item === "string") {
               if (!sawPublic || item !== "score_conflict" || !row?.replyBody || row.replyIsPublic)
                 continue;
@@ -1976,6 +2027,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (!checkReplies && !row.replyBody) continue;
           const candidate = replyCandidate(item, match);
           if (checkReplies) candidates.push({ ...candidate, index });
+          if ((preflight || hasSavedRestrictions) && candidate.digest && !match.variantId) {
+            const key = match.id + ":" + candidate.digest;
+            const values = replyVariants.get(key) ?? new Set<string | null>();
+            if (!values.has(candidate.variantId)) variantCount++;
+            values.add(candidate.variantId);
+            replyVariants.set(key, values);
+          }
           if (row.replyEmailOnly && row.replyBody) {
             restrict(
               match.id + ":" + (candidate.digest ?? sha256Hex(row.replyBody)),
@@ -1994,8 +2052,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         // Deferred replay only retains matches and public proposals. A large
         // number of rejected or repeated rows must not evict a previous veto.
         if (
-          aliasesOnly &&
-          Math.max(refs.size, keys.size, publicReplies.length) > MAX_STREAM_REPLY_RESTRICTIONS
+          deferredPlan &&
+          Math.max(refs.size, keys.size, publicReplies.length, variantCount) >
+            MAX_STREAM_REPLY_RESTRICTIONS
         )
           throw new ReviewError("invalid_command");
         // Resolve the whole group first. A later row can link a private source
@@ -2035,23 +2094,37 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
         await setImmediate();
       }
-      if (!rows.length && !aliasesOnly) throw new ReviewError("invalid_content");
-      // Complete the set of accepted aliases before probing a reply in
-      // any preview group or rechecking a permission in a locked slice.
+      if (!rows.length && !deferredPlan) throw new ReviewError("invalid_content");
+      // Count the cross-product without constructing it. Each distinct
+      // digest needs one lookup with its own set of effective variants.
       if (preflight || hasSavedRestrictions) {
-        for (let start = 0; start < publicReplies.length; start += IMPORT_TX_CHUNK_SIZE) {
-          const batch = publicReplies.slice(start, start + IMPORT_TX_CHUNK_SIZE);
-          for (const candidate of batch) {
-            const ids = aliases.get(candidate.id);
-            if (!ids || (ids.size === 1 && candidate.sourceId && ids.has(candidate.sourceId)))
-              continue;
-            if (preflight) preflight.guard.aliases.set(candidate.ordinal, ids);
-            else candidate.aliases = ids;
+        const unique = new Map<string, (typeof publicReplies)[number]>();
+        let checks = 0;
+        for (const candidate of publicReplies) {
+          let first = unique.get(candidate.key);
+          if (!first) {
+            first = { ...candidate };
+            unique.set(candidate.key, first);
+            const ids = aliases.get(candidate.id) ?? new Set<string>();
+            const values = replyVariants.get(candidate.key) ?? new Set([candidate.variantId]);
+            const extra = ids.size
+              ? ids.size * values.size - (candidate.sourceId ? 1 : 0)
+              : values.size - 1;
+            if (extra > 0) {
+              checks = countReplyChecks(checks, extra);
+              first.scope = { aliases: ids, variants: values, checks: extra };
+            }
           }
-          if (preflight) continue;
-          const blocked = await restrictedReplies(db, tenantId, batch);
-          for (const candidate of batch)
-            if (blocked.get(candidate.id)?.has(candidate.digest)) emailOnly.add(candidate.key);
+          if (preflight && first.scope) preflight.guard.scopes.set(candidate.ordinal, first.scope);
+        }
+        if (!preflight) {
+          const probes = [...unique.values()];
+          for (let start = 0; start < probes.length; start += IMPORT_TX_CHUNK_SIZE) {
+            const batch = probes.slice(start, start + IMPORT_TX_CHUNK_SIZE);
+            const blocked = await restrictedReplies(db, tenantId, batch);
+            for (const candidate of batch)
+              if (blocked.get(candidate.id)?.has(candidate.digest)) emailOnly.add(candidate.key);
+          }
         }
       }
       // A rejected score cannot create a reference. A later accepted alias can.
@@ -2177,7 +2250,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      const guard: CsvReplyGuard = { aliases: new Map(), scoreHolds: new Set() };
+      const guard = csvReplyGuard();
       return runImport(
         tenantId,
         {

@@ -354,3 +354,77 @@ it("checks a Judge.me alias in a later group with bounded SQL only for tenants w
     await noMail(id);
   }
 });
+
+it("deduplicates many identical proposals and refuses excess supplemental checks before writing", async () => {
+  const count = process.env.REVIEWS_LARGE_REHEARSAL === "1" ? 5001 : 1001;
+  const makeCsv = (distinct: boolean) =>
+    [
+      "id,product_id,rating,body,status,review_date,reviewer_email,reply,reply_public",
+      ...Array.from({ length: count }, (_, i) =>
+        [
+          "alias-" + i,
+          "17",
+          3,
+          "Judge.me",
+          "published",
+          "2026-01-01",
+          "test@example.org",
+          distinct ? "Thanks " + i : "Thanks",
+          true,
+        ].join(","),
+      ),
+    ].join("\n");
+  const { id } = await core.createTenant({ host: "commerce", shopKey: "many.example.org" });
+  await withTenantTransaction(pool, id, (db) =>
+    saveReplyRestrictions(db, id, [
+      {
+        source: "import_judgeme",
+        sourceId: "alias-" + (count - 1),
+        productId: "17",
+        variantId: null,
+        digest: digest("Thanks"),
+      },
+    ]),
+  );
+  const checks = () =>
+    counter.statements.filter((s) => s.includes("join import_reply_restriction p")).length;
+  const payload = makeCsv(false);
+  const start = performance.now();
+  counter.reset();
+  const preview = await importer.previewCsv!(id, "judgeme_csv", payload);
+  expect(preview.rows.every((r) => r.privateReply)).toBe(true);
+  const previewChecks = checks();
+  const previewMs = performance.now() - start;
+  counter.reset();
+  const report = await importer.importJudgemeCsv(id, payload);
+  expect(report.counts).toMatchObject({ created: 1, merged: count - 1 });
+  const writeChecks = checks();
+  console.info(
+    JSON.stringify({
+      count,
+      previewChecks,
+      writeChecks,
+      previewMs,
+      writeMs: performance.now() - start - previewMs,
+    }),
+  );
+  const groups = Math.ceil((count - 1) / 500);
+  expect(previewChecks).toBeLessThanOrEqual(groups);
+  expect(writeChecks).toBeLessThanOrEqual(groups * 2);
+  expect(await visible(id, "17")).toEqual([]);
+  const tooMany = makeCsv(true).replaceAll("Judge.me", "Other");
+  const refusal = {
+    code: "invalid_content",
+    detail: {
+      reason: "too_many_reply_permission_checks",
+      limit: 1_000_000,
+      action: expect.stringContaining("Keep aliases for each review together"),
+    },
+  };
+  counter.reset();
+  await expect(importer.previewCsv!(id, "judgeme_csv", tooMany)).rejects.toMatchObject(refusal);
+  await expect(importer.importJudgemeCsv(id, tooMany)).rejects.toMatchObject(refusal);
+  expect(checks()).toBe(0);
+  expect((await w.pool.query("select 1 from reply where tenant_id=$1", [id])).rowCount).toBe(1);
+  await noMail(id);
+});

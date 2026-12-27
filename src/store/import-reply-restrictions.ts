@@ -38,7 +38,12 @@ export async function saveReplyRestrictions(
 interface Candidate extends Omit<Restriction, "sourceId" | "digest"> {
   id: string;
   sourceId: string | null;
-  aliases?: ReadonlySet<string> | undefined;
+  scope?:
+    | {
+        readonly aliases: ReadonlySet<string>;
+        readonly variants: ReadonlySet<string | null>;
+      }
+    | undefined;
   digest: string | null;
 }
 
@@ -69,33 +74,55 @@ export async function restrictedReplies(
 ) {
   const result = new Map<string, Set<string>>();
   if (!rows.length) return result;
-  // The CSV planner shares one set per review across all public candidates.
-  // A blank sibling contributes its reference only, never its variant or text.
-  const seen = new Map<string, Set<ReadonlySet<string>>>();
-  const extra: Candidate[] = [];
+  // Only another accepted proposal with this exact digest can contribute
+  // its variant. A blank sibling can contribute a reference, never a variant.
+  const expanded = new Map<string, Set<ReadonlySet<string | null>>>();
+  const variants: Candidate[] = [];
   for (const row of rows) {
-    if (!row.aliases) continue;
-    const groups = seen.get(row.id) ?? new Set<ReadonlySet<string>>();
-    if (groups.has(row.aliases)) continue;
-    groups.add(row.aliases);
-    seen.set(row.id, groups);
-    for (const sourceId of row.aliases) {
-      if (sourceId === row.sourceId) continue;
-      if (extra.length === 500) {
-        await check([...rows, ...extra]);
-        extra.length = 0;
+    if (!row.scope) continue;
+    const groups = expanded.get(row.id) ?? new Set<ReadonlySet<string | null>>();
+    if (groups.has(row.scope.variants)) continue;
+    groups.add(row.scope.variants);
+    expanded.set(row.id, groups);
+    for (const variantId of row.scope.variants) {
+      if (variantId === row.variantId) continue;
+      if (variants.length === 500) {
+        await withAliases(variants, 0);
+        variants.length = 0;
       }
-      extra.push({ ...row, sourceId, digest: null });
+      variants.push({ ...row, variantId });
     }
   }
-  await check(extra.length ? [...rows, ...extra] : rows);
+  await withAliases(variants.length ? [...rows, ...variants] : rows, rows.length);
   return result;
 
-  async function check(incoming: readonly Candidate[]) {
+  async function withAliases(probes: readonly Candidate[], originalCount: number) {
+    const seen = new Map<string, Set<ReadonlySet<string>>>();
+    const extra: Candidate[] = [];
+    for (const row of probes) {
+      const aliases = row.scope?.aliases;
+      if (!aliases) continue;
+      const groups = seen.get(row.id) ?? new Set<ReadonlySet<string>>();
+      if (groups.has(aliases)) continue;
+      groups.add(aliases);
+      seen.set(row.id, groups);
+      for (const sourceId of aliases) {
+        if (sourceId === row.sourceId) continue;
+        if (extra.length === 500) {
+          await check([...probes, ...extra], originalCount);
+          extra.length = 0;
+        }
+        extra.push({ ...row, sourceId, digest: null });
+      }
+    }
+    await check(extra.length ? [...probes, ...extra] : probes, originalCount);
+  }
+
+  async function check(incoming: readonly Candidate[], originalCount: number) {
     const blocked = await db.query<{ id: string; digest: string }>(
       `with incoming as materialized (
        select * from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
-         as u(id,source,source_id,product,variant,body)
+         with ordinality as u(id,source,source_id,product,variant,body,ord)
      ), refs as materialized (
        select id, import_reply_reference($1,source,source_id) as ref, source='import_okendo' as okendo
        from incoming where source_id is not null
@@ -110,6 +137,7 @@ export async function restrictedReplies(
        select id,product,variant,decode(body,'hex') as digest from incoming where body is not null
        union
        select p.id,i.product,i.variant,p.digest from published p join incoming i using(id)
+       where i.ord <= $11
      ), targets as materialized (
        select r.*, r.variant is null and not exists (
          select 1 from published v where v.id=r.id and v.digest=r.digest
@@ -141,6 +169,7 @@ export async function restrictedReplies(
         pending.map((r) => r.id),
         pending.map((r) => r.digest),
         pending.map((r) => r.variantId),
+        originalCount,
       ],
     );
     for (const { id, digest } of blocked.rows) {

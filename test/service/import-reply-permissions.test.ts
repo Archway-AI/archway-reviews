@@ -740,3 +740,188 @@ it.each([false, true])(
     }
   },
 );
+
+it.each(["shopify", "commerce"] as const)(
+  "considers the same reply text on later sibling variants on %s before the first commit",
+  async (host) => {
+    const { core, upload, reads, close, service } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "sibling-scope.example.org" });
+      const cases = [
+        // Product, later text and variant, withheld before link, withheld after link.
+        ["50", "Thanks", "22", true, true],
+        ["51", "", "22", false, true],
+        ["52", "Different", "22", false, true],
+        ["53", "Thanks", "23", false, false],
+        ["54", "Thanks", "", true, true],
+        ["55", "Thanks", "22", false, false],
+      ] as const;
+      await upload(id, ...cases.map(([n]) => row("blank" + n, n, "Thanks", "false", "22")));
+      await upload(
+        id,
+        ...cases.map(([n]) => row("alias" + n, n, "", "true", n === "55" ? "23" : "")),
+      );
+      const csv = [
+        header,
+        ...cases.map(([n]) => row("alias" + n, n, "Thanks", "true", "23")),
+        ...cases.map(([n, text, variant]) => row("blank" + n, n, text, "true", variant)),
+      ].join("\n");
+      const stream = {
+        source: "yotpo_csv",
+        ...csvImportHashes("yotpo_csv", csv),
+        batchSize: cases.length,
+        chunks: [csv],
+      } as const;
+      const preview = await service().previewCsv!(id, "yotpo_csv", csv);
+      expect(preview.rows.slice(0, cases.length).map((r) => r.privateReply)).toEqual(
+        cases.map((c) => c[3]),
+      );
+      let calls = 0;
+      const interrupted = service(async () => {
+        if (++calls > cases.length) throw new Error("second slice interrupted");
+        return false;
+      });
+      await expect(interrupted.importCsvStream(id, stream)).rejects.toThrow(
+        "second slice interrupted",
+      );
+      const verify = async (linked: boolean) => {
+        for (const [n, , , before, after] of cases) {
+          const denied = linked ? after : before;
+          const review = (await reads.productPage(id, n, {})).reviews[0]!;
+          expect(
+            review.replies.map((r) => r.body),
+            n,
+          ).toEqual(denied ? [] : ["Thanks"]);
+          expect(await reads.review(id, review.id)).toEqual(review);
+        }
+      };
+      await verify(false);
+      expect((await service().importCsvStream(id, stream)).counts).toMatchObject({
+        created: 0,
+        merged: 11,
+        unmapped: 1,
+      });
+      // Once a 22 row actually links, it can withdraw an earlier unscoped
+      // imported reply. It cannot link to the existing 23-only parent.
+      await verify(true);
+    } finally {
+      await close();
+    }
+  },
+);
+
+it("keeps future alias checks after a merge which did not insert a reply", async () => {
+  const { core, service, upload, reads, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "noninsert.example.org" });
+    await upload(id, row("parent", "50", "Thanks"));
+    await upload(id, row("later", "50", "Thanks", "false", "22"));
+    const csv = [
+      header,
+      row("parent", "50", "Different", "true", "23"),
+      row("parent", "50", "Thanks", "true", "22"),
+      row("later", "50", ""),
+    ].join("\n");
+    const replies = async () =>
+      (await reads.productPage(id, "50", {})).reviews[0]!.replies.map((x) => x.body);
+    let calls = 0;
+    const interrupted = service(async () => {
+      if (++calls === 2) expect(await replies()).toEqual(["Thanks"]);
+      if (calls === 3) throw new Error("third slice interrupted");
+      return false;
+    });
+    await expect(
+      interrupted.importCsvStream(id, {
+        source: "yotpo_csv",
+        ...csvImportHashes("yotpo_csv", csv),
+        batchSize: 1,
+        chunks: [csv],
+      }),
+    ).rejects.toThrow("third slice interrupted");
+    expect(await replies()).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
+it("honors a later restriction after an insert and never restores the withdrawn reply", async () => {
+  const { core, service, upload, reads, close } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "postinsert.example.org" });
+    await upload(id, row("other", "50", "Thanks", "false"));
+    const csv = [
+      header,
+      row("parent", "50", "Thanks"),
+      row("later", "50", "Thanks"),
+      row("parent", "50", "Thanks"),
+    ].join("\n");
+    const replies = async () =>
+      (await reads.productPage(id, "50", {})).reviews[0]!.replies.map((x) => x.body);
+    let calls = 0;
+    const interleaved = service(async () => {
+      if (++calls === 2) {
+        expect(await replies()).toEqual(["Thanks"]);
+        await upload(id, row("later", "50", "Thanks", "false"));
+      }
+      if (calls === 3) expect(await replies()).toEqual([]);
+      return false;
+    });
+    const result = await interleaved.importCsvStream(id, {
+      source: "yotpo_csv",
+      ...csvImportHashes("yotpo_csv", csv),
+      batchSize: 1,
+      chunks: [csv],
+    });
+    expect(result.counts).toMatchObject({ created: 1, merged: 2 });
+    expect(calls).toBe(3);
+    expect(await replies()).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
+it("charges repeated non-inserting checks to one upload budget", async () => {
+  const { core, upload, reads, close, service } = await setup();
+  try {
+    const { id } = await core.createTenant({
+      host: "commerce",
+      shopKey: "repeat-budget.example.org",
+    });
+    await upload(id, row("parent", "80", "Original reply"));
+    await upload(id, row("other", "80", "Thanks", "false"));
+    // One distinct reply with 1,000 aliases and 1,000 effective variants.
+    // The first slice fits. A second probe must not get a fresh budget.
+    const csv = [
+      header,
+      ...Array.from({ length: 1_000 }, (_, i) =>
+        row("source-" + i, "80", "Thanks", "true", String(i + 1)),
+      ),
+    ].join("\n");
+    let calls = 0;
+    const importer = service(async () => {
+      if (++calls > 2) throw new Error("unexpected third probe");
+      return false;
+    });
+    const start = performance.now();
+    await expect(
+      importer.importCsvStream(id, {
+        source: "yotpo_csv",
+        ...csvImportHashes("yotpo_csv", csv),
+        batchSize: 1,
+        chunks: [csv],
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid_content",
+      detail: { reason: "too_many_reply_permission_checks", limit: 1_000_000 },
+    });
+    console.info(
+      JSON.stringify({ phase: "repeat-permission-budget", calls, ms: performance.now() - start }),
+    );
+    expect(calls).toBe(2);
+    expect((await reads.productPage(id, "80", {})).reviews[0]?.replies.map((r) => r.body)).toEqual([
+      "Original reply",
+    ]);
+  } finally {
+    await close();
+  }
+});
