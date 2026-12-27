@@ -1,4 +1,9 @@
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import {
+  ActiveDispatchInFlightError,
+  CaptureMailProvider,
+  type SendEmailResult,
+} from "@archwayai/sender-port";
+import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
@@ -955,6 +960,54 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
       ).rejects.toThrow("provider down");
       expect(await replyCount()).toBe(0);
+    });
+
+    it("leaves the reply of the first call alone when only its repeat fails", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-repeat-fails.example.com",
+      );
+      const input = { ...emailedReply("sam@example.com"), replyId: randomUUID() };
+      const sent: SendEmailResult = {
+        ok: true,
+        deliveryId: "del-1",
+        provider: "capture",
+        status: "sent",
+      };
+      let repeat: Promise<unknown> | undefined;
+      const replies: ReplyService = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: {
+          async send() {
+            if (repeat) throw new Error("database gone");
+            repeat = replies.postReply(tenantId, reviewId, input, moderator);
+            await expect(repeat).rejects.toThrow("database gone");
+            return sent;
+          },
+        },
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      const reply = await replies.postReply(tenantId, reviewId, input, moderator);
+      expect(reply.id).toBe(input.replyId);
+      expect(await replyCount()).toBe(1);
+    });
+
+    it("keeps the reply when another call is already sending its email", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-send-taken.example.com",
+      );
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: { send: () => Promise.reject(new ActiveDispatchInFlightError("reply")) },
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+      ).resolves.toMatchObject({ emailed: true, emailUnconfirmed: true });
+      expect(await replyCount()).toBe(1);
     });
 
     it("refuses to edit a reply once the tenant is uninstalled", async () => {
