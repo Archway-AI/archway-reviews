@@ -16,6 +16,7 @@ import {
 import {
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
+  createCampaignsMailProvider,
   createKlaviyoEventMailProvider,
 } from "../../src/service/mail-providers.ts";
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
@@ -385,7 +386,9 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     return tenantId ? { tenantId, actor: lead } : null;
   };
 
-  async function tenantWithAdapter(senderAdapter: "capture" | "resend" | "ses_tenant") {
+  async function tenantWithAdapter(
+    senderAdapter: "capture" | "resend" | "ses_tenant" | "campaigns",
+  ) {
     const { id } = await w.tenant();
     const profile = {
       ...DEFAULT_REVIEWS_PROFILE,
@@ -526,6 +529,55 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
       subject: "[Test] How was your order from Fieldwork Goods?",
     });
   });
+
+  it.each(["queued", "sent"])(
+    "keeps the Campaigns %s receipt through the shared sender",
+    async (status) => {
+      const tenant = await tenantWithAdapter("campaigns");
+      const workspace = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const config = parseRuntimeConfig({
+        DATABASE_URL: "postgresql://localhost/reviews",
+        APP_BASE_URL: "https://reviews.example.org",
+        KEYRING_JSON: JSON.stringify({ k1: Buffer.alloc(32, 7).toString("base64") }),
+        KEYRING_PRIMARY_KEY_ID: "k1",
+        CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
+        SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+        MAIL_PROVIDER: "campaigns",
+        CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
+        CAMPAIGNS_ADMIN_KEY: randomBytes(32).toString("base64"),
+        EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [workspace]: tenant }),
+      });
+      const app = composeReviewsApp(w.pool, config, w.clock);
+      // Exercise the runtime tenant check, with transport confined to the synthetic provider.
+      const transport = vi.fn(async () => Response.json({ ok: true, status, delivery_id: "test" }));
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+        core: w.core,
+        senderHmacSecret: "email-template-sender-secret-32b!",
+        appBaseUrl: "https://reviews.example.com",
+        transactionalMailProvider: createCampaignsMailProvider({
+          baseUrl: "https://campaigns.example.org",
+          adminKey: randomBytes(32).toString("base64"),
+          stream: "support",
+          workspaceIdsByTenant: new Map([[tenant, workspace]]),
+          fetch: transport,
+        }),
+      });
+      const handler = createAdminEmailTemplatesHandler({
+        pool: w.pool,
+        core: app.core,
+        sender: requests.sender,
+        authenticate,
+        checkSenderAdapter: app.checkTestSendAdapter,
+      });
+      const response = await testSend(handler, tenant);
+      expect(response.status).toBe(200);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(await response.json()).toMatchObject({ sent: true, status, provider: "campaigns" });
+    },
+  );
 
   it("answers Campaigns refusals and upstream failures without a 500", async () => {
     const tenant = await tenantWithAdapter("capture");

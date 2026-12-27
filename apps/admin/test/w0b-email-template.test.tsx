@@ -390,6 +390,23 @@ describe("Send test email", () => {
     );
   });
 
+  it("distinguishes the Campaigns queue from a sent message", async () => {
+    const { root } = await sendWith(async () => ({
+      sent: true,
+      status: "queued",
+      provider: "campaigns",
+      subject: "[Test] Hi",
+    }));
+    setValue(field(root, "Send to"), ADDRESS);
+    click(button(root, "Send test email"));
+    await settle();
+    const receipt = root.querySelector("[data-test-send-result]");
+    expect(receipt?.getAttribute("data-test-send-result")).toBe("queued");
+    expect(receipt?.textContent).toContain(`Queued for ${ADDRESS} through Archway Campaigns.`);
+    expect(receipt?.textContent).not.toContain("Sent to");
+    expect(receipt?.textContent).not.toContain("[Test]");
+  });
+
   it("reports a Klaviyo event separately from delivery of an email", async () => {
     const { root } = await sendWith(async () => ({
       sent: true,

@@ -221,14 +221,14 @@ export class CampaignsWorkspaceNotMappedError extends MailDeliveryError {
 
 // The shared sender maps any accepted transport to "sent". Preserve an explicit
 // Campaigns queue receipt for this call without changing its retry or storage contract.
-const replyOutcome = new AsyncLocalStorage<{ key: string; queued: boolean }>();
+const supportOutcome = new AsyncLocalStorage<{ key: string; queued: boolean }>();
 
-export async function sendReplyEmail(
+export async function sendSupportEmail(
   sender: Pick<SenderPort, "send">,
   request: Parameters<SenderPort["send"]>[0],
 ): Promise<SendEmailResult> {
   const outcome = { key: `${request.workspaceId}:${request.idempotencyKey}`, queued: false };
-  const result = await replyOutcome.run(outcome, () => sender.send(request));
+  const result = await supportOutcome.run(outcome, () => sender.send(request));
   return result.ok && result.status === "sent" && outcome.queued
     ? { ...result, status: "queued" }
     : result;
@@ -289,7 +289,7 @@ export function createCampaignsMailProvider(options: {
           if (result.ok === true && (result.status === "sent" || result.status === "queued")) {
             const id = result.provider_message_id ?? result.delivery_id;
             if (typeof id === "string" && id.trim()) {
-              const receipt = replyOutcome.getStore();
+              const receipt = supportOutcome.getStore();
               if (
                 stream === "support" &&
                 result.status === "queued" &&

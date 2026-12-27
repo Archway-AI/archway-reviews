@@ -1972,7 +1972,11 @@ export function composeReviewsApp(
     if (bypassSenderAdapterCheck) return { kind: "send" };
     const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";
     const adapter = await resolveTenantSenderAdapter(pool, tenantId);
-    if (adapter === expected) return { kind: "send", contextHeaders: transactionalContextHeaders };
+    if (adapter === expected) {
+      if (transactionalContextHeaders) return { kind: "send", provider: "klaviyo_event" };
+      if (expected === "campaigns") return { kind: "send", provider: "campaigns" };
+      return { kind: "send" };
+    }
     if (adapter === "capture") return { kind: "capture" };
     return { kind: "mismatch", provider: expected };
   };

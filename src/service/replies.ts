@@ -25,7 +25,7 @@ import {
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
   MailDeliveryError,
-  sendReplyEmail,
+  sendSupportEmail,
 } from "./mail-providers.ts";
 import { replyMailKeys } from "./reply-mail-key.ts";
 import { ReplyDispatchRemovedError } from "./sender-stores.ts";
@@ -499,7 +499,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           // Observe a local send only. Another replica cannot authorize a new dispatch.
           if (inDoubt && !result) result = await activeSends.get(mail.scopedKey);
         } else {
-          const pending = sendReplyEmail(sender, {
+          const pending = sendSupportEmail(sender, {
             idempotencyKey: mail.idempotencyKey,
             workspaceId: tenantId,
             tenantKey: tenantId,

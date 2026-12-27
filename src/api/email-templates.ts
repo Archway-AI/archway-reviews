@@ -23,6 +23,7 @@ import {
   archwayContextHeaders,
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
+  sendSupportEmail,
 } from "../service/mail-providers.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import { withTenantTransaction } from "../store/db.ts";
@@ -52,13 +53,13 @@ export interface EmailTemplatesHandlerDeps {
 }
 
 /**
- * `send`: the test send goes to `sender`. `contextHeaders` is true when the provider starts a flow
- * from context headers instead of mailing the rendered email (Klaviyo), so the test send carries
- * them as a real request does. `capture`: the tenant captures mail, so the test send stays local.
+ * Klaviyo and Campaigns share the Resend transport name. Keep the actual adapter for the
+ * receipt and include context headers only when dispatching a Klaviyo event.
+ * `capture`: the tenant captures mail, so the test send stays local.
  * `mismatch`: the tenant names another adapter than the configured provider, so it is refused.
  */
 export type SenderAdapterCheck =
-  | { readonly kind: "send"; readonly contextHeaders?: boolean }
+  | { readonly kind: "send"; readonly provider?: "campaigns" | "klaviyo_event" }
   | { readonly kind: "capture" }
   | { readonly kind: "mismatch"; readonly provider: string };
 
@@ -253,7 +254,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       }
       let sent: Awaited<ReturnType<typeof deps.sender.send>>;
       try {
-        sent = await deps.sender.send({
+        sent = await sendSupportEmail(deps.sender, {
           idempotencyKey: `reviews-test:${tenantId}:${randomUUID()}`,
           workspaceId: tenantId,
           tenantKey: tenantId,
@@ -264,7 +265,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
           subject,
           html: email.html,
           text: email.text,
-          ...(adapter.contextHeaders
+          ...(adapter.provider === "klaviyo_event"
             ? {
                 headers: archwayContextHeaders("review_requested", {
                   collect_url: collectUrl,
@@ -282,9 +283,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       return jsonResponse(200, {
         sent: sent.ok && (sent.status === "sent" || sent.status === "queued"),
         status: sent.status,
-        // Klaviyo shares the Resend transport name but accepts an event, not a rendered message.
-        provider:
-          adapter.contextHeaders && sent.provider === "resend" ? "klaviyo_event" : sent.provider,
+        provider: sent.provider === "resend" ? (adapter.provider ?? sent.provider) : sent.provider,
         subject,
         ...(sent.suppressReason ? { suppressReason: sent.suppressReason } : {}),
       });

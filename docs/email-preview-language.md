@@ -8,7 +8,7 @@ The Mobile preview fits a phone up to 375 pixels wide. Desktop shows the 600-pix
 
 ## Test messages
 
-Only an explicit operator action requests a test message. That request carries the selected step, draft and displayed language together. Changing the language while a test is pending does not change the recorded language of that test. A capture confirms only local rendering. When Klaviyo handles the event, its configured flow controls the final message. Do not use a preview to infer provider acceptance, inbox appearance or delivery.
+Only an explicit operator action requests a test message. That request carries the selected step, draft and displayed language together. Changing the language while a test is pending does not change the recorded language of that test. A capture confirms only local rendering. A queued Campaigns message is still pending. The operator receipt shows the adapter and separates queue acceptance from a sent message. When Klaviyo handles the event, its configured flow controls the final message. Do not use a preview to infer provider acceptance, inbox appearance or delivery.
 
 ## Verify locally
 

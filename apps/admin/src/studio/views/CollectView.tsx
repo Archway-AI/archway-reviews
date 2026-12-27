@@ -874,6 +874,8 @@ export function testSendMessage(outcome: TestSendOutcome): string {
       ? `Queued a Klaviyo test event for ${to}. The flow controls delivery.`
       : `Klaviyo accepted the test event for ${to}. The flow controls delivery.`;
   }
+  if (result.sent && result.status === "queued")
+    return `Queued for ${to} through ${formatValue(result.provider)}. Delivery is pending.`;
   if (result.sent)
     return `Sent to ${to} through ${formatValue(result.provider)}. Look for "${result.subject}".`;
   return `Not sent. ${formatValue(result.provider)} refused it: ${plainCode(result.suppressReason ?? result.status)}.`;
@@ -959,7 +961,7 @@ function TestSendCard(props: {
       {outcome ? (
         <p
           role="status"
-          data-test-send-result={outcome.result.sent ? "sent" : "refused"}
+          data-test-send-result={outcome.result.sent ? outcome.result.status : "refused"}
           className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm text-ds-foreground"
         >
           {localeOptionLabel(outcome.locale)} · {testSendMessage(outcome)}
