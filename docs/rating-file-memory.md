@@ -1,0 +1,79 @@
+# Native rating comparison memory
+
+The [rating comparison command](rating-files.md) retains the union of source and candidate keys. At 300,000 subjects, median peak memory fell from 113 MiB to 75 MiB in the 11-pair run. The improvement is largest when the source fits in one file. Memory still depends on the largest input page, the observed union, key lengths and the number of reported differences.
+
+## Why the allocation changed
+
+On the 300,000-subject paged fixture, the macOS profiler recorded 39 samples in the original hash table's `reserve_rehash` during source insertion. It recorded none there in the new command. Sampling identified where to look. All timings below come from separate, uninstrumented processes.
+
+The command now reserves space per source file after checking the size and any supplied digest, before inserting its rows. A legal row contains one opening brace. The reader skips counting when the shortest legal rows would already fit. It ignores counts that exceed the remaining subject limit or cannot fit in the file. The hint never decides validity. The original parser still checks the complete byte slice, including trailing input, and the same hash table detects duplicate decoded keys across files. Candidate and inventory files often revisit every key. Only the source reserves space up front. New candidate keys still grow the table as needed.
+
+Each immutable key uses a boxed string. On this 64-bit build that saves one machine word per stored key and per string slot in the report vectors. The command retains Rust's standard randomized hash table. Receipt pins, limits, ordering, output and exit codes are unchanged.
+
+## Studio comparison on 26 December 2026
+
+We built `fb89a219` and the changes committed as `f47b6237` with Rust 1.95.0 in locked release mode on the same 12-core M2 Max Mac Studio. These are local synthetic runs. They do not exercise PostgreSQL, validate a merchant export, or establish production latency.
+
+A reservation-only trial used nine measured pairs per paged case. At 300,000 subjects it cut median peak RSS by 29.9%, but elapsed medians rose 2.8% and 9.6% on the two 100,001-subject cases. We added compact keys and skipped the extra pass over pages that fit. The tables below compare the original binary with that final combination.
+
+### Full command results
+
+All 424 invocations matched the independently generated report bytes and exit status. The benchmark alternates which binary runs first and excludes two warm-up pairs per case from the medians. Each cell gives the baseline median followed by the candidate median. The candidate wins a pair when its elapsed time is lower. Elapsed time includes startup, file reads, receipt checks when requested, comparison, sorting and output. CPU includes user and kernel time. Peak memory is maximum resident set size per process.
+
+The shared host's sampled one-minute load ranged from 32.8 to 60.5. Small differences may be scheduling noise. The new command took longer on seven pinned subjects, 10,000 dense pinned subjects, the Shopify Okendo 64-part fixture and 100,001 sparse unpinned subjects. CPU time rose on the first two cases and the Commerce Yotpo 64-part fixture.
+
+Sparse changes affect one subject in 17. Dense changes affect every subject. The disjoint catalog lists none of the observed keys. The 64-part cases use 64 files on each side and for inventory, with 128-byte product IDs. Host and vendor labels select receipt metadata on synthetic inputs.
+
+| Input                      | Subjects | Pairs won |         Wall ms |          CPU ms |         Peak KiB |
+| :------------------------- | -------: | --------: | --------------: | --------------: | ---------------: |
+| v1 sparse                  |        7 |      3/11 |     4.81 / 5.04 |     2.47 / 2.62 |    2,112 / 2,096 |
+| v1 sparse                  |   10,000 |      9/11 |   19.91 / 19.04 |   17.46 / 17.18 |    6,656 / 4,560 |
+| v1 sparse                  |  100,001 |      8/11 | 174.18 / 172.84 | 167.27 / 163.97 |  34,288 / 23,776 |
+| v1 dense                   |   10,000 |      4/11 |   26.81 / 27.58 |   23.10 / 23.30 |    6,656 / 5,312 |
+| v1 matched                 |  100,001 |      7/11 | 161.19 / 158.27 | 158.34 / 155.65 |  34,208 / 24,480 |
+| v2 sparse                  |  100,001 |      7/11 | 182.82 / 182.10 | 172.63 / 170.38 |  34,096 / 24,576 |
+| v2 disjoint catalog        |  100,001 |      8/11 | 231.90 / 225.53 | 219.93 / 206.72 |  43,024 / 38,032 |
+| v2 sparse                  |  300,000 |     10/11 | 589.28 / 547.04 | 545.73 / 516.34 | 115,792 / 76,800 |
+| Shopify Yotpo 64 parts     |  100,001 |       5/7 | 300.27 / 298.00 | 296.39 / 295.13 |  37,440 / 35,280 |
+| Shopify Judge.me 64 parts  |  100,001 |       3/7 | 303.04 / 297.88 | 298.42 / 294.69 |  37,456 / 35,280 |
+| Shopify Okendo 64 parts    |  100,001 |       4/7 | 357.93 / 364.58 | 310.67 / 310.27 |  37,744 / 35,552 |
+| Commerce Yotpo 64 parts    |  100,001 |       2/7 | 322.64 / 314.26 | 299.15 / 305.03 |  37,712 / 35,440 |
+| Commerce Judge.me 64 parts |  100,001 |       3/7 | 297.91 / 297.32 | 294.78 / 294.47 |  37,440 / 35,280 |
+| Commerce Okendo 64 parts   |  100,001 |       5/7 | 302.29 / 300.76 | 298.97 / 296.59 |  37,696 / 35,280 |
+| Unpinned matched           |        7 |       6/7 |     5.24 / 4.49 |     2.69 / 2.55 |    2,096 / 2,080 |
+| Unpinned sparse            |   10,000 |       5/7 |   13.30 / 12.29 |    10.43 / 9.77 |    6,672 / 5,312 |
+| Unpinned dense             |   10,000 |       5/7 |   23.34 / 21.67 |   17.60 / 16.50 |    6,640 / 5,328 |
+| Unpinned matched           |  100,001 |       6/7 |   76.93 / 74.72 |   74.27 / 71.70 |  33,424 / 22,880 |
+| Unpinned sparse            |  100,001 |       3/7 |   80.88 / 81.44 |   77.82 / 77.08 |  33,472 / 23,440 |
+| Unpinned catalog           |  100,001 |       4/7 |  102.86 / 97.34 |   99.17 / 94.42 |  34,272 / 24,496 |
+
+### Repeated 300,000-subject comparison
+
+A separate Studio run isolated the v2 sparse case using the benchmark's paged fixture, output check and timing functions. All 206 processes matched, including two warm-up pairs. The candidate finished first in 73 of 101 measured pairs. At each median elapsed time, throughput rose from 505,291 to 536,643 subjects per second. Median peak RSS fell 33.8%.
+
+| Metric     |               p50 |                   p95 |                   p99 |                   Max |
+| :--------- | ----------------: | --------------------: | --------------------: | --------------------: |
+| Elapsed ms | 593.717 / 559.031 | 1,403.965 / 1,518.698 | 1,619.741 / 1,686.579 | 1,813.900 / 1,946.509 |
+| CPU ms     | 546.705 / 514.743 |     605.780 / 570.806 |     632.886 / 591.545 |     650.791 / 620.788 |
+| Peak KiB   |  115,952 / 76,800 |      116,624 / 77,008 |      116,624 / 77,024 |      116,656 / 77,056 |
+
+**Elapsed p95 and p99 worsened** even though CPU time and peak RSS fell at both percentiles. At 101 observations, nearest-rank p99 is the second slowest run. The sampled one-minute host load ranged from 24.2 to 34.1. The slowest candidate took 1,946.509 ms elapsed and 557.343 ms of CPU. Other Studio tests could have contributed to this gap. Repeat on an idle target before setting a deadline. This run measures the local command only and is separate from the integrated Mini checks.
+
+In 16 additional paired checks, both commands produced identical stdout, stderr and exit status. These covered count-only output, receipt and file drift, malformed input, decoded duplicates, the exact 300,000-subject limit, and a 300,001st subject split across source or candidate files.
+
+## Reproduce
+
+Build the trusted baseline in its own checkout and set `BASELINE` to the absolute path of its release binary. Run these commands from the candidate checkout with the same toolchain. The benchmark writes the binary digests, raw samples, peak memory and host load to standard output.
+
+```sh
+cargo build --locked --release --manifest-path tools/reviews-ratings/Cargo.toml
+cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 11 --paged
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 11 --receipts
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 7 --full-pages
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 7
+# This runs the repeated 300,000-subject case alongside the two smaller paged cases.
+python3 tools/reviews-ratings/benchmark.py --baseline-native "$BASELINE" --pairs 101 --paged
+```
+
+The Studio builds had SHA-256 digests `cc1978b7db6530ac32b65bfbe8390ae00b1c16668d8bdaa8f1671f4a2ed62ec1` for the original and `363a0bc60ecdf1338fc7d820945be21d5d3dbef2255176f7957ecd1b57e69570` for the candidate. Compiler and platform changes may produce different binaries.
