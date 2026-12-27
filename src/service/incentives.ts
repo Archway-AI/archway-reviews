@@ -330,6 +330,8 @@ function requirePerson(actor: Actor) {
 
 export type IncentiveService = ReturnType<typeof createIncentiveService>;
 
+/** No call that uses a reserved code is still running by then: the provider's stop after 10 seconds. */
+const STALE_RESERVATION_MS = 60_000;
 const MAX_REVOCATION_ATTEMPTS = 10;
 const MAX_OFFSET = 10_000;
 
@@ -582,20 +584,26 @@ export function createIncentiveService(deps: {
                 result: { issued: true, alreadyIssued: true, issuance: existing },
               };
             }
-            // Existing `pending` reservation: retry remote creation with the SAME reserved code.
+            // Existing `pending` reservation: retry remote creation with the SAME reserved code while
+            // another call may still be making it. After that the provider may hold the code although
+            // its answer was lost, and it makes a code only once. Nobody has seen the old code.
             if (existing.couponCode) {
               const refused = await refuseSecondReward();
               if (refused) return refused;
+              const now = clock.now();
+              const stale = now.getTime() - existing.issuedAt.getTime() >= STALE_RESERVATION_MS;
               return {
                 done: false,
                 reservation: {
-                  couponCode: existing.couponCode,
+                  couponCode: stale ? generateCouponCode(program.codePrefix) : existing.couponCode,
                   rewardType: existing.rewardType,
                   rewardValue: existing.rewardValue,
                   currencyCode: existing.currencyCode,
                   minOrderCents: program.minOrderCents,
-                  startsAt: existing.issuedAt,
-                  expiresAt: existing.expiresAt,
+                  startsAt: stale ? now : existing.issuedAt,
+                  expiresAt: stale
+                    ? new Date(now.getTime() + program.expiresInDays * 86_400_000)
+                    : existing.expiresAt,
                 },
               };
             }
@@ -704,6 +712,7 @@ export function createIncentiveService(deps: {
               productId: review.productId,
               reviewState: review.state,
               externalDiscountId,
+              made: prep.reservation,
               disclosureKind: "coupon",
               now: clock.now(),
             });
@@ -719,6 +728,10 @@ export function createIncentiveService(deps: {
             return { issued: false, reason: finalized.outcome };
           }
           if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
+          // Another process finished first with its own code, so nobody will ever see this one.
+          else if (finalized.issuance.couponCode !== prep.reservation.couponCode) {
+            await tryRevokeRemote(tenantId, externalDiscountId);
+          }
           return {
             issued: true,
             alreadyIssued: finalized.outcome === "already_issued",
@@ -859,7 +872,10 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
           const unfinished = await withTenantTransaction(pool, tenantId, (db) =>
             store.unfinishedOrderReward(db, tenantId, reviewId),
           );
-          if (unfinished) await enqueue(tenantId, unfinished, `order:${reviewId}`);
+          if (unfinished) {
+            const runAt = new Date(clock.now().getTime() + STALE_RESERVATION_MS);
+            await enqueue(tenantId, unfinished, `order:${reviewId}`, runAt);
+          }
         }
         return { issued: false, reason: result.reason };
       }
@@ -993,14 +1009,19 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     },
   );
 
-  async function enqueue(tenantId: string, reviewId: string, trigger: IncentiveTrigger) {
+  async function enqueue(
+    tenantId: string,
+    reviewId: string,
+    trigger: IncentiveTrigger,
+    runAt = clock.now(),
+  ) {
     if (!isUuid(tenantId) || !isUuid(reviewId)) return;
     await runner.start({
       workspaceId: tenantId,
       workflowName: WORKFLOW_ISSUE_INCENTIVE,
       idempotencyKey: `incentive:${reviewId}:${trigger}`,
       input: { tenantId, reviewId, trigger },
-      runAt: clock.now(),
+      runAt,
     });
   }
 

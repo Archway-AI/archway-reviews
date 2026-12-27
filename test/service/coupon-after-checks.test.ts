@@ -6,7 +6,10 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createImportService } from "../../src/service/importers.ts";
-import { createMemoryCouponProvider } from "../../src/service/incentives.ts";
+import {
+  createIncentiveService,
+  createMemoryCouponProvider,
+} from "../../src/service/incentives.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createShopifyFlowActionService } from "../../src/service/shopify-flow-actions.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
@@ -41,7 +44,8 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
   const clock = new TestClock();
   const capture = new BodyCapture();
   const coupons = createMemoryCouponProvider();
-  const provider = { down: false };
+  /** `lost`: it makes the code, and its answer never arrives. Like a real one, it makes a code once. */
+  const provider = { down: false, lost: false, made: new Set<string>() };
   let app: ReturnType<typeof composeReviewsApp>;
 
   beforeAll(async () => {
@@ -63,6 +67,9 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
           name: "memory",
           async createSingleUseCoupon(input) {
             if (provider.down) throw new Error("provider down");
+            if (provider.made.has(input.code)) throw new Error("code taken");
+            provider.made.add(input.code);
+            if (provider.lost) throw new Error("answer lost");
             return coupons.createSingleUseCoupon(input);
           },
         },
@@ -262,21 +269,37 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     expect(s.issued()).toBe(1);
   });
 
-  it("still gives the order its coupon when the provider was down for the first review", async () => {
-    const s = await shop();
-    provider.down = true;
-    const first = await s.send(CLEAN);
-    await s.work();
-    provider.down = false;
-    expect(s.issued()).toBe(0);
+  it.each([
+    ["was down", "down"],
+    ["made the code but its answer was lost", "lost"],
+  ] as const)(
+    "gives the order one valid coupon after the provider %s for the first review",
+    async (_, failure) => {
+      const s = await shop();
+      provider[failure] = true;
+      const first = await s.send(CLEAN);
+      await s.work();
+      provider[failure] = false;
+      expect(s.issued()).toBe(0);
 
-    await s.send("The jug pours well.", 5, "prod-2");
-    await s.work();
-    expect(s.issued()).toBe(1);
-    expect(await s.issue(first)).toMatchObject({ issued: true, alreadyIssued: true });
-    // The request for the review, and one coupon.
-    expect(capture.payloads.filter((p) => p.toEmail === s.email)).toHaveLength(2);
-  });
+      // Later than the first coupon would have lasted.
+      clock.advance(31 * DAY);
+      await s.send("The jug pours well.", 5, "prod-2");
+      await s.work();
+      clock.advance(60_000);
+      await s.work();
+
+      const result = await s.issue(first);
+      expect(result).toMatchObject({ issued: true, alreadyIssued: true });
+      if (!result.issued) throw new Error("not issued");
+      expect(result.issuance.issuedAt).toEqual(clock.now());
+      expect(result.issuance.expiresAt.getTime() - clock.now().getTime()).toBe(30 * DAY);
+      expect(s.issued()).toBe(1);
+      const [, coupon, ...more] = capture.payloads.filter((p) => p.toEmail === s.email);
+      expect(coupon!.text).toContain(result.issuance.couponCode);
+      expect(more).toEqual([]);
+    },
+  );
 
   it("finishes only the older of two coupons that an order was left with", async () => {
     const s = await shop();
@@ -296,6 +319,44 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     expect(await s.issue(ids[0]!)).toMatchObject({ issued: true, alreadyIssued: false });
     expect(await s.issue(ids[1]!)).toEqual({ issued: false, reason: "order_already_rewarded" });
     expect(s.issued()).toBe(1);
+  });
+
+  it("keeps one coupon when two servers retry the same old reservation at once", async () => {
+    const s = await shop();
+    const reviewId = await s.send(CLEAN);
+    provider.down = true;
+    await expect(s.issue(reviewId)).rejects.toThrow("provider down");
+    provider.down = false;
+    clock.advance(60_000);
+
+    const revoked: string[] = [];
+    let waiting = 0;
+    let open = () => {};
+    const both = new Promise<void>((resolve) => (open = resolve));
+    const server = () =>
+      createIncentiveService({
+        pool: db.pool,
+        clock,
+        couponProvider: {
+          name: "memory",
+          async createSingleUseCoupon({ code }) {
+            if (++waiting === 2) open();
+            await both;
+            return { externalDiscountId: `discount-${code}` };
+          },
+          async revokeCoupon({ externalDiscountId }) {
+            revoked.push(externalDiscountId);
+          },
+        },
+      });
+    const results = await Promise.all(
+      [server(), server()].map((one) => one.issueForReview(s.tenantId, reviewId)),
+    );
+    const kept = results.map((r) => (r.issued ? r.issuance : null));
+    expect(kept[0]!.externalDiscountId).toBe(`discount-${kept[0]!.couponCode}`);
+    expect(kept[1]!.couponCode).toBe(kept[0]!.couponCode);
+    expect(revoked).toHaveLength(1);
+    expect(revoked).not.toContain(kept[0]!.externalDiscountId);
   });
 
   it("gives one coupon when two reviews of an order ask at the same time", async () => {

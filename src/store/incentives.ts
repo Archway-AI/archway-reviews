@@ -328,6 +328,12 @@ export async function finalizeIssuance(
     readonly productId: string | null;
     readonly reviewState: string;
     readonly externalDiscountId: string | null;
+    /** The coupon that was really made. After a retry it can differ from the reserved one. */
+    readonly made?: {
+      readonly couponCode: string;
+      readonly startsAt: Date;
+      readonly expiresAt: Date;
+    };
     readonly disclosureKind: IncentiveDisclosureKind;
     readonly now: Date;
   },
@@ -340,7 +346,10 @@ export async function finalizeIssuance(
      )
      update incentive_issuance i
      set state = 'issued',
-         external_discount_id = coalesce($3, i.external_discount_id)
+         external_discount_id = coalesce($3, i.external_discount_id),
+         coupon_code = coalesce($6, i.coupon_code),
+         issued_at = coalesce($7, i.issued_at),
+         expires_at = coalesce($8, i.expires_at)
      from disclosed d
      where i.tenant_id = d.r_tenant_id and i.review_id = d.r_id and i.state = 'pending'
      returning i.id, i.tenant_id as "tenantId", i.review_id as "reviewId",
@@ -350,7 +359,16 @@ export async function finalizeIssuance(
        i.issued_at as "issuedAt", i.expires_at as "expiresAt",
        i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
        i.revocation_pending as "revocationPending"`,
-    [tenantId, input.reviewId, input.externalDiscountId, input.now, input.disclosureKind],
+    [
+      tenantId,
+      input.reviewId,
+      input.externalDiscountId,
+      input.now,
+      input.disclosureKind,
+      input.made?.couponCode ?? null,
+      input.made?.startsAt ?? null,
+      input.made?.expiresAt ?? null,
+    ],
   );
   if (!rows[0]) throw new Error("Failed to disclose incentive on locked review");
   if (input.reviewState === "published") {
