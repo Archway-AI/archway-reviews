@@ -27,12 +27,18 @@ function isContext(text: string) {
   return appearance.test(text) || delivery.test(text) || wear.test(text);
 }
 
+const areaOfShoe = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/;
+
+function shoeNoun(clause: string) {
+  const subject = areaOfShoe.exec(clause)?.[2] ?? clause.replace(/^(?:son|es|me probé) /, "");
+  return footwear.exec(subject)?.[0].split(" ").at(-1);
+}
+
 function signalFor(clause: string, pairedArea = false): FitSignal | null {
-  clause = clause.replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el ");
   // A compact description can name the shoe and its last without a verb.
   const last = /^(?:(?:son|es) )?(.+?) de horma (.+)$/.exec(clause);
   if (last && footwear.exec(last[1]!)?.[0] === last[1]) clause = "son de horma " + last[2];
-  const areaOf = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/.exec(clause);
+  const areaOf = areaOfShoe.exec(clause);
   if (areaOf) {
     const object = areaOf[2]!;
     const shoe = footwear.exec(object);
@@ -106,7 +112,8 @@ export function spanishFitExcerpts(body: string) {
         .toLowerCase()
         .replace(/^¡/, "")
         .replace(/[.!]$/, "")
-        .replace(/^(?:para|a) m[ií] /, ""),
+        .replace(/^(?:para|a) m[ií] /, "")
+        .replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el "),
     );
     const contextIndex = clauses.length <= 2 ? clauses.findIndex(isContext) : -1;
     if (contextIndex >= 0) hasContext = true;
@@ -114,9 +121,10 @@ export function spanishFitExcerpts(body: string) {
     const tried = first.replace(/^me probé /, "").replace(/ (?:esta mañana|ayer|hoy)$/, "");
     const triedShoes = first.startsWith("me probé ") && footwear.exec(tried)?.[0] === tried;
     const shoe = footwear.exec(first)?.[0];
-    const secondShoe = shoe && clauses[1] && footwear.exec(clauses[1])?.[0];
-    if (shoe && secondShoe && secondShoe.split(" ").at(-1) !== shoe.split(" ").at(-1))
-      return new Map<FitSignal, string>();
+    if (clauses.length > 1) {
+      const subjects = new Set(clauses.map(shoeNoun).filter(Boolean));
+      if (subjects.size > 1) return new Map<FitSignal, string>();
+    }
     const side = shoe && /^ (izquierd|derech)([oa]) /.exec(first.slice(shoe.length));
     const pairedArea =
       clauses.length === 2 && (!!shoe || fitArea.test(first) || widthLocation.test(first));
@@ -144,7 +152,7 @@ export function spanishFitExcerpts(body: string) {
       if (shoe && side && index === 1) {
         const opposite = (side[1] === "derech" ? "izquierd" : "derech") + side[2];
         const article = side[2] === "o" ? "el" : "la";
-        const prefix = (secondShoe ?? article) + " " + opposite + " ";
+        const prefix = (footwear.exec(clause)?.[0] ?? article) + " " + opposite + " ";
         if (clause.startsWith(prefix)) observation = shoe + " " + clause.slice(prefix.length);
       }
       if (

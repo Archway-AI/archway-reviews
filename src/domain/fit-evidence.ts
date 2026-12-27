@@ -26,6 +26,7 @@ export type FitSignal = "narrow" | "wide" | "standard";
 // cannot leave behind a free-floating "was narrow" match.
 const product =
   /^(?:(?:(?:the|these|this|my|both) )?(?:(?:left|right) )?(?:boots?|shoes?|sneakers?|trainers?|flats?|sandals?|loafers?|clogs?|fit|toe[ -]?box|heel cup|forefoot|midfoot|width)|it|these|they|this) /;
+const observer = /^(?:i (?:found|find) (?:that )?|on my feet )/;
 const namedShoe =
   /^(?:(?:the|my|this|these|both) )?(?:(left|right) )?(boot|shoe|sneaker|trainer|flat|sandal|loafer|clog)s? /;
 const predicate = /^(?:runs?|fits?|felt|feels?|is|are|was|were) /;
@@ -52,6 +53,10 @@ function privateDetails(quote: string): boolean {
   return /\p{Nd}/u.test(quote) && /\p{Nd}/u.test(quote.replace(/\bsize \d{1,2}(?:\.\d)?\b/gi, ""));
 }
 
+function shoeArea(text: string) {
+  return /\b(heel|forefoot|midfoot|toes|toe[ -]?box)\b/.exec(text)?.[1]?.replace(/[ -]/g, "");
+}
+
 function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
   if (
     /^(?:the )?width (?:is|was|feels?|felt) (?:perfect|(?:just|exactly) right|spot[ -]on|(?:about )?(?:normal|standard|average|regular|medium))(?: for (?:me|my feet)| in size \d{1,2}(?:\.\d)?)?[.!]*$/.test(
@@ -68,8 +73,9 @@ function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
   )
     return "wide";
 
-  const observation = clause.replace(/^(?:i (?:found|find) (?:that )?|on my feet )/, "");
-  if (/^(?:my|our) (?:forefoot|midfoot|foot width) /.test(observation)) return null;
+  const observation = clause.replace(observer, "");
+  if (/^(?:my|our) (?:(?:left|right) )?(?:forefoot|midfoot|foot width) /.test(observation))
+    return null;
   const subjectless = observation.replace(product, "");
   const predicateText = observation === clause ? subjectless : subjectless.replace(/^to be /, "");
   const description = predicateText.replace(predicate, "").replace(degree, "");
@@ -164,18 +170,21 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
       .replace(/\bnice and (?=(?:wide|roomy|snug)[.!]*$)/, "")
       .split(/[,;:]\s*(?:(?:but|and|yet|while)\s+)?|\b(?:but|and|yet|while)\s+/);
     const first = clauses[0]!;
-    const shoe = clauses.length > 1 ? namedShoe.exec(first) : null;
+    const shoe = clauses.length > 1 ? namedShoe.exec(first.replace(observer, "")) : null;
     if (/\bwhile\s/i.test(quote)) {
       const area = /^(?:(?:the|my) )?(?:toe[ -]?box|heel cup) /.test(first);
       if ((!shoe && !area) || !clauseSignal(first.trim(), false)) continue;
     }
-    const second = shoe && namedShoe.exec(clauses[1]!);
+    const second = shoe && namedShoe.exec(clauses[1]!.replace(observer, ""));
     if (shoe && second && second[2] !== shoe[2]) continue;
     let shoeContext = false;
     for (const [index, clause] of clauses.entries()) {
       let text = clause.trim();
       if (index === 1 && shoeContext && shoe?.[1]) {
-        if (second?.[1] === shoe[1]) continue;
+        if (second?.[1] === shoe[1]) {
+          const area = shoeArea(text);
+          if (!area || area === shoeArea(first)) continue;
+        }
         const opposite = shoe[1] === "left" ? "right" : "left";
         const reference =
           /^(?:the|my) (left|right) (?:one |(?=runs? |fits? |felt |feels? |is |was ))/.exec(text);
