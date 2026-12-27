@@ -253,7 +253,7 @@ describe("a review that the old app held back", () => {
     expect(queue.map((item) => item.review.pending.body)).toEqual([RATTLES, LEAKS]);
   });
 
-  it("follows the source while nobody has decided here", async () => {
+  it("goes offline with the source while nobody has decided here", async () => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, {});
     await source(tenantId, { status: "rejected" });
@@ -261,9 +261,43 @@ describe("a review that the old app held back", () => {
       state: "pending",
       waiting: [{ heldBackAs: "rejected", published: null }],
     });
+  });
 
+  it.each([
+    ["spam", "hidden"],
+    ["hidden", "hidden"],
+    ["archived", "archived"],
+    ["rejected", "rejected"],
+  ] as const)(
+    "stays offline when the old app calls it %s and later approved, until a person publishes it",
+    async (status, heldBackAs) => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status });
+      await source(tenantId, { status: "approved", body: RATTLES });
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      const held = await review(tenantId);
+      expect(held).toMatchObject({
+        state: "pending",
+        live: null,
+        waiting: [{ body: RATTLES, heldBackAs }],
+      });
+
+      await decide(tenantId, held.id, { action: "publish" });
+      expect(await review(tenantId)).toMatchObject({
+        state: "published",
+        live: RATTLES,
+        waiting: [],
+      });
+    },
+  );
+
+  it("goes live once the old app approves a review that only waited there", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
     await source(tenantId, { status: "approved" });
-    expect(await review(tenantId)).toMatchObject({ state: "published", waiting: [] });
+
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
   });
 
   it("follows the source after the deadline published it, for no person decided", async () => {
@@ -570,9 +604,22 @@ describe("a review that the old app held back", () => {
     expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
   });
 
-  it("goes live when the old app deleted it and brings it back as approved", async () => {
+  it("still waits for a person when the old app called it spam, deleted it and brings it back as approved", async () => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, { status: "spam" });
+    await source(tenantId, { is_deleted: true });
+    await source(tenantId, { status: "approved" });
+
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      live: null,
+      waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+    });
+  });
+
+  it("goes live again when the old app deleted an approved review and brings it back", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, {});
     await source(tenantId, { is_deleted: true });
     await source(tenantId, { status: "approved" });
 
