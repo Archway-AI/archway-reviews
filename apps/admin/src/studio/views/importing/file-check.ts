@@ -33,6 +33,9 @@ export const warnings = {
   variant: "Verify source variant IDs against your catalog. Transfer recommendations separately.",
   extra:
     "Check custom questions, attributes or tags separately. These fields do not transfer here.",
+  emailOnly: "Email-only replies stay private. Importing them sends no email.",
+  emailOnlyConflict:
+    "Check conflicting or unclear email-only settings. These replies stay private.",
   reply: "Private or unconfirmed replies stay off the storefront.",
   store: "No product match key or explicit store marker. These rows will count as store reviews.",
 };
@@ -57,6 +60,8 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     disclosure: issue(),
     variant: issue(),
     extra: issue(),
+    emailOnly: issue(),
+    emailOnlyConflict: issue(),
     reply: issue(),
     store: issue(),
   };
@@ -149,7 +154,9 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     if (row.vendorVerifiedClaim) result.claims++;
     if (row.replyBody) {
       result[row.replyIsPublic ? "publicReplies" : "privateReplies"]++;
-      if (!row.replyIsPublic) mark("reply");
+      if (row.replyEmailOnly === "declared") mark("emailOnly");
+      else if (row.replyEmailOnly === "conflict") mark("emailOnlyConflict");
+      else if (!row.replyIsPublic) mark("reply");
     }
   }
   return result;

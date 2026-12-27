@@ -191,6 +191,8 @@ export async function checkedLedger(scope: LedgerScope, baseline: ExportFile, fi
       onlyInBaseline: report.onlyInBaseline,
       onlyInFinal: report.onlyInFinal,
       unresolvedRows: report.unresolvedRows,
+      ...(report.emailOnlyRows && { emailOnlyRows: report.emailOnlyRows }),
+      ...(report.emailOnlyConflictRows && { emailOnlyConflictRows: report.emailOnlyConflictRows }),
       publishedToHeld: report.publishedToHeld,
       heldToPublished: report.heldToPublished,
       deletionLabels: report.deletionLabels,

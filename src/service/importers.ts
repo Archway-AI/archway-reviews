@@ -841,6 +841,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const newPlans: NewRowPlan[] = [];
         const merges: { readonly prep: PreparedRow; matched: MatchedReview }[] = [];
 
+        const restrictedInputs: Pick<MatchInput, "row" | "resolvedProductId">[] = [];
+        const checkReplies =
+          hits.hasReplyRestrictions ||
+          activeVetoes.length > 0 ||
+          live.some(({ row }) => row.replyEmailOnly && row.replyBody && row.sourceId);
         const names: NamedProduct[] = [];
         for (const item of live) {
           if (awaitingScrub(item, existingByRef, existingByKey)) {
@@ -859,6 +864,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (item.row.sourceId) {
               existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, matched);
             }
+            if (existingRefMode !== "noop" && item.row.replyEmailOnly)
+              restrictedInputs.push({ row: item.row, resolvedProductId: matched.productId });
             names.push(...namedProducts(item));
             merges.push({ prep: item, matched });
             continue;
@@ -896,8 +903,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (item.row.sourceId) {
             existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, newMatch);
           }
-          if (hits.hasReplyRestrictions || activeVetoes.length)
-            candidates.push(replyCandidate(item, newMatch));
+          if (item.row.replyEmailOnly) restrictedInputs.push(item);
+          if (checkReplies) candidates.push(replyCandidate(item, newMatch));
           existingByKey.set(item.importKey, newMatch);
         }
 
@@ -915,6 +922,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           // unscoped reply until a valid row confirms the variant.
           if (match && (!prep.row.variantId || match.variantId))
             replyMatches.push({ prep, matched: match });
+          restrictedInputs.push(prep);
+        }
+        // Remember accepted email-only rows as well as rejected score vetoes.
+        // Later files may reverse permission or link a different source alias.
+        for (const prep of restrictedInputs) {
           const { source, sourceId, replyBody, variantId } = prep.row;
           if (!sourceId || !replyBody) continue;
           const restriction = {
@@ -1636,6 +1648,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         throw new ReviewError("invalid_command");
       const format = CSV_IMPORT_FORMATS[source];
       const rows: PreviewRow[] = [];
+      // Forecast restrictions across all groups in this preview, even if an alias arrives last.
+      const publicReplies: { key: string; index: number }[] = [];
+      const emailOnly = new Set<string>();
       const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
       const refs = new Map<string, MatchedReview>(),
         keys = new Map<string, MatchedReview>();
@@ -1732,7 +1747,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               };
               continue;
             }
-            const match = matchImportRow(item, refs, keys);
+            let match = matchImportRow(item, refs, keys);
             if (match) {
               const conflict = mappingConflict(item, match);
               rows[index] = {
@@ -1740,23 +1755,29 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 action: conflict ? "reject" : "merge",
                 reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
               };
-              if (ref && !conflict) refs.set(ref, match);
-              if (!conflict && checkReplies)
-                candidates.push({ ...replyCandidate(item, match), index });
+              if (conflict) continue;
+              if (ref) refs.set(ref, match);
             } else {
               rows[index] = {
                 ...base,
                 action: row.sourceStatus === "published" ? "create" : "hold",
               };
-              const planned = {
+              match = {
                 id: randomUUID(),
                 variantId: row.variantId ?? null,
                 productId: item.resolvedProductId,
                 state: row.sourceStatus,
               };
-              if (ref) refs.set(ref, planned);
-              keys.set(item.importKey, planned);
-              if (checkReplies) candidates.push({ ...replyCandidate(item, planned), index });
+              if (ref) refs.set(ref, match);
+              keys.set(item.importKey, match);
+            }
+            if (!checkReplies && !row.replyBody) continue;
+            const candidate = replyCandidate(item, match);
+            if (checkReplies) candidates.push({ ...candidate, index });
+            if (candidate.digest) {
+              const key = match.id + ":" + candidate.digest;
+              if (row.replyEmailOnly && ref) emailOnly.add(key);
+              if (row.replyIsPublic) publicReplies.push({ key, index });
             }
           }
           // Resolve the whole group first. A later row can link a private source
@@ -1781,6 +1802,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           await setImmediate();
         }
         if (!rows.length) throw new ReviewError("invalid_content");
+        for (const { key, index } of publicReplies) {
+          if (emailOnly.has(key)) rows[index] = { ...rows[index]!, privateReply: true };
+        }
         await db.query(
           "insert into import_preview(tenant_id,id,source,created_at,manifest) values($1,$2,$3,$4,$5::jsonb)",
           [tenantId, id, format.source, clock.now(), JSON.stringify(rows)],

@@ -107,6 +107,53 @@ preview, import outcomes and operator decisions.
 
 Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
 
+## Separate email-only responses
+
+Keep the original exports and receipts. If the owner has independently identified
+email-only responses, add `reply_email_only` to an approved working copy, including
+the [Spanish template](csv-headings.md). Recompute receipts and approve the comparison
+for those exact files. This optional Archway field has only been tested on synthetic
+Yotpo, Judge.me and Okendo rows for Shopify and Commerce. Confirm actual headers,
+tier, authorship, permissions and delivery history with the source owner.
+
+| Working copy                                                                              | Import behavior                                                                                                         |
+| ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `reply_email_only=true` with private or absent public permission                          | Keep the reply private and flag the declaration for review.                                                             |
+| `reply_email_only=false`                                                                  | Require the usual unanimous explicit public permission.                                                                 |
+| Blank or unclear marker, conflicting aliases or a declaration alongside public permission | Keep the reply private and flag the conflict.                                                                           |
+| No marker                                                                                 | Keep existing permission rules. A literal `email_only` in a supported public permission field also restricts the reply. |
+
+Use `true` or `false` for every reply in the marker column. Outside the translated
+template the parser also checks `comment_email_only`, `commentEmailOnly` and
+`replyEmailOnly` for restrictions. The marker accepts yes/no, y/n, t/f and 1/0.
+The literal accepts a space, a hyphen, an underscore or no separator.
+None of these values can authorize publication.
+
+Studio lists data row numbers for declarations and conflicts among usable rows.
+The offline comparison and checked ledger count each affected nonempty reply
+in both exports in `unresolvedRows`. They also report `emailOnlyRows` for
+declarations and `emailOnlyConflictRows` for conflicts when present.
+Resolve these before cutover. Neither the private reply nor its stored restriction
+asserts that email was sent. The importer preserves a valid reply timestamp,
+uses the import author, sets `emailed=false` and queues no customer message.
+The source copy and comparison retain the distinction between a declaration
+and a conflict. The stored restriction alone cannot reconstruct it.
+
+For ordinary CSV imports with a stable source ID, the same [0056 restrictions](#handle-rejected-scores-and-private-replies)
+protect the exact trimmed text in subsequent files. Server preview also checks
+accepted declarations across groups within the current payload. Review missing
+IDs, mismatched products, changed reply text, operator edits, rejected rows
+and other parts separately. A different response can leave an older reply
+visible. Keep storefront writers paused and verify the final snapshot.
+
+Run `pnpm test --maxWorkers=1 test/service/reconcile-review-ledger.test.ts test/service/import-reply-permissions.test.ts -t email-only`
+for both permission directions and cross-file aliases. On disposable PostgreSQL 18
+with `TEST_DATABASE_URL` unset, run
+`REVIEWS_LARGE_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/large-migration.test.ts -t email-only`
+for the 1,001-row failure, recovery and reversal benchmark. Compare elapsed time,
+Node CPU and process peak RSS for each phase. These samples exclude database
+CPU and memory and cannot establish tail latency.
+
 ## Handle rejected scores and private replies
 
 A Yotpo score conflict excludes the row from review creation, review updates,

@@ -44,6 +44,8 @@ export interface NormalizedImportRow {
   readonly replyBody: string | null;
   readonly replyDate: Date | null;
   readonly replyIsPublic: boolean;
+  /** Import visibility evidence only. It never records or requests delivery. */
+  readonly replyEmailOnly?: "declared" | "conflict";
   readonly imageUrls: readonly string[];
   /** Kept as import claim ONLY — never displayed until host order re-verification (§7.2). */
   readonly vendorVerifiedClaim: boolean;
@@ -168,7 +170,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
     sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: parseCsvTimestamp(r.reply_date),
-    replyIsPublic: replyPermission("judgeme", r) === "public",
+    ...replyVisibility("judgeme", r),
     imageUrls: parseUrls(r.picture_urls || r.images),
     vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
   };
@@ -199,7 +201,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
     sourceStatus: normalizeStatus(columnValue(r, "status")),
     replyBody: r.reply || null,
     replyDate: parseCsvTimestamp(r.replydatecreated || r.replydate),
-    replyIsPublic: replyPermission("okendo", r) === "public",
+    ...replyVisibility("okendo", r),
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
   };
@@ -248,20 +250,54 @@ const replyPermissionColumns = {
 
 const allReplyPermissions = [...new Set(Object.values(replyPermissionColumns).flat())];
 
-/** Only unanimous explicit permission can release a reply. Keep uncertainty visible to the operator. */
+// Archway migration annotations can restrict publication. They cannot grant it.
+const emailOnlyColumns = [
+  "reply_email_only",
+  "replyemailonly",
+  "comment_email_only",
+  "commentemailonly",
+];
+const emailOnly = /^email[ _-]?only$/i;
+const restricted = /^(?:false|f|no|n|0|private)$/i;
+
 export function replyPermission(
   vendor: keyof typeof replyPermissionColumns,
   record: Readonly<Record<string, string>>,
-): "public" | "private" | "unconfirmed" {
+): "public" | "private" | "unconfirmed" | "email_only" | "email_conflict" {
+  let declared = false;
+  let denied = false;
+  for (const name of emailOnlyColumns) {
+    if (!Object.hasOwn(record, name)) continue;
+    const value = record[name]?.trim() ?? "";
+    if (/^(?:true|t|yes|y|1)$/i.test(value) || emailOnly.test(value)) declared = true;
+    else if (/^(?:false|f|no|n|0)$/i.test(value)) denied = true;
+    else return "email_conflict";
+  }
+  const fields = allReplyPermissions.filter((name) => Object.hasOwn(record, name));
+  if (declared || fields.some((name) => emailOnly.test(record[name]?.trim() ?? ""))) {
+    const consistent = fields.every((name) => {
+      const value = record[name]?.trim() ?? "";
+      return restricted.test(value) || emailOnly.test(value);
+    });
+    return !denied && consistent ? "email_only" : "email_conflict";
+  }
   // An unexpected alias may contradict consent but cannot grant it by itself.
   if (!replyPermissionColumns[vendor].some((name) => Object.hasOwn(record, name)))
     return "unconfirmed";
-  const fields = allReplyPermissions.filter((name) => Object.hasOwn(record, name));
   if (fields.every((name) => /^(?:true|t|yes|y|1|public)$/i.test(record[name]?.trim() ?? "")))
     return "public";
-  if (fields.every((name) => /^(?:false|f|no|n|0|private)$/i.test(record[name]?.trim() ?? "")))
-    return "private";
+  if (fields.every((name) => restricted.test(record[name]?.trim() ?? ""))) return "private";
   return "unconfirmed";
+}
+
+function replyVisibility(
+  vendor: keyof typeof replyPermissionColumns,
+  record: Readonly<Record<string, string>>,
+): Pick<NormalizedImportRow, "replyIsPublic" | "replyEmailOnly"> {
+  const permission = replyPermission(vendor, record);
+  if (permission === "email_only") return { replyIsPublic: false, replyEmailOnly: "declared" };
+  if (permission === "email_conflict") return { replyIsPublic: false, replyEmailOnly: "conflict" };
+  return { replyIsPublic: permission === "public" };
 }
 
 export function hasImportDisclosure(record: Readonly<Record<string, string>>): boolean {
@@ -498,5 +534,5 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
     },
     explicitStoreReview("import_yotpo", r),
   );
-  return row && { ...row, replyIsPublic: replyPermission("yotpo", r) === "public" };
+  return row && { ...row, ...replyVisibility("yotpo", r) };
 });

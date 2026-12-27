@@ -396,3 +396,39 @@ it.each([
     });
   },
 );
+
+function okendoReply(fields: Record<string, string>) {
+  return normalizeOkendoRecord({ rating: "4", body: "Example", reply: "Private", ...fields });
+}
+
+it("treats an email-only marker as a restriction and never as consent", () => {
+  expect(okendoReply({ reply_email_only: "true" })).toMatchObject({
+    replyIsPublic: false,
+    replyEmailOnly: "declared",
+  });
+  for (const marker of ["true", "yes", "1", "email only", "unknown", ""]) {
+    expect(okendoReply({ replyispublic: "true", reply_email_only: marker })).toMatchObject({
+      replyIsPublic: false,
+      replyEmailOnly: "conflict",
+    });
+  }
+  expect(okendoReply({ replyispublic: "email-only" })).toMatchObject({
+    replyIsPublic: false,
+    replyEmailOnly: "declared",
+  });
+  expect(okendoReply({ replyispublic: "no", reply_email_only: "TRUE" })).toMatchObject({
+    replyIsPublic: false,
+    replyEmailOnly: "declared",
+  });
+  expect(okendoReply({ replyispublic: "true", reply_email_only: "false" })?.replyIsPublic).toBe(
+    true,
+  );
+  expect(okendoReply({ reply_email_only: "false" })?.replyIsPublic).toBe(false);
+  expect(okendoReply({ replyispublic: "yes", comment_public: "email_only" })?.replyIsPublic).toBe(
+    false,
+  );
+  expect(
+    okendoReply({ replyispublic: "yes", reply_email_only: "false", comment_email_only: "yes" })
+      ?.replyIsPublic,
+  ).toBe(false);
+});

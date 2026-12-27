@@ -212,7 +212,12 @@ async function* readRows(file: Bytes, expected: Snapshot) {
     const issues: string[] = [];
     const reply = vendor === "yotpo" ? record.comment_content : record.reply;
     if (normalized?.scoreConflict) issues.push("score");
-    if (reply && replyPermission(vendor, record) === "unconfirmed") issues.push("replyPermission");
+    if (reply) {
+      const permission = replyPermission(vendor, record);
+      if (permission === "unconfirmed") issues.push("replyPermission");
+      if (permission === "email_only") issues.push("emailOnly");
+      if (permission === "email_conflict") issues.push("emailOnlyConflict");
+    }
     if (uncertainVisibility(vendor, record) || normalized?.visibilityUnconfirmed)
       issues.push("visibility");
     const mapping = normalized ?? importMapping(`import_${vendor}`, record);
@@ -292,11 +297,19 @@ export async function compareReviewExports(
   const baseline = new Map<string, Position>();
   const rows: Comparison[] | undefined = ledger ? [] : undefined;
   let unresolvedRows = 0;
+  let emailOnlyRows = 0;
+  let emailOnlyConflictRows = 0;
+  function countIssues(row: { unresolved: boolean; issues: string[] | undefined }) {
+    if (!row.unresolved) return;
+    unresolvedRows++;
+    if (row.issues?.includes("emailOnly")) emailOnlyRows++;
+    if (row.issues?.includes("emailOnlyConflict")) emailOnlyConflictRows++;
+  }
   for await (const row of readRows(first, a)) {
     requireInput(!baseline.has(row.key), "Repeated review ID");
     const { position, fingerprint, published, issues, submittedAt } = row;
     baseline.set(row.key, { position, fingerprint, published, issues, submittedAt });
-    if (row.unresolved) unresolvedRows++;
+    countIssues(row);
   }
   const seen = new Set<string>();
   const totals = {
@@ -354,7 +367,7 @@ export async function compareReviewExports(
   for await (const row of readRows(last, b)) {
     requireInput(!seen.has(row.key), "Repeated review ID");
     seen.add(row.key);
-    if (row.unresolved) unresolvedRows++;
+    countIssues(row);
     if (row.deletionLabel) totals.deletionLabels++;
     const prior = baseline.get(row.key);
     if (!prior) {
@@ -381,6 +394,8 @@ export async function compareReviewExports(
     finalRows: b.rows,
     ...totals,
     unresolvedRows,
+    ...(emailOnlyRows && { emailOnlyRows }),
+    ...(emailOnlyConflictRows && { emailOnlyConflictRows }),
     needsReview,
     examples,
     ...(rows

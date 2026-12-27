@@ -415,3 +415,47 @@ it("forecasts continued visibility of a previously published unscoped reply", as
     await close();
   }
 });
+
+it("keeps an email-only veto across aliases, preview chunks and later uploads", async () => {
+  const { w, core, reads, close, service } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "private.example.org" });
+    const columns = header + ",Comment Email Only";
+    const open = row("first", "41", "Thanks") + ",false";
+    const restriction = row("alias", "41", "Thanks") + ",true";
+    const fillers = Array.from({ length: 500 }, (_, i) => row("blank" + i, "42", "") + ",false");
+    const payload = (...lines: string[]) => [columns, ...lines].join("\n");
+    for (const [one, two] of [
+      [open, restriction],
+      [restriction, open],
+    ] as const) {
+      const preview = await service().previewCsv!(id, "yotpo_csv", payload(one, ...fillers, two));
+      expect([preview.rows[0], preview.rows.at(-1)]).toMatchObject([
+        { privateReply: true },
+        { privateReply: true },
+      ]);
+    }
+    const restrictions = async () =>
+      (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+        .rowCount;
+    expect(await restrictions()).toBe(0);
+    const upload = (...lines: string[]) => service().importYotpoCsv(id, payload(...lines));
+    const visible = async () =>
+      (await reads.productPage(id, "41", {})).reviews.flatMap((x) => x.replies.map((r) => r.body));
+    await upload(open);
+    await upload(row("alias", "41", "Different") + ",true");
+    expect(await visible()).toEqual(["Thanks"]);
+    await upload(restriction);
+    expect(await visible()).toEqual([]);
+    await upload(open, row("other", "42", "Thanks") + ",false");
+    expect(await restrictions()).toBe(2);
+    expect(await visible()).toEqual([]);
+    expect((await reads.productPage(id, "42", {})).reviews[0]?.replies).toMatchObject([
+      { body: "Thanks" },
+    ]);
+    const preview = await service().previewCsv!(id, "yotpo_csv", payload(open));
+    expect(preview.rows[0]?.privateReply).toBe(true);
+  } finally {
+    await close();
+  }
+});

@@ -852,3 +852,46 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
     expect(peakVisits).toBeLessThan(size * 8);
   });
 }, 600_000);
+
+it.each(cases)(
+  "separates email-only declarations from delivery and public replies on $vendor / $host",
+  async ({ vendor, host }) => {
+    const first = [
+      withReply("a", "Private answer", "yes") + ",false",
+      withReply("b", "Restricted answer", "no") + ",true",
+      withReply("c", "Allowed answer", "yes") + ",false",
+    ];
+    const last = [
+      withReply("a", "Private answer", "yes") + ",true",
+      withReply("b", "Restricted answer", "yes") + ",false",
+      first[2]!,
+    ];
+    const { a, b, pin, id, receive } = await fixture(vendor, host, first, last, {
+      header: headers[vendor] + replyHeaders[vendor] + ",reply_email_only",
+    });
+    const visible = async () =>
+      (await createPublicReads(pool).productPage(id, "17", {})).reviews
+        .flatMap((r) => r.replies.map((x) => x.body))
+        .toSorted();
+    await receive(a);
+    expect(await visible()).toEqual(["Allowed answer", "Private answer"]);
+    const preview = await importer.previewCsv!(id, `${vendor}_csv`, b.csv.toString());
+    expect(preview.rows.map((row) => row.privateReply)).toEqual([true, true, false]);
+    await receive(b);
+    expect(await visible()).toEqual(["Allowed answer"]);
+    const report = await reconcileReviewLedger(pool, pin, a, b);
+    expect(report).toMatchObject({
+      needsReview: true,
+      source: { unresolvedRows: 2, emailOnlyRows: 1, emailOnlyConflictRows: 1 },
+      snapshot: { importedReplies: 3, replyContentDifferences: 0, replyTimestampDifferences: 0 },
+    });
+    expect(JSON.stringify(report)).not.toMatch(/Private answer|Restricted answer|Allowed answer/);
+    const sends = await world.pool.query(
+      `select 1 from reply where tenant_id=$1 and emailed
+       union all select 1 from reply_command where tenant_id=$1
+       union all select 1 from mail_send_idempotency where tenant_id=$1`,
+      [id],
+    );
+    expect(sends.rowCount).toBe(0);
+  },
+);

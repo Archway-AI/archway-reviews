@@ -529,3 +529,43 @@ it("fetches evidence on demand, abstains on sparse data and clears it on product
   view.rerender(<FitPanel client={client} productId="socks" />);
   expect(view.container.textContent).not.toContain("Too few");
 });
+
+it("flags email-only rows and conflicting permissions without showing private content", async () => {
+  vi.useFakeTimers();
+  const csv = [
+    "body,rating,curated,reply,reply_is_public,reply_email_only",
+    "Good,5,ok,Confidential A,false,true",
+    "Fine,1,ok,Confidential B,true,true",
+    "Nice,4,ok,Public,true,false",
+  ].join("\n");
+  expect(await checkFile("judgeme", csv, signal)).toMatchObject({
+    publicReplies: 1,
+    privateReplies: 2,
+    issues: {
+      emailOnly: { count: 1, examples: [1] },
+      emailOnlyConflict: { count: 1, examples: [2] },
+    },
+  });
+  const view = mount(<FileCheck source="judgeme" text={csv} />);
+  mounted.push(view);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(200);
+  });
+  expect(view.container.textContent).toContain("Email-only replies");
+  expect(view.container.textContent).toContain("Check conflicting or unclear email-only");
+  expect(view.container.textContent).not.toContain("Confidential");
+});
+
+it("honors the Archway marker in translated migration copies", async () => {
+  const csv = [
+    "Puntuación de la reseña,Contenido de la reseña,Respuesta del comercio,Respuesta pública,reply_email_only",
+    "5,Excelente,Confidencial,true,true",
+  ].join("\n");
+  for (const vendor of ["yotpo", "judgeme", "okendo"] as const) {
+    expect(await checkFile(vendor, csv, signal)).toMatchObject({
+      publicReplies: 0,
+      privateReplies: 1,
+      issues: { emailOnlyConflict: { count: 1 } },
+    });
+  }
+});

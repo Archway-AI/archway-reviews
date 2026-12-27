@@ -434,3 +434,61 @@ it
   },
   600_000,
 );
+
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "rolls back email-only restrictions with the failed slice and retries safely",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "shopify")!;
+      const { id } = await core.createTenant({ host: vendor.host, shopKey: "partial.example.org" });
+      const size = 1001;
+      const file = (restricted: boolean) =>
+        [
+          vendor.header + ",Comment Content,Comment Public,reply_email_only",
+          ...Array.from(
+            { length: size },
+            (_, i) =>
+              `r${i},${i < 500 ? 42 : 43},4,Review ${i},2026-01-01,Ava,true,Thanks,true,${restricted}`,
+          ),
+        ].join("\n");
+      const receive = (csv: string) =>
+        svc.importCsvStream(id, {
+          source: vendor.source,
+          ...csvImportHashes(vendor.source, csv),
+          chunks: [csv],
+          batchSize: 500,
+        });
+      const check = async (count: number) => {
+        const { rows } = await w.pool.query(
+          `select count(*)::int as replies,
+             count(*) filter (where shown_on_site or emailed)::int as released,
+             (select count(*)::int from import_reply_restriction where tenant_id=$1) as restrictions
+           from reply where tenant_id=$1`,
+          [id],
+        );
+        expect(rows).toEqual([{ replies: count, released: 0, restrictions: count }]);
+      };
+      const restricted = file(true);
+      await w.pool.query(
+        "alter table outbox add constraint synthetic_fault check (product_id <> '43')",
+      );
+      await expect(receive(restricted)).rejects.toMatchObject({
+        code: "23514",
+        constraint: "synthetic_fault",
+      });
+      await check(500);
+      await w.pool.query("alter table outbox drop constraint synthetic_fault");
+      const resumed = await measure(vendor, "email-only-resume", size, () => receive(restricted));
+      expect(resumed.counts).toMatchObject({ merged: 500, created: 501 });
+      await check(size);
+      const changed = file(false);
+      const reversed = await measure(vendor, "email-only-reversal", size, () => receive(changed));
+      expect(reversed.counts).toMatchObject({ merged: size, created: 0 });
+      await check(size);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
