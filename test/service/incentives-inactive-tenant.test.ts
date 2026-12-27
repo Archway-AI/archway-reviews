@@ -5,6 +5,7 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAdminIncentivesHandler } from "../../src/api/incentives.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
@@ -710,6 +711,103 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     }
   });
 
+  function startWorker(t: Awaited<ReturnType<typeof shop>>, attempts: string[], pool = w.pool) {
+    const memory = createMemoryCouponProvider();
+    let arrive!: (input: Parameters<typeof memory.createSingleUseCoupon>[0]) => void;
+    let finish!: (id: string | null) => void;
+    const started = new Promise<Parameters<typeof memory.createSingleUseCoupon>[0]>((resolve) => {
+      arrive = resolve;
+    });
+    const receipt = new Promise<string | null>((resolve) => {
+      finish = resolve;
+    });
+    const service = createIncentiveService({
+      pool,
+      clock: w.clock,
+      couponProvider: {
+        name: memory.name,
+        async createSingleUseCoupon(input) {
+          arrive(input);
+          return { externalDiscountId: await receipt };
+        },
+        async revokeCoupon({ externalDiscountId }) {
+          attempts.push(externalDiscountId);
+          throw new Error("provider unavailable");
+        },
+      },
+    });
+    return { started, finish, service, result: service.issueForReview(t.id, t.reviewId) };
+  }
+
+  it("keeps a pending reservation bound to the provider that owns its receipts", async () => {
+    const t = await shop();
+    const first = startWorker(t, []);
+    await first.started;
+    const other = createMemoryCouponProvider();
+    const service = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: { ...other, name: "different" },
+    });
+    try {
+      await expect(service.issueForReview(t.id, t.reviewId)).rejects.toMatchObject({
+        detail: { reason: "reservation_changed" },
+      });
+      expect(other.issued).toEqual([]);
+    } finally {
+      first.finish("remote-1");
+      await first.result;
+    }
+  });
+
+  it.each(["before erasure", "after erasure", "while issued", "after a null receipt"])(
+    "retries each distinct provider ID returned %s",
+    async (order) => {
+      const memory = createMemoryCouponProvider();
+      const t = await shop(memory, false, {
+        host:
+          order === "before erasure" || order === "after a null receipt" ? "commerce" : "shopify",
+        rating: order === "before erasure" ? 1 : 5,
+      });
+      const attempts: string[] = [];
+      const other = await w.tenant();
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const a = startWorker(t, attempts, pool);
+        const input = await a.started;
+        const c = startWorker(t, attempts, pool);
+        expect((await c.started).code).toBe(input.code);
+        const live = order === "while issued" || order === "after a null receipt";
+        const nullFirst = order === "after a null receipt";
+        const expired = { detail: { reason: "coupon_expired" } };
+        if (!live) w.clock.set(input.expiresAt.toISOString());
+        a.finish(nullFirst ? null : "remote-1");
+        if (live) expect(await a.result).toMatchObject({ issued: true, alreadyIssued: false });
+        else await expect(a.result).rejects.toMatchObject(expired);
+        if (order === "after erasure") await a.service.eraseForReview(t.id, t.reviewId);
+        c.finish(nullFirst ? "remote-1" : "remote-2");
+        if (live) expect(await c.result).toMatchObject({ issued: true, alreadyIssued: true });
+        else if (order === "after erasure")
+          expect(await c.result).toEqual({ issued: false, reason: "erased" });
+        else await expect(c.result).rejects.toMatchObject(expired);
+        if (order !== "after erasure") {
+          expect(await a.service.retryPendingRevocations(t.id)).toBe(0);
+          expect(attempts).toEqual([]);
+          await a.service.eraseForReview(t.id, t.reviewId);
+        }
+        const restored = createIncentiveService({ pool, clock: w.clock, couponProvider: memory });
+        expect(await restored.retryPendingRevocations(other.id)).toBe(0);
+        expect(await restored.retryPendingRevocations(t.id)).toBe(nullFirst ? 1 : 2);
+        expect(memory.revoked.map((r) => r.externalDiscountId).toSorted()).toEqual(
+          nullFirst ? ["remote-1"] : ["remote-1", "remote-2"],
+        );
+        expect(await restored.retryPendingRevocations(t.id)).toBe(0);
+      } finally {
+        await pool.end();
+      }
+    },
+  );
+
   it.each([false, true])(
     "preserves a late revocation across a null receipt (reverse order=%s)",
     async (reverse) => {
@@ -717,39 +815,11 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       const t = await shop(memory);
       const other = await w.tenant();
       const attempts: string[] = [];
-      function startWorker() {
-        let arrive!: (input: Parameters<typeof memory.createSingleUseCoupon>[0]) => void;
-        let finish!: (id: string | null) => void;
-        const started = new Promise<Parameters<typeof memory.createSingleUseCoupon>[0]>(
-          (resolve) => {
-            arrive = resolve;
-          },
-        );
-        const receipt = new Promise<string | null>((resolve) => {
-          finish = resolve;
-        });
-        const service = createIncentiveService({
-          pool: w.pool,
-          clock: w.clock,
-          couponProvider: {
-            name: memory.name,
-            async createSingleUseCoupon(input) {
-              arrive(input);
-              return { externalDiscountId: await receipt };
-            },
-            async revokeCoupon({ externalDiscountId }) {
-              attempts.push(externalDiscountId);
-              throw new Error("provider unavailable");
-            },
-          },
-        });
-        return { started, finish, service, result: service.issueForReview(t.id, t.reviewId) };
-      }
-      const a = startWorker();
+      const a = startWorker(t, attempts);
       const input = await a.started;
-      const b = startWorker();
+      const b = startWorker(t, attempts);
       expect((await b.started).code).toBe(input.code);
-      const c = startWorker();
+      const c = startWorker(t, attempts);
       expect((await c.started).code).toBe(input.code);
       w.clock.set(input.expiresAt.toISOString());
       const inspect = async () =>
@@ -816,6 +886,119 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       );
     },
   );
+
+  it("keeps an extra revocation through redaction until the grant ends, scoped to its tenant", async () => {
+    const t = await shop();
+    const other = await w.tenant();
+    const attempts: string[] = [];
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const a = startWorker(t, attempts, pool);
+      await a.started;
+      const b = startWorker(t, attempts, pool);
+      await b.started;
+      a.finish("id-a");
+      await a.result;
+      b.finish("id-b");
+      await b.result;
+      const receipts = (tenantId: string) =>
+        withTenantTransaction(
+          pool,
+          tenantId,
+          async (db) =>
+            (
+              await db.query(
+                "select external_discount_id, revocation_pending from incentive_additional_receipt where review_id=$1",
+                [t.reviewId],
+              )
+            ).rows,
+        );
+      expect(await receipts(other.id)).toEqual([]);
+      const pending = [{ external_discount_id: "id-b", revocation_pending: true }];
+      expect(await receipts(t.id)).toEqual(pending);
+      await expect(
+        withTenantTransaction(pool, other.id, (db) =>
+          db.query(
+            "insert into incentive_additional_receipt (tenant_id,review_id,external_discount_id) values ($1,$2,'foreign')",
+            [t.id, t.reviewId],
+          ),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+      await t.incentives.eraseForReview(t.id, t.reviewId);
+      expect(await t.issuance()).toMatchObject({ state: "erased", couponCode: null });
+      await w.pool.query(SHOP_REDACT, [t.id]);
+      const redact = (ended: boolean) =>
+        w.core.processTenantRedaction(t.id, {
+          deleteHostGrant: async () => ended,
+          drainCacheInvalidations: async () => {
+            const open = await w.core.outbox(t.id, { open: true });
+            await w.core.markOutboxDone(
+              t.id,
+              open.map((job) => job.id),
+            );
+          },
+        });
+      expect(await redact(false)).toMatchObject({ remainingHostGrants: 1 });
+      expect(await receipts(t.id)).toEqual(pending);
+      expect(await redact(true)).toMatchObject({ completed: true });
+      expect(await t.issuance()).toBeUndefined();
+      expect(await receipts(t.id)).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("bounds retry work across distinct receipts, including a replay after exhaustion", async () => {
+    const memory = createMemoryCouponProvider();
+    const t = await shop(memory);
+    const attempts: string[] = [];
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const a = startWorker(t, attempts, pool);
+      await a.started;
+      const b = startWorker(t, attempts, pool);
+      await b.started;
+      const repeat = startWorker(t, attempts, pool);
+      await repeat.started;
+      a.finish("id-a");
+      await a.result;
+      b.finish("id-b");
+      await b.result;
+      await a.service.eraseForReview(t.id, t.reviewId);
+      const noRevoke = createIncentiveService({
+        pool,
+        clock: w.clock,
+        couponProvider: { name: memory.name, createSingleUseCoupon: memory.createSingleUseCoupon },
+      });
+      expect(await noRevoke.retryPendingRevocations(t.id, 1)).toBe(0);
+      expect(await a.service.retryPendingRevocations(t.id, 1)).toBe(0);
+      expect(attempts).toEqual(["id-a", "id-a"]);
+      expect(await a.service.retryPendingRevocations(t.id, 1)).toBe(0);
+      expect(attempts).toEqual(["id-a", "id-a", "id-b"]);
+      expect(await a.service.retryPendingRevocations(t.id)).toBe(0);
+      expect(attempts).toHaveLength(3);
+      for (let i = 1; i < 10; i++) {
+        w.clock.advance(DAY);
+        expect(await a.service.retryPendingRevocations(t.id)).toBe(0);
+      }
+      w.clock.advance(DAY);
+      repeat.finish("id-b");
+      expect(await repeat.result).toEqual({ issued: false, reason: "erased" });
+      expect(await t.incentives.retryPendingRevocations(t.id)).toBe(0);
+      expect(attempts.filter((id) => id === "id-b")).toHaveLength(10);
+      expect(attempts.filter((id) => id === "id-a")).toHaveLength(11);
+      expect(memory.revoked).toEqual([]);
+      const { rows } = await w.pool.query(
+        "select revocation_pending, revoked_at, revocation_attempts from incentive_additional_receipt where tenant_id=$1 and review_id=$2",
+        [t.id, t.reviewId],
+      );
+      expect(rows).toEqual([
+        { revocation_pending: false, revoked_at: null, revocation_attempts: 10 },
+      ]);
+    } finally {
+      await pool.end();
+    }
+  });
 
   async function pendingRevocation() {
     const memory = createMemoryCouponProvider();

@@ -480,7 +480,7 @@ export function createIncentiveService(deps: {
       return false;
     }
   }
-  async function revokePending(row: IncentiveIssuance) {
+  async function revokePending(row: store.RevocationReceipt) {
     if (!row.revocationPending || row.provider !== provider.name || !provider.revokeCoupon)
       return "skipped";
     if (!(await tryRevokeRemote(row.tenantId, row.externalDiscountId))) return "failed";
@@ -618,6 +618,8 @@ export function createIncentiveService(deps: {
             return { done: true, result: { issued: false, reason: "order_inactive" } };
           // Existing `pending` reservation: retry remote creation with the SAME reserved code.
           if (existing?.couponCode) {
+            if (existing.provider !== provider.name)
+              throw new ReviewError("command_conflict", { reason: "reservation_changed" });
             if (existing.externalDiscountId !== null)
               throw new ReviewError("command_conflict", { reason: "coupon_expired" });
             return {
@@ -731,7 +733,7 @@ export function createIncentiveService(deps: {
               }
             | {
                 readonly outcome: "erased" | "tenant_inactive";
-                readonly erased: IncentiveIssuance | null;
+                readonly erased: store.RevocationReceipt | null;
               }
             | { readonly outcome: "coupon_expired" }
           >(pool, tenantId, async (db) => {
@@ -746,17 +748,18 @@ export function createIncentiveService(deps: {
               review.state === "erased" ||
               current?.state === "erased"
             ) {
-              const erased = await store.markErasedWithPendingRevocation(
-                db,
-                tenantId,
-                reviewId,
-                externalDiscountId,
-                clock.now(),
-              );
+              const issuance =
+                current?.state === "erased"
+                  ? current
+                  : await store.eraseIssuance(db, tenantId, reviewId, clock.now());
+              const erased = issuance
+                ? await store.recordCouponReceipt(db, issuance, externalDiscountId)
+                : null;
               return { outcome: lifecycle === "active" ? "erased" : "tenant_inactive", erased };
             }
             if (current?.state === "issued") {
-              return { outcome: "already_issued", issuance: current };
+              const issuance = await store.recordCouponReceipt(db, current, externalDiscountId);
+              return { outcome: "already_issued", issuance };
             }
             // A provider response or a row lock can outlast the coupon. Keep the receipt
             // without stamping a new disclosure, issuing an award or sending a message.
@@ -765,8 +768,7 @@ export function createIncentiveService(deps: {
               current?.state === "pending" &&
               (current.expiresAt <= now || current.externalDiscountId !== null)
             ) {
-              if (externalDiscountId !== null)
-                await store.recordLateCouponReceipt(db, tenantId, reviewId, externalDiscountId);
+              await store.recordCouponReceipt(db, current, externalDiscountId);
               return { outcome: "coupon_expired" };
             }
             const issuance = await store.finalizeIssuance(db, tenantId, {

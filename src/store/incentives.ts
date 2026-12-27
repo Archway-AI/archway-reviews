@@ -189,18 +189,59 @@ export async function getIssuance(
   return rows[0] ?? null;
 }
 
-/** Preserve a late acknowledgement for reconciliation and any subsequent erasure. */
-export async function recordLateCouponReceipt(
+export type RevocationReceipt = Pick<
+  IncentiveIssuance,
+  "id" | "tenantId" | "reviewId" | "provider" | "externalDiscountId" | "revocationPending"
+> & { readonly additional?: boolean };
+
+/** The caller holds the issuance row lock. A duplicate acknowledgement must never
+ * replace an outstanding receipt or grant a fresh retry budget to an old one. */
+export async function recordCouponReceipt(
   db: Db,
-  tenantId: string,
-  reviewId: string,
-  externalDiscountId: string,
-): Promise<void> {
-  await db.query(
-    `update incentive_issuance set external_discount_id = $3
-     where tenant_id = $1 and review_id = $2 and state = 'pending' and external_discount_id is null`,
-    [tenantId, reviewId, externalDiscountId],
+  row: IncentiveIssuance,
+  externalDiscountId: string | null,
+): Promise<IncentiveIssuance & { readonly additional?: boolean }> {
+  if (!externalDiscountId || row.externalDiscountId === externalDiscountId) return row;
+  const ids = [row.tenantId, row.reviewId, externalDiscountId];
+  if (row.externalDiscountId !== null) {
+    // Keep the latest unresolved ID visible on the issuance after a successful
+    // revocation. Remember its predecessor so a replay cannot reopen it.
+    if (row.revokedAt !== null) {
+      const previous = await db.query(
+        `insert into incentive_additional_receipt
+           (tenant_id, review_id, external_discount_id, revoked_at, revocation_pending, revocation_attempts)
+         select tenant_id, review_id, external_discount_id, revoked_at, false, revocation_attempts
+         from incentive_issuance
+         where tenant_id=$1 and review_id=$2 and not exists (
+           select 1 from incentive_additional_receipt
+           where tenant_id=$1 and review_id=$2 and external_discount_id=$3
+         )`,
+        ids,
+      );
+      if (!previous.rowCount) return row;
+    } else {
+      const extra = await db.query(
+        `insert into incentive_additional_receipt (tenant_id, review_id, external_discount_id)
+         values ($1, $2, $3) on conflict do nothing`,
+        ids,
+      );
+      if (row.state !== "erased") return row;
+      // An existing ID keeps its own retry schedule. Never substitute the primary ID.
+      return {
+        ...row,
+        externalDiscountId,
+        revocationPending: extra.rowCount === 1,
+        additional: true,
+      };
+    }
+  }
+  const { rows } = await db.query<IncentiveIssuance>(
+    `update incentive_issuance set external_discount_id=$3, revoked_at=null,
+       revocation_pending=(state='erased'), revocation_attempts=0, revocation_next_attempt_at=null
+     where tenant_id=$1 and review_id=$2 returning ${ISSUANCE_COLUMNS}`,
+    ids,
   );
+  return rows[0]!;
 }
 
 export async function hasMedia(db: Db, tenantId: string, reviewId: string): Promise<boolean> {
@@ -311,36 +352,6 @@ export async function finalizeIssuance(
   return rows[0];
 }
 
-export async function markErasedWithPendingRevocation(
-  db: Db,
-  tenantId: string,
-  reviewId: string,
-  externalDiscountId: string | null,
-  now: Date,
-): Promise<IncentiveIssuance | null> {
-  // A confirmation and its retry budget apply only to the ID actually sent for revocation.
-  const changed = "$3::text is not null and external_discount_id is distinct from $3";
-  const { rows } = await db.query<IncentiveIssuance>(
-    `update incentive_issuance
-     set state = 'erased',
-         coupon_code = null,
-         external_discount_id = coalesce($3, external_discount_id),
-         revoked_at = case when ${changed} then null else revoked_at end,
-         revocation_attempts = case when ${changed} then 0 else revocation_attempts end,
-         revocation_next_attempt_at = case when ${changed} then null else revocation_next_attempt_at end,
-         erased_at = coalesce(erased_at, $4),
-         revocation_pending = case
-           when ${changed} then true
-           when state = 'erased' then revocation_pending
-           else external_discount_id is not null and revoked_at is null
-         end
-     where tenant_id = $1 and review_id = $2
-     returning ${ISSUANCE_COLUMNS}`,
-    [tenantId, reviewId, externalDiscountId, now],
-  );
-  return rows[0] ?? null;
-}
-
 export async function eraseIssuance(
   db: Db,
   tenantId: string,
@@ -360,15 +371,27 @@ export async function eraseIssuance(
   return rows[0] ?? null;
 }
 
+// Keep the same compare-and-set checks for the primary and all additional IDs.
+function revocationTarget(row: RevocationReceipt) {
+  if (row.additional)
+    return {
+      table: "incentive_additional_receipt",
+      matches: `exists (select 1 from incentive_issuance
+      where tenant_id=$1 and review_id=$2 and id=$3 and provider=$4 and state='erased')`,
+    };
+  return { table: "incentive_issuance", matches: "id=$3 and provider=$4" };
+}
+
 export async function markRevocationConfirmed(
   db: Db,
-  row: IncentiveIssuance,
+  row: RevocationReceipt,
   now: Date,
 ): Promise<boolean> {
+  const target = revocationTarget(row);
   const result = await db.query(
-    `update incentive_issuance
+    `update ${target.table}
      set revocation_pending = false, revoked_at = $6, revocation_next_attempt_at = null
-     where tenant_id = $1 and review_id = $2 and id = $3 and provider = $4
+     where tenant_id = $1 and review_id = $2 and ${target.matches}
        and external_discount_id = $5 and revocation_pending and revoked_at is null`,
     [row.tenantId, row.reviewId, row.id, row.provider, row.externalDiscountId, now],
   );
@@ -377,14 +400,15 @@ export async function markRevocationConfirmed(
 
 export async function markRevocationFailed(
   db: Db,
-  row: IncentiveIssuance & { readonly revocationAttempts: number },
+  row: RevocationReceipt & { readonly revocationAttempts: number },
   nextAttemptAt: Date | null,
 ): Promise<void> {
+  const target = revocationTarget(row);
   await db.query(
-    `update incentive_issuance
+    `update ${target.table}
      set revocation_attempts = revocation_attempts + 1,
          revocation_next_attempt_at = $7, revocation_pending = $7::timestamptz is not null
-     where tenant_id = $1 and review_id = $2 and id = $3 and provider = $4
+     where tenant_id = $1 and review_id = $2 and ${target.matches}
        and external_discount_id = $5 and revocation_attempts = $6
        and revocation_pending and revoked_at is null`,
     [
@@ -405,15 +429,28 @@ export async function listPendingRevocations(
   now: Date,
   provider: string,
   limit = 50,
-): Promise<(IncentiveIssuance & { readonly revocationAttempts: number })[]> {
-  const { rows } = await db.query<IncentiveIssuance & { readonly revocationAttempts: number }>(
-    `select ${ISSUANCE_COLUMNS}, revocation_attempts as "revocationAttempts"
-     from incentive_issuance
-     where tenant_id = $1
-       and revocation_pending and revoked_at is null and provider = $4
-       and external_discount_id is not null
-       and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
-     order by revocation_next_attempt_at asc nulls first, erased_at asc nulls last, id asc
+) {
+  const { rows } = await db.query<RevocationReceipt & { readonly revocationAttempts: number }>(
+    `select id, tenant_id as "tenantId", review_id as "reviewId", provider,
+            external_discount_id as "externalDiscountId", revocation_attempts as "revocationAttempts",
+            true as "revocationPending", additional
+     from (
+       select id, tenant_id, review_id, provider, external_discount_id, revocation_attempts,
+              revocation_next_attempt_at, erased_at, false as additional
+         from incentive_issuance
+        where tenant_id=$1 and provider=$4 and revocation_pending and revoked_at is null
+          and external_discount_id is not null
+          and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
+       union all
+       select i.id, i.tenant_id, i.review_id, i.provider, a.external_discount_id,
+              a.revocation_attempts, a.revocation_next_attempt_at, i.erased_at, true
+         from incentive_additional_receipt a
+         join incentive_issuance i using (tenant_id, review_id)
+        where a.tenant_id=$1 and i.provider=$4 and i.state='erased' and a.revocation_pending
+          and (a.revocation_next_attempt_at is null or a.revocation_next_attempt_at <= $2)
+     ) receipts
+     order by coalesce(revocation_next_attempt_at, erased_at),
+              id, additional, external_discount_id
      limit $3`,
     [tenantId, now, limit, provider],
   );

@@ -59,6 +59,16 @@ An already issued coupon stays on the ledger. The worker checks its deadline bef
 
 For erasure, verify the revocation receipt against the stored provider and discount ID. Missing IDs, absent revocation adapters and stale responses cannot confirm revocation. The automatic worker stops after ten failed retries. A cleared pending flag with a null revocation time and an external ID remains unconfirmed. Investigate it separately. Before rolling back code, pause issuance and mail workers and reconcile pending reservations, unknown sends and outstanding revocations.
 
+#### Test migration 0061 and receipt recovery
+
+In a disposable PostgreSQL 18 database, pause issuance, mail, erasure and retry workers. Apply migrations through `0061_incentive_additional_receipt.sql` with the migration owner, then reapply `scripts/grant-app-role.sql`. The new table references the existing tenant and review key on `incentive_issuance`. Check lock waits during foreign key creation. Existing primary receipts stay in place. This migration cannot reconstruct IDs lost before the upgrade.
+
+Run `pnpm test --maxWorkers=1 test/store/release-migration-scale.test.ts test/service/incentives-inactive-tenant.test.ts test/service/security-hardening.test.ts test/service/pr42-content-lifecycle.test.ts` with `TEST_DATABASE_URL` unset. Check that the application role can update retry state only and that a foreign tenant cannot read or attach a receipt. Resume workers together on the updated code. Older workers cannot see additional receipts and may discard them during redaction.
+
+A later real ID fills an empty slot, even after issuance. For a second distinct ID, inspect `incentive_additional_receipt` with the same tenant and review key. Extra IDs are eligible for retry only once the parent is erased. The worker applies one batch limit across primary and additional IDs and gives each ID ten retries. Read both tables when reconciling a reservation. An unavailable adapter cannot confirm revocation. On shop redaction, pending IDs keep the scrubbed issuance until the host grant ends. Removing the issuance also removes its extra receipts.
+
+Before a code rollback, pause the same workers and drain in-flight requests. Reconcile all additional receipts and unconfirmed IDs with the issuing provider, including exhausted retries. Keep the new table and grants intact. If any live or unresolved ID still depends on it, keep the receipt-aware workers and fix forward.
+
 ## Compare concurrent inbox reads
 
 Use a second clean checkout of this repository with frozen dependencies at `496619706fb5d25715ef9aeb67c7b63c8648a321`. Both revisions perform three page statements. The [published filter](../src/store/decided-reviews.ts) now matches tenant revisions by rating and checks the published revision pointer before searching for active decisions. The cached published rating can drift. Pending edits remain excluded. Text search and other states retain the existing path.

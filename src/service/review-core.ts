@@ -2326,7 +2326,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
         await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
         await db.query(
-          "delete from incentive_issuance where tenant_id = $1 and (not revocation_pending or $2)",
+          `delete from incentive_issuance i where i.tenant_id = $1 and
+            ($2 or (not i.revocation_pending and not exists (
+              select 1 from incentive_additional_receipt a
+              where a.tenant_id = i.tenant_id and a.review_id = i.review_id and a.revocation_pending
+            )))`,
           [tenantId, hostGrantEnded],
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);

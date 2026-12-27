@@ -195,6 +195,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
                         where tenant_id = $1 and status in ('pending', 'failed'))
              or exists (select 1 from incentive_issuance
                         where tenant_id = $1 and revocation_pending = true)
+             or exists (select 1 from incentive_additional_receipt a
+                        join incentive_issuance i using (tenant_id, review_id)
+                        where a.tenant_id = $1 and a.revocation_pending and i.state = 'erased')
            ) as pending`,
           [tenantId],
         );

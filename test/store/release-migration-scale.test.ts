@@ -67,7 +67,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
   });
 
-  it("applies every migration from 0001 through 0060, in order, on an empty database", async () => {
+  it("applies every migration from 0001 through 0061, in order, on an empty database", async () => {
     const { rows } = await pool.query<{ version: number }>(
       "select current_setting('server_version_num')::int as version",
     );
@@ -78,13 +78,14 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       .toSorted();
     expect(applied).toEqual(files);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
-    for (let n = 1; n <= 60; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
+    for (let n = 1; n <= 61; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
     expect(applied).toContain("0051_collection_command.sql");
     expect(applied).toContain("0056_import_reply_restrictions.sql");
     expect(applied).toContain("0057_checkout_amount_basis.sql");
     expect(applied).toContain("0058_later_media_approval.sql");
     expect(applied).toContain("0059_checkout_cancellation.sql");
-    expect(applied.at(-1)).toBe("0060_reply_email_status.sql");
+    expect(applied).toContain("0060_reply_email_status.sql");
+    expect(applied.at(-1)).toBe("0061_incentive_additional_receipt.sql");
     // Running it again finds nothing left to apply.
     expect((await migrate(pool)).applied).toEqual([]);
   });

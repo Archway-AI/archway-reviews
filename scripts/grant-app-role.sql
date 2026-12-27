@@ -68,6 +68,10 @@ begin
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
+  -- Additional coupon receipts leave with their issuance. Only retry state can change.
+  revoke update, delete on public.incentive_additional_receipt from reviews_app;
+  grant update (revoked_at, revocation_pending, revocation_attempts, revocation_next_attempt_at)
+    on public.incentive_additional_receipt to reviews_app;
   -- Attempt identities are immutable until erasure.
   revoke update on public.collection_command, public.reply_command, public.import_reply_restriction from reviews_app;
   grant update (email_status) on public.reply_command to reviews_app;
