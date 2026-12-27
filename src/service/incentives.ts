@@ -579,8 +579,17 @@ export function createIncentiveService(deps: {
               };
             }
           }
+          if (!(await store.passedChecks(db, tenantId, reviewId))) {
+            return { done: true, result: { issued: false, reason: "checks_not_passed" } };
+          }
           if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
             return { done: true, result: { issued: false, reason: "media_required" } };
+          }
+          if (
+            review.orderId &&
+            (await store.orderHasReward(db, tenantId, review.orderId, reviewId))
+          ) {
+            return { done: true, result: { issued: false, reason: "order_already_rewarded" } };
           }
           if (program.rewardType === "loyalty_points") {
             return {
@@ -748,8 +757,11 @@ export function createIncentiveService(deps: {
 
 export const WORKFLOW_ISSUE_INCENTIVE = "reviews.issue_incentive";
 
-/** What starts an automatic issuance: the review itself, or its first photo or video. */
-export type IncentiveTrigger = "submitted" | "media_attached";
+/**
+ * What starts an automatic issuance: the review itself, its first photo or video, or passing the
+ * checks after it was held back.
+ */
+export type IncentiveTrigger = "submitted" | "media_attached" | "published" | `revised:${number}`;
 
 export interface IncentiveAutomationDeps {
   readonly pool: pg.Pool;
@@ -769,6 +781,11 @@ export interface IncentiveAutomationDeps {
 export interface IncentiveAutomation {
   /** Queues a durable, idempotent issuance attempt. Never throws for an ineligible review. */
   enqueue(tenantId: string, reviewId: string, trigger: IncentiveTrigger): Promise<void>;
+  /**
+   * Call after a review is published or edited. Queues an attempt only when that is how a held-back
+   * review passed the checks.
+   */
+  enqueueLatePass(tenantId: string, reviewId: string): Promise<void>;
   /**
    * Runs up to `maxRuns` due issuance jobs. The automation has its own runner, so the worker drains
    * it on every tick, with or without a mail provider. Returns the number run.
@@ -792,9 +809,10 @@ function reviewErrorReason(error: ReviewError): string {
 /**
  * Issues the incentive coupon and mails it, after the review commits and outside its transaction,
  * so a slow or failing coupon provider never blocks a submission. Eligibility is the program,
- * a verified buyer and, when the program asks, a photo or video. It never reads the rating or
- * the text (16 CFR 465.4). `issueForReview` keeps one issuance per review, and the email is
- * stamped `emailed_at` once, so repeated triggers converge on one coupon and one email.
+ * a verified buyer, passed automatic checks and, when the program asks, a photo or video. It never
+ * reads the rating, the text or a rejection (16 CFR 465.4). `issueForReview` keeps one reward per
+ * order (per review without one), and the email is stamped `emailed_at` once, so repeated triggers
+ * converge on one coupon and one email.
  */
 export function createIncentiveAutomation(deps: IncentiveAutomationDeps): IncentiveAutomation {
   const { pool, clock, keyring, senderHmacSecret, incentives, sender } = deps;
@@ -948,16 +966,26 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     },
   );
 
+  async function enqueue(tenantId: string, reviewId: string, trigger: IncentiveTrigger) {
+    if (!isUuid(tenantId) || !isUuid(reviewId)) return;
+    await runner.start({
+      workspaceId: tenantId,
+      workflowName: WORKFLOW_ISSUE_INCENTIVE,
+      idempotencyKey: `incentive:${reviewId}:${trigger}`,
+      input: { tenantId, reviewId, trigger },
+      runAt: clock.now(),
+    });
+  }
+
   return {
-    async enqueue(tenantId, reviewId, trigger) {
+    enqueue,
+
+    async enqueueLatePass(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return;
-      await runner.start({
-        workspaceId: tenantId,
-        workflowName: WORKFLOW_ISSUE_INCENTIVE,
-        idempotencyKey: `incentive:${reviewId}:${trigger}`,
-        input: { tenantId, reviewId, trigger },
-        runAt: clock.now(),
-      });
+      const trigger = await withTenantTransaction(pool, tenantId, (db) =>
+        store.latePass(db, tenantId, reviewId),
+      );
+      if (trigger) await enqueue(tenantId, reviewId, trigger);
     },
 
     async processDueJobs(workerId, maxRuns = 50) {

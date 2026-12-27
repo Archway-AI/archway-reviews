@@ -82,7 +82,12 @@ export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string; productId: string | null; incentiveKind: string | null } | null> {
+): Promise<{
+  state: string;
+  productId: string | null;
+  orderId: string | null;
+  incentiveKind: string | null;
+} | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
@@ -91,9 +96,10 @@ export async function lockReview(
   const { rows } = await db.query<{
     state: string;
     productId: string | null;
+    orderId: string | null;
     incentiveKind: string | null;
   }>(
-    `select id, state, product_id as "productId", app_verification_status,
+    `select id, state, product_id as "productId", order_id as "orderId", app_verification_status,
        incentive ->> 'kind' as "incentiveKind" from review
      where tenant_id = $1 and id = $2 for update`,
     ids,
@@ -111,6 +117,87 @@ export async function getIssuance(
     [tenantId, reviewId],
   );
   return rows[0] ?? null;
+}
+
+/**
+ * Whether the review passed the automatic checks: its current text screened clean, or it was
+ * published. A later rejection or hiding changes neither, and the rating and text are not read.
+ */
+export async function passedChecks(db: Db, tenantId: string, reviewId: string): Promise<boolean> {
+  const { rows } = await db.query<{ passed: boolean }>(
+    `select r.published_at is not null or coalesce(s.state = 'clean', false) as passed
+     from review r
+     left join screening_result s
+       on s.tenant_id = r.tenant_id and s.review_id = r.id and s.revision_n = r.current_revision
+     where r.tenant_id = $1 and r.id = $2`,
+    [tenantId, reviewId],
+  );
+  return rows[0]?.passed ?? false;
+}
+
+/**
+ * Whether another review of this order already holds a reward: issued, revoked or still being made.
+ * The lock makes two reviews of one order take turns. The caller already holds its review's lock
+ * and takes no other review's lock after this one, so two callers cannot wait on each other.
+ */
+export async function orderHasReward(
+  db: Db,
+  tenantId: string,
+  orderId: string,
+  reviewId: string,
+): Promise<boolean> {
+  await db.query(
+    `select pg_advisory_xact_lock(
+       hashtextextended('reviews.order_reward:' || $1::uuid::text || ':' || $2::text, 0))`,
+    [tenantId, orderId],
+  );
+  const { rows } = await db.query<{ rewarded: boolean }>(
+    `select exists (
+       select 1 from incentive_issuance i
+       join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+       where i.tenant_id = $1 and r.order_id = $2 and i.review_id <> $3
+     ) as rewarded`,
+    [tenantId, orderId, reviewId],
+  );
+  return rows[0]!.rewarded;
+}
+
+/**
+ * How a review the checks held back has passed since: published for the first time with its text
+ * still flagged, or edited to a clean text. Null otherwise, so publishing an old review again finds
+ * nothing, and neither does an imported review.
+ */
+export async function latePass(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+): Promise<"published" | `revised:${number}` | null> {
+  const { rows } = await db.query<{
+    n: number;
+    screening: string;
+    firstPublication: boolean;
+    wasFlagged: boolean;
+  }>(
+    `select r.current_revision as n, s.state as screening,
+       coalesce(r.published_revision = r.current_revision, false) and (
+         select count(*) from decision d
+         where d.tenant_id = r.tenant_id and d.review_id = r.id and d.action = 'publish'
+       ) = 1 as "firstPublication",
+       exists (
+         select 1 from screening_result p
+         where p.tenant_id = r.tenant_id and p.review_id = r.id
+           and p.revision_n < r.current_revision and p.state = 'flagged'
+       ) as "wasFlagged"
+     from review r
+     join screening_result s
+       on s.tenant_id = r.tenant_id and s.review_id = r.id and s.revision_n = r.current_revision
+     where r.tenant_id = $1 and r.id = $2 and r.import_key is null`,
+    [tenantId, reviewId],
+  );
+  const review = rows[0];
+  if (review?.screening === "flagged" && review.firstPublication) return "published";
+  if (review?.screening === "clean" && review.wasFlagged) return `revised:${review.n}`;
+  return null;
 }
 
 export async function hasMedia(db: Db, tenantId: string, reviewId: string): Promise<boolean> {

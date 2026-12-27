@@ -235,6 +235,8 @@ export interface ReviewCoreDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
+  /** Post-commit, for each review the deadline publishes. It sends no `onReviewEvent`. */
+  readonly onDeadlinePublished?: (tenantId: string, reviewId: string) => void | Promise<void>;
   /**
    * Runs once with all new moderation alerts inside the sweep's transaction, so what it writes
    * commits with the alerts or not at all. Takes precedence over `onModerationAlertInTx`.
@@ -1888,7 +1890,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             )
           ).record;
         });
-        if (record) decided.push(record);
+        if (record) {
+          decided.push(record);
+          await Promise.resolve(deps.onDeadlinePublished?.(tenantId, id)).catch(() => {});
+        }
       }
       return decided;
     },

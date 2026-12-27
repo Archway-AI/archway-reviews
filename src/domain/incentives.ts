@@ -53,6 +53,8 @@ export type IssuedCouponResult =
       readonly issued: false;
       readonly reason:
         | "program_disabled"
+        | "checks_not_passed"
+        | "order_already_rewarded"
         | "media_required"
         | "erased"
         | "loyalty_connector_missing"
