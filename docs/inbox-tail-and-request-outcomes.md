@@ -132,11 +132,17 @@ Keep the statement reduction and the smaller revision scan. The 40k concurrent 1
 
 ## Request reporting
 
-[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) has two independent tables. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. Each CSV contains one aggregate row, the interval and the same counts as its table. No names, addresses, search terms, order IDs or free text are exported.
+[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) shows two order cohorts and a product breakdown. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. The schedule and outcomes exports each have one aggregate row. Each export includes the interval and the counts from its table. No names, addresses, search terms, order IDs or free text are exported.
 
 - **Request schedule** follows the first due time. It excludes undated rows and reminders. Sent, skipped, failed and unconfirmed partition the due orders. Late sends are also in sent. Skipped reflects a recorded exclusion and can include a cancellation that raced delivery.
 - **Request outcomes** follows the first accepted send. A provisional timestamp alone does not qualify. First sends and both sent reminders contribute at most one report of each event per order. Events before their own send or after the cutoff are excluded. Reports may be missing or overlap. One failed attempt and one delivery can belong to the same order.
 - **Published** requires an observed submission and a currently published signed-link product review on that order in the same tenant, submitted since the first send. Multiple products count once. This association cannot establish which message, link or channel caused the review. Edits, erasure and moderation may change a later report.
+
+**Products reviewed after a request** ranks up to five exact product IDs from submitted orders in the first-send cohort. It includes a product only when a non-erased review from a signed request link was submitted between the first send and the measurement instant. It excludes sampling and imported reviews. Each row counts distinct orders for that product. Publication is the number and share of those orders with a currently published review for the product. One order can appear under several products. Keep the overall order counts separate.
+
+Ties use byte order on the original IDs. The CSV prefixes the key with `product:` so spreadsheet software treats numeric IDs and leading minus signs as text. Only [supported product keys](../src/domain/safe-key.ts) appear in the breakdown. The table and export are absent when there are no eligible products or the server omits the field.
+
+A scheduled line can change before dispatch. A buyer can review items beyond the message preview. The order history does not establish which product invitations were sent, how many were opened or whether an email or SMS caused a submission.
 
 The [service](../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
 
@@ -146,7 +152,7 @@ REVIEWS_COHORT_PROFILE=1 pnpm test --maxWorkers=1 --silent=false \
   test/store/request-cohort.test.ts test/service/analytics.test.ts
 ```
 
-The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. Product, variant, channel and locale drilldowns and full provider reconciliation remain open.
+The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. These measurements predate product rows. Run the same command with `REVIEWS_COHORT_PROFILE=products` for a second workload with 1,251 product IDs and half the reviews on one ID. The plan runs separately after the timed requests. Product invitation rates, variant, channel and locale drilldowns and full provider reconciliation remain open.
 
 ## Empty pages after a deep offset
 

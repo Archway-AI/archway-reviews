@@ -1070,12 +1070,13 @@ export const localChecks: LocalCheck[] = [
     id: "A01",
     tasks: ["Reconcile sends to publication", "Explain exclusions", "Export the same cohort"],
     scope:
-      "First-due and first-send orders with two reminders, current published request reviews, aggregate CSV and synthetic Studio. No provider completeness, product breakdown or attribution claim.",
+      "First due and first send, two reminders, distinct orders by reviewed product, current publication, matching CSVs and synthetic Studio. No product invitation denominator, provider completeness or channel attribution.",
     files: [
       "test/service/analytics.test.ts",
       "test/store/request-cohort.test.ts",
       "test/service/request-bounce.test.ts",
       "apps/admin/test/analytics-view.test.tsx",
+      "apps/admin/test/request-products-client.test.ts",
       "scripts/check-studio-inbox.mjs",
     ],
   },
