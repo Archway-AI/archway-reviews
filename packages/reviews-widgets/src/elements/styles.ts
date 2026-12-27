@@ -42,7 +42,7 @@ button{cursor:pointer}
 .ar-btn:hover{border-color:var(--_text)}
 .ar-btn-primary{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
 .ar-btn-primary:hover{filter:brightness(1.08);border-color:var(--_accent)}
-.ar-btn:disabled{opacity:.55;cursor:default}
+.ar-btn:disabled,.ar-btn[aria-disabled=true]{opacity:.55;cursor:default}
 .ar-flip{transform:scaleX(-1)}
 .ar-turn{transform:rotate(180deg)}
 .ar-icon-btn{display:inline-grid;place-items:center;width:40px;height:40px;border-radius:999px;border:1px solid var(--_border);background:var(--_bg)}

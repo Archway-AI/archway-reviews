@@ -4,7 +4,8 @@
 import { UGC_GALLERY_CSS } from "./styles.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { authorName, disclosureBadges, moreButton, thumbnailUrl } from "./card.ts";
-import { h, icon, ICONS, stars } from "./dom.ts";
+import { activeIn, h, icon, ICONS, stars } from "./dom.ts";
+import { t } from "./i18n.ts";
 import { appendNew, loadPage, once, resolveScope } from "./all-reviews.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -84,7 +85,11 @@ export class ArchwayUgcGallery extends ArchwayElement {
     const masonry = this.getAttribute("layout") === "masonry";
     this.#wall = h("div", { class: masonry ? "ar-wall ar-masonry" : "ar-wall", part: "gallery" });
     this.#wall.append(...items.map((item, i) => this.#tile(item, i, masonry)));
-    this.#more = moreButton("Load more", this.#cursor === null, () => void this.#loadMore(api));
+    this.#more = moreButton(
+      t("show_more", "Load more"),
+      this.#cursor === null,
+      () => void this.#loadMore(api),
+    );
     this.mount(
       h(
         "section",
@@ -143,9 +148,10 @@ export class ArchwayUgcGallery extends ArchwayElement {
     const more = this.#more;
     const wall = this.#wall;
     const cursor = this.#cursor;
-    if (!more || !wall || !cursor) return;
+    if (!more || !wall || !cursor || more.hasAttribute("aria-disabled")) return;
     const run = ++this.#run;
-    more.disabled = true;
+    // A native disabled button drops keyboard focus while the request is in flight.
+    more.setAttribute("aria-disabled", "true");
     try {
       const page = await this.#fetch(api, resolveScope(this), cursor);
       if (run !== this.#run) return;
@@ -153,15 +159,20 @@ export class ArchwayUgcGallery extends ArchwayElement {
       const offset = mediaItems(this.#reviews).length;
       this.#reviews = appendNew(this.#reviews, page.reviews);
       this.#cursor = page.nextCursor;
-      wall.append(
-        ...mediaItems(this.#reviews.slice(before)).map((item, i) =>
-          this.#tile(item, offset + i, wall.classList.contains("ar-masonry")),
-        ),
+      const tiles = mediaItems(this.#reviews.slice(before)).map((item, i) =>
+        this.#tile(item, offset + i, wall.classList.contains("ar-masonry")),
       );
+      wall.append(...tiles);
+      if (activeIn(this.root) === more) {
+        // An overlapping final page can remove the button without adding any tiles.
+        const target = tiles[0] ?? (this.#cursor === null ? wall.lastElementChild : more);
+        if (target instanceof HTMLElement) target.focus();
+      }
       more.hidden = this.#cursor === null;
-      more.disabled = false;
     } catch {
-      if (run === this.#run) more.disabled = false;
+      // Keep the same cursor and button available for retry.
+    } finally {
+      more.removeAttribute("aria-disabled");
     }
   }
 }

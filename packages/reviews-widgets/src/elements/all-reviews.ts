@@ -326,7 +326,7 @@ export class ArchwayAllReviews extends ArchwayElement {
               this.#requery({ ...this.#query, withMedia: false });
               shell.chip.focus();
             })
-          : h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet.")),
+          : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet.")),
       );
     }
     shell.more.hidden = this.#cursor === null;

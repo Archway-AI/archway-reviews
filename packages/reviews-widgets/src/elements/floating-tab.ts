@@ -178,7 +178,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       page
         ? this.#reviews.length
           ? this.#reviews.map((r) => this.#card(api, page, r))
-          : h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))
+          : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet."))
         : h("div", { class: "ar-skeleton" }),
     );
     return h(

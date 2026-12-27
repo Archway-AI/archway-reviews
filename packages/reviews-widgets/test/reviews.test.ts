@@ -430,7 +430,9 @@ describe("summary, list and filters", () => {
   it("shows the no-reviews message when there are none", async () => {
     setup({ reviews: [] });
     const el = await ready();
-    expect(q(el, ".ar-empty")?.textContent).toBe("No reviews yet. Be the first to write one.");
+    expect(q(el, ".ar-empty[role=status]")?.textContent).toBe(
+      "No reviews yet. Be the first to write one.",
+    );
   });
 
   it("appends on load more and keeps the earlier cards", async () => {

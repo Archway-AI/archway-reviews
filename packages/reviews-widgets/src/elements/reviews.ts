@@ -625,7 +625,7 @@ export class ArchwayReviews extends ArchwayElement {
           ? noMatches(() => this.#clearFilters())
           : h(
               "p",
-              { class: "ar-empty" },
+              { class: "ar-empty", role: "status" },
               t("no_reviews", "No reviews yet. Be the first to write one."),
             ),
       );
