@@ -670,16 +670,30 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         buyer_accepts_marketing: true,
         line_items: [{ product_id: 100, title: "Mug" }],
       };
-      await deliver("orders/create", order);
-      await deliver("fulfillments/update", { order_id: order.id, shipment_status: "delivered" });
-      for (let i = 0; i < 2; i++)
-        await deliver("orders/fulfilled", { ...order, fulfillment_status: "fulfilled" });
+      const variants = {
+        ...order,
+        id: 603,
+        email: "buyer-603@example.com",
+        line_items: [200, 201].map((variant_id) => ({ product_id: 100, variant_id })),
+      };
+      for (const snapshot of [order, variants]) {
+        await deliver("orders/create", snapshot);
+        await deliver("fulfillments/update", {
+          order_id: snapshot.id,
+          shipment_status: "delivered",
+        });
+        for (let i = 0; i < 2; i++)
+          await deliver("orders/fulfilled", { ...snapshot, fulfillment_status: "fulfilled" });
+      }
       w.clock.advance(7 * DAY);
       await requests.processDueJobs("early");
       expect(capture.sent).toHaveLength(0);
       w.clock.advance(7 * DAY);
       await requests.processDueJobs("fallback");
-      expect(capture.sent.map((m) => m.toEmail)).toEqual(["buyer-602@example.com"]);
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual([
+        "buyer-602@example.com",
+        "buyer-603@example.com",
+      ]);
     },
   );
 

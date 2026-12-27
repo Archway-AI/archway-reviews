@@ -488,16 +488,21 @@ function sameShipmentItems(
   incoming: readonly OrderLineItemMeta[],
 ) {
   if (previous.length !== incoming.length) return false;
-  const lines = new Map(previous.map((item) => [item.lineItemId, item]));
-  return incoming.every((item) => {
-    const prior = lines.get(item.lineItemId);
+  function sameLine(prior: OrderLineItemMeta, item: OrderLineItemMeta) {
     return (
-      prior !== undefined &&
-      lines.delete(item.lineItemId) &&
+      prior.lineItemId === item.lineItemId &&
       prior.quantity === item.quantity &&
       prior.productId === item.productId &&
       prior.variantId === item.variantId
     );
+  }
+  // Legacy variants may share the product ID as a fallback line ID. Only
+  // accept those retries in order. Reordering requires unique line IDs.
+  if (incoming.every((item, index) => sameLine(previous[index]!, item))) return true;
+  const lines = new Map(previous.map((item) => [item.lineItemId, item]));
+  return incoming.every((item) => {
+    const prior = lines.get(item.lineItemId);
+    return prior !== undefined && lines.delete(item.lineItemId) && sameLine(prior, item);
   });
 }
 
