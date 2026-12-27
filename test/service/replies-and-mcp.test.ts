@@ -1118,7 +1118,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
           sender: {
             async send(req) {
               calls++;
-              const id = req.idempotencyKey.slice("reply:".length);
+              const id = req.idempotencyKey.split(":")[1]!;
               await expect(replies.showReply(tenantId, id, moderator)).rejects.toMatchObject({
                 code: "command_conflict",
                 detail: { reason: "reply_email_unconfirmed" },
@@ -1568,7 +1568,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
             // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
             await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
               tenantId,
-              req.idempotencyKey.slice("reply:".length),
+              req.idempotencyKey.split(":")[1],
             ]);
             outboxWhileShown = await outboxCount();
             return {
@@ -1603,7 +1603,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
             // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
             await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
               tenantId,
-              req.idempotencyKey.slice("reply:".length),
+              req.idempotencyKey.split(":")[1],
             ]);
             await importer.query("begin");
             await importer.query("select 1 from review where id = $1 for update", [reviewId]);

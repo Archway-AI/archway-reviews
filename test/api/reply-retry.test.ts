@@ -25,11 +25,16 @@ const accept = async () => Response.json({ id: `mail-${randomUUID()}` });
 const refuse = async () => Response.json({ message: "no" }, { status: 422 });
 
 /** What reached the mail service, and what it answers. */
-const mailService = { emails: [] as string[], answer: accept as () => Promise<Response> };
+const mailService = {
+  emails: [] as string[],
+  keys: [] as (string | null)[],
+  answer: accept as () => Promise<Response>,
+};
 const resend = createResendMailProvider({
   apiKey: randomSecret(),
   fetchImpl: async (_url, init) => {
     mailService.emails.push((JSON.parse(String(init?.body)) as { text: string }).text);
+    mailService.keys.push(new Headers(init?.headers).get("idempotency-key"));
     return mailService.answer();
   },
 });
@@ -91,6 +96,7 @@ describe("a reply that is sent again", () => {
   });
   beforeEach(async () => {
     mailService.emails = [];
+    mailService.keys = [];
     mailService.answer = accept;
     store = await w.tenant();
     reviewId = await publishedReview(store.id);
@@ -318,6 +324,90 @@ describe("a reply that is sent again", () => {
     expect(await listed()).toHaveLength(1);
     expect((await listed())[0]).not.toHaveProperty("emailUnconfirmed");
   });
+
+  it.each([
+    ["same", "accepts"],
+    ["same", "refuses"],
+    ["different", "accepts"],
+    ["different", "refuses"],
+  ] as const)(
+    "isolates a reused reply ID on the %s replica when the provider later %s the erased reply",
+    async (replica, outcome) => {
+      const id = randomUUID();
+      const commandId = randomUUID();
+      mailService.answer = outcome === "refuses" ? refuse : accept;
+      const mail = holdAnswer();
+      const first = post(id, { commandId, shownOnSite: true });
+      await mail.reached;
+      const replacement = { commandId, body: "We credited your order." };
+      const destination = {
+        handler: replica === "same" ? app : otherReplica,
+        reviewId: await publishedReview(store.id),
+      };
+      let second: Promise<Response>;
+      try {
+        await w.core.eraseReview(store.id, reviewId);
+        const jobs = await w.core.outbox(store.id, { open: true });
+        await w.core.markOutboxDone(
+          store.id,
+          jobs.map((job) => job.id),
+        );
+        await w.core.finalizeErasure(store.id, reviewId);
+        mailService.answer = async () => Response.json({ id: "replacement-delivery" });
+        second = post(id, replacement, destination);
+        // Require an independent, completed delivery before letting the stale response arrive.
+        await expect.poll(() => mailService.emails.length, { timeout: 5000 }).toBe(2);
+        await second;
+      } finally {
+        mail.release();
+      }
+      const [original, current] = await Promise.all([first, second]);
+      expect(original.status).toBe(outcome === "refuses" ? 400 : 201);
+      expect(mailService.emails).toEqual([TEXT, replacement.body]);
+      expect(mailService.keys).toEqual([
+        `${store.id}:reply:${id}:${reviewId}`,
+        `${store.id}:reply:${id}:${destination.reviewId}`,
+      ]);
+      expect(current.status).toBe(201);
+      expect(await listed(destination.reviewId)).toMatchObject([
+        { id, body: replacement.body, shownOnSite: false, emailStatus: "accepted" },
+      ]);
+      const result = await w.pool.query(
+        `select record->'result'->>'providerMessageId' as delivery
+         from mail_send_idempotency where tenant_id=$1`,
+        [store.id],
+      );
+      expect(result.rows).toEqual([{ delivery: "replacement-delivery" }]);
+      expect((await post(id, replacement, destination)).status).toBe(201);
+      expect(mailService.emails).toEqual([TEXT, replacement.body]);
+    },
+  );
+
+  it.each(["completed", "dispatching"] as const)(
+    "reads a %s legacy email without starting a fresh delivery",
+    async (state) => {
+      const id = randomUUID();
+      if (state === "dispatching")
+        mailService.answer = async () => new Response(null, { status: 500 });
+      expect((await post(id)).status).toBe(201);
+      const legacy = `${store.id}:reply:${id}`;
+      const moved = await w.pool.query(
+        `update mail_send_idempotency set scoped_key=$3, record=jsonb_set(record,'{state}',to_jsonb($4::text))
+         where tenant_id=$1 and scoped_key=$2`,
+        [store.id, `${legacy}:${reviewId}`, legacy, state],
+      );
+      expect(moved.rowCount).toBe(1);
+      mailService.answer = accept;
+      const retry = await post(id, { shownOnSite: true });
+      expect(retry.status).toBe(201);
+      expect(await answer(retry)).toMatchObject(
+        state === "completed"
+          ? { id, shownOnSite: true }
+          : { id, shownOnSite: false, emailUnconfirmed: true },
+      );
+      expect(mailService.emails).toEqual([TEXT]);
+    },
+  );
 
   it("gives both of two calls the reply when an accepted email cannot be recorded", async () => {
     const id = randomUUID();

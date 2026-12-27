@@ -27,6 +27,7 @@ import {
   MailDeliveryError,
   sendReplyEmail,
 } from "./mail-providers.ts";
+import { replyMailKeys } from "./reply-mail-key.ts";
 
 export interface ReplyRecord {
   readonly id: string;
@@ -188,10 +189,10 @@ async function showOnSite(
   productId: string | null,
   now: Date,
 ): Promise<void> {
-  await db.query("update reply set shown_on_site = true where tenant_id = $1 and id = $2", [
-    tenantId,
-    replyId,
-  ]);
+  await db.query(
+    "update reply set shown_on_site = true where tenant_id = $1 and id = $2 and review_id = $3",
+    [tenantId, replyId, reviewId],
+  );
   await enqueue(db, {
     tenantId,
     reviewId,
@@ -214,12 +215,15 @@ function notDelivered(status: string, suppressReason?: string): ReviewError {
 const replyIdTaken = () => new ReviewError("command_conflict", { reason: "reply_id_taken" });
 
 /** The shared sender's record of a reply's email, if a send ever started. */
-async function readSend(db: Db, tenantId: string, replyId: string) {
-  const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
-    "select record from mail_send_idempotency where tenant_id = $1 and scoped_key = $2",
-    [tenantId, `${tenantId}:reply:${replyId}`],
+async function readSend(db: Db, tenantId: string, reviewId: string, replyId: string) {
+  const { scopedKey, legacyKey } = replyMailKeys(tenantId, reviewId, replyId);
+  const { rows } = await db.query<{ record: SendIdempotencyRecord; legacy: boolean }>(
+    `select record, scoped_key = $3 as legacy from mail_send_idempotency
+     where tenant_id = $1 and scoped_key in ($2, $3)`,
+    [tenantId, scopedKey, legacyKey],
   );
-  return rows[0]?.record;
+  if (rows.length > 1) throw replyIdTaken();
+  return rows[0];
 }
 
 // Only the original command can recover a reply. Imported replies have no such receipt.
@@ -341,7 +345,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           ? await readReply(db, tenantId, reviewId, replyId, commandId ?? replyId)
           : undefined;
         const kept = saved?.reply;
-        const send = replyId && emailing ? await readSend(db, tenantId, replyId) : undefined;
+        const dispatch =
+          replyId && emailing ? await readSend(db, tenantId, reviewId, replyId) : undefined;
+        const send = dispatch?.record;
         if (kept) {
           const sameReply =
             sameId(kept.reviewId, reviewId) &&
@@ -371,7 +377,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           repeated = true;
           // A repeated request never starts an email. The shared sender can join an
           // active dispatch, but a missing send record is not permission to start one.
-          inDoubt = send?.state === "dispatching";
+          // Legacy dispatches cannot be joined under a different provider key.
+          inDoubt = send?.state === "dispatching" && !dispatch?.legacy;
           if (send?.state === "completed") {
             result =
               saved.emailStatus === "queued" ? { ...send.result, status: "queued" } : send.result;
@@ -428,6 +435,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       });
 
       if (!input.emailed || !input.recipientEmail || !sender) return reply;
+      const mail = replyMailKeys(tenantId, reply.reviewId, reply.id);
 
       // The provider is outside the transaction. Never recreate an erased command or
       // turn a failed receipt write into a retry of an accepted send.
@@ -439,10 +447,10 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
                where tenant_id=$1 and review_id=$2 and reply_id=$3 and email_status='unconfirmed'
                  and ($4='refused' or not exists (
                    select 1 from mail_send_idempotency s
-                   where s.tenant_id=$1 and s.scoped_key=s.tenant_id || ':reply:' || reply_command.reply_id
+                   where s.tenant_id=$1 and s.scoped_key=$5
                      and s.record->>'state' <> 'completed'
                  ))`,
-              [tenantId, reviewId, reply.id, status],
+              [tenantId, reviewId, reply.id, status, mail.scopedKey],
             ),
           );
           return saved.rowCount === 1;
@@ -455,9 +463,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const withdraw = (cause: unknown) =>
         withTenantTransaction(pool, tenantId, (db) =>
           db.query<{ shownOnSite: boolean }>(
-            `delete from reply where tenant_id = $1 and id = $2
+            `delete from reply where tenant_id = $1 and id = $2 and review_id = $3
              returning shown_on_site as "shownOnSite"`,
-            [tenantId, reply.id],
+            [tenantId, reply.id, reviewId],
           ),
         )
           // Someone may have used Show on site while the email was on its way. The site refresh
@@ -485,7 +493,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
 
       try {
         result ??= await sendReplyEmail(sender, {
-          idempotencyKey: `reply:${reply.id}`,
+          idempotencyKey: mail.idempotencyKey,
           workspaceId: tenantId,
           tenantKey: tenantId,
           stream: "support",

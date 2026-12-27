@@ -20,6 +20,7 @@ import {
 import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { reconcileExpiredMediaUploadIntentsInTx } from "./media-storage.ts";
+import { replyMailKeys } from "./reply-mail-key.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
@@ -2067,7 +2068,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (replies.rows.length > 0) {
           await db.query(
             "delete from mail_send_idempotency where tenant_id = $1 and scoped_key = any($2::text[])",
-            [tenantId, replies.rows.map((reply) => `${tenantId}:reply:${reply.id}`)],
+            [
+              tenantId,
+              replies.rows.flatMap((reply) => {
+                const { scopedKey, legacyKey } = replyMailKeys(tenantId, reviewId, reply.id);
+                return [scopedKey, legacyKey];
+              }),
+            ],
           );
         }
         await db.query("delete from collection_command where tenant_id=$1 and review_id=$2", [

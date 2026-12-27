@@ -136,7 +136,7 @@ describe("a reply that is emailed while an import holds the review", () => {
     const saved = await w.pool.query(
       `select c.email_status, s.record->>'state' as state
        from reply_command c join mail_send_idempotency s
-         on s.tenant_id=c.tenant_id and s.scoped_key=c.tenant_id || ':reply:' || c.reply_id
+         on s.tenant_id=c.tenant_id and s.scoped_key=c.tenant_id || ':reply:' || c.reply_id || ':' || c.review_id
        where c.tenant_id=$1 and c.command_id=$2`,
       [tenant.id, command.commandId],
     );

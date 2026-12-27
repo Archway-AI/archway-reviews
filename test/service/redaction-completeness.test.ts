@@ -711,6 +711,12 @@ describe("GDPR redaction completeness", () => {
           moderator,
         );
       const erasedReply = await replyTo(erased);
+      const legacyReply = await replyTo(erased);
+      const legacyKey = `${id}:reply:${legacyReply.id}`;
+      await w.pool.query(
+        "update mail_send_idempotency set scoped_key=$3 where tenant_id=$1 and scoped_key=$2",
+        [id, `${legacyKey}:${erased}`, legacyKey],
+      );
       const keptReply = await replyTo(kept);
       const replyKeys = async () => {
         const { rows } = await w.pool.query<{ key: string }>(
@@ -721,14 +727,18 @@ describe("GDPR redaction completeness", () => {
         return rows.map((row) => row.key);
       };
       expect(await replyKeys()).toEqual(
-        [`${id}:reply:${erasedReply.id}`, `${id}:reply:${keptReply.id}`].toSorted(),
+        [
+          `${id}:reply:${erasedReply.id}:${erased}`,
+          legacyKey,
+          `${id}:reply:${keptReply.id}:${kept}`,
+        ].toSorted(),
       );
 
       await w.core.eraseReview(id, erased);
       await settleOutbox(w.core, id);
       await w.core.finalizeErasure(id, erased);
 
-      expect(await replyKeys()).toEqual([`${id}:reply:${keptReply.id}`]);
+      expect(await replyKeys()).toEqual([`${id}:reply:${keptReply.id}:${kept}`]);
     });
   });
 

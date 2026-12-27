@@ -55,14 +55,17 @@ async function lockUnredactedTenant(db: Db, tenantId: string): Promise<boolean> 
 async function lockReplyForSend(db: Db, tenantId: string, scopedKey: string): Promise<boolean> {
   const key = scopedKey.slice(scopedKey.indexOf(":") + 1);
   if (!key.startsWith("reply:")) return true;
-  const replyId = key.slice("reply:".length);
-  if (!isUuid(replyId)) return false;
+  const parts = key.split(":");
+  const [, replyId, reviewId] = parts;
+  if (parts.length !== 3 || !replyId || !reviewId || !isUuid(replyId) || !isUuid(reviewId)) {
+    return false;
+  }
   const result = await db.query(
     `select 1 from review
-     where tenant_id=$1 and state <> 'erased'
+     where tenant_id=$1 and id=$3 and state <> 'erased'
        and id=(select review_id from reply where tenant_id=$1 and id=$2 and emailed)
      for share`,
-    [tenantId, replyId],
+    [tenantId, replyId, reviewId],
   );
   return result.rowCount === 1;
 }
