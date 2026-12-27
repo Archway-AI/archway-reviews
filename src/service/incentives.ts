@@ -682,10 +682,42 @@ export function createIncentiveService(deps: {
 
         // A reservation can wait behind other work. Recheck billing before the provider call.
         await requireAwardAccess(tenantId);
-        const dispatch = await withTenantTransaction(pool, tenantId, (db) =>
-          store.pendingCouponForDispatch(db, tenantId, reviewId, prep.reservation.couponCode),
-        );
-        if (!dispatch) {
+        const claim = await withTenantTransaction(pool, tenantId, async (db) => {
+          const creation = await store.beginCouponCreation(
+            db,
+            tenantId,
+            reviewId,
+            prep.reservation.couponCode,
+            provider.name,
+          );
+          if (!creation) return null;
+          // Take the eligibility snapshot after any wait for the reservation lock.
+          const dispatch = await store.pendingCouponForDispatch(
+            db,
+            tenantId,
+            reviewId,
+            prep.reservation.couponCode,
+          );
+          let reason:
+            "tenant_inactive" | "order_inactive" | "program_disabled" | "offer_changed" | undefined;
+          if (dispatch) {
+            if (!dispatch.active) reason = "tenant_inactive";
+            else if (!dispatch.orderActive) reason = "order_inactive";
+            else if (!dispatch.enabled) reason = "program_disabled";
+            else if (
+              invitationOffer(dispatch).ref !== prep.reservation.programRef ||
+              (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
+            )
+              reason = "offer_changed";
+          }
+          if (!dispatch || reason) {
+            await store.settleCouponCreation(db, tenantId, reviewId, creation.id);
+            return reason ? { reason } : null;
+          }
+          requireUnexpiredCoupon(prep.reservation.expiresAt, clock);
+          return creation;
+        });
+        if (!claim) {
           // Another worker may have completed this reservation while billing resolved.
           const existing = await withTenantTransaction(pool, tenantId, async (db) => {
             await assertTenantActive(db, tenantId);
@@ -698,15 +730,14 @@ export function createIncentiveService(deps: {
           if (!existing || existing.state === "erased") return { issued: false, reason: "erased" };
           throw new ReviewError("command_conflict", { reason: "reservation_changed" });
         }
-        if (!dispatch.active) return { issued: false, reason: "tenant_inactive" };
-        if (!dispatch.orderActive) return { issued: false, reason: "order_inactive" };
-        if (!dispatch.enabled) return { issued: false, reason: "program_disabled" };
-        if (
-          invitationOffer(dispatch).ref !== prep.reservation.programRef ||
-          (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
-        )
-          return { issued: false, reason: "offer_changed" };
-        requireUnexpiredCoupon(prep.reservation.expiresAt, clock);
+        if ("reason" in claim) return { issued: false, reason: claim.reason };
+        // A slow commit can cross the cutoff. No provider call has started.
+        if (prep.reservation.expiresAt <= clock.now()) {
+          await withTenantTransaction(pool, tenantId, (db) =>
+            store.settleCouponCreation(db, tenantId, reviewId, claim.id),
+          );
+          throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+        }
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
         const { externalDiscountId } = await provider.createSingleUseCoupon({
           tenantId,
@@ -734,6 +765,7 @@ export function createIncentiveService(deps: {
             | {
                 readonly outcome: "erased" | "tenant_inactive";
                 readonly erased: store.RevocationReceipt | null;
+                readonly retryScheduled: boolean;
               }
             | { readonly outcome: "coupon_expired" }
           >(pool, tenantId, async (db) => {
@@ -741,7 +773,12 @@ export function createIncentiveService(deps: {
             // coupon: the remote one is withdrawn as for an erased review.
             const lifecycle = await lockTenantLifecycle(db, tenantId);
             const review = await store.lockReview(db, tenantId, reviewId);
-            const current = await store.getIssuance(db, tenantId, reviewId, "for_update");
+            const { current, retryScheduled } = await store.settleCouponCreation(
+              db,
+              tenantId,
+              reviewId,
+              claim.id,
+            );
             if (
               lifecycle !== "active" ||
               !review ||
@@ -755,7 +792,12 @@ export function createIncentiveService(deps: {
               const erased = issuance
                 ? await store.recordCouponReceipt(db, issuance, externalDiscountId)
                 : null;
-              return { outcome: lifecycle === "active" ? "erased" : "tenant_inactive", erased };
+              return {
+                outcome: lifecycle === "active" ? "erased" : "tenant_inactive",
+                erased,
+                retryScheduled:
+                  retryScheduled && current?.externalDiscountId === erased?.externalDiscountId,
+              };
             }
             if (current?.state === "issued") {
               const issuance = await store.recordCouponReceipt(db, current, externalDiscountId);
@@ -788,8 +830,8 @@ export function createIncentiveService(deps: {
         if (finalized.outcome === "coupon_expired")
           throw new ReviewError("command_conflict", { reason: "coupon_expired" });
         if ("erased" in finalized) {
-          if (finalized.erased) await revokePending(finalized.erased).catch(() => {});
-          else await tryRevokeRemote(tenantId, externalDiscountId);
+          if (!finalized.erased) await tryRevokeRemote(tenantId, externalDiscountId);
+          else if (!finalized.retryScheduled) await revokePending(finalized.erased).catch(() => {});
           return { issued: false, reason: finalized.outcome };
         }
         if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);

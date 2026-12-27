@@ -668,6 +668,52 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     expect(await t.issuance()).toMatchObject({ state: "issued", emailedAt: null });
   });
 
+  it.each(["expiry", "uninstall"])(
+    "skips remote creation after %s while waiting for dispatch",
+    async (reason) => {
+      const memory = createMemoryCouponProvider();
+      const t = await shop(memory);
+      const holder = await w.pool.connect();
+      let unlock: Promise<void> | undefined;
+      let checks = 0;
+      try {
+        const service = createIncentiveService({
+          pool: w.pool,
+          clock: w.clock,
+          couponProvider: memory,
+          async getEntitlements() {
+            if (++checks === 2) {
+              await holder.query("begin");
+              await holder.query(
+                "select 1 from incentive_issuance where tenant_id=$1 and review_id=$2 for update",
+                [t.id, t.reviewId],
+              );
+              unlock = (async () => {
+                try {
+                  await waitForLockWaiter(w.pool);
+                  if (reason === "expiry") w.clock.advance(PROGRAM.expiresInDays * DAY);
+                  else await w.pool.query(UNINSTALL, [t.id]);
+                } finally {
+                  await holder.query("rollback");
+                }
+              })();
+            }
+            return resolveEntitlements({ planTier: "growth", status: "active" });
+          },
+        });
+        const result = service.issueForReview(t.id, t.reviewId);
+        if (reason === "expiry")
+          await expect(result).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
+        else expect(await result).toEqual({ issued: false, reason: "tenant_inactive" });
+        expect(memory.issued).toEqual([]);
+        expect(await unresolved(t)).toBe(0);
+      } finally {
+        await unlock;
+        holder.release();
+      }
+    },
+  );
+
   it("checks the deadline after waiting on the reserved issuance row", async () => {
     const memory = createMemoryCouponProvider();
     const holder = await w.pool.connect();
@@ -887,6 +933,164 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     },
   );
 
+  const redact = (t: Awaited<ReturnType<typeof shop>>, ended: boolean) =>
+    w.core.processTenantRedaction(t.id, {
+      deleteHostGrant: async () => ended,
+      drainCacheInvalidations: async () => {
+        const open = await w.core.outbox(t.id, { open: true });
+        await w.core.markOutboxDone(
+          t.id,
+          open.map((job) => job.id),
+        );
+      },
+    });
+
+  async function unresolved(t: Awaited<ReturnType<typeof shop>>) {
+    const { rows } = await w.pool.query(
+      "select unresolved_creates::int as n from incentive_issuance where tenant_id=$1 and review_id=$2",
+      [t.id, t.reviewId],
+    );
+    return rows[0]?.n;
+  }
+
+  it("retains an unknown create after a timeout and a successful replay until the grant ends", async () => {
+    const memory = createMemoryCouponProvider();
+    const t = await shop(memory);
+    const codes: string[] = [];
+    const service = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: {
+        ...memory,
+        async createSingleUseCoupon(input) {
+          codes.push(input.code);
+          if (codes.length === 1) throw new Error("provider timeout");
+          return memory.createSingleUseCoupon(input);
+        },
+      },
+    });
+    await expect(service.issueForReview(t.id, t.reviewId)).rejects.toThrow("provider timeout");
+    expect(await unresolved(t)).toBe(1);
+    expect(await service.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
+    expect(await service.issueForReview(t.id, t.reviewId)).toMatchObject({ alreadyIssued: true });
+    expect(codes).toEqual([codes[0], codes[0]]);
+    expect(await unresolved(t)).toBe(1);
+    await service.eraseForReview(t.id, t.reviewId);
+    expect(memory.revoked).toHaveLength(1);
+    await w.pool.query(SHOP_REDACT, [t.id]);
+    expect(await redact(t, false)).toMatchObject({ remainingHostGrants: 1 });
+    expect(await t.issuance()).toMatchObject({
+      state: "erased",
+      couponCode: null,
+      emailedAt: null,
+    });
+    expect(await service.retryPendingRevocations(t.id)).toBe(0);
+    await redact(t, true);
+    expect(await t.issuance()).toBeUndefined();
+  });
+
+  it("scrubs the reservation during bounded redaction and cannot recreate it after grant end", async () => {
+    const t = await shop();
+    const attempts: string[] = [];
+    const worker = startWorker(t, attempts);
+    await worker.started;
+    await w.pool.query(SHOP_REDACT, [t.id]);
+    await w.core.processTenantRedaction(t.id, {
+      maxBatches: 0,
+      deleteHostGrant: async () => false,
+    });
+    const pending = await t.issuance();
+    expect(await redact(t, true)).toMatchObject({ completed: true });
+    expect(await t.issuance()).toBeUndefined();
+    worker.finish("id-late");
+    expect(await worker.result).toEqual({ issued: false, reason: "tenant_inactive" });
+    expect(await t.issuance()).toBeUndefined();
+    expect(pending).toMatchObject({ state: "erased", couponCode: null, emailedAt: null });
+    expect(await t.incentives.retryPendingRevocations(t.id)).toBe(0);
+  });
+
+  it.each([false, true])(
+    "retains a scrubbed claim during shop redaction until its create settles (prior receipt revoked=%s)",
+    async (prior) => {
+      const memory = createMemoryCouponProvider();
+      const t = await shop(memory, false, {
+        host: prior ? "commerce" : "shopify",
+        rating: prior ? 1 : 5,
+      });
+      const attempts: string[] = [];
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const first = startWorker(t, attempts, pool);
+        await first.started;
+        const late = prior ? startWorker(t, attempts, pool) : first;
+        await late.started;
+        expect(await unresolved(t)).toBe(prior ? 2 : 1);
+        if (prior) {
+          first.finish("id-a");
+          await first.result;
+          await t.incentives.eraseForReview(t.id, t.reviewId);
+          expect(memory.revoked).toEqual([{ tenantId: t.id, externalDiscountId: "id-a" }]);
+        }
+        await w.pool.query(SHOP_REDACT, [t.id]);
+        expect(await redact(t, false)).toMatchObject({ remainingHostGrants: 1 });
+        const scrubbed = await t.issuance();
+        expect(await unresolved(t)).toBe(1);
+        const id = prior ? "id-b" : "id-a";
+        late.finish(id);
+        expect(await late.result).toEqual({ issued: false, reason: "tenant_inactive" });
+        expect(attempts).toEqual([id]);
+        expect(await unresolved(t)).toBe(0);
+        await expect(
+          w.pool.query(
+            "update incentive_issuance set unresolved_creates=-1 where tenant_id=$1 and review_id=$2",
+            [t.id, t.reviewId],
+          ),
+        ).rejects.toMatchObject({ code: "23514" });
+        const restored = createIncentiveService({ pool, clock: w.clock, couponProvider: memory });
+        expect(await restored.retryPendingRevocations(t.id)).toBe(1);
+        expect(scrubbed).toMatchObject({ state: "erased", couponCode: null, emailedAt: null });
+        expect(memory.revoked.at(-1)).toEqual({ tenantId: t.id, externalDiscountId: id });
+        expect(await restored.retryPendingRevocations(t.id)).toBe(0);
+        expect(await redact(t, true)).toMatchObject({ completed: true });
+        expect(await t.issuance()).toBeUndefined();
+      } finally {
+        await pool.end();
+      }
+    },
+  );
+
+  it.each([null, "id-a"])(
+    "keeps a deferred primary revocation on its retry schedule after receipt %s",
+    async (receipt) => {
+      const memory = createMemoryCouponProvider();
+      const t = await shop(memory);
+      const attempts: string[] = [];
+      const first = startWorker(t, attempts);
+      await first.started;
+      const late = startWorker(t, attempts);
+      await late.started;
+      const fresh = startWorker(t, attempts);
+      await fresh.started;
+      first.finish("id-a");
+      await first.result;
+      await first.service.eraseForReview(t.id, t.reviewId);
+      expect(await first.service.retryPendingRevocations(t.id)).toBe(0);
+      expect(attempts).toEqual(["id-a", "id-a"]);
+      late.finish(receipt);
+      expect(await late.result).toEqual({ issued: false, reason: "erased" });
+      await first.service.eraseForReview(t.id, t.reviewId);
+      fresh.finish("id-b");
+      expect(await fresh.result).toEqual({ issued: false, reason: "erased" });
+      expect(attempts).toEqual(["id-a", "id-a", "id-b"]);
+      w.clock.advance(59_999);
+      expect(await t.incentives.retryPendingRevocations(t.id)).toBe(1);
+      expect(memory.revoked).toEqual([{ tenantId: t.id, externalDiscountId: "id-b" }]);
+      w.clock.advance(1);
+      expect(await t.incentives.retryPendingRevocations(t.id)).toBe(1);
+      expect(memory.revoked.at(-1)).toEqual({ tenantId: t.id, externalDiscountId: "id-a" });
+    },
+  );
+
   it("keeps an extra revocation through redaction until the grant ends, scoped to its tenant", async () => {
     const t = await shop();
     const other = await w.tenant();
@@ -927,20 +1131,9 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       await t.incentives.eraseForReview(t.id, t.reviewId);
       expect(await t.issuance()).toMatchObject({ state: "erased", couponCode: null });
       await w.pool.query(SHOP_REDACT, [t.id]);
-      const redact = (ended: boolean) =>
-        w.core.processTenantRedaction(t.id, {
-          deleteHostGrant: async () => ended,
-          drainCacheInvalidations: async () => {
-            const open = await w.core.outbox(t.id, { open: true });
-            await w.core.markOutboxDone(
-              t.id,
-              open.map((job) => job.id),
-            );
-          },
-        });
-      expect(await redact(false)).toMatchObject({ remainingHostGrants: 1 });
+      expect(await redact(t, false)).toMatchObject({ remainingHostGrants: 1 });
       expect(await receipts(t.id)).toEqual(pending);
-      expect(await redact(true)).toMatchObject({ completed: true });
+      expect(await redact(t, true)).toMatchObject({ completed: true });
       expect(await t.issuance()).toBeUndefined();
       expect(await receipts(t.id)).toEqual([]);
     } finally {

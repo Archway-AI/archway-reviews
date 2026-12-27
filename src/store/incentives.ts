@@ -179,14 +179,47 @@ export async function getIssuance(
   db: Db,
   tenantId: string,
   reviewId: string,
-  lock?: "for_update",
 ): Promise<IncentiveIssuance | null> {
   const { rows } = await db.query<IncentiveIssuance>(
-    `select ${ISSUANCE_COLUMNS} from incentive_issuance where tenant_id = $1 and review_id = $2
-       ${lock === "for_update" ? "for update" : ""}`,
+    `select ${ISSUANCE_COLUMNS} from incentive_issuance where tenant_id = $1 and review_id = $2`,
     [tenantId, reviewId],
   );
   return rows[0] ?? null;
+}
+
+export async function beginCouponCreation(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  couponCode: string,
+  provider: string,
+) {
+  const { rows } = await db.query<{ id: string }>(
+    `update incentive_issuance set unresolved_creates = unresolved_creates + 1
+       where tenant_id=$1 and review_id=$2 and coupon_code=$3 and provider=$4
+         and state='pending' and external_discount_id is null
+       returning id`,
+    [tenantId, reviewId, couponCode, provider],
+  );
+  return rows[0] ?? null;
+}
+
+/** Lock the same reservation and settle one response. The receipt is saved in this transaction. */
+export async function settleCouponCreation(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  issuanceId: string,
+) {
+  const { rows } = await db.query<IncentiveIssuance & { retryScheduled: boolean }>(
+    `update incentive_issuance set unresolved_creates = unresolved_creates - 1
+       where tenant_id=$1 and review_id=$2 and id=$3 and unresolved_creates > 0
+       returning ${ISSUANCE_COLUMNS}, revocation_next_attempt_at is not null as "retryScheduled"`,
+    [tenantId, reviewId, issuanceId],
+  );
+  if (!rows[0]) return { current: null, retryScheduled: false };
+  const { retryScheduled, ...current } = rows[0];
+  return { current, retryScheduled };
 }
 
 export type RevocationReceipt = Pick<
@@ -361,10 +394,11 @@ export async function eraseIssuance(
   const { rows } = await db.query<IncentiveIssuance>(
     `update incentive_issuance
      set state = 'erased',
-         coupon_code = null,
+         coupon_code = null, emailed_at = null,
          erased_at = coalesce(erased_at, $3),
          revocation_pending = (external_discount_id is not null and revoked_at is null)
-     where tenant_id = $1 and review_id = $2 and (state <> 'erased' or revocation_pending = true)
+     where tenant_id = $1 and review_id = $2
+       and (state <> 'erased' or (revocation_pending and revocation_next_attempt_at is null))
      returning ${ISSUANCE_COLUMNS}`,
     [tenantId, reviewId, now],
   );

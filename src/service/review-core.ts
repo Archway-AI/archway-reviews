@@ -2082,7 +2082,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query(
           `update incentive_issuance
            set state = 'erased',
-               coupon_code = null,
+               coupon_code = null, emailed_at = null,
                erased_at = $3,
                revocation_pending = (external_discount_id is not null and revoked_at is null)
            where tenant_id = $1 and review_id = $2 and state <> 'erased'`,
@@ -2325,9 +2325,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
         await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
         await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
+        // A bounded redaction pass can reach this sweep before every review has
+        // been erased. Scrub retained reservations before awaiting late receipts.
+        if (!hostGrantEnded) {
+          await db.query(
+            `update incentive_issuance
+                set state = 'erased', coupon_code = null, emailed_at = null,
+                    erased_at = coalesce(erased_at, $2),
+                    revocation_pending = (external_discount_id is not null and revoked_at is null)
+              where tenant_id = $1 and state <> 'erased'`,
+            [tenantId, clock.now()],
+          );
+        }
         await db.query(
           `delete from incentive_issuance i where i.tenant_id = $1 and
-            ($2 or (not i.revocation_pending and not exists (
+            ($2 or (i.unresolved_creates = 0 and not i.revocation_pending and not exists (
               select 1 from incentive_additional_receipt a
               where a.tenant_id = i.tenant_id and a.review_id = i.review_id and a.revocation_pending
             )))`,

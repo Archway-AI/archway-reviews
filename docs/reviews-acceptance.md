@@ -69,6 +69,14 @@ A later real ID fills an empty slot, even after issuance. For a second distinct 
 
 Before a code rollback, pause the same workers and drain in-flight requests. Reconcile all additional receipts and unconfirmed IDs with the issuing provider, including exhausted retries. Keep the new table and grants intact. If any live or unresolved ID still depends on it, keep the receipt-aware workers and fix forward.
 
+#### Protect unresolved coupon creates during redaction
+
+Before applying `0063_incentive_unresolved_creates.sql`, pause the same workers and reconcile outstanding provider calls. Run all migrations in order on a disposable PostgreSQL 18 database as the migration owner. The additive counter defaults to zero for existing rows. Measure the table lock wait on staging. The nonnegative check covers new writes immediately. Validate it separately with `alter table public.incentive_issuance validate constraint incentive_issuance_unresolved_creates_nonnegative` when the table scan is acceptable.
+
+Each provider call records one unresolved create before dispatch. A completed response decrements it in the transaction that records the ID. A crash or ambiguous provider failure leaves an unknown outcome. Retrying the same reserved code cannot clear another call's count. Scrubbed reservations with unresolved creates survive shop redaction while grant removal is pending. A confirmed end of the host grant removes them and all associated IDs. A late null or duplicate ID cannot bypass a scheduled retry.
+
+Check `test/service/incentives-inactive-tenant.test.ts` for concurrent creates, partial redaction, timeouts, grant end, expiry under lock and retry deadlines. Before rollback, stop workers and reconcile all nonzero counts and unconfirmed revocations. Older workers cannot protect pending creates. Keep the schema intact and fix forward while any outcome is unknown.
+
 ## Compare concurrent inbox reads
 
 Use a second clean checkout of this repository with frozen dependencies at `496619706fb5d25715ef9aeb67c7b63c8648a321`. Both revisions perform three page statements. The [published filter](../src/store/decided-reviews.ts) now matches tenant revisions by rating and checks the published revision pointer before searching for active decisions. The cached published rating can drift. Pending edits remain excluded. Text search and other states retain the existing path.
