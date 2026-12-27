@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   MailProviderDispatch,
   SendEmailResult,
@@ -12,6 +13,7 @@ import {
 import { invitationOffer, type InvitationOffer } from "../domain/incentives.ts";
 import { getProgram } from "../store/incentives.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
+import { requestItems } from "../domain/request-preview.ts";
 import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
@@ -43,7 +45,7 @@ export function invitationDispatch(
   pool: pg.Pool,
   order: ReviewRequestOrderRow,
   invitation: {
-    requiresConsent: boolean;
+    policy: RequestPolicyConfig;
     offer: InvitationOffer | null;
     billing: InvitationBilling;
     senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
@@ -76,31 +78,35 @@ export function invitationDispatch(
           }
           // A consent change updates this order before the receiver acknowledges it.
           // Read suppressions in a fresh statement after waiting for any earlier writer.
-          // The merchant can edit the policy and the host can replace order lines while the
-          // sender claims the message. Compare only the lines in this invitation (at most seven).
-          const { rows } = await db.query<{ consent: boolean; current: boolean }>(
+          // Reload lines only if a writer changed this row since rendering. A containment
+          // check misses reordered products and a new line displacing one at the cap.
+          const { rows } = await db.query<{
+            consent: boolean;
+            current: boolean;
+            changedItems: OrderLineItemMeta[] | null;
+          }>(
             `select has_marketing_consent as consent,
+                    case when xmin::text = $5 then null else items end as "changedItems",
                     cancelled_at is null and not is_test_order
-                    and items @> $5::jsonb
                     and (select version from request_policy where tenant_id=$1
                          order by version desc limit 1) is not distinct from $6::int as current
              from review_request_order
              where tenant_id=$1 and order_id=$2 and revoked_at is null
                and customer_id is not distinct from $3 and email_hmac=$4
              for update`,
-            [
-              tenantId,
-              orderId,
-              customerId,
-              emailHmac,
-              JSON.stringify(invitation.items),
-              invitation.policyVersion,
-            ],
+            [tenantId, orderId, customerId, emailHmac, order.rowVersion, invitation.policyVersion],
           );
           if (!rows[0]) return { reason: "unsubscribe" } as const;
-          if (invitation.requiresConsent && !rows[0].consent)
+          if (invitation.policy.consentMode === "subscribed_only" && !rows[0].consent)
             return { reason: "missing_consent" } as const;
           if (!rows[0].current) return { reason: "paused" } as const;
+          const { changedItems } = rows[0];
+          if (
+            changedItems &&
+            !isDeepStrictEqual(requestItems(invitation.policy, changedItems), invitation.items)
+          ) {
+            return { reason: "paused" } as const;
+          }
           await lockInvitationAddress(db, tenantId, senderHash);
           // Both invitation channels lock the order and recipient before the plan.
           const plan = await readPlan(db);

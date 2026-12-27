@@ -905,7 +905,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             pool,
             order,
             {
-              requiresConsent: policy.consentMode === "subscribed_only",
+              policy,
               offer,
               billing,
               policyVersion,

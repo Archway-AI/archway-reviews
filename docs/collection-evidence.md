@@ -16,6 +16,12 @@ After waiting for locks and checking suppressions, email dispatch checks for a s
 
 The dispatch check covers changes visible to its database statement. It cannot recall an accepted send or eliminate the interval between a database check and an external provider call. A paused invitation needs review before any attempt to deliver it again. Existing suppression, idempotency and publication controls remain in place.
 
+### Keep the rendered product selection current
+
+The final locked read compares the PostgreSQL row version with the version used to render the invitation. An unchanged order needs no second transfer of its lines. If a writer updated the order, the service repeats the same exclusions, first-line selection per product and invitation limit. Any difference in the selected lines, including their sequence, pauses this attempt before provider invocation. Replaying the same order or changing the title of a product beyond the cap still permits delivery.
+
+Run `pnpm test --maxWorkers=1 test/service/r4-c-request-fencing.test.ts -t 'ordered selection'` for five mid-claim updates on each synthetic host. Run `REVIEWS_REQUEST_BENCH=counts pnpm test --silent=false test/service/request-delivery-scale.test.ts` to compare database calls for 1, 7 and 500 lines. The version comparison is local to rendering and dispatch. It supplies no durable host revision or proof of shipment.
+
 ### Retry one-click email opt-outs
 
 The first one-click POST stores the tenant-scoped email suppression. A valid retry acknowledges the opt-out without rewriting its time or replacing an earlier import or complaint. A later hard bounce still escalates the suppression. Sender feedback can update the effective reason, so the table is not an event history. Email opt-outs do not grant or withdraw SMS consent.

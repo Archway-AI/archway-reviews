@@ -16,6 +16,7 @@ export interface OrderLineItemMeta {
 }
 
 export interface ReviewRequestOrderRow {
+  readonly rowVersion: string;
   readonly tenantId: string;
   readonly orderId: string;
   readonly customerId: string | null;
@@ -362,6 +363,7 @@ export async function readRequestOrder(
   const lockClause = lock === "update" ? " for update" : lock === "share" ? " for share" : "";
   const { rows } = await db.query<ReviewRequestOrderRow>(
     `select
+       xmin::text as "rowVersion",
        tenant_id as "tenantId",
        order_id as "orderId",
        customer_id as "customerId",
