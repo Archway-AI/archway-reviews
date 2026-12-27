@@ -827,6 +827,21 @@ export const localChecks: LocalCheck[] = [
     files: ["scripts/verify-request-form.mjs", "test/api/w2a-hosted-form-i18n.test.ts"],
   },
   {
+    id: "C06",
+    tasks: ["Test translation fallback"],
+    scope:
+      "Studio sample and local admin requests on both hosts. Store default, English fallback, explicit preview language, RTL reminders, custom text and token-free localized example links. No mailbox rendering, provider delivery or automatic translation of custom text.",
+    files: [
+      "test/api/request-preview-language.test.ts",
+      "test/api/email-templates.test.ts",
+      "test/api/hosted-review-form.test.ts",
+      "test/domain/w2a-email-locale.test.ts",
+      "apps/admin/test/sample-request-language.test.ts",
+      "apps/admin/test/w0b-email-template.test.tsx",
+      "scripts/check-email-preview.mjs",
+    ],
+  },
+  {
     id: "C07",
     tasks: ["Opt out of SMS"],
     scope: "Synthetic inbound Twilio STOP and suppression during the final dispatch decision.",
