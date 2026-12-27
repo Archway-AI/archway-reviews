@@ -8,6 +8,7 @@ import {
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
 import { TeamReplies } from "./ReplyTemplates.tsx";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
+import type { ReplySource } from "../../../../../../src/domain/reply-source.ts";
 import {
   type AdminAffiliation,
   type AdminAuditEntry,
@@ -392,19 +393,21 @@ function ReplyEditor(props: {
   );
 }
 
+type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
+
 export function ReplyComposer(props: {
   readonly item: DecidedItem;
   readonly autoFocus?: boolean;
   readonly sourceUnavailable?: boolean;
 }) {
-  const { client } = useStudio();
+  const { client, invalidate } = useStudio();
   const [body, setBody] = useState("");
   const [privateDraft, setPrivateDraft] = useState(false);
   const [shownOnSite, setShownOnSite] = useState(true);
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
-  const [aiReview, setAiReview] = useState<"manual" | "unchecked" | "checked">("manual");
+  const [aiReview, setAiReview] = useState<AiReview>("manual");
   const [hasPosted, setHasPosted] = useState(false);
   const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
   const clearNotice = useCallback((replyId: string) => {
@@ -425,7 +428,7 @@ export function ReplyComposer(props: {
 
   useEffect(() => {
     draftSeqRef.current++;
-    setAiReview((current) => (current === "checked" ? "unchecked" : current));
+    setAiReview((current) => (current === "manual" ? current : "stale"));
   }, [
     props.item.id,
     props.item.decision.id,
@@ -433,11 +436,24 @@ export function ReplyComposer(props: {
     props.item.title,
     props.item.body,
     props.item.state,
-    sourceUnavailable,
   ]);
 
+  useEffect(() => {
+    draftSeqRef.current++;
+    setAiReview((current) =>
+      typeof current === "object" && current.checked ? { ...current, checked: false } : current,
+    );
+  }, [sourceUnavailable]);
+
   const lint = lintMerchantReply(body);
-  const reviewed = aiReview === "manual" || (aiReview === "checked" && !sourceUnavailable);
+  const stale =
+    aiReview === "stale" ||
+    (typeof aiReview === "object" &&
+      (aiReview.source.revision !== props.item.revisionN ||
+        aiReview.source.decisionId !== props.item.decision.id));
+  const reviewed =
+    aiReview === "manual" ||
+    (typeof aiReview === "object" && aiReview.checked && !sourceUnavailable && !stale);
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
   const canSend =
     (!privateDraft || (!shownOnSite && emailed)) &&
@@ -456,20 +472,39 @@ export function ReplyComposer(props: {
     setAiReview("manual");
   }
 
+  function handleSourceError(error: unknown, firstSend = false): never {
+    if (
+      error instanceof ReviewsAdminApiError &&
+      error.status === 409 &&
+      error.code === "stale_revision"
+    ) {
+      if (firstSend) commandId.current = null;
+      setAiReview((current) => (current === "manual" ? current : "stale"));
+      invalidate();
+    }
+    throw error;
+  }
+
   const send = useAction(
     () => {
+      if (!canSend) throw new Error("The reply is not ready to send.");
       submittedRef.current = body;
       // An email-only attempt stays private even when its response is lost.
       if (emailed && !shownOnSite) setPrivateDraft(true);
+      const firstSend = commandId.current === null;
       commandId.current ??= crypto.randomUUID();
-      return client.postReply(props.item.id, {
+      const result = client.postReply(props.item.id, {
         commandId: commandId.current,
+        ...(typeof aiReview === "object" ? { expectedSource: aiReview.source } : {}),
         body: body.trim(),
         shownOnSite,
         emailed,
         ...(emailed ? { recipientEmail: recipientEmail.trim() } : {}),
         ...(override && !lint.clean ? { leadOverride: true } : {}),
       });
+      return aiReview === "manual"
+        ? result
+        : result.catch((error) => handleSourceError(error, firstSend));
     },
     {
       success: (reply) =>
@@ -487,9 +522,13 @@ export function ReplyComposer(props: {
     async () => {
       const requestId = ++draftSeqRef.current;
       const bodyAtStart = bodyRef.current;
-      const { draftBody } = await client.draftAiReply(props.item.id);
+      const source = { revision: props.item.revisionN, decisionId: props.item.decision.id };
+      const { draftBody } = await client
+        .draftAiReply(props.item.id, source)
+        .catch(handleSourceError);
       return {
         draftBody,
+        source,
         fresh: () => requestId === draftSeqRef.current && bodyRef.current === bodyAtStart,
       };
     },
@@ -499,10 +538,10 @@ export function ReplyComposer(props: {
         fresh()
           ? "AI draft added. Review it before sending."
           : "AI draft discarded because the review or reply changed.",
-      onSuccess: ({ draftBody, fresh }) => {
+      onSuccess: ({ draftBody, source, fresh }) => {
         if (!fresh()) return;
         setBody(draftBody);
-        setAiReview("unchecked");
+        setAiReview({ source, checked: false });
         setOverride(false);
       },
     },
@@ -563,8 +602,8 @@ export function ReplyComposer(props: {
                 commandId.current = null;
                 setPrivateDraft(false);
                 setRecipientEmail("");
-              } else if (aiReview === "checked") {
-                setAiReview("unchecked");
+              } else if (typeof aiReview === "object" && aiReview.checked) {
+                setAiReview({ ...aiReview, checked: false });
               }
               setOverride(false);
             }}
@@ -589,7 +628,15 @@ export function ReplyComposer(props: {
             Check refunds, replacements and delivery promises against your records. Remove anything
             you can’t confirm.
           </p>
-          {!sourceUnavailable && (
+          {stale && (
+            <p role="alert">
+              The review changed.{" "}
+              {privateDraft
+                ? "Discard this draft to start over."
+                : "Generate a new draft or discard this one."}
+            </p>
+          )}
+          {!sourceUnavailable && !stale && (
             <details>
               <summary className="cursor-pointer font-medium">Compare with the review</summary>
               {props.item.title && (
@@ -604,9 +651,15 @@ export function ReplyComposer(props: {
           )}
           <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
             <Checkbox
-              checked={aiReview === "checked"}
-              disabled={sourceUnavailable || send.pending || draft.pending || !body.trim()}
-              onCheckedChange={(value) => setAiReview(value === true ? "checked" : "unchecked")}
+              checked={
+                typeof aiReview === "object" && aiReview.checked && !stale && !sourceUnavailable
+              }
+              disabled={stale || sourceUnavailable || send.pending || draft.pending || !body.trim()}
+              onCheckedChange={(value) =>
+                setAiReview((current) =>
+                  typeof current === "object" ? { ...current, checked: value === true } : current,
+                )
+              }
             />
             <span>I checked this reply against the review and our records.</span>
           </label>

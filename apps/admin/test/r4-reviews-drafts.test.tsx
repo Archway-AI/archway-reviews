@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ReviewsAdminClient } from "../src/client.ts";
+import { ReviewsAdminApiError, type ReviewsAdminClient } from "../src/client.ts";
 import type { TenantBinding } from "../src/studio/runtime.tsx";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { ReplyComposer } from "../src/studio/views/reviews/DrawerSections.tsx";
@@ -135,7 +135,10 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
     });
     click(byText(container, "button", "Draft with AI"));
     await settle();
-    expect(draftAiReply).toHaveBeenCalledOnce();
+    expect(draftAiReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      revision: item.revisionN,
+      decisionId: item.decision.id,
+    });
     expect(textareaByLabel(container, "Your reply").value).not.toBe("");
   });
 });
@@ -148,8 +151,11 @@ async function draftReply(draftBody: string) {
     shownOnSite: true,
     emailed: false,
   });
-  const draftAiReply = async () => ({ ...(await sample.draftAiReply(item.id)), draftBody });
-  const { container, rerender } = show(<ReplyComposer item={item} />, {
+  const draftAiReply = vi.fn<ReviewsAdminClient["draftAiReply"]>().mockResolvedValue({
+    ...(await sample.draftAiReply(item.id)),
+    draftBody,
+  });
+  const { container, rerender, runtime } = show(<ReplyComposer item={item} />, {
     client: { ...sample, draftAiReply, postReply },
   });
   const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
@@ -161,7 +167,9 @@ async function draftReply(draftBody: string) {
   return {
     container,
     rerender,
+    runtime,
     item,
+    draftAiReply,
     postReply,
     generate,
     send: button("Send reply"),
@@ -196,6 +204,7 @@ describe("Checking AI replies against the buyer's review", () => {
     await settle();
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
       body: message,
+      expectedSource: { revision: item.revisionN, decisionId: item.decision.id },
       shownOnSite: true,
       emailed: false,
       commandId: expect.any(String),
@@ -223,6 +232,133 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(send.disabled).toBe(true);
     expect(field.value).toBe(message);
     expect(postReply).not.toHaveBeenCalled();
+  });
+
+  it.each(["revision", "decision"])(
+    "requires regeneration after a changed %s, even if it reverts",
+    async (change) => {
+      const { container, item, field, send, check, rerender, generate, draftAiReply, postReply } =
+        await draftReply("Thanks.");
+      const next =
+        change === "revision"
+          ? { ...item, revisionN: item.revisionN + 1 }
+          : { ...item, decision: { ...item.decision, id: "new-decision" } };
+      click(check());
+      for (const current of [next, item, next]) {
+        rerender(<ReplyComposer item={current} />);
+        expect(container.textContent).toContain("Generate a new draft or discard this one.");
+        expect(check().getAttribute("aria-checked")).toBe("false");
+        expect(check().hasAttribute("disabled")).toBe(true);
+        setValue(field, "Edited.");
+        click(check());
+        click(send);
+        expect(send.disabled).toBe(true);
+      }
+      expect(postReply).not.toHaveBeenCalled();
+      await generate();
+      const expectedSource = { revision: next.revisionN, decisionId: next.decision.id };
+      expect(draftAiReply).toHaveBeenLastCalledWith(item.id, expectedSource);
+      expect(send.disabled).toBe(true);
+      click(check());
+      click(send);
+      await settle();
+      expect(postReply).toHaveBeenCalledExactlyOnceWith(
+        item.id,
+        expect.objectContaining({ expectedSource }),
+      );
+    },
+  );
+
+  it.each(["generate", "send"])(
+    "refreshes and blocks reapproval after a stale %s refusal",
+    async (stage) => {
+      const { container, send, check, generate, draftAiReply, postReply, runtime, item } =
+        await draftReply("Thanks.");
+      const error = new ReviewsAdminApiError(409, "stale_revision", "The review changed.");
+      click(check());
+      if (stage === "generate") {
+        draftAiReply.mockRejectedValueOnce(error);
+        await generate();
+      } else {
+        postReply.mockRejectedValueOnce(error);
+        click(send);
+        await settle();
+      }
+      expect(runtime.invalidate).toHaveBeenCalledOnce();
+      expect(container.textContent).toContain("The review changed.");
+      expect(container.textContent).not.toContain("The last attempt may have succeeded");
+      expect(check().hasAttribute("disabled")).toBe(true);
+      click(check());
+      expect(send.disabled).toBe(true);
+      click(byText(container, "button", "Discard AI draft"));
+      setValue(textareaByLabel(container, "Your reply"), "Manual reply.");
+      click(send);
+      await settle();
+      expect(postReply).toHaveBeenLastCalledWith(item.id, {
+        commandId: expect.any(String),
+        body: "Manual reply.",
+        shownOnSite: true,
+        emailed: false,
+      });
+    },
+  );
+
+  it("retains the command UUID and pinned source when an AI reply's receipt is lost", async () => {
+    const { container, send, check, item, postReply } = await draftReply("Thanks.");
+    postReply.mockRejectedValueOnce(new Error("lost response"));
+    click(check());
+    click(send);
+    await settle();
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    click(send);
+    await settle();
+    const attempts = postReply.mock.calls.map(([, input]) => input);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]?.commandId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(attempts[0]?.expectedSource).toEqual({
+      revision: item.revisionN,
+      decisionId: item.decision.id,
+    });
+    expect(attempts[1]).toEqual(attempts[0]);
+  });
+
+  it("preserves the delivery warning and privacy lock if a retry is stale after a lost receipt", async () => {
+    const { container, send, check, postReply } = await draftReply("Thanks.");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.test",
+    );
+    postReply
+      .mockRejectedValueOnce(new Error("lost response"))
+      .mockRejectedValueOnce(new ReviewsAdminApiError(409, "stale_revision", "Changed"));
+    click(check());
+    click(send);
+    await settle();
+    click(send);
+    await settle();
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    expect(container.textContent).toContain("Discard this draft to start over.");
+    expect(byText<HTMLButtonElement>(container, "button", "Draft with AI").disabled).toBe(true);
+    expect(send.disabled).toBe(true);
+    expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
+  });
+
+  it("leaves manual text intact if the initial generation is stale", async () => {
+    const item = await publishedItem();
+    const draftAiReply = vi
+      .fn<ReviewsAdminClient["draftAiReply"]>()
+      .mockRejectedValue(new ReviewsAdminApiError(409, "stale_revision", "Changed"));
+    const { container, runtime } = show(<ReplyComposer item={item} />, {
+      client: { ...sample, draftAiReply },
+    });
+    setValue(textareaByLabel(container, "Your reply"), "A manual reply.");
+    click(byText(container, "button", "Draft with AI"));
+    await settle();
+    expect(runtime.invalidate).toHaveBeenCalledOnce();
+    expect(textareaByLabel(container, "Your reply").value).toBe("A manual reply.");
+    expect(container.textContent).not.toContain("Discard AI draft");
+    expect(byText<HTMLButtonElement>(container, "button", "Send reply").disabled).toBe(false);
   });
 
   it("keeps restored AI text under review until the operator discards the draft", async () => {
@@ -270,6 +406,7 @@ describe("Checking AI replies against the buyer's review", () => {
     await settle();
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
       body: "We sent a replacement.",
+      expectedSource: { revision: item.revisionN, decisionId: item.decision.id },
       commandId: expect.any(String),
       emailed: true,
       recipientEmail: "buyer@example.test",
@@ -292,6 +429,42 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(field.value).toBe("We're checking on your delivery.");
     expect(container.textContent).not.toContain("Compare with the review");
   });
+});
+
+it("checks sample decision IDs and revisions at both boundaries before saving a reply", async () => {
+  const client = createSampleReviewsAdminClient({ now: () => NOW });
+  const item = await publishedItem();
+  const source = { revision: item.revisionN, decisionId: item.decision.id };
+  const input = { body: "Thanks.", shownOnSite: true, emailed: false };
+  const commandId = crypto.randomUUID();
+  await expect(client.draftAiReply(item.id, source)).resolves.toMatchObject({
+    requiresHumanApproval: true,
+  });
+  for (const command of [{}, { commandId: "invalid" }]) {
+    await expect(
+      client.postReply(item.id, { ...input, ...command, expectedSource: source }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_command",
+      detail: { field: "commandId" },
+    });
+  }
+  await expect(client.draftAiReply(item.id, { ...source, decisionId: "" })).rejects.toMatchObject({
+    status: 400,
+  });
+  for (const expectedSource of [
+    { ...source, revision: source.revision + 1 },
+    { ...source, decisionId: "another" },
+  ]) {
+    const stale = { status: 409, code: "stale_revision" };
+    await expect(client.draftAiReply(item.id, expectedSource)).rejects.toMatchObject(stale);
+    await expect(
+      client.postReply(item.id, { ...input, commandId, expectedSource }),
+    ).rejects.toMatchObject(stale);
+  }
+  expect((await client.listReviewReplies(item.id)).items).toHaveLength(0);
+  await client.postReply(item.id, { ...input, commandId, expectedSource: source });
+  expect((await client.listReviewReplies(item.id)).items).toHaveLength(1);
 });
 
 describe("P2-9 late replies never erase a newer draft", () => {

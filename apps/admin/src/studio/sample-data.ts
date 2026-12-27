@@ -24,6 +24,8 @@ import type {
   ReviewsConfigValidationResult,
 } from "../../../../src/domain/config-v1.ts";
 import { trimTrailingSlashes } from "../../../../src/domain/base-url.ts";
+import type { ReplySource } from "../../../../src/domain/reply-source.ts";
+import { isUuid, sameId } from "../../../../src/domain/uuid.ts";
 import {
   isCheckoutBlockSlot,
   isCheckoutBlockSpec,
@@ -2264,12 +2266,36 @@ function assertReplyAllowed(body: string, leadOverride: boolean | undefined): vo
   if (!lint.clean && leadOverride !== true) fail(422, "reply_lint_blocked", { hits: lint.hits });
 }
 
+function requireReplySource(state: State, reviewId: string, expected?: ReplySource) {
+  const review = requireDecided(state, reviewId);
+  if (expected === undefined) return review;
+  // Sample decisions use synthetic string IDs in place of production UUIDs.
+  if (
+    !isRecord(expected) ||
+    Object.keys(expected).length !== 2 ||
+    !Number.isSafeInteger(expected.revision) ||
+    expected.revision < 1 ||
+    expected.revision > 2147483647 ||
+    typeof expected.decisionId !== "string" ||
+    !expected.decisionId.trim()
+  )
+    fail(400, "invalid_command", { field: "expectedSource" });
+  const decision = effectiveDecision(review);
+  if (
+    !decision ||
+    expected.revision !== review.decided.n ||
+    !sameId(expected.decisionId, decision.id)
+  )
+    fail(409, "stale_revision");
+  return review;
+}
+
 function postReply(
   ctx: Ctx,
   reviewId: string,
   input: Parameters<ReviewsAdminClient["postReply"]>[1],
 ): ReplyResult {
-  const review = requireDecided(ctx.state, reviewId);
+  const review = requireReplySource(ctx.state, reviewId, input.expectedSource);
   if (review.state !== "published") fail(409, "illegal_transition");
   const body = cleanBody(input.body, 2000);
   assertReplyAllowed(body, input.leadOverride);
@@ -2359,8 +2385,12 @@ function generateSummary(ctx: Ctx, productId: string, force: boolean | undefined
   return out(summary);
 }
 
-function draftReply(state: State, reviewId: string): AdminAiReplyDraft {
-  const review = requireDecided(state, reviewId);
+function draftReply(
+  state: State,
+  reviewId: string,
+  expectedSource?: ReplySource,
+): AdminAiReplyDraft {
+  const review = requireReplySource(state, reviewId, expectedSource);
   const name = firstName(review.authorDisplayName);
   const product = productTitle(review.productId).toLowerCase();
   const draftBody =
@@ -7169,6 +7199,11 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return { contentType: "image/svg+xml", bytes: new TextEncoder().encode(PREVIEW_SVG) };
     },
     async postReply(reviewId, input) {
+      if (
+        input.expectedSource !== undefined &&
+        (typeof input.commandId !== "string" || !isUuid(input.commandId))
+      )
+        fail(400, "invalid_command", { field: "commandId" });
       const key = input.commandId?.toLowerCase();
       if (key && replyCommands.has(key))
         fail(409, "command_conflict", { reason: "reply_already_attempted" });
@@ -7223,8 +7258,8 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async generateAiSummary(productId, options) {
       return generateSummary(ctx, productId, options?.force);
     },
-    async draftAiReply(reviewId) {
-      return draftReply(state, reviewId);
+    async draftAiReply(reviewId, expectedSource) {
+      return draftReply(state, reviewId, expectedSource);
     },
     async translateReview(reviewId, targetLang) {
       return translateReview(ctx, reviewId, targetLang);

@@ -1071,6 +1071,32 @@ const rows: readonly Row[] = [
 ];
 
 describe("admin client route table", () => {
+  it("pins the same review on AI draft and send while preserving legacy requests", async () => {
+    const expectedSource = { revision: 3, decisionId: "83aae550-1574-4ca5-90c5-2e4cd822de30" };
+    const draft = harness(200, {
+      draftBody: "Thanks.",
+      lint: { clean: true, hits: [] },
+      requiresHumanApproval: true,
+    });
+    await draft.client.draftAiReply(ID, expectedSource);
+    await draft.client.draftAiReply(ID);
+    const draftUrl = `${BASE}/v1/admin/ai/reviews/${ID_SEG}/draft-reply`;
+    expect(draft.calls).toEqual([
+      { method: "POST", url: draftUrl, body: { expectedSource } },
+      { method: "POST", url: draftUrl, body: undefined },
+    ]);
+    const reply = harness(200, { id: "reply-1", reviewId: ID, shownOnSite: true, emailed: false });
+    const manual = { body: "Thanks.", shownOnSite: true, emailed: false };
+    const generated = { ...manual, commandId: crypto.randomUUID(), expectedSource };
+    await reply.client.postReply(ID, generated);
+    await reply.client.postReply(ID, manual);
+    const replyUrl = `${BASE}/v1/admin/reviews/${ID_SEG}/replies`;
+    expect(reply.calls).toEqual([
+      { method: "POST", url: replyUrl, body: generated },
+      { method: "POST", url: replyUrl, body: manual },
+    ]);
+  });
+
   it.each(rows)("$name", async (row) => {
     const { calls, client } = harness(200, row.respond);
     const result = await row.run(client);

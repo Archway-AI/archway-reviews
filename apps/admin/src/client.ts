@@ -8,6 +8,7 @@ import type {
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
 import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
+import type { ReplySource } from "../../../src/domain/reply-source.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import { isSafeKey } from "../../../src/domain/safe-key.ts";
 import {
@@ -946,6 +947,7 @@ export interface ReviewsAdminClient {
     reviewId: string,
     input: {
       readonly commandId?: string;
+      readonly expectedSource?: ReplySource;
       readonly body: string;
       readonly shownOnSite: boolean;
       readonly emailed: boolean;
@@ -995,7 +997,7 @@ export interface ReviewsAdminClient {
     productId: string,
     options?: { readonly force?: boolean },
   ): Promise<AdminAiSummary>;
-  draftAiReply(reviewId: string): Promise<AdminAiReplyDraft>;
+  draftAiReply(reviewId: string, expectedSource?: ReplySource): Promise<AdminAiReplyDraft>;
   /** 404 when no AI provider is set up, 402 off-plan, 429 `detail.retryAfterSec`, 502 `ai_unavailable`. */
   translateReview(reviewId: string, targetLang: Locale): Promise<AdminTranslateReviewResult>;
   getIncentiveProgram(): Promise<AdminIncentiveProgram>;
@@ -3180,7 +3182,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         }),
         { productId, ...(options?.force === undefined ? {} : { force: options.force }) },
       ),
-    draftAiReply: (reviewId) =>
+    draftAiReply: (reviewId, expectedSource) =>
       call(
         "POST",
         `/v1/admin/ai/reviews/${seg(reviewId)}/draft-reply`,
@@ -3194,6 +3196,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           }),
           requiresHumanApproval: oneOf(true),
         }),
+        expectedSource === undefined ? undefined : { expectedSource },
       ),
     translateReview: (reviewId, targetLang) =>
       call(
