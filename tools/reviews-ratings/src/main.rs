@@ -41,31 +41,63 @@ impl Observation {
             | Self::Compared { expected, .. } => expected,
         }
     }
+
+    fn difference<'a>(&'a self, subject: &'a str) -> Option<Difference<'a>> {
+        let (reason, by_star) = match self {
+            Observation::Source { .. } => (Reason::MissingInCandidate, None),
+            Observation::Candidate { .. } => (Reason::OnlyInCandidate, None),
+            Observation::Compared {
+                delta: [0, 0, 0, 0, 0],
+                ..
+            } => return None,
+            Observation::Compared { delta, .. } => (Reason::RatingDelta, Some(delta)),
+        };
+        Some(Difference {
+            subject,
+            reason,
+            by_star,
+        })
+    }
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Difference {
-    subject: Box<str>,
-    reason: &'static str,
-    by_star: Option<Stars>,
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    MissingInCandidate,
+    OnlyInCandidate,
+    RatingDelta,
 }
 
+// The report borrows the subject and buckets until serialization finishes.
+// A subject can appear in both the differences and the unexpected inventory.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Inventory {
+struct Difference<'a> {
+    subject: &'a str,
+    reason: Reason,
+    by_star: Option<&'a Stars>,
+}
+
+struct Catalog {
     subjects: usize,
     missing_from_both: Vec<Box<str>>,
-    unexpected: Vec<Box<str>>,
 }
 
 #[derive(Serialize)]
-struct Report {
+#[serde(rename_all = "camelCase")]
+struct Inventory<'a> {
+    subjects: usize,
+    missing_from_both: Vec<Box<str>>,
+    unexpected: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
     matched: bool,
     subjects: usize,
-    differences: Vec<Difference>,
+    differences: Vec<Difference<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    inventory: Option<Inventory>,
+    inventory: Option<Inventory<'a>>,
     #[serde(rename = "receiptSha256", skip_serializing_if = "Option::is_none")]
     receipt_sha256: Option<String>,
 }
@@ -205,7 +237,7 @@ fn check_inventory(
     rows: &mut Observations,
     paths: &[PathBuf],
     digests: Option<&[String]>,
-) -> Option<Inventory> {
+) -> Option<Catalog> {
     let mut subjects = 0;
     let mut missing_from_both = Vec::new();
     read_parts(paths, digests, |row| {
@@ -226,42 +258,35 @@ fn check_inventory(
     if missing_from_both.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
-    Some(Inventory {
+    Some(Catalog {
         subjects,
         missing_from_both,
-        unexpected: Vec::new(),
     })
 }
 
-fn compare(
-    rows: Observations,
-    mut inventory: Option<Inventory>,
+fn compare<'a>(
+    rows: &'a mut Observations,
+    catalog: Option<Catalog>,
     receipt_sha256: Option<String>,
-) -> Report {
+) -> Report<'a> {
     let subjects = rows.len();
+    let mut inventory = catalog.map(|catalog| Inventory {
+        subjects: catalog.subjects,
+        missing_from_both: catalog.missing_from_both,
+        unexpected: Vec::new(),
+    });
     let mut differences = Vec::new();
-    for (subject, mut state) in rows {
+    for (subject, state) in rows {
         if let Some(catalog) = &mut inventory
             && !*state.expected()
         {
-            catalog.unexpected.push(subject.clone());
+            catalog.unexpected.push(subject);
         }
-        let (reason, by_star) = match state {
-            Observation::Source { .. } => ("missing_in_candidate", None),
-            Observation::Candidate { .. } => ("only_in_candidate", None),
-            Observation::Compared {
-                delta: [0, 0, 0, 0, 0],
-                ..
-            } => continue,
-            Observation::Compared { delta, .. } => ("rating_delta", Some(delta)),
-        };
-        differences.push(Difference {
-            subject,
-            reason,
-            by_star,
-        });
+        if let Some(change) = state.difference(subject) {
+            differences.push(change);
+        }
     }
-    differences.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
+    differences.sort_unstable_by(|a, b| a.subject.cmp(b.subject));
     if let Some(catalog) = &mut inventory {
         catalog.unexpected.sort_unstable();
     }
@@ -339,7 +364,7 @@ fn run() -> Option<bool> {
         write_report(&report)?;
         Some(report.matched)
     } else {
-        let report = compare(rows, inventory, pin);
+        let report = compare(&mut rows, inventory, pin);
         write_report(&report)?;
         Some(report.matched)
     }
@@ -380,6 +405,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn dense_report_keeps_sorted_subjects_with_their_own_deltas() {
+        let mut rows = Observations::new();
+        for i in (1..=257).rev() {
+            let key = format!("product/{i:0128}").into_boxed_str();
+            rows.insert(key.clone(), Observation::source([i, 0, 0, 0, 0]));
+            observe_candidate(&mut rows, key, [0, 0, 0, 0, i]).unwrap();
+        }
+        let catalog = Catalog {
+            subjects: 1,
+            missing_from_both: vec!["store/site".into()],
+        };
+        let report = compare(&mut rows, Some(catalog), None);
+        let unexpected = &report.inventory.as_ref().unwrap().unexpected;
+        assert!(!report.matched);
+        assert_eq!(report.differences.len(), 257);
+        assert_eq!(unexpected.len(), 257);
+        for (i, (change, subject)) in (1..).zip(report.differences.iter().zip(unexpected)) {
+            assert_eq!(change.subject, format!("product/{i:0128}"));
+            assert!(std::ptr::eq(change.subject, *subject));
+            assert_eq!(change.by_star, Some(&[-i, 0, 0, 0, i]));
+        }
+    }
+
+    #[test]
     fn reports_each_bucket_even_when_totals_and_mean_agree() {
         let mut rows = Observations::from([
             ("product/one".into(), Observation::source([0, 2, 0, 2, 0])),
@@ -389,7 +438,7 @@ mod tests {
         observe_candidate(&mut rows, "group/one".into(), [0; 5]).unwrap();
         assert!(observe_candidate(&mut rows, "group/one".into(), [0; 5]).is_none());
         assert!(observe_candidate(&mut rows, "product/one".into(), [1, 0, 2, 0, 1]).is_none());
-        let report = serde_json::to_value(compare(rows, None, None)).unwrap();
+        let report = serde_json::to_value(compare(&mut rows, None, None)).unwrap();
         assert_eq!(
             report,
             json!({"matched":false,"subjects":3,"differences":[

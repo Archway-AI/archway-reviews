@@ -1,4 +1,4 @@
-use crate::{Inventory, Observation, Observations};
+use crate::{Catalog, Observation, Observations};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -19,7 +19,7 @@ pub struct Summary {
 
 // Count changed subjects, never net bucket movements. Two subjects can move
 // in opposite directions and leave the aggregate distribution unchanged.
-pub fn summarize(rows: Observations, catalog: Inventory, pin: String) -> Summary {
+pub fn summarize(rows: Observations, catalog: Catalog, pin: String) -> Summary {
     let mut summary = Summary {
         schema: "archway.reviews.rating-summary.v1",
         receipt_sha256: pin,

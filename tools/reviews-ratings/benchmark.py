@@ -169,6 +169,8 @@ def main():
                       help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
     mode.add_argument("--summaries", action="store_true",
                       help="Compare complete native reports with native count-only reports")
+    mode.add_argument("--large-reports", action="store_true",
+                      help="Compare full reports for 300,000 subjects, including a disjoint inventory")
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
@@ -198,6 +200,8 @@ def main():
         cases.extend([(10000, "approved-dense"), (100001, "approved-match")])
     if options.paged:
         cases = [(100001, "paged"), (100001, "paged-missing"), (300000, "paged")]
+    if options.large_reports:
+        cases = [(300000, case) for case in ("approved-dense", "paged-missing", "paged", "approved-match")]
     if options.summaries:
         cases = [(size, "approved-dense") for size in (7, 10000, 100001, 300000)]
         cases.extend([(100001, case) for case in ("approved-match", "approved", "paged-missing")])
