@@ -780,6 +780,17 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "S01",
+    tasks: ["Submit a question"],
+    scope:
+      "Synthetic browser submission with a dropped response, keyboard retry and no public answer. Separate PostgreSQL checks for concurrent retries, restricted status and erasure. No installed host or real notifications.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-question-submission.mjs",
+      "packages/reviews-widgets/test/reviews.test.ts",
+      "test/service/qa-and-ai.test.ts",
+    ],
+  },
+  {
+    id: "S01",
     tasks: ["Navigate the gallery"],
     scope:
       "Chromium keyboard pagination, disclosure, lightbox and focus recovery on a synthetic French Shopify embed and Spanish Commerce fixture. No installed theme or physical device.",

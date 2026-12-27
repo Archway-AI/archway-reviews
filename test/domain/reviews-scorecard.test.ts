@@ -235,6 +235,9 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Explain a rating discrepancy")).toEqual([
       "test/domain/rating-explanation.test.ts",
     ]);
+    expect(files("Submit a question")).toContain(
+      "packages/reviews-widgets/scripts/verify-question-submission.mjs",
+    );
     for (const task of ["Navigate the gallery", "Render empty state"])
       expect(files(task)).toContain("packages/reviews-widgets/scripts/verify-gallery.mjs");
     for (const task of ["Read reviews by API", "Export by API"])
