@@ -5,9 +5,10 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
 import {
-  PREVIEW_COLLECT_PATH,
+  previewCollectPath,
   SAMPLE_EMAIL_ITEMS,
   parseEmailTemplate,
+  previewEmailStep,
   renderReviewRequestEmail,
   safeHttpsUrl,
   type EmailItem,
@@ -15,6 +16,7 @@ import {
   type RenderedEmail,
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
+import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
@@ -65,7 +67,7 @@ interface Rendered {
   readonly fromName: string;
   readonly fromDomain: string;
   readonly collectUrl: string;
-  readonly step: "first" | "reminder";
+  readonly step: RequestStep;
 }
 
 function invalidContent(issues: string[]): Response {
@@ -160,8 +162,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
     const { requestPolicy: policy, widgets } = (await deps.core.exportProfile(tenantId)).profile;
     const saved: EmailTemplateConfig | undefined = policy.emailTemplate;
     const template = parseEmailTemplate(body.emailTemplate, saved, "emailTemplate", issues);
-    const step = body.step ?? "first";
-    if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+    const step = previewEmailStep(body.step, issues);
     // An explicit `locale` previews that language; otherwise the tenant's default locale applies.
     if (body.locale !== undefined && !isLocale(body.locale)) {
       issues.push(`locale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
@@ -178,10 +179,10 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (program?.enabled) incentiveDisclosure = program.disclosureText;
     }
     const base = trimTrailingSlashes(deps.publicBaseUrl ?? new URL(request.url).origin);
-    const collectUrl = `${base}${PREVIEW_COLLECT_PATH}`;
+    const collectUrl = `${base}${previewCollectPath(locale)}`;
     const email = renderReviewRequestEmail({
       template,
-      step: step as "first" | "reminder",
+      step,
       storeName: policy.senderName ?? "Your store",
       collectUrl,
       items: items ?? SAMPLE_EMAIL_ITEMS,
@@ -195,7 +196,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       fromName: policy.senderName ?? "Store Reviews",
       fromDomain: policy.senderDomain ?? "reviews.archwayai.com",
       collectUrl,
-      step: step as "first" | "reminder",
+      step,
     };
   }
 
@@ -281,7 +282,9 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       return jsonResponse(200, {
         sent: sent.ok && (sent.status === "sent" || sent.status === "queued"),
         status: sent.status,
-        provider: sent.provider,
+        // Klaviyo shares the Resend transport name but accepts an event, not a rendered message.
+        provider:
+          adapter.contextHeaders && sent.provider === "resend" ? "klaviyo_event" : sent.provider,
         subject,
         ...(sent.suppressReason ? { suppressReason: sent.suppressReason } : {}),
       });

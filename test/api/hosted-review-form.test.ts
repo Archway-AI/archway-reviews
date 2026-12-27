@@ -865,6 +865,18 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(html).toContain("Sample product");
     expect(checkedValue(html, "productId")).toBe("sample-2");
     expect(checkedValue(html, "rating")).toBe("4");
+    const arabic = await handler(
+      new Request(`${APP}/v1/collect/preview?lang=ar&productId=sample-1&rating=2`, {
+        headers: { accept: "text/html", "accept-language": "fr-CA" },
+      }),
+    );
+    expect(arabic.status).toBe(200);
+    const localized = await arabic.text();
+    expect(localized).toContain('<html lang="ar" dir="rtl">');
+    expect(checkedValue(localized, "productId")).toBe("sample-1");
+    expect(checkedValue(localized, "rating")).toBe("2");
+    expect(localized).toContain('data-submit-url=""');
+    expect(localized).toContain('id="submit-btn" disabled');
 
     // Plain API callers get the page too: there is no form context to return.
     expect((await handler(new Request(`${APP}/v1/collect/preview`))).status).toBe(200);
