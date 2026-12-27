@@ -124,13 +124,14 @@ const TIMED_ROUTES: ReadonlySet<StudioRouteId> = new Set([
   "settings",
 ]);
 
-/** Page body wrapper: consistent padding and a hard stop on horizontal overflow. */
+/** Page body wrapper. Lists, tables and reports are `wide` and use the full page. Forms stay narrower. */
 export function Page(props: { readonly children: ReactNode; readonly wide?: boolean }) {
-  const padding = useContext(InFrame) ? "" : "p-4 sm:p-6";
+  // Inside Shopify there is no menu to line up with, so the page stays centered.
+  const position = useContext(InFrame) ? "" : "mx-auto p-4 sm:p-6";
   const { session, location } = useStudio();
   return (
     <div
-      className={`mx-auto min-w-0 space-y-6 ${padding} ${props.wide ? "max-w-none" : "max-w-6xl"} [overflow-wrap:anywhere]`}
+      className={`min-w-0 space-y-6 ${position} ${props.wide ? "max-w-none" : "max-w-6xl"} [overflow-wrap:anywhere]`}
     >
       {props.children}
       {session.timezone === null && TIMED_ROUTES.has(location.route) ? (

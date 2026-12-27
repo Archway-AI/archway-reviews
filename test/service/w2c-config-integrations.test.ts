@@ -63,12 +63,16 @@ describe("Config-as-Code ecosystem_integrations apply", () => {
       resolveSecret: (_tenantId, ref) => secrets.get(ref.$secretRef),
     });
 
-  async function apply(raw: unknown, options: { prune?: boolean; actor?: Actor } = {}) {
+  async function apply(
+    raw: unknown,
+    options: { prune?: boolean; authorizeDestructive?: boolean; actor?: Actor } = {},
+  ) {
     const configV1 = service();
     const plan = await configV1.diffConfigV1(tenantId, raw, { prune: options.prune === true });
     const receipt = await configV1.applyConfigV1(tenantId, options.actor ?? lead, raw, {
       dryRun: false,
       prune: options.prune === true,
+      authorizeDestructive: options.authorizeDestructive ?? options.prune === true,
       expectedRevision: plan.base_revision,
       planHash: plan.plan_hash,
     });

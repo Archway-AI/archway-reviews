@@ -228,6 +228,8 @@ export interface ReplyResult {
   readonly reviewId?: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
+  /** Set when the email went out and the reply may not be on the site. */
+  readonly notice?: string;
 }
 
 export interface UpsertProductGroupInput extends ProductGroupInput {
@@ -272,7 +274,7 @@ export interface AdminQaAnswer {
 
 export type AdminQaListedAnswer = AdminAnswer;
 
-/** A review reply after an edit, as `PATCH /v1/admin/reviews/:reviewId/replies/:replyId` returns it. */
+/** A review reply after a change, as `PATCH /v1/admin/reviews/:reviewId/replies/:replyId` returns it. */
 export type AdminReply = ReplyRecord;
 
 export interface AdminBulkDecideItem {
@@ -899,6 +901,8 @@ export interface ReviewsAdminClient {
     replyId: string,
     input: { readonly body: string; readonly leadOverride?: boolean },
   ): Promise<AdminReply>;
+  /** Shows an emailed reply on the site. No email is sent. */
+  showReply(reviewId: string, replyId: string): Promise<AdminReply>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -1431,6 +1435,7 @@ const isReply = shape<ReplyResult>({
   reviewId: optional(isId),
   shownOnSite: isBoolean,
   emailed: isBoolean,
+  notice: optional(isString),
 });
 const isEditedReply = shape<AdminReply>({
   id: isId,
@@ -2344,6 +2349,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     );
   }
 
+  async function patchReply(reviewId: string, replyId: string, input: object): Promise<AdminReply> {
+    return sameReview(
+      reviewId,
+      await call<AdminReply>(
+        "PATCH",
+        `/v1/admin/reviews/${seg(reviewId)}/replies/${seg(replyId)}`,
+        (value) => isEditedReply(value) && sameId((value as AdminReply).id, replyId),
+        input,
+      ),
+      (reply) => [reply.reviewId],
+    );
+  }
+
   return {
     async getModerationQueue() {
       const res = await call<
@@ -2762,17 +2780,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     },
     postReply: (reviewId, input) =>
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, isReply, input),
-    editReply: async (reviewId, replyId, input) =>
-      sameReview(
-        reviewId,
-        await call<AdminReply>(
-          "PATCH",
-          `/v1/admin/reviews/${seg(reviewId)}/replies/${seg(replyId)}`,
-          (value) => isEditedReply(value) && sameId((value as AdminReply).id, replyId),
-          input,
-        ),
-        (reply) => [reply.reviewId],
-      ),
+    editReply: patchReply,
+    showReply: (reviewId, replyId) => patchReply(reviewId, replyId, { shownOnSite: true }),
     listQaQueue: (options) =>
       call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),
     moderateQuestion: (questionId, state) =>

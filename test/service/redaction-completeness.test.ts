@@ -91,7 +91,7 @@ describe("GDPR redaction completeness", () => {
   });
   afterAll(() => w.close());
 
-  async function enableRequests(tenantId: string): Promise<void> {
+  async function enableRequests(tenantId: string, sms = false): Promise<void> {
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -107,6 +107,7 @@ describe("GDPR redaction completeness", () => {
         senderDomain: "mail.redact-store.example.com",
         postalAddress: "100 Main St, Austin, TX 78701",
         senderAdapter: "capture",
+        ...(sms ? { sms: { enabled: true } } : {}),
       },
     };
     const plan = await w.core.planProfile(tenantId, proposal);
@@ -589,6 +590,7 @@ describe("GDPR redaction completeness", () => {
 
     it("nulls the phone ciphertext and SMS consent and drops the SMS send records, keeping opt-outs", async () => {
       const { id } = await w.tenant();
+      await enableRequests(id, true);
       const withPhone = { phone: "+15550100001", hasSmsConsent: true };
       await requests.recordOrderCreated(
         id,

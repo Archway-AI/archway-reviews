@@ -1,6 +1,7 @@
 import { CaptureMailProvider, deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
-import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { checkRepoHygiene } from "../../scripts/check-boundaries.ts";
 import { HELPDESK_FTC_REMINDER } from "../../src/domain/ecosystem-integrations.ts";
 import { derivedKeyring, encryptTenantText } from "../../src/domain/keyring.ts";
 import { verifyOutboundWebhookSignature } from "../../src/domain/outbound-webhooks.ts";
@@ -687,11 +688,11 @@ describe("W2-C integration delivery engine", () => {
     });
 
     it("review-core imports no integration sender", () => {
-      const source = readFileSync(
-        new URL("../../src/service/review-core.ts", import.meta.url),
-        "utf8",
+      const repoRoot = resolve(join(import.meta.dirname, "..", ".."));
+      const violations = checkRepoHygiene(repoRoot).filter(
+        (v) => v.file === "src/service/review-core.ts",
       );
-      expect(source).not.toMatch(/integration-delivery|klaviyo-sync|helpdesk-routing/);
+      expect(violations).toEqual([]);
     });
   });
 

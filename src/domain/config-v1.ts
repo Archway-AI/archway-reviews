@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { scanForRawSecrets } from "./config-kit/secrets.ts";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import { SUPPORTED_LOCALES, type Locale } from "./locales.ts";
@@ -724,16 +725,31 @@ export function scanStringForRawSecrets(value: string): string | null {
   return null;
 }
 
+export const REVIEWS_SECRET_REF_SCHEMES = [
+  "env",
+  "custody",
+  "vault",
+  "doppler",
+  "connect",
+] as const;
+
 export function scanValueForRawSecrets(value: unknown, basePath = ""): ConfigValidationIssue[] {
   const safe = assertSafeJsonStructure(value);
   if (!safe.ok) return [safe.issue];
   const issues: ConfigValidationIssue[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (issue: ConfigValidationIssue): void => {
+    const key = `${issue.path}\0${issue.code}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    issues.push(issue);
+  };
   const visit = (node: unknown, path: string, depth: number): void => {
     if (depth > MAX_JSON_DEPTH) return;
     if (typeof node === "string") {
       const rule = scanStringForRawSecrets(node);
       if (rule) {
-        issues.push({
+        pushUnique({
           path: path || "$",
           code: "RAW_SECRET_FORBIDDEN",
           message: `Raw secret material detected (${rule}); use a { "$secretRef": "env:..." } pointer instead`,
@@ -751,7 +767,7 @@ export function scanValueForRawSecrets(value: unknown, basePath = ""): ConfigVal
       if (isSecretRefObject(node)) {
         const rule = scanStringForRawSecrets(node.$secretRef);
         if (rule) {
-          issues.push({
+          pushUnique({
             path: path ? `${path}.$secretRef` : "$secretRef",
             code: "RAW_SECRET_FORBIDDEN",
             message: `Raw secret material detected inside $secretRef (${rule}); use a secret pointer such as env:VAR_NAME`,
@@ -763,10 +779,11 @@ export function scanValueForRawSecrets(value: unknown, basePath = ""): ConfigVal
         const nextPath = path ? `${path}.${key}` : key;
         const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
         if (FORBIDDEN_SECRET_OR_PII_KEYS.has(normalized)) {
-          issues.push({
+          pushUnique({
             path: nextPath,
             code: "RAW_SECRET_FORBIDDEN",
-            message: `Key "${key}" is forbidden in declarative config JSON; use structured $secretRef pointers`,
+            message:
+              "Forbidden secret or PII field detected in declarative config JSON; use structured $secretRef pointers",
           });
         }
         visit(node[key], nextPath, depth + 1);
@@ -774,6 +791,48 @@ export function scanValueForRawSecrets(value: unknown, basePath = ""): ConfigVal
     }
   };
   visit(value, basePath, 0);
+
+  const kitFindings = scanForRawSecrets(value, {
+    basePath,
+    allowedSchemes: REVIEWS_SECRET_REF_SCHEMES,
+    maxDepth: MAX_JSON_DEPTH,
+    maxValues: MAX_JSON_NODES,
+  });
+  for (const finding of kitFindings) {
+    if (
+      finding.code === "RAW_SECRET_TOKEN" ||
+      finding.code === "FORBIDDEN_SECRET_FIELD" ||
+      finding.code === "NON_PLAIN_OBJECT"
+    ) {
+      pushUnique({
+        path: finding.path,
+        code: "RAW_SECRET_FORBIDDEN",
+        message:
+          "Raw secret material or forbidden secret field detected in declarative config JSON; use structured $secretRef pointers",
+      });
+    } else if (finding.code === "INVALID_SECRET_REF") {
+      const isRawInRef = finding.rule === "raw_secret_in_ref";
+      pushUnique({
+        path: finding.path,
+        code: isRawInRef ? "RAW_SECRET_FORBIDDEN" : "INVALID_SECRET_REF",
+        message: isRawInRef
+          ? "Raw secret material detected inside $secretRef; use a secret pointer such as env:VAR_NAME"
+          : "Invalid $secretRef pointer format",
+      });
+    } else if (finding.code === "FORBIDDEN_KEY") {
+      pushUnique({
+        path: finding.path,
+        code: "INVALID_PROTOTYPE_KEY",
+        message: "Forbidden prototype-pollution key detected",
+      });
+    } else if (finding.code === "MAX_DEPTH_EXCEEDED" || finding.code === "MAX_VALUES_EXCEEDED") {
+      pushUnique({
+        path: finding.path,
+        code: "STRUCTURE_LIMIT_EXCEEDED",
+        message: "Configuration exceeds structural safety limits",
+      });
+    }
+  }
   return issues;
 }
 

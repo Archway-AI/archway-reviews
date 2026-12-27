@@ -26,11 +26,34 @@ describe("widgets bundle", () => {
     expect(IIFE_GZIP_BUDGET).toBe(25_000);
   });
 
-  it.each(COMMITTED_OUTPUTS)("the committed %s matches a fresh build", (path) => {
-    const fresh = result.files.find((f) => f.path === path);
-    expect(fresh, path).toBeDefined();
-    const committed = readFileSync(join(REPO_ROOT, path));
-    expect(Buffer.from(fresh?.contents ?? []).equals(committed), `${path} is stale`).toBe(true);
+  it("the committed outputs match a fresh build", () => {
+    const expectedCommitted = [
+      "extensions/theme-app-extension/assets/archway-reviews.js",
+      "extensions/theme-app-extension/assets/archway-reviews-forms.js",
+      "examples/widgets-showcase.html",
+    ] as const;
+    expect(COMMITTED_OUTPUTS).toEqual(expectedCommitted);
+
+    const checkCommitted = (path: string, committed: Buffer) => {
+      const fresh = result.files.find((f) => f.path === path);
+      expect(fresh, path).toBeDefined();
+      expect(Buffer.from(fresh?.contents ?? []).equals(committed), `${path} is stale`).toBe(true);
+    };
+
+    checkCommitted(
+      "extensions/theme-app-extension/assets/archway-reviews.js",
+      readFileSync(join(REPO_ROOT, "extensions/theme-app-extension/assets/archway-reviews.js")),
+    );
+    checkCommitted(
+      "extensions/theme-app-extension/assets/archway-reviews-forms.js",
+      readFileSync(
+        join(REPO_ROOT, "extensions/theme-app-extension/assets/archway-reviews-forms.js"),
+      ),
+    );
+    checkCommitted(
+      "examples/widgets-showcase.html",
+      readFileSync(join(REPO_ROOT, "examples/widgets-showcase.html")),
+    );
   });
 
   it("loads the shopper forms from a sibling chunk, and the showcase still inlines them", () => {

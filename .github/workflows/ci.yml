@@ -21,12 +21,74 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Enforce fail-closed source-grep test ratchet
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          BASELINE="scripts/source-grep-ratchet-baseline.json"
+          SCANNER="scripts/check-source-grep-tests.mjs"
+          RATCHET_TMP=""
+          trap '[ -n "$RATCHET_TMP" ] && rm -rf "$RATCHET_TMP"' EXIT
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "FAIL: pull_request event has invalid or missing 40-hex BASE_SHA: '${BASE_SHA}'" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            fi
+            BASE_BASELINE_TREE="$(git ls-tree "${BASE_SHA}" -- "${BASELINE}")"
+            BASE_SCANNER_TREE="$(git ls-tree "${BASE_SHA}" -- "${SCANNER}")"
+            if [ -n "$BASE_BASELINE_TREE" ]; then
+              if [ -z "$BASE_SCANNER_TREE" ]; then
+                echo "FAIL: trusted base commit ${BASE_SHA} has ${BASELINE} without ${SCANNER}" >&2
+                exit 1
+              fi
+              RATCHET_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/source-grep-ratchet.XXXXXX")"
+              git show "${BASE_SHA}:${BASELINE}" > "$RATCHET_TMP/base-source-grep-baseline.json"
+              git show "${BASE_SHA}:${SCANNER}" > "$RATCHET_TMP/base-check-source-grep-tests.mjs"
+              node "$RATCHET_TMP/base-check-source-grep-tests.mjs" --root . --baseline "${BASELINE}" --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+              node "${SCANNER}" --root . --baseline "${BASELINE}" --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+            else
+              echo "Bootstrap PR: ${BASELINE} not yet present on base commit ${BASE_SHA}; asserting exact AST bootstrap bounds."
+              node -e '
+                const fs = require("node:fs");
+                const b = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                if (
+                  !Number.isSafeInteger(b.maxTotalFiles) ||
+                  b.maxTotalFiles < 0 ||
+                  b.maxTotalFiles > 25 ||
+                  !Number.isSafeInteger(b.maxTotalLeads) ||
+                  b.maxTotalLeads < 0 ||
+                  b.maxTotalLeads > 170 ||
+                  !Number.isSafeInteger(b.maxEstateAuditInlineFiles) ||
+                  b.maxEstateAuditInlineFiles < 0 ||
+                  b.maxEstateAuditInlineFiles > 18
+                ) {
+                  console.error("FAIL: bootstrap baseline exceeds expected AST bounds (files<=25, leads<=170, inline<=18):", {
+                    maxTotalFiles: b.maxTotalFiles,
+                    maxTotalLeads: b.maxTotalLeads,
+                    maxEstateAuditInlineFiles: b.maxEstateAuditInlineFiles,
+                  });
+                  process.exit(1);
+                }
+              ' "${BASELINE}"
+              node "${SCANNER}" --root . --baseline "${BASELINE}"
+            fi
+          else
+            node "${SCANNER}" --root . --baseline "${BASELINE}"
+          fi
+          node --test scripts/check-source-grep-tests.test.mjs
       - name: Check types and boundaries alongside lint and the admin build
         shell: bash
         run: |
@@ -66,6 +128,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

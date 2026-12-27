@@ -752,3 +752,43 @@ describe("untrusted review text", () => {
     }
   });
 });
+
+describe("theme Liquid attribute contract parity (behavioral)", () => {
+  it("clamps <archway-reviews-carousel> per-view strictly to 1..4 with default 3", async () => {
+    setup([review(1), review(2), review(3), review(4), review(5)]);
+    const measurePerView = async (attr?: string) => {
+      const el = mountEl<ArchwayReviewsCarousel>(
+        CAROUSEL_TAG,
+        attr === undefined ? { "product-id": "p1" } : { "product-id": "p1", "per-view": attr },
+      );
+      await settle();
+      el.measure();
+      return el.visible;
+    };
+    expect(await measurePerView(undefined)).toBe(3);
+    expect(await measurePerView("0")).toBe(1);
+    expect(await measurePerView("-2")).toBe(1);
+    expect(await measurePerView("2")).toBe(2);
+    expect(await measurePerView("4")).toBe(4);
+    expect(await measurePerView("99")).toBe(4);
+  });
+
+  it("observes position, product-id and label on <archway-floating-tab> and re-renders on live attribute changes", async () => {
+    expect(ArchwayFloatingTab.observedAttributes).toEqual(["position", "product-id", "label"]);
+    setup([review(1)]);
+    const tab = mountEl<ArchwayFloatingTab>(FLOATING_TAB_TAG, {
+      "product-id": "p1",
+      position: "right",
+      label: "Reviews",
+    });
+    await settle();
+    expect(one<HTMLButtonElement>(tab, "[part=tab]").getAttribute("data-side")).toBe("right");
+    expect(one<HTMLButtonElement>(tab, "[part=tab]").textContent).toContain("Reviews");
+
+    tab.setAttribute("position", "left");
+    tab.setAttribute("label", "Customer stories");
+    await settle();
+    expect(one<HTMLButtonElement>(tab, "[part=tab]").getAttribute("data-side")).toBe("left");
+    expect(one<HTMLButtonElement>(tab, "[part=tab]").textContent).toContain("Customer stories");
+  });
+});

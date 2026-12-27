@@ -1,3 +1,4 @@
+import { isLead } from "../domain/actor.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   getReviewsConfigJsonSchema,
@@ -25,6 +26,7 @@ const APPLY_WRAPPER_KEYS = new Set([
   "overlay",
   "dry_run",
   "prune",
+  "authorize_destructive",
   "expected_revision",
   "plan_hash",
   "idempotency_key",
@@ -250,6 +252,16 @@ export function createConfigV1HttpHandler(
           if (body.value.prune !== undefined && typeof body.value.prune !== "boolean") {
             return errorResponse(400, "INVALID_ARGUMENT", "prune must be a boolean");
           }
+          if (
+            body.value.authorize_destructive !== undefined &&
+            typeof body.value.authorize_destructive !== "boolean"
+          ) {
+            return errorResponse(
+              400,
+              "INVALID_ARGUMENT",
+              "authorize_destructive must be a boolean",
+            );
+          }
         }
         const payload = isWrapper ? body.value.config : body.value;
         let overlay: Record<string, unknown> | null = null;
@@ -261,6 +273,7 @@ export function createConfigV1HttpHandler(
         }
         const dryRun = isWrapper ? body.value.dry_run !== false : true;
         const prune = isWrapper && body.value.prune === true;
+        const authorizeDestructive = isWrapper && body.value.authorize_destructive === true;
 
         // Parse & cross-check If-Match header vs body.expected_revision (fail closed on blank/malformed/conflict)
         const ifMatchHeader = request.headers.get("if-match");
@@ -346,10 +359,16 @@ export function createConfigV1HttpHandler(
         }
         const idempotencyKey = parsedHeaderIdem ?? parsedBodyIdem;
 
+        const canApplyDestructive =
+          auth.canApplyDestructive !== undefined
+            ? isLead(auth.actor) && auth.canApplyDestructive === true
+            : isLead(auth.actor);
         const receipt = await deps.configV1.applyConfigV1(auth.tenantId, auth.actor, payload, {
           overlay,
           dryRun,
           prune,
+          authorizeDestructive,
+          canApplyDestructive,
           ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           ...(planHash !== undefined ? { planHash } : {}),
           ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),

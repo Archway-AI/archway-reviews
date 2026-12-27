@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   SftpTransportError,
@@ -42,6 +43,11 @@ interface Call {
 
 function recorder(fail?: (call: Call) => unknown) {
   const calls: Call[] = [];
+  const tempRoot = mkdtempSync(join(tmpdir(), "archway-sftp-test-"));
+  const mkdtempImpl = async (prefix: string) => {
+    expect(prefix).toBe(join(tmpdir(), "archway-sftp-"));
+    return tempRoot;
+  };
   const exec: SftpExecFile = async (file, args, options) => {
     const valueOf = (flag: string) => args[args.indexOf(flag) + 1] as string;
     const paths = {
@@ -54,20 +60,28 @@ function recorder(fail?: (call: Call) => unknown) {
       ) as string,
     };
     const dir = dirname(paths.batch);
-    const files: Record<string, string> = {};
-    const modes: Record<string, number> = {};
-    for (const [name, path] of Object.entries(paths)) {
-      files[name] = readFileSync(path, "utf8");
-      modes[name] = statSync(path).mode & 0o777;
-    }
-    files.payload = readFileSync(`${dir}/payload`, "utf8");
+    expect(dir).toBe(tempRoot);
+    expect(paths.batch).toBe(join(tempRoot, "batch"));
+    expect(paths.key).toBe(join(tempRoot, "id"));
+    expect(paths.knownHosts).toBe(join(tempRoot, "known_hosts"));
+    const files: Record<string, string> = {
+      batch: readFileSync(join(tempRoot, "batch"), "utf8"),
+      key: readFileSync(join(tempRoot, "id"), "utf8"),
+      knownHosts: readFileSync(join(tempRoot, "known_hosts"), "utf8"),
+      payload: readFileSync(join(tempRoot, "payload"), "utf8"),
+    };
+    const modes: Record<string, number> = {
+      batch: statSync(paths.batch).mode & 0o777,
+      key: statSync(paths.key).mode & 0o777,
+      knownHosts: statSync(paths.knownHosts).mode & 0o777,
+    };
     const call: Call = { file, args, options, files, modes, dirMode: statSync(dir).mode & 0o777 };
     calls.push(call);
     const outcome = fail?.(call);
     if (outcome !== undefined) throw outcome;
     return undefined;
   };
-  return { calls, exec };
+  return { calls, exec, mkdtempImpl };
 }
 
 describe("buildSftpArgs", () => {
@@ -166,8 +180,12 @@ describe("buildSftpArgs", () => {
 
 describe("OpenSSH sftp adapter", () => {
   it("runs sftp without a shell, on the pinned IP, with a private temp dir and the pinned key only", async () => {
-    const { calls, exec } = recorder();
-    await createOpenSshSftpAdapter({ execFileImpl: exec, sftpPath: "/usr/bin/sftp" })(request());
+    const { calls, exec, mkdtempImpl } = recorder();
+    await createOpenSshSftpAdapter({
+      execFileImpl: exec,
+      sftpPath: "/usr/bin/sftp",
+      mkdtempImpl,
+    })(request());
     const [call] = calls;
     expect(calls).toHaveLength(1);
     expect(call?.file).toBe("/usr/bin/sftp");
@@ -188,8 +206,8 @@ describe("OpenSSH sftp adapter", () => {
   });
 
   it("uploads to a .part name and renames it, quoting every path", async () => {
-    const { calls, exec } = recorder();
-    await createOpenSshSftpAdapter({ execFileImpl: exec })(request());
+    const { calls, exec, mkdtempImpl } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(request());
     const lines = calls[0]?.files.batch?.trimEnd().split("\n");
     const final = "/inbound/reviews/walmart-batch-1-1700000000.json";
     expect(lines).toHaveLength(2);
@@ -198,8 +216,8 @@ describe("OpenSSH sftp adapter", () => {
   });
 
   it("joins a root remote path without a double slash and adds a newline to a bare key", async () => {
-    const { calls, exec } = recorder();
-    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+    const { calls, exec, mkdtempImpl } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(
       request({ remoteDir: "/", privateKey: FAKE_PRIVATE_KEY.trimEnd() }),
     );
     expect(calls[0]?.files.batch).toContain('"/walmart-batch-1-1700000000.json.part"');
@@ -208,8 +226,8 @@ describe("OpenSSH sftp adapter", () => {
 
   it("writes a ssh-rsa known_hosts line for an rsa-sha2 pinned key", async () => {
     const rsa = makeHostKey("ssh-rsa");
-    const { calls, exec } = recorder();
-    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+    const { calls, exec, mkdtempImpl } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(
       request({ hostPublicKey: `rsa-sha2-256 ${rsa.line.split(" ")[1]}` }),
     );
     expect(calls[0]?.files.knownHosts).toBe(
@@ -220,16 +238,19 @@ describe("OpenSSH sftp adapter", () => {
 
   it("removes the temp dir after success and after failure", async () => {
     const dirs: string[] = [];
-    const ok = recorder((call) => {
-      dirs.push(dirname(call.args[call.args.indexOf("-b") + 1] as string));
-      return undefined;
-    });
-    await createOpenSshSftpAdapter({ execFileImpl: ok.exec })(request());
-    const bad = recorder((call) => {
-      dirs.push(dirname(call.args[call.args.indexOf("-b") + 1] as string));
-      return Object.assign(new Error("boom"), { stderr: "Connection refused" });
-    });
-    await expect(createOpenSshSftpAdapter({ execFileImpl: bad.exec })(request())).rejects.toThrow(
+    const okExec: SftpExecFile = async (_file, args) => {
+      const dir = dirname(args[args.indexOf("-b") + 1] as string);
+      expect(dir.startsWith(join(tmpdir(), "archway-sftp-"))).toBe(true);
+      dirs.push(dir);
+    };
+    await createOpenSshSftpAdapter({ execFileImpl: okExec })(request());
+    const badExec: SftpExecFile = async (_file, args) => {
+      const dir = dirname(args[args.indexOf("-b") + 1] as string);
+      expect(dir.startsWith(join(tmpdir(), "archway-sftp-"))).toBe(true);
+      dirs.push(dir);
+      throw Object.assign(new Error("boom"), { stderr: "Connection refused" });
+    };
+    await expect(createOpenSshSftpAdapter({ execFileImpl: badExec })(request())).rejects.toThrow(
       SftpTransportError,
     );
     expect(dirs).toHaveLength(2);
@@ -245,12 +266,12 @@ describe("OpenSSH sftp adapter", () => {
     ["Connection closed", {}, "sftp_failed"],
     ["", {}, "sftp_failed"],
   ])("maps stderr %j with %j to %s", async (stderr, extra, code) => {
-    const { exec } = recorder(() =>
+    const { exec, mkdtempImpl } = recorder(() =>
       Object.assign(new Error("exit 255 /secret/path"), { stderr, ...extra }),
     );
-    const rejection = await createOpenSshSftpAdapter({ execFileImpl: exec })(request()).catch(
-      (e: unknown) => e,
-    );
+    const rejection = await createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(
+      request(),
+    ).catch((e: unknown) => e);
     expect(rejection).toBeInstanceOf(SftpTransportError);
     expect((rejection as SftpTransportError).code).toBe(code);
     expect(String(rejection)).not.toContain("/secret/path");
@@ -258,8 +279,8 @@ describe("OpenSSH sftp adapter", () => {
   });
 
   it("refuses an unsafe remote directory or file name before touching the disk", async () => {
-    const { calls, exec } = recorder();
-    const adapter = createOpenSshSftpAdapter({ execFileImpl: exec });
+    const { calls, exec, mkdtempImpl } = recorder();
+    const adapter = createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl });
     await expect(adapter(request({ remoteDir: '/a"b' }))).rejects.toMatchObject({
       code: "sftp_failed",
     });
@@ -300,16 +321,16 @@ describe("OpenSSH sftp adapter", () => {
     ["a host key blob with bad characters", { hostPublicKey: "ssh-ed25519 AAAA$(id)" }],
     ["a host key blob with inner padding", { hostPublicKey: "ssh-ed25519 AA==AA" }],
   ])("refuses %s before touching the disk", async (_name, overrides) => {
-    const { calls, exec } = recorder();
+    const { calls, exec, mkdtempImpl } = recorder();
     await expect(
-      createOpenSshSftpAdapter({ execFileImpl: exec })(request(overrides)),
+      createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(request(overrides)),
     ).rejects.toMatchObject({ code: "sftp_failed" });
     expect(calls).toHaveLength(0);
   });
 
   it("accepts an IPv6 pinned IP and a trailing slash on the remote directory", async () => {
-    const { calls, exec } = recorder();
-    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+    const { calls, exec, mkdtempImpl } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec, mkdtempImpl })(
       request({ pinnedIp: "2606:2800:220:1::1", remoteDir: "/inbound/reviews/" }),
     );
     expect(calls[0]?.args.slice(-2)).toEqual(["--", "archway@[2606:2800:220:1::1]"]);

@@ -7,6 +7,7 @@
     "pnpm-lock.yaml",
     "extensions/theme-app-extension/assets/archway-reviews.js",
     "extensions/theme-app-extension/assets/archway-reviews-forms.js",
-    "examples/widgets-showcase.html"
+    "examples/widgets-showcase.html",
+    "scripts/check-source-grep-tests.mjs"
   ]
 }

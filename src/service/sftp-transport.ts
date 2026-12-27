@@ -191,10 +191,15 @@ function classify(error: unknown): SftpTransportErrorCode {
  * `<name>.part` and is renamed into place so a partner never picks up a half-written file.
  */
 export function createOpenSshSftpAdapter(
-  options: { readonly execFileImpl?: SftpExecFile; readonly sftpPath?: string } = {},
+  options: {
+    readonly execFileImpl?: SftpExecFile;
+    readonly sftpPath?: string;
+    readonly mkdtempImpl?: (prefix: string) => Promise<string>;
+  } = {},
 ): SftpTransportAdapter {
   const exec = options.execFileImpl ?? defaultExecFile;
   const sftpPath = options.sftpPath ?? "/usr/bin/sftp";
+  const makeTempDir = options.mkdtempImpl ?? mkdtemp;
   return async (request) => {
     // The adapter is the last boundary before argv and the batch file, so it checks every field
     // itself rather than trusting the caller's validation.
@@ -221,7 +226,7 @@ export function createOpenSshSftpAdapter(
       throw new SftpTransportError("sftp_failed");
     }
     const finalPath = `${remoteDir}/${request.fileName}`;
-    const dir = await mkdtemp(join(tmpdir(), "archway-sftp-"));
+    const dir = await makeTempDir(join(tmpdir(), "archway-sftp-"));
     try {
       const keyPath = join(dir, "id");
       const knownHostsPath = join(dir, "known_hosts");

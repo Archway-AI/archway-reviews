@@ -311,7 +311,7 @@ export interface AdminModerationHandlerDeps {
   readonly analytics?: AnalyticsService;
   readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
-  readonly replies?: Pick<ReplyService, "postReply" | "editReply">;
+  readonly replies?: Pick<ReplyService, "postReply" | "editReply" | "showReply">;
   readonly importer?: ImportService;
   readonly importPictures?: ImportPictures;
   readonly getMediaBlob?: GetMediaBlob;
@@ -334,6 +334,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
+ *                                                                     or { shownOnSite: true }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
@@ -421,6 +422,12 @@ export function createAdminModerationHandler(
       try {
         if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
         const body = await readJsonBody(request);
+        if (body?.shownOnSite === true && body.body === undefined) {
+          return jsonResponse(
+            200,
+            await deps.replies.showReply(auth.tenantId, replyId, auth.actor, { reviewId }),
+          );
+        }
         if (
           !body ||
           typeof body.body !== "string" ||

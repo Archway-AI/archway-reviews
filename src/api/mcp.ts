@@ -1,4 +1,4 @@
-import { requireLead, type Actor } from "../domain/actor.ts";
+import { isLead, requireLead, type Actor } from "../domain/actor.ts";
 import {
   requireCapability,
   requireSyndicationChannel,
@@ -382,6 +382,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
         dry_run: { type: "boolean", default: true },
         confirm: { type: "boolean", default: false },
         prune: { type: "boolean", default: false },
+        authorize_destructive: { type: "boolean", default: false },
         expected_revision: { type: "string" },
         plan_hash: { type: "string" },
         idempotency_key: { type: "string" },
@@ -417,6 +418,7 @@ const CONFIG_V1_APPLY_ARG_KEYS: ReadonlySet<string> = new Set([
   "dry_run",
   "confirm",
   "prune",
+  "authorize_destructive",
   "expected_revision",
   "plan_hash",
   "idempotency_key",
@@ -1106,9 +1108,16 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             if (args.prune !== undefined && typeof args.prune !== "boolean") {
               throw new ReviewError("invalid_command", { field: "prune" });
             }
+            if (
+              args.authorize_destructive !== undefined &&
+              typeof args.authorize_destructive !== "boolean"
+            ) {
+              throw new ReviewError("invalid_command", { field: "authorize_destructive" });
+            }
             const dryRun = args.dry_run !== false;
             if (!dryRun) requireLead(auth.actor);
             const confirm = args.confirm === true;
+            const authorizeDestructive = args.authorize_destructive === true;
 
             let expectedRevision: string | undefined;
             if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
@@ -1161,6 +1170,8 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               overlay,
               dryRun,
               prune: args.prune === true,
+              authorizeDestructive,
+              canApplyDestructive: isLead(auth.actor),
               ...(expectedRevision !== undefined ? { expectedRevision } : {}),
               ...(planHash !== undefined ? { planHash } : {}),
               ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),

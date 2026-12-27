@@ -91,7 +91,7 @@ export function ReviewCard(props: {
         ) : null}
         <p
           data-review-body=""
-          className="text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]"
+          className="max-w-[72ch] text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]"
         >
           {long && !expanded ? collapsed(item.body) : item.body}
         </p>
@@ -121,7 +121,7 @@ export function ReviewCard(props: {
                 {props.formatTime(item.latestReply.createdAt)}
               </span>
             </p>
-            <p className="line-clamp-4 whitespace-pre-line text-ds-foreground">
+            <p className="line-clamp-4 max-w-[72ch] whitespace-pre-line text-ds-foreground">
               {item.latestReply.body}
             </p>
           </div>

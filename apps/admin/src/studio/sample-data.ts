@@ -2163,6 +2163,24 @@ function editReply(
   };
 }
 
+function showReply(ctx: Ctx, reviewId: string, replyId: string): AdminReply {
+  const review = requireDecided(ctx.state, reviewId);
+  const index = review.replies.findIndex((reply) => reply.id === replyId);
+  const current = review.replies[index] ?? fail(404, "not_found");
+  if (!current.emailed) fail(409, "command_conflict", { reason: "reply_not_emailed" });
+  review.replies[index] = { ...current, shownOnSite: true };
+  return {
+    id: current.id,
+    reviewId,
+    shownOnSite: true,
+    emailed: true,
+    body: current.body,
+    authorId: "person-sample-owner",
+    postedAt: current.createdAt,
+    editedAt: null,
+  };
+}
+
 const PREVIEW_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">' +
   '<rect width="240" height="180" fill="#e7e2d9"/><circle cx="120" cy="78" r="34" fill="#b8a98f"/>' +
@@ -7049,6 +7067,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);
+    },
+    async showReply(reviewId, replyId) {
+      return showReply(ctx, reviewId, replyId);
     },
     async listQaQueue(options) {
       return listQuestions(state, options);

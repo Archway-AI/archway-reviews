@@ -718,13 +718,21 @@ describe("PR33 Config-as-Code v1 live apply checks billing", () => {
   async function apply(
     tenantId: string,
     resources: Resources,
-    options: { prune?: boolean; handler?: (request: Request) => Promise<Response> } = {},
+    options: {
+      prune?: boolean;
+      authorizeDestructive?: boolean;
+      handler?: (request: Request) => Promise<Response>;
+    } = {},
   ) {
     return h.admin(
       "POST",
       "/v1/config/apply",
       tenantId,
-      { ...(await applyBody(tenantId, resources, options.prune)), dry_run: false },
+      {
+        ...(await applyBody(tenantId, resources, options.prune)),
+        ...(options.authorizeDestructive ? { authorize_destructive: true } : {}),
+        dry_run: false,
+      },
       options.handler,
     );
   }
@@ -818,7 +826,7 @@ describe("PR33 Config-as-Code v1 live apply checks billing", () => {
       expect(await refused.json()).toMatchObject({ error: "plan_upgrade_required", capability });
     }
 
-    const pruned = await apply(
+    const unconfirmedPrune = await apply(
       t.id,
       {
         product_review_groups: [],
@@ -827,6 +835,21 @@ describe("PR33 Config-as-Code v1 live apply checks billing", () => {
         checkout_cro: { blocks: [], experiments: [] },
       },
       { prune: true },
+    );
+    expect(unconfirmedPrune.status).toBe(403);
+    expect(await unconfirmedPrune.json()).toMatchObject({
+      error: { code: "DESTRUCTIVE_NOT_AUTHORIZED" },
+    });
+
+    const pruned = await apply(
+      t.id,
+      {
+        product_review_groups: [],
+        outbound_webhooks: [],
+        retail_syndication_targets: [],
+        checkout_cro: { blocks: [], experiments: [] },
+      },
+      { prune: true, authorizeDestructive: true },
     );
     expect(pruned.status).toBe(200);
     expect(await gatedResources(t.id)).toEqual({

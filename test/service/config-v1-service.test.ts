@@ -371,9 +371,18 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     const rbPlan = await configV1.diffConfigV1(tenantA.id, appliedA.rollback_snapshot, {
       prune: true,
     });
+    await expect(
+      configV1.applyConfigV1(tenantA.id, lead, appliedA.rollback_snapshot, {
+        dryRun: false,
+        prune: true,
+        expectedRevision: rbPlan.base_revision,
+        planHash: rbPlan.plan_hash,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "DESTRUCTIVE_NOT_AUTHORIZED" });
     await configV1.applyConfigV1(tenantA.id, lead, appliedA.rollback_snapshot, {
       dryRun: false,
       prune: true,
+      authorizeDestructive: true,
       expectedRevision: rbPlan.base_revision,
       planHash: rbPlan.plan_hash,
     });
@@ -487,9 +496,18 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     };
     const prunePlan = await configV1.diffConfigV1(tenant.id, pruneDoc, { prune: true });
     expect(prunePlan.summary.delete).toBe(4);
+    await expect(
+      configV1.applyConfigV1(tenant.id, lead, pruneDoc, {
+        dryRun: false,
+        prune: true,
+        expectedRevision: prunePlan.base_revision,
+        planHash: prunePlan.plan_hash,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "DESTRUCTIVE_NOT_AUTHORIZED" });
     await configV1.applyConfigV1(tenant.id, lead, pruneDoc, {
       dryRun: false,
       prune: true,
+      authorizeDestructive: true,
       expectedRevision: prunePlan.base_revision,
       planHash: prunePlan.plan_hash,
     });
@@ -1267,6 +1285,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
       configV1.applyConfigV1(tenant.id, lead, pruneSynDoc, {
         dryRun: false,
         prune: true,
+        authorizeDestructive: true,
         expectedRevision: pruneSynPlan.base_revision,
         planHash: pruneSynPlan.plan_hash,
       }),

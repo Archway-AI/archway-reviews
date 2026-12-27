@@ -31,7 +31,7 @@ select rolsuper, rolbypassrls,
   has_function_privilege(rolname, 'resolve_installed_shopify_tenant(text)', 'execute'),
   has_function_privilege(rolname, 'shared_readable_products()', 'execute'),
   has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute'),
-  (select bool_and(has_function_privilege(rolname, p.oid, 'execute')) and count(*) = 13
+  (select bool_and(has_function_privilege(rolname, p.oid, 'execute')) and count(*) = 14
    from pg_proc p
    where p.pronamespace = 'public'::regnamespace
      and (p.proname in (
@@ -47,6 +47,8 @@ The last column covers the one-statement hot reads that migration 0026 adds: pro
 group rollups, shared reviews, published questions, the warm checkout render and the cold-cart
 variant assignment. Each is
 `SECURITY INVOKER`. It reads as `reviews_app` under `FORCE ROW LEVEL SECURITY`.
+Migration 0041 adds a second `fetch_product_page_bundle`, with a language filter, and keeps the
+first, so the query counts 14 functions.
 
 Migration 0026 also replaces the `average`, `count`, `computed_at` and `variant_id` columns of
 `product_rating_summary` with live counts that triggers on `review` maintain. It moves
@@ -435,6 +437,34 @@ serves traffic. It grants the sequence to `reviews_app` when the role exists, an
 `scripts/grant-app-role.sql` grants it again. Run the grant script after it as usual. With
 `REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks `usage` on the sequence. A
 previous-release process can still save a summary, but it does not order its saves.
+
+### Upgrade from 0035 to 0046
+
+The previous release here is the one whose last migration is 0035. By a reading of the code it
+keeps working while 0036 to 0046 run. No test has upgraded a filled database.
+
+1. Make a backup and check that it can be read.
+2. Check that the app connects as `reviews_app` and that no import runs. Pick a quiet hour. The
+   migrations lock `review` and `review_request_order`, and page reads can queue behind them.
+3. From a checkout of this release, as an owner with `BYPASSRLS`, run
+   `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`. It lists 0036 to 0046. Without
+   `BYPASSRLS`, 0041 silently leaves old language values, and later changes to those reviews fail.
+4. As the owner, run `scripts/grant-app-role.sql` from the same checkout. The image does not hold
+   it. The migrations already grant their own tables and functions to `reviews_app`. The script
+   sets the full list again, so a grant that went missing earlier comes back.
+5. Run the privilege check under **Verify** above.
+6. Start this release. Check `/readyz`, the start log, a product page and a shared product page.
+
+**Going back** means running the previous release on the new schema. Until you rule that out:
+
+- No store turns on the free plan, points as a reward, sampling or connectors. The previous
+  release has no free plan and reads points as money off. It does not erase sampling or
+  connector rows.
+- While the previous release runs, note every `shop/redact` and `customers/redact`. It does not
+  clear the new tables, and on an order it leaves the phone and `retained_email_hmacs`.
+- Sending such a webhook again does not help. This release skips an erasure that is already
+  finished. Once this release is back, the owner clears by SQL what each noted request left. No
+  script for that exists yet, so write and review one first.
 
 ## 2. Secrets and service
 

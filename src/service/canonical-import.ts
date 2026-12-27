@@ -33,7 +33,7 @@ import {
   type Db,
 } from "../store/db.ts";
 import { saveProductNames } from "../store/product-names.ts";
-import { AWAITING } from "../store/reads.ts";
+import { TEXT_AWAITING } from "../store/reads.ts";
 import { holdBackMany } from "../store/reviews.ts";
 import {
   activePolicy,
@@ -270,7 +270,7 @@ async function loadExistingReviews(
        rev.body as "latestBody",
        rev.rating as "latestRating",
        r.held_back_as as "heldBackAs",
-       ${AWAITING} as awaiting,
+       ${TEXT_AWAITING} as awaiting,
        r.state in ('published', 'rejected', 'unpublished') and exists (
          select 1 from (
            select d.actor_kind, d.state_after from decision d

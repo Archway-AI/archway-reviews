@@ -14,6 +14,7 @@ export interface AdminAuthContext {
   readonly tenantId: string;
   readonly actor: Actor;
   readonly scopes?: ReadonlySet<string>;
+  readonly canApplyDestructive?: boolean;
 }
 
 export interface AdminProfileHandlerDeps {

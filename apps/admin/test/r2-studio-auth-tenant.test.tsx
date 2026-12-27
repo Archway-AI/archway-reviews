@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -614,12 +614,6 @@ describe("P2 #7 refresh failures are tracked per consumer", () => {
     failures = recordRefresh(failures, "consumer-b", down);
     failures = recordRefresh(failures, "consumer-a", NO_REFRESH_ERROR);
     expect([...failures.keys()]).toEqual(["consumer-b"]);
-  });
-
-  it("keys refresh reports by mounted consumer, not by resource key", () => {
-    const source = readFileSync(new URL("../src/studio/runtime.tsx", import.meta.url), "utf8");
-    expect(source).toMatch(/const consumer = useId\(\);/);
-    expect(source).not.toMatch(/report\?\.\(key,/);
   });
 });
 
