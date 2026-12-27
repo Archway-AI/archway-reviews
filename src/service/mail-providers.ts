@@ -76,6 +76,28 @@ function customHeaders(payload: MailProviderSendPayload, provider?: "campaigns")
 
 const DEFAULT_MAIL_TIMEOUT_MS = 15_000;
 
+/** `refused`: the mail service did not take the email. `unknown`: it may be on its way. */
+export type FailedMailOutcome = "refused" | "unknown";
+
+export class MailDeliveryError extends Error {
+  readonly outcome: FailedMailOutcome;
+
+  constructor(message: string, outcome: FailedMailOutcome) {
+    super(message);
+    this.name = "MailDeliveryError";
+    this.outcome = outcome;
+  }
+}
+
+/**
+ * Only a clear no is a refusal. A 2xx we cannot read, a 408 or a 5xx can follow an accepted email,
+ * and a 409 says the service already has this idempotency key.
+ */
+function outcomeOf(status: number): FailedMailOutcome {
+  const refused = status >= 300 && status < 500 && status !== 408 && status !== 409;
+  return refused ? "refused" : "unknown";
+}
+
 async function postMail(
   fetchImpl: typeof fetch,
   url: string,
@@ -92,7 +114,7 @@ async function postMail(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
-    throw new Error("Mail delivery failed");
+    throw new MailDeliveryError("Mail delivery failed", "unknown");
   }
 }
 
@@ -111,7 +133,10 @@ async function dispatch(
     const id = isRecord(result) && result[idField];
     if (typeof id === "string" && id.trim()) return { providerMessageId: id };
   }
-  throw new Error(`Mail delivery failed (${response.status})`);
+  throw new MailDeliveryError(
+    `Mail delivery failed (${response.status})`,
+    outcomeOf(response.status),
+  );
 }
 
 export function createResendMailProvider(options: {
@@ -156,19 +181,19 @@ export function createResendMailProvider(options: {
   };
 }
 
-export class CampaignsMailSuppressedError extends Error {
+export class CampaignsMailSuppressedError extends MailDeliveryError {
   readonly reason: string | undefined;
 
   constructor(reason: string | undefined) {
-    super("Campaigns suppressed mail delivery");
+    super("Campaigns suppressed mail delivery", "refused");
     this.name = "CampaignsMailSuppressedError";
     this.reason = reason;
   }
 }
 
-export class CampaignsWorkspaceNotMappedError extends Error {
+export class CampaignsWorkspaceNotMappedError extends MailDeliveryError {
   constructor() {
-    super("No Campaigns workspace configured for the Reviews tenant");
+    super("No Campaigns workspace configured for the Reviews tenant", "refused");
     this.name = "CampaignsWorkspaceNotMappedError";
   }
 }
@@ -236,7 +261,10 @@ export function createCampaignsMailProvider(options: {
           }
         }
       }
-      throw new Error(`Campaigns mail delivery failed (${response.status})`);
+      throw new MailDeliveryError(
+        `Campaigns mail delivery failed (${response.status})`,
+        outcomeOf(response.status),
+      );
     },
   };
 }
@@ -377,13 +405,18 @@ const KLAVIYO_METRICS: Readonly<Record<ArchwayMailEvent, string>> = {
 export const KLAVIYO_API_REVISION = "2024-10-15";
 const DEFAULT_KLAVIYO_ORIGIN = "https://a.klaviyo.com";
 
-/** A refused Klaviyo event. `retryable` is true for 429, 5xx and transport failures. */
-export class KlaviyoEventError extends Error {
+/** A failed Klaviyo event. `retryable` is true for 429, 5xx and transport failures. */
+export class KlaviyoEventError extends MailDeliveryError {
   readonly status: number | null;
   readonly retryable: boolean;
 
-  constructor(message: string, status: number | null, retryable: boolean) {
-    super(message);
+  constructor(
+    message: string,
+    status: number | null,
+    retryable: boolean,
+    outcome: FailedMailOutcome,
+  ) {
+    super(message, outcome);
     this.name = "KlaviyoEventError";
     this.status = status;
     this.retryable = retryable;
@@ -465,7 +498,9 @@ export function createKlaviyoEventMailProvider(options: {
     async sendRaw(payload) {
       validateAddresses(payload);
       const { metric, properties } = klaviyoContext(payload);
-      if (!metric) throw new KlaviyoEventError("Message has no Klaviyo event", null, false);
+      if (!metric) {
+        throw new KlaviyoEventError("Message has no Klaviyo event", null, false, "refused");
+      }
       const uniqueId = createHash("sha256").update(payload.idempotencyKey).digest("hex");
       const body = JSON.stringify({
         data: {
@@ -480,9 +515,13 @@ export function createKlaviyoEventMailProvider(options: {
       });
       const ips = await resolveHostIps(url.hostname).catch(() => []);
       const pinnedIp = selectPinnedIp(ips);
-      if (!pinnedIp) throw new KlaviyoEventError("Klaviyo host is not public", null, false);
+      if (!pinnedIp) {
+        throw new KlaviyoEventError("Klaviyo host is not public", null, false, "refused");
+      }
 
       let lastStatus: number | null = null;
+      // One try in doubt leaves the event in doubt, whatever the later ones answer.
+      let outcome: FailedMailOutcome = "refused";
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1) await sleep(retryDelayMs * 2 ** (attempt - 2));
         let status: number;
@@ -490,12 +529,19 @@ export function createKlaviyoEventMailProvider(options: {
           ({ status } = await transport({ url, pinnedIp, headers, body, timeoutMs }));
         } catch {
           lastStatus = null;
+          outcome = "unknown";
           continue;
         }
         if (status >= 200 && status < 300) return { providerMessageId: `klaviyo:${uniqueId}` };
         lastStatus = status;
+        if (outcomeOf(status) === "unknown") outcome = "unknown";
         if (status !== 429 && status < 500) {
-          throw new KlaviyoEventError(`Klaviyo refused the event (${status})`, status, false);
+          throw new KlaviyoEventError(
+            `Klaviyo refused the event (${status})`,
+            status,
+            false,
+            outcome,
+          );
         }
       }
       const suffix = lastStatus === null ? "" : ` (${lastStatus})`;
@@ -503,6 +549,7 @@ export function createKlaviyoEventMailProvider(options: {
         `Klaviyo event failed after ${maxAttempts} attempts${suffix}`,
         lastStatus,
         true,
+        outcome,
       );
     },
   };

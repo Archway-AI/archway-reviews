@@ -27,6 +27,8 @@ export interface DecidedReviewReply {
   readonly body: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
+  /** The mail service may or may not have the email. */
+  readonly emailUnconfirmed?: true;
   readonly createdAt: Date;
 }
 
@@ -311,15 +313,22 @@ export async function decidedReviewReplyPage(
   page: { readonly limit: number; readonly offset: number },
 ): Promise<DecidedReviewReplyPage> {
   const total = await decidedReviewReplyCount(db, tenantId, reviewId);
-  const { rows } = await db.query<DecidedReviewReply>(
-    `select id, body, shown_on_site as "shownOnSite", emailed, posted_at as "createdAt"
+  const { rows } = await db.query<DecidedReviewReply & { unconfirmed: boolean }>(
+    `select id, body, shown_on_site as "shownOnSite", emailed, posted_at as "createdAt",
+       exists (
+         select 1 from mail_send_idempotency s
+         where s.tenant_id = $1 and s.scoped_key = reply.tenant_id || ':reply:' || reply.id
+           and s.record->>'state' <> 'completed'
+       ) as unconfirmed
      from reply where tenant_id = $1 and review_id = $2
      order by posted_at, id
      limit $3 offset $4`,
     [tenantId, reviewId, page.limit, page.offset],
   );
   const items = takeWithinByteBudget(
-    rows,
+    rows.map(({ unconfirmed, ...reply }) =>
+      unconfirmed ? { ...reply, emailUnconfirmed: true as const } : reply,
+    ),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
     page.limit,
   );

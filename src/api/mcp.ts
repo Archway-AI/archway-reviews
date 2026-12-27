@@ -106,7 +106,8 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "reviews_reply_post",
-    description: "Post a public, private-emailed, or internal reply after FTC 465.7(a) lint.",
+    description:
+      "Post a public, private-emailed, or internal reply after FTC 465.7(a) lint. Pass your own UUID as replyId, and the same call again stores and emails nothing new.",
     readOnly: false,
     personOnly: true,
   },
@@ -769,6 +770,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
                 ...(typeof args.leadOverride === "boolean"
                   ? { leadOverride: args.leadOverride }
                   : {}),
+                ...(args.replyId === undefined ? {} : { replyId: String(args.replyId) }),
               },
               auth.actor,
             );
