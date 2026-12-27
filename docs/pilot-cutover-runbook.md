@@ -97,8 +97,8 @@ Do not pass `'select, insert, delete'` as one string. PostgreSQL then answers `t
 holds any one of them.
 
 **Stop the previous release before 0035.** Migration 0035 marks the reviews that the old app had
-rejected, hidden or archived (`review.held_back_as`). They wait for a person, and the deadline does
-not publish them. The previous release does not know the mark.
+rejected, hidden or archived (`review.held_back_as`). They wait for a person, and neither the
+deadline nor a later approval in the old app publishes them. The previous release does not know the mark.
 
 1. Stop every API server and every background worker of the previous release.
 2. Run the migration as the owner. It fails if row level security applies to its role.

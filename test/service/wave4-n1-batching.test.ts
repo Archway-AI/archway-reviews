@@ -462,7 +462,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
           rating: 3,
           body: "Pending body for pre-held-only.",
         }),
-        // E. heldBackOnly superseded by a later full update in the same batch.
+        // E. heldBackOnly followed by a later full update in the same batch.
         canonicalRecord({
           external_id: "pre-held-then-upd",
           product_external_id: "prod-1",
@@ -608,11 +608,12 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         heldBackAs: "rejected",
       });
 
-      // E. pre-held-then-upd: full update supersedes heldBackOnly and publishes cleanly.
+      // E. pre-held-then-upd: the full update applies, and the mark still waits for a person.
       expect(byKey.get("okendo:pre-held-then-upd")).toMatchObject({
-        state: "published",
-        publishedRating: 5,
-        heldBackAs: null,
+        state: "pending",
+        currentRevision: 2,
+        publishedRating: null,
+        heldBackAs: "rejected",
       });
 
       // Cross-check both store_rating_summary and product_rating_summary against full recompute.
@@ -623,7 +624,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         refreshStoreRatingSummary(db, tenantId, w.clock.now()),
       );
       expect(liveSummaryRow).toEqual(recomputedSummary);
-      expect(liveSummaryRow.publishedCount).toBe(4);
+      expect(liveSummaryRow.publishedCount).toBe(3);
 
       const { rows: prodSummaries } = await w.pool.query<{
         productId: string;
@@ -635,7 +636,7 @@ describe("Wave 4 O(1) SQL batching under live Postgres 18 and FORCE RLS", () => 
         [tenantId],
       );
       expect(prodSummaries).toEqual([
-        { productId: "prod-1", publishedCount: 2, ratingSum: 10 },
+        { productId: "prod-1", publishedCount: 1, ratingSum: 5 },
         { productId: "prod-2", publishedCount: 2, ratingSum: 7 },
       ]);
     });

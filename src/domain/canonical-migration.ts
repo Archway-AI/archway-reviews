@@ -569,8 +569,6 @@ export interface NormalizedCanonicalReview {
   readonly verifiedBuyer: boolean;
   /** The record's flag, or a status that says the same. */
   readonly isDeleted: boolean;
-  /** Without a status, the record does not say what the source did with the review. */
-  readonly hasStatus: boolean;
   readonly targetState: CanonicalTargetState;
   /** Set when the source kept the review off its pages. It then waits for a person. */
   readonly heldBackAs: HeldBackAs | null;
@@ -590,7 +588,11 @@ function mapCanonicalReviewStatus(
     targetState: "pending" as const,
     heldBackAs,
   });
-  if (isDeleted) return { targetState: "unpublished", heldBackAs: null };
+  // A tombstone alone conveys no moderation decision. It cannot clear an existing hold.
+  if (isDeleted && (status === "deleted" || status === "removed"))
+    return { targetState: "unpublished", heldBackAs: null };
+  // A deletion can be reversed. Preserve any restriction for a later reimport.
+  if (isDeleted) return { ...mapCanonicalReviewStatus(status, false), targetState: "unpublished" };
   if (status === "") return waits("hidden");
   if (status === "published" || status === "approved" || status === "ok" || status === "active") {
     return { targetState: "published", heldBackAs: null };
@@ -704,7 +706,6 @@ export function parseCanonicalReviewInput(
     authorEmail: record.reviewer_email?.trim() || null,
     verifiedBuyer: record.verified_buyer === true,
     isDeleted,
-    hasStatus: status !== "",
     ...mapCanonicalReviewStatus(status, isDeleted),
     content,
     bodySha256,

@@ -801,14 +801,10 @@ export function createCanonicalImportService(
           skippedDecided += 1;
           continue;
         }
-        // To what a person published, only a deletion there applies. And a record without a status
-        // does not say that the source released a review it had held back. If the source had deleted
-        // that review, it returns to the queue.
-        const staysHeld =
-          !existing.decidedHere &&
-          !item.isDeleted &&
-          !item.hasStatus &&
-          existing.heldBackAs !== null;
+        // To what a person published, only a deletion there applies. A review the source once held
+        // back stays off the store until a person publishes it here, even if the source approves it
+        // later. If the source had deleted that review, it returns to the queue.
+        const staysHeld = !existing.decidedHere && !item.isDeleted && existing.heldBackAs !== null;
         const returnsToQueue = staysHeld && existing.state === "unpublished";
         const keepsState =
           !item.isDeleted && (existing.decidedHere || staysHeld) && !returnsToQueue;
