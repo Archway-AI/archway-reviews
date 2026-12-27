@@ -17,7 +17,7 @@ pnpm test test/domain/jpeg-marker.test.ts test/domain/pr42-media-sanitizers.test
 node tools/reviews-jpeg/benchmark.mjs 15
 ```
 
-The build checks the embedded bytes and source digest. After editing the Rust source, run the same build with `--write` and review the generated change together with the source. The generated file allows the existing Node image to run without a compiler or a new download.
+The static CI job checks the embedded bytes and source digest, then runs one rotation to require the default Rust path and the restricted runtime fallback. Runtime timings do not determine CI success. After editing the Rust source, run the same build with `--write` and review the generated change together with the source. The generated file allows the existing Node image to run without a compiler or a new download.
 
 The benchmark rotates the public sanitizer across the default path, the original scalar loop and a bounded native byte search. It checks synthetic offset views, truncated scans, progressive metadata, byte output and checksums before timing. A separate instrumented run checks the exact loaded binary, entries, completions, scratch clearing and rejection before scanning oversized input. It also checks the fallback with compilation unavailable. Three warm-ups precede each workload. Each row records per-call wall and CPU time plus cumulative process peak RSS. Timings exclude startup, storage, transfer over the network and decoding. Synthetic streams exercise the parser and do not represent the distribution of real uploads.
 

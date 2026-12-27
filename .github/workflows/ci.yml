@@ -31,6 +31,13 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm boundaries:check
+      - name: Rebuild the JPEG scanner and verify both runtime paths
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          node tools/reviews-jpeg/build.mjs
+          node tools/reviews-jpeg/benchmark.mjs 1
       - name: Enforce fail-closed source-grep test ratchet
         shell: bash
         env:
