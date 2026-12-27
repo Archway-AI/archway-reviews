@@ -10,9 +10,9 @@ const normalWidth =
 const directLength =
   /^(?:(?:de largo|el largo|la longitud) (?:es |son |me quedan? |me van? )?(?:bien|perfect[oa]s?|correct[oa]s?|normal)|me quedan? bien de largo)$/;
 const pressure =
-  /^me aprietan? (?:(?:en )?los dedos|en los laterales del pie|a los lados|a la altura de los dedos|en la puntera|en el antepi[eé]|en la zona de los dedos)$/;
+  /^me aprietan? (?:(?:en )?los dedos|en los laterales del pie|por (?:los|ambos) lados|a los lados|a la altura de los dedos|en la puntera|en el antepi[eé]|en la zona de los dedos)$/;
 const widthLocation =
-  / (?:de ancho|de horma|en la puntera|en el antepi[eé]|en la zona de los dedos|a la altura de los dedos|por delante|a los lados|a mitad del pie)$/;
+  / (?:de ancho|de horma|en la puntera|en el antepi[eé]|en la zona de los dedos|en la parte central|en la punta|a la altura de los dedos|por delante|a los lados|a mitad del pie)$/;
 const relativeWidth = /^(?:el ancho|la anchura) es (menor|mayor) de lo normal$/;
 
 // A neighboring sentence is safe to omit only when its entire meaning is known.
@@ -38,6 +38,8 @@ function signalFor(clause: string, pairedArea = false): FitSignal | null {
     const shoe = footwear.exec(object);
     if (shoe) clause = areaOf[1] + object.slice(shoe[0].length);
   }
+  if (/^me sobra (?:mucho |bastante |un poco de )?espacio a los lados del pie$/.test(clause))
+    return "wide";
   if (normalWidth.test(clause)) return "standard";
   if (/^de ancho me aprietan?(?: mucho| bastante| demasiado)?$/.test(clause)) return "narrow";
   if (
@@ -92,7 +94,7 @@ function signalFor(clause: string, pairedArea = false): FitSignal | null {
 
 export function spanishFitExcerpts(body: string) {
   const found = new Map<FitSignal, string>();
-  if (!/(?:estrech|angost|anch|ampli|aprieta|horma)/i.test(body)) return found;
+  if (!/(?:estrech|angost|anch|ampli|aprieta|horma|sobra)/i.test(body)) return found;
   let hasContext = false;
   let packageMentioned = false;
   let separateObject = false;
