@@ -10,6 +10,7 @@ import type { Question } from "./types.ts";
 export { QA_CSS } from "./styles.ts";
 
 export interface QaContext {
+  readonly locale?: string | null;
   readonly api: ReviewsApi;
   readonly productId: string;
   readonly questions: readonly Question[];
@@ -19,6 +20,9 @@ export interface QaContext {
 }
 
 export function buildQa(ctx: QaContext): HTMLElement {
+  const [before, after] = t("qa_asked", "Asked by {name}").split("{name}");
+  const anonymous = t("qa_anonymous", "Anonymous");
+  const store = t("qa_store", "Store");
   const slot = h("div");
   const toggle = h(
     "button",
@@ -29,16 +33,19 @@ export function buildQa(ctx: QaContext): HTMLElement {
   const root = h("div", { class: "ar-qa", part: "qa" }, h("div", null, toggle, note), slot);
 
   const list = ctx.questions.length
-    ? ctx.questions.map((q) =>
-        h(
+    ? ctx.questions.map((q) => {
+        const date = q.submittedAt && formatDate(q.submittedAt, ctx.locale);
+        return h(
           "article",
           { class: "ar-q", id: `question-${q.id}` },
-          h("h3", null, q.body),
+          h("h3", { dir: "auto" }, q.body),
           h(
             "p",
             { class: "ar-muted" },
-            `Asked by ${q.authorDisplayName?.trim() || "Anonymous"}`,
-            q.submittedAt && formatDate(q.submittedAt) ? ` on ${formatDate(q.submittedAt)}` : "",
+            before,
+            h("bdi", null, q.authorDisplayName?.trim() || anonymous),
+            after,
+            date ? " " + t("qa_date", "on {date}").replace("{date}", date) : "",
           ),
           q.answers.length
             ? q.answers.map((a) =>
@@ -50,9 +57,9 @@ export function buildQa(ctx: QaContext): HTMLElement {
                     { class: "ar-ans-head" },
                     h(
                       "strong",
-                      null,
+                      { dir: "auto" },
                       a.authorDisplayName?.trim() ||
-                        (a.authorKind === "merchant" ? "Store" : "Anonymous"),
+                        (a.authorKind === "merchant" ? store : anonymous),
                     ),
                     // Only an explicit `verified_buyer` earns the badge (FTC 16 CFR 465).
                     a.authorKind === "merchant" ||
@@ -61,18 +68,18 @@ export function buildQa(ctx: QaContext): HTMLElement {
                           "span",
                           { class: "ar-badge ar-badge-verified" },
                           a.authorKind === "merchant"
-                            ? "Store"
+                            ? store
                             : t("verified_buyer", "Verified Buyer"),
                         )
                       : null,
                   ),
-                  h("p", null, a.body),
+                  h("p", { dir: "auto" }, a.body),
                 ),
               )
-            : h("p", { class: "ar-muted" }, "No answers yet."),
-        ),
-      )
-    : h("p", { class: "ar-empty" }, "No questions yet.");
+            : h("p", { class: "ar-muted" }, t("qa_unanswered", "No answers yet.")),
+        );
+      })
+    : h("p", { class: "ar-empty" }, t("qa_none", "No questions yet."));
   root.append(h("div", { class: "ar-qa" }, list));
 
   const closeForm = () => {
@@ -97,7 +104,7 @@ export function buildQa(ctx: QaContext): HTMLElement {
       },
       () => {
         toggle.removeAttribute("aria-busy");
-        note.textContent = "The question form could not load. Try again.";
+        note.textContent = t("qa_load_error", "The question form could not load. Try again.");
       },
     );
   });

@@ -171,13 +171,18 @@ export function stars(
   );
 }
 
-export function formatDate(iso: string): string {
+export function formatDate(
+  iso: string,
+  locale: string | null = document.documentElement.lang,
+): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString("en-US", {
-    dateStyle: "medium",
-    timeZone: "UTC",
-  });
+  const options = { dateStyle: "medium", timeZone: "UTC" } as const;
+  try {
+    return date.toLocaleDateString(locale || "en-US", options);
+  } catch {
+    return date.toLocaleDateString("en-US", options);
+  }
 }
 
 /**

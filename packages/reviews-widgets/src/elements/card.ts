@@ -14,6 +14,7 @@ export interface CardActions {
 }
 
 export interface CardOptions {
+  readonly locale?: string | null;
   readonly showVerified: boolean;
   readonly showMedia: boolean;
   readonly shape: StarShape;
@@ -276,7 +277,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       h(
         "time",
         { class: "ar-card-date", datetime: review.submittedAt },
-        formatDate(review.submittedAt),
+        formatDate(review.submittedAt, options.locale),
       ),
     ),
     profileLine(review),

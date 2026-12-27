@@ -118,6 +118,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
         part: "tile",
         onClick: () =>
           openLightbox(mediaItems(this.#reviews), index, {
+            locale: this.widgetLocale,
             showVerified: this.#config.showVerifiedBadge,
             shape,
           }),

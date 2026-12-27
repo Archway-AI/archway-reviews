@@ -12,6 +12,7 @@ import type { MediaItem, StarShape } from "./types.ts";
 export const LIGHTBOX_TAG = "archway-media-lightbox";
 
 export interface LightboxOptions {
+  readonly locale?: string | null;
   readonly showVerified?: boolean;
   readonly shape?: StarShape;
   /** Gets focus back on close. Defaults to the focused element, looking inside shadow roots. */
@@ -236,7 +237,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       h(
         "time",
         { class: "ar-muted", datetime: review.submittedAt },
-        formatDate(review.submittedAt),
+        formatDate(review.submittedAt, this.#options.locale),
       ),
       review.productTitle
         ? h(

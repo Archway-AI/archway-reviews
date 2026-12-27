@@ -122,6 +122,13 @@ describe("theme widget strings", () => {
 
   it.each(locales)("%s names the controls and preserves the slide position", (file) => {
     const strings = widget(file)!;
+    for (const [key, token] of [
+      ["qa_asked", "{name}"],
+      ["qa_date", "{date}"],
+      ["qa_short", "{min}"],
+    ] as const) {
+      expect((strings[key] as string).match(/\{[^}]+\}/g), key).toEqual([token]);
+    }
     const orders = Object.entries(strings)
       .filter(([key]) => key.startsWith("sort_") && key !== "sort_reviews")
       .map(([, value]) => value);
@@ -204,6 +211,29 @@ describe("theme widget strings", () => {
       questions: "Questions & Answers",
       write_review: "Write a review",
       ask_question: "Ask a question",
+      qa_asked: "Asked by {name}",
+      qa_date: "on {date}",
+      qa_anonymous: "Anonymous",
+      qa_store: "Store",
+      qa_none: "No questions yet.",
+      qa_unanswered: "No answers yet.",
+      qa_load_error: "The question form could not load. Try again.",
+      qa_body: "Your question (required)",
+      qa_public_hint: "Your question may be public. Leave out personal details.",
+      qa_name: "Name (optional)",
+      qa_name_hint: "Leave this blank to hide your name from shoppers.",
+      qa_email: "Email (optional)",
+      qa_email_hint: "The store may use this to contact you. Shoppers won’t see it.",
+      qa_submit: "Submit question",
+      qa_cancel: "Cancel",
+      qa_required: "Write your question.",
+      qa_short: "Your question needs at least {min} characters.",
+      qa_email_error: "Enter a valid email address.",
+      qa_conflict:
+        "This submission conflicts with a previous question. Check before starting another.",
+      qa_invalid: "Check your question and name. Remove any email addresses from these fields.",
+      qa_retry: "We could not confirm your question. Try again in this form.",
+      qa_received: "Thanks! The store will review your question before it can appear.",
       verified_buyer: "Verified Buyer",
       note_verified: "A purchase is linked to this review.",
       note_insider: "The reviewer is connected to the brand.",

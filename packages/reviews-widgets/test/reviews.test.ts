@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchwayElement, define } from "../src/elements/base.ts";
+import { formatDate } from "../src/elements/dom.ts";
 import { overlapping } from "./overlap.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import {
@@ -552,13 +553,19 @@ describe("rich sections", () => {
         review("r2"),
       ],
     });
-    const el = await ready();
+    const el = await ready({ locale: "fr_CA", translate: "false" });
+    const expectedDate = new Date("2026-12-29").toLocaleDateString("fr-CA", {
+      dateStyle: "medium",
+      timeZone: "UTC",
+    });
+    expect(q(el, ".ar-card-date")?.textContent).toBe(expectedDate);
     const strip = q(el, "[part=media-strip]")!;
     const stripCall = listCalls().find((c) => c.search.get("limit") === "20");
     expect(stripCall?.search.get("withMedia")).toBe("true");
     strip.querySelector<HTMLButtonElement>("button")!.click();
     const box = document.querySelector("archway-media-lightbox")!;
     expect(box.shadowRoot!.querySelector("[role=dialog]")).not.toBeNull();
+    expect(box.shadowRoot!.querySelector("time")?.textContent).toBe(expectedDate);
     expect(box.shadowRoot!.querySelector("img")?.getAttribute("src")).toBe(
       "https://cdn.example/1.jpg",
     );
@@ -752,13 +759,29 @@ describe("tabs and Q&A", () => {
     );
     byText(el, "#ar-panel-qa button", "Ask a question")!.click();
     const form = q(el, "#ar-panel-qa form")!;
-    expect(form.textContent).toContain("We'll email you when it's answered");
+    const hint = (field: string) => {
+      const ids = form.querySelector(field)!.getAttribute("aria-describedby")!.split(" ");
+      return ids.map((id) => form.querySelector("#" + id)!.textContent);
+    };
+    expect(hint("input[autocomplete=name]")).toEqual([
+      "Leave this blank to hide your name from shoppers.",
+    ]);
+    expect(hint("input[type=email]")).toEqual([
+      "The store may use this to contact you. Shoppers won’t see it.",
+    ]);
+    const publicHint = "Your question may be public. Leave out personal details.";
+    expect(hint("textarea")).toEqual([publicHint]);
     const area = form.querySelector<HTMLTextAreaElement>("textarea")!;
     expect(area.getAttribute("maxlength")).toBe("1000");
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => form.textContent!.includes("Write your question."));
     expect(mock.submittedQuestions).toHaveLength(0);
+    expect(hint("textarea")).toEqual(["Write your question.", publicHint]);
     area.value = "Is it machine washable?";
+    form.querySelector<HTMLInputElement>("input[type=email]")!.value = "invalid";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(hint("textarea")).toEqual([publicHint]);
+    expect(hint("input[type=email]")[0]).toBe("Enter a valid email address.");
     form.querySelector<HTMLInputElement>("input[type=email]")!.value = "ana@example.com";
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => mock.submittedQuestions.length === 1);
@@ -770,10 +793,89 @@ describe("tabs and Q&A", () => {
     });
     await until(() =>
       q(el, "#ar-panel-qa")!.textContent!.includes(
-        "Thanks! Your question will appear once it is answered.",
+        "Thanks! The store will review your question before it can appear.",
       ),
     );
-    expect(events).toHaveLength(1);
+    expect(events).toEqual([{ productId: "p1" }]);
+    expect(mock.submittedQuestions[0]).not.toHaveProperty("authorDisplayName");
+    expect(q(el, "#ar-panel-qa")!.textContent).not.toContain("ana@example.com");
+  });
+
+  it("formats the UTC publication date in the theme language and tolerates invalid tags", () => {
+    const root = document.documentElement;
+    const initial = root.getAttribute("lang");
+    try {
+      const instant = "2025-04-21T23:59:59-06:00";
+      root.lang = "es";
+      expect(formatDate(instant)).toBe(
+        new Date("2025-04-22").toLocaleDateString("es", { dateStyle: "medium", timeZone: "UTC" }),
+      );
+      expect(formatDate("invalid")).toBe("");
+      for (const invalid of ["", "en-x", "unusable tag"]) {
+        root.lang = invalid;
+        expect(formatDate(instant)).toBe("Apr 22, 2025");
+      }
+    } finally {
+      if (initial === null) root.removeAttribute("lang");
+      else root.lang = initial;
+    }
+  });
+
+  it("localizes anonymous questions and treats names as literal text", async () => {
+    const labels = document.createElement("script");
+    labels.type = "application/json";
+    labels.setAttribute("data-archway-i18n", "");
+    labels.textContent = JSON.stringify({
+      qa_asked: "Pregunta de {name}",
+      qa_anonymous: "Anónimo",
+      qa_store: "Tienda",
+      qa_unanswered: "Sin respuestas",
+      qa_name_hint: "Sin nombre público",
+      qa_short: "Mínimo de {min} caracteres",
+    });
+    document.head.append(labels);
+    try {
+      setup({
+        questions: {
+          p1: [
+            {
+              id: "first",
+              body: "¿Hay otro color?",
+              authorDisplayName: " ",
+              answers: [
+                { authorKind: "merchant", body: "Pronto." },
+                { authorKind: "verified_buyer", body: "Sí." },
+              ],
+            },
+            {
+              id: "second",
+              body: "¿Es de algodón?",
+              authorDisplayName: "$&<b>Ada</b>",
+              answers: [],
+            },
+          ],
+        },
+      });
+      const el = await ready();
+      expect(q(el, "#question-first")!.textContent).toContain("Pregunta de Anónimo");
+      expect(qa(el, "#question-first strong").map((node) => node.textContent)).toEqual([
+        "Tienda",
+        "Anónimo",
+      ]);
+      const second = q(el, "#question-second")!;
+      expect(second.textContent).toContain("Pregunta de $&<b>Ada</b>");
+      expect(second.querySelector("b")).toBeNull();
+      expect(second.textContent).toContain("Sin respuestas");
+      byText(el, "#ar-panel-qa button", "Ask a question")!.click();
+      const form = q(el, "#ar-panel-qa form")!;
+      expect(form.textContent).toContain("Sin nombre público");
+      form.querySelector("textarea")!.value = "¿Sí?";
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+      expect(form.textContent).toContain("Mínimo de 8 caracteres");
+      expect(mock.submittedQuestions).toHaveLength(0);
+    } finally {
+      labels.remove();
+    }
   });
 
   it("asks for 8 characters and sends nothing shorter (W1-A gate)", async () => {
@@ -849,6 +951,9 @@ describe("tabs and Q&A", () => {
     respond(new Response("{}", { status: 422 }));
     await until(() => !!form.querySelector("[role=alert]"));
     expect(area.readOnly).toBe(false);
+    expect(form.querySelector("[role=alert]")?.textContent).toBe(
+      "Check your question and name. Remove any email addresses from these fields.",
+    );
     expect(area.value).toBe("Can I put this in the dryer?");
     cancel.click();
     expect(form.isConnected).toBe(false);

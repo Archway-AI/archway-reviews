@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { field, focusFirst } from "../src/elements/form.ts";
 import { ArchwayElement, readPageConfig } from "../src/elements/index.ts";
 import { createMockApi, type MockApi } from "../src/elements/mock-api.ts";
 // Loading the storefront entry registers every element and sets `window.ArchwayReviews`.
@@ -64,6 +65,64 @@ afterEach(() => {
   document.body.replaceChildren();
   document.getElementById("archway-reviews-config")?.remove();
   delete window.ArchwayReviewsConfig;
+});
+
+describe("storefront form accessibility", () => {
+  it.each(["radio", "checkbox"])("describes the fieldset when focusing a %s", (type) => {
+    const choices = document.createElement("div");
+    const input = document.createElement("input");
+    input.type = type;
+    input.id = "choice";
+    input.setAttribute("aria-describedby", "choice-help");
+    choices.append(input);
+    const group = field("Fit", choices, { group: true, hint: "How did the size feel?" });
+    document.body.append(group.el);
+    const fieldset = input.closest("fieldset")!;
+    const hint = fieldset.querySelector(".ar-hint")!;
+    expect(fieldset.getAttribute("aria-describedby")).toBe(hint.id);
+
+    group.error("Answer this question.");
+    focusFirst(group.control);
+    expect(document.activeElement).toBe(input);
+    const error = fieldset.querySelector("[role=alert]")!;
+    expect(fieldset.getAttribute("aria-describedby")).toBe(`${error.id} ${hint.id}`);
+    expect(fieldset.getAttribute("aria-invalid")).toBe("true");
+
+    group.error(null);
+    expect(error.isConnected).toBe(false);
+    expect(fieldset.hasAttribute("aria-invalid")).toBe(false);
+    expect(fieldset.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(input.id).toBe("choice");
+    expect(input.getAttribute("aria-describedby")).toBe("choice-help");
+  });
+
+  it("restores the rating picker's ARIA state after a correction", () => {
+    const picker = document.createElement("div");
+    picker.setAttribute("role", "radiogroup");
+    picker.setAttribute("aria-invalid", "false");
+    const rating = field("Rating", picker, { group: true });
+    rating.error("Select a rating.");
+    const error = rating.el.querySelector("[role=alert]")!;
+    expect(picker.getAttribute("aria-describedby")).toBe(error.id);
+    expect(picker.getAttribute("aria-invalid")).toBe("true");
+    rating.error(null);
+    expect(picker.hasAttribute("aria-describedby")).toBe(false);
+    expect(picker.getAttribute("aria-invalid")).toBe("false");
+  });
+
+  it("keeps an existing label target and descriptions when clearing a field error", () => {
+    const input = document.createElement("input");
+    input.id = "shop-email";
+    input.setAttribute("aria-describedby", "shop-policy");
+    const email = field("Email", input, { hint: "Optional" });
+    expect(email.el.querySelector("label")?.htmlFor).toBe("shop-email");
+    const hint = email.el.querySelector(".ar-hint")!;
+    email.error("Invalid email");
+    const error = email.el.querySelector("[role=alert]")!;
+    expect(input.getAttribute("aria-describedby")).toBe(`${error.id} shop-policy ${hint.id}`);
+    email.error(null);
+    expect(input.getAttribute("aria-describedby")).toBe(`shop-policy ${hint.id}`);
+  });
 });
 
 describe("window.ArchwayReviews.configure", () => {

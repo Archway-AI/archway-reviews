@@ -15,6 +15,9 @@ import {
   openLightbox,
   readPageConfig,
 } from "./elements/index.ts";
+import { h } from "./elements/dom.ts";
+import { text } from "./elements/base.ts";
+import { FLOATING_TAB_TAG } from "./elements/floating-tab.ts";
 
 declare global {
   interface Window {
@@ -26,23 +29,18 @@ declare global {
   }
 }
 
-function readFloatingTab(): Record<string, string> | null {
-  const { floatingTab, theme } = readPageConfig(document);
-  if (typeof floatingTab !== "object" || floatingTab === null) return null;
-  const { position, label } = floatingTab as Record<string, unknown>;
-  return {
-    position: position === "left" ? "left" : "right",
-    ...(typeof label === "string" && label ? { label } : {}),
-    ...(theme === "dark" || theme === "auto" ? { theme } : {}),
-  };
-}
-
 function addFloatingTab(): void {
-  const attrs = readFloatingTab();
-  if (!attrs || document.querySelector("archway-floating-tab")) return;
-  const tab = document.createElement("archway-floating-tab");
-  for (const [name, value] of Object.entries(attrs)) tab.setAttribute(name, value);
-  document.body.append(tab);
+  const { floatingTab, theme } = readPageConfig(document);
+  if (!floatingTab || typeof floatingTab !== "object" || document.querySelector(FLOATING_TAB_TAG))
+    return;
+  const { position, label } = floatingTab as Record<string, unknown>;
+  document.body.append(
+    h(FLOATING_TAB_TAG, {
+      position: position === "left" ? "left" : "right",
+      label: text(label),
+      theme: theme === "dark" || theme === "auto" ? theme : null,
+    }),
+  );
 }
 
 defineArchwayElements();

@@ -478,17 +478,14 @@ export function createApi(config: ApiConfig): ReviewsApi {
   const pk = encodeURIComponent(config.publicKey);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  async function request(
-    path: string,
-    init?: { method: string; body: unknown; signal?: AbortSignal | undefined },
-  ) {
+  async function request(path: string, payload?: object, signal?: AbortSignal) {
     const res = await doFetch(`${origin}${path}`, {
-      method: init?.method ?? "GET",
-      headers: init
+      method: payload ? "POST" : "GET",
+      headers: payload
         ? { accept: "application/json", "content-type": "application/json" }
         : { accept: "application/json" },
-      ...(init ? { body: JSON.stringify(init.body) } : {}),
-      ...(init?.signal ? { signal: init.signal } : {}),
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+      ...(signal ? { signal } : {}),
     });
     const text = await res.text();
     let body: unknown = null;
@@ -533,12 +530,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async ratingsBatch(productIds) {
       if (productIds.length === 0) return new Map();
-      return parseRatingsBatch(
-        await request(`/v1/${pk}/products/ratings-batch`, {
-          method: "POST",
-          body: { productIds },
-        }),
-      );
+      return parseRatingsBatch(await request(`/v1/${pk}/products/ratings-batch`, { productIds }));
     },
     questions: (productId) =>
       optional(
@@ -571,10 +563,10 @@ export function createApi(config: ApiConfig): ReviewsApi {
         [],
       ),
     async submitReview({ customAnswers, ...input }) {
-      const body = await request(`/v1/${pk}/reviews`, {
-        method: "POST",
-        body: Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
-      });
+      const body = await request(
+        `/v1/${pk}/reviews`,
+        Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
+      );
       const rec = isRec(body) ? body : {};
       return {
         state: rec.state === "published" ? "published" : "pending",
@@ -583,19 +575,19 @@ export function createApi(config: ApiConfig): ReviewsApi {
       };
     },
     async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
-      const result = await request(`${product(productId)}/questions`, {
-        method: "POST",
-        // Retrying a timed-out post reuses the same receipt.
-        signal: globalThis.AbortSignal?.timeout?.(30_000),
-        // A blank name or email is left out, never sent as an empty string.
-        body: {
+      const result = await request(
+        `${product(productId)}/questions`,
+        // JSON omits absent keys and blank optional fields.
+        {
           body,
-          ...(submissionId !== undefined ? { submissionId } : {}),
-          ...(authorDisplayName ? { authorDisplayName } : {}),
-          ...(email ? { email } : {}),
+          submissionId,
+          authorDisplayName: authorDisplayName || undefined,
+          email: email || undefined,
           website,
         },
-      });
+        // Retrying a timed-out post reuses the same receipt.
+        globalThis.AbortSignal?.timeout?.(30_000),
+      );
       if (
         !website.trim() &&
         (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
@@ -605,17 +597,11 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async vote(reviewId, vote) {
       return parseVote(
-        await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, {
-          method: "POST",
-          body: { vote },
-        }),
+        await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, { vote }),
       );
     },
     async report(reviewId, reason) {
-      await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, {
-        method: "POST",
-        body: { reason },
-      });
+      await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, { reason });
     },
     async uploadReviewMedia(reviewId, file, uploadToken) {
       const res = await doFetch(

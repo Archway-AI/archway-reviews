@@ -31,14 +31,23 @@ export function field(
   options: { hint?: string; group?: boolean } = {},
 ): Field {
   const id = `ar-f${++uid}`;
-  if (!options.group) control.id = id;
+  if (!options.group && !control.id) control.id = id;
+  const hintId = id + "-hint";
+  const errorId = id + "-error";
   const el = h(
     options.group ? "fieldset" : "div",
     { class: "ar-f" },
-    options.group ? h("legend", null, label) : h("label", { for: id }, label),
+    options.group ? h("legend", null, label) : h("label", { for: control.id }, label),
     control,
-    options.hint ? h("span", { class: "ar-muted ar-hint" }, options.hint) : null,
+    options.hint ? h("span", { class: "ar-muted ar-hint", id: hintId }, options.hint) : null,
   );
+  // Native choices use the fieldset. The star picker exposes its own radiogroup.
+  const target = options.group && !control.hasAttribute("role") ? el : control;
+  const originalInvalid = target.getAttribute("aria-invalid");
+  const descriptions = [target.getAttribute("aria-describedby"), options.hint && hintId]
+    .filter(Boolean)
+    .join(" ");
+  if (descriptions) target.setAttribute("aria-describedby", descriptions);
   let alert: HTMLElement | null = null;
   return {
     el,
@@ -46,12 +55,16 @@ export function field(
     error(message) {
       alert?.remove();
       alert = null;
-      control.removeAttribute("aria-invalid");
       if (message) {
-        alert = h("p", { class: "ar-err", role: "alert" }, message);
-        control.setAttribute("aria-invalid", "true");
+        alert = h("p", { class: "ar-err", role: "alert", id: errorId }, message);
         el.append(alert);
       }
+      const invalid = message ? "true" : originalInvalid;
+      if (invalid === null) target.removeAttribute("aria-invalid");
+      else target.setAttribute("aria-invalid", invalid);
+      const ids = message ? [errorId, descriptions].filter(Boolean).join(" ") : descriptions;
+      if (ids) target.setAttribute("aria-describedby", ids);
+      else target.removeAttribute("aria-describedby");
     },
   };
 }

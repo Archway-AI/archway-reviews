@@ -23,7 +23,7 @@ import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { appendNew, bar, cardActions, noMatches, ratingHead, reviewSort } from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
-import { activeIn, h, icon, ICONS, langDir, languageTag, plural, starLabel } from "./dom.ts";
+import { activeIn, h, icon, ICONS, langDir, plural, starLabel } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa } from "./qa.ts";
@@ -49,8 +49,6 @@ import { withForms } from "./lazy-forms.ts";
 export const REVIEWS_TAG = "archway-reviews";
 
 interface HubState {
-  /** First load. `loading` and `error` both leave the SSR slot showing. */
-  phase: "loading" | "ready" | "error";
   tab: "reviews" | "qa";
   query: ReviewQuery;
   reviews: readonly Review[];
@@ -70,7 +68,6 @@ interface HubState {
 }
 
 const initial = (): HubState => ({
-  phase: "loading",
   tab: "reviews",
   query: DEFAULT_QUERY,
   reviews: [],
@@ -160,6 +157,7 @@ export class ArchwayReviews extends ArchwayElement {
   #s: HubState = initial();
   #seq = 0;
   #started = false;
+  /** Unset until the first successful load. The server-rendered slot stays visible meanwhile. */
   #ui: Ui | null = null;
   #timer: ReturnType<typeof setTimeout> | undefined;
   readonly #cards = new Map<string, HTMLElement>();
@@ -179,7 +177,7 @@ export class ArchwayReviews extends ArchwayElement {
   }
 
   attributeChangedCallback(_name: string, before: string | null, after: string | null): void {
-    if (this.#started && before !== after) void this.#load();
+    if (before !== after) this.reload();
   }
 
   override readonly reload = () => {
@@ -197,16 +195,11 @@ export class ArchwayReviews extends ArchwayElement {
   #limit(): number {
     const n = Number(this.getAttribute("page-size"));
     if (Number.isInteger(n) && n >= 1 && n <= 50) return n;
-    return this.#s.phase === "ready" ? this.#s.config.pageSize : DEFAULT_DISPLAY.pageSize;
-  }
-
-  /** The shopper's locale: the `locale` attribute, else the page language. */
-  get #locale(): string | null {
-    return languageTag(this.getAttribute("locale") || this.ownerDocument.documentElement.lang);
+    return this.#s.config.pageSize;
   }
 
   get #translateTo(): string | null {
-    return this.#on("translate") ? this.#locale : null;
+    return this.#on("translate") ? this.widgetLocale : null;
   }
 
   /** Best effort and never throws. The first interaction also tags the Shopify cart. */
@@ -277,12 +270,11 @@ export class ArchwayReviews extends ArchwayElement {
       if (seq !== this.#seq) return;
       this.#s = {
         ...this.#s,
-        phase: "ready",
         ...page,
         aiSummary,
         attributes,
         questions,
-        rollup: rollup && rollup.groupKeys.length > 0 ? rollup : null,
+        rollup: rollup?.groupKeys.length ? rollup : null,
         mediaStrip,
         topics,
       };
@@ -291,7 +283,7 @@ export class ArchwayReviews extends ArchwayElement {
       this.#syncJsonLd(id);
       this.#track("widget_viewed");
     } catch {
-      if (seq === this.#seq) this.#s = { ...this.#s, phase: "error" };
+      if (seq === this.#seq) this.#ui = null;
     }
   }
 
@@ -453,6 +445,7 @@ export class ArchwayReviews extends ArchwayElement {
           "div",
           { role: "tabpanel", id: "ar-panel-qa", "aria-labelledby": "ar-tab-qa", hidden: true },
           buildQa({
+            locale: this.widgetLocale,
             api,
             productId: id,
             questions: this.#s.questions,
@@ -470,7 +463,7 @@ export class ArchwayReviews extends ArchwayElement {
       part: "topics",
       "aria-label": "Filter by AI-suggested topic",
     });
-    const locale = this.#locale;
+    const locale = this.widgetLocale;
     this.mount(
       h(
         "div",
@@ -559,7 +552,11 @@ export class ArchwayReviews extends ArchwayElement {
       mediaStrip.map((item, index) =>
         mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () => {
           this.#track("media_opened", { reviewId: item.review.id });
-          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge, shape });
+          openLightbox(mediaStrip, index, {
+            locale: this.widgetLocale,
+            showVerified: config.showVerifiedBadge,
+            shape,
+          });
         }),
       ),
     );
@@ -569,7 +566,7 @@ export class ArchwayReviews extends ArchwayElement {
 
   #render(focus?: string, controls = true): void {
     const ui = this.#ui;
-    if (!ui || this.#s.phase !== "ready") return;
+    if (!ui) return;
     const { query, filteredCount: total, reviews, list, nextCursor, tab } = this.#s;
     if (controls) {
       const key = focus ?? (activeIn(this.root) as HTMLElement | null)?.dataset.k;
@@ -594,7 +591,12 @@ export class ArchwayReviews extends ArchwayElement {
     const shape = starShape(this);
     const { config } = this.#s;
     const wired =
-      api && cardActions(api, () => this.#s.reviews, config, shape, { vote: true, report: true });
+      api &&
+      cardActions(api, () => this.#s.reviews, config, shape, {
+        locale: this.widgetLocale,
+        vote: true,
+        report: true,
+      });
     const actions = wired && {
       ...wired,
       openMedia: (review: Review, index: number) => {
@@ -606,6 +608,7 @@ export class ArchwayReviews extends ArchwayElement {
       let card = this.#cards.get(review.id);
       if (!card) {
         card = reviewCard(review, {
+          locale: this.widgetLocale,
           showVerified: config.showVerifiedBadge,
           showMedia: config.showPhotos,
           shape,
@@ -800,7 +803,7 @@ export class ArchwayReviews extends ArchwayElement {
     ];
     if (this.#on("show-qa"))
       defs.push(["qa", `${t("questions", "Questions & Answers")} (${this.#s.questions.length})`]);
-    return defs.map(([id, label]) =>
+    return defs.map(([id, label], at) =>
       h(
         "button",
         {
@@ -817,7 +820,6 @@ export class ArchwayReviews extends ArchwayElement {
             const key = (event as KeyboardEvent).key;
             if (key !== "ArrowLeft" && key !== "ArrowRight") return;
             event.preventDefault();
-            const at = defs.findIndex(([d]) => d === id);
             const next = defs[(at + (key === "ArrowRight" ? 1 : -1) + defs.length) % defs.length];
             if (next) this.#tab(next[0]);
           },

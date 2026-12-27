@@ -128,12 +128,16 @@ export class ArchwayFloatingTab extends ArchwayElement {
   #card(api: ReviewsApi, page: ReviewPage, review: Review) {
     const shape = starShape(this);
     return reviewCard(review, {
+      locale: this.widgetLocale,
       showVerified: page.config.showVerifiedBadge,
       showMedia: page.config.showPhotos,
       shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.#reviews, page.config, shape, { vote: true }),
+      actions: cardActions(api, () => this.#reviews, page.config, shape, {
+        vote: true,
+        locale: this.widgetLocale,
+      }),
     });
   }
 

@@ -10,7 +10,7 @@
 
 import { BASE_CSS } from "./styles.ts";
 import { createApi, type ApiConfig, type ReviewsApi } from "./api.ts";
-import { append, type Child } from "./dom.ts";
+import { append, languageTag, type Child } from "./dom.ts";
 import type { StarShape } from "./types.ts";
 
 declare global {
@@ -57,7 +57,7 @@ export function readPageConfig(doc: Document): Record<string, unknown> {
   }
 }
 
-const text = (value: unknown): string | undefined =>
+export const text = (value: unknown): string | undefined =>
   typeof value === "string" && value ? value : undefined;
 
 export abstract class ArchwayElement extends HTMLElement {
@@ -66,6 +66,11 @@ export abstract class ArchwayElement extends HTMLElement {
 
   /** Element CSS appended after `BASE_CSS`. */
   protected abstract readonly css: string;
+
+  /** Prefer the storefront override to the document language, including in overlays. */
+  protected get widgetLocale(): string | null {
+    return languageTag(this.getAttribute("locale") || this.ownerDocument.documentElement.lang);
+  }
 
   protected readonly root: ShadowRoot;
   #apiCache: { key: string; api: ReviewsApi } | null = null;

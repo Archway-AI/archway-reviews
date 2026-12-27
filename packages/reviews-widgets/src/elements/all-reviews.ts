@@ -7,7 +7,7 @@ import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
-import { h, langDir, languageTag, plural, reviewCount, starLabel, stars } from "./dom.ts";
+import { h, langDir, plural, reviewCount, starLabel, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -34,14 +34,8 @@ export const ALL_REVIEWS_TAG = "archway-all-reviews";
 /** `scope` attribute, else product when `product-id` is set, else all. */
 export function resolveScope(el: Element): Scope {
   const scope = el.getAttribute("scope");
-  const hasProduct = Boolean(el.getAttribute("product-id"));
-  const want: Scope =
-    scope === "product" || scope === "store" || scope === "all"
-      ? scope
-      : hasProduct
-        ? "product"
-        : "all";
-  return want === "product" && !hasProduct ? "all" : want;
+  if (scope === "store" || scope === "all") return scope;
+  return el.getAttribute("product-id") ? "product" : "all";
 }
 
 /** One page of a product list or a scoped (store / all) list. */
@@ -81,14 +75,18 @@ export function cardActions(
   reviews: () => readonly Review[],
   config: DisplayConfig,
   shape: StarShape,
-  wire: { vote?: boolean; report?: boolean } = {},
+  wire: { locale?: string | null; vote?: boolean; report?: boolean } = {},
 ): CardActions {
   return {
     openMedia: (review, mediaIndex) => {
       const items = mediaItems(reviews());
       const id = review.media[mediaIndex]?.id;
       const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-      openLightbox(items, Math.max(0, at), { showVerified: config.showVerifiedBadge, shape });
+      openLightbox(items, Math.max(0, at), {
+        showVerified: config.showVerifiedBadge,
+        shape,
+        locale: wire.locale ?? null,
+      });
     },
     ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
     ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
@@ -302,11 +300,13 @@ export class ArchwayAllReviews extends ArchwayElement {
     const scope = resolveScope(this);
     const shape = starShape(this);
     const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
+      locale: this.widgetLocale,
       vote: true,
       report: true,
     });
     const cards = fresh.map((review) =>
       reviewCard(review, {
+        locale: this.widgetLocale,
         showVerified: this.#config.showVerifiedBadge,
         showMedia: this.#config.showPhotos,
         shape,
@@ -338,9 +338,7 @@ export class ArchwayAllReviews extends ArchwayElement {
 
   #build(summary: RatingSummary): void {
     const shape = starShape(this);
-    const locale = languageTag(
-      this.getAttribute("locale") || this.ownerDocument.documentElement.lang,
-    );
+    const locale = this.widgetLocale;
     const heading =
       this.getAttribute("heading")?.trim() || t("customer_reviews", "Customer reviews");
     const chip = h(

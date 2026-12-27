@@ -90,7 +90,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     this.hidden = !reviews.length;
     if (this.hidden) return;
     const shape = starShape(this);
-    const actions = cardActions(api, () => reviews, config, shape);
+    const actions = cardActions(api, () => reviews, config, shape, { locale: this.widgetLocale });
     const slide = t("carousel_slide", "slide");
     const position = t("carousel_position", "{index} of {total}").replaceAll(
       "{total}",
@@ -107,6 +107,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           "aria-label": position.replaceAll("{index}", String(i + 1)),
         },
         reviewCard(review, {
+          locale: this.widgetLocale,
           showVerified: config.showVerifiedBadge,
           showMedia: config.showPhotos,
           shape,
