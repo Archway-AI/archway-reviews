@@ -160,6 +160,8 @@ export async function upsertRequestOrder(
     readonly hasSmsConsent?: boolean;
     readonly isTestOrder: boolean;
     readonly items: readonly OrderLineItemMeta[];
+    readonly incompleteShipment?: boolean;
+    readonly fulfillmentSnapshot?: boolean;
     readonly now: Date;
     /**
      * When true (customer/email is already erasure-locked under GDPR redaction), do not overwrite
@@ -325,6 +327,8 @@ export async function upsertRequestOrder(
        has_marketing_consent = case
          when $16 = 'preserve_and_revoke' then false
          when $16 = 'preserve_identity' then review_request_order.has_marketing_consent
+         -- A fulfillment snapshot may withdraw consent, never restore it.
+         when $19 then review_request_order.has_marketing_consent and excluded.has_marketing_consent
          else excluded.has_marketing_consent
        end,
        revoked_at = case
@@ -333,7 +337,13 @@ export async function upsertRequestOrder(
          else review_request_order.revoked_at
        end,
        is_test_order = review_request_order.is_test_order or excluded.is_test_order,
-       items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
+       items = case
+         when jsonb_array_length(excluded.items) > 0 then excluded.items
+         -- A supplied list with no usable lines invalidates coverage for the whole order.
+         when $18 and jsonb_array_length(review_request_order.items) > 0
+           then jsonb_set(review_request_order.items, '{0,quantity}', 'null'::jsonb)
+         else review_request_order.items
+       end,
        updated_at = excluded.updated_at
      where review_request_order.revoked_at is null`,
     [
@@ -354,6 +364,8 @@ export async function upsertRequestOrder(
       input.hasSmsConsent ?? false,
       identityMode,
       retainedHmacs,
+      input.incompleteShipment ?? false,
+      input.fulfillmentSnapshot ?? false,
     ],
   );
 }

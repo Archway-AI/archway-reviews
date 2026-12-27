@@ -72,6 +72,13 @@ function checkoutTotal(body: Record<string, unknown>, currencyCode: string): num
   return typeof units === "number" && Number.isSafeInteger(units) && units >= 0 ? units : null;
 }
 
+function hostId(value: unknown): string | null {
+  if (typeof value === "string" && isSafeKey(value)) return value;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? String(value)
+    : null;
+}
+
 function lineQuantity(value: unknown): number | null {
   if (value === undefined) return 1;
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -82,30 +89,27 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
   const items: OrderLineItemMeta[] = [];
   for (const raw of order.line_items) {
     if (!isRecord(raw)) continue;
-    const productId =
-      raw.product_id !== undefined && raw.product_id !== null ? String(raw.product_id) : "";
-    const lineItemId = raw.id !== undefined && raw.id !== null ? String(raw.id) : productId;
+    const productId = hostId(raw.product_id);
     if (!productId) continue;
-    const rawVariant = raw.variant_id;
-    const variantId =
-      typeof rawVariant === "string"
-        ? rawVariant
-        : typeof rawVariant === "number" && Number.isSafeInteger(rawVariant) && rawVariant > 0
-          ? String(rawVariant)
-          : "";
+    const lineItemId = hostId(raw.id);
+    const variantId = hostId(raw.variant_id);
     items.push({
-      ...(isSafeKey(variantId) ? { variantId } : {}),
-      lineItemId,
-      ...(raw.quantity === undefined ? {} : { quantity: lineQuantity(raw.quantity) }),
+      ...(variantId ? { variantId } : {}),
+      lineItemId: lineItemId ?? productId,
+      quantity: lineItemId ? lineQuantity(raw.quantity) : null,
       productId,
       title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",
       imageUrl: typeof raw.image_url === "string" ? raw.image_url : null,
     });
   }
-  return items;
+  // Keep displayable products, but never infer shipment coverage from a filtered order.
+  return items.length === order.line_items.length
+    ? items
+    : items.map((item) => ({ ...item, quantity: null }));
 }
 
 export interface ParsedOrderCreatedInput {
+  readonly incompleteShipment?: true;
   readonly cancelled?: true;
   readonly orderId: string;
   readonly customerId: string | null;
@@ -152,8 +156,10 @@ export function extractOrderCreatedInput(
         : null;
   const displayName = typeof customer?.first_name === "string" ? customer.first_name.trim() : null;
 
+  const items = parseOrderLineItems(body);
   return {
     orderId,
+    ...(body.line_items !== undefined && !items.length ? { incompleteShipment: true } : {}),
     ...(isCancelledOrderPayload(body) ? { cancelled: true } : {}),
     customerId,
     email,
@@ -161,7 +167,7 @@ export function extractOrderCreatedInput(
     hasMarketingConsent: body.buyer_accepts_marketing === true,
     ...extractSmsContact(customer),
     isTestOrder: body.test === true,
-    items: parseOrderLineItems(body),
+    items,
   };
 }
 
@@ -372,11 +378,24 @@ export function extractReviewAttributionInput(
   };
 }
 
-/** A shipment list alone does not establish full order fulfillment. Cancellation takes priority. */
-export function isActionableFulfillment(body: Record<string, unknown>): boolean {
-  return (
-    isCancelledOrderPayload(body) || (body.id != null && body.fulfillment_status === "fulfilled")
-  );
+/** Record changed lines and withdrawals even when the order cannot yet trigger a request. */
+export function extractOrderFulfillment(
+  body: Record<string, unknown>,
+  normalizeCustomerId?: (id: string) => string,
+) {
+  const orderId = hostId(body.id);
+  if (!orderId) return null;
+  const cancelled = isCancelledOrderPayload(body);
+  const fulfilled = body.fulfillment_status === "fulfilled";
+  const hasSnapshot =
+    body.line_items !== undefined ||
+    (body.buyer_accepts_marketing === false &&
+      (body.fulfillment_status !== undefined || isOrderPayload(body)));
+  if (!cancelled && !fulfilled && !hasSnapshot) return null;
+  const snapshot = hasSnapshot
+    ? { ...extractOrderCreatedInput(body, normalizeCustomerId), fulfillmentSnapshot: true as const }
+    : null;
+  return { orderId, cancelled, fulfilled, snapshot };
 }
 
 export function isCancelledOrderPayload(body: Record<string, unknown>): boolean {
@@ -413,8 +432,12 @@ export function extractDeliveredShipment(
   if (topic === "fulfillments/update" && body.shipment_status !== "delivered") return null;
   if (topic === "fulfillment_events/create" && body.status !== "delivered") return null;
   if (body.fulfillment_status !== undefined && body.fulfillment_status !== "fulfilled") return null;
-  if (body.order_id === undefined || body.order_id === null) return null;
-  const orderId = String(body.order_id).trim();
+  if (body.cancelled_at != null || body.cancel_reason != null || body.financial_status === "voided")
+    return null;
+  if (body.status !== undefined && body.status !== "success" && body.status !== "delivered")
+    return null;
+  if (body.shipment_status !== undefined && body.shipment_status !== "delivered") return null;
+  const orderId = hostId(body.order_id);
   if (!orderId) return null;
 
   const quantities = new Map<string, number>();
@@ -422,11 +445,9 @@ export function extractDeliveredShipment(
   if (!Array.isArray(body.line_items) || body.line_items.length === 0) return null;
   for (const line of body.line_items) {
     if (!isRecord(line)) return null;
-    const id = line.id;
-    if (typeof id !== "string" && !Number.isSafeInteger(id)) return null;
-    const key = String(id);
+    const key = hostId(line.id);
     const quantity = lineQuantity(line.quantity);
-    if (!isSafeKey(key) || quantity === null || quantities.has(key)) return null;
+    if (!key || quantity === null || quantities.has(key)) return null;
     quantities.set(key, quantity);
   }
   return { orderId, quantities };

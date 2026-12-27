@@ -190,16 +190,20 @@ function shipmentCoversOrder(
 ): boolean {
   // A shipment without lines can only establish delivery of a single unit.
   if (quantities.size === 0) {
-    return items.length === 1 && (items[0]!.quantity === undefined || items[0]!.quantity === 1);
+    return items.length === 1 && items[0]!.quantity === 1;
   }
   return (
     quantities.size === items.length &&
     new Set(items.map((item) => item.lineItemId)).size === items.length &&
-    items.every(({ lineItemId, quantity = 1 }) => quantities.get(lineItemId) === quantity)
+    items.every(
+      ({ lineItemId, quantity }) => quantity != null && quantities.get(lineItemId) === quantity,
+    )
   );
 }
 
 export interface OrderCreatedInput {
+  readonly incompleteShipment?: true;
+  readonly fulfillmentSnapshot?: true;
   /** Positive cancellation evidence only. An older active snapshot never reopens the order. */
   readonly cancelled?: true;
   readonly orderId: string;
@@ -1938,6 +1942,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           hasSmsConsent,
           isTestOrder: input.isTestOrder,
           items: input.items,
+          incompleteShipment: input.incompleteShipment ?? false,
+          fulfillmentSnapshot: input.fulfillmentSnapshot ?? false,
           now,
           preserveExistingEmail,
           identityUpdateMode,

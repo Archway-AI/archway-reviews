@@ -23,7 +23,7 @@ import {
   extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isActionableFulfillment,
+  extractOrderFulfillment,
   canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
@@ -356,24 +356,17 @@ export function createShopifyShellBridgeHandler(
         }
 
         if (topic === "orders/fulfilled") {
-          if (!isActionableFulfillment(orderBody)) {
-            return respond(200, { status: "ignored", tenantId });
-          }
-          const orderId = String(orderBody.id);
-          // Seed the order context idempotently when Shopify sends the full order payload so orders
-          // placed right before Reviews was turned on still schedule review requests on fulfillment.
-          const fullOrder = isOrderPayload(orderBody);
-          if (fullOrder) {
-            const orderInput = extractOrderCreatedInput(orderBody);
-            await deps.requests.recordOrderCreated(tenantId, orderInput);
-          }
-          if (isCancelledOrderPayload(orderBody)) {
-            if (!fullOrder)
+          const fulfillment = extractOrderFulfillment(orderBody);
+          if (!fulfillment) return respond(200, { status: "ignored", tenantId });
+          const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
+          if (snapshot) await deps.requests.recordOrderCreated(tenantId, snapshot);
+          if (cancelled) {
+            if (!snapshot)
               await deps.requests.handleOrderCancelled(tenantId, orderId, {
                 rememberIfMissing: canRememberCancellation(orderBody),
               });
             await removeReviewAttribution(deps.attribution, tenantId, orderId);
-          } else {
+          } else if (fulfilled) {
             await deps.requests.handleOrderFulfilled(tenantId, orderId);
           }
           return respond(200, { status: "accepted", tenantId, orderId });

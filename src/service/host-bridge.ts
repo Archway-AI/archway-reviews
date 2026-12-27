@@ -40,7 +40,7 @@ import {
   extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isActionableFulfillment,
+  extractOrderFulfillment,
   canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
@@ -488,17 +488,20 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "orders/fulfilled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || !isActionableFulfillment(body)) return;
-        const orderId = String(body.id);
+        if (!body) return;
+        const fulfillment = extractOrderFulfillment(body, hostCustomerId);
+        if (!fulfillment) return;
+        const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        if (isCancelledOrderPayload(body)) {
+        if (cancelled) {
           await deps.requests.handleOrderCancelled(tenantId, orderId, {
             rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
           });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return;
         }
-        await deps.requests.handleOrderFulfilled(tenantId, orderId);
+        if (snapshot) await deps.requests.recordOrderCreated(tenantId, snapshot);
+        if (fulfilled) await deps.requests.handleOrderFulfilled(tenantId, orderId);
       },
 
       "orders/cancelled": async (event) => {

@@ -693,6 +693,128 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   );
 
   it.each(["shopify", "commerce"] as const)(
+    "holds uncertain %s deliveries until explicit full fulfillment",
+    async (host) => {
+      const shop = host + "-uncertain.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100, quantity: 1 };
+      const snapshot = (id: number, line_items: unknown[]) =>
+        deliver("orders/create", {
+          id,
+          email: `buyer-${id}@example.com`,
+          buyer_accepts_marketing: true,
+          line_items,
+        });
+      const shipment = (order_id: number, fields: Record<string, unknown> = {}) =>
+        deliver("fulfillments/update", { order_id, shipment_status: "delivered", ...fields });
+
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "401",
+        email: "buyer-401@example.com",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "11", productId: "100", title: "Legacy mug", imageUrl: null }],
+      });
+      await shipment(401);
+      await shipment(401, { line_items: [mug] });
+      await snapshot(402, [mug, { id: 12, product_id: null, quantity: 2 }]);
+      await shipment(402, { line_items: [mug] });
+      await shipment(402);
+      await snapshot(403, [{ product_id: 100, quantity: 1 }]);
+      await shipment(403, { line_items: [{ id: 100, quantity: 1 }] });
+      await shipment(403);
+      await snapshot(404, [mug]);
+      await snapshot(404, [{ id: 12, product_id: null }]);
+      await shipment(404, { line_items: [mug] });
+      await snapshot(405, [mug]);
+      await shipment(405, { status: "cancelled" });
+      await snapshot(406, [mug]);
+      await shipment(406, { financial_status: "voided" });
+      await snapshot(407, [mug]);
+      await snapshot(407, []);
+      await shipment(407);
+      const ids = [401, 402, 403, 404, 405, 406, 407];
+      const held = await w.pool.query(
+        `select order_id from review_request_order where tenant_id=$1 and delivered_at is null
+           and fulfilled_at is null and jsonb_array_length(items) = 1 order by order_id`,
+        [tenantId],
+      );
+      expect(held.rows.map((row) => row.order_id)).toEqual(ids.map(String));
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("held");
+      expect(capture.sent).toHaveLength(0);
+      for (const id of ids)
+        await deliver("orders/fulfilled", { id, fulfillment_status: "fulfilled" });
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("fallback");
+      expect(capture.sent.map((m) => m.toEmail).toSorted()).toEqual(
+        ids.map((id) => `buyer-${id}@example.com`),
+      );
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps changed lines and consent withdrawal in a partial %s fulfillment snapshot",
+    async (host) => {
+      const shop = host + "-partial-snapshot.myshopify.com";
+      const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(tenantId);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100 };
+      const book = { id: 12, product_id: 200 };
+      const original = {
+        id: 501,
+        email: "buyer-501@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [mug],
+      };
+      await deliver("orders/create", original);
+      const changed = { ...original, line_items: [mug, book], fulfillment_status: "partial" };
+      await deliver("orders/fulfilled", { ...changed, buyer_accepts_marketing: false });
+      await deliver("fulfillments/update", {
+        order_id: 501,
+        shipment_status: "delivered",
+        line_items: [mug],
+      });
+      const state = await w.pool.query(
+        `select has_marketing_consent, jsonb_array_length(items) as lines, delivered_at, fulfilled_at
+          from review_request_order where tenant_id=$1 and order_id='501'`,
+        [tenantId],
+      );
+      expect(state.rows).toEqual([
+        { has_marketing_consent: false, lines: 2, delivered_at: null, fulfilled_at: null },
+      ]);
+      await deliver("orders/fulfilled", { ...changed, fulfillment_status: "fulfilled" });
+
+      await deliver("orders/create", { ...original, id: 502, email: "buyer-502@example.com" });
+      await deliver("orders/fulfilled", {
+        id: 502,
+        buyer_accepts_marketing: false,
+        fulfillment_status: "partial",
+      });
+      await deliver("orders/create", { ...original, id: 503, email: "buyer-503@example.com" });
+      await deliver("orders/fulfilled", {
+        id: 503,
+        order_number: 503,
+        fulfillment_status: "partial",
+      });
+      for (const order_id of [502, 503]) {
+        await deliver("fulfillments/update", { order_id, shipment_status: "delivered" });
+      }
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("withdrawn");
+      expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["buyer-503@example.com"]);
+      expect((await requests.healthCard(tenantId)).byExitReason.no_consent).toBe(2);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
     "keeps %s requests and reminders independent of refund snapshots and ratings",
     async (host) => {
       const shop = host + "-financial.myshopify.com";

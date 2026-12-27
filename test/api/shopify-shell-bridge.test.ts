@@ -699,6 +699,52 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
         );
         expect(firstCancellation.rows).toEqual([{ cancelled: true, state: null }]);
       }
+      const line = { id: 31, product_id: 551 };
+      const original = {
+        id: 88007,
+        email: "split@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [line],
+      };
+      for (const [topic, body] of [
+        ["orders/paid", original],
+        [
+          "orders/fulfilled",
+          {
+            ...original,
+            fulfillment_status: "partial",
+            buyer_accepts_marketing: false,
+            line_items: [line, { id: 32, product_id: 552 }],
+            fulfillments: [{ line_items: [line] }],
+          },
+        ],
+        [
+          "fulfillments/update",
+          { order_id: original.id, shipment_status: "delivered", line_items: [line] },
+        ],
+      ] as const) {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain: "orders-alpha.myshopify.com",
+              shopId: "5001",
+              topic,
+              body: JSON.stringify(body),
+            },
+            { nowMs },
+          ),
+        );
+        expect(response.status).toBe(200);
+      }
+      const partial = await w.pool.query(
+        `select o.has_marketing_consent, jsonb_array_length(o.items) as lines, r.state
+         from review_request_order o left join request r using (tenant_id, order_id)
+         where o.tenant_id=$1 and o.order_id='88007'`,
+        [tenantA],
+      );
+      expect(partial.rows).toEqual([{ has_marketing_consent: false, lines: 2, state: null }]);
+
       // 3. Uninstalled tenant skips order events cleanly instead of throwing.
       await app(
         signedBridgeRequest(
