@@ -100,7 +100,7 @@ without a host installation record is checked against the tenant row alone.
   `matchedFields` counts matching checked fields by identity. It cannot
   establish parity for author details, media, orders, incentives,
   translations, edited drafts or provider delivery.
-- **Review language** applies to linked reviews outside erasure. The CSV readers use the first valid primary language from `language`, `review_language`, `locale`, `lang` and `language_code` in that order. The Spanish template accepts `Idioma de la reseña` for `language`. Normalization discards region and script and maps legacy aliases such as `iw` to `he`.
+- **Review language** applies to linked reviews outside erasure. The CSV readers use the first valid primary language from `language`, `review_language`, `locale`, `lang` and `language_code` in that order. The Spanish template accepts `Idioma de la reseña` for `language`. Normalization discards region and script and maps legacy aliases such as `iw` to `he`. Compound tags must pass a syntax check. This does not verify registry membership or the actual language of the text.
   `languageChecks` counts unambiguous source declarations. A missing or different stored code increments `languageDifferences`. Invalid nonblank tags and disagreements between normalized codes increment `unresolvedLanguages` instead. Either discrepancy requires investigation. Blank declarations leave detection to the importer and do not count as verified language. The report includes counts and row positions only. Reconciliation does not change previously imported values or approve publication.
 - **Examples** contains at most 25 before and after positions with a reason.
   Source identifiers, customer text, file digests, account names and tenant

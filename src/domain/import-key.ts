@@ -21,14 +21,26 @@ export * from "./csv-vendors.ts";
 /** Export columns that carry a review's language or locale, checked in this order. */
 const LANGUAGE_COLUMNS = ["language", "review_language", "locale", "lang", "language_code"];
 
+function declaredLanguage(value: string): string | null {
+  const language = normalizeLanguageTag(value);
+  if (!language || /^[a-z]{2}(?:[-_](?:[a-z]{2}|[0-9]{3}))?$/i.test(value)) return language;
+  // A valid primary code alone cannot establish the syntax of a compound tag.
+  try {
+    Intl.getCanonicalLocales(value.replaceAll("_", "-"));
+    return language;
+  } catch {
+    return null;
+  }
+}
+
 /** Import keeps the first valid tag. Reconciliation also checks the other declarations. */
 export function importLanguage(record: Readonly<Record<string, string>>) {
   let language: string | null = null;
   let unresolvedLanguage = false;
   for (const column of LANGUAGE_COLUMNS) {
-    const value = record[column];
-    if (!value?.trim()) continue;
-    const normalized = normalizeLanguageTag(value);
+    const value = record[column]?.trim();
+    if (!value) continue;
+    const normalized = declaredLanguage(value);
     if (!normalized || (language && language !== normalized)) unresolvedLanguage = true;
     language ??= normalized;
   }

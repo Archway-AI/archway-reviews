@@ -51,6 +51,8 @@ it.each(pairs)("preserves the primary review language for $vendor CSV", ({ parse
   for (const headings of [native + ",language", header + ",Idioma de la reseña"]) {
     expect(parse(headings + "\n" + data)).toMatchObject([{ sourceId: "a", language: "pt" }]);
   }
+  const mixed = data.replace("pt_BR", "en-A,ja");
+  expect(parse(native + ",language,locale\n" + mixed)).toMatchObject([{ language: "ja" }]);
   expect(() => parse(header + ",language,Idioma de la reseña\n" + data + ",es")).toThrow();
 });
 

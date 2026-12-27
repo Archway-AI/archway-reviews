@@ -151,6 +151,9 @@ it.each(cases)(
       text("invalid") + ",not a language,",
       text("conflict") + ",es-MX,en",
       text("mixed") + ",invalid,ja",
+      text("incomplete") + ",en-A,ja",
+      text("digit") + ",es-1,",
+      text("duplicate-region") + ",en-US-US,",
     ];
     const { a, b, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
       header: headers[vendor] + ",language,lang",
@@ -162,7 +165,7 @@ it.each(cases)(
       needsReview: true,
       snapshot: {
         matchedFields: 0,
-        unresolvedLanguages: 3,
+        unresolvedLanguages: 6,
         languageChecks: 0,
         languageDifferences: 0,
       },
