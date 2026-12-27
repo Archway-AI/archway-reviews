@@ -18,6 +18,7 @@ const NO_DELETE = [
   "decision",
   "email_opt_out_inbox",
   "erasure_tombstone",
+  "incentive_additional_receipt",
   "publish_policy",
   "request_policy",
   "review",
@@ -35,6 +36,7 @@ const NO_UPDATE = [
   "email_opt_out_inbox",
   "erasure_tombstone",
   "import_reply_restriction",
+  "incentive_additional_receipt",
   "publish_policy",
   "reply_command",
   "request_policy",
@@ -701,6 +703,19 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
     expect(rows.length).toBeGreaterThan(50);
     expect(lacking("delete")).toEqual(NO_DELETE);
     expect(lacking("update")).toEqual(NO_UPDATE);
+    const writable = await w.pool.query<{ columnName: string }>(
+      `select attname as "columnName" from pg_attribute
+       where attrelid = 'public.incentive_additional_receipt'::regclass
+         and attnum > 0 and not attisdropped
+         and has_column_privilege('reviews_app', attrelid, attnum, 'UPDATE')
+       order by attname`,
+    );
+    expect(writable.rows.map((row) => row.columnName)).toEqual([
+      "revocation_attempts",
+      "revocation_next_attempt_at",
+      "revocation_pending",
+      "revoked_at",
+    ]);
     expect(lacking("select")).toEqual([]);
     expect(lacking("insert")).toEqual(["schema_migrations"]);
     expect(
