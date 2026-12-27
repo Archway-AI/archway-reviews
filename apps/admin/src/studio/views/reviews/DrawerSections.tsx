@@ -395,6 +395,21 @@ function ReplyEditor(props: {
 
 type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
 
+function refusedReplySource(error: unknown): boolean {
+  if (!(error instanceof ReviewsAdminApiError)) return false;
+  const detail = error.detail as { readonly reason?: unknown } | null;
+  return (
+    (error.status === 409 && error.code === "stale_revision") ||
+    (error.status === 404 && error.code === "not_found") ||
+    (error.status === 409 &&
+      error.code === "illegal_transition" &&
+      detail?.reason === "tenant_inactive") ||
+    (error.status === 422 &&
+      error.code === "invalid_content" &&
+      detail?.reason === "personal_info_redacted")
+  );
+}
+
 export function ReplyComposer(props: {
   readonly item: DecidedItem;
   readonly autoFocus?: boolean;
@@ -473,11 +488,8 @@ export function ReplyComposer(props: {
   }
 
   function handleSourceError(error: unknown, firstSend = false): never {
-    if (
-      error instanceof ReviewsAdminApiError &&
-      error.status === 409 &&
-      error.code === "stale_revision"
-    ) {
+    if (refusedReplySource(error)) {
+      // A refusal only rules out delivery for this attempt, never for an earlier retry.
       if (firstSend) commandId.current = null;
       setAiReview((current) => (current === "manual" ? current : "stale"));
       invalidate();
@@ -547,12 +559,13 @@ export function ReplyComposer(props: {
     },
   );
 
+  const checkDelivery = send.error != null && commandId.current !== null;
   return (
     <SectionCard
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
-      {props.item.replyCount > 0 || hasPosted ? (
+      {props.item.replyCount > 0 || hasPosted || checkDelivery ? (
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
@@ -610,7 +623,7 @@ export function ReplyComposer(props: {
           />
         )}
       </Field>
-      {send.error != null && commandId.current ? (
+      {checkDelivery ? (
         <p role="alert" className="text-sm text-ds-warning">
           Check delivery and reply history before clearing this draft. The last attempt may have
           succeeded.
