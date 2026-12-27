@@ -338,7 +338,7 @@ fn main() -> ExitCode {
         Some(false) => ExitCode::from(1),
         None => {
             eprintln!(
-                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256 [--summary]] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects."
+                "Unable to compare snapshots. Supply source.json candidate.json [--inventory catalog.json [--receipt file sha256] [--source-part file | --candidate-part file | --inventory-part file]...]. Check file bounds and unique subjects."
             );
             ExitCode::from(2)
         }
