@@ -25,6 +25,8 @@ const question = {
   email: "sam@example.com",
 };
 const answer = { authorKind: "merchant" as const, body: "Yes, it fits." };
+const questionUrl = (key: string) =>
+  "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
 const fit = { attributeKey: "fit", attributeLabel: "Fit", valueText: "Small", numericScale: 2 };
 const summary = {
   summaryText: "Customers like the shape but some find the cup too small.",
@@ -622,16 +624,14 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
           qaAndAi: service,
           publicRateLimitPerMinute: 30,
         });
-        const path = (key: string) =>
-          "https://reviews.example/v1/public/" + key + "/products/prod-1/questions";
-        const url = path(publicKey);
+        const url = questionUrl(publicKey);
         const input = { ...question, submissionId: "bc594697-dcd8-48fb-9f89-7364a52bd9ef" };
         const responses = await Promise.all([route(post(url, input)), route(post(url, input))]);
         expect(responses.map((r) => r.status)).toEqual([201, 201]);
         const receipt = (await responses[0]!.json()) as { id: string };
         expect(await responses[1]!.json()).toEqual(receipt);
         expect(events).toHaveBeenCalledTimes(1);
-        expect(Object.keys(receipt).sort()).toEqual([
+        expect(Object.keys(receipt).toSorted()).toEqual([
           "authorDisplayName",
           "body",
           "id",
@@ -661,7 +661,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
           expect((await route(post(url, { ...input, submissionId }))).status).toBe(400);
         }
         const other = await w.tenant();
-        const different = await route(post(path(other.publicKey), input));
+        const different = await route(post(questionUrl(other.publicKey), input));
         expect(different.status).toBe(201);
         expect(await different.json()).not.toMatchObject({ id: receipt.id });
         expect(await service.eraseQaForEmail(id, question.email)).toBe(1);
