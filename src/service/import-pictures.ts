@@ -265,7 +265,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             ...picture,
             tenantId,
             reviewId,
-            // A published review has no later step that would let a waiting picture go live.
+            // Publishing the review text cannot release a photo held by the source.
+            // A person can approve that image separately once reuse is authorized.
+            requiresMediaApproval: !origin.publicAtSource,
             status: published ? "published" : "pending",
             now,
           });

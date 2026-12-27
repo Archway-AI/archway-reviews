@@ -1,12 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
+import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
+import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
+import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
 import { createImportPictures } from "../../src/service/import-pictures.ts";
 import { createImportService, type CsvImportFormat } from "../../src/service/importers.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
 import { parseOkendoCsv } from "../../src/domain/import-key.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { createWorld, type World } from "../support/world.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { agent, createWorld, lead, moderator, type World } from "../support/world.ts";
 
 /** The smallest JPEG the checks accept. The width tells one picture from another. */
 const jpeg = (width: number) =>
@@ -305,4 +312,223 @@ describe("pictures of imported reviews", () => {
     expect(await s.copy(payload)).toMatchObject({ next: null, added: 0 });
     expect(s.fetched).toEqual([]);
   });
+});
+
+const photoFormats = [
+  {
+    format: "yotpo",
+    header:
+      "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Review Status,Published Image URL",
+  },
+  { format: "judgeme", header: "id,product_id,rating,body,review_date,curated,picture_urls" },
+  { format: "okendo", header: "reviewId,productId,rating,body,dateCreated,status,imageUrls" },
+] as const;
+
+describe("CSV picture recovery through the admin API", () => {
+  let w: World;
+  let pool: Awaited<ReturnType<typeof reviewsAppPool>>;
+  beforeAll(async () => {
+    w = await createWorld();
+    pool = await reviewsAppPool(w.pool);
+  });
+  afterAll(async () => {
+    await pool.end();
+    await w.close();
+  });
+
+  for (const host of ["shopify", "commerce"] as const) {
+    it.each(photoFormats)(
+      `recovers $format pictures on ${host} without releasing held images`,
+      async ({ format, header }) => {
+        const deps = {
+          pool,
+          clock: w.clock,
+          keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+          resolveProductId: ({ productId }: { productId: string | null }) => productId,
+        };
+        const core = createReviewCore(deps);
+        const tenant = await core.createTenant({ host, shopKey: `${host}-${format}.example.org` });
+        const other = await core.createTenant({
+          host,
+          shopKey: `other-${host}-${format}.example.org`,
+        });
+        const storage = createInMemoryMediaStorage();
+        const fetched: number[] = [];
+        const media = createRemoteMediaImporter({
+          putMediaBlob: storage.putMediaBlob,
+          resolveHostIps: async () => ["93.184.216.34"],
+          fetchImpl: async (url) => {
+            const n = Number(/\/(\d+)\.jpg$/.exec(String(url))![1]);
+            fetched.push(n);
+            return n === 31 ? new Response(null, { status: 403 }) : new Response(jpeg(n));
+          },
+        });
+        // Rebuild the handler every time. Only committed rows and stored blobs survive a retry.
+        const handler = (auth: AdminAuthContext | null) =>
+          createAdminModerationHandler({
+            core,
+            requests: { healthCard: () => Promise.reject(new Error("not used")) },
+            authenticate: async () => auth,
+            importer: createImportService({ ...deps, core }),
+            importPictures: createImportPictures({
+              ...deps,
+              media,
+              deleteMediaBlob: storage.deleteMediaBlob,
+              startFetchesForMs: 0,
+            }),
+          });
+        const owner = { tenantId: tenant.id, actor: lead };
+        const client = createReviewsAdminClient({
+          baseUrl: "https://reviews.example.org",
+          fetchImpl: async (url, init) => handler(owner)(new Request(String(url), init)),
+        });
+        const post = (path: string, body: unknown, auth: AdminAuthContext | null = owner) => {
+          return handler(auth)(
+            new Request("https://reviews.example.org/v1/admin/" + path, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            }),
+          );
+        };
+        const reads = createPublicReads(pool);
+        const publicHandler = createPublicReadHandler({
+          pool,
+          reads,
+          getMediaBlob: storage.getMediaBlob,
+        });
+        const download = (mediaId: string, key = tenant.publicKey) =>
+          publicHandler(new Request(`https://reviews.example.org/v1/${key}/media/${mediaId}`));
+        const line = (id: number, status: string, photos: number[]) =>
+          `review-${id},${format === "okendo" ? "shopify-" : ""}${id},4,Experience ${id},2026-11-28,${status},"${photos.map(picture).join(",")}"`;
+        const pictureFile = (link: number) =>
+          [
+            header,
+            line(41, "published", [11, 12, 13]),
+            line(42, "published", [14, link, 16]),
+            line(43, "hidden", [17]),
+            line(44, "published", []),
+          ].join("\n");
+        const payload = pictureFile(31);
+        const transfer = (csv: string, from = 0) =>
+          client.copyImportPictures({ format, payload: csv, from });
+        for (const auth of [
+          null,
+          { tenantId: tenant.id, actor: moderator },
+          { tenantId: tenant.id, actor: agent },
+        ]) {
+          for (const path of ["imports", "imports/pictures"]) {
+            expect((await post(path, { format, payload }, auth)).status).toBe(auth ? 403 : 401);
+          }
+        }
+        expect(fetched).toEqual([]);
+        expect(await client.runImport({ format, payload })).toMatchObject({
+          counts: { created: 4, publishedOnImport: 3, queuedForModeration: 1 },
+        });
+        expect((await post("imports", { format, payload })).status).toBe(409);
+        expect(
+          await (
+            await post("imports/pictures", { format, payload }, { tenantId: other.id, actor: lead })
+          ).json(),
+        ).toEqual({ next: null, added: 0, failed: 0, refused: 0 });
+        expect(fetched).toEqual([]);
+        const before = performance.now();
+        const cpu = process.cpuUsage();
+        const report = await transfer(payload);
+        expect(report).toEqual({ next: 2, added: 5, refused: 1, failed: 0 });
+        expect(storage.listKeys()).toHaveLength(5);
+        const resumed = await transfer(payload, report.next!);
+        expect(resumed).toEqual({ next: null, added: 1, refused: 0, failed: 0 });
+        const refreshed = pictureFile(15);
+        const retry = await client.runImport({ format, payload: refreshed });
+        expect(retry).toMatchObject({ counts: { merged: 4, created: 0 } });
+        expect(await transfer(refreshed)).toEqual({
+          next: null,
+          added: 1,
+          refused: 0,
+          failed: 0,
+        });
+        expect(storage.listKeys()).toHaveLength(7);
+        const spent = process.cpuUsage(cpu);
+        console.info(
+          JSON.stringify({
+            phase: "picture-recovery",
+            host,
+            format,
+            wallMs: Math.round(performance.now() - before),
+            nodeCpuMs: Math.round((spent.user + spent.system) / 1000),
+            peakRssKiB: process.resourceUsage().maxRSS,
+            fetches: fetched.length,
+          }),
+        );
+        expect(fetched.toSorted()).toEqual([11, 12, 13, 14, 14, 15, 16, 16, 17, 31]);
+        fetched.length = 0;
+        for (const input of [
+          payload,
+          refreshed,
+          [header, line(44, "hidden", [18]), line(44, "", [19])].join("\n"),
+        ]) {
+          expect(await transfer(input)).toEqual({
+            next: null,
+            added: 0,
+            refused: 0,
+            failed: 0,
+          });
+        }
+        expect(fetched).toEqual([]);
+        const photos = await withTenantTransaction(
+          pool,
+          tenant.id,
+          async (db) =>
+            (
+              await db.query<{ id: string; review: string; width: number; status: string }>(
+                "select id,review_id as review,width,status from review_media where tenant_id=$1 order by width",
+                [tenant.id],
+              )
+            ).rows,
+        );
+        expect(photos.map((p) => p.width)).toEqual([11, 12, 13, 14, 15, 16, 17]);
+        const held = photos[6]!;
+        expect(held.status).toBe("pending");
+        expect(await reads.review(tenant.id, held.review)).toBeNull();
+        expect((await download(held.id)).status).toBe(404);
+        expect((await download(photos[0]!.id, other.publicKey)).status).toBe(404);
+        const recovered = await download(photos[4]!.id);
+        expect(recovered.status).toBe(200);
+        expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(jpeg(15));
+        expect(
+          (await reads.productPage(tenant.id, "42", { mediaUrlFor: (id) => id })).reviews[0]?.media
+            .map((m) => m.width)
+            .toSorted(),
+        ).toEqual([14, 15, 16]);
+        const item = "moderation/items/" + held.review;
+        expect(
+          (
+            await post(item + "/decide", {
+              commandId: "publish-review",
+              decision: { action: "publish", revision: 1 },
+            })
+          ).status,
+        ).toBe(200);
+        expect((await download(held.id)).status).toBe(404);
+        expect((await reads.review(tenant.id, held.review, (id) => id))?.media).toEqual([]);
+        const restore = item + "/media/" + held.id + "/decide";
+        expect(
+          (await post(restore, { action: "restore" }, { tenantId: other.id, actor: lead })).status,
+        ).toBe(404);
+        expect(
+          (await post(restore, { action: "restore" }, { tenantId: tenant.id, actor: agent }))
+            .status,
+        ).toBe(403);
+        expect((await download(held.id)).status).toBe(404);
+        // Approval is a separate human decision on this synthetic fixture.
+        expect((await post(restore, { action: "restore" })).status).toBe(200);
+        expect(
+          (await reads.review(tenant.id, held.review, (id) => id))?.media.map((m) => m.id),
+        ).toEqual([held.id]);
+        expect((await download(held.id)).status).toBe(200);
+        expect(fetched).toEqual([]);
+      },
+    );
+  }
 });
