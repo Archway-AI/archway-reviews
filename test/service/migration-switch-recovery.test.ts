@@ -16,7 +16,7 @@ import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, DAY, lead } from "../support/world.ts";
 
 // Unset TEST_DATABASE_URL and run with REVIEWS_SWITCH_REHEARSAL=1, --maxWorkers=1
-// and --silent=false for 100,001 identities per host and per-phase measurements.
+// and --silent=false for 100,001 identities per vendor and host and per-phase measurements.
 // This tests a local pause. Real prior-provider restoration remains unverified.
 const large = process.env.REVIEWS_SWITCH_REHEARSAL === "1";
 const unit = large ? 1000 : 1;
@@ -25,14 +25,46 @@ const start = 85 * unit;
 const committed = 95 * unit;
 const size = 100 * unit + 1;
 const fault = committed + 1;
-const source = "yotpo_csv";
+const vendors = [
+  {
+    source: "yotpo_csv",
+    expectedSource: "import_yotpo",
+    header: "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Published",
+    date: "2026-01-02",
+    published: "true",
+    hidden: "false",
+  },
+  {
+    source: "judgeme_csv",
+    expectedSource: "import_judgeme",
+    header: "id,product_id,rating,body,review_date,curated",
+    date: "2026-01-02 00:00:00 UTC",
+    published: "ok",
+    hidden: "spam",
+  },
+  {
+    source: "okendo_csv",
+    expectedSource: "import_okendo",
+    header: "reviewId,productId,rating,body,dateCreated,status",
+    date: "2026-01-02T00:00:00Z",
+    published: "approved",
+    hidden: "unpublished",
+  },
+] as const;
+type Vendor = (typeof vendors)[number];
+const scenarios = (["shopify", "commerce"] as const).flatMap((host) =>
+  vendors.map((vendor) => ({ host, ...vendor })),
+);
 const held = (i: number) => i % 17 === 0;
 
-function input(from: number, until: number) {
-  const file = ["Review ID,Product ID,Review Score,Review Content,Review Creation Date,Published"];
+function input(vendor: Vendor, from: number, until: number) {
+  const { source } = vendor;
+  const file: string[] = [vendor.header];
   for (let i = from; i < until; i++) {
     const product = i === fault ? 99 : (i % 7) + 1;
-    file.push(`r${i},${product},${(i % 5) + 1},Switch review ${i},2026-01-02,${!held(i)}`);
+    const key = source === "okendo_csv" ? `shopify-${product}` : product;
+    const status = held(i) ? vendor.hidden : vendor.published;
+    file.push(`r${i},${key},${(i % 5) + 1},Switch review ${i},${vendor.date},${status}`);
   }
   const csv = file.join("\n");
   return {
@@ -64,11 +96,17 @@ function reference(count: number) {
   };
 }
 
-async function inspect(pool: pg.Pool, tenant: string, count: number, published: number) {
+async function inspect(
+  pool: pg.Pool,
+  tenant: string,
+  count: number,
+  published: number,
+  expectedSource: Vendor["expectedSource"],
+) {
   return withRepeatableReadTenantTransaction(pool, tenant, async (db) => {
     const { rows } = await db.query(
       `select count(*)::int as linked, count(distinct r.id)::int as identities,
-        count(*) filter (where r.source='import_yotpo'
+        count(*) filter (where r.source::text=$5
           and r.product_id=case when i=$3 then '99' else (i%7+1)::text end
           and r.submitted_at=timestamptz '2026-01-02 00:00:00Z'
           and v.rating=i%5+1 and v.body='Switch review '||i
@@ -82,11 +120,11 @@ async function inspect(pool: pg.Pool, tenant: string, count: number, published: 
         sha256(convert_to(string_agg(r.id::text||coalesce(d.id::text,''),',' order by i)
           filter(where i<$4),'UTF8')) as prefix
        from generate_series(0,$2::int-1) g(i)
-       join review_external_ref f on f.tenant_id=$1 and f.source='import_yotpo' and f.source_id='r'||i
+       join review_external_ref f on f.tenant_id=$1 and f.source=$5 and f.source_id='r'||i
        join review r on r.tenant_id=f.tenant_id and r.id=f.review_id
        join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id and v.n=1
        left join decision d on d.tenant_id=r.tenant_id and d.review_id=r.id`,
-      [tenant, count, fault, committed],
+      [tenant, count, fault, committed, expectedSource],
     );
     expect(rows[0]).toMatchObject({ linked: count, identities: count, matched: count });
     const state = await db.query(
@@ -130,9 +168,10 @@ async function inspect(pool: pg.Pool, tenant: string, count: number, published: 
 }
 
 // This fault alters a disposable fixture table. Never accept an existing database.
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const)(
-  "recovers a Yotpo overlap and pauses rating writes again on %s",
-  async (host) => {
+it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
+  "recovers a $source overlap and pauses rating writes again on $host",
+  async (scenario) => {
+    const { host, source, expectedSource } = scenario;
     const w = await createWorld();
     const app = await reviewsAppPool(w.pool);
     const counter = createQueryCounter(app);
@@ -149,6 +188,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
         console.info(
           JSON.stringify({
             host,
+            source,
             phase,
             size,
             wallMs: Math.round(performance.now() - began),
@@ -203,12 +243,13 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
         expect((await core.exportProfile(id)).profile).toEqual(profile);
       };
       await apply(false);
-      const first = input(0, baseline);
-      const delta = input(start, size);
+      const first = input(scenario, 0, baseline);
+      const delta = input(scenario, start, size);
       const before = reference(baseline),
         partial = reference(committed),
         after = reference(size);
       const initial = await measure("baseline", () => svc.importCsvStream(id, first));
+      expect(initial.source).toBe(expectedSource);
       expect(initial.counts).toMatchObject({
         total: baseline,
         created: baseline,
@@ -229,11 +270,11 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
       await w.pool.query("alter table outbox drop constraint switch_fault");
       await refreshStatistics("analyze-committed-prefix");
       expect(await svc.listImports(id)).toMatchObject([
-        { status: "failed", counts: null },
-        { status: "completed" },
+        { source: expectedSource, status: "failed", counts: null },
+        { source: expectedSource, status: "completed" },
       ]);
       const verify = async (count: number, expected: ReturnType<typeof reference>) => {
-        const prefix = await inspect(pool, id, count, expected.published);
+        const prefix = await inspect(pool, id, count, expected.published, expectedSource);
         expect(
           reconcileRatings(
             expected.products,
@@ -261,6 +302,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
       await refreshStatistics("analyze-recovered");
       const created = size - committed;
       const released = after.published - partial.published;
+      expect(done.source).toBe(expectedSource);
       expect(done.counts).toMatchObject({
         total: size - start,
         created,
@@ -287,9 +329,9 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
         expect(await verify(size, after)).toEqual(prefix);
         expect((await groups.rollup(id, "1")).histogram).toEqual(after.group);
         expect(await svc.listImports(id)).toMatchObject([
-          { batchId: done.batchId, status: "completed" },
-          { status: "failed", counts: null },
-          { batchId: initial.batchId, status: "completed" },
+          { source: expectedSource, batchId: done.batchId, status: "completed" },
+          { source: expectedSource, status: "failed", counts: null },
+          { source: expectedSource, batchId: initial.batchId, status: "completed" },
         ]);
       };
       await measure("check-recovered", reconcile);
@@ -365,11 +407,16 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["shopify", "commerce"] as const
         ).toEqual(expected);
         expect(await receipts()).toEqual(expected);
       });
-      await measure("check-paused", reconcile);
+      await measure("check-paused", async () => {
+        w.clock.advance(20 * DAY);
+        expect(await core.sweepDeadlines(id)).toEqual([]);
+        await reconcile();
+      });
       if (large)
         console.info(
           JSON.stringify({
             host,
+            source,
             size,
             published: after.published,
             held: size - after.published,
