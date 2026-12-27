@@ -2268,6 +2268,9 @@ function assertReplyAllowed(body: string, leadOverride: boolean | undefined): vo
 
 function requireReplySource(state: State, reviewId: string, expected?: ReplySource) {
   const review = requireDecided(state, reviewId);
+  const decision = effectiveDecision(review);
+  if (decision?.reason === "personal_info")
+    fail(422, "invalid_content", { reason: "personal_info_redacted" });
   if (expected === undefined) return review;
   // Sample decisions use synthetic string IDs in place of production UUIDs.
   if (
@@ -2280,7 +2283,6 @@ function requireReplySource(state: State, reviewId: string, expected?: ReplySour
     !expected.decisionId.trim()
   )
     fail(400, "invalid_command", { field: "expectedSource" });
-  const decision = effectiveDecision(review);
   if (
     !decision ||
     expected.revision !== review.decided.n ||
@@ -2295,7 +2297,10 @@ function postReply(
   reviewId: string,
   input: Parameters<ReviewsAdminClient["postReply"]>[1],
 ): ReplyResult {
-  const review = requireReplySource(ctx.state, reviewId, input.expectedSource);
+  const review =
+    input.expectedSource === undefined
+      ? requireDecided(ctx.state, reviewId)
+      : requireReplySource(ctx.state, reviewId, input.expectedSource);
   if (review.state !== "published") fail(409, "illegal_transition");
   const body = cleanBody(input.body, 2000);
   assertReplyAllowed(body, input.leadOverride);

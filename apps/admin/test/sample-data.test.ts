@@ -449,6 +449,31 @@ describe("sample data: decided reviews", () => {
     expect(clean.id).not.toBe(allowed.id);
   });
 
+  it("refuses AI drafts and checked replies for a personal information decision", async () => {
+    const client = fresh();
+    const id = "rev-d-210";
+    const { revision, decision, replyCount } = await client.getDecidedReview(id);
+    const expectedSource = { revision: revision.n, decisionId: decision.id };
+    const refusal = {
+      status: 422,
+      code: "invalid_content",
+      detail: { reason: "personal_info_redacted" },
+    };
+    expect(await apiError(client.draftAiReply(id))).toMatchObject(refusal);
+    expect(await apiError(client.draftAiReply(id, expectedSource))).toMatchObject(refusal);
+    const input = {
+      commandId: crypto.randomUUID(),
+      body: "Thank you for your feedback.",
+      shownOnSite: true,
+      emailed: false,
+    };
+    expect(await apiError(client.postReply(id, { ...input, expectedSource }))).toMatchObject(
+      refusal,
+    );
+    expect((await client.getDecidedReview(id)).replyCount).toBe(replyCount);
+    expect((await client.postReply("rev-d-205", input)).shownOnSite).toBe(true);
+  });
+
   it("drafts a polite reply that needs human approval and sets attributes and affiliation", async () => {
     const client = fresh();
     const draft = await client.draftAiReply("rev-d-203");
