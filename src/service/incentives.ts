@@ -357,6 +357,7 @@ function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | 
 export function createIncentiveService(deps: {
   pool: pg.Pool;
   clock: Clock;
+  keyring?: Keyring;
   couponProvider?: CouponProvider;
   shadowMode?: boolean;
   shadowSinkUrl?: string;
@@ -603,11 +604,17 @@ export function createIncentiveService(deps: {
           if (trigger === "media_attached" && !program.requireMedia)
             throw new ReviewError("invalid_command", { reason: "media_not_required" });
           const refuseSecondReward = async () => {
-            if (
-              !review.orderId ||
-              !(await store.orderHasReward(db, tenantId, review.orderId, reviewId))
-            ) {
-              return null;
+            if (review.orderId === null) return null;
+            const status = await store.orderRewardStatus(
+              db,
+              tenantId,
+              review.orderId,
+              reviewId,
+              deps.keyring,
+            );
+            if (status === "available") return null;
+            if (status === "unknown") {
+              return { done: true, result: { issued: false, reason: "order_inactive" } } as const;
             }
             await store.discloseOffer(db, tenantId, {
               reviewId,

@@ -53,7 +53,13 @@ In a disposable PostgreSQL 18 database, pause reward, mail and erasure workers a
 
 The new flag starts false. Existing linked reservations, including revoked and pending ones, already count. When individual erasure removes the link, that transaction sets the flag on the existing order. The flag keeps no buyer or review identifier. Provider revocation leaves it set. Store redaction removes it with the order. Erasing an unrewarded review leaves the order eligible.
 
-The upgrade cannot infer order links scrubbed earlier or create orders for historical references. Reconcile affected orders separately before enabling rewards. For rollback, keep rewards paused and preserve the column and all marked rows. Older workers ignore the flag. Resume only with compatible readers and erasure writers or after reconciling affected orders and pending provider work.
+#### Protect a reward before the host order arrives
+
+Apply `0065_review_erased_order_reward.sql` after 0064, then reapply `scripts/grant-app-role.sql`. Check both hosts with the same one-reward test. A native review can name an order the host has yet to send. When erasing a linked reservation without an order row, the finalizer stores a tenant-scoped HMAC and its key label. It saves no raw order, review or buyer identifier. The issuer checks that marker even after a later order import. Reviews with no order identifier keep their per-review limit. Signed invitations still require an active matching order.
+
+Treat these markers as pseudonymous data. Keep the tenant's original key material available under its original key IDs through rotation. Check the distinct labels in `review_erased_order_key` against the configured keyring before retiring any key. A missing label blocks new order-linked rewards for that tenant with `order_inactive`. Restore the original key before retrying. Never reuse a key ID with different material. Only store redaction removes labels and their dependent markers. The application cannot update a marker or directly delete one.
+
+The upgrade cannot infer links scrubbed before these protections were installed. Reconcile affected orders separately before enabling rewards. For rollback, keep rewards paused and preserve the column, both tables and all keys. Older workers ignore these protections. Resume only with compatible readers and erasure writers or after reconciling affected orders and pending provider work.
 
 ### Reconcile pending coupons
 

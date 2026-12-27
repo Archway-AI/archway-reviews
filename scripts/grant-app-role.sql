@@ -68,6 +68,9 @@ begin
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
+  -- Only shop redaction can remove erased-order key labels and their dependent markers.
+  revoke update on public.review_erased_order_key from reviews_app;
+  revoke update, delete on public.review_erased_order_reward from reviews_app;
   -- Additional coupon receipts leave with their issuance. Only retry state can change.
   revoke update, delete on public.incentive_additional_receipt from reviews_app;
   grant update (revoked_at, revocation_pending, revocation_attempts, revocation_next_attempt_at)

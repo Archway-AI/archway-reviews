@@ -1386,6 +1386,7 @@ export function composeReviewsApp(
   const incentives = createIncentiveService({
     pool,
     clock,
+    keyring,
     couponProvider,
     ...shadowServiceFlags,
     getEntitlements,

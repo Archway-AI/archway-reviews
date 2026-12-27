@@ -24,6 +24,7 @@ const NO_DELETE = [
   "review",
   "review_affiliation_change",
   "review_affiliation_command",
+  "review_erased_order_reward",
   "review_media_video_cleanup",
   "review_revision",
   "schema_migrations",
@@ -45,6 +46,8 @@ const NO_UPDATE = [
   "review_affiliation_command",
   // The attributed-order ledger is insert-once: a stored order never changes.
   "review_attributed_order",
+  "review_erased_order_key",
+  "review_erased_order_reward",
   "schema_migrations",
   "tenant_profile_revision",
 ];

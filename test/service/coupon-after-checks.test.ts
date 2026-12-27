@@ -3,6 +3,7 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY, MAX_DEADLINE_DAYS } from "../../src/domain/policy.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -350,6 +351,139 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
           [s.tenantId, other.tenantId],
         );
         expect(remaining.rows).toEqual([{ tenant_id: other.tenantId }]);
+      } finally {
+        await pool.end();
+      }
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps an erased %s order reward when the host order has not arrived",
+    async (host) => {
+      const s = await shop({ host });
+      const other = await shop({ host });
+      const pool = await reviewsAppPool(db.pool);
+      try {
+        const core = createReviewCore({ pool, clock, keyring: app.keyring });
+        const memory = createMemoryCouponProvider();
+        const service = createIncentiveService({
+          pool,
+          clock,
+          keyring: app.keyring,
+          couponProvider: memory,
+        });
+        const submit = async (tenantId: string, sku: string, orderId: string | null) =>
+          (
+            await core.submitReview(
+              tenantId,
+              reviewInput({
+                order: orderId === null ? {} : { orderId, lineItemId: sku },
+                subject: { kind: "product", productId: sku },
+                content: {
+                  rating: sku === "mug" ? 1 : 5,
+                  body: "The " + sku + " arrived in good condition.",
+                },
+              }),
+            )
+          ).reviewId;
+        const first = await submit(s.tenantId, "mug", "historical");
+        const second = await submit(s.tenantId, "jug", "historical");
+        const issue = (reviewId: string) => service.issueForReview(s.tenantId, reviewId);
+        expect(await issue(first)).toMatchObject({ issued: true });
+        await core.eraseReview(s.tenantId, first);
+        const drain = async () => {
+          const open = await core.outbox(s.tenantId, { open: true });
+          await core.markOutboxDone(
+            s.tenantId,
+            open.map((job) => job.id),
+          );
+        };
+        await drain();
+        await core.finalizeErasure(s.tenantId, first);
+        const refused = { issued: false, reason: "order_already_rewarded" };
+        expect(await issue(second)).toEqual(refused);
+        expect(await service.retryPendingRevocations(s.tenantId)).toBe(1);
+        expect(await issue(second)).toEqual(refused);
+        expect(await issue(await submit(s.tenantId, "cup", "historical"))).toEqual(refused);
+        expect(memory.issued).toHaveLength(1);
+
+        // A late order import must not replace the earlier, unlinked claim.
+        await app.requests.recordOrderCreated(s.tenantId, {
+          orderId: "historical",
+          customerId: "cust-1",
+          email: "sam@example.com",
+          displayName: "Sam",
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: "jug", productId: "jug", title: "Jug", imageUrl: null }],
+        });
+        expect(await s.issue(second)).toEqual(refused);
+        const markers = (tenantId: string) =>
+          withTenantTransaction(
+            pool,
+            tenantId,
+            async (tx) =>
+              (
+                await tx.query(
+                  "select key_id,octet_length(order_hmac) as bytes from review_erased_order_reward",
+                )
+              ).rows,
+          );
+        expect(await markers(s.tenantId)).toEqual([{ key_id: "k1", bytes: 32 }]);
+        expect(await markers(other.tenantId)).toEqual([]);
+        const attempted = await withTenantTransaction(pool, s.tenantId, (tx) =>
+          tx.query("delete from review_erased_order_key where tenant_id=$1", [s.tenantId]),
+        );
+        expect(attempted.rowCount).toBe(0);
+        const foreign = await submit(other.tenantId, "cup", "historical");
+        expect(await service.issueForReview(other.tenantId, foreign)).toMatchObject({
+          issued: true,
+        });
+        // Retired keys are still needed when a late order or sibling arrives.
+        const k2 = new Uint8Array(32).fill(17);
+        const rotated = createIncentiveService({
+          pool,
+          clock,
+          couponProvider: memory,
+          keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7), k2 }, "k2"),
+        });
+        const missing = createIncentiveService({
+          pool,
+          clock,
+          couponProvider: memory,
+          keyring: derivedKeyring({ k2 }, "k2"),
+        });
+        expect(await rotated.issueForReview(s.tenantId, second)).toEqual(refused);
+        const unrelated = await submit(s.tenantId, "unrelated", "another-order");
+        for (const worker of [
+          missing,
+          createIncentiveService({ pool, clock, couponProvider: memory }),
+        ]) {
+          expect(await worker.issueForReview(s.tenantId, unrelated)).toEqual({
+            issued: false,
+            reason: "order_inactive",
+          });
+        }
+        expect(await rotated.issueForReview(s.tenantId, unrelated)).toMatchObject({ issued: true });
+        for (const sku of ["plate", "bowl"]) {
+          const reviewId = await submit(s.tenantId, sku, null);
+          expect(await issue(reviewId)).toMatchObject({ issued: true, alreadyIssued: false });
+          expect(await issue(reviewId)).toMatchObject({ issued: true, alreadyIssued: true });
+        }
+        await db.pool.query(
+          "update tenant set uninstalled_at=now(),redact_requested_at=now() where id=$1",
+          [s.tenantId],
+        );
+        await core.processTenantRedaction(s.tenantId, {
+          deleteHostGrant: async () => true,
+          drainCacheInvalidations: drain,
+        });
+        expect(await markers(s.tenantId)).toEqual([]);
+        const keys = await db.pool.query(
+          "select key_id from review_erased_order_key where tenant_id=$1",
+          [s.tenantId],
+        );
+        expect(keys.rows).toEqual([]);
       } finally {
         await pool.end();
       }

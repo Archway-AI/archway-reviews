@@ -29,6 +29,7 @@ import {
   type IntegrityReport,
 } from "../domain/integrity.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { preserveErasedOrderReward } from "../store/incentives.ts";
 import type { ModerationAlertRecord } from "../domain/moderation-alerts.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
@@ -2009,19 +2010,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       await ttx(tenantId, async (db) => {
         // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
         // redaction itself finalizes erasures.
-        await lockTenantState(db, tenantId);
+        const tenantState = await lockTenantState(db, tenantId);
         // Erasure takes the exclusive gate before changing review state. Under the shared
         // gate an erased review cannot gain another reservation. Lock its order before
         // its review, as collection does. The order flag and the scrub commit together.
         await lockTenantRedactionGateShared(db, tenantId);
-        await db.query(
-          `update review_request_order o set review_reward_consumed = true
-           from review r join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
-           where r.tenant_id = $1 and r.id = $2 and r.state = 'erased'
-             and o.tenant_id = r.tenant_id and o.order_id = r.order_id
-             and not o.review_reward_consumed`,
-          [tenantId, reviewId],
-        );
+        if (tenantState !== "redacting") {
+          await preserveErasedOrderReward(db, tenantId, reviewId, keyring);
+        }
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -2340,6 +2336,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_erased_order_key where tenant_id = $1", [tenantId]);
         await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
         await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
         // A bounded redaction pass can reach this sweep before every review has

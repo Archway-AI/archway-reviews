@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+import type { Keyring } from "../domain/keyring.ts";
 import type {
   IncentiveDisclosureKind,
   IncentiveIssuance,
@@ -287,25 +289,76 @@ export async function recordCouponReceipt(
   return rows[0]!;
 }
 
+function orderHmac(keyring: Keyring, tenantId: string, keyId: string, orderId: string): Buffer {
+  return createHmac("sha256", keyring.tenantKey(tenantId, keyId, "incentive_order"))
+    .update(orderId)
+    .digest();
+}
+
+/** Transfer the claim in the same transaction that removes the review's order ID. */
+export async function preserveErasedOrderReward(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  keyring: Keyring,
+): Promise<void> {
+  const { rows } = await db.query<{ orderId: string }>(
+    `with claimed as (
+       select r.tenant_id, r.order_id from review r
+       join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
+       where r.tenant_id = $1 and r.id = $2 and r.state = 'erased' and r.order_id is not null
+     ), marked as (
+       update review_request_order o set review_reward_consumed = true
+       from claimed c where o.tenant_id = c.tenant_id and o.order_id = c.order_id
+       returning o.order_id
+     )
+     select order_id as "orderId" from claimed where not exists (select 1 from marked)`,
+    [tenantId, reviewId],
+  );
+  const orphan = rows[0];
+  if (!orphan) return;
+  // A host order may arrive later. Keep a tenant-keyed marker even if there is
+  // no order row today. Its key ID lets us detect an incomplete keyring.
+  const keyId = keyring.currentKeyId(tenantId);
+  await db.query(
+    `with remember_key as (
+       insert into review_erased_order_key (tenant_id, key_id)
+       values ($1, $2) on conflict do nothing
+     )
+     insert into review_erased_order_reward (tenant_id, key_id, order_hmac)
+     values ($1, $2, $3) on conflict do nothing`,
+    [tenantId, keyId, orderHmac(keyring, tenantId, keyId, orphan.orderId)],
+  );
+}
+
 /**
  * Whether another review of this order already holds a reward: issued, revoked or still being made.
  * An earlier release could leave an order with several unfinished ones, and the oldest counts.
  * The lock makes two reviews of one order take turns. The caller already holds its review's lock
  * and takes no other review's lock after this one, so two callers cannot wait on each other.
  */
-export async function orderHasReward(
+export async function orderRewardStatus(
   db: Db,
   tenantId: string,
   orderId: string,
   reviewId: string,
-): Promise<boolean> {
+  keyring: Keyring | undefined,
+): Promise<"available" | "consumed" | "unknown"> {
+  const keys = keyring?.keyIds() ?? [];
+  const markers = keyring ? keys.map((keyId) => orderHmac(keyring, tenantId, keyId, orderId)) : [];
   await db.query(
     `select pg_advisory_xact_lock(
        hashtextextended('reviews.order_reward:' || $1::uuid::text || ':' || $2::text, 0))`,
     [tenantId, orderId],
   );
-  const { rows } = await db.query<{ rewarded: boolean }>(
+  const { rows } = await db.query<{ rewarded: boolean; missingKey: boolean }>(
     `select exists (
+       select 1 from review_erased_order_key
+       where tenant_id = $1 and key_id <> all($4::text[])
+     ) as "missingKey", exists (
+       select 1 from review_erased_order_reward
+       where tenant_id = $1 and order_hmac = any($5::bytea[])
+     ) or exists (
        select 1 from review_request_order
        where tenant_id = $1 and order_id = $2 and review_reward_consumed
      ) or exists (
@@ -316,9 +369,10 @@ export async function orderHasReward(
          and (own.id is null or i.state <> 'pending'
            or (i.issued_at, i.id) < (own.issued_at, own.id))
      ) as rewarded`,
-    [tenantId, orderId, reviewId],
+    [tenantId, orderId, reviewId, keys, markers],
   );
-  return rows[0]!.rewarded;
+  if (rows[0]!.rewarded) return "consumed";
+  return rows[0]!.missingKey ? "unknown" : "available";
 }
 
 /** The review whose reward this review's order still waits for, if there is one. */

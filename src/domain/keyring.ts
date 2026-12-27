@@ -5,6 +5,7 @@ export type KeyPurpose =
   | "email"
   | "collection_link"
   | "order_pii"
+  | "incentive_order"
   | "import_key"
   | "feed_token"
   | "outbound_webhook_secret"
