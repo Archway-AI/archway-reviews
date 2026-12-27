@@ -166,7 +166,10 @@ export function BlindQueueList(props: {
             </div>
             {item.escalation?.escalated ? (
               <p className="text-sm text-ds-muted">
-                <Badge tone="warn">Escalated</Badge> The moderation deadline stays the same.
+                <Badge tone="warn">Escalated</Badge>{" "}
+                {review.heldBackAs
+                  ? "This review stays on hold."
+                  : "The moderation deadline stays the same."}
               </p>
             ) : null}
             {review.heldBackAs ? (
@@ -925,13 +928,15 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
 
   const escalation = useAction(
     (item: ModerationItem, version: number, escalated: boolean) =>
-      client
-        .setPendingEscalation(item.review.id, {
-          revision: item.review.pending.n,
-          version,
-          escalated,
-        })
-        .catch(revalidateAfterConflict(item.review.id, null)),
+      deciding({ reviewId: item.review.id, evidenceSession: null }, () =>
+        client
+          .setPendingEscalation(item.review.id, {
+            revision: item.review.pending.n,
+            version,
+            escalated,
+          })
+          .catch(revalidateAfterConflict(item.review.id, null)),
+      ),
     {
       success: (result) =>
         result.escalated ? "Escalated for the review team" : "Escalation cleared",

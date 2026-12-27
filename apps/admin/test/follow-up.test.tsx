@@ -46,6 +46,12 @@ const saved: ReviewWorkspace = {
 
 it("escalates and clears a pending review without a decision or a public reply", async () => {
   const client = createSampleReviewsAdminClient();
+  const delay = deferred<void>();
+  const save = client.setPendingEscalation;
+  vi.spyOn(client, "setPendingEscalation").mockImplementationOnce(async (id, cmd) => {
+    await delay.promise;
+    return save(id, cmd);
+  });
   const decide = vi.spyOn(client, "decideReview");
   const send = vi.spyOn(client, "postReply");
   const view = mount(<QueueTab />, { client });
@@ -55,8 +61,17 @@ it("escalates and clears a pending review without a decision or a public reply",
   const read = () => client.getModerationItem(pending.review.id);
   const card = () =>
     view.container.querySelector<HTMLElement>('[data-queue-item="' + pending.review.id + '"]')!;
+  click(card().querySelector<HTMLElement>('[role="checkbox"]')!);
+  const publishSelected = () =>
+    byText<HTMLButtonElement>(view.container, "button", "Publish selected (1)");
+  expect(publishSelected().disabled).toBe(false);
   click(byText(card(), "button", "Escalate"));
   await settle();
+  expect(publishSelected().disabled).toBe(true);
+  for (const label of ["Publish", "Reject…", "Escalate"])
+    expect(byText<HTMLButtonElement>(card(), "button", label).disabled).toBe(true);
+  await act(async () => delay.resolve());
+  expect(publishSelected().disabled).toBe(false);
   expect((await read()).escalation).toEqual({ escalated: true, version: 1 });
   expect(view.runtime.invalidate).toHaveBeenCalledOnce();
   view.rerender(<QueueTab key="reopened" />);

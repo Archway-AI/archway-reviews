@@ -1,5 +1,13 @@
 import { beforeAll, afterAll, it, expect, describe } from "vitest";
-import { createWorld, moderator, lead, agent, reviewInput, type World } from "../support/world.ts";
+import {
+  createWorld,
+  DAY,
+  moderator,
+  lead,
+  agent,
+  reviewInput,
+  type World,
+} from "../support/world.ts";
 import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { reviewFollowUp } from "../../src/service/review-follow-up.ts";
@@ -163,13 +171,23 @@ describe("Operator follow-up", () => {
         escalated: false,
       });
       expect((await call(id, lead, path, cmd)).status).toBe(409);
-      await w.core.decide(id, reviewId, { action: "publish", revision: 1 }, lead, randomUUID());
-      expect((await call(id, lead, path, { ...cmd, version: 2 })).status).toBe(404);
+      expect((await call(id, lead, path, { ...cmd, version: 2 })).status).toBe(200);
+      w.clock.advance(14 * DAY - 1);
+      expect(await w.core.sweepDeadlines(id)).toEqual([]);
+      w.clock.advance(1);
+      expect(await w.core.sweepDeadlines(id)).toMatchObject([
+        { reviewId, actor: { kind: "rule", rule: "deadline" } },
+      ]);
+      expect((await call(id, lead, path, { ...clear, version: 3 })).status).toBe(404);
       const team = await (await call(id, lead, "/" + reviewId + "/follow-up")).json();
       expect(team).toMatchObject({
-        version: 2,
-        escalated: false,
-        history: [{ changes: ["Cleared escalation"] }, { changes: ["Escalated"] }],
+        version: 3,
+        escalated: true,
+        history: [
+          { changes: ["Escalated"] },
+          { changes: ["Cleared escalation"] },
+          { changes: ["Escalated"] },
+        ],
       });
       await w.core.eraseReview(id, reviewId);
       expect((await call(id, lead, path, cmd)).status).toBe(404);

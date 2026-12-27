@@ -585,6 +585,8 @@ export function createAdminModerationHandler(
 
         case "POST moderation/items/:id/escalation": {
           if (!deps.pool) break;
+          if (!team) throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
           return jsonResponse(
             200,
             await setPendingEscalation(
@@ -593,7 +595,7 @@ export function createAdminModerationHandler(
               auth.actor,
               id,
               (deps.clock ?? systemClock).now(),
-              await readJsonBody(request),
+              body,
             ),
           );
         }
