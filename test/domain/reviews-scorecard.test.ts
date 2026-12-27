@@ -234,6 +234,18 @@ it("keeps current fixture pointers separate from build results and host verifica
       "Switch writers",
     ])
       expect(files(task)).toEqual([]);
+    for (const task of ["Klaviyo", "Gorgias", "Zendesk"]) {
+      const lifecycle = rows.filter((row) => row.id === "A04" && row.task === task);
+      expect(lifecycle.map((row) => row.stage)).toEqual(["Delivery", "Retry", "Disconnect"]);
+      for (const row of lifecycle) {
+        expect(row.regressionFiles).toEqual(["test/service/w2c-integration-delivery.test.ts"]);
+        expect(row.localScope).toContain("No provider receipt");
+      }
+    }
+    for (const task of ["Shopify Flow", "Loyalty", "Attentive", "Postscript", "Omnisend"]) {
+      const rowsForTask = rows.filter((row) => row.id === "A04" && row.task === task);
+      expect(rowsForTask.map((row) => row.regressionFiles)).toEqual([[], [], []]);
+    }
     const productFeed = rows.filter((row) => row.task === "Google product feeds");
     expect(productFeed.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
       ["Acceptance", []],

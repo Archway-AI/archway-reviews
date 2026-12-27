@@ -902,6 +902,20 @@ export const localChecks: LocalCheck[] = [
       "test/service/checkout-cro.test.ts",
     ],
   },
+  ...Object.entries({
+    Delivery:
+      "A published review produces one Klaviyo event and private Gorgias and Zendesk tickets. Replaying the event adds no deliveries.",
+    Retry:
+      "HTTP 429 delays each delivery for two minutes. The retry preserves the body and completes once.",
+    Disconnect:
+      "Deleting and recreating the connector drops pending retries in one shop without interrupting the other shop.",
+  }).map(([stage, scope]) => ({
+    id: "A04",
+    tasks: ["Klaviyo", "Gorgias", "Zendesk"],
+    stage,
+    scope: `Local capture on both tenant types. ${scope} No provider receipt.`,
+    files: ["test/service/w2c-integration-delivery.test.ts"],
+  })),
   {
     id: "A05",
     tasks: ["Read reviews by API", "Export by API"],

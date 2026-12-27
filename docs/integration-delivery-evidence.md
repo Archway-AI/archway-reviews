@@ -52,3 +52,15 @@ pnpm test --maxWorkers=1 test/service/webhook-dispatch-scale.test.ts -t 'visits 
 ```
 
 On the previous worker, 1, 8 and 32 idle stores ahead of two active stores each blocked the first expected active visit. The corrected fixture also covers 101 idle stores, crossing the 100-store page size. Each active queue must receive one visit per pass and no idle queue may receive a visit. This checks cursor progress only. It does not bound the time spent on one store or guarantee progress if a tick runs out before reaching any store.
+
+## Reconnect one shop while another retries
+
+Run the paired capture with PostgreSQL 18. Both shops share the order ID, buyer and connector destinations. Each host takes a turn as the shop that keeps its connectors. The other shop disconnects by deleting and recreating all three connectors. Deletion also removes the old delivery log through its foreign key.
+
+```sh
+pnpm test --maxWorkers=1 test/service/w2c-integration-delivery.test.ts -t 'connector lifecycle'
+```
+
+The two shops publish synthetic reviews at opposite ends of the rating scale. Both help desks use the all-published rule. Each test expects six initial HTTP 429 responses, zero attempts a millisecond before the two-minute deadline and exactly three successful retries from the still-connected shop. The Klaviyo event omits the rating and text. Gorgias receives an internal note and Zendesk a private comment. Replaying the event in the still-connected shop adds no work.
+
+This covers local dispatch and cancellation of pending retries. A fresh event replay after recreating a connector has a new connector identity. This exercise makes no guarantee about that replay, provider-side deduplication, installed host behavior or entitlement. Existing opt-in dispatch benchmarks above measure the successful batch path separately.
