@@ -218,7 +218,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     await requests.handleFulfillmentDelivered(tenantId, "ord-excluded");
 
-    await requests.recordOrderCreated(tenantId, {
+    const testOrder = {
       orderId: "ord-test",
       customerId: "cust-7",
       email: "tester@example.com",
@@ -226,7 +226,10 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       hasMarketingConsent: true,
       isTestOrder: true,
       items: [{ lineItemId: "li-7", productId: "prod-1", title: "Book", imageUrl: null }],
-    });
+    };
+    await requests.recordOrderCreated(tenantId, testOrder);
+    // A replay with the test flag omitted is normalized to false by both adapters.
+    await requests.recordOrderCreated(tenantId, { ...testOrder, isTestOrder: false });
     await requests.handleFulfillmentDelivered(tenantId, "ord-test");
 
     // buyer3 opened the first email; a one-click unsubscribe still stops the reminder.
@@ -250,6 +253,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(finalHealth.byExitReason.order_cancelled).toBe(1);
     expect(finalHealth.byExitReason.product_excluded).toBe(1);
     expect(finalHealth.byExitReason.test_order).toBe(1);
+    expect(capture.sent.some((mail) => mail.toEmail === testOrder.email)).toBe(false);
     expect(finalHealth.byExitReason.suppressed).toBeGreaterThanOrEqual(1);
   });
 

@@ -328,7 +328,7 @@ export async function upsertRequestOrder(
            then coalesce(review_request_order.revoked_at, excluded.updated_at)
          else review_request_order.revoked_at
        end,
-       is_test_order = excluded.is_test_order,
+       is_test_order = review_request_order.is_test_order or excluded.is_test_order,
        items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
        updated_at = excluded.updated_at
      where review_request_order.revoked_at is null`,
