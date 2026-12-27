@@ -466,6 +466,22 @@ function refusedReplySource(error: unknown): boolean {
   );
 }
 
+// Navigation aids only. A match says nothing about the truth of the claim.
+const DRAFT_TERMS = [
+  [
+    "Find refund",
+    /(?<!\p{L})(?:refund(?:s|ed|ing)?|reembolsos?|reembolsamos|reembolsad[oa]s?|reembolsaremos)(?!\p{L})/iu,
+  ],
+  [
+    "Find replacement",
+    /(?<!\p{L})(?:replacements?|replaced|reemplazos?|repuestos?|sustituci[oó]n)(?!\p{L})/iu,
+  ],
+  [
+    "Find delivery",
+    /(?<!\p{L})(?:deliver(?:y|ed|ies|ing)?|ship(?:ped|ping|ments?)?|arriv(?:e|es|ed|al)|env[ií]os?|enviamos|enviad[oa]s?|entrega(?:s|mos|d[oa]s?)?|llegar[áa]n?)(?!\p{L})/iu,
+  ],
+] as const;
+
 export function ReplyComposer(props: {
   readonly item: DecidedItem;
   readonly autoFocus?: boolean;
@@ -497,6 +513,7 @@ export function ReplyComposer(props: {
   }, []);
   const [openReplies, setOpenReplies] = useState<readonly OpenReply[]>([]);
 
+  const editor = useRef<HTMLTextAreaElement>(null);
   const bodyRef = useRef(body);
   bodyRef.current = body;
   const submittedRef = useRef("");
@@ -737,6 +754,7 @@ export function ReplyComposer(props: {
       <Field label="Your reply">
         {(id) => (
           <textarea
+            ref={editor}
             key={aiReview === "manual" ? "manual" : "ai"}
             id={id}
             rows={5}
@@ -779,6 +797,34 @@ export function ReplyComposer(props: {
             Check refunds, replacements and delivery promises against your records. Remove anything
             you can’t confirm.
           </p>
+          {!stale && !sourceUnavailable && (
+            <div className="flex flex-wrap gap-2 empty:hidden">
+              {DRAFT_TERMS.map(([label, pattern]) => {
+                if (!pattern.test(body)) return null;
+                return (
+                  <Button
+                    key={label}
+                    size="sm"
+                    variant="ghost"
+                    type="button"
+                    disabled={send.pending || draft.pending}
+                    onClick={() => {
+                      const field = editor.current;
+                      if (!field) return;
+                      // The textarea normalizes CR and CRLF to LF. Its offsets
+                      // can differ from those of the provider's original draft.
+                      const match = pattern.exec(field.value);
+                      if (!match) return;
+                      field.focus();
+                      field.setSelectionRange(match.index, match.index + match[0].length);
+                    }}
+                  >
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
           {stale && (
             <p role="alert">
               The review changed.{" "}

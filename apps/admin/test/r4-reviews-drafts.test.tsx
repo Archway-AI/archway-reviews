@@ -214,6 +214,59 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(container.textContent).not.toContain("Compare with the review");
   });
 
+  it.each([
+    [
+      "We shipped a replacement yesterday. We also issued a refund.",
+      "replacement",
+      "refund",
+      "shipped",
+    ],
+    [
+      "☕ El reembolso y el envío de un reemplazo están en camino.",
+      "reemplazo",
+      "reembolso",
+      "envío",
+    ],
+  ])(
+    "finds terms to verify without approving or changing %s",
+    async (message, replacement, refund, delivery) => {
+      const { container, field, send, check, postReply, item, rerender } =
+        await draftReply(message);
+      for (const [label, term] of [
+        ["Find replacement", replacement],
+        ["Find refund", refund],
+        ["Find delivery", delivery],
+      ] as const) {
+        click(byText(container, "button", label));
+        expect(document.activeElement).toBe(field);
+        expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe(term);
+        expect(send.disabled).toBe(true);
+        expect(field.value).toBe(message);
+      }
+      click(check());
+      setValue(field, "Thank you for your feedback.");
+      expect(container.textContent).not.toContain("Find refund");
+      expect(send.disabled).toBe(true);
+      setValue(field, "We refunded the order.");
+      expect(container.textContent).toContain("Find refund");
+      rerender(
+        <ReplyComposer item={{ ...item, decision: { ...item.decision, id: "decision-2" } }} />,
+      );
+      expect(container.textContent).not.toContain("Find refund");
+      expect(postReply).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses textarea line endings to select a refund in a multi-line AI draft", async () => {
+    const { field, container, send, postReply } = await draftReply(
+      "Thanks.\r\nMore details.\rWe issued a refund.",
+    );
+    click(byText(container, "button", "Find refund"));
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe("refund");
+    expect(send.disabled).toBe(true);
+    expect(postReply).not.toHaveBeenCalled();
+  });
+
   it("drops the check on edits, regeneration and a changed decision, even if words repeat", async () => {
     const message = "We shipped a replacement.";
     const { rerender, item, postReply, send, check, generate, field } = await draftReply(message);
