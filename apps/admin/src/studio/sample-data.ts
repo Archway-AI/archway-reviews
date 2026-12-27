@@ -195,6 +195,7 @@ import {
   type AdminReviewAttribute,
   type AdminReviewReplyPage,
   type AdminSetupStatus,
+  type AdminShopIntake,
   type AdminSyndicationDelivery,
   type AdminSyndicationTarget,
   type AdminSyndicationTargetInput,
@@ -425,6 +426,7 @@ interface State {
   outgoingShares: AdminProductGroupShare[];
   incomingShares: AdminProductGroupShare[];
   feedRotatedAt: Map<SyndicationChannel, Date>;
+  readonly shopIntake: AdminShopIntake;
   targets: AdminSyndicationTarget[];
   deliveries: AdminSyndicationDelivery[];
   summaries: Map<string, AdminAiSummary>;
@@ -772,6 +774,7 @@ function emptyState(now: Date): State {
     outgoingShares: [],
     incomingShares: [],
     feedRotatedAt: new Map([["google_v2_4", new Date(now.getTime() - 12 * DAY_MS)]]),
+    shopIntake: seedShopIntake(now),
     targets: [],
     deliveries: [],
     summaries: new Map(),
@@ -919,6 +922,34 @@ function seedProfile(): ReviewsProfileV1 {
         },
       ],
     },
+  };
+}
+
+function seedShopIntake(now: Date): AdminShopIntake {
+  const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+  return {
+    batches: [
+      { status: "running", startedAt: minutesAgo(2), finishedAt: null, counts: null },
+      {
+        status: "completed",
+        startedAt: minutesAgo(120),
+        finishedAt: minutesAgo(119),
+        counts: {
+          created: 8,
+          queuedForModeration: 8,
+          merged: 2,
+          tombstoneSkipped: 1,
+          unmapped: 0,
+          conflicts: 0,
+        },
+      },
+      {
+        status: "failed",
+        startedAt: minutesAgo(240),
+        finishedAt: minutesAgo(238),
+        counts: null,
+      },
+    ],
   };
 }
 
@@ -7234,6 +7265,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getSyndicationAnalytics(days) {
       return syndicationAnalytics(state, ctx.now(), days);
+    },
+    async getShopIntake() {
+      return out(state.shopIntake);
     },
     async syncShopApp(input) {
       if (!SAMPLE_PRODUCTS.some((product) => product.id === input.productId))

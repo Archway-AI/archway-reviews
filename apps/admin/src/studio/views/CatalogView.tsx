@@ -48,6 +48,7 @@ import { activeTab } from "../routes.ts";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
 import { syndicationStatusBadge } from "./syndication-status.ts";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
+import { ShopAppCard } from "./catalog/ShopAppCard.tsx";
 import {
   CopyField,
   Empty,
@@ -2261,83 +2262,6 @@ function RetailTargets() {
           )}
         </ResourceView>
       </div>
-    </SectionCard>
-  );
-}
-
-function ShopAppCard() {
-  const { client } = useStudio();
-  const groups = useResource(CATALOG_RESOURCE_KEYS.productGroups, () => client.listProductGroups());
-  const [productId, setProductId] = useState("");
-  const [summary, setSummary] = useState<string | null>(null);
-  const sync = useAction(client.syncShopApp.bind(client), {
-    onSuccess: (result) =>
-      setSummary(
-        result.skipped
-          ? "Nothing was sent for that product."
-          : `Sent ${result.reviewCount} reviews for that product to Shop.`,
-      ),
-  });
-  const ingest = useAction(client.ingestShopApp.bind(client), {
-    onSuccess: (result) =>
-      setSummary(
-        `Imported ${result.imported} reviews. Skipped ${result.skippedDuplicate} duplicates, ${result.skippedTombstoned} erased by their authors, and ${result.invalid} that were not valid.`,
-      ),
-  });
-  const knownSkus =
-    groups.status === "ready" ? [...new Set(groups.data.flatMap((group) => group.productIds))] : [];
-  return (
-    <SectionCard
-      title="Shop app"
-      description="Show your reviews in Shopify's Shop app, and bring Shop reviews back into your store."
-    >
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <Field label="Product SKU">
-          {(id) => (
-            <>
-              <input
-                id={id}
-                list={`${id}-skus`}
-                value={productId}
-                onChange={(event) => setProductId(event.currentTarget.value)}
-                className={inputClass}
-              />
-              <datalist id={`${id}-skus`}>
-                {knownSkus.map((sku) => (
-                  <option key={sku} value={sku} />
-                ))}
-              </datalist>
-            </>
-          )}
-        </Field>
-      </div>
-      <ButtonRow>
-        <Button
-          variant="secondary"
-          disabled={sync.disabled || !productId.trim()}
-          onClick={() => void sync.run({ productId: productId.trim() })}
-        >
-          Sync product to Shop
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={ingest.disabled}
-          onClick={() => void ingest.run({ reviews: [] })}
-        >
-          Ingest Shop reviews
-        </Button>
-      </ButtonRow>
-      <p className="text-xs text-ds-muted">
-        Shop reviews arrive from the Shop integration, which sends them to your store automatically.
-        This button sends an empty batch, so it is a safe way to check the connection and changes
-        nothing.
-      </p>
-      {summary ? (
-        <p role="status" className="text-sm">
-          {summary}
-        </p>
-      ) : null}
-      <InlineError error={sync.error ?? ingest.error} />
     </SectionCard>
   );
 }

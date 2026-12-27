@@ -1059,6 +1059,30 @@ describe("sample data: feeds, syndication, groups, imports, experiments", () => 
   });
 });
 
+it("returns stable Shop batch history that survives the admin wire contract", async () => {
+  let now = FIXED_NOW;
+  const sample = createSampleReviewsAdminClient({ now: () => now });
+  const api = createReviewsAdminClient({
+    baseUrl: "https://sample.invalid",
+    fetchImpl: async () => Response.json(await sample.getShopIntake()),
+  });
+  const first = await sample.getShopIntake();
+  const decoded = await api.getShopIntake();
+  expect(decoded).toEqual(first);
+  expect(decoded.batches).toMatchObject([
+    { status: "running", finishedAt: null, counts: null },
+    {
+      status: "completed",
+      finishedAt: expect.any(Date),
+      counts: { created: 8, queuedForModeration: 8 },
+    },
+    { status: "failed", finishedAt: expect.any(Date), counts: null },
+  ]);
+  now = new Date(FIXED_NOW.getTime() + 60_000);
+  first.batches[0]!.startedAt.setTime(0);
+  expect(await sample.getShopIntake()).toEqual(decoded);
+});
+
 describe("sample data: every client method", () => {
   const calls: Readonly<
     Record<keyof ReviewsAdminClient, (c: ReviewsAdminClient) => Promise<unknown>>
@@ -1131,6 +1155,7 @@ describe("sample data: every client method", () => {
     dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries({ limit: 5 }),
     getGsrEligibility: (c) => c.getGsrEligibility(),
     getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(30),
+    getShopIntake: (c) => c.getShopIntake(),
     syncShopApp: (c) => c.syncShopApp({ productId: "sku-pour-over-kettle" }),
     ingestShopApp: (c) =>
       c.ingestShopApp({ reviews: [{ rating: 5, body: "Good" }, { rating: 9 }, "bad"] }),

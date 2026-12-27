@@ -592,6 +592,7 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       "target",
     );
     await same(client.ingestShopApp({ reviews: [] }));
+    expect(await same(client.getShopIntake())).toEqual({ batches: [] });
   });
 
   it("decodes the request email preview and test send", async () => {

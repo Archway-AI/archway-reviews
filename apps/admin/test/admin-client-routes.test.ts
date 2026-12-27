@@ -469,6 +469,20 @@ const QR_CODE = {
   filename: "archway-reviews-qr-store.svg",
 };
 
+const SHOP_BATCH = {
+  startedAt: DATE,
+  finishedAt: new Date(DATE.getTime() + 1000),
+  status: "completed",
+  counts: {
+    created: 8,
+    queuedForModeration: 8,
+    merged: 2,
+    tombstoneSkipped: 1,
+    unmapped: 0,
+    conflicts: 0,
+  },
+} as const;
+
 const rows: readonly Row[] = [
   {
     name: "getStoreQrCode",
@@ -907,6 +921,14 @@ const rows: readonly Row[] = [
     },
   },
   {
+    name: "getShopIntake",
+    run: (c) => c.getShopIntake(),
+    method: "GET",
+    path: "/v1/admin/shop-app/intake",
+    respond: wire({ batches: [SHOP_BATCH] }),
+    result: { batches: [SHOP_BATCH] },
+  },
+  {
     name: "syncShopApp",
     run: (c) => c.syncShopApp({ productId: "p1" }),
     method: "POST",
@@ -1243,6 +1265,71 @@ it("accepts only complete variant targets from the question API", async () => {
 });
 const queueItem = moderationItem(ISO);
 
+describe("Shop intake", () => {
+  it("keeps an empty history distinct from a completed batch without usable counts", async () => {
+    for (const batches of [[], [{ ...SHOP_BATCH, counts: null }]]) {
+      const { client } = harness(200, { batches });
+      await expect(client.getShopIntake()).resolves.toEqual({ batches });
+    }
+  });
+
+  const { counts } = SHOP_BATCH;
+  const fullHistory = Array.from({ length: 10 }, () => ({
+    ...SHOP_BATCH,
+    counts: { ...counts, created: 1000, queuedForModeration: 1000, merged: 0, tombstoneSkipped: 0 },
+  }));
+  it("accepts ten batches with tied start times and counters at the limit", async () => {
+    const history = { batches: fullHistory };
+    await expect(harness(200, history).client.getShopIntake()).resolves.toEqual(history);
+  });
+
+  const badResponses: [string, unknown][] = [
+    ["a bare list", [SHOP_BATCH]],
+    ["a non-list history", { batches: SHOP_BATCH }],
+    ["extra response fields", { batches: [], tenantId: "other" }],
+    ["more than ten batches", { batches: [...fullHistory, SHOP_BATCH] }],
+    ["oldest first", { batches: [{ ...SHOP_BATCH, startedAt: new Date(0) }, SHOP_BATCH] }],
+  ];
+  it.each(badResponses)("rejects %s", async (_why, body) => {
+    await expect(harness(200, body).client.getShopIntake()).rejects.toMatchObject(invalid);
+  });
+
+  const badBatches: [string, Record<string, unknown>][] = [
+    ["an identifier", { id: "batch-1" }],
+    ["a rating", { rating: 5 }],
+    ["an unknown status", { status: "published" }],
+    ["an impossible date", { startedAt: "2026-02-30T00:00:00.000Z" }],
+    ["a numeric end time", { finishedAt: DATE.getTime() }],
+    ["an end before the start", { finishedAt: new Date(0) }],
+    ["a finished running batch", { status: "running", counts: null }],
+    ["unfinished totals", { finishedAt: null }],
+    ["failed totals", { status: "failed" }],
+    ["running totals", { status: "running", finishedAt: null }],
+    ["missing counts", { counts: undefined }],
+    ["a missing counter", { counts: { ...counts, conflicts: undefined } }],
+    ["an extra counter", { counts: { ...counts, publishedOnImport: 1 } }],
+    ["a negative counter", { counts: { ...counts, merged: -1 } }],
+    ["a fractional counter", { counts: { ...counts, unmapped: 0.5 } }],
+    ["a string counter", { counts: { ...counts, created: "8" } }],
+    ["an oversized counter", { counts: { ...counts, tombstoneSkipped: 1001 } }],
+    ["more queued than created", { counts: { ...counts, queuedForModeration: 9 } }],
+  ];
+  it.each(badBatches)("rejects a batch with %s", async (_why, patch) => {
+    const body = { batches: [{ ...SHOP_BATCH, ...patch }] };
+    await expect(harness(200, body).client.getShopIntake()).rejects.toMatchObject(invalid);
+  });
+
+  it.each([
+    [401, "unauthorized"],
+    [403, "actor_not_allowed"],
+    [404, "not_found"],
+  ] as const)("preserves %i without a fallback request", async (status, code) => {
+    const { client, calls } = harness(status, { error: code });
+    await expect(client.getShopIntake()).rejects.toMatchObject({ status, code });
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe("W2B attribution summary validation", () => {
   const bad: readonly (readonly [string, object])[] = [
     ["a negative order count", { influencedOrders: -1 }],
@@ -1461,6 +1548,7 @@ const EVERY_JSON_CALL = {
   dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries(),
   getGsrEligibility: (c) => c.getGsrEligibility(),
   getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(),
+  getShopIntake: (c) => c.getShopIntake(),
   syncShopApp: (c) => c.syncShopApp({ productId: "p" }),
   ingestShopApp: (c) => c.ingestShopApp({ reviews: [] }),
   getConfigSchema: (c) => c.getConfigSchema(),

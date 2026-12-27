@@ -7,6 +7,7 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import { isShopIntake, type ShopIntake } from "../../../src/domain/shop-intake.ts";
 import type { CustomQuestionDefinition } from "../../../src/domain/custom-questions.ts";
 import type { ReplySource } from "../../../src/domain/reply-source.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
@@ -606,6 +607,7 @@ export type AdminSyndicationDelivery = SyndicationDeliveryView;
 export type AdminSyndicationDispatchReport = SyndicationDispatchReport;
 export type AdminGsrEligibility = GoogleSellerRatingsEligibility;
 export type AdminSyndicationAnalytics = SyndicationAnalytics;
+export type AdminShopIntake = ShopIntake;
 export type AdminShopAppIngestSummary = ShopAppIngestSummary;
 export type AdminConfigValidation = ReviewsConfigValidationResult;
 export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
@@ -917,6 +919,8 @@ export interface ReviewsAdminClient {
   getGsrEligibility(): Promise<AdminGsrEligibility>;
   /** Partner delivery health and feed pull counts over the last `days` days (1..365, default 30). */
   getSyndicationAnalytics(days?: number): Promise<AdminSyndicationAnalytics>;
+  /** Recorded Shop batches only. A read does not contact Shopify. */
+  getShopIntake(): Promise<AdminShopIntake>;
   syncShopApp(input: { readonly productId: string }): Promise<AdminShopAppSyncResult>;
   ingestShopApp(input: {
     readonly reviews: readonly unknown[];
@@ -2995,6 +2999,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       ),
     getSyndicationAnalytics: (days) =>
       call("GET", `/v1/admin/syndication/analytics${query({ days })}`, isSyndicationAnalytics),
+    getShopIntake: () => call("GET", "/v1/admin/shop-app/intake", isShopIntake),
     syncShopApp: (input) =>
       call(
         "POST",
