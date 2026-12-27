@@ -1019,6 +1019,18 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "A02",
+    tasks: ["Assign follow-up"],
+    scope:
+      "Operators can claim a cited published review on either synthetic host. The claim checks the public revision and preserves private fields. Team delegation and ownership of a whole issue remain open.",
+    files: [
+      "test/api/team-handoff.test.ts",
+      "apps/admin/test/fit-variants.test.tsx",
+      "apps/admin/test/follow-up.test.tsx",
+      "scripts/check-fit-variants.mjs",
+    ],
+  },
+  {
+    id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
     scope:
       "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish accepts explicit shoe and width claims with limited try-on, length and product context. Unknown statements and conflicting observations with unrelated remarks suppress the review. Merchant recurrence requires complete samples. No causal claim.",

@@ -8,6 +8,14 @@ Open a product review in Studio and choose **Check published reviews**. Compare 
 
 A variant needs **at least ten reviews and three reports of narrow fit in each period**. These provisional thresholds match the product rule. One review can mention several directions, but repeated phrases in that review count once per direction. The denominator includes eligible reviews without a width signal. A repeated report is descriptive. It does not establish a defect, a majority view or a change caused by an intervention.
 
+## Take responsibility for a cited review
+
+Expand **Current excerpts** or **Previous excerpts**. Choose **Check follow-up** beside a cited review. If nobody owns it, **Assign to me** claims that review for the current operator. Only one control appears for a review with multiple signals. For the review already open, use **Team follow-up** in the drawer. The action neither assigns the entire product nor changes publication.
+
+A claim carries the assignment version, cited public revision, product and optional variant. The service checks the published row under lock, keeps the existing private note, tags and escalation, and uses the authenticated operator. The claim includes no excerpt or personal details. An unpublished review, changed citation or conflicting assignment requires fresh evidence. If a response was lost, check ownership before trying again. Older servers reject the new command.
+
+[Signed API checks](../test/api/team-handoff.test.ts) cover both host settings and competing operators. Set `REVIEWS_QUEUE_BENCH=1` to compare 101 alternating pairs of claims with and without the publication check for each host. The timed step covers the signed request through PostgreSQL and the local response, excluding the prior read and subsequent release. [Keyboard checks](../scripts/check-fit-variants.mjs) use synthetic assignment responses in the isolated panel. [Drawer tests](../apps/admin/test/follow-up.test.tsx) verify draft preservation and the filtered list after a confirmed or reconciled claim. Issue-level delegation and live store checks remain open.
+
 ## Evidence and limits
 
 - The authenticated, person-only `GET /v1/admin/ai/products/{productId}/fit-evidence` retains the existing `qaAndAi` capability gate and `no-store` response. The optional `recurringVariants` array includes only safe variant keys and the two pairs of `sampled` and `narrow` counts. A complete sample with no qualifying variant yields an empty array. Older responses still work.
