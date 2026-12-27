@@ -5,7 +5,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     schema: &'static str,
-    receipt_sha256: String,
+    pub receipt_sha256: String,
     pub matched: bool,
     subjects: usize,
     inventory_subjects: usize,

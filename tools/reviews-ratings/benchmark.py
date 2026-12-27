@@ -136,6 +136,41 @@ def summary_bytes(full_report):
     return (json.dumps(summary, indent=2) + "\n").encode()
 
 
+def explanation_case(args, full_report):
+    # Independent answer from the generated files. Use a group with a changed
+    # bucket when available. Cover equal groups and unexpected groups as well.
+    report = json.loads(full_report)
+    key = next((d["subject"] for d in report["differences"] if d["subject"].startswith("group/")),
+               "group/gid://shopify/Product/12000005")
+    scope, subject_id = key.split("/", 1)
+
+    def find(first, flag):
+        paths = [args[first]] + [args[i+1] for i, a in enumerate(args) if a == flag]
+        for page, path in enumerate(paths, 1):
+            for index, row in enumerate(json.loads(Path(path).read_bytes()), 1):
+                if (row["scope"], row["id"]) == (scope, subject_id):
+                    hit = dict(page=page, row=index)
+                    if "stars" in row:
+                        stars = row["stars"]
+                        hit.update(stars=stars, reviews=str(sum(stars)),
+                                   weightedSum=str(sum(i*n for i, n in enumerate(stars, 1))))
+                    return hit
+        return None
+
+    source = find(0, "--source-part")
+    candidate = find(1, "--candidate-part")
+    inventory = find(3, "--inventory-part")
+    delta = [b-a for a, b in zip(source["stars"], candidate["stars"])]
+    explanation = dict(schema="archway.reviews.rating-explanation.v1",
+                       receiptSha256=report["receiptSha256"], matched=report["matched"],
+                       subject=key, inventory=inventory, source=source, candidate=candidate,
+                       reason="rating_delta" if any(delta) else "equal", byStar=delta)
+    output = (json.dumps(explanation, indent=2) + "\n").encode()
+    if len(output) >= 2048:
+        raise ValueError("Expected a single compact subject")
+    return ["--explain", key], output
+
+
 def measure(command, args, exit_code, expected):
     with tempfile.TemporaryFile() as output:
         start = time.perf_counter_ns()
@@ -169,6 +204,8 @@ def main():
                       help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
     mode.add_argument("--summaries", action="store_true",
                       help="Compare complete native reports with native count-only reports")
+    mode.add_argument("--explanations", action="store_true",
+                      help="Compare full native reports with one approved group explanation")
     mode.add_argument("--large-reports", action="store_true",
                       help="Compare full reports for 300,000 subjects, including a disjoint inventory")
     options = parser.parse_args()
@@ -178,11 +215,12 @@ def main():
                "rust": [str(NATIVE)]}
     reference = "node"
     previous = None
-    if options.summaries:
+    compact = "explanation" if options.explanations else "summary" if options.summaries else None
+    if compact:
         if options.baseline_native:
-            parser.error("--summaries uses a single release binary")
+            parser.error("Compact reports use a single release binary")
         reference = "full"
-        engines = {reference: [str(NATIVE)], "summary": [str(NATIVE)]}
+        engines = {reference: [str(NATIVE)], compact: [str(NATIVE)]}
     if options.baseline_native:
         reference = "baseline"
         previous = hashlib.sha256(options.baseline_native.read_bytes()).hexdigest()
@@ -202,7 +240,7 @@ def main():
         cases = [(100001, "paged"), (100001, "paged-missing"), (300000, "paged")]
     if options.large_reports:
         cases = [(300000, case) for case in ("approved-dense", "paged-missing", "paged", "approved-match")]
-    if options.summaries:
+    if compact:
         cases = [(size, "approved-dense") for size in (7, 10000, 100001, 300000)]
         cases.extend([(100001, case) for case in ("approved-match", "approved", "paged-missing")])
     runs = [(count, case, {}) for count, case in cases]
@@ -213,9 +251,11 @@ def main():
         with tempfile.TemporaryDirectory() as directory:
             args, code, expected = fixture(Path(directory), count, case, **scope)
             inputs = {name: (args, expected) for name in engines}
-            if options.summaries:
+            if compact:
                 pos = args.index("--receipt") + 3
-                inputs["summary"] = (args[:pos] + ["--summary"] + args[pos:], summary_bytes(expected))
+                flags, report = (explanation_case(args, expected) if options.explanations
+                                 else (["--summary"], summary_bytes(expected)))
+                inputs[compact] = (args[:pos] + flags + args[pos:], report)
             samples = {name: [] for name in engines}
             for i in range(-2, options.pairs):
                 for name in (engines if i % 2 == 0 else reversed(engines)):
@@ -223,10 +263,11 @@ def main():
                     trial = measure(engines[name], flags, code, output)
                     if i >= 0:
                         samples[name].append(trial)
-            comparison = (dict(summaryBytes=len(inputs["summary"][1]),
-                               summaryFaster=sum(b[0] < a[0] for a,b in zip(samples["full"], samples["summary"])))
-                          if options.summaries else
-                          dict(rustFaster=sum(b[0] < a[0] for a,b in zip(samples[reference], samples["rust"]))))
+            target = compact or "rust"
+            wins = sum(b[0] < a[0] for a, b in zip(samples[reference], samples[target]))
+            comparison = {target + "Faster": wins}
+            if compact:
+                comparison[compact + "Bytes"] = len(inputs[compact][1])
             print(json.dumps(dict(subjects=count, case=case, expectedExit=code,
                                   inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir()),
                                   outputBytes=len(expected), matchedRuns=2*(options.pairs+2),

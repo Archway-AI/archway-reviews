@@ -1,8 +1,10 @@
+mod explain;
 mod integer;
 mod receipt;
 mod row;
 mod summary;
 
+use explain::Lookup;
 use receipt::Receipt;
 use row::Row;
 use serde::de::{Error, SeqAccess, Visitor};
@@ -63,6 +65,8 @@ impl Observation {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Reason {
+    Equal,
+    MissingFromBoth,
     MissingInCandidate,
     OnlyInCandidate,
     RatingDelta,
@@ -171,23 +175,34 @@ fn read_files(
     Some(())
 }
 
-fn read_rows(bytes: &[u8], add: impl FnMut(Row) -> Option<bool>) -> Option<()> {
+fn read_rows(
+    bytes: &[u8],
+    lookup: &mut Lookup,
+    mut add: impl FnMut(Row) -> Option<bool>,
+) -> Option<()> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    input.deserialize_seq(Rows(add)).ok()?;
+    let mut capture = lookup.next_page();
+    input
+        .deserialize_seq(Rows(|row| {
+            capture(&row);
+            add(row)
+        }))
+        .ok()?;
     input.end().ok()
 }
 
 fn read_parts(
     paths: &[PathBuf],
     digests: Option<&[String]>,
+    lookup: &mut Lookup,
     mut add: impl FnMut(Row) -> Option<bool>,
 ) -> Option<()> {
-    read_files(paths, digests, |bytes| read_rows(bytes, &mut add))
+    read_files(paths, digests, |bytes| read_rows(bytes, lookup, &mut add))
 }
 
 const MAX_SUBJECTS: usize = 300_000;
 
-fn read_source_page(bytes: &[u8], rows: &mut Observations) -> Option<()> {
+fn read_source_page(bytes: &[u8], rows: &mut Observations, lookup: &mut Lookup) -> Option<()> {
     // A valid source row is one flat object. Its field names, scope and ID
     // cannot contain a literal '{'. Use this only as a capacity hint and
     // ignore implausibly dense input. The parser still checks every row.
@@ -199,7 +214,7 @@ fn read_source_page(bytes: &[u8], rows: &mut Observations) -> Option<()> {
             rows.reserve(count);
         }
     }
-    read_rows(bytes, |row| {
+    read_rows(bytes, lookup, |row| {
         Some(
             rows.len() < MAX_SUBJECTS
                 && rows
@@ -235,12 +250,13 @@ fn observe_candidate(rows: &mut Observations, key: Box<str>, counts: Stars) -> O
 // inventory-only keys separately, since those are needed in the report.
 fn check_inventory(
     rows: &mut Observations,
+    lookup: &mut Lookup,
     paths: &[PathBuf],
     digests: Option<&[String]>,
 ) -> Option<Catalog> {
     let mut subjects = 0;
     let mut missing_from_both = Vec::new();
-    read_parts(paths, digests, |row| {
+    read_parts(paths, digests, lookup, |row| {
         subjects += 1;
         if subjects > MAX_SUBJECTS || row.stars.is_some() {
             return None;
@@ -315,6 +331,7 @@ fn run() -> Option<bool> {
     let mut approval = None;
     let mut pin = None;
     let mut summary_only = false;
+    let mut subject = None;
     if args.peek().is_some_and(|arg| arg == "--receipt") {
         args.next();
         let path = PathBuf::from(args.next()?);
@@ -322,6 +339,9 @@ fn run() -> Option<bool> {
         approval = Some(Receipt::read(&path, &digest)?);
         pin = Some(digest);
         summary_only = args.next_if(|arg| arg == "--summary").is_some();
+        if !summary_only && args.next_if(|arg| arg == "--explain").is_some() {
+            subject = Some(args.next()?.into_string().ok()?);
+        }
     }
     while let Some(flag) = args.next() {
         let path = PathBuf::from(args.next()?);
@@ -332,16 +352,20 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
+    let mut left = Lookup::new(subject.as_deref());
+    let mut right = Lookup::new(subject.as_deref());
+    let mut expected = Lookup::new(subject.as_deref());
     let mut rows = Observations::new();
     read_files(
         &source,
         approval.as_ref().map(|r| r.source.as_slice()),
-        |bytes| read_source_page(bytes, &mut rows),
+        |bytes| read_source_page(bytes, &mut rows, &mut left),
     )?;
     let mut candidates = 0;
     read_parts(
         &candidate,
         approval.as_ref().map(|r| r.candidate.as_slice()),
+        &mut right,
         |row| {
             candidates += 1;
             Some(
@@ -355,11 +379,16 @@ fn run() -> Option<bool> {
     } else {
         Some(check_inventory(
             &mut rows,
+            &mut expected,
             &catalog,
             approval.as_ref().map(Receipt::inventory),
         )?)
     };
-    if summary_only {
+    if subject.is_some() {
+        let report = explain::explain(rows, inventory?, pin?, left, right, expected)?;
+        write_report(&report)?;
+        Some(report.matched)
+    } else if summary_only {
         let report = summary::summarize(rows, inventory?, pin?);
         write_report(&report)?;
         Some(report.matched)

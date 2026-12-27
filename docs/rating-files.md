@@ -180,3 +180,24 @@ Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha25
 - `ratingDelta` counts subjects present on both sides with at least one changed bucket. Each entry in `changedSubjectsByStar` counts those subjects whose corresponding bucket changed. The array runs from one to five stars. Opposite changes count twice. A subject can affect several buckets, so never sum these numbers to count subjects.
 
 Run `python3 tools/reviews-ratings/benchmark.py --summaries --pairs 21` with a release build. It checks the full and summary bytes against generated expectations, alternates run order, and measures elapsed time, CPU, peak RSS and output size separately. A clean comparison can produce a shorter full report. The summary is most useful for widespread differences or when a report should omit subject keys.
+
+## Explain one rating difference
+
+Use the Rust release for a private investigation when you know the subject. Keep the exact approved inventory, receipt, digest and ordered page list from the full comparison. Place `--explain` immediately after the digest. Use the scope, a slash and the exact ID, including any slashes inside it. The Node command supports the original full report. Neither a full report nor an explanation changes a review.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json \
+  --inventory catalog.json --receipt receipt.json "$APPROVED_SHA256" \
+  --explain group/g/42 --candidate-part second.json
+```
+
+The `archway.reviews.rating-explanation.v1` report includes the approved receipt digest and just the requested subject. Keep it inside the store's access boundary. The command still verifies every file and every subject. **`matched` and the exit status apply to the entire comparison.** An equal subject can coexist with exit 1 if it falls outside the inventory or another subject differs. Use the full report for the remaining differences. An ID absent from all three inputs, an invalid final page or a changed receipt fails with exit 2 and no usable report. The summary and explanation options are mutually exclusive.
+
+Read the report in this order.
+
+1. Locate `inventory`, `source` and `candidate` by one-based page and row within each ordered input. A null position means the subject is absent from that input. A missing inventory entry means an unexpected observed subject. Check store, catalog and cutoff before changing mappings.
+2. Read `reason` for the two snapshots. A missing side has no count. `missing_from_both` identifies an inventory gap. A present row with five zeros represents an explicit empty distribution. `equal` refers only to equal observed buckets.
+3. For `rating_delta`, read `byStar` as candidate minus source in one-to-five order. A negative value is a decrease. The array is null if either observation is absent. `reviews` and `weightedSum` are exact decimal strings because totals can exceed the safe integer range of a JavaScript number. The mean is the weighted sum divided by the count when the count is positive.
+4. For example, changing `[1,0,0,0,1]` to `[0,1,0,1,0]` leaves two reviews and a mean of three. The delta `[-1,1,0,1,-1]` still requires investigation. For a group, check each member's own scope, shared reviews, membership dates and publication state. These files cannot tell which review or upstream action caused a movement. Do not add overlapping product buckets to recreate a group.
+
+Run `python3 tools/reviews-ratings/benchmark.py --explanations --pairs 11` for an alternating comparison with the complete native report. For rollback, use the full command on the same pinned inputs with the previous verified binary. Never issue a new approval to work around a rejected file.
