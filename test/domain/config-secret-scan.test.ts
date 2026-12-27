@@ -141,6 +141,10 @@ describe("the secret scan of the settings", () => {
     ["a signed token in a text", `x-${["eyJhbGciOiJI", "eyJzdWIiOiIx", "c2lnbmF0dXJl"].join(".")}`],
     ["a password in an address", ["https://user", "pass@shop.example"].join(":")],
     ["a password in a long scheme", [`${"x".repeat(40)}://user`, "pass@shop.example"].join(":")],
+    [
+      "a password in a long scheme that ends in digits",
+      [`x${"1".repeat(40)}://user`, "pass@shop.example"].join(":"),
+    ],
     ["a basic sign-in", `basic ${Buffer.from("user:password1").toString("base64")}`],
     ["a basic sign-in as text", ["basic user", "pass-word-123456"].join(":")],
     ["a basic sign-in with hyphens", `basic ${mixed}-_x`],
@@ -150,5 +154,12 @@ describe("the secret scan of the settings", () => {
   ])("still refuses %s", (_, text) => {
     expect(scanKit(text)).not.toBeNull();
     expect(found(text)).toContain("RAW_SECRET_FORBIDDEN");
+  });
+
+  it("permits an address with a placeholder, and finds the real one after it", () => {
+    const address = (password: string) => ["postgres://user", `${password}@db.example`].join(":");
+    const scan = (text: string) => scanKit(text, { allowEnvPlaceholders: true });
+    expect(scan(address("${PASS}"))).toBeNull();
+    expect(scan(`DB_${address("${PASS}")},${address("pass")}`)).toBe("url_embedded_credentials");
   });
 });

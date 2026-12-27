@@ -67,7 +67,7 @@ const PROVIDER_SK_KEY_PATTERN = /(?:^|[\s=:'"`(,[{/])(sk-[A-Za-z0-9_-]{16,})\b/g
 const BEARER_OR_BASIC_TOKEN_PATTERN =
   /(?:^|[\s=:'"`(,[{])(?:bearer|basic)\s+(\$\{[A-Z_][A-Z0-9_]{0,127}\}|[^\s'"`,)\]}]{16,})/gi;
 const URL_EMBEDDED_CREDENTIALS_PATTERN =
-  /[a-z][a-z0-9+.-]{0,31}:\/\/(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
+  /:\/\/(?<=\b([a-z][a-z0-9+.-]*):\/\/)(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
 const URL_PLACEHOLDER_CREDENTIALS_PATTERN =
   /^[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]*|\$\{[A-Z_][A-Z0-9_]{0,127}\}):\$\{[A-Z_][A-Z0-9_]{0,127}\}@[^\s/]+$/i;
 
@@ -369,7 +369,7 @@ export function scanStringForRawSecrets(
   }
 
   for (const match of value.matchAll(URL_EMBEDDED_CREDENTIALS_PATTERN)) {
-    const matchedUrl = match[0];
+    const matchedUrl = `${match[1]}${match[0]}`;
     if (allowEnvPlaceholders && URL_PLACEHOLDER_CREDENTIALS_PATTERN.test(matchedUrl)) {
       continue;
     }
