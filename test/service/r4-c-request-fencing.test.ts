@@ -84,12 +84,15 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
    */
   async function shop(
     hooks: {
+      readonly host?: "shopify" | "commerce";
       readonly onDispatchStarted?: () => Promise<void>;
       readonly onSent?: () => Promise<void>;
       readonly billing?: ReturnType<typeof createBillingService>;
     } = {},
   ) {
-    const { id } = await w.tenant();
+    const { id } = hooks.host
+      ? await w.core.createTenant({ host: hooks.host, shopKey: randomUUID() + ".example.com" })
+      : await w.tenant();
     let dispatched = false;
     let sent = false;
     const proposal = {
@@ -392,6 +395,57 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
         { sent_at: null, status: "completed", reason: "already_reviewed" },
       ]);
     });
+    it.each(["shopify", "commerce"] as const)(
+      "rechecks the ordered selection after %s changes a claimed invitation",
+      async (host) => {
+        const mug = { lineItemId: "m", productId: "mug", title: "Mug", imageUrl: null };
+        const cup = { lineItemId: "c", productId: "cup", title: "Cup", imageUrl: null };
+        const plate = { lineItemId: "p", productId: "plate", title: "Plate", imageUrl: null };
+        for (const [items, allowed] of [
+          [[cup, mug, plate], false],
+          [[plate, mug, cup], false],
+          [[{ ...mug, variantId: "new-size" }, cup, plate], false],
+          [[mug, cup, { ...plate, title: "Small plate" }], true],
+          [[mug, cup, plate], true],
+        ] as const) {
+          let replaced = false;
+          const t = await shop({
+            host,
+            onDispatchStarted: async () => {
+              await record(items);
+              replaced = true;
+            },
+          });
+          const policy = {
+            ...t.proposal,
+            requestPolicy: { ...t.proposal.requestPolicy, maxProductsPerRequest: 2 },
+          };
+          await w.core.applyProfile(t.id, policy, await w.core.planProfile(t.id, policy), lead);
+          const record = (lines: typeof items) =>
+            t.requests.recordOrderCreated(t.id, {
+              orderId: t.orderId,
+              customerId: t.customerId,
+              email: t.email,
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: lines,
+            });
+          await record([mug, cup, plate]);
+          await t.requests.handleFulfillmentDelivered(t.id, t.orderId);
+          w.clock.advance(7 * DAY);
+          await t.requests.processDueJobs("dispatch");
+          expect(replaced).toBe(true);
+          expect(t.sentTo()).toHaveLength(allowed ? 1 : 0);
+          if (allowed) continue;
+          expect(await t.requestRows()).toEqual([
+            { step: "first", state: "not_requested", exitReason: "paused" },
+          ]);
+          await record([mug, cup, plate]);
+          await t.requests.processDueJobs("retry");
+          expect(t.sentTo()).toHaveLength(0);
+        }
+      },
+    );
     it.each(["canceled", "test order", "replaced item", "paused", "excluded"])(
       "withholds the rendered invitation if the order or policy changed at dispatch (%s)",
       async (change) => {
