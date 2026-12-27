@@ -142,6 +142,203 @@ it.each(cases)(
   },
 );
 
+const tagColumn = ",archway_private_tags_json";
+function taggedRow(id: string, value: unknown) {
+  const json = typeof value === "string" ? value : JSON.stringify(value);
+  return text(id) + ',"' + json.replaceAll('"', '""') + '"';
+}
+
+async function insertTags(tenant: string, sourceId: string | null, tags: string[]) {
+  await world.pool.query(
+    `insert into review_follow_up(tenant_id,review_id,version,escalated,tags,note,history)
+     select tenant_id,review_id,1,false,$3::text[],'Private team note','[]'
+     from review_external_ref where tenant_id=$1 and ($2::text is null or source_id=$2)`,
+    [tenant, sourceId, tags],
+  );
+}
+
+it.each(cases)(
+  "compares declared private tags without changing $vendor follow-ups on $host",
+  async ({ vendor, host }) => {
+    const valid = ["urgent-2", "café", "配送", "𐐨", "ａ"];
+    const declared = taggedRow("internal-row", valid);
+    const rows = [declared, taggedRow("explicit-empty", []), taggedRow("unspecified", "   ")];
+    const { a, b, id, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      header: headers[vendor] + tagColumn,
+    });
+    await receive(a);
+    await receive(b);
+    const counter = createQueryCounter(pool);
+    const compare = () => reconcileReviewLedger(counter.pool, pin, a, b);
+    const missing = await compare();
+    expect(missing).toMatchObject({
+      needsReview: true,
+      snapshot: {
+        matchedFields: 2,
+        privateTagChecks: 2,
+        privateTagDifferences: 1,
+        unresolvedPrivateTags: 0,
+      },
+    });
+    expect(counter.statements[0]).toBe("begin isolation level repeatable read, read only");
+    expect(counter.statements).toHaveLength(8);
+    const stored = async () =>
+      (
+        await world.pool.query(
+          "select version,tags,note from review_follow_up where tenant_id=$1 order by tags",
+          [id],
+        )
+      ).rows;
+    expect(await stored()).toEqual([]);
+    await insertTags(id, "internal-row", valid.toReversed());
+    await insertTags(id, "unspecified", ["unrelated"]);
+    const matched = await compare();
+    expect(matched).toMatchObject({
+      needsReview: false,
+      snapshot: { matchedFields: 3, privateTagChecks: 2, privateTagDifferences: 0 },
+    });
+    await insertTags(id, "explicit-empty", ["private-inbox"]);
+    const before = await stored();
+    const changed = await compare();
+    expect(changed).toMatchObject({
+      needsReview: true,
+      snapshot: { matchedFields: 2, privateTagChecks: 2, privateTagDifferences: 1 },
+    });
+    expect(await compare()).toEqual(changed);
+    expect(await stored()).toEqual(before);
+    expect(JSON.stringify([missing, matched, changed])).not.toMatch(
+      /urgent-2|café|配送|private-inbox|unrelated|Private team note|internal-row/,
+    );
+  },
+);
+
+it.each(cases)(
+  "holds malformed private tags and ignores ordinary $vendor tags on $host",
+  async ({ vendor, host }) => {
+    const invalid = [
+      "not-json",
+      '["ok",' + " ".repeat(4096) + '"long"]',
+      "null",
+      { tag: "sensitive" },
+      [3],
+      ["sensitive", "sensitive"],
+      ["UPPER"],
+      ["bad tag"],
+      ["e\u0301"],
+      ["a".repeat(33)],
+      Array.from({ length: 13 }, (_, i) => "tag" + i),
+    ];
+    const rows = [...invalid, ""].map((value, i) => taggedRow("item-" + i, value) + ",ordinary");
+    const { a, b, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      header: headers[vendor] + tagColumn + ",tags",
+    });
+    await receive(a);
+    await receive(b);
+    const counter = createQueryCounter(pool);
+    const report = await reconcileReviewLedger(counter.pool, pin, a, b);
+    expect(report).toMatchObject({
+      needsReview: true,
+      snapshot: {
+        matchedFields: 1,
+        privateTagChecks: 0,
+        privateTagDifferences: 0,
+        unresolvedPrivateTags: invalid.length,
+      },
+    });
+    expect(counter.statements.join(" ")).not.toContain("review_follow_up");
+    expect(JSON.stringify(report)).not.toMatch(/sensitive|ordinary|not-json|item-/);
+  },
+);
+
+it("uses the approved final private tags and keeps overlapping tenant IDs separate", async () => {
+  const before = [taggedRow("overlap", ["former"]), taggedRow("cleared", ["historical"])];
+  const after = [taggedRow("overlap", ["current"]), taggedRow("cleared", "")];
+  const make = () =>
+    fixture("okendo", "shopify", before, after, { header: headers.okendo + tagColumn });
+  const one = await make();
+  const two = await make();
+  for (const store of [one, two]) {
+    await store.receive(store.a);
+    await store.receive(store.b);
+  }
+  await insertTags(one.id, "overlap", ["current"]);
+  await insertTags(two.id, "overlap", ["former"]);
+  const read = (store: typeof one) => reconcileReviewLedger(pool, store.pin, store.a, store.b);
+  expect((await read(one)).snapshot).toMatchObject({
+    privateTagChecks: 1,
+    privateTagDifferences: 0,
+  });
+  expect(await read(two)).toMatchObject({
+    needsReview: true,
+    snapshot: { privateTagChecks: 1, privateTagDifferences: 1 },
+  });
+  expect((await read(one)).snapshot.privateTagDifferences).toBe(0);
+  const tampered = Buffer.from(one.b.csv.toString().replace("current", "fiction"));
+  await expect(
+    reconcileReviewLedger(pool, one.pin, one.a, { ...one.b, csv: tampered }),
+  ).rejects.toThrow(
+    /^Unable to reconcile\. Check approved scope, receipts, comparison, bounds and offline snapshot\.$/,
+  );
+});
+
+it("holds invalid stored private tags without flattening them into a valid set", async () => {
+  const rows = [
+    taggedRow("nested", ["first", "second"]),
+    taggedRow("long", []),
+    taggedRow("null", []),
+  ];
+  const { a, b, id, pin, receive } = await fixture("yotpo", "commerce", rows, rows.toReversed(), {
+    header: headers.yotpo + tagColumn,
+  });
+  await receive(a);
+  await receive(b);
+  await world.pool.query(
+    `insert into review_follow_up(tenant_id,review_id,version,escalated,tags,note,history)
+     select tenant_id,review_id,1,false,
+       case source_id
+         when 'nested' then array[['first','second']]
+         when 'long' then array[repeat('sensitive', 1000)]
+         else array[null]::text[]
+       end, '', '[]'
+     from review_external_ref where tenant_id=$1`,
+    [id],
+  );
+  const result = await reconcileReviewLedger(pool, pin, a, b);
+  expect(result).toMatchObject({
+    needsReview: true,
+    snapshot: { matchedFields: 0, privateTagChecks: 3, privateTagDifferences: 3 },
+  });
+  expect(JSON.stringify(result)).not.toContain("sensitive");
+});
+
+it("does not attribute private tags across source aliases or erased reviews", async () => {
+  const rows = [taggedRow("shared", ["team"]), taggedRow("erased", ["erase-me"])];
+  const { a, b, id, pin, receive } = await fixture("judgeme", "commerce", rows, rows.toReversed(), {
+    header: headers.judgeme + tagColumn,
+  });
+  await receive(a);
+  await receive(b);
+  await insertTags(id, "shared", ["team"]);
+  await insertTags(id, "erased", ["erase-me"]);
+  await world.pool.query(
+    `insert into review_external_ref(tenant_id,review_id,source,source_id)
+     select tenant_id,review_id,'import_okendo','second-source' from review_external_ref
+     where tenant_id=$1 and source='import_judgeme' and source_id='shared'`,
+    [id],
+  );
+  const erased = await world.pool.query(
+    "select review_id from review_external_ref where tenant_id=$1 and source_id='erased'",
+    [id],
+  );
+  await core.eraseReview(id, erased.rows[0].review_id);
+  const result = await reconcileReviewLedger(pool, pin, a, b);
+  expect(result).toMatchObject({
+    needsReview: true,
+    snapshot: { erased: 1, sharedTargets: 1, privateTagChecks: 0, privateTagDifferences: 0 },
+  });
+  expect(JSON.stringify(result)).not.toMatch(/erase-me|second-source|Private team note/);
+});
+
 it.each(cases)(
   "checks declared $vendor review languages against the $host snapshot without rewriting them",
   async ({ vendor, host }) => {
@@ -934,14 +1131,17 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
   const size =
     process.env.REVIEWS_LEDGER_SCALE === "1" && !process.env.TEST_DATABASE_URL ? 100001 : 2101;
   const replies = process.env.REVIEWS_LEDGER_REPLIES === "1";
+  const tags = process.env.REVIEWS_LEDGER_PRIVATE_TAGS === "1" && !process.env.TEST_DATABASE_URL;
   const rows = Array.from({ length: size }, (_, i) => {
     const row = replies
       ? withReply("row-" + i, "Thanks " + i, i % 2 ? "yes" : "no")
       : text("row-" + i);
-    return row + (i % 2 ? ",pt_BR" : ",es-MX");
+    const language = i % 2 ? ",pt_BR" : ",es-MX";
+    return row + language + (tags ? ',"[""priority"",""returns""]"' : "");
   });
   const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed(), {
-    header: headers.yotpo + (replies ? replyHeaders.yotpo : "") + ",language",
+    header:
+      headers.yotpo + (replies ? replyHeaders.yotpo : "") + ",language" + (tags ? tagColumn : ""),
   });
   const parts = [a, b].flatMap((f) => splitCsv(f.csv.toString()));
   const source = "yotpo_csv";
@@ -961,6 +1161,7 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
   expect(partial.batches.final.missingRows).toBe(last.rows);
   expect(partial.snapshot.missing).toBe(0);
   await upload(last);
+  if (tags) await insertTags(id, null, ["returns", "priority"]);
   for (let run = 0; run < 3; run++) {
     counter.reset();
     const started = performance.now(),
@@ -974,6 +1175,9 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
         identities: size,
         matchedFields: size,
         languageChecks: size,
+        privateTagChecks: tags ? size : 0,
+        privateTagDifferences: 0,
+        unresolvedPrivateTags: 0,
         languageDifferences: 0,
         unresolvedLanguages: 0,
         sourceReplies: replies ? size : 0,
@@ -988,6 +1192,7 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
           size,
           replies,
           languageChecks: result.snapshot.languageChecks,
+          privateTagChecks: result.snapshot.privateTagChecks,
           run,
           ms,
           statements: counter.statements.length,
@@ -1000,11 +1205,16 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
   // Inspect the same cursor outside the timed runs, only on the isolated fixture.
   if (process.env.TEST_DATABASE_URL) return;
   const cursor = counter.statements.find((sql) => sql.startsWith("declare ledger_refs "));
+  if (!tags) expect(counter.statements.join(" ")).not.toContain("review_follow_up");
   if (!cursor) throw new Error("Missing ledger cursor");
   await withRepeatableReadTenantTransaction(pool, id, async (db) => {
     const { rows: plans } = await db.query<{
       "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
-    }>("explain (analyze, timing off, format json) " + cursor, [id, "import_yotpo"]);
+    }>("explain (analyze, timing off, format json) " + cursor, [
+      id,
+      "import_yotpo",
+      ...(tags ? [Array.from({ length: size }, (_, i) => sha("row-" + i))] : []),
+    ]);
     const plan = plans[0]?.["QUERY PLAN"][0];
     if (!plan) throw new Error("Missing ledger execution plan");
     const peakVisits = peakNodeVisits(plan.Plan);

@@ -8,6 +8,7 @@ import {
 } from "../src/domain/csv-vendors.ts";
 import { importLanguage } from "../src/domain/import-key.ts";
 import { heldBackAs } from "../src/domain/publication.ts";
+import { validFollowUpTags } from "../src/domain/review-follow-up.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 import { isUuid } from "../src/domain/uuid.ts";
 import { compareReviewExports, parseExportReceipt } from "./compare-review-exports.ts";
@@ -41,6 +42,25 @@ export function check(value: unknown): asserts value {
 function sha(input: string | Uint8Array) {
   return createHash("sha256").update(input).digest("hex");
 }
+
+// Only a merchant's explicit annotation describes private follow-up tags.
+// Undefined means unspecified, null means invalid, and [] asserts no tags.
+function privateTagDigest(value: string | undefined) {
+  if (!value) return undefined;
+  // Even 12 fully escaped 32-unit tags fit comfortably inside 4 KiB.
+  if (Buffer.byteLength(value, "utf8") > 4096) return null;
+  let tags: unknown;
+  try {
+    tags = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!validFollowUpTags(tags)) return null;
+  // Match PostgreSQL's UTF-8 C collation, including non-BMP letters.
+  tags.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return sha(JSON.stringify(tags));
+}
+
 const byteLimit = 20 * 1024 * 1024;
 function read(input: ExportFile, receiptDigest: string, scope: LedgerScope) {
   check(
@@ -93,6 +113,7 @@ export type SourceRow = {
   time: number;
   language: string | null;
   unresolvedLanguage: boolean;
+  privateTagDigest: string | null | undefined;
   reply: { digest: string; shown: boolean; time: number | null } | null;
 };
 
@@ -144,6 +165,7 @@ async function index(
       rating: row?.rating ?? null,
       time: row?.submittedAt.getTime() ?? 0,
       ...importLanguage(record),
+      privateTagDigest: privateTagDigest(record.archway_private_tags_json),
       reply:
         row && reply
           ? { digest: sha(reply), shown: row.replyIsPublic, time: row.replyDate?.getTime() ?? null }

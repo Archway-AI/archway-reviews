@@ -92,6 +92,15 @@ export const validTag = (s: unknown): s is string =>
   s === s.normalize("NFC").toLowerCase() &&
   /^\p{L}[\p{L}\p{M}\p{N}_-]*$/u.test(s);
 
+export function validFollowUpTags(tags: unknown): tags is string[] {
+  return (
+    Array.isArray(tags) &&
+    tags.length <= 12 &&
+    tags.every(validTag) &&
+    new Set(tags).size === tags.length
+  );
+}
+
 export function validTeamFields(input: Record<string, unknown>) {
   return (
     typeof input.version === "number" &&
@@ -102,10 +111,7 @@ export function validTeamFields(input: Record<string, unknown>) {
     input.note.length <= 2000 &&
     !/[^\P{Cc}\t\n\r]|\p{Cs}/u.test(input.note) &&
     typeof input.escalated === "boolean" &&
-    Array.isArray(input.tags) &&
-    input.tags.length <= 12 &&
-    input.tags.every(validTag) &&
-    new Set(input.tags).size === input.tags.length
+    validFollowUpTags(input.tags)
   );
 }
 

@@ -117,6 +117,7 @@ it.each(pairs)(
       "Estado de la reseña",
       "Estado de revisión",
       "Notas internas",
+      "archway_private_tags_json",
     ]) {
       expect(() => parse(header + "," + extra)).toThrow("invalid_content");
     }
