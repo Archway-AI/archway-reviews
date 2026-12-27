@@ -332,6 +332,7 @@ fn run() -> Option<bool> {
     let mut pin = None;
     let mut summary_only = false;
     let mut subject = None;
+    let mut batch = false;
     if args.peek().is_some_and(|arg| arg == "--receipt") {
         args.next();
         let path = PathBuf::from(args.next()?);
@@ -339,8 +340,11 @@ fn run() -> Option<bool> {
         approval = Some(Receipt::read(&path, &digest)?);
         pin = Some(digest);
         summary_only = args.next_if(|arg| arg == "--summary").is_some();
-        if !summary_only && args.next_if(|arg| arg == "--explain").is_some() {
-            subject = Some(args.next()?.into_string().ok()?);
+        if !summary_only {
+            batch = args.next_if(|arg| arg == "--explain-batch").is_some();
+            if batch || args.next_if(|arg| arg == "--explain").is_some() {
+                subject = Some(args.next()?.into_string().ok()?);
+            }
         }
     }
     while let Some(flag) = args.next() {
@@ -352,9 +356,10 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
-    let mut left = Lookup::new(subject.as_deref());
-    let mut right = Lookup::new(subject.as_deref());
-    let mut expected = Lookup::new(subject.as_deref());
+    let subjects = explain::Subjects::new(subject.as_deref(), batch)?;
+    let mut left = Lookup::new(&subjects);
+    let mut right = Lookup::new(&subjects);
+    let mut expected = Lookup::new(&subjects);
     let mut rows = Observations::new();
     read_files(
         &source,
@@ -386,8 +391,13 @@ fn run() -> Option<bool> {
     };
     if subject.is_some() {
         let report = explain::explain(rows, inventory?, pin?, left, right, expected)?;
-        write_report(&report)?;
-        Some(report.matched)
+        let first = report.first()?;
+        if batch {
+            write_report(&report)?;
+        } else {
+            write_report(first)?;
+        }
+        Some(first.matched)
     } else if summary_only {
         let report = summary::summarize(rows, inventory?, pin?);
         write_report(&report)?;

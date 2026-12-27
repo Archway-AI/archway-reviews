@@ -118,6 +118,21 @@ fn traces_one_subject_and_still_checks_every_approved_page() {
     let extra = check("store/extra");
     assert_eq!(extra["reason"], "only_in_candidate");
     assert!(extra["inventory"].is_null() && extra["source"].is_null());
+    let batch = |keys: &str| run(&["--receipt", "receipt", &pin, "--explain-batch", keys]);
+    let keys = [
+        "group/absent",
+        "product/a/b",
+        "store/extra",
+        "group/a/b",
+        "store/only",
+    ];
+    let out = batch(&keys.join(","));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!(keys.map(check))
+    );
     let reject = |args: &[&str]| {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2));
@@ -134,11 +149,38 @@ fn traces_one_subject_and_still_checks_every_approved_page() {
         "--explain",
         "product/a/b",
     ]);
+    let batch_keys = "group/a/b,product/a/b";
+    reject(&["--explain-batch", batch_keys]);
+    reject(&[
+        "--receipt",
+        "receipt",
+        &pin,
+        "--summary",
+        "--explain-batch",
+        batch_keys,
+    ]);
+    for keys in [
+        "",
+        "product/a/b",
+        "product/a/b,",
+        "product/a/b,product/a/b",
+        "product/a/b,store/unknown",
+    ] {
+        reject(&["--receipt", "receipt", &pin, "--explain-batch", keys]);
+    }
     let args = ["--receipt", "receipt", &pin, "--explain", "product/a/b"];
     let changed = write("extra", json!([product]));
     reject(&args);
+    reject(&["--receipt", "receipt", &pin, "--explain-batch", batch_keys]);
     receipt["candidate"][1] = json!(changed);
     let pinned_duplicate = write("receipt", receipt);
+    reject(&[
+        "--receipt",
+        "receipt",
+        &pinned_duplicate,
+        "--explain-batch",
+        batch_keys,
+    ]);
     reject(&[
         "--receipt",
         "receipt",
@@ -146,4 +188,83 @@ fn traces_one_subject_and_still_checks_every_approved_page() {
         "--explain",
         "product/a/b",
     ]);
+}
+
+#[test]
+fn accepts_sixty_four_distinct_subjects_and_rejects_one_more_without_output() {
+    let dir = std::env::temp_dir().join(format!("reviews-explain-batch-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let _fixture = Fixture(dir.clone());
+    let write = |name: &str, value: Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(dir.join(name), &bytes).unwrap();
+        hex::encode(Sha256::digest(&bytes))
+    };
+    let rows: Vec<_> = (0..65)
+        .map(|id| json!({"scope":"product","id":id.to_string(),"stars":[0,1,0,0,0]}))
+        .collect();
+    let inventory: Vec<_> = (0..65)
+        .map(|id| json!({"scope":"product","id":id.to_string()}))
+        .collect();
+    let ratings = write("source", json!(rows));
+    let catalog = write("catalog", json!(inventory));
+    let run = |count, pin: &str| {
+        let keys: Vec<_> = (0..count).rev().map(|id| format!("product/{id}")).collect();
+        Command::new(env!("CARGO_BIN_EXE_reviews-ratings"))
+            .current_dir(&dir)
+            .args([
+                "source",
+                "source",
+                "--inventory",
+                "catalog",
+                "--receipt",
+                "receipt",
+                pin,
+                "--explain-batch",
+                &keys.join(","),
+            ])
+            .output()
+            .unwrap()
+    };
+    let mut last_pin = None;
+    for host in ["shopify", "commerce"] {
+        for vendor in ["yotpo", "judgeme", "okendo"] {
+            let pin = write(
+                "receipt",
+                json!({
+                    "schema":"archway.reviews.rating-files.v2","vendor":vendor,"host":host,
+                    "account":"other-account","store":"other-store",
+                    "tenantId":"019b65a7-a1d9-74a1-b33d-aa81f04e4200",
+                    "lifecycleGeneration":"1","cutoffUnixMs":123456789,
+                    "inventory":[catalog],"source":[ratings],"candidate":[ratings]
+                }),
+            );
+            if let Some(previous) = last_pin.as_deref() {
+                let stale = run(64, previous);
+                assert_eq!(stale.status.code(), Some(2));
+                assert!(stale.stdout.is_empty());
+            }
+            let ok = run(64, &pin);
+            assert_eq!(ok.status.code(), Some(0));
+            assert!(ok.stderr.is_empty());
+            let results: Vec<Value> = serde_json::from_slice(&ok.stdout).unwrap();
+            assert_eq!(results.len(), 64);
+            for (i, r) in results.iter().enumerate() {
+                assert_eq!(r["subject"], format!("product/{}", 63 - i));
+                assert_eq!(r["reason"], "equal");
+                assert_eq!(r["matched"], true);
+                assert_eq!(r["inventory"]["row"], 64 - i);
+                assert_eq!(r["receiptSha256"], pin);
+            }
+            last_pin = Some(pin);
+        }
+    }
+    let too_many = run(65, last_pin.as_deref().unwrap());
+    assert_eq!(too_many.status.code(), Some(2));
+    assert!(too_many.stdout.is_empty());
+    assert!(
+        !String::from_utf8(too_many.stderr)
+            .unwrap()
+            .contains("product/")
+    );
 }

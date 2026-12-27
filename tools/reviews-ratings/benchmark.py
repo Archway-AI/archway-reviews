@@ -136,11 +136,11 @@ def summary_bytes(full_report):
     return (json.dumps(summary, indent=2) + "\n").encode()
 
 
-def explanation_case(args, full_report):
+def explanation_case(args, full_report, key=None):
     # Independent answer from the generated files. Use a group with a changed
     # bucket when available. Cover equal groups and unexpected groups as well.
     report = json.loads(full_report)
-    key = next((d["subject"] for d in report["differences"] if d["subject"].startswith("group/")),
+    key = key or next((d["subject"] for d in report["differences"] if d["subject"].startswith("group/")),
                "group/gid://shopify/Product/12000005")
     scope, subject_id = key.split("/", 1)
 
@@ -193,6 +193,41 @@ def stats(values):
     ]
 
 
+def benchmark_batches(pairs, single):
+    # Check exact JSON and receipt scope before comparing costs. Sequential jobs
+    # add elapsed and CPU time but never consume both processes' RSS at once.
+    for count, case, size in [(7, "approved", 2), (10000, "approved-match", 8),
+                              (100001, "approved-dense", 8), (100001, "full-pages", 8)]:
+        with tempfile.TemporaryDirectory() as directory:
+            args, code, full = fixture(Path(directory), count, case)
+            pos = args.index("--receipt") + 3
+            keys = ["store/site"]
+            for n in range(1, size):
+                subject_id = ("subject/" + str(n).zfill(120) if case == "full-pages"
+                              else f"gid://shopify/Product/{12000000+n}")
+                keys.append(("group/" if n % 5 == 0 else "product/") + subject_id)
+            singles = [explanation_case(args, full, key) for key in keys]
+            combined = (json.dumps([json.loads(data) for _, data in singles], indent=2) + "\n").encode()
+            modes = {
+                "single": (single, singles),
+                "batch": ([str(NATIVE)], [(["--explain-batch", ",".join(keys)], combined)]),
+            }
+            samples = {name: [] for name in modes}
+            for i in range(-2, pairs):
+                for mode in (modes if i % 2 == 0 else reversed(modes)):
+                    command, attempts = modes[mode]
+                    trials = [measure(command, args[:pos] + flags + args[pos:], code, expected)
+                              for flags, expected in attempts]
+                    if i >= 0:
+                        elapsed, cpu, peak = zip(*trials)
+                        samples[mode].append([round(sum(elapsed), 3), round(sum(cpu), 3), max(peak)])
+            wins = sum(b[0] < a[0] for a, b in zip(samples["single"], samples["batch"]))
+            print(json.dumps(dict(subjects=count, case=case, requested=size, expectedExit=code,
+                                  matchedRuns=(size+1)*(pairs+2), batchFaster=wins,
+                                  summary={k: list(map(stats, zip(*v))) for k, v in samples.items()},
+                                  samples=samples, load=os.getloadavg())), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=21)
@@ -204,6 +239,8 @@ def main():
                       help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
     mode.add_argument("--summaries", action="store_true",
                       help="Compare complete native reports with native count-only reports")
+    mode.add_argument("--explanation-batches", action="store_true",
+                      help="Compare repeated single-subject commands with one bounded batch")
     mode.add_argument("--explanations", action="store_true",
                       help="Compare full native reports with one approved group explanation")
     mode.add_argument("--large-reports", action="store_true",
@@ -231,6 +268,8 @@ def main():
                           columns=["elapsedMs", "cpuMs", "peakKiB"],
                           summary=["min", "max", "p50", "p95", "p99"],
                           warmups=2, pairs=options.pairs)), flush=True)
+    if options.explanation_batches:
+        return benchmark_batches(options.pairs, engines["baseline"] if previous else engines["rust"])
     cases = [(7,"match"), (10000,"sparse"), (10000,"dense"),
              (100001,"match"), (100001,"sparse"), (100001,"inventory")]
     if options.receipts:

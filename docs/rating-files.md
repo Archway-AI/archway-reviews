@@ -201,3 +201,19 @@ Read the report in this order.
 4. For example, changing `[1,0,0,0,1]` to `[0,1,0,1,0]` leaves two reviews and a mean of three. The delta `[-1,1,0,1,-1]` still requires investigation. For a group, check each member's own scope, shared reviews, membership dates and publication state. These files cannot tell which review or upstream action caused a movement. Do not add overlapping product buckets to recreate a group.
 
 Run `python3 tools/reviews-ratings/benchmark.py --explanations --pairs 11` for an alternating comparison with the complete native report. For rollback, use the full command on the same pinned inputs with the previous verified binary. Never issue a new approval to work around a rejected file.
+
+## Explain a group of discrepancies in one pass
+
+For 2 to 64 distinct subjects from **one approved comparison**, replace the single lookup with `--explain-batch` and one comma-separated argument. Keep the same tenant, pinned receipt and ordered files. Use the full scope and ID for each subject. Do not insert spaces. Commas are outside the accepted ID alphabet.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json \
+  --inventory catalog.json --receipt receipt.json "$APPROVED_SHA256" \
+  --explain-batch 'store/site,group/g/42,product/42' --candidate-part second.json
+```
+
+The output is a JSON array of the [single-subject reports](#explain-one-rating-difference) in request order. Every item carries the same receipt digest and comparison-wide result. An unknown or repeated key, invalid page or changed digest rejects the entire request before output. A valid comparison with differences still returns exit 1. Keep the reports and command arguments private. For rollback, run the individual explanations against the same approved files. Never combine requests for different stores.
+
+Run `python3 tools/reviews-ratings/benchmark.py --explanation-batches --pairs 11` after building the release binary. Use `--baseline-native` with the trusted earlier executable to compare against its individual commands. Each trial compares the child process outputs and exit codes with independently generated expectations. For the sequential commands it adds elapsed and CPU times and takes the highest child peak RSS. It excludes parent overhead between invocations.
+
+In five alternating pairs on a busy Apple M2 Max, eight lookups over 100,001 subjects took a median 914 ms individually and 115 ms together on the dense fixture. With 64 pages per input and long IDs, the medians were 2,627 and 411 ms. Median peak child RSS stayed below 36 MiB in each case. These local comparisons cover synthetic files. They do not estimate production tail latency.

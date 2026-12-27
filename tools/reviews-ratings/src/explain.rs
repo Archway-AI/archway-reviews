@@ -1,12 +1,52 @@
 use crate::{Catalog, Observation, Observations, Reason, Row, Stars, summary};
 use serde::Serialize;
 
-// A lookup keeps at most one row per input stream. Validate every row with
-// the ordinary reader, even after finding the requested subject.
+use std::collections::HashMap;
+
+pub struct Subjects<'a> {
+    names: Vec<&'a str>,
+    positions: HashMap<&'a str, usize>,
+}
+
+impl<'a> Subjects<'a> {
+    pub fn new(input: Option<&'a str>, batch: bool) -> Option<Self> {
+        let names = match input {
+            None => Vec::new(),
+            Some(name) if !batch => vec![name],
+            Some(list) => {
+                let names: Vec<_> = list.split(',').take(65).collect();
+                if !(2..=64).contains(&names.len()) || names.contains(&"") {
+                    return None;
+                }
+                names
+            }
+        };
+        let mut positions = HashMap::new();
+        if batch {
+            for (index, name) in names.iter().enumerate() {
+                if positions.insert(*name, index).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(Self { names, positions })
+    }
+
+    fn index(&self, key: &str) -> Option<usize> {
+        match self.names.as_slice() {
+            [] => None,
+            [only] => (*only == key).then_some(0),
+            _ => self.positions.get(key).copied(),
+        }
+    }
+}
+
+// Retain at most one row per requested key in each stream. Always validate
+// every remaining row and page before releasing any evidence.
 pub struct Lookup<'a> {
-    subject: Option<&'a str>,
+    subjects: &'a Subjects<'a>,
     page: usize,
-    hit: Option<Evidence>,
+    hits: Vec<Option<Evidence>>,
 }
 
 #[derive(Serialize)]
@@ -23,11 +63,11 @@ struct Evidence {
 }
 
 impl<'a> Lookup<'a> {
-    pub fn new(subject: Option<&'a str>) -> Self {
+    pub fn new(subjects: &'a Subjects<'a>) -> Self {
         Self {
-            subject,
+            subjects,
             page: 0,
-            hit: None,
+            hits: subjects.names.iter().map(|_| None).collect(),
         }
     }
 
@@ -36,10 +76,10 @@ impl<'a> Lookup<'a> {
         let mut index = 0;
         move |row| {
             index += 1;
-            if self.subject == Some(row.key.as_ref()) {
+            if let Some(position) = self.subjects.index(&row.key) {
                 // Five safe integers fit in i64, but the sum and the weighted
                 // sum can each exceed the exact integer range of JS consumers.
-                self.hit = Some(Evidence {
+                self.hits[position] = Some(Evidence {
                     page: self.page,
                     row: index,
                     stars: row.stars,
@@ -75,32 +115,41 @@ pub fn explain<'a>(
     rows: Observations,
     catalog: Catalog,
     pin: String,
-    source: Lookup<'a>,
-    candidate: Lookup<'a>,
-    inventory: Lookup<'a>,
-) -> Option<Explanation<'a>> {
-    let subject = source.subject?;
-    let (reason, by_star) = match rows.get(subject) {
-        Some(Observation::Compared { delta, .. }) if *delta == [0; 5] => {
-            (Reason::Equal, Some(*delta))
-        }
-        Some(entry) => {
-            let difference = entry.difference(subject)?;
-            (difference.reason, difference.by_star.copied())
-        }
-        None if inventory.hit.is_some() => (Reason::MissingFromBoth, None),
-        None => return None,
-    };
+    mut source: Lookup<'a>,
+    mut candidate: Lookup<'a>,
+    mut inventory: Lookup<'a>,
+) -> Option<Vec<Explanation<'a>>> {
+    let mut results = Vec::with_capacity(source.hits.len());
+    for (index, &subject) in source.subjects.names.iter().enumerate() {
+        let (reason, by_star) = match rows.get(subject) {
+            Some(Observation::Compared { delta, .. }) if *delta == [0; 5] => {
+                (Reason::Equal, Some(*delta))
+            }
+            Some(entry) => {
+                let difference = entry.difference(subject)?;
+                (difference.reason, difference.by_star.copied())
+            }
+            None if inventory.hits[index].is_some() => (Reason::MissingFromBoth, None),
+            None => return None,
+        };
+        results.push((subject, reason, by_star));
+    }
     let comparison = summary::summarize(rows, catalog, pin);
-    Some(Explanation {
-        schema: "archway.reviews.rating-explanation.v1",
-        receipt_sha256: comparison.receipt_sha256,
-        matched: comparison.matched,
-        subject,
-        inventory: inventory.hit,
-        source: source.hit,
-        candidate: candidate.hit,
-        reason,
-        by_star,
-    })
+    Some(
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(index, (subject, reason, by_star))| Explanation {
+                schema: "archway.reviews.rating-explanation.v1",
+                receipt_sha256: comparison.receipt_sha256.clone(),
+                matched: comparison.matched,
+                subject,
+                inventory: inventory.hits[index].take(),
+                source: source.hits[index].take(),
+                candidate: candidate.hits[index].take(),
+                reason,
+                by_star,
+            })
+            .collect(),
+    )
 }
