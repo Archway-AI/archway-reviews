@@ -1031,7 +1031,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                u.author_display_name, u.author_email_hmac, u.author_email_key_id, u.order_id, null,
                u.language, u.source::review_source, 'unsolicited'::collection_method,
                u.verification_status::verification_status, u.verification_method::verification_method,
-               u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
+               u.verified_at,
+               case when u.incentive_kind is null then '{"kind": "none", "disclosed": false}'::jsonb
+                    else jsonb_build_object('kind', u.incentive_kind, 'disclosed', true) end,
+               u.affiliation::affiliation_kind,
                u.state::publication_state, 1, u.published_revision, u.published_rating,
                u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz,
                u.held_back_as
@@ -1054,12 +1057,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $18::text[],
                $19::text[],
                $20::text[],
-               $21::text[], $22::text[]
+               $21::text[], $22::text[], $23::text[], $24::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
                state, published_revision, published_rating, submitted_at, published_at, import_key,
-               order_id, language, held_back_as,variant_id
+               order_id, language, held_back_as, variant_id, affiliation, incentive_kind
              )`,
             [
               tenantId,
@@ -1088,6 +1091,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               ),
               newPlans.map((p) => heldBackAs(p.prep.row.sourceStatus)),
               newPlans.map((p) => p.prep.row.variantId ?? null),
+              newPlans.map((p) => p.prep.row.affiliation ?? "none"),
+              newPlans.map((p) => p.prep.row.incentiveKind ?? null),
             ],
           );
 

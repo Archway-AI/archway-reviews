@@ -296,6 +296,17 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/vendor-csv-fidelity.test.ts"],
   },
   {
+    id: "M06",
+    tasks: ["Preserve affiliations", "Preserve incentive disclosures"],
+    scope:
+      "New CSV reviews on both synthetic hosts. Archway columns retain employee or affiliated and four incentive kinds on held records. Checks preview, storage and ratings after deadlines. No native export guarantee or change to existing reviews.",
+    files: [
+      "test/domain/csv-headings.test.ts",
+      "apps/admin/test/review-migration.test.tsx",
+      "test/service/migration-cutover.test.ts",
+    ],
+  },
+  {
     id: "M07",
     tasks: ["Preserve language"],
     scope:

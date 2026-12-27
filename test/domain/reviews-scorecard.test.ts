@@ -162,6 +162,13 @@ it("keeps current fixture pointers separate from build results and host verifica
       "Recheck purchase evidence",
     ])
       expect(files(task)).toContain("test/service/vendor-csv-fidelity.test.ts");
+    for (const task of ["Preserve affiliations", "Preserve incentive disclosures"]) {
+      expect(files(task)).toEqual([
+        "test/domain/csv-headings.test.ts",
+        "apps/admin/test/review-migration.test.tsx",
+        "test/service/migration-cutover.test.ts",
+      ]);
+    }
     expect(files("Preserve language")).toEqual([
       "test/domain/csv-headings.test.ts",
       "test/service/reconcile-review-ledger.test.ts",

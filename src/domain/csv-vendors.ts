@@ -22,6 +22,8 @@ export interface NormalizedImportRow {
   readonly sourceId: string | null;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly affiliation?: "employee" | "affiliated";
+  readonly incentiveKind?: "coupon" | "points" | "product" | "free_product";
   readonly variantId?: string;
   readonly variantConflict?: boolean;
   readonly ratingOnly?: boolean;
@@ -265,7 +267,7 @@ export function replyPermission(
 export function hasImportDisclosure(record: Readonly<Record<string, string>>): boolean {
   return Object.entries(record).some(
     ([key, value]) =>
-      /incentiv|gifted|reward|disclosure|sponsored/.test(key) &&
+      /incentiv|gifted|reward|disclosure|sponsored|affiliat|employee/.test(key) &&
       !!value &&
       !/^(?:0|false|no|none)$/i.test(value),
   );
@@ -356,8 +358,19 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
       record,
       row.subjectKind,
     );
+    // Keep typed evidence for a held review. Unrecognized text can veto
+    // publication but must never become a label or an incentive grant.
+    const affiliation = record.affiliation?.trim().toLowerCase();
+    const incentiveKind = record.incentive_kind?.trim().toLowerCase();
     return {
       ...row,
+      ...(affiliation === "employee" || affiliation === "affiliated" ? { affiliation } : {}),
+      ...(incentiveKind === "points" ||
+      incentiveKind === "coupon" ||
+      incentiveKind === "product" ||
+      incentiveKind === "free_product"
+        ? { incentiveKind }
+        : {}),
       ...(ratingOnly ? { ratingOnly: true } : {}),
       ...(variantConflict ? { variantConflict: true } : variant ? { variantId: variant } : {}),
       ...(productConflict ? { productConflict: true } : {}),

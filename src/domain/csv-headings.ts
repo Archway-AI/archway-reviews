@@ -7,6 +7,8 @@ const shared = {
   id_de_la_variante: "variant_id",
   idioma_de_la_reseña: "language",
   reseña_incentivada: "incentivized",
+  afiliación: "affiliation",
+  tipo_de_incentivo: "incentive_kind",
 };
 const judgemeAndOkendo = {
   ...shared,

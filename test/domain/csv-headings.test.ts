@@ -46,6 +46,33 @@ const pairs = [
   },
 ] as const;
 
+it.each(pairs)(
+  "keeps structured $vendor disclosures separate from free text",
+  ({ parse, native }) => {
+    const data = [
+      "a,42,5,Hola,published,2026-01-02,,,,,,,,,no,EMPLOYEE,Free_Product",
+      "b,42,1,Mal,published,2026-01-03,,,,,,,,,no,unsure,trial",
+      "c,42,4,Bien,published,2026-01-04,,,,,,,,,no,none,none",
+    ].join("\n");
+    for (const headings of [
+      native + ",affiliation,incentive_kind",
+      header + ",Afiliación,Tipo de incentivo",
+    ]) {
+      const rows = parse(headings + "\n" + data);
+      expect(rows).toMatchObject([
+        { sourceStatus: "hidden", affiliation: "employee", incentiveKind: "free_product" },
+        { sourceStatus: "hidden" },
+        { sourceStatus: "published" },
+      ]);
+      for (const row of rows.slice(1)) {
+        expect(row).not.toHaveProperty("affiliation");
+        expect(row).not.toHaveProperty("incentiveKind");
+      }
+    }
+    expect(() => parse(header + ",affiliation,Afiliación\n" + data)).toThrow("invalid_content");
+  },
+);
+
 it.each(pairs)("preserves the primary review language for $vendor CSV", ({ parse, native }) => {
   const data = "a,42,1,Hola,published,2026-01-02,,,,,,,,,,pt_BR";
   for (const headings of [native + ",language", header + ",Idioma de la reseña"]) {

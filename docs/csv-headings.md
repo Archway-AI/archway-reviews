@@ -21,6 +21,8 @@ Choose the original provider in Studio. Use a comma-separated UTF-8 file. Keep t
 | Fecha de la respuesta   | Comment Date          | reply_date      | replyDateCreated |
 | URL de imágenes         | Published Image URL   | picture_urls    | imageUrls        |
 | Reseña incentivada      | Incentivized          | incentivized    | incentivized     |
+| Afiliación              | Affiliation           | affiliation     | affiliation      |
+| Tipo de incentivo       | Incentive Kind        | incentive_kind  | incentive_kind   |
 
 The first recognized Spanish heading selects the template for the chosen provider. Each other heading must appear in the Spanish column or the chosen provider's column. Case and surrounding whitespace are ignored. A space and an underscore match. Accents are required and can use composed or decomposed Unicode. For example, Okendo's `productId` matches `PRODUCTID`, while `Product ID` belongs to another format. No language or provider is inferred when none of the Spanish headings match. Check unrecognized exports separately.
 
@@ -30,6 +32,14 @@ The first recognized Spanish heading selects the template for the chosen provide
 - Preview and import use the same mapping, including the separate picture transfer. The API checks each CSV payload before starting that batch. A multipart upload still requires checking every part. Direct streams can commit earlier chunks before a later row fails. Reconciliation retains the normalized source heading names, so a renamed field can change a receipt comparison even with identical values.
 
 The optional review language describes the text. The heading language does not determine it. For example, `pt-BR` and `pt_PT` both store `pt`. The [ledger](reconcile-review-ledger.md) flags conflicting or invalid declarations. Keep the source file when region or script matters.
+
+## Review affiliations and incentives before import
+
+The optional affiliation and incentive columns are Archway mappings. Confirm their meaning with the merchant before transforming a vendor export. Keep the original file. Use `employee` or `affiliated` in the affiliation column and `coupon`, `points`, `product` or `free_product` in the incentive column. Use `none` only for a confirmed absence. The same values work with Spanish headings. Case and surrounding whitespace do not matter.
+
+On a new CSV review, the importer stores those typed values with the review and marks a recognized incentive for disclosure. It holds the review before publication regardless of the score. No reward is issued. Other affirmative or unrecognized values in these two fields hold the review without creating a label from free text. The importer does not infer a reward type from a generic incentivized flag. Compare held records with the source before any manual release. Do not use a repeat import to correct a previously published review. Existing matches, contradictory metadata, separate incentive histories, XML and manual changes to prior records require reconciliation.
+
+Run `pnpm test --maxWorkers=1 test/domain/csv-headings.test.ts test/service/migration-cutover.test.ts` and `pnpm --filter @archway-ai/reviews-admin test test/review-migration.test.tsx`. The PostgreSQL fixtures cover both hosts and all three sources. They compare preview decisions with stored values and published ratings after the deadline sweep.
 
 ## Repeat the local checks
 

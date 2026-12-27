@@ -62,6 +62,69 @@ function importFixture(pool: World["pool"], clock: World["clock"]) {
 }
 
 it.each(cases)(
+  "retains structured disclosures from $source without publishing them on $host",
+  async ({ host, source, product, header, visible }) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { core, svc } = importFixture(pool, w.clock);
+      const { id } = await core.createTenant({ host, shopKey: "disclosures.example.com" });
+      const csv = [
+        header + ",Affiliation,Incentive Kind",
+        `a,${product},1,Too narrow,2026-11-01,${visible},,,employee,none`,
+        `b,${product},5,Comfortable,2026-11-02,${visible},,,affiliated,free_product`,
+        `c,${product},1,Broken,2026-11-03,${visible},,,none,coupon`,
+        `d,${product},5,Useful,2026-11-04,${visible},,,unsure,`,
+        `e,${product},4,Fits,2026-11-05,${visible},,,none,none`,
+        `f,${product},2,Short,2026-11-06,${visible},,,none,points`,
+        `g,${product},4,Good,2026-11-07,${visible},,,none,product`,
+      ].join("\r\n");
+      const preview = await svc.previewCsv!(id, source, csv);
+      expect(preview.rows.map((r) => r.action)).toEqual([
+        "hold",
+        "hold",
+        "hold",
+        "hold",
+        "create",
+        "hold",
+        "hold",
+      ]);
+      expect(preview.rows.filter((r) => r.reason === "disclosure")).toHaveLength(6);
+      const result = await svc.importCsvStream(id, {
+        source,
+        ...csvImportHashes(source, csv),
+        chunks: [csv.slice(0, 10), csv.slice(10)],
+        batchSize: 2,
+      });
+      expect(result.counts).toMatchObject({ created: 7, publishedOnImport: 1 });
+      w.clock.advance(20 * DAY);
+      expect(await core.sweepDeadlines(id)).toEqual([]);
+      const { rows } = await w.pool.query(
+        `select f.source_id, r.affiliation, r.incentive, r.held_back_as from review r
+          join review_external_ref f on f.tenant_id=r.tenant_id and f.review_id=r.id
+          where r.tenant_id=$1 order by f.source_id`,
+        [id],
+      );
+      expect(rows.map((r) => [r.source_id, r.affiliation, r.incentive, r.held_back_as])).toEqual([
+        ["a", "employee", { kind: "none", disclosed: false }, "hidden"],
+        ["b", "affiliated", { kind: "free_product", disclosed: true }, "hidden"],
+        ["c", "none", { kind: "coupon", disclosed: true }, "hidden"],
+        ["d", "none", { kind: "none", disclosed: false }, "hidden"],
+        ["e", "none", { kind: "none", disclosed: false }, null],
+        ["f", "none", { kind: "points", disclosed: true }, "hidden"],
+        ["g", "none", { kind: "product", disclosed: true }, "hidden"],
+      ]);
+      expect(await core.exportReviewRatings(id, { state: "published" })).toMatchObject([
+        { id: "42", scope: "product", stars: [0, 0, 0, 1, 0] },
+      ]);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+it.each(cases)(
   "previews, imports and blocks repeat Spanish $source files on $host with private holds",
   async ({ host, source, product }) => {
     const w = await createWorld();

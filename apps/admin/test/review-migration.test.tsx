@@ -29,6 +29,25 @@ const yotpo = [
 
 describe("Local CSV preview", () => {
   it.each(["yotpo", "judgeme", "okendo"] as const)(
+    "withholds %s affiliations and incentives regardless of rating",
+    async (format) => {
+      const payload = [
+        "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Afiliación,Tipo de incentivo",
+        "a,42,1,Mala,published,employee,none",
+        "b,42,5,Buena,published,none,coupon",
+        "c,42,5,Otra,published,unknown,",
+        "d,42,2,Normal,published,none,none",
+      ].join("\n");
+      expect(await checkFile(format, payload, signal)).toMatchObject({
+        total: 4,
+        published: 1,
+        held: 3,
+        publishedStars: { product: [0, 1, 0, 0, 0] },
+        issues: { disclosure: { count: 3 } },
+      });
+    },
+  );
+  it.each(["yotpo", "judgeme", "okendo"] as const)(
     "checks translated %s columns in both previews",
     async (format) => {
       const payload = [

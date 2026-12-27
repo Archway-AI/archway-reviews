@@ -28,7 +28,8 @@ export const warnings = {
   date: "Missing or invalid dates. The import date will be used for new reviews.",
   repeat: "Repeated review IDs. Compare these rows with the first occurrence.",
   video: "Video links need a separate transfer.",
-  disclosure: "Gifted or incentivized reviews are held for disclosure checks before publication.",
+  disclosure:
+    "Reviews with incentives or affiliations are held for disclosure checks before publication.",
   variant: "Verify source variant IDs against your catalog. Transfer recommendations separately.",
   extra:
     "Check custom questions, attributes or tags separately. These fields do not transfer here.",
