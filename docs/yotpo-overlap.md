@@ -238,6 +238,37 @@ the current forecast. A later withdrawal cannot undo past exposure. Keep
 storefront and downstream writers paused until reconciliation. Check mismatched
 identifiers, other rejection reasons and changed text separately.
 
+### Reconcile many source IDs on one review
+
+A saved restriction can arrive before a second vendor ID links. For Yotpo,
+Judge.me and Okendo the importer resolves accepted references across the
+current CSV before relying on the first affected insert. Another copy can
+supply a variant only for the same response text. A blank alias contributes
+its reference. A known variant on the review still takes precedence. The
+writer rechecks permissions under the store lock and stops adding future
+aliases for a review only after a successful insert commits. A retry cannot
+use a previous forecast as a grant.
+
+The deferred pass limits the retained reference, content, proposal and
+variant sets to 150,000 entries each. Repeated copies of a rejected correction
+with the same scope count once. The separate raw row limit for explicit
+email-only preflight still applies. Preview and import each allow 1,000,000
+supplemental permission comparisons across source IDs and variants. This
+bounds the work to four full 500 by 500 comparisons. The writer also charges
+repeated checks after a merge that could not insert a reply.
+
+If the importer reports `too_many_reply_permission_checks`, keep publication
+paused. Reconcile duplicate IDs, text, permissions and variant mappings
+against the original source. Keep all references for a review together and
+retain every restriction. Check already committed slices before resuming.
+Do not separate a private correction from a public proposal to fit the limit.
+
+Run the [alias checks](../test/service/legacy-reply-permissions.test.ts) and
+[interruption checks](../test/service/deferred-score-restriction.test.ts)
+on a disposable database. Use the large rehearsal below with the additional
+filter `counts identical score vetoes once` for the 150,501-row repeated-copy
+case. It must finish with one saved restriction and a single private reply.
+
 ### Measure the cost of persistence
 
 Run `REVIEWS_LARGE_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/large-migration.test.ts -t 'stream limit'` on a disposable PostgreSQL 18 instance. Compare the `reply-restriction-limit` record across checkouts. Run `test/service/import-reply-permissions.test.ts` with the same environment and no name filter to exercise the separate uploads.
