@@ -7,7 +7,7 @@ import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
 import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
-import { h, langDir, languageTag, plural, stars } from "./dom.ts";
+import { h, langDir, languageTag, plural, reviewCount, starLabel, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -119,6 +119,8 @@ export function ratingHead(
   shape: StarShape,
   filter?: RatingFilter | false,
 ): HTMLElement {
+  const verified = t("verified_only", "");
+  const breakdown = t("rating_breakdown", "Rating breakdown");
   return h(
     "div",
     { class: "ar-head" },
@@ -134,13 +136,15 @@ export function ratingHead(
         "span",
         { class: "ar-sum-meta" },
         stars(summary.average, { size: 20, shape }),
-        h("span", { class: "ar-muted" }, `Based on ${plural(summary.count, "review", "reviews")}`),
+        h("span", { class: "ar-muted" }, reviewCount(summary.count, "Based on ")),
         summary.verifiedCount === undefined
           ? null
           : h(
               "span",
               { class: "ar-muted" },
-              plural(summary.verifiedCount, "verified buyer", "verified buyers"),
+              verified
+                ? `${verified} · ${summary.verifiedCount}`
+                : plural(summary.verifiedCount, "verified buyer", "verified buyers"),
             ),
       ),
     ),
@@ -152,11 +156,15 @@ export function ratingHead(
             class: "ar-hist",
             part: "histogram",
             ...(filter
-              ? { role: "group", "aria-label": "Filter by rating" }
-              : { "aria-label": "Rating breakdown" }),
+              ? {
+                  role: "group",
+                  "aria-label": `${t("filter_reviews", "Filter by rating")} · ${breakdown}`,
+                }
+              : { "aria-label": breakdown }),
           },
           STARS.map((n) => {
             const count = summary.histogram[String(n) as keyof Histogram];
+            const label = starLabel(n);
             return h(
               filter ? "button" : "li",
               filter
@@ -164,12 +172,12 @@ export function ratingHead(
                     type: "button",
                     class: "ar-hrow",
                     "aria-pressed": String(filter.rating === n),
-                    "aria-label": `${n} star reviews: ${count}`,
+                    "aria-label": `${label} · ${reviewCount(count)}`,
                     "data-k": `h${n}`,
                     onClick: () => filter.pick(n),
                   }
                 : { class: "ar-hrow" },
-              h("span", { class: "ar-num" }, `${n} ${n === 1 ? "star" : "stars"}`),
+              h("span", { class: "ar-num" }, label),
               bar(summary.count ? (count / summary.count) * 100 : 0),
               h("span", { class: "ar-num ar-muted" }, count),
             );

@@ -3,7 +3,8 @@
 // elements uses innerHTML.
 
 import { widgetDirection } from "../locales.ts";
-import type { StarShape } from "./types.ts";
+import { t } from "./i18n.ts";
+import type { Star, StarShape } from "./types.ts";
 
 export type Child = Node | string | number | null | undefined | false | readonly Child[];
 type AttrValue = string | number | boolean | null | undefined;
@@ -100,6 +101,20 @@ const SHAPES: Readonly<Record<StarShape, string>> = {
   circle: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z",
 };
 
+export function ratingLabel(rating: string): string {
+  return t("stars_label", "{rating} out of 5 stars").replace("{rating}", rating);
+}
+
+export function starLabel(n: Star): string {
+  const keys = ["star_one", "star_two", "star_three", "star_four", "star_five"] as const;
+  return t(keys[n - 1]!, plural(n, "star", "stars"));
+}
+
+export function reviewCount(n: number, prefix = ""): string {
+  const label = t("reviews", "");
+  return label ? `${label} · ${n}` : prefix + plural(n, "review", "reviews");
+}
+
 /** `flip` is `ar-flip` (mirror) or `ar-turn` (180°), so one path serves both directions. */
 export function icon(path: string, size = 16, flip = ""): SVGElement {
   return svg(
@@ -149,7 +164,7 @@ export function stars(
       class: "ar-stars",
       part: "stars",
       role: "img",
-      "aria-label": `${rating.toFixed(rating % 1 ? 1 : 0)} out of 5 stars`,
+      "aria-label": ratingLabel(rating.toFixed(rating % 1 ? 1 : 0)),
     },
     row("ar-stars-empty"),
     fill,

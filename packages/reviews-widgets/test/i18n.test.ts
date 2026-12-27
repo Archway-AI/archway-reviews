@@ -6,6 +6,7 @@ import { ArchwayAllReviews, ALL_REVIEWS_TAG } from "../src/elements/all-reviews.
 import { ArchwayElement, define } from "../src/elements/base.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import { ArchwayReviewsCarousel, CAROUSEL_TAG } from "../src/elements/carousel.ts";
+import { ArchwayFloatingTab, FLOATING_TAB_TAG } from "../src/elements/floating-tab.ts";
 import { widgetTrustLabels } from "../src/index.ts";
 import { t } from "../src/elements/i18n.ts";
 import { I18N_KEYS } from "../src/locales.ts";
@@ -15,6 +16,13 @@ import { ArchwayStarBadge, STAR_BADGE_TAG } from "../src/elements/star-badge.ts"
 
 const FR = {
   reviews: "Avis",
+  stars_label: "{rating} sur 5 étoiles",
+  rating_breakdown: "Répartition des notes",
+  star_one: "1 étoile",
+  star_two: "2 étoiles",
+  star_three: "3 étoiles",
+  star_four: "4 étoiles",
+  star_five: "5 étoiles",
   recent_reviews: "Avis récents uniquement",
   recent_media: "Avis récents avec photo ou vidéo uniquement",
   carousel_previous: "Avis précédents",
@@ -141,6 +149,7 @@ const tabs = (root: ShadowRoot) =>
   Array.from(root.querySelectorAll("[role=tab]"), (tab) => tab.textContent?.trim());
 
 beforeEach(() => {
+  define(FLOATING_TAB_TAG, ArchwayFloatingTab);
   define(ALL_REVIEWS_TAG, ArchwayAllReviews);
   define(CAROUSEL_TAG, ArchwayReviewsCarousel);
   define(REVIEWS_TAG, ArchwayReviews);
@@ -249,6 +258,43 @@ describe("translated storefront chrome", () => {
       expect(sort.value).toBe("with_media");
     },
   );
+
+  it("uses headless rating labels across the summary, filters, reviews and badge", async () => {
+    dictionary(JSON.stringify(widgetTrustLabels("fr-FR")));
+    setup([review("low", { rating: 1 }), review("high")]);
+    const root = await hub();
+    const summary = root.querySelector("[part=summary]")!;
+    expect(summary.textContent).toContain("Avis · 2");
+    expect(summary.querySelector("[part=stars]")?.getAttribute("aria-label")).toBe(
+      "3 sur 5 étoiles",
+    );
+    const low = root.querySelector<HTMLButtonElement>("[data-k=h1]")!;
+    expect(low.textContent).toContain("1 étoile");
+    expect(low.getAttribute("aria-label")).toBe("1 étoile · Avis · 1");
+    low.click();
+    await until(() => !!root.querySelector(".ar-card"));
+    expect(root.querySelector(".ar-card [part=stars]")?.getAttribute("aria-label")).toBe(
+      "1 sur 5 étoiles",
+    );
+    const remove = root.querySelector<HTMLButtonElement>("[data-k=x-rating]")!;
+    expect(remove.getAttribute("aria-label")).toBe("Supprimer le filtre 1 étoile");
+    remove.click();
+    await until(() => root.querySelectorAll(".ar-card").length === 2);
+    const tab = document.createElement(FLOATING_TAB_TAG);
+    document.body.append(tab);
+    await until(() => !!tab.shadowRoot?.querySelector("[part=tab][aria-label]"));
+    expect(tab.shadowRoot!.querySelector("[part=tab]")!.getAttribute("aria-label")).toBe(
+      "Avis: 3.0 sur 5 étoiles, Avis · 2",
+    );
+    const badge = document.createElement(STAR_BADGE_TAG);
+    badge.setAttribute("rating", "4.5");
+    badge.setAttribute("count", "3");
+    document.body.append(badge);
+    await until(() => !!badge.shadowRoot?.querySelector("[part=badge]"));
+    expect(badge.shadowRoot!.querySelector("[part=badge]")!.getAttribute("aria-label")).toBe(
+      "4.5 sur 5 étoiles, Avis · 3",
+    );
+  });
 
   it("clears an empty media filter in French and restores focus without resetting sort", async () => {
     dictionary(JSON.stringify(FR));

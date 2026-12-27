@@ -5,7 +5,10 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { I18N_KEYS } from "../../packages/reviews-widgets/src/locales.ts";
-import { widgetTrustLabels } from "../../packages/reviews-widgets/src/index.ts";
+import {
+  renderRatingHistogramHtml,
+  widgetTrustLabels,
+} from "../../packages/reviews-widgets/src/index.ts";
 
 const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
 const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
@@ -28,10 +31,16 @@ function openingTags(source: string): { tag: string; text: string }[] {
   return tags;
 }
 
-/** `archway_reviews.widget` in one theme locale file. */
-const widget = (file: string) =>
-  (JSON.parse(read("locales", file)) as { archway_reviews?: { widget?: Record<string, unknown> } })
-    .archway_reviews?.widget;
+function themeLocale(file: string) {
+  return JSON.parse(read("locales", file)) as {
+    archway_reviews?: { widget?: Record<string, unknown> };
+    reviews: {
+      stars_label: string;
+      histogram: { heading: string; stars: Record<string, string> };
+    };
+  };
+}
+const widget = (file: string) => themeLocale(file).archway_reviews?.widget;
 
 /** Expands `{{ name }}` for a `{% capture name %}` in the same file. */
 function expandCaptures(liquid: string, text: string): string {
@@ -131,9 +140,49 @@ describe("theme widget strings", () => {
     }
   });
 
+  it.each(locales)("%s shares its rating terms between Liquid and headless widgets", (file) => {
+    const tag = file.split(".")[0]!;
+    const data = themeLocale(file);
+    const { stars_label, histogram } = data.reviews;
+    const strings = data.archway_reviews!.widget!;
+    const expected: Record<string, unknown> = {
+      reviews: strings.reviews,
+      verified_only: strings.verified_only,
+      filter_reviews: strings.filter_reviews,
+      remove_filter: strings.remove_filter,
+      stars_label: stars_label.replace("{{ rating }}", "{rating}"),
+      rating_breakdown: histogram.heading,
+    };
+    const plural = new Intl.PluralRules(tag);
+    ["one", "two", "three", "four", "five"].forEach((name, i) => {
+      const count = i + 1;
+      const template = histogram.stars[plural.select(count)] ?? histogram.stars.other!;
+      expected[`star_${name}`] = template.replace("{{ count }}", String(count));
+    });
+    expect(strings).toMatchObject(expected);
+    expect(widgetTrustLabels(tag)).toMatchObject(expected);
+    expect(
+      renderRatingHistogramHtml(
+        {
+          count: 1,
+          average: 1,
+          histogram: { "1": 1, "2": 0, "3": 0, "4": 0, "5": 0 },
+        },
+        tag,
+      ),
+    ).toContain(`aria-label="${histogram.heading}"`);
+  });
+
   it("gives English the widget fallbacks for every key", () => {
     expect(widget("en.default.json")).toEqual({
       reviews: "Reviews",
+      stars_label: "{rating} out of 5 stars",
+      rating_breakdown: "Rating breakdown",
+      star_one: "1 star",
+      star_two: "2 stars",
+      star_three: "3 stars",
+      star_four: "4 stars",
+      star_five: "5 stars",
       recent_reviews: "Recent reviews only",
       recent_media: "Recent reviews with media only",
       carousel_previous: "Previous reviews",

@@ -4,6 +4,7 @@
 
 import {
   CAROUSEL_LABELS,
+  RATING_LABELS,
   TRADITIONAL_CHINESE,
   WIDGET_STRINGS,
   fillWidgetTemplate,
@@ -182,6 +183,8 @@ export function widgetTrustLabels(tag?: string) {
     recent_reviews: s.recentReviews,
     recent_media: s.recentMedia,
     ...CAROUSEL_LABELS[locale],
+    ...RATING_LABELS[locale],
+    stars_label: s.starsLabel,
     note_insider: s.noteInsider,
     note_incentive: s.noteIncentivized,
   };
@@ -761,7 +764,7 @@ function themeStyleElement(theme: WidgetTheme): string {
 }
 
 /** Star breakdown from 5 down to 1, as share bars of the published count. */
-export function renderRatingHistogramHtml(summary: WidgetRatingSummary): string {
+export function renderRatingHistogramHtml(summary: WidgetRatingSummary, locale?: string): string {
   const total = safeCount(Number(summary.count));
   if (!total) return "";
   const rows = (["5", "4", "3", "2", "1"] as const).map((star) => {
@@ -769,7 +772,7 @@ export function renderRatingHistogramHtml(summary: WidgetRatingSummary): string 
     const share = Math.min(100, Math.round((count * 100) / total));
     return `<div class="archway-histogram-row"><span>${star} ★</span><span class="archway-histogram-bar"><span style="width:${share}%"></span></span><span>${count}</span></div>`;
   });
-  return `<div class="archway-histogram tabular-nums" aria-label="Rating breakdown">${rows.join("")}</div>`;
+  return `<div class="archway-histogram tabular-nums" aria-label="${esc(RATING_LABELS[widgetDisplayLocale(locale)].rating_breakdown)}">${rows.join("")}</div>`;
 }
 
 const MEDIA_STRIP_MAX = 8;
@@ -1266,7 +1269,7 @@ function renderWidgetBodyHtml(
   const parts: string[] = [];
   if (theme) parts.push(themeStyleElement(theme));
   parts.push(renderStarSummaryHtml({ ...input.summary, ...localeOption }));
-  if (theme?.showHistogram) parts.push(renderRatingHistogramHtml(input.summary));
+  if (theme?.showHistogram) parts.push(renderRatingHistogramHtml(input.summary, input.locale));
   if (input.group) {
     parts.push(
       renderProductGroupBadgeHtml(

@@ -106,7 +106,14 @@ try {
     const before = await jsonLd.textContent();
     assert.equal(JSON.parse(before).aggregateRating.ratingCount, 2);
     const stars = page.locator(".ar-head .ar-stars");
-    assert.equal(await stars.getAttribute("aria-label"), "3 out of 5 stars");
+    assert.equal(
+      await stars.getAttribute("aria-label"),
+      words.stars_label.replace("{rating}", "3"),
+    );
+    assert.equal(
+      await page.locator("[data-k=h1]").getAttribute("aria-label"),
+      `${words.star_one} · ${words.reviews} · 1`,
+    );
     // A long review count beneath the stars must never stretch a 3/5 rating to four icons.
     assert.equal(
       await stars.evaluate((row) => {

@@ -5,7 +5,7 @@
 import { CARD_CSS, FLOATING_TAB_CSS, SUMMARY_CSS } from "./styles.ts";
 import { ArchwayElement, starShape } from "./base.ts";
 import { moreButton, reviewCard } from "./card.ts";
-import { h, icon, ICONS, plural, wrapTab } from "./dom.ts";
+import { h, icon, ICONS, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { appendNew, cardActions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
 import type { ReviewsApi } from "./api.ts";
@@ -142,7 +142,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     const api = this.api;
     if (!api) return;
     const side = this.getAttribute("position") === "left" ? "left" : "right";
-    const label = this.getAttribute("label")?.trim() || "Reviews";
+    const label = this.getAttribute("label")?.trim() || t("reviews", "Reviews");
     const average = page?.summary.average ?? null;
     this.#tab = h(
       "button",
@@ -155,7 +155,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
         "aria-expanded": String(this.#opened),
         ...(page && average !== null
           ? {
-              "aria-label": `${label}: ${average.toFixed(1)} out of 5 stars, ${plural(page.summary.count, "review", "reviews")}`,
+              "aria-label": `${label}: ${ratingLabel(average.toFixed(1))}, ${reviewCount(page.summary.count)}`,
             }
           : {}),
         onClick: () => this.show(),

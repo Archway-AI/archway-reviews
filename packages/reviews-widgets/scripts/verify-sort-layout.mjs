@@ -51,6 +51,15 @@ try {
     await page.goto(origin);
     const order = page.getByRole("combobox", { name: words.sort_reviews, exact: true });
     await order.waitFor();
+    await page.getByRole("list", { name: words.rating_breakdown, exact: true }).waitFor();
+    assert.equal(
+      await page.locator("[part=stars]").getAttribute("aria-label"),
+      words.stars_label.replace("{rating}", "0"),
+    );
+    assert.deepEqual(
+      await page.locator("[part=histogram] li > span:first-child").allTextContents(),
+      [words.star_five, words.star_four, words.star_three, words.star_two, words.star_one],
+    );
     const layout = await order.evaluate((select) => {
       const { left, right } = select.getBoundingClientRect();
       return {

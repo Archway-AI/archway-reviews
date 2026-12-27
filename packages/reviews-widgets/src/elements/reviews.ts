@@ -23,7 +23,7 @@ import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { appendNew, bar, cardActions, noMatches, ratingHead, reviewSort } from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
-import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
+import { activeIn, h, icon, ICONS, langDir, languageTag, plural, starLabel } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa } from "./qa.ts";
@@ -139,10 +139,16 @@ const trackers = new Map<
   { readonly fetchImpl: typeof fetch | undefined; readonly tracker: ReviewsTelemetry }
 >();
 
-const removable = (label: string, aria: string, k: string, onClick: () => void) =>
+const removable = (label: string, name: string, k: string, onClick: () => void) =>
   h(
     "button",
-    { type: "button", class: "ar-chip ar-chip-x", "aria-label": aria, "data-k": k, onClick },
+    {
+      type: "button",
+      class: "ar-chip ar-chip-x",
+      "aria-label": t("remove_filter", "Remove {name} filter").replace("{name}", () => name),
+      "data-k": k,
+      onClick,
+    },
     label,
     icon(ICONS.close, 12),
   );
@@ -742,6 +748,7 @@ export class ArchwayReviews extends ArchwayElement {
 
   #chipNodes(): Node[] {
     const q = this.#s.query;
+    const rating = q.rating === null ? null : starLabel(q.rating);
     return [
       chip(t("all", "All"), !isFiltered(q), "all", () => this.#clearFilters()),
       chip(t("with_media", "With photos & video"), q.withMedia, "media", () =>
@@ -750,18 +757,13 @@ export class ArchwayReviews extends ArchwayElement {
       chip(t("verified_only", "Verified buyers"), q.verifiedOnly, "verified", () =>
         this.#setQuery({ verifiedOnly: !this.#s.query.verifiedOnly }, "verified"),
       ),
-      q.rating === null
+      rating === null
         ? null
-        : removable(`${q.rating} stars`, `Remove ${q.rating} star filter`, "x-rating", () =>
-            this.#setQuery({ rating: null }, "all"),
-          ),
+        : removable(rating, rating, "x-rating", () => this.#setQuery({ rating: null }, "all")),
       ...this.#answers.map(({ key, value }) => {
         const label = this.#s.attributes.find((a) => a.attributeKey === key)?.label ?? key;
-        return removable(
-          `${label}: ${value}`,
-          t("remove_filter", "Remove {name} filter").replace("{name}", () => label),
-          `x-attr-${key}`,
-          () => this.#answer(key, null, "all"),
+        return removable(`${label}: ${value}`, label, `x-attr-${key}`, () =>
+          this.#answer(key, null, "all"),
         );
       }),
       this.#answers.length === 6
