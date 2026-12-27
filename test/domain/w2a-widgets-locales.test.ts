@@ -237,6 +237,10 @@ describe("trust labels for signed and imported reviews", () => {
     "%s shows independent, localized explanations and specific disclosures",
     (locale) => {
       const labels = widgetTrustLabels(locale);
+      expect(labels).toMatchObject({
+        show_more: WIDGET_STRINGS[locale].loadMoreReviews,
+        no_reviews: WIDGET_STRINGS[locale].noReviewsYet,
+      });
       const sample = review({
         insiderLabel: WIDGET_STRINGS.en.employee,
         incentiveDisclosed: false,

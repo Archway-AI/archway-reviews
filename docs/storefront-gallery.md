@@ -18,7 +18,7 @@ repo-run pnpm exec vitest run --maxWorkers=2 packages/reviews-widgets/test \
 repo-run node packages/reviews-widgets/scripts/verify-gallery.mjs
 ```
 
-The verifier loads the shipped script with the Shopify JSON embed and French dictionary, then the Archway Commerce headless window configuration and English trust labels. Each configuration runs at 320, 390 and 1440 pixels in light and dark modes. The check holds the second page open during a second keypress, follows focus to a one-star photo, opens its disclosure, wraps through the lightbox with arrow keys, cycles focus in both directions and closes with Escape. Each case requires four local API reads, two for the paged gallery and two for the empty gallery and list. All requests are intercepted.
+The verifier loads the shipped script with the Shopify JSON embed and French dictionary, then the Archway Commerce headless window configuration and Spanish labels resolved from es-MX. Each configuration runs at 320, 390 and 1440 pixels in light and dark modes. The check holds the second page open during a second keypress, follows focus to a one-star photo, opens its disclosure, wraps through the lightbox with arrow keys, cycles focus in both directions and closes with Escape. Each case requires four local API reads, two for the paged gallery and two for the empty gallery and list. All requests are intercepted.
 
 On the starting revision `7bc09955`, keyboard pagination in Chromium moved focus to the page body. A further Tab skipped the new photo. The change fixes that workflow and increases the storefront asset from 24,710 to 24,788 bytes with default gzip, under the 25,000-byte limit. Level nine measured 24,733 bytes.
 

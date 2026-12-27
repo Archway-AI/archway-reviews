@@ -19,7 +19,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PAT
 try {
   for (const host of ["shopify", "commerce"]) {
     const themeBlock = host === "shopify";
-    const locale = themeBlock ? "fr" : "en";
+    const locale = themeBlock ? "fr" : "es-MX";
     const labels = themeBlock
       ? JSON.parse(readFileSync(join(root, "locales/fr.json"), "utf8")).archway_reviews.widget
       : widgetTrustLabels(locale);
@@ -102,10 +102,16 @@ try {
         const tiles = gallery.locator("[part=tile]");
         const more = gallery.locator("[part=load-more]");
         const empty = page.locator("archway-all-reviews .ar-empty").and(page.getByRole("status"));
-        assert.equal(await empty.textContent(), labels.no_reviews ?? "No reviews yet.");
+        assert.equal(
+          await empty.textContent(),
+          themeBlock ? "Aucun avis pour le moment" : "Aún no hay reseñas",
+        );
         await page.locator(tag + "[hidden]").waitFor({ state: "attached" });
         assert.equal(await page.locator(tag).last().isVisible(), false);
-        assert.equal(await more.textContent(), labels.show_more ?? "Load more");
+        assert.equal(
+          await more.textContent(),
+          themeBlock ? "Voir plus d’avis" : "Cargar más reseñas",
+        );
         assert.equal(await tiles.count(), 2);
         await page.keyboard.press("Tab");
         assert(await focused(tiles.first()));

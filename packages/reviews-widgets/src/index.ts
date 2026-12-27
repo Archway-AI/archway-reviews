@@ -174,6 +174,8 @@ function uiFor(tag: string | undefined) {
 export function widgetTrustLabels(tag?: string) {
   const { locale, s } = uiFor(tag);
   return {
+    show_more: s.loadMoreReviews,
+    no_reviews: s.noReviewsYet,
     verified_buyer: s.verifiedBuyer,
     free_product: s.incentivizedReview,
     employee: s.employee,
