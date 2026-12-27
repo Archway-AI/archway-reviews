@@ -139,7 +139,7 @@ async function* readRows(file: Bytes, expected: Snapshot) {
     maxTotalBytes: maxBytes,
   })) {
     if (!count) {
-      columns = Object.keys(record).sort();
+      columns = Object.keys(record).toSorted();
       unsupportedDeletionFields = columns.filter((key) =>
         /^(?:is_?)?(?:deleted|removed)(?:_?at)?$/.test(key),
       );

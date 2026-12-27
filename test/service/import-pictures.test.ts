@@ -238,11 +238,9 @@ describe("pictures of imported reviews", () => {
   it("matches translated Yotpo pictures by ID and checks status before fetching", async () => {
     const shop = await setup("picture-headings");
     await shop.importYotpo(yotpoPictureFile(4));
-    const translated = (status: string) =>
-      [
-        "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,URL de imágenes",
-        `x,42,4,Original,${status},${picture(7)}`,
-      ].join("\n");
+    const header =
+      "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,URL de imágenes";
+    const translated = (status: string) => `${header}\nx,42,4,Original,${status},${picture(7)}`;
     expect(await shop.copy(translated("oculta"), 0, undefined, "yotpo_csv")).toMatchObject({
       added: 0,
     });
