@@ -8,6 +8,13 @@ import { queueRows } from "../../src/store/reads.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, moderator, type World } from "../support/world.ts";
 
+// Each new subject can hold a transaction-scoped lock. Bound the fixture
+// writes independently of the history size, including the final partial batch.
+function* batches(count: number, start = 1) {
+  for (let first = start; first < start + count; first += 1000)
+    yield [first, Math.min(first + 999, start + count - 1)] as const;
+}
+
 interface PlanNode {
   "Actual Rows": number;
   "Actual Loops": number;
@@ -79,12 +86,6 @@ describe("mixed moderation queue", () => {
     await w.close();
   });
 
-  // Each new subject can hold a transaction-scoped lock. Bound the fixture
-  // writes independently of the history size, including the final partial batch.
-  function* batches(count: number, start = 1) {
-    for (let first = start; first < start + count; first += 1000)
-      yield [first, Math.min(first + 999, start + count - 1)] as const;
-  }
   // Historical photos arrive in the opposite order to their review dates.
   async function seed(text: number, media: number, { history = 0, olderText = false } = {}) {
     const { id } = await w.tenant();
