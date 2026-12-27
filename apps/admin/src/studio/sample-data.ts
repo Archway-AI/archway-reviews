@@ -46,13 +46,15 @@ import {
   parsePlanHashValue,
   validateProfilePlainText,
 } from "../../../../src/domain/config-preconditions.ts";
+import { hasCapability } from "../../../../src/domain/billing.ts";
 import { ReviewError } from "../../../../src/domain/errors.ts";
 import type { CheckoutLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
   type EmailTemplateConfig,
-  PREVIEW_COLLECT_PATH,
+  previewCollectPath,
   parseEmailTemplate,
+  previewEmailStep,
   renderReviewRequestEmail,
   SAMPLE_EMAIL_ITEMS,
 } from "../../../../src/domain/email-template.ts";
@@ -138,7 +140,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
-import type { Locale } from "../../../../src/domain/locales.ts";
+import { isLocale, type Locale, SUPPORTED_LOCALES } from "../../../../src/domain/locales.ts";
 import {
   campaignMetrics,
   campaignTransition,
@@ -3565,6 +3567,7 @@ const REQUEST_POLICY_PROFILE_KEYS = [
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
+  "defaultLocale",
   "pageSize",
   "showVerifiedBadge",
   "showPhotos",
@@ -3956,8 +3959,17 @@ function parseWidgets(
   for (const message of themeIssues) {
     issues.push({ path: "widgets.theme", code: "invalid_value", message });
   }
+  const defaultLocale = raw.defaultLocale === undefined ? base.defaultLocale : raw.defaultLocale;
+  if (defaultLocale !== undefined && !isLocale(defaultLocale)) {
+    issues.push({
+      path: "widgets.defaultLocale",
+      code: "invalid_value",
+      message: `Use one of: ${SUPPORTED_LOCALES.join(", ")}.`,
+    });
+  }
   return {
     defaultSort: read.choice(raw, "defaultSort", base.defaultSort, ["most_recent"]),
+    ...(isLocale(defaultLocale) ? { defaultLocale } : {}),
     pageSize: read.int(raw, "pageSize", base.pageSize, 1, 50),
     showVerifiedBadge: read.bool(raw, "showVerifiedBadge", base.showVerifiedBadge),
     showPhotos: read.bool(raw, "showPhotos", base.showPhotos),
@@ -4785,16 +4797,23 @@ function renderRequestEmail(state: State, input: RequestEmailPreviewInput): Requ
     "emailTemplate",
     issues,
   );
-  const step = input.step ?? "first";
-  if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+  const step = previewEmailStep(input.step, issues);
+  if (input.locale !== undefined && !isLocale(input.locale)) {
+    issues.push(`locale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
+  }
   if (issues.length > 0) fail(400, "invalid_content", { issues });
+  const locale = input.locale ?? state.profile.widgets.defaultLocale;
   return renderReviewRequestEmail({
     template,
     step,
+    ...(locale ? { locale } : {}),
     storeName: policy.senderName ?? "Your store",
-    collectUrl: `${SAMPLE_API_URL}${PREVIEW_COLLECT_PATH}`,
+    collectUrl: `${SAMPLE_API_URL}${previewCollectPath(locale)}`,
     items: SAMPLE_EMAIL_ITEMS,
-    incentiveDisclosure: state.program.enabled ? state.program.disclosureText : null,
+    incentiveDisclosure:
+      state.program.enabled && hasCapability(state.billing.entitlements, "incentiveCoupons")
+        ? state.program.disclosureText
+        : null,
     postalAddress: policy.postalAddress,
     unsubscribeUrl: null,
   });
@@ -5006,6 +5025,7 @@ function emailTemplateFromConfig(raw: unknown, issues: ConfigValidationIssue[]):
 }
 const WIDGETS_CONFIG_KEYS = [
   "default_sort",
+  "default_locale",
   "page_size",
   "show_verified_badge",
   "show_photos",
@@ -5379,6 +5399,7 @@ function configResources(
     },
     widgets: {
       default_sort: w.defaultSort,
+      ...(w.defaultLocale !== undefined ? { default_locale: w.defaultLocale } : {}),
       page_size: w.pageSize,
       show_verified_badge: w.showVerifiedBadge,
       show_photos: w.showPhotos,

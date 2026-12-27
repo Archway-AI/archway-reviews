@@ -32,6 +32,7 @@ import {
   WIDGET_STAR_STYLES,
   type WidgetThemeConfig,
 } from "../../../src/domain/widget-theme.ts";
+import type { RequestStep } from "../../../src/domain/request.ts";
 import { type Locale, SUPPORTED_LOCALES } from "../../../src/domain/locales.ts";
 import type {
   ConfigDiffOperation,
@@ -209,12 +210,14 @@ export interface RequestHealthSnapshot {
   readonly byExitReason: Readonly<Record<string, number>>;
 }
 
-export type RequestEmailStep = "first" | "reminder";
+export type RequestEmailStep = RequestStep;
 
 export interface RequestEmailPreviewInput {
   /** Absent keeps the saved template; null previews the defaults. */
   readonly emailTemplate?: EmailTemplateConfig | null;
   readonly step?: RequestEmailStep;
+  /** Defaults to the merchant's language. Overrides apply to this request only. */
+  readonly locale?: Locale;
 }
 
 export interface RequestEmailPreview {

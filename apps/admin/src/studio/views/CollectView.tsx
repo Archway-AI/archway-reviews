@@ -2,6 +2,7 @@ import { RequestPreview } from "./RequestPreview.tsx";
 import { Badge, Button, Switch } from "@archwayai/ui";
 import { Scale } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
+import { hasCapability } from "../../../../../src/domain/billing.ts";
 import { trimTrailingSlashes } from "../../../../../src/domain/base-url.ts";
 import {
   DEFAULT_EMAIL_TEMPLATE,
@@ -12,11 +13,13 @@ import {
   type EmailTemplateConfig,
   type EmailTextField,
   isEmailAccentColor,
-  PREVIEW_COLLECT_PATH,
+  previewCollectPath,
   renderReviewRequestEmail,
   safeHttpsUrl,
   SAMPLE_EMAIL_ITEMS,
 } from "../../../../../src/domain/email-template.ts";
+import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain/locales.ts";
+import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
 import { disclosureProblem } from "../../../../../src/domain/incentive-disclosure.ts";
 import { isSupportedCurrencyCode } from "../../../../../src/domain/incentive-program.ts";
 import type {
@@ -756,13 +759,14 @@ const PREVIEW_DEVICES = [
 
 /** Common inbox widths: a 600px desktop email column and a 375px phone screen. */
 const FRAME_WIDTH: Readonly<Record<PreviewDevice, string>> = {
-  desktop: "w-[600px]",
-  mobile: "w-[375px]",
+  desktop: "w-[600px] max-w-none",
+  mobile: "w-[375px] max-w-full",
 };
 
 const PREVIEW_STEPS = [
   { id: "first", label: "First email" },
   { id: "reminder", label: "Reminder" },
+  { id: "reminder_2", label: "Last reminder" },
 ] as const satisfies readonly { readonly id: RequestEmailStep; readonly label: string }[];
 
 /** The rendered email in a sandboxed frame: no scripts, no same-origin access. */
@@ -771,13 +775,44 @@ function EmailPreview(props: {
   readonly html: string;
   readonly step: RequestEmailStep;
   readonly onStep: (step: RequestEmailStep) => void;
+  readonly storeLocale: Locale;
+  readonly override: Locale | null;
+  readonly onLocale: (language: Locale | null) => void;
 }) {
-  const [device, setDevice] = useState<PreviewDevice>("desktop");
+  const [device, setDevice] = useState<PreviewDevice>(() =>
+    typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches
+      ? "mobile"
+      : "desktop",
+  );
   return (
     <SectionCard
       title="Preview"
-      description="Rendered with the same code that sends the email, using sample products."
+      description="Preview the email with sample products. Custom text stays as written."
     >
+      <Field
+        label="Preview language"
+        hint="Applies to this preview and test email only. Customer emails use the store language."
+      >
+        {(id) => (
+          <select
+            id={id}
+            data-preview-language=""
+            className={inputClass}
+            value={props.override ?? ""}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              props.onLocale(isLocale(value) ? value : null);
+            }}
+          >
+            <option value="">Store language · {localeOptionLabel(props.storeLocale)}</option>
+            {LOCALE_OPTIONS.map(({ code, label }) => (
+              <option key={code} value={code}>
+                {label}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <Segmented
           label="Which email"
@@ -795,17 +830,22 @@ function EmailPreview(props: {
       <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
         <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
           <span className="text-ds-muted">Subject: </span>
-          <span data-email-subject="" className="font-medium text-ds-foreground">
+          <span
+            data-email-subject=""
+            dir="auto"
+            lang={props.override ?? props.storeLocale}
+            className="font-medium text-ds-foreground"
+          >
             {props.subject}
           </span>
         </p>
-        <div className="overflow-x-auto p-3">
+        <div className="overflow-x-auto sm:p-3">
           <iframe
             title="Email preview"
             sandbox=""
             srcDoc={props.html}
             data-preview-device={device}
-            className={`mx-auto block h-[720px] max-w-none shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
+            className={`mx-auto block h-[720px] shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
           />
         </div>
       </div>
@@ -816,6 +856,7 @@ function EmailPreview(props: {
 const EMAIL_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface TestSendOutcome {
+  readonly locale: Locale;
   readonly to: string;
   readonly result: RequestEmailTestSendResult;
 }
@@ -828,6 +869,11 @@ export function testSendMessage(outcome: TestSendOutcome): string {
   const { to, result } = outcome;
   if (result.provider === "capture")
     return `Test mode captured the email to ${to} instead of delivering it. Choose a sending method on the Schedule tab to deliver real emails.`;
+  if (result.provider === "klaviyo_event" && result.sent) {
+    return result.status === "queued"
+      ? `Queued a Klaviyo test event for ${to}. The flow controls delivery.`
+      : `Klaviyo accepted the test event for ${to}. The flow controls delivery.`;
+  }
   if (result.sent)
     return `Sent to ${to} through ${formatValue(result.provider)}. Look for "${result.subject}".`;
   return `Not sent. ${formatValue(result.provider)} refused it: ${plainCode(result.suppressReason ?? result.status)}.`;
@@ -844,6 +890,8 @@ export function testSendError(error: unknown): string {
 }
 
 function TestSendCard(props: {
+  readonly eventOnly: boolean;
+  readonly locale: Locale;
   readonly draft: EmailTemplateConfig;
   readonly step: RequestEmailStep;
   readonly invalid: boolean;
@@ -856,8 +904,10 @@ function TestSendCard(props: {
       readonly to: string;
       readonly emailTemplate: EmailTemplateConfig;
       readonly step: RequestEmailStep;
+      readonly locale: Locale;
     }) => ({
       to: input.to,
+      locale: input.locale,
       result: await client.sendTestRequestEmail(input),
     }),
     { invalidate: false, onSuccess: setOutcome },
@@ -866,7 +916,11 @@ function TestSendCard(props: {
   return (
     <SectionCard
       title="Send a test email"
-      description={`Sends the ${props.step === "first" ? "first email" : "reminder"} shown in the preview, with sample products. The subject starts with [Test].`}
+      description={
+        props.eventOnly
+          ? "Sends a test event with sample products. The Klaviyo flow controls the final email and language."
+          : `Sends the ${props.step === "first" ? "first email" : props.step === "reminder" ? "reminder" : "last reminder"} in ${localeOptionLabel(props.locale)} with sample products. The subject starts with [Test].`
+      }
     >
       <Field label="Send to" hint="One email address." error={null}>
         {(id) => (
@@ -886,7 +940,12 @@ function TestSendCard(props: {
               disabled={props.invalid || !EMAIL_ADDRESS.test(address) || send.disabled}
               onClick={() => {
                 setOutcome(null);
-                void send.run({ to: address, emailTemplate: props.draft, step: props.step });
+                void send.run({
+                  to: address,
+                  emailTemplate: props.draft,
+                  step: props.step,
+                  locale: props.locale,
+                });
               }}
             >
               {send.pending ? "Sending…" : "Send test email"}
@@ -903,7 +962,7 @@ function TestSendCard(props: {
           data-test-send-result={outcome.result.sent ? "sent" : "refused"}
           className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm text-ds-foreground"
         >
-          {testSendMessage(outcome)}
+          {localeOptionLabel(outcome.locale)} · {testSendMessage(outcome)}
         </p>
       ) : null}
       {send.error ? (
@@ -928,15 +987,19 @@ function EmailTemplateEditor(props: {
   const saved = policy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
   const [draft, setDraft] = useState<EmailTemplateConfig>(saved);
   const [step, setStep] = useState<RequestEmailStep>("first");
+  const [override, setOverride] = useState<Locale | null>(null);
+  const storeLocale = props.exported.profile.widgets.defaultLocale ?? DEFAULT_LOCALE;
+  const locale = override ?? storeLocale;
   const errors = validateEmailTemplate(draft);
   const invalid = hasErrors(errors);
   const email = renderReviewRequestEmail({
     template: draft,
     step,
+    locale,
     storeName: policy.senderName ?? "Your store",
     collectUrl: session.publicApiUrl
-      ? `${trimTrailingSlashes(session.publicApiUrl)}${PREVIEW_COLLECT_PATH}`
-      : PREVIEW_COLLECT_PATH,
+      ? `${trimTrailingSlashes(session.publicApiUrl)}${previewCollectPath(locale)}`
+      : previewCollectPath(locale),
     items: SAMPLE_EMAIL_ITEMS,
     incentiveDisclosure: props.incentiveDisclosure,
     postalAddress: policy.postalAddress,
@@ -965,10 +1028,24 @@ function EmailTemplateEditor(props: {
             subject="Email template"
           />
         </SectionCard>
-        <TestSendCard draft={draft} step={step} invalid={invalid} />
+        <TestSendCard
+          eventOnly={policy.senderAdapter === "klaviyo_event"}
+          locale={locale}
+          draft={draft}
+          step={step}
+          invalid={invalid}
+        />
       </div>
       <div className="min-w-0 lg:sticky lg:top-4 lg:self-start">
-        <EmailPreview subject={email.subject} html={email.html} step={step} onStep={setStep} />
+        <EmailPreview
+          storeLocale={storeLocale}
+          override={override}
+          onLocale={setOverride}
+          subject={email.subject}
+          html={email.html}
+          step={step}
+          onStep={setStep}
+        />
       </div>
     </div>
   );
@@ -980,9 +1057,17 @@ function EmailTab() {
   const program = useResource<AdminIncentiveProgram>(INCENTIVE_PROGRAM_KEY, () =>
     client.getIncentiveProgram(),
   );
-  // A program that fails to load previews without a disclosure rather than blocking the editor.
+  // The program can stay enabled after a downgrade. Match the sender's active-plan check.
+  const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
   const disclosure =
-    program.status === "ready" && program.data.enabled ? program.data.disclosureText : null;
+    program.status === "ready" &&
+    !program.stale &&
+    program.data.enabled &&
+    billing.status === "ready" &&
+    !billing.stale &&
+    hasCapability(billing.data.entitlements, "incentiveCoupons")
+      ? program.data.disclosureText
+      : null;
   return (
     <ResourceView resource={exported} label="email template">
       {(data) => (
