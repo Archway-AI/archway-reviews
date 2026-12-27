@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import { CaptureMailProvider, type SuppressionReason } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { createWebhooksHandler, signSesFeedback } from "../../src/api/webhooks.ts";
@@ -507,6 +507,64 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       expect(await suppressions(t.tenantId)).toMatchObject([{ reason: "hard_bounce" }]);
     },
   );
+
+  it.each(["manual_suppressed", "soft_bounce_threshold"] as const)(
+    "records an explicit one-click opt-out over %s, even if the earlier hold repeats",
+    async (reason) => {
+      const t = await setup(0);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("first");
+      const link = t.sentTo()[0]!.headers["List-Unsubscribe"]!.slice(1, -1);
+      const token = new URL(link).searchParams.get("token")!;
+      const hold = () =>
+        t.requests.sender.recordSuppression({
+          workspaceId: t.tenantId,
+          email: t.email,
+          reason,
+          source: "previous-hold",
+        });
+      await hold();
+      w.clock.advance(DAY);
+      expect((await t.requests.handleOneClickUnsubscribe(token)).ok).toBe(true);
+      const original = await suppressions(t.tenantId);
+      expect(original).toMatchObject([
+        { reason: "unsubscribe", source: "rfc8058_one_click", suppressed_at: w.clock.now() },
+      ]);
+      await hold();
+      expect(await suppressions(t.tenantId)).toEqual(original);
+    },
+  );
+
+  it("retains the stronger suppression across all pairs of sender reasons", async () => {
+    const t = await setup(0);
+    const rank = {
+      manual_suppressed: 0,
+      soft_bounce_threshold: 0,
+      unsubscribe: 1,
+      spam_complaint: 2,
+      invalid_email: 3,
+      hard_bounce: 3,
+      erased_tombstone: 4,
+    } satisfies Record<SuppressionReason, number>;
+    const reasons = Object.keys(rank) as SuppressionReason[];
+    for (const first of reasons) {
+      for (const next of reasons) {
+        const recipient = { workspaceId: t.tenantId, email: `${first}-${next}@example.com` };
+        const sender = t.requests.sender;
+        await sender.recordSuppression({ ...recipient, reason: first, source: "first" });
+        await sender.recordSuppression({ ...recipient, reason: next, source: "next" });
+        const decision = await sender.checkMailability({
+          ...recipient,
+          stream: "reviews_request",
+          hasMarketingConsent: true,
+        });
+        expect(decision, `${first} followed by ${next}`).toEqual({
+          mailable: false,
+          reason: rank[next] >= rank[first] ? next : first,
+        });
+      }
+    }
+  });
 
   it("stops the reminders once the buyer unsubscribes with one click", async () => {
     const t = await setup(2);

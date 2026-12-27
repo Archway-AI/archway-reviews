@@ -24,7 +24,7 @@ Run `pnpm test --maxWorkers=1 test/service/r4-c-request-fencing.test.ts -t 'orde
 
 ### Retry one-click email opt-outs
 
-The first one-click POST stores the tenant-scoped email suppression. A valid retry acknowledges the opt-out without rewriting its time or replacing an earlier import or complaint. A later hard bounce still escalates the suppression. Sender feedback can update the effective reason, so the table is not an event history. Email opt-outs do not grant or withdraw SMS consent.
+The first one-click POST stores the tenant-scoped email suppression. A valid retry acknowledges the opt-out without rewriting its time or replacing an earlier import or complaint. A buyer's opt-out replaces a manual hold or soft bounce threshold and survives replays of either. A complaint supersedes the opt-out. A later hard bounce still escalates the suppression. Sender feedback can update the effective reason, so the table is not an event history. Email opt-outs do not grant or withdraw SMS consent.
 
 Run `REVIEWS_UNSUBSCRIBE_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/service/w0a-reminders.test.ts -t one-click` against isolated PostgreSQL 18. Each synthetic host sends a captured invitation. A GET leaves the address eligible. The first POST, two concurrent retries and 100 measured sequential retries leave one unchanged row version. The reminder with a saved eligibility decision stops and the other shop still sends to the same address. Timings cover the in-process HTTP handler, response assertions and local database. They exclude the network and external providers. This check covers neither installed mail clients nor carrier delivery.
 
