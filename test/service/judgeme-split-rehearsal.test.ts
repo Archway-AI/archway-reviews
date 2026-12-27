@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
+import { compareReviewExports } from "../../scripts/compare-review-exports.ts";
 import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import {
   importParts,
@@ -80,16 +82,56 @@ async function rehearse(host: "shopify" | "commerce", source: typeof small) {
     const { first, overlap, partRows, left, right } = source;
     const distinct = first + 1;
     const start = first - overlap;
-    const began = performance.now();
-    let replayed = 0,
-      batches = 0;
-    for (const [from, of, merged] of [
-      [0, first, 0],
-      [start, overlap + 1, overlap],
-    ] as const) {
+    const checkedAt = performance.now();
+    function file(from: number, of: number, final: boolean) {
       const csv = [header, ...Array.from({ length: of }, (_, k) => record(from + k, source))].join(
         "\n",
       );
+      return {
+        csv,
+        receipt: {
+          vendor: "judgeme",
+          host,
+          account: "synthetic-account",
+          store: "split.example.org",
+          windowBasis: "submittedAt",
+          rows: of,
+          from: final ? "2026-03-29T00:00:00Z" : "2026-03-28T00:00:00Z",
+          through: final ? "2026-03-31T00:00:00Z" : "2026-03-30T00:00:00Z",
+          sha256: createHash("sha256").update(csv).digest("hex"),
+        },
+      };
+    }
+    const a = file(0, first, false),
+      b = file(start, overlap + 1, true);
+    const preflight = await compareReviewExports(a.receipt, [Buffer.from(a.csv)], b.receipt, [
+      Buffer.from(b.csv),
+    ]);
+    expect(preflight).toMatchObject({
+      coverageVerified: false,
+      needsReview: true,
+      overlapHours: 24,
+      unchanged: overlap,
+      changed: 0,
+      onlyInBaseline: start,
+      onlyInFinal: 1,
+      unresolvedRows: 0,
+      submissionOverlap: {
+        paired: overlap,
+        changedTime: 0,
+        missingFromBaseline: 0,
+        missingFromFinal: 0,
+        uncheckedRows: 0,
+      },
+    });
+    const preflightMs = Math.round(performance.now() - checkedAt);
+    const began = performance.now();
+    let replayed = 0,
+      batches = 0;
+    for (const [csv, from, of, merged] of [
+      [a.csv, 0, first, 0],
+      [b.csv, start, overlap + 1, overlap],
+    ] as const) {
       const parts = splitCsv(csv, partRows);
       expect(parts).toHaveLength(Math.ceil(of / partRows));
       let offset = 0;
@@ -273,6 +315,8 @@ async function rehearse(host: "shopify" | "commerce", source: typeof small) {
           batches,
           overlap,
           replayed,
+          preflightMs,
+          submissionOverlap: preflight.submissionOverlap,
           importedMs,
           statisticsMs,
           reconciliationMs: baselineMs - importedMs - statisticsMs,

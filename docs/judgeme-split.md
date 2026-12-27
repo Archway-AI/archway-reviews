@@ -3,7 +3,7 @@
 The [split rehearsal](../test/service/judgeme-split-rehearsal.test.ts) checks
 a complete overlapping date in synthetic Judge.me files. It complements the
 [three-vendor rehearsal](migration-rehearsal.md) with Studio's CSV splitter,
-progress aggregation and typed admin client. The client calls the admin
+progress aggregation and typed admin client. Before previewing either file, the [submission window check](yotpo-overlap.md#check-dates-in-split-exports) must pair every overlapping ID at the same instant with no unexplained gap. The client calls the admin
 handler in memory as a synthetic lead. The importer and verification queries
 use the tenant-scoped application role on disposable PostgreSQL 18.
 
@@ -21,8 +21,7 @@ REVIEWS_LARGE_REHEARSAL=1 repo-run pnpm test --maxWorkers=1 test/service/judgeme
 Check the number of tests run. An external database URL disables the large
 cases. Each completed large case logs aggregate counts, elapsed time through
 reconciliation and the duration of a subsequent change and erasure check.
-Times include the local client and database, and exclude fixture setup and
-teardown. For the large case, the disposable database owner runs `ANALYZE` after all
+The separate `preflightMs` covers generating the two files, hashing and comparing them. The import timings include the local client and database and exclude preflight, fixture setup and teardown. For the large case, the disposable database owner runs `ANALYZE` after all
 part replays and before the independent check. A cold plan for the check ran for more
 than two minutes. Planning again on the same database after automatic statistics
 collection gave a 160 ms execution. The original plan was not captured. The log
@@ -44,7 +43,7 @@ verification. It supplies no bound for a cold database.
 | Completed parts                 |     4 |      52 |
 | Rows in refused exact replays   |    71 | 102,501 |
 
-The overlap covers 29 March 2026 UTC. Half of the repeated records share the
+The baseline covers midnight on 28 March 2026 until midnight on 30 March UTC. The final file starts at midnight on 29 March and ends at midnight on 31 March UTC. End instants are exclusive. The expected comparison still needs review because each file has records outside the overlap. Half of the repeated records share the
 first millisecond and half share the last, expressed in the CSV with a
 `-04:00` offset. The preceding and following records sit one millisecond
 outside that day. Each body contains a quoted comma and line break. The
