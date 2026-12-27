@@ -583,9 +583,21 @@ export const localChecks: LocalCheck[] = [
     id: "C01",
     tasks: ["Cancel an order"],
     scope:
-      "Email eligibility after a durable claim and before transport on a simulated Shopify order.",
+      "Signed Shopify shell snapshots, late fulfillment and email eligibility after a durable claim and before capture transport.",
     host: "Shopify Plus",
-    files: ["test/service/r4-c-request-fencing.test.ts"],
+    files: [
+      "test/service/r4-c-request-fencing.test.ts",
+      "test/api/shopify-shell-bridge.test.ts",
+      "test/service/requests-and-host.test.ts",
+    ],
+  },
+  {
+    id: "C01",
+    tasks: ["Cancel an order"],
+    host: "Archway Commerce",
+    scope:
+      "Signed order snapshots with cancellation evidence and late delivery replay. Local capture only.",
+    files: ["test/service/requests-and-host.test.ts"],
   },
   {
     id: "C01",
@@ -885,6 +897,7 @@ export const localChecks: LocalCheck[] = [
       "Interaction attribution covers matched order lines, exclusions, cancellation and currency breakdowns. Checkout experiments use distinct exposed carts. Synthetic fixtures only.",
     files: [
       "test/service/w2b-attribution.test.ts",
+      "test/api/w2b-attribution-wiring.test.ts",
       "apps/admin/test/w2b-attribution-card.test.tsx",
       "test/service/checkout-cro.test.ts",
     ],

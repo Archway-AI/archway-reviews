@@ -282,7 +282,13 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Pin and reorder")).toContain("scripts/check-studio-inbox.mjs");
     expect(files("Set a default")).toContain("apps/admin/test/review-migration.test.tsx");
     expect(files("Cancel an order")).toEqual(
-      shopify ? ["test/service/r4-c-request-fencing.test.ts"] : [],
+      shopify
+        ? [
+            "test/service/r4-c-request-fencing.test.ts",
+            "test/api/shopify-shell-bridge.test.ts",
+            "test/service/requests-and-host.test.ts",
+          ]
+        : ["test/service/requests-and-host.test.ts"],
     );
     expect(files("Opt out of SMS")).toEqual(
       shopify
