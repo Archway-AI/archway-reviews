@@ -1769,6 +1769,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
       throw new ReviewError("invalid_command");
     const format = CSV_IMPORT_FORMATS[source];
+    const aliasesOnly = preflight !== undefined && !preflight.withheld;
     const rows: PreviewRow[] = [];
     // Forecast restrictions across all groups in this preview, even if an alias arrives last.
     const publicReplies: (ReturnType<typeof replyCandidate> & {
@@ -1820,9 +1821,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const ready: { item: PreparedRow; index: number }[] = [];
         const vetoes: MatchInput[] = [];
         for (const { record, rowIndex } of group) {
-          if (rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
+          if (!aliasesOnly && rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
             throw new ReviewError("invalid_command");
           const row = withRecordLanguage(format.normalize(record), record);
+          const item = row
+            ? prepareImportRow(deps, tenantId, retained, row, normalizedIndex++)
+            : null;
+          // A rejected row cannot link an alias. The writer still applies
+          // its veto and counts it against the durable restriction limit.
+          if (aliasesOnly && (!item || typeof item === "string")) continue;
           const index = rows.length;
           const rating = Number(record.review_score || record.rating);
           const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
@@ -1840,8 +1847,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             privateReply: !!row?.replyBody && !row.replyIsPublic,
             rating: validRating && !row?.scoreConflict ? rating : null,
           });
-          if (!row) continue;
-          const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
+          if (!row || !item) continue;
           if (typeof item === "string") {
             rows[index] = { ...rows[index]!, reason: item };
             const veto = privateReplyVeto(deps, row, item);
@@ -1940,6 +1946,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             });
           }
         }
+        // Deferred replay only retains matches and public proposals. A large
+        // number of rejected or repeated rows must not evict a previous veto.
+        if (
+          aliasesOnly &&
+          Math.max(refs.size, keys.size, publicReplies.length) > MAX_STREAM_REPLY_RESTRICTIONS
+        )
+          throw new ReviewError("invalid_command");
         // Resolve the whole group first. A later row can link a private source
         // reference to a different source ID with the same review content.
         const pending = [];
@@ -1975,7 +1988,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
         await setImmediate();
       }
-      if (!rows.length) throw new ReviewError("invalid_content");
+      if (!rows.length && !aliasesOnly) throw new ReviewError("invalid_content");
       // Complete the set of accepted aliases before probing a reply in
       // any preview group or rechecking a permission in a locked slice.
       if (preflight || hasSavedRestrictions) {

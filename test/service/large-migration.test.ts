@@ -558,3 +558,71 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABA
     }
   },
 );
+
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "keeps unrelated rows outside a deferred saved-reply plan without losing the final alias",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "shopify")!;
+      const header =
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Reviewer Display Name";
+      const count = 150_001;
+      const csv = [
+        header,
+        "first,42,4,4,Valid,true,Thanks,true,Sam",
+        "skip,42,5,1,Wrong,false,,false,Sam\n".repeat(count - 2).trimEnd(),
+        "last,42,4,4,Valid,true,,true,Sam",
+      ].join("\n");
+      for (const ref of ["clean", "unrelated", "last"]) {
+        const { id } = await core.createTenant({
+          host: vendor.host,
+          shopKey: "deferred-" + ref + ".example.org",
+        });
+        if (ref !== "clean") {
+          const veto = await svc.importYotpoCsv(
+            id,
+            [header, ref + ",42,5,1,Wrong,false,Thanks,false,Sam"].join("\n"),
+          );
+          expect(veto.counts.unmapped).toBe(1);
+        }
+        const report = await measure(vendor, "deferred-alias-" + ref, count, () =>
+          svc.importCsvStream(id, {
+            source: vendor.source,
+            ...csvImportHashes(vendor.source, csv),
+            chunks: [csv],
+          }),
+        );
+        expect(report.counts).toMatchObject({
+          total: count,
+          created: 1,
+          merged: 1,
+          unmapped: count - 2,
+        });
+        const { rows } = await w.pool.query(
+          "select shown_on_site, emailed from reply where tenant_id=$1",
+          [id],
+        );
+        expect(rows).toEqual([{ shown_on_site: ref !== "last", emailed: false }]);
+      }
+      // The explicit email-only preflight retains its raw-record limit.
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "explicit-limit.example.org",
+      });
+      const marked = csv.replace("Thanks,true,Sam", "Thanks,email_only,Sam");
+      await expect(
+        svc.importCsvStream(id, {
+          source: vendor.source,
+          ...csvImportHashes(vendor.source, marked),
+          chunks: [marked],
+        }),
+      ).rejects.toMatchObject({ code: "invalid_command" });
+      expect((await w.pool.query("select 1 from reply where tenant_id=$1", [id])).rowCount).toBe(0);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+  120_000,
+);
