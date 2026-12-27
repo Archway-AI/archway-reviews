@@ -551,11 +551,13 @@ export const localChecks: LocalCheck[] = [
     id: "R07",
     tasks: ["Review claims against evidence", "Approve a draft manually"],
     scope:
-      "Studio requires human confirmation for a generated reply. Edits and stale reads invalidate confirmation. Service rechecks the decided source. No automatic verification of fulfillment claims.",
+      "Studio requires human confirmation for a generated reply. Edits and stale reads invalidate confirmation. Service checks the displayed decision at generation and posting. No automatic verification of fulfillment claims.",
     files: [
       "apps/admin/test/r4-reviews-drafts.test.tsx",
       "apps/admin/test/r5-decision-sessions.test.tsx",
+      "test/api/r7-admin-client-contract.test.ts",
       "test/service/qa-and-ai.test.ts",
+      "test/service/replies-and-mcp.test.ts",
     ],
   },
   {

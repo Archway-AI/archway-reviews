@@ -645,6 +645,51 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect((await other.listCustomQuestions()).length).toBe(0);
   });
 
+  it("binds the Studio draft and reply to the decision the merchant inspected", async () => {
+    const reviewId = await submit("cup", "This comment is about delivery.");
+    await decide(reviewId, { action: "publish" });
+    const readSource = async () => {
+      const page = await client.listDecidedReviews({ limit: 100 });
+      const row = page.items.find((item) => item.id === reviewId)!;
+      return { revision: row.revisionN, decisionId: row.decision.id };
+    };
+    const expectedSource = await readSource();
+    const draft = await same(client.draftAiReply(reviewId, expectedSource));
+    const input = {
+      expectedSource,
+      body: draft.draftBody,
+      shownOnSite: true,
+      emailed: false,
+      commandId: randomUUID(),
+    };
+    const accepted = await same(client.postReply(reviewId, input));
+    await expect(client.postReply(reviewId, input)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+    });
+    const secondWindow = clientFor(tenantId);
+    await secondWindow.decideReview(reviewId, {
+      decision: {
+        action: "unpublish",
+        revision: 1,
+        reason: "unrelated",
+        evidence: { kind: "span", quote: "delivery" },
+      },
+      commandId: randomUUID(),
+    });
+    const fresh = await readSource();
+    expect(fresh.revision).toBe(expectedSource.revision);
+    expect(fresh.decisionId).not.toBe(expectedSource.decisionId);
+    const stale = { status: 409, code: "stale_revision" };
+    await expect(client.draftAiReply(reviewId, expectedSource)).rejects.toMatchObject(stale);
+    await expect(
+      client.postReply(reviewId, { ...input, commandId: randomUUID() }),
+    ).rejects.toMatchObject(stale);
+    const replies = await client.listReviewReplies(reviewId, { limit: 10 });
+    expect(replies.total).toBe(1);
+    expect(replies.items.map((reply) => reply.id)).toEqual([accepted.id]);
+  });
+
   it("exercised every JSON endpoint of the client", () => {
     const every = Object.keys(createReviewsAdminClient({ baseUrl: APP }));
     expect(every.filter((name) => !called.has(name)).toSorted()).toEqual(NOT_EXERCISED.toSorted());

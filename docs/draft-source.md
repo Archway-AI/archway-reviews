@@ -8,6 +8,16 @@ If a budget limiter is configured, Reviews checks the source again after admissi
 
 The final check covers changes visible at the last database read. It cannot cancel information already sent to a provider, prevent subsequent changes, or substantiate a generated refund, replacement or shipment claim. A merchant must check those claims separately.
 
+## Bind the draft to the displayed decision
+
+Studio reads the decided row and passes `expectedSource` to the draft endpoint and the reply endpoint. Its fields are the positive integer `revision` from `revisionN` and the UUID `decisionId` from `decision.id`. A decision can change without a text edit. Send both values from the original row. Never substitute a new decision ID on an old draft.
+
+Generation rejects an already stale decision before reserving model budget. Posting checks the source under the review lock before inserting the reply. A source-bound post also requires a command UUID. Reuse that UUID on an uncertain retry and check delivery history before sending anything else. A stale decision returns HTTP 409 with `stale_revision`. Reload the review, discard the stale response or regenerate it and check the new draft. An erasure, a privacy restriction or an inactive installation can instead make the source unavailable.
+
+For email and site together, the sender operates outside the transaction. A message already accepted by the provider cannot be recalled. Reviews checks again before automatic site display. When that check fails, the notice tells the operator to inspect the latest review and the sent reply. Never resend the email to repair site visibility. A later explicit action to show a reply is a separate manual decision.
+
+Existing clients that omit the source still use the legacy manual contract. The two fields establish which decision the operator saw. They do not certify a model's claims or prove that an operator inspected a fulfillment record. Upgrade the server before enabling Studio clients that rely on these checks.
+
 ## Reproduce with PostgreSQL 18
 
 Run the [service tests](../test/service/qa-and-ai.test.ts) with the repository's disposable database harness and a local provider.
