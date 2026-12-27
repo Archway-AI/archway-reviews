@@ -330,7 +330,7 @@ function requirePerson(actor: Actor) {
 
 export type IncentiveService = ReturnType<typeof createIncentiveService>;
 
-/** No call that uses a reserved code is still running by then: the provider's stop after 10 seconds. */
+/** No call that uses a reserved code is still running by then: a provider call stops well before. */
 const STALE_RESERVATION_MS = 60_000;
 const MAX_REVOCATION_ATTEMPTS = 10;
 const MAX_OFFSET = 10_000;
