@@ -61,6 +61,17 @@ Treat these markers as pseudonymous data. Keep the tenant's original key materia
 
 The upgrade cannot infer links scrubbed before these protections were installed. Reconcile affected orders separately before enabling rewards. For rollback, keep rewards paused and preserve the column, both tables and all keys. Older workers ignore these protections. Resume only with compatible readers and erasure writers or after reconciling affected orders and pending provider work.
 
+#### Prepare the order lookup index
+
+Migration 0066 indexes every review with an order, including pending rewards and non-request sources. It does not change signed-link uniqueness. An ordinary build inside the migration transaction blocks writes while the index is built. For a large live table, rehearse an online build with the migration owner first. Use a standalone statement outside any transaction before 0066, with the same schema, names, key order and predicate.
+
+```sql
+CREATE INDEX CONCURRENTLY review_order_lookup ON public.review (tenant_id, order_id)
+  WHERE order_id IS NOT NULL;
+```
+
+Check free space, write impact, long transactions and replica lag. Inspect pg_index for readiness and validity. Stop if a previous attempt left an invalid or different index. Resolve that state with the owner before retrying. The migration verifies the existing index. An application rollback can keep it. Run `pnpm test --maxWorkers=1 test/store/order-reward-lookup.test.ts test/store/release-migration-scale.test.ts` on a disposable PostgreSQL 18 database. Compare hits and misses under reviews_app. Record the observed plan and latency with the real order distribution before rollout.
+
 ### Reconcile pending coupons
 
 A lead can read `GET /v1/admin/incentives/reservations?limit=50` in the active store. Follow the returned `next` value as `after` until it is null. The limit is 1–200. The list uses review UUID order and contains only review ID, reservation time, expiration time and an expiry flag. Erased reviews are excluded. A page is a live read. For a cutoff, pause writers and check again from the beginning.
