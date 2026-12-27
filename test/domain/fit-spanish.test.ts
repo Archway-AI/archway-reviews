@@ -119,3 +119,88 @@ it.each([
 ])("rejects indirect or ambiguous descriptions in %s", (body) => {
   expect([...fitExcerpts(body, "es")]).toEqual([]);
 });
+
+it.each([
+  ["La horma me resulta un poco estrecha.", "narrow"],
+  ["Las zapatillas me quedan estrechas por delante.", "narrow"],
+  ["Estos zapatos me aprietan a los lados.", "narrow"],
+  ["Me aprietan los dedos.", "narrow"],
+  ["La bota me aprieta en el antepié.", "narrow"],
+  ["Las botas me aprietan en los dedos.", "narrow"],
+  ["Los zapatos son demasiado estrechos para mis pies.", "narrow"],
+  ["Me quedan demasiado angostas en la puntera.", "narrow"],
+  ["La puntera me queda muy estrecha.", "narrow"],
+  ["Horma estrecha.", "narrow"],
+  ["Las botas vienen estrechas de horma.", "narrow"],
+  ["El zapato tiene la horma angosta.", "narrow"],
+  ["De ancho me aprietan.", "narrow"],
+  ["Me aprietan a la altura de los dedos.", "narrow"],
+  ["La zona de los dedos es amplia.", "wide"],
+  ["Los zapatos me quedan anchos a la altura de los dedos.", "wide"],
+  ["Me quedan muy anchas de horma.", "wide"],
+  ["En el antepié son demasiado anchas.", "wide"],
+  ["Puntera muy amplia.", "wide"],
+  ["El ancho me queda bien.", "standard"],
+  ["De ancho me quedan perfectas.", "standard"],
+  ["Los zapatos me quedan bien de ancho.", "standard"],
+  ["Ancho normal.", "standard"],
+  ["El ancho es correcto.", "standard"],
+  ["Ancho regular.", "standard"],
+  ["Las sandalias son de ancho medio.", "standard"],
+  ["Me van bien de ancho.", "standard"],
+  ["De ancho me van bien.", "standard"],
+  ["Me quedan bien de largo pero de ancho me aprietan.", "narrow"],
+  ["La anchura es la de siempre.", "standard"],
+  ["Las botas tienen un ancho normal.", "standard"],
+  ["Horma de ancho estándar.", "standard"],
+  ["De largo me quedan bien, pero de ancho son muy estrechas.", "narrow"],
+  ["El largo es correcto y el ancho es normal.", "standard"],
+] as const)("returns verbatim Spanish fit evidence for %s", (body, direction) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([[direction, body]]);
+  expect([...fitExcerpts(body)]).toEqual([]);
+  expect([...fitExcerpts(body + " Rectifico lo que dije.", "es")]).toEqual([]);
+});
+
+it("preserves both directions across direct observations of width and length", () => {
+  const body = "La horma me resulta ancha, pero me aprietan los dedos.";
+  expect([...fitExcerpts(body, "es")]).toEqual([
+    ["wide", body],
+    ["narrow", body],
+  ]);
+  expect([...fitExcerpts("De largo me quedan bien.", "es")]).toEqual([]);
+});
+
+it.each([
+  "Por delante son bonitos.",
+  "La puntera me queda corta.",
+  "Me aprietan los cordones.",
+  "Me aprietan los dedos del guante.",
+  "Me aprietan en el empeine.",
+  "Me quedan muy estrechos.",
+  "Me quedarían estrechos en la puntera.",
+  "Me quedan anchos en el talón.",
+  "De ancho tengo el pie normal.",
+  "Me queda bien el color.",
+  "Mis pies son de ancho normal.",
+  "Ancho estándar según el anuncio.",
+  "Mis zapatos anteriores eran de ancho medio.",
+  "El ancho es correcto para otros compradores.",
+  "No me aprietan en los dedos.",
+  "Me van bien de ancho pero en otro modelo.",
+  "Los zapatos vienen en dos anchos.",
+  "El zapato tiene la horma angosta de mi par anterior.",
+  "Las botas vienen con una caja estrecha.",
+  "En el antepié quizá son anchas.",
+  "El largo es correcto, pero no de ancho.",
+  "La horma de mis otros zapatos es ancha.",
+  "Horma ancha según la etiqueta.",
+  "El ancho es el de siempre. Era otra talla.",
+  "Me aprietan los dedos. Error de modelo.",
+  "Me quedan anchas de horma, según mi pareja.",
+  "Puntera amplia. Mi correo es prueba@example.invalid.",
+  "De ancho me quedan bien. La dirección es calle Sol.",
+  "La horma me resulta estrecha, pedido 123456.",
+  "La bota me aprieta en el antepié. ¡Era una broma!",
+])("requires direct Spanish fit evidence throughout %s", (body) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([]);
+});
