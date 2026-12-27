@@ -334,16 +334,18 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     reviewId: string,
   ): Promise<ReviewSubject | null> {
     const { rows } = await db.query<{
+      host: ReviewSubject["host"];
       state: string;
       productId: string | null;
       orderId: string | null;
       customerId: string | null;
       verifiedBuyer: boolean;
     }>(
-      `select state, product_id as "productId", order_id as "orderId",
-         author_customer_id as "customerId",
-         app_verification_status = 'verified_buyer' as "verifiedBuyer"
-       from review where tenant_id = $1 and id = $2`,
+      `select t.host, r.state, r.product_id as "productId", r.order_id as "orderId",
+         r.author_customer_id as "customerId",
+         r.app_verification_status = 'verified_buyer' as "verifiedBuyer"
+       from review r join tenant t on t.id = r.tenant_id
+       where r.tenant_id = $1 and r.id = $2`,
       [tenantId, reviewId],
     );
     const review = rows[0];

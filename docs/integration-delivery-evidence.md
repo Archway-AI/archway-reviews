@@ -64,3 +64,15 @@ pnpm test --maxWorkers=1 test/service/w2c-integration-delivery.test.ts -t 'conne
 The two shops publish synthetic reviews at opposite ends of the rating scale. Both help desks use the all-published rule. Each test expects six initial HTTP 429 responses, zero attempts a millisecond before the two-minute deadline and exactly three successful retries from the still-connected shop. The Klaviyo event omits the rating and text. Gorgias receives an internal note and Zendesk a private comment. Replaying the event in the still-connected shop adds no work.
 
 This covers local dispatch and cancellation of pending retries. A fresh event replay after recreating a connector has a new connector identity. This exercise makes no guarantee about that replay, provider-side deduplication, installed host behavior or entitlement. Existing opt-in dispatch benchmarks above measure the successful batch path separately.
+
+## Keep loyalty identities and times distinct
+
+An award uses the review tenant's host. Shopify keeps `customer.shopifyCustomerId`. For Archway Commerce that field is null and `customer.commerceCustomerId` contains the Commerce customer ID, which may also be null. The email is resolved again on each attempt under the existing suppression rules. No new identifiers are retained. A relay that relied on the old mislabeled ID must support the corrected shape before enabling Commerce deliveries.
+
+The event time `occurredAt` comes from the issuance in PostgreSQL. Each attempt signs the current timestamp. Deduplicate on the event ID within the tenant and connector, even if a later delivery has a different signature or a newly suppressed email. A connector deletion removes pending deliveries and their logs. It leaves the issuance recorded. Reconcile outstanding credits with the receiver before replaying or adjusting points. Keep delivery paused if the worker is rolled back, because the previous worker would again mislabel Commerce IDs and move the event time.
+
+```sh
+REVIEWS_LOYALTY_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/service/w2c-loyalty-incentives.test.ts
+```
+
+The capture benchmark dispatches one award to a synthetic Commerce relay. It counts PostgreSQL client calls on a warmup dispatch and times the next 101. Each must produce a distinct event. The Node process measures CPU during dispatch. Peak RSS covers the entire test process. There is no external DNS or network transfer to a provider. Use nearest ranks 51, 96 and 100 for p50, p95 and p99. A real points balance and provider acceptance remain unverified.

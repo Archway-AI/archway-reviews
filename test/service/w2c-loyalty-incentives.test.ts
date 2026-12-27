@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { LoyaltySettings } from "../../src/domain/ecosystem-integrations.ts";
 import type { RewardType } from "../../src/domain/incentives.ts";
 import { derivedKeyring, encryptTenantText } from "../../src/domain/keyring.ts";
@@ -9,6 +10,8 @@ import {
   createIncentiveService,
   createMemoryCouponProvider,
 } from "../../src/service/incentives.ts";
+import { createIntegrationDeliveryService } from "../../src/service/integration-delivery.ts";
+import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
 import type { DeliveryContext, ReviewSubject } from "../../src/service/integration-handlers.ts";
 import {
   buildLoyaltyAwardBody,
@@ -20,7 +23,7 @@ import {
   type ClaimedIntegrationDelivery,
 } from "../../src/store/ecosystem-integrations.ts";
 import { finalizeIssuance, reserveIssuance } from "../../src/store/incentives.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
 
 // The same keyring `createWorld` gives its review core.
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -50,8 +53,14 @@ describe("W2-C loyalty points incentive", () => {
   });
   afterAll(() => w.close());
 
-  async function setup(connector: "enabled" | "disabled" | "no_credential" | "none" = "enabled") {
-    const { id: tenantId } = await w.tenant(`loyalty-${randomUUID()}.myshopify.com`);
+  async function setup(
+    connector: "enabled" | "disabled" | "no_credential" | "none" = "enabled",
+    host: "shopify" | "commerce" = "shopify",
+  ) {
+    const { id: tenantId } = await w.core.createTenant({
+      host,
+      shopKey: `loyalty-${randomUUID()}.example.com`,
+    });
     const coupons = createMemoryCouponProvider();
     const notified: { issuanceId: string; rewardType: RewardType; rewardValue: number }[] = [];
     const incentives = createIncentiveService({
@@ -180,6 +189,7 @@ describe("W2-C loyalty points incentive", () => {
             if (!row) return null;
             return {
               reviewId,
+              host,
               erased: row.state === "erased",
               state: row.state,
               productId: row.productId,
@@ -332,6 +342,148 @@ describe("W2-C loyalty points incentive", () => {
     expect(sent).toEqual([]);
   });
 
+  it.each(["shopify", "commerce"] as const)(
+    "keeps the %s identity and original award time on retry and stops after disconnect",
+    async (host) => {
+      const t = await setup("enabled", host);
+      const calls: PinnedHttpsRequest[] = [];
+      const service = createIntegrationDeliveryService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "loyalty-capture-only",
+        handlers: { "loyalty.award": prepareLoyaltyAward },
+        resolveHostIps: async () => ["93.184.216.34"],
+        transportImpl: async (request) => {
+          calls.push(request);
+          return { status: calls.length === 2 ? 202 : 503 };
+        },
+      });
+      const id = await t.review(1);
+      const award = await t.incentives.issueForReview(t.tenantId, id);
+      if (!award.issued) throw new Error("not issued");
+      const customerId = (
+        await t.query<{ id: string }>(
+          "select author_customer_id as id from review where tenant_id=$1 and id=$2",
+          [t.tenantId, id],
+        )
+      )[0]!.id;
+      expect(customerId).toMatch(/^cust-/);
+      w.clock.advance(5000);
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ retried: 1 });
+      w.clock.advance(MINUTE - 1);
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ claimed: 0 });
+      w.clock.advance(1);
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ delivered: 1 });
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        const eventId = `loyalty.award:${award.issuance.id}`;
+        expect(call.headers["x-archway-event-id"]).toBe(eventId);
+        expect(call.body).not.toMatch(/rating|"title"|"body"/i);
+        const timestampSec = Number(call.headers["x-archway-timestamp"]);
+        expect(
+          verifyOutboundWebhookSignature({
+            secret: SECRET,
+            timestampSec,
+            eventId,
+            topic: "loyalty.points_awarded",
+            rawBody: call.body,
+            signature: call.headers["x-archway-signature"]!,
+            nowSec: timestampSec,
+          }),
+        ).toBe(true);
+      }
+      expect(
+        Number(calls[1]!.headers["x-archway-timestamp"]) -
+          Number(calls[0]!.headers["x-archway-timestamp"]),
+      ).toBe(60);
+      const body = JSON.parse(calls[0]!.body);
+      expect
+        .soft(body.customer)
+        .toEqual(
+          host === "shopify"
+            ? { shopifyCustomerId: customerId, email: null }
+            : { shopifyCustomerId: null, commerceCustomerId: customerId, email: null },
+        );
+      expect.soft(body.occurredAt).toBe(award.issuance.issuedAt.toISOString());
+      expect.soft(calls[1]!.body).toBe(calls[0]!.body);
+      expect(await t.incentives.issueForReview(t.tenantId, id)).toMatchObject({
+        issued: true,
+        alreadyIssued: true,
+        issuance: { id: award.issuance.id },
+      });
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ claimed: 0 });
+      const later = await t.review(5);
+      expect(await t.incentives.issueForReview(t.tenantId, later)).toMatchObject({ issued: true });
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ retried: 1 });
+      await service.deleteConnector(t.tenantId, "loyalty", lead);
+      w.clock.advance(MINUTE);
+      expect(await service.dispatchDue(t.tenantId)).toMatchObject({ claimed: 0 });
+      expect(await t.deliveries(later)).toEqual([]);
+      expect(await t.issuanceRow(later)).toMatchObject({ state: "issued" });
+      expect(calls).toHaveLength(3);
+    },
+  );
+
+  it.runIf(process.env.REVIEWS_LOYALTY_BENCH === "1")(
+    "measures one signed award at a time on a warm connection",
+    async () => {
+      const t = await setup("enabled", "commerce");
+      const ids = new Set<string>();
+      const service = createIntegrationDeliveryService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "loyalty-capture-only",
+        handlers: { "loyalty.award": prepareLoyaltyAward },
+        resolveHostIps: async () => ["93.184.216.34"],
+        transportImpl: async (request) => {
+          ids.add(request.headers["x-archway-event-id"]!);
+          return { status: 202 };
+        },
+      });
+      const elapsedMs: number[] = [];
+      let cpuMs = 0;
+      let pgCalls = 0;
+      for (let index = 0; index <= 101; index++) {
+        const reviewId = await t.review(index % 2 ? 1 : 5);
+        expect(await t.incentives.issueForReview(t.tenantId, reviewId)).toMatchObject({
+          issued: true,
+          alreadyIssued: false,
+        });
+        const counter = index === 0 ? vi.spyOn(pg.Client.prototype, "query") : undefined;
+        const cpu = process.cpuUsage();
+        const start = performance.now();
+        try {
+          const result = await service.dispatchDue(t.tenantId);
+          const elapsed = performance.now() - start;
+          const used = process.cpuUsage(cpu);
+          if (index > 0) {
+            elapsedMs.push(elapsed);
+            cpuMs += (used.user + used.system) / 1000;
+          }
+          expect(result).toMatchObject({ claimed: 1, delivered: 1 });
+        } finally {
+          if (counter) {
+            pgCalls = counter.mock.calls.length;
+            counter.mockRestore();
+          }
+        }
+      }
+      expect(ids.size).toBe(102);
+      console.log(
+        JSON.stringify({
+          phase: "loyalty-dispatch",
+          elapsedMs,
+          cpuMs,
+          pgCalls,
+          peakRssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    },
+    120000,
+  );
+
   it("prepares a signed award POST that a receiver can verify and that carries no review content", async () => {
     const t = await setup();
     const reviewId = await t.review(5);
@@ -478,7 +630,8 @@ describe("buildLoyaltyAwardBody", () => {
       reviewId: "rev-1",
       productId: null,
       points: 250,
-      shopifyCustomerId: null,
+      host: "shopify",
+      customerId: null,
       email: "a@example.com",
       occurredAt: new Date("2026-12-24T10:00:00Z"),
     });

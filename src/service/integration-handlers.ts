@@ -3,10 +3,12 @@
 // time and returns one HTTP call or a reason to skip. It never sends: the engine owns SSRF
 // checks, DNS pinning, the shadow fence, retries and the delivery log.
 import type { ClaimedIntegrationDelivery } from "../store/ecosystem-integrations.ts";
+import type { TenantRow } from "../store/tenants.ts";
 import type { Db } from "../store/db.ts";
 
 /** What a delivery may know about the reviewer, resolved at send time. */
 export interface ReviewSubject {
+  readonly host: TenantRow["host"];
   readonly reviewId: string;
   readonly erased: boolean;
   readonly state: string;

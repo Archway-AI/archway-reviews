@@ -227,12 +227,7 @@ it("keeps current fixture pointers separate from build results and host verifica
       "Validate structured data",
     ])
       expect(files(task)).toContain("test/api/multi-product-journey.test.ts");
-    for (const task of [
-      "Expire an offer",
-      "Verify referral or loyalty handoff",
-      "Google seller ratings",
-      "Switch writers",
-    ])
+    for (const task of ["Expire an offer", "Google seller ratings", "Switch writers"])
       expect(files(task)).toEqual([]);
     for (const task of ["Klaviyo", "Gorgias", "Zendesk"]) {
       const lifecycle = rows.filter((row) => row.id === "A04" && row.task === task);
@@ -242,7 +237,14 @@ it("keeps current fixture pointers separate from build results and host verifica
         expect(row.localScope).toContain("No provider receipt");
       }
     }
-    for (const task of ["Shopify Flow", "Loyalty", "Attentive", "Postscript", "Omnisend"]) {
+    expect(files("Verify referral or loyalty handoff")).toEqual([
+      "test/service/w2c-loyalty-incentives.test.ts",
+    ]);
+    const loyalty = rows.filter((row) => row.id === "A04" && row.task === "Loyalty");
+    expect(loyalty.map((row) => row.stage)).toEqual(["Delivery", "Retry", "Disconnect"]);
+    for (const row of loyalty)
+      expect(row.regressionFiles).toEqual(["test/service/w2c-loyalty-incentives.test.ts"]);
+    for (const task of ["Shopify Flow", "Attentive", "Postscript", "Omnisend"]) {
       const rowsForTask = rows.filter((row) => row.id === "A04" && row.task === task);
       expect(rowsForTask.map((row) => row.regressionFiles)).toEqual([[], [], []]);
     }

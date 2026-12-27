@@ -902,6 +902,27 @@ export const localChecks: LocalCheck[] = [
       "test/service/checkout-cro.test.ts",
     ],
   },
+  {
+    id: "C08",
+    tasks: ["Verify referral or loyalty handoff"],
+    scope:
+      "Signed loyalty points capture for both hosts, with host-specific buyer IDs, an issuance replay and no review content. No referral or provider balance check.",
+    files: ["test/service/w2c-loyalty-incentives.test.ts"],
+  },
+  ...Object.entries({
+    Delivery:
+      "The signed points award identifies the buyer on the correct host. The recipient verifies the signature in a capture transport.",
+    Retry:
+      "A simulated HTTP 503 triggers one retry with a fresh signature timestamp, stable issuance time and stable event ID.",
+    Disconnect:
+      "Deleting the loyalty connector removes the pending retry. The local issuance remains issued, with no proof of credit.",
+  }).map(([stage, scope]) => ({
+    id: "A04",
+    tasks: ["Loyalty"],
+    stage,
+    scope: `${scope} No provider receipt.`,
+    files: ["test/service/w2c-loyalty-incentives.test.ts"],
+  })),
   ...Object.entries({
     Delivery:
       "A published review produces one Klaviyo event and private Gorgias and Zendesk tickets. Replaying the event adds no deliveries.",
