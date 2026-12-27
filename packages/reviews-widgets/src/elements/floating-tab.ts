@@ -134,11 +134,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.#reviews, page.config, shape, {
-        vote: true,
-        report: true,
-        locale: this.widgetLocale,
-      }),
+      actions: cardActions(() => this.#reviews, api),
     });
   }
 

@@ -95,10 +95,14 @@ it("opens the failed retail attempt with its reason and response", async () => {
   expect(panel?.textContent).toContain("Last response: 502");
 });
 
-it("starts with six activities and shows the remaining loaded rows on request", async () => {
+it("starts with six activities and focuses the first new row after Show more", async () => {
   const { container } = await openActivity(sample.getModerationAlerts({ activeOnly: false }));
   const rows = () => container.querySelectorAll("tbody tr").length;
   expect(rows()).toBe(6);
-  click(byText(container, "button", "Show more"));
+  const more = byText(container, "button", "Show more");
+  more.focus();
+  click(more);
+  await settle();
   expect(rows()).toBeGreaterThan(6);
+  expect(document.activeElement).toBe(container.querySelectorAll("tbody tr")[6]);
 });

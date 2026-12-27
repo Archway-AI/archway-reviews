@@ -1373,7 +1373,7 @@ function IntegrationDeliveriesCard({
               Status
             </label>
             <SelectField
-              className="w-40 max-w-full"
+              className="w-48 max-w-full"
               id={statusId}
               value={status}
               onValueChange={(value) => {
@@ -1382,7 +1382,10 @@ function IntegrationDeliveriesCard({
               }}
               options={[
                 { value: "all", label: "All statuses" },
-                { value: "issues", label: "Failed and retrying" },
+                {
+                  value: "issues",
+                  label: `${INTEGRATION_DELIVERY_LABEL.dead_letter} or ${INTEGRATION_DELIVERY_LABEL.pending}`,
+                },
                 ...Object.entries(INTEGRATION_DELIVERY_LABEL).map(([value, label]) => ({
                   value,
                   label,

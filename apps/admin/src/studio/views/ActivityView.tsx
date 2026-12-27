@@ -436,8 +436,8 @@ export function ActivityLog(props: {
                 id: "time",
                 label: "When",
                 phone: "secondary",
-                width: "13%",
-                cell: (entry) => formatTime(entry.at),
+                width: "9rem",
+                cell: (entry) => <span className="whitespace-nowrap">{formatTime(entry.at)}</span>,
               },
               {
                 id: "event",

@@ -148,16 +148,18 @@ describe("review drawer translate control", () => {
     expect(container.querySelector<HTMLSelectElement>("select")).toBeNull();
   });
 
-  it("clears an earlier translation when a later request fails", async () => {
+  it("keeps the previous translation hidden when the new language request fails", async () => {
     const translateReview = vi
       .fn<ReviewsAdminClient["translateReview"]>()
       .mockResolvedValueOnce(translated)
       .mockRejectedValueOnce(apiError(502, "ai_unavailable"));
-    const { container, translate } = await open(translateReview);
+    const { container, item, translate } = await open(translateReview);
     await translate();
     expect(container.querySelector("[data-translation]")).not.toBeNull();
     selectValue(container.querySelector<HTMLSelectElement>("select")!, "fr");
+    expect(container.querySelector("[data-translation]")).toBeNull();
     await translate();
+    expect(translateReview).toHaveBeenLastCalledWith(item.id, "fr");
     expect(container.querySelector("[data-translation]")).toBeNull();
     expect(container.textContent).toContain("Nothing was saved.");
   });

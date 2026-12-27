@@ -448,7 +448,7 @@ describe("W2-C Integrations panel", () => {
     expect(attempts.textContent).toContain("Failed");
     expect(attempts.textContent).toContain("Trying again");
     expect(attempts.textContent).not.toContain("Skipped");
-    expect(field(log, "Status").textContent).toContain("Failed and retrying");
+    expect(field(log, "Status").textContent).toContain("Failed or Trying again");
     chooseOption(field<HTMLButtonElement>(log, "Status"), "All statuses");
     await settle();
     for (const label of ["Delivered", "Trying again", "Skipped", "Failed"]) {

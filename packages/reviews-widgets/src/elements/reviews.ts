@@ -424,12 +424,13 @@ export class ArchwayReviews extends ArchwayElement {
     const sort = reviewSort("ar-in", (value) => this.#setQuery({ sort: value }));
     // A search the API cannot run (one character, punctuation only) shows a hint and fetches nothing.
     const hint = h("p", { class: "ar-muted ar-hint", id: "ar-search-hint", role: "status" });
+    const searchLabel = t("search_placeholder", "Search reviews");
     const search = h("input", {
       type: "search",
       class: "ar-in",
-      "aria-label": t("search_placeholder", "Search reviews"),
+      "aria-label": searchLabel,
       "aria-describedby": "ar-search-hint",
-      placeholder: t("search_placeholder", "Search reviews"),
+      placeholder: searchLabel,
       autocomplete: "off",
       maxlength: "100",
       onInput: () => {
@@ -501,6 +502,7 @@ export class ArchwayReviews extends ArchwayElement {
       part: "topics",
       "aria-label": "Filter by AI-suggested topic",
     });
+    const title = t("customer_reviews", "Customer reviews");
     const locale = this.widgetLocale;
     content.replaceChildren(
       h(
@@ -508,7 +510,7 @@ export class ArchwayReviews extends ArchwayElement {
         {
           class: "ar-hub",
           role: "region",
-          "aria-label": t("customer_reviews", "Customer reviews"),
+          "aria-label": title,
           ...(locale ? langDir(locale) : {}),
         },
         h(
@@ -517,7 +519,7 @@ export class ArchwayReviews extends ArchwayElement {
           h(
             "div",
             { class: "ar-row" },
-            h("h2", null, t("customer_reviews", "Customer reviews")),
+            h("h2", null, title),
             empty ? null : sum,
             empty ? null : write,
           ),
@@ -604,7 +606,6 @@ export class ArchwayReviews extends ArchwayElement {
   #strip(): HTMLElement | null {
     const { mediaStrip, config } = this.#s;
     if (!this.#on("show-media-strip") || !config.showPhotos || mediaStrip.length === 0) return null;
-    const shape = starShape(this);
     return h(
       "div",
       {
@@ -616,11 +617,7 @@ export class ArchwayReviews extends ArchwayElement {
       mediaStrip.map((item, index) =>
         mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () => {
           this.#track("media_opened", { reviewId: item.review.id });
-          openLightbox(mediaStrip, index, {
-            locale: this.widgetLocale,
-            showVerified: config.showVerifiedBadge,
-            shape,
-          });
+          openLightbox(mediaStrip, index);
         }),
       ),
     );
@@ -667,20 +664,15 @@ export class ArchwayReviews extends ArchwayElement {
     const api = this.api;
     const shape = starShape(this);
     const { config } = this.#s;
-    const wired =
+    const actions =
       api &&
-      cardActions(api, () => this.#s.reviews, config, shape, {
-        locale: this.widgetLocale,
-        vote: true,
-        report: true,
-      });
-    const actions = wired && {
-      ...wired,
-      openMedia: (review: Review, index: number) => {
-        this.#track("media_opened", { reviewId: review.id });
-        wired.openMedia?.(review, index);
-      },
-    };
+      cardActions(
+        () => this.#s.reviews,
+        api,
+        (review) => {
+          this.#track("media_opened", { reviewId: review.id });
+        },
+      );
     for (const review of reviews) {
       let card = this.#cards.get(review.id);
       if (!card) {
@@ -701,15 +693,16 @@ export class ArchwayReviews extends ArchwayElement {
         h("div", { class: "ar-skeleton", role: "status", "aria-label": "Loading reviews" }),
       );
     } else if (reviews.length === 0 && list !== "error") {
+      const emptyLabel = t("no_reviews", "No published reviews yet");
       nodes.push(
         isFiltered(query)
           ? noMatches(() => this.#clearFilters())
           : h(
               "p",
               { class: "ar-empty", role: "status" },
-              h("strong", null, t("no_reviews", "No published reviews yet")),
+              h("strong", null, emptyLabel),
               " ",
-              t("no_reviews", "No published reviews yet") === "No published reviews yet" &&
+              emptyLabel === "No published reviews yet" &&
                 `Be the first to review ${this.getAttribute("product-name") || "this product"}.`,
             ),
       );

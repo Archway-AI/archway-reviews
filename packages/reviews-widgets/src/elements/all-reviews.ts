@@ -17,7 +17,6 @@ import {
   STARS,
   mediaItems,
   type DisplayConfig,
-  type HelpfulVote,
   type Histogram,
   type RatingSummary,
   type Review,
@@ -71,25 +70,22 @@ export function once(fn: () => void): () => void {
 
 /** Opens the shared lightbox on one review media item, among every loaded item. */
 export function cardActions(
-  api: ReviewsApi,
   reviews: () => readonly Review[],
-  config: DisplayConfig,
-  shape: StarShape,
-  wire: { locale?: string | null; vote?: boolean; report?: boolean } = {},
+  api?: ReviewsApi,
+  onOpen?: (review: Review) => void,
 ): CardActions {
+  const openMedia = (review: Review, mediaIndex: number) => {
+    onOpen?.(review);
+    const items = mediaItems(reviews());
+    const id = review.media[mediaIndex]?.id;
+    const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
+    openLightbox(items, Math.max(0, at));
+  };
+  if (!api) return { openMedia };
   return {
-    openMedia: (review, mediaIndex) => {
-      const items = mediaItems(reviews());
-      const id = review.media[mediaIndex]?.id;
-      const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-      openLightbox(items, Math.max(0, at), {
-        showVerified: config.showVerifiedBadge,
-        shape,
-        locale: wire.locale ?? null,
-      });
-    },
-    ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
-    ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
+    openMedia,
+    vote: (review, vote) => api.vote(review.id, vote),
+    report: (review, reason) => api.report(review.id, reason),
   };
 }
 
@@ -303,11 +299,7 @@ export class ArchwayAllReviews extends ArchwayElement {
     if (!shell) return;
     const scope = resolveScope(this);
     const shape = starShape(this);
-    const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
-      locale: this.widgetLocale,
-      vote: true,
-      report: true,
-    });
+    const actions = cardActions(() => this.#reviews, api);
     const cards = fresh.map((review) =>
       reviewCard(review, {
         locale: this.widgetLocale,
