@@ -356,3 +356,29 @@ it.each([
 ])("preserves explicit shoe observations after delivery in %s", (text, expected) => {
   expect([...fitExcerpts(text, "es")]).toEqual([["narrow", expected]]);
 });
+
+it.each([
+  ["El talón es ancho pero la puntera es estrecha.", ["wide", "narrow"]],
+  ["La bota izquierda es estrecha y la bota derecha es ancha.", ["narrow", "wide"]],
+  ["El botín derecho es ancho pero el izquierdo es estrecho.", ["wide", "narrow"]],
+  ["Mi zapatilla izquierda es angosta, pero la derecha me queda ancha.", ["narrow", "wide"]],
+  ["Los zapatos son estrechos en la puntera pero anchos en el talón.", ["narrow", "wide"]],
+  ["Estas botas son anchas en el talón y estrechas en el antepié.", ["wide", "narrow"]],
+  ["Me quedan anchas en la puntera pero estrechas en el talón.", ["wide", "narrow"]],
+  ["La puntera es estrecha pero el talón es ancho.", ["narrow", "wide"]],
+  ["El zapato izquierdo es estrecho y el izquierdo es ancho.", []],
+  ["La bota derecha es estrecha pero el izquierdo es ancho.", []],
+  ["El pie derecho es ancho pero el izquierdo es estrecho.", []],
+  ["El zapato izquierdo es ancho y el guante derecho es estrecho.", []],
+  ["Las botas son estrechas en la puntera pero anchas en la caja.", []],
+  ["El talón es ancho.", []],
+  ["La puntera es estrecha pero mi talón es ancho.", []],
+  ["Los botines son anchos en el talón y no son estrechos en la puntera.", []],
+  ["Las botas son anchas en el talón y estrechas en el antepié. Era otro par.", []],
+  ["La bota izquierda es estrecha y la derecha es ancha. Pedido 123.", []],
+] as const)(
+  "retains both directions only for identified shoe areas or sides in %s",
+  (quote, expected) => {
+    expect([...fitExcerpts(quote, "es")]).toEqual(expected.map((signal) => [signal, quote]));
+  },
+);

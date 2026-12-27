@@ -27,7 +27,7 @@ function isContext(text: string) {
   return appearance.test(text) || delivery.test(text) || wear.test(text);
 }
 
-function signalFor(clause: string): FitSignal | null {
+function signalFor(clause: string, pairedArea = false): FitSignal | null {
   clause = clause
     .replace(/^(?:para|a) m[ií] /, "")
     .replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el ");
@@ -58,7 +58,7 @@ function signalFor(clause: string): FitSignal | null {
       return null;
     return exclamation[1] === "anch" ? "wide" : "narrow";
   }
-  const area = fitArea.exec(clause);
+  const area = fitArea.exec(clause) ?? (pairedArea ? /^(?:en )?el talón(?= )/.exec(clause) : null);
   const subject = area ?? footwear.exec(clause);
   const predicate = subject ? clause.slice(subject[0].length + 1) : clause;
   if (area?.[0].startsWith("en ") && /^me aprietan?$/.test(predicate)) return "narrow";
@@ -71,13 +71,15 @@ function signalFor(clause: string): FitSignal | null {
     return "standard";
 
   // An omitted shoe noun needs an explicit fit area, as in "me quedan anchas de horma".
-  const location = widthLocation.exec(predicate);
+  const location =
+    widthLocation.exec(predicate) ??
+    (subject || pairedArea ? / en el talón$/.exec(predicate) : null);
   if (!subject && !location && !/^(?:son|es|me quedan?) de (?:horma|ancho) /.test(predicate))
     return null;
   const verb = /^(?:es|son|(?:me )?(?:vienen?|quedan?|resultan?)|tienen? (?:una|la) horma) /.exec(
     predicate,
   );
-  if (!area && !verb) return null;
+  if (!area && !verb && !(pairedArea && location)) return null;
   const description = predicate.slice(verb?.[0].length ?? 0, location?.index);
   if (/^de (?:ancho|horma) (?:normal|est[aá]ndar|medio|regular)$/.test(description))
     return "standard";
@@ -105,9 +107,10 @@ export function spanishFitExcerpts(body: string) {
     const first = clauses[0]!;
     const tried = first.replace(/^me probé /, "").replace(/ (?:esta mañana|ayer|hoy)$/, "");
     const triedShoes = first.startsWith("me probé ") && footwear.exec(tried)?.[0] === tried;
-    const side = /^(el zapato|la bota|la zapatilla|la sandalia) (?:izquierd[oa]|derech[oa]) /.exec(
-      first,
-    );
+    const shoe = footwear.exec(first)?.[0];
+    const side = shoe && /^ (izquierd|derech)([oa]) /.exec(first.slice(shoe.length));
+    const pairedArea =
+      clauses.length === 2 && (!!shoe || fitArea.test(first) || widthLocation.test(first));
     for (const [index, clause] of clauses.entries()) {
       if (index === contextIndex) {
         // A later subjectless adjective can refer to the package or a separate component.
@@ -128,16 +131,27 @@ export function spanishFitExcerpts(body: string) {
       let observation = clause;
       if (triedShoes && index === 1 && /^me quedan? /.test(clause))
         observation = tried + " " + clause;
-      if (side && index === 0) observation = clause.replace(/ (?:izquierd[oa]|derech[oa]) /, " ");
-      if (side && index === 1)
-        observation = clause.replace(/^(?:el|la) (?:izquierd[oa]|derech[oa]) /, side[1] + " ");
+      if (shoe && side && index === 0) observation = clause.replace(side[0], " ");
+      if (shoe && side && index === 1) {
+        const opposite = (side[1] === "derech" ? "izquierd" : "derech") + side[2];
+        const article = side[2] === "o" ? "el" : "la";
+        const repeated = footwear.exec(clause)?.[0];
+        const prefix = (repeated ?? article) + " " + opposite + " ";
+        if (
+          clause.startsWith(prefix) &&
+          (!repeated || repeated.split(" ").at(-1) === shoe.split(" ").at(-1))
+        )
+          observation = shoe + " " + clause.slice(prefix.length);
+      }
       if (
         index === 1 &&
         /^puedo mover (?:bien )?los dedos$/.test(clause) &&
         signalFor(first) === "wide"
       )
         continue;
-      const direction = signalFor(observation);
+      const pairedHeel =
+        index === 0 && first.startsWith("el talón ") && /^(?:la )?puntera /.test(clauses[1] ?? "");
+      const direction = signalFor(observation, pairedHeel || (index === 1 && pairedArea));
       if (!direction) return new Map<FitSignal, string>();
       if (!found.has(direction)) found.set(direction, contextIndex >= 0 ? parts[index]! : quote);
     }

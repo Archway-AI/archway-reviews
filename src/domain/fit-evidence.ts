@@ -25,7 +25,7 @@ export type FitSignal = "narrow" | "wide" | "standard";
 // Match the start of a clause so an unrelated subject ("the packaging was narrow")
 // cannot leave behind a free-floating "was narrow" match.
 const product =
-  /^(?:(?:(?:the|these|this|my|both) )?(?:(?:left|right) )?(?:boots?|shoes?|sneakers?|trainers?|flats?|sandals?|loafers?|fit|toe[ -]?box|forefoot|width)|it|these|they|this) /;
+  /^(?:(?:(?:the|these|this|my|both) )?(?:(?:left|right) )?(?:boots?|shoes?|sneakers?|trainers?|flats?|sandals?|loafers?|fit|toe[ -]?box|heel cup|forefoot|width)|it|these|they|this) /;
 const predicate = /^(?:runs?|fits?|felt|feels?|is|are|was|were) /;
 const degree = /^(?:(?:a bit|a little|quite|slightly|very|really|way) (?:too )?|too )/;
 const uncertain =
@@ -156,22 +156,43 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
       .toLowerCase()
       .replace(/\bthey['’]re /g, "they are ")
       .replace(/\bit['’]s /g, "it is ")
-      .split(/[,;:]\s*(?:(?:but|and|yet)\s+)?|\b(?:but|and|yet)\s+/);
+      .split(/[,;:]\s*(?:(?:but|and|yet|while)\s+)?|\b(?:but|and|yet|while)\s+/);
     let pair: RegExpExecArray | null = null;
+    let shoeContext = false;
     for (const [index, clause] of clauses.entries()) {
       let text = clause.trim();
       if (index === 1 && pair) {
         const opposite = pair[1] === "left" ? "right" : "left";
-        const reference = /^(?:the|my) (left|right) one /.exec(text);
+        const reference =
+          /^(?:the|my) (left|right) (?:one |(?=runs? |fits? |felt |feels? |is |was ))/.exec(text);
         if (reference?.[1] === opposite)
           text = "the " + pair[2] + " " + text.slice(reference[0].length);
       }
-      const signal = clauseSignal(text, index > 0);
+      const paired = index === 1 && shoeContext;
+      let signal = clauseSignal(text, index > 0);
+      if (!signal && /^the heel (?:is|was|feels|felt) /.test(text)) {
+        const next = clauses[1]?.trim();
+        if (
+          paired ||
+          (index === 0 && next && /^(?:the )?toe[ -]?box /.test(next) && clauseSignal(next, true))
+        )
+          signal = clauseSignal(text.replace("the heel ", "the heel cup "), true);
+      }
+      if (!signal && (paired || index === 0)) {
+        const local =
+          /^(narrow|wide) (?:at|in|across|around|through) the (heel|forefoot|toe[ -]?box)[.!]*$/.exec(
+            text.replace(degree, ""),
+          );
+        if (local && (paired || local[2] !== "heel"))
+          signal = local[1] === "narrow" ? "narrow" : "wide";
+      }
       // Resolve "the left one" only after an actual observation about the right shoe, or vice versa.
-      if (index === 0 && signal)
-        pair = /^(?:the|my) (left|right) (shoe|sneaker|boot|trainer|flat|sandal|loafer) /.exec(
+      if (index === 0 && signal && clauses.length > 1) {
+        shoeContext = product.test(text) || /\b(?:forefoot|toe[ -]?box)\b/.test(text);
+        pair = /^(?:(?:the|my) )?(left|right) (shoe|sneaker|boot|trainer|flat|sandal|loafer) /.exec(
           text,
         );
+      }
       if (!signal || found.has(signal)) continue;
       if (!checked && !isSafeAiExcerpt(quote)) break;
       checked = true;

@@ -311,3 +311,28 @@ it.each([
   expect([...signals.keys()]).toEqual(expected);
   expect([...signals.values()].every((q) => q === body)).toBe(true);
 });
+
+it.each([
+  ["The heel is narrow but the toe box looks fine.", []],
+  ["The heel is wide but the toe box is narrow.", ["wide", "narrow"]],
+  ["Narrow across the forefoot but wide at the heel.", ["narrow", "wide"]],
+  ["The right shoe is narrow but the left one has a roomy toe box.", ["narrow", "wide"]],
+  ["The left boot feels narrow, but the right feels wide.", ["narrow", "wide"]],
+  ["Right shoe runs wide while the left one runs narrow.", ["wide", "narrow"]],
+  ["My right sneaker is wide and my left is narrow.", ["wide", "narrow"]],
+  ["The toe box is roomy but the heel is narrow.", ["wide", "narrow"]],
+  ["These boots are narrow in the toe box but wide at the heel.", ["narrow", "wide"]],
+  ["They are wide at the heel and narrow across the forefoot.", ["wide", "narrow"]],
+  ["The heel cup is narrow while the toe box feels roomy.", ["narrow", "wide"]],
+  ["My right foot feels wide but my left feels narrow.", []],
+  ["The left boot feels narrow but the right sleeve is wide.", ["narrow"]],
+  ["The left boot feels narrow but the left feels wide.", ["narrow"]],
+  ["The toe box is roomy but my heel is narrow.", ["wide"]],
+  ["The toe box feels tight but wide selection of colors.", ["narrow"]],
+  ["The box is narrow but wide at the heel.", []],
+  ["The right shoe runs wide while the left is not narrow.", []],
+  ["Left boot runs wide but the right feels narrow. I meant the other pair.", []],
+  ["Left boot runs wide but the right feels narrow, email me at a@example.org.", []],
+] as const)("preserves the shoe context of both sides in %s", (quote, expected) => {
+  expect([...fitExcerpts(quote)]).toEqual(expected.map((signal) => [signal, quote]));
+});

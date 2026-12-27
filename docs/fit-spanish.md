@@ -23,7 +23,9 @@ A compound statement can contribute more than one direction. For example, “La 
 
 A try-on with a named shoe can introduce a width claim in the same sentence. Explicit length statements such as “De largo me van bien” can accompany a width observation. A recognized length alone contributes no width evidence. For paired observations both directions can count, and each direction cites the original sentence. Do not infer that an unrecognized review agreed with the reported trend.
 
-The rules miss informal descriptions, clauses that share a subject and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
+A reviewer can name the opposite shoe again or omit its noun. “La bota izquierda es estrecha y la bota derecha es ancha” and “El botín derecho es ancho pero el izquierdo es estrecho” each count once in both directions. A repeated side or a different object cannot supply the opposite shoe. “Las botas son anchas en el talón y estrechas en el antepié” also keeps both directions. “Me quedan anchos en el talón” alone still lacks a shoe or another explicit fit area. In English, “The toe box is roomy but the heel is narrow” retains both observations. The matcher distinguishes “the heel” in this context from a description of the buyer’s own heel.
+
+The rules miss informal descriptions, some clauses that share a subject and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
 
 ## Reproduction and measurements
 
