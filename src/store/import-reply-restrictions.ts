@@ -41,6 +41,21 @@ interface Candidate extends Omit<Restriction, "sourceId" | "digest"> {
   digest: string | null;
 }
 
+// A correction received before the reference links uses the normalized
+// product. Always probe the stored key too. Only Okendo references support
+// this spelling, including when a different vendor triggered the check.
+export function permissionProducts(
+  product: "r.product" | "r.product_id",
+  okendo: "f.okendo" | "alias_key.okendo",
+) {
+  return `cross join lateral (
+    select ${product} as product
+    union all
+    select substr(${product}, length('shopify-') + 1)
+    where ${okendo} and ${product} ~ '^shopify-[0-9]{1,20}$'
+  ) scope`;
+}
+
 // Consider existing aliases and references first linked in this transaction.
 // Probe only actual candidate replies. A source may have many rejected copies.
 // Preview passes pending restrictions after resolving each source reference to
@@ -58,9 +73,10 @@ export async function restrictedReplies(
        select * from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
          as u(id,source,source_id,product,variant,body)
      ), refs as materialized (
-       select id, import_reply_reference($1,source,source_id) as ref from incoming where source_id is not null
+       select id, import_reply_reference($1,source,source_id) as ref, source='import_okendo' as okendo
+       from incoming where source_id is not null
        union
-       select review_id, import_reply_reference(tenant_id,source,source_id)
+       select review_id, import_reply_reference(tenant_id,source,source_id), source='import_okendo'
        from review_external_ref where tenant_id=$1 and review_id=any($2::uuid[])
      ), published as materialized (
        select review_id as id,sha256(convert_to(body,'UTF8')) as digest from reply
@@ -78,10 +94,11 @@ export async function restrictedReplies(
      )
      select r.id,encode(r.digest,'hex') as digest
      from targets r join refs f using(id)
+     ${permissionProducts("r.product", "f.okendo")}
      join import_reply_restriction p on p.tenant_id=$1 and p.reference_digest=f.ref
-       and p.product_digest=import_reply_permission(f.ref,r.product,null,r.digest)
+       and p.product_digest=import_reply_permission(f.ref,scope.product,null,r.digest)
        and (p.product_digest=p.permission_digest
-            or p.permission_digest=import_reply_permission(f.ref,r.product,r.variant,r.digest)
+            or p.permission_digest=import_reply_permission(f.ref,scope.product,r.variant,r.digest)
             or r.new_unscoped)
      union
      select r.id,encode(r.digest,'hex') as digest
