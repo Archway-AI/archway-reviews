@@ -563,7 +563,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     await expect(apply(sent)).rejects.toMatchObject(refused);
     await expect(apply({}, { resources: sent })).rejects.toMatchObject({ code: "SECRET_DETECTED" });
     for (const prefix of ["shpat_", "sk-", "sk-proj-", "sk-ant-", "re_", "mcp_"]) {
-      const key = `${prefix}a1B2c3D4e5F6g7H8i9J0`;
+      const key = `${prefix}${"0123456789abcdef".repeat(2)}`;
       const echoed = await apply({ publish_policy: { [key]: 1 } }).catch((error: unknown) => error);
       expect(JSON.stringify(echoed)).toContain("issues");
       expect(JSON.stringify(echoed)).not.toContain(key);
