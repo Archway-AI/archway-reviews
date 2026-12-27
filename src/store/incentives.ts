@@ -318,13 +318,22 @@ export async function markErasedWithPendingRevocation(
   externalDiscountId: string | null,
   now: Date,
 ): Promise<IncentiveIssuance | null> {
+  // A confirmation and its retry budget apply only to the ID actually sent for revocation.
+  const changed = "$3::text is not null and external_discount_id is distinct from $3";
   const { rows } = await db.query<IncentiveIssuance>(
     `update incentive_issuance
      set state = 'erased',
          coupon_code = null,
          external_discount_id = coalesce($3, external_discount_id),
+         revoked_at = case when ${changed} then null else revoked_at end,
+         revocation_attempts = case when ${changed} then 0 else revocation_attempts end,
+         revocation_next_attempt_at = case when ${changed} then null else revocation_next_attempt_at end,
          erased_at = coalesce(erased_at, $4),
-         revocation_pending = (coalesce($3, external_discount_id) is not null and revoked_at is null)
+         revocation_pending = case
+           when ${changed} then true
+           when state = 'erased' then revocation_pending
+           else external_discount_id is not null and revoked_at is null
+         end
      where tenant_id = $1 and review_id = $2
      returning ${ISSUANCE_COLUMNS}`,
     [tenantId, reviewId, externalDiscountId, now],
@@ -353,33 +362,40 @@ export async function eraseIssuance(
 
 export async function markRevocationConfirmed(
   db: Db,
-  tenantId: string,
-  reviewId: string,
+  row: IncentiveIssuance,
   now: Date,
-): Promise<void> {
-  await db.query(
+): Promise<boolean> {
+  const result = await db.query(
     `update incentive_issuance
-     set revocation_pending = false,
-         revoked_at = coalesce(revoked_at, $3),
-         revocation_next_attempt_at = null
-     where tenant_id = $1 and review_id = $2`,
-    [tenantId, reviewId, now],
+     set revocation_pending = false, revoked_at = $6, revocation_next_attempt_at = null
+     where tenant_id = $1 and review_id = $2 and id = $3 and provider = $4
+       and external_discount_id = $5 and revocation_pending and revoked_at is null`,
+    [row.tenantId, row.reviewId, row.id, row.provider, row.externalDiscountId, now],
   );
+  return result.rowCount === 1;
 }
 
 export async function markRevocationFailed(
   db: Db,
-  tenantId: string,
-  reviewId: string,
+  row: IncentiveIssuance & { readonly revocationAttempts: number },
   nextAttemptAt: Date | null,
 ): Promise<void> {
   await db.query(
     `update incentive_issuance
      set revocation_attempts = revocation_attempts + 1,
-         revocation_next_attempt_at = $3,
-         revocation_pending = case when $3::timestamptz is null then false else revocation_pending end
-     where tenant_id = $1 and review_id = $2 and revocation_pending = true`,
-    [tenantId, reviewId, nextAttemptAt],
+         revocation_next_attempt_at = $7, revocation_pending = $7::timestamptz is not null
+     where tenant_id = $1 and review_id = $2 and id = $3 and provider = $4
+       and external_discount_id = $5 and revocation_attempts = $6
+       and revocation_pending and revoked_at is null`,
+    [
+      row.tenantId,
+      row.reviewId,
+      row.id,
+      row.provider,
+      row.externalDiscountId,
+      row.revocationAttempts,
+      nextAttemptAt,
+    ],
   );
 }
 
@@ -387,18 +403,19 @@ export async function listPendingRevocations(
   db: Db,
   tenantId: string,
   now: Date,
+  provider: string,
   limit = 50,
 ): Promise<(IncentiveIssuance & { readonly revocationAttempts: number })[]> {
   const { rows } = await db.query<IncentiveIssuance & { readonly revocationAttempts: number }>(
     `select ${ISSUANCE_COLUMNS}, revocation_attempts as "revocationAttempts"
      from incentive_issuance
      where tenant_id = $1
-       and revocation_pending = true
+       and revocation_pending and revoked_at is null and provider = $4
        and external_discount_id is not null
        and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
      order by revocation_next_attempt_at asc nulls first, erased_at asc nulls last, id asc
      limit $3`,
-    [tenantId, now, limit],
+    [tenantId, now, limit, provider],
   );
   return rows;
 }

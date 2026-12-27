@@ -472,13 +472,22 @@ export function createIncentiveService(deps: {
     tenantId: string,
     externalDiscountId: string | null,
   ): Promise<boolean> {
-    if (!externalDiscountId || !provider.revokeCoupon) return true;
+    if (!externalDiscountId || !provider.revokeCoupon) return false;
     try {
       await provider.revokeCoupon({ tenantId, externalDiscountId });
       return true;
     } catch {
       return false;
     }
+  }
+  async function revokePending(row: IncentiveIssuance) {
+    if (!row.revocationPending || row.provider !== provider.name || !provider.revokeCoupon)
+      return "skipped";
+    if (!(await tryRevokeRemote(row.tenantId, row.externalDiscountId))) return "failed";
+    const confirmed = await withTenantTransaction(pool, row.tenantId, (db) =>
+      store.markRevocationConfirmed(db, row, clock.now()),
+    );
+    return confirmed ? "confirmed" : "skipped";
   }
   return {
     async getProgram(tenantId: string): Promise<IncentiveProgram> {
@@ -720,8 +729,10 @@ export function createIncentiveService(deps: {
                 readonly outcome: "already_issued";
                 readonly issuance: Awaited<ReturnType<typeof store.finalizeIssuance>>;
               }
-            | { readonly outcome: "erased" }
-            | { readonly outcome: "tenant_inactive" }
+            | {
+                readonly outcome: "erased" | "tenant_inactive";
+                readonly erased: IncentiveIssuance | null;
+              }
             | { readonly outcome: "coupon_expired" }
           >(pool, tenantId, async (db) => {
             // The tenant row first, as shop/redact does. A shop that ended during step 2 gets no
@@ -735,16 +746,14 @@ export function createIncentiveService(deps: {
               review.state === "erased" ||
               current?.state === "erased"
             ) {
-              await store.markErasedWithPendingRevocation(
+              const erased = await store.markErasedWithPendingRevocation(
                 db,
                 tenantId,
                 reviewId,
                 externalDiscountId,
                 clock.now(),
               );
-              return lifecycle === "active"
-                ? { outcome: "erased" }
-                : { outcome: "tenant_inactive" };
+              return { outcome: lifecycle === "active" ? "erased" : "tenant_inactive", erased };
             }
             if (current?.state === "issued") {
               return { outcome: "already_issued", issuance: current };
@@ -776,12 +785,9 @@ export function createIncentiveService(deps: {
         }
         if (finalized.outcome === "coupon_expired")
           throw new ReviewError("command_conflict", { reason: "coupon_expired" });
-        if (finalized.outcome === "erased" || finalized.outcome === "tenant_inactive") {
-          if (await tryRevokeRemote(tenantId, externalDiscountId)) {
-            await withTenantTransaction(pool, tenantId, (db) =>
-              store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
-            ).catch(() => {});
-          }
+        if ("erased" in finalized) {
+          if (finalized.erased) await revokePending(finalized.erased).catch(() => {});
+          else await tryRevokeRemote(tenantId, externalDiscountId);
           return { issued: false, reason: finalized.outcome };
         }
         if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
@@ -797,35 +803,21 @@ export function createIncentiveService(deps: {
         await store.lockReview(db, tenantId, reviewId);
         return store.eraseIssuance(db, tenantId, reviewId, clock.now());
       });
-      if (
-        erased?.revocationPending &&
-        erased.externalDiscountId &&
-        erased.provider === provider.name
-      ) {
-        if (await tryRevokeRemote(tenantId, erased.externalDiscountId)) {
-          await withTenantTransaction(pool, tenantId, (db) =>
-            store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
-          ).catch(() => {});
-        }
-      }
+      if (erased) await revokePending(erased).catch(() => {});
     },
     async retryPendingRevocations(tenantId: string, limit = 50): Promise<number> {
-      const now = clock.now();
+      if (!provider.revokeCoupon) return 0;
       const pending = await withTenantTransaction(pool, tenantId, (db) =>
-        store.listPendingRevocations(db, tenantId, now, limit),
+        store.listPendingRevocations(db, tenantId, clock.now(), provider.name, limit),
       );
       let confirmed = 0;
       for (const row of pending) {
-        if (row.provider !== provider.name || !row.externalDiscountId) continue;
-        if (await tryRevokeRemote(tenantId, row.externalDiscountId)) {
-          await withTenantTransaction(pool, tenantId, (db) =>
-            store.markRevocationConfirmed(db, tenantId, row.reviewId, clock.now()),
-          );
-          confirmed++;
-        } else {
+        const result = await revokePending(row);
+        if (result === "confirmed") confirmed++;
+        if (result === "failed") {
           const nextAttemptAt = nextRevocationRetryAt(row.revocationAttempts + 1, clock.now());
           await withTenantTransaction(pool, tenantId, (db) =>
-            store.markRevocationFailed(db, tenantId, row.reviewId, nextAttemptAt),
+            store.markRevocationFailed(db, row, nextAttemptAt),
           ).catch(() => {});
         }
       }
