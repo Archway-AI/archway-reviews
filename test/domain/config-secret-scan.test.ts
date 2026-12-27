@@ -140,6 +140,10 @@ describe("the secret scan of the settings", () => {
     ["a signed token", ["eyJhbGciOiJI", "eyJzdWIiOiIx", "c2lnbmF0dXJl"].join(".")],
     ["a signed token in a text", `x-${["eyJhbGciOiJI", "eyJzdWIiOiIx", "c2lnbmF0dXJl"].join(".")}`],
     ["a password in an address", ["https://user", "pass@shop.example"].join(":")],
+    [
+      "a password in an address after an underscore",
+      ["DB_https://user", "pass@shop.example"].join(":"),
+    ],
     ["a password in a long scheme", [`${"x".repeat(40)}://user`, "pass@shop.example"].join(":")],
     [
       "a password in a long scheme that ends in digits",
@@ -160,6 +164,9 @@ describe("the secret scan of the settings", () => {
     const address = (password: string) => ["postgres://user", `${password}@db.example`].join(":");
     const scan = (text: string) => scanKit(text, { allowEnvPlaceholders: true });
     expect(scan(address("${PASS}"))).toBeNull();
-    expect(scan(`DB_${address("${PASS}")},${address("pass")}`)).toBe("url_embedded_credentials");
+    for (const before of ["", "DB_"])
+      expect(scan(`${before}${address("${PASS}")},${address("pass")}`)).toBe(
+        "url_embedded_credentials",
+      );
   });
 });
