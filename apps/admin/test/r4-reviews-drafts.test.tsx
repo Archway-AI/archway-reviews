@@ -140,6 +140,147 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
   });
 });
 
+async function draftReply(draftBody: string) {
+  const item = await publishedItem();
+  const postReply = vi.fn<ReviewsAdminClient["postReply"]>().mockResolvedValue({
+    id: "posted",
+    reviewId: item.id,
+    shownOnSite: true,
+    emailed: false,
+  });
+  const draftAiReply = async () => ({ ...(await sample.draftAiReply(item.id)), draftBody });
+  const { container, rerender } = show(<ReplyComposer item={item} />, {
+    client: { ...sample, draftAiReply, postReply },
+  });
+  const button = (name: string) => byText<HTMLButtonElement>(container, "button", name);
+  const generate = async () => {
+    click(button("Draft with AI"));
+    await settle();
+  };
+  await generate();
+  return {
+    container,
+    rerender,
+    item,
+    postReply,
+    generate,
+    send: button("Send reply"),
+    field: textareaByLabel(container, "Your reply"),
+    check: () =>
+      byText(
+        container,
+        "label",
+        "I checked this reply against the review and our records.",
+      ).querySelector('[role="checkbox"]')!,
+  };
+}
+
+describe("Checking AI replies against the buyer's review", () => {
+  it.each([
+    "We shipped a replacement yesterday.",
+    "تمت إعادة المبلغ بالكامل.",
+    "Nous rembourserons les frais de port.",
+  ])("requires a human check and an explicit send for %s", async (message) => {
+    const { container, postReply, item, send, check, field } = await draftReply(message);
+    expect(field.value).toBe(message);
+    expect(send.disabled).toBe(true);
+    click(send);
+    await settle();
+    expect(postReply).not.toHaveBeenCalled();
+    click(byText(container, "summary", "Compare with the review"));
+    expect(container.querySelector("details[open]")?.textContent).toContain(item.body);
+    click(check());
+    expect(send.disabled).toBe(false);
+    expect(postReply).not.toHaveBeenCalled();
+    click(send);
+    await settle();
+    expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      body: message,
+      shownOnSite: true,
+      emailed: false,
+      commandId: expect.any(String),
+    });
+    expect(field.value).toBe("");
+    expect(container.textContent).not.toContain("Compare with the review");
+  });
+
+  it("drops the check on edits, regeneration and a changed decision, even if words repeat", async () => {
+    const message = "We shipped a replacement.";
+    const { rerender, item, postReply, send, check, generate, field } = await draftReply(message);
+    click(check());
+    setValue(field, "We shipped two replacements.");
+    setValue(field, message);
+    expect(send.disabled).toBe(true);
+    click(check());
+    expect(send.disabled).toBe(false);
+    await generate();
+    expect(check().getAttribute("aria-checked")).toBe("false");
+    expect(send.disabled).toBe(true);
+    click(check());
+    rerender(
+      <ReplyComposer item={{ ...item, decision: { ...item.decision, id: "decision-2" } }} />,
+    );
+    expect(send.disabled).toBe(true);
+    expect(field.value).toBe(message);
+    expect(postReply).not.toHaveBeenCalled();
+    setValue(field, "");
+    setValue(field, "Thank you for letting us know.");
+    expect(send.disabled).toBe(false);
+  });
+
+  it("keeps a warning override separate from the check for AI claims", async () => {
+    const { container, check, send, postReply, field } = await draftReply(
+      "Thank you for your review.",
+    );
+    setValue(field, "We'll refund you if you change your review.");
+    const override = container.querySelector('[aria-label="Send anyway"]')!;
+    click(override);
+    expect(send.disabled).toBe(true);
+    click(check());
+    expect(send.disabled).toBe(false);
+    click(override);
+    expect(send.disabled).toBe(true);
+    expect(postReply).not.toHaveBeenCalled();
+  });
+
+  it("also requires review for email and keeps it private", async () => {
+    const { container, check, send, postReply, item } = await draftReply("We sent a replacement.");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.test",
+    );
+    expect(send.disabled).toBe(true);
+    click(check());
+    expect(postReply).not.toHaveBeenCalled();
+    click(send);
+    await settle();
+    expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      body: "We sent a replacement.",
+      commandId: expect.any(String),
+      emailed: true,
+      recipientEmail: "buyer@example.test",
+      shownOnSite: false,
+    });
+  });
+
+  it("discards a pending draft after the review changes without losing manual text", async () => {
+    const item = await publishedItem();
+    const gate = deferred<Awaited<ReturnType<ReviewsAdminClient["draftAiReply"]>>>();
+    const { container, rerender } = show(<ReplyComposer item={item} />, {
+      client: { ...sample, draftAiReply: () => gate.promise },
+    });
+    const field = textareaByLabel(container, "Your reply");
+    setValue(field, "We're checking on your delivery.");
+    click(byText(container, "button", "Draft with AI"));
+    rerender(<ReplyComposer item={{ ...item, body: "My delivery just arrived." }} />);
+    gate.resolve(await sample.draftAiReply(item.id));
+    await settle();
+    expect(field.value).toBe("We're checking on your delivery.");
+    expect(container.textContent).not.toContain("Compare with the review");
+  });
+});
+
 describe("P2-9 late replies never erase a newer draft", () => {
   it("keeps text edited while a reply is sending", async () => {
     const item = await publishedItem();

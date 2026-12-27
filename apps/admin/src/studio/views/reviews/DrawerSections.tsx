@@ -400,7 +400,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
-  const [aiDraft, setAiDraft] = useState(false);
+  const [aiReview, setAiReview] = useState<"manual" | "unchecked" | "checked">("manual");
   const [hasPosted, setHasPosted] = useState(false);
   const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
   const clearNotice = useCallback((replyId: string) => {
@@ -418,8 +418,20 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const commandId = useRef<string | null>(null);
   const draftSeqRef = useRef(0);
 
+  useEffect(() => {
+    draftSeqRef.current++;
+    setAiReview((current) => (current === "checked" ? "unchecked" : current));
+  }, [
+    props.item.id,
+    props.item.decision.id,
+    props.item.revisionN,
+    props.item.title,
+    props.item.body,
+    props.item.state,
+  ]);
+
   const lint = lintMerchantReply(body);
-  const reviewed = lint.clean || override;
+  const reviewed = (lint.clean || override) && aiReview !== "unchecked";
   const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
   const canSend =
     (!privateDraft || (!shownOnSite && emailed)) &&
@@ -456,7 +468,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         setRecipientEmail("");
         setPrivateDraft(false);
         setOverride(false);
-        setAiDraft(false);
+        setAiReview("manual");
       },
     },
   );
@@ -475,11 +487,11 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
       success: ({ fresh }) =>
         fresh()
           ? "AI draft added. Review it before sending."
-          : "AI draft discarded because the reply changed meanwhile.",
+          : "AI draft discarded because the review or reply changed.",
       onSuccess: ({ draftBody, fresh }) => {
         if (!fresh()) return;
         setBody(draftBody);
-        setAiDraft(true);
+        setAiReview("unchecked");
         setOverride(false);
       },
     },
@@ -508,7 +520,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           draftSeqRef.current++;
           const personal = t.channel === "private";
           setBody(t.body);
-          setAiDraft(false);
+          setAiReview("manual");
           setOverride(false);
           setPrivateDraft(personal);
           setRecipientEmail("");
@@ -530,14 +542,18 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
             className={inputClass}
             value={body}
             readOnly={send.pending || draft.pending}
+            dir="auto"
             onChange={(event) => {
+              draftSeqRef.current++;
               setBody(event.target.value);
               if (event.target.value === "") {
                 commandId.current = null;
                 setPrivateDraft(false);
                 setRecipientEmail("");
+                setAiReview("manual");
+              } else if (aiReview === "checked") {
+                setAiReview("unchecked");
               }
-              setAiDraft(false);
               setOverride(false);
             }}
           />
@@ -549,7 +565,34 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           succeeded.
         </p>
       ) : null}
-      {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}
+      {aiReview !== "manual" ? (
+        <div className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
+          <Badge tone="agent">AI draft, review before sending</Badge>
+          <p>
+            Check refunds, replacements and delivery promises against your records. Remove anything
+            you can’t confirm.
+          </p>
+          <details>
+            <summary className="cursor-pointer font-medium">Compare with the review</summary>
+            {props.item.title && (
+              <p dir="auto" className="mt-2 font-medium [overflow-wrap:anywhere]">
+                {props.item.title}
+              </p>
+            )}
+            <p dir="auto" className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+              {props.item.body || "No written review."}
+            </p>
+          </details>
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={aiReview === "checked"}
+              disabled={send.pending || draft.pending}
+              onCheckedChange={(value) => setAiReview(value === true ? "checked" : "unchecked")}
+            />
+            <span>I checked this reply against the review and our records.</span>
+          </label>
+        </div>
+      ) : null}
       {!lint.clean ? (
         <div
           role="alert"
