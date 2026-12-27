@@ -14,6 +14,7 @@ import {
   type AttributionOrderLine,
   type ReviewAttributionOrderInput,
 } from "../domain/attribution.ts";
+import { parseCanonicalTimestamp } from "../domain/canonical-migration.ts";
 import { isSafeKey } from "../domain/safe-key.ts";
 import { isRecord } from "../domain/policy.ts";
 import { removeAttributedOrders } from "../store/attribution.ts";
@@ -379,6 +380,25 @@ export function isCancelledOrderPayload(body: Record<string, unknown>): boolean 
     body.id !== undefined &&
     body.id !== null &&
     (body.cancelled_at != null || body.cancel_reason != null || body.financial_status === "voided")
+  );
+}
+
+/**
+ * An authenticated cancellation can precede order creation. Only remember a
+ * sparse notification with a usable order key and explicit cancellation time.
+ * Direct Shopify webhooks still need a previously recorded order.
+ */
+export function canRememberCancellation(body: Record<string, unknown>): boolean {
+  if (isOrderPayload(body)) return true;
+  const id = body.id;
+  const hasKey =
+    typeof id === "string"
+      ? isSafeKey(id)
+      : typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+  return (
+    hasKey &&
+    typeof body.cancelled_at === "string" &&
+    parseCanonicalTimestamp(body.cancelled_at) !== null
   );
 }
 

@@ -665,6 +665,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       };
       await deliver("orders/cancelled", cancelledFirst);
       await deliver("orders/cancelled", cancelledFirst);
+      await deliver("orders/cancelled", { id: 108, cancelled_at: w.clock.now().toISOString() });
       // Direct Shopify must still require a recorded order, even for a full cancellation.
       const marker = await w.pool.query(
         `select cancelled_at is not null as cancelled,recipient_email_enc is null as private
@@ -675,6 +676,8 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       if (host === "commerce") {
         await snapshot(107);
         await trigger(107);
+        await snapshot(108);
+        await trigger(108);
       }
       const health = await requests.healthCard(tenantId);
       const { rows } = await w.pool.query(
@@ -687,7 +690,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         "102",
         "103",
         "106",
-        ...(host === "commerce" ? ["107"] : []),
+        ...(host === "commerce" ? ["107", "108"] : []),
       ]);
       if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
         await snapshot(105);

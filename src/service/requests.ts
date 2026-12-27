@@ -269,7 +269,7 @@ export interface RequestService {
   handleOrderCancelled(
     tenantId: string,
     orderId: string,
-    options?: { readonly verifiedFullOrder: boolean },
+    options?: { readonly rememberIfMissing: boolean },
   ): Promise<void>;
   handleCustomerConsentUpdate(
     tenantId: string,
@@ -2117,7 +2117,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         await lockTenantRedactionGateShared(db, tenantId);
         // A verified cancellation can arrive first. Keep only the order key and timestamp.
         // The unique key serializes a concurrent create, whose upsert preserves cancelled_at.
-        if (state === "active" && options?.verifiedFullOrder) {
+        if (state === "active" && options?.rememberIfMissing) {
           await db.query(
             `insert into review_request_order (tenant_id, order_id, cancelled_at, created_at, updated_at)
              values ($1, $2, $3, $3, $3) on conflict (tenant_id, order_id) do nothing`,

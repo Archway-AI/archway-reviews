@@ -444,7 +444,17 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
     expect(await cancelled.totals()).toEqual(empty);
     expect(await control.totals()).toEqual(counted);
 
-    // A full cancellation can precede the first orders/create delivery.
+    // Full and timestamp-only cancellations can precede the first delivery.
+    const sparse = { ...order, id: 9006 };
+    await cancelled.deliver("orders/cancelled", { id: sparse.id, cancelled_at: cancelledAt });
+    await cancelled.deliver("orders/cancelled", { id: 9007, cancelled_at: "not a date" });
+    const markers = await w.pool.query(
+      "select order_id, recipient_email_enc, recipient_phone_enc from review_request_order where tenant_id=$1 and order_id in ('9006','9007')",
+      [cancelled.id],
+    );
+    expect(markers.rows).toEqual([
+      { order_id: "9006", recipient_email_enc: null, recipient_phone_enc: null },
+    ]);
     const delayed = { ...order, id: 9005 };
     await cancelled.deliver("orders/cancelled", { ...delayed, cancelled_at: cancelledAt });
     w.clock.advance(60_000);
@@ -452,6 +462,7 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
     expect(await cancelled.totals()).toEqual(empty);
     w.clock.advance(60_000);
     await cancelled.deliver("orders/create", delayed);
+    await cancelled.deliver("orders/create", sparse);
     const { rows } = await w.pool.query(
       `select tenant_id, order_id from review_attributed_order where tenant_id = any($1::uuid[])`,
       [[cancelled.id, control.id]],

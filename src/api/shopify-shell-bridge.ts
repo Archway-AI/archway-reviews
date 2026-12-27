@@ -24,6 +24,7 @@ import {
   extractOrderCreatedInput,
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
+  canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
   removeReviewAttribution,
@@ -367,7 +368,10 @@ export function createShopifyShellBridgeHandler(
             await deps.requests.recordOrderCreated(tenantId, orderInput);
           }
           if (isCancelledOrderPayload(orderBody)) {
-            if (!fullOrder) await deps.requests.handleOrderCancelled(tenantId, orderId);
+            if (!fullOrder)
+              await deps.requests.handleOrderCancelled(tenantId, orderId, {
+                rememberIfMissing: canRememberCancellation(orderBody),
+              });
             await removeReviewAttribution(deps.attribution, tenantId, orderId);
           } else {
             await deps.requests.handleOrderFulfilled(tenantId, orderId);
@@ -381,7 +385,7 @@ export function createShopifyShellBridgeHandler(
           }
           const orderId = String(orderBody.id);
           await deps.requests.handleOrderCancelled(tenantId, orderId, {
-            verifiedFullOrder: isOrderPayload(orderBody),
+            rememberIfMissing: canRememberCancellation(orderBody),
           });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return respond(200, { status: "accepted", tenantId, orderId });

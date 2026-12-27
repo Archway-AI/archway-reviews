@@ -40,6 +40,7 @@ import {
   extractOrderCreatedInput,
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
+  canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
   removeReviewAttribution,
@@ -477,7 +478,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         if (isCancelledOrderPayload(body)) {
           await deps.requests.handleOrderCancelled(tenantId, orderId, {
-            verifiedFullOrder: hostKind === "commerce" && isOrderPayload(body),
+            rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
           });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return;
@@ -492,7 +493,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleOrderCancelled(tenantId, orderId, {
-          verifiedFullOrder: hostKind === "commerce" && isOrderPayload(body),
+          rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
         });
         await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
