@@ -27,18 +27,11 @@ function isContext(text: string) {
   return appearance.test(text) || delivery.test(text) || wear.test(text);
 }
 
-const areaOfShoe = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/;
-
-function shoeNoun(clause: string) {
-  const subject = areaOfShoe.exec(clause)?.[2] ?? clause.replace(/^(?:son|es|me probé) /, "");
-  return footwear.exec(subject)?.[0].split(" ").at(-1);
-}
-
 function signalFor(clause: string, pairedArea = false): FitSignal | null {
   // A compact description can name the shoe and its last without a verb.
   const last = /^(?:(?:son|es) )?(.+?) de horma (.+)$/.exec(clause);
   if (last && footwear.exec(last[1]!)?.[0] === last[1]) clause = "son de horma " + last[2];
-  const areaOf = areaOfShoe.exec(clause);
+  const areaOf = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/.exec(clause);
   if (areaOf) {
     const object = areaOf[2]!;
     const shoe = footwear.exec(object);
@@ -122,8 +115,15 @@ export function spanishFitExcerpts(body: string) {
     const triedShoes = first.startsWith("me probé ") && footwear.exec(tried)?.[0] === tried;
     const shoe = footwear.exec(first)?.[0];
     if (clauses.length > 1) {
-      const subjects = new Set(clauses.map(shoeNoun).filter(Boolean));
-      if (subjects.size > 1) return new Map<FitSignal, string>();
+      // A shoe can be named before or after the fit claim. Never combine different products.
+      let subject: string | undefined;
+      for (const clause of clauses) {
+        for (const word of clause.split(" ")) {
+          if (!footwear.test(word)) continue;
+          if (subject && subject !== word) return new Map<FitSignal, string>();
+          subject = word;
+        }
+      }
     }
     const side = shoe && /^ (izquierd|derech)([oa]) /.exec(first.slice(shoe.length));
     const pairedArea =

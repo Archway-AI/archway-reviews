@@ -211,7 +211,8 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
       }
       // Resolve "the left one" only after an actual observation about the right shoe, or vice versa.
       if (index === 0 && signal && clauses.length > 1) {
-        shoeContext = product.test(text) || /\b(?:forefoot|toe[ -]?box)\b/.test(text);
+        shoeContext =
+          product.test(text.replace(observer, "")) || /\b(?:forefoot|toe[ -]?box)\b/.test(text);
       }
       if (!signal || found.has(signal)) continue;
       if (!checked && !isSafeAiExcerpt(quote)) break;

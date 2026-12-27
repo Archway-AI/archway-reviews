@@ -366,6 +366,8 @@ it.each([
   ["La bota izquierda es ancha en la punta pero la horma de la sandalia es estrecha.", []],
   ["El ancho del zapato es normal pero me aprietan por los lados.", ["standard", "narrow"]],
   ["El ancho del zapato es normal pero las sandalias me aprietan por los lados.", []],
+  ["Las sandalias me aprietan por los lados pero me sobra un poco de ancho en los tenis.", []],
+  ["¡Qué anchas son las botas pero las sandalias me aprietan por los lados!", []],
   ["Estas sandalias me aprietan por los lados.", ["narrow"]],
   ["Las zapatillas me aprietan por ambos lados.", ["narrow"]],
   ["Me sobra espacio a los lados del pie.", ["wide"]],

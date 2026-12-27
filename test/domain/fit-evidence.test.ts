@@ -327,6 +327,8 @@ it.each([
   ["The left clog feels narrow while I find the right boot too wide.", []],
   ["The left clog feels narrow while I find the left clog too wide.", ["narrow"]],
   ["The left clog feels narrow while I find the right clog too wide.", ["narrow", "wide"]],
+  ["I found the left clog narrow while the left clog feels wide.", ["narrow"]],
+  ["I found the left clog narrow while the right one feels wide.", ["narrow", "wide"]],
   ["My left midfoot is wide.", []],
   ["My forefoot is wide and my right forefoot is narrow.", []],
   [
