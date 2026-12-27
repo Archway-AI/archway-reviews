@@ -115,6 +115,7 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
 
 export function ReplyHistory(props: {
   readonly reviewId: string;
+  readonly deliveryCheck?: number | undefined;
   readonly replyCount: number;
   readonly reviewPublished: boolean;
   readonly notices: ReadonlyMap<string, string>;
@@ -130,6 +131,14 @@ export function ReplyHistory(props: {
   const replies = useResource(reviewRepliesKey(props.reviewId, offset), () =>
     client.listReviewReplies(props.reviewId, { limit: REPLIES_PAGE_SIZE, offset }),
   );
+  // History runs oldest first. Preserve the current page and any open reply editor.
+  const lastCheck = useRef(props.deliveryCheck);
+  const { reload } = replies;
+  useEffect(() => {
+    if (props.deliveryCheck !== undefined && props.deliveryCheck !== lastCheck.current) reload();
+    lastCheck.current = props.deliveryCheck;
+  }, [props.deliveryCheck, reload]);
+  const checkingDelivery = props.deliveryCheck !== undefined;
   const previous = () =>
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
@@ -157,6 +166,20 @@ export function ReplyHistory(props: {
       <p className="text-xs text-ds-muted tabular-nums">
         {total} {total === 1 ? "reply" : "replies"}
       </p>
+      {checkingDelivery && (
+        <>
+          <p role="status" className="text-xs text-ds-muted">
+            {replies.refreshing
+              ? "Refreshing reply history…"
+              : replies.stale || replies.status === "error"
+                ? "Reply history may be out of date. Refresh before checking delivery."
+                : "Newest replies appear last. Check email delivery separately."}
+          </p>
+          <Button size="sm" variant="secondary" disabled={replies.refreshing} onClick={reload}>
+            Refresh history
+          </Button>
+        </>
+      )}
       {Array.from(notices.keys(), (id) =>
         items?.some((item) => item.id === id) ? null : noticeFor(id),
       )}
@@ -188,12 +211,18 @@ export function ReplyHistory(props: {
                         <p className="text-xs text-ds-muted">
                           {formatTime(reply.createdAt)} ·{" "}
                           {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
-                          {reply.emailed ? " · Emailed to buyer" : ""}
+                          {reply.emailed
+                            ? checkingDelivery
+                              ? " · Email requested"
+                              : " · Emailed to buyer"
+                            : ""}
                         </p>
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
-                            {reply.shownOnSite || !props.reviewPublished ? null : (
+                            {checkingDelivery ||
+                            reply.shownOnSite ||
+                            !props.reviewPublished ? null : (
                               <ShowOnSite
                                 reviewId={props.reviewId}
                                 replyId={reply.id}
@@ -423,6 +452,7 @@ export function ReplyComposer(props: {
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
   const [aiReview, setAiReview] = useState<AiReview>("manual");
+  const [historyCheck, setHistoryCheck] = useState(0);
   const [hasPosted, setHasPosted] = useState(false);
   const [notices, setNotices] = useState<ReadonlyMap<string, string>>(() => new Map());
   const clearNotice = useCallback((replyId: string) => {
@@ -487,12 +517,24 @@ export function ReplyComposer(props: {
     setAiReview("manual");
   }
 
-  function handleSourceError(error: unknown, firstSend = false): never {
+  function handleReplyError(error: unknown, attempt?: "first" | "retry"): never {
+    // A definitive refusal cannot rule out delivery on an earlier attempt.
     if (refusedReplySource(error)) {
-      // A refusal only rules out delivery for this attempt, never for an earlier retry.
-      if (firstSend) commandId.current = null;
+      if (attempt === "first") commandId.current = null;
       setAiReview((current) => (current === "manual" ? current : "stale"));
       invalidate();
+    } else if (attempt) {
+      if (
+        attempt === "first" &&
+        error instanceof ReviewsAdminApiError &&
+        error.status === 422 &&
+        error.code === "invalid_content"
+      ) {
+        // The service validates the text and recipient before saving or sending.
+        commandId.current = null;
+      } else {
+        setHistoryCheck((previous) => previous + 1);
+      }
     }
     throw error;
   }
@@ -514,9 +556,7 @@ export function ReplyComposer(props: {
         ...(emailed ? { recipientEmail: recipientEmail.trim() } : {}),
         ...(override && !lint.clean ? { leadOverride: true } : {}),
       });
-      return aiReview === "manual"
-        ? result
-        : result.catch((error) => handleSourceError(error, firstSend));
+      return result.catch((error) => handleReplyError(error, firstSend ? "first" : "retry"));
     },
     {
       success: (reply) =>
@@ -537,7 +577,7 @@ export function ReplyComposer(props: {
       const source = { revision: props.item.revisionN, decisionId: props.item.decision.id };
       const { draftBody } = await client
         .draftAiReply(props.item.id, source)
-        .catch(handleSourceError);
+        .catch(handleReplyError);
       return {
         draftBody,
         source,
@@ -569,6 +609,7 @@ export function ReplyComposer(props: {
         <ReplyHistory
           reviewId={props.item.id}
           replyCount={props.item.replyCount}
+          deliveryCheck={checkDelivery ? historyCheck : undefined}
           reviewPublished={props.item.state === "published"}
           notices={notices}
           onShown={clearNotice}

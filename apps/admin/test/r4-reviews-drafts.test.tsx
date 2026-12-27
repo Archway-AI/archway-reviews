@@ -384,8 +384,53 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(postReply).toHaveBeenCalledOnce();
     expect(runtime.invalidate).not.toHaveBeenCalled();
     expect(check().getAttribute("aria-checked")).toBe("true");
+    expect(container.textContent).not.toContain("The last attempt may have succeeded");
     setValue(recipient, "buyer@example.test");
     expect(send.disabled).toBe(false);
+  });
+
+  it("refreshes existing reply history after losing a receipt and can recheck without posting", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => NOW });
+    const item = await publishedItem();
+    await client.postReply(item.id, {
+      commandId: crypto.randomUUID(),
+      body: "Earlier reply.",
+      shownOnSite: true,
+      emailed: false,
+    });
+    const postReply = vi.fn<ReviewsAdminClient["postReply"]>(async (id, input) => {
+      await client.postReply(id, input);
+      throw new Error("Lost response");
+    });
+    const listReviewReplies = vi.fn(client.listReviewReplies);
+    const { container } = show(<ReplyComposer item={{ ...item, replyCount: 1 }} />, {
+      client: { ...client, postReply, listReviewReplies },
+    });
+    await settle();
+    const history = container.querySelector("[data-reply-history]")!;
+    expect(history.textContent).toContain("Earlier reply.");
+    click(container.querySelector('[aria-label="Email privately to buyer"]')!);
+    setValue(
+      container.querySelector<HTMLInputElement>('input[type="email"]')!,
+      "buyer@example.test",
+    );
+    listReviewReplies.mockRejectedValueOnce(new Error("Offline"));
+    const body = textareaByLabel(container, "Your reply");
+    setValue(body, "Committed before the connection dropped.");
+    click(byText(container, "button", "Send reply"));
+    await settle();
+    expect(listReviewReplies).toHaveBeenCalledTimes(2);
+    expect(history.textContent).toContain("Reply history may be out of date");
+    click(byText(container, "button", "Refresh history"));
+    await settle();
+    expect(history.textContent).toContain(body.value);
+    expect(history.textContent).toContain("Email requested");
+    expect(history.textContent).not.toContain("Emailed to buyer");
+    expect(history.textContent).not.toContain("Show on site");
+    expect(history.textContent).not.toContain("Reply history may be out of date");
+    expect(body.value).toBe("Committed before the connection dropped.");
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    expect(postReply).toHaveBeenCalledOnce();
   });
 
   it("retains the command UUID and pinned source when an AI reply's receipt is lost", async () => {
@@ -549,6 +594,16 @@ it("checks sample decision IDs and revisions at both boundaries before saving a 
   }
   expect((await client.listReviewReplies(item.id)).items).toHaveLength(0);
   await client.postReply(item.id, { ...input, commandId, expectedSource: source });
+  await expect(
+    client.postReply(item.id, {
+      ...input,
+      commandId,
+      expectedSource: { ...source, decisionId: "changed" },
+    }),
+  ).rejects.toMatchObject({ status: 409, code: "stale_revision" });
+  await expect(
+    client.postReply(item.id, { ...input, commandId, expectedSource: source }),
+  ).rejects.toMatchObject({ status: 409, code: "command_conflict" });
   expect((await client.listReviewReplies(item.id)).items).toHaveLength(1);
 });
 

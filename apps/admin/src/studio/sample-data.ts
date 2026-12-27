@@ -2296,6 +2296,7 @@ function postReply(
   ctx: Ctx,
   reviewId: string,
   input: Parameters<ReviewsAdminClient["postReply"]>[1],
+  replyCommands: Set<string>,
 ): ReplyResult {
   const review =
     input.expectedSource === undefined
@@ -2307,6 +2308,9 @@ function postReply(
   if (input.emailed && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(input.recipientEmail ?? "")) {
     fail(422, "invalid_content", { reason: "recipient_required" });
   }
+  const key = input.commandId?.toLowerCase();
+  if (key && replyCommands.has(key))
+    fail(409, "command_conflict", { reason: "reply_already_attempted" });
   const reply: StoredReply = {
     id: nextId(ctx.state, "reply"),
     body,
@@ -2315,6 +2319,7 @@ function postReply(
     createdAt: ctx.now(),
   };
   review.replies.push(reply);
+  if (key) replyCommands.add(key);
   return {
     id: reply.id,
     reviewId,
@@ -7209,12 +7214,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         (typeof input.commandId !== "string" || !isUuid(input.commandId))
       )
         fail(400, "invalid_command", { field: "commandId" });
-      const key = input.commandId?.toLowerCase();
-      if (key && replyCommands.has(key))
-        fail(409, "command_conflict", { reason: "reply_already_attempted" });
-      const reply = postReply(ctx, reviewId, input);
-      if (key) replyCommands.add(key);
-      return reply;
+      return postReply(ctx, reviewId, input, replyCommands);
     },
     async editReply(reviewId, replyId, input) {
       return editReply(ctx, reviewId, replyId, input);
