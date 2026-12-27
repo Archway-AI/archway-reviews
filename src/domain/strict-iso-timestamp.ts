@@ -1,21 +1,31 @@
 const ISO_TIMESTAMP =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
+// The two grammars use the same capture order for calendar and offset checks.
+const CSV_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3})\d*)?)?(?: ?(Z|UTC|([+-])(\d{2})(?::?(\d{2}))?))?)?$/i;
+
+/** Bare dates and times follow canonical migration and use UTC. */
+export function parseCsvTimestamp(raw: string | undefined): Date | null {
+  return raw ? fromParts(CSV_TIMESTAMP.exec(raw)) : null;
+}
+
 /** Parses `YYYY-MM-DDTHH:mm:ss(.sss)?(Z|±HH:MM)`, rejecting any date that would roll over. */
 export function parseStrictIsoTimestamp(raw: string): Date | null {
-  const m = ISO_TIMESTAMP.exec(raw);
+  return fromParts(ISO_TIMESTAMP.exec(raw));
+}
+
+function fromParts(m: RegExpExecArray | null): Date | null {
   if (m === null) return null;
-  const [year, month, day, hour, minute, second, ms, offsetHour, offsetMinute] = [
-    m[1],
-    m[2],
-    m[3],
-    m[4],
-    m[5],
-    m[6],
-    m[7] ?? "0",
-    m[10] ?? "0",
-    m[11] ?? "0",
-  ].map(Number) as [number, number, number, number, number, number, number, number, number];
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4] ?? 0);
+  const minute = Number(m[5] ?? 0);
+  const second = Number(m[6] ?? 0);
+  const ms = Number(m[7]?.padEnd(3, "0") ?? 0);
+  const offsetHour = Number(m[10] ?? 0);
+  const offsetMinute = Number(m[11] ?? 0);
   if (hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return null;
   const local = new Date(0);
   local.setUTCFullYear(year, month - 1, day);
@@ -28,5 +38,6 @@ export function parseStrictIsoTimestamp(raw: string): Date | null {
     return null;
   }
   const offsetMs = (offsetHour * 60 + offsetMinute) * 60_000 * (m[9] === "-" ? -1 : 1);
-  return new Date(local.getTime() - offsetMs);
+  if (offsetMs !== 0) local.setTime(local.getTime() - offsetMs);
+  return local;
 }

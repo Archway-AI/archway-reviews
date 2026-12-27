@@ -1,6 +1,7 @@
 // Browser-safe mappings shared by Studio file checks and the import service.
 import { isSafeKey } from "./safe-key.ts";
 import { cleanProductName } from "./product-name.ts";
+import { parseCsvTimestamp } from "./strict-iso-timestamp.ts";
 
 export const IMPORT_SOURCES = [
   "import_judgeme",
@@ -63,7 +64,7 @@ export function csvColumn(header: string): string {
   return header.trim().toLowerCase().replaceAll(" ", "_");
 }
 
-function parseDateSafe(raw: string | undefined): Date {
+function parseLegacyDate(raw: string | undefined): Date {
   if (!raw) return new Date(0);
   const parsed = new Date(raw.replace(" UTC", "Z"));
   return Number.isNaN(parsed.getTime()) ? new Date(0) : parsed;
@@ -159,12 +160,12 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
     title: r.title || null,
     body,
     rating,
-    submittedAt: parseDateSafe(r.review_date || r.date),
+    submittedAt: parseCsvTimestamp(r.review_date || r.date) ?? new Date(0),
     authorName: r.reviewer_name || r.name || null,
     authorEmail: r.reviewer_email || r.email || null,
     sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
-    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
+    replyDate: parseCsvTimestamp(r.reply_date),
     replyIsPublic: replyPermission("judgeme", r) === "public",
     imageUrls: parseUrls(r.picture_urls || r.images),
     vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
@@ -190,13 +191,12 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
     title: r.title || null,
     body,
     rating,
-    submittedAt: parseDateSafe(r.datecreated || r.date_created),
+    submittedAt: parseCsvTimestamp(r.datecreated || r.date_created) ?? new Date(0),
     authorName: r.name || null,
     authorEmail: r.email || null,
     sourceStatus: normalizeStatus(columnValue(r, "status")),
     replyBody: r.reply || null,
-    replyDate:
-      r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
+    replyDate: parseCsvTimestamp(r.replydatecreated || r.replydate),
     replyIsPublic: replyPermission("okendo", r) === "public",
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
@@ -221,12 +221,12 @@ export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
     title: r.title || null,
     body,
     rating,
-    submittedAt: parseDateSafe(r.created_at || r.date),
+    submittedAt: parseLegacyDate(r.created_at || r.date),
     authorName: r.consumer_name || r.name || null,
     authorEmail: r.consumer_email || r.email || null,
     sourceStatus: normalizeStatus(columnValue(r, "status")),
     replyBody: r.reply || r.company_reply || null,
-    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
+    replyDate: r.reply_date ? parseLegacyDate(r.reply_date) : null,
     replyIsPublic: true,
     imageUrls: parseUrls(r.image_urls),
     vendorVerifiedClaim: (r.is_verified ?? "").toLowerCase() === "true",
@@ -398,6 +398,7 @@ export function toNormalizedRow(
 ): NormalizedImportRow | null {
   const rating = clampRating(f.rating);
   if ((!f.body && source !== "import_yotpo") || rating === 0) return null;
+  const parseDate = source === "import_yotpo" ? parseCsvTimestamp : parseLegacyDate;
   const isStore = isStoreReview || (!f.productId && !f.productHandle && !f.sku);
   return {
     source,
@@ -409,12 +410,12 @@ export function toNormalizedRow(
     title: f.title || null,
     body: f.body,
     rating,
-    submittedAt: parseDateSafe(f.submittedAt),
+    submittedAt: parseDate(f.submittedAt) ?? new Date(0),
     authorName: f.authorName || null,
     authorEmail: f.authorEmail || null,
     sourceStatus: normalizeStatus(f.status),
     replyBody: f.replyBody || null,
-    replyDate: f.replyDate ? parseDateSafe(f.replyDate) : null,
+    replyDate: f.replyDate ? parseDate(f.replyDate) : null,
     replyIsPublic: true,
     imageUrls: f.mediaUrls,
     vendorVerifiedClaim: isTruthy(f.verified),

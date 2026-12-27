@@ -128,7 +128,7 @@ describe.each(formats)("$source review history", ({ source, header, product, cla
         ["unknown", "902", new Date("2026-04-05T14:00:00.000Z"), null, "Fits my kitchen"],
       ]);
       const page = await reads.productPage(id, "101", {});
-      expect(page.reviews.map((r) => r.body).sort()).toEqual([
+      expect(page.reviews.map((r) => r.body).toSorted()).toEqual([
         "Average",
         "Fast",
         "Fits my kitchen",

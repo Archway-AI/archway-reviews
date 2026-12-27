@@ -24,6 +24,41 @@ The first command runs the small cases. The second adds six large imports across
 aggregate timings and buffer counts. Keep customer exports, connection details and
 review text out of test logs.
 
+## Check dates and buyer badges before cutover
+
+For Yotpo, Judge.me and Okendo CSV files, verify the export timezone with the source
+owner. Use `YYYY-MM-DD` for dates and an explicit offset for times. The importer
+accepts ISO and SQL forms such as `2026-03-01T00:30:00.123+01:00` and
+`2026-02-28 23:30:00 UTC`. A date alone starts at midnight UTC. A timestamp
+without an offset uses UTC. Convert local wall times before import. CSV precision
+stops at milliseconds.
+
+Resolve every missing, ambiguous or invalid date in the source file before cutover.
+For example, `02/03/2026` needs a date convention, and `2026-02-29` never occurred.
+Studio flags unusable review dates. If imported anyway, a new text review uses the
+import time and remains subject to its ordinary publication rules. The local purchase
+check cannot grant a badge from that fallback time. A star-only row needs a valid
+date to import. A reply without a usable timestamp uses the import time as well.
+Reconcile older imports and badges separately. This change leaves existing records
+alone.
+
+Run the [date cases](../test/domain/vendor-dates.test.ts) and
+[PostgreSQL round trips](../test/service/vendor-csv-fidelity.test.ts) in a non-UTC
+timezone to catch accidental dependence on the importer's clock settings.
+
+```sh
+unset TEST_DATABASE_URL
+TZ=America/Chicago pnpm test test/domain/vendor-dates.test.ts test/service/vendor-csv-fidelity.test.ts
+```
+
+Each host and source pair streams a six-row file one byte at a time. Check the
+original IDs, variant, embedded CRLF, timestamps across midnight, and the order
+fulfilled one second after an earlier review. Only the later purchase claim with
+a valid timestamp earns a badge. A repeat upload fails, a private reply stays off
+the storefront and hidden and gifted reviews stay held through the deadline sweep.
+The fixture covers the local order ledger. It leaves host-supplied verification,
+live catalogs and original disclosure wording open.
+
 ## What to reconcile
 
 Run [the same cutover](../test/service/migration-cutover.test.ts) for Yotpo, Judge.me
