@@ -150,6 +150,22 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
     const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
     const shopify = host === "Shopify Plus";
+    for (const task of [
+      "Match multiline records",
+      "Preserve source dates",
+      "Map variants",
+      "Recheck purchase evidence",
+    ])
+      expect(files(task)).toContain("test/service/vendor-csv-fidelity.test.ts");
+    expect(files("Escalate a decision")).toContain("test/service/review-follow-up.test.ts");
+    expect(files("Review claims against evidence")).toContain(
+      "apps/admin/test/r4-reviews-drafts.test.tsx",
+    );
+    expect(files("Approve a draft manually")).toContain(
+      "apps/admin/test/r5-decision-sessions.test.tsx",
+    );
+    expect(files("Respect an unsubscribe")).toContain("test/service/w0a-reminders.test.ts");
+    expect(files("Set product order")).toContain("test/service/r4-c-request-fencing.test.ts");
     expect(files("Find unanswered reviews")).toContain("scripts/check-studio-inbox.mjs");
     expect(files("Search and sort")).toContain(
       "packages/reviews-widgets/scripts/verify-filters.mjs",

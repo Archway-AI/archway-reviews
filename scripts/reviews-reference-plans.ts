@@ -234,11 +234,10 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M01",
-    vendor: "Judge.me",
     tasks: ["Match multiline records", "Preserve source dates"],
     scope:
-      "Quoted multiline bodies and original instants through Studio split files, including held records with a separate moderation clock.",
-    files: ["test/service/judgeme-split-rehearsal.test.ts"],
+      "Quoted CRLF and embedded quotes, explicit offsets, bare UTC and invalid calendar dates in synthetic CSV on both hosts. Invalid text dates fall back to import time.",
+    files: ["test/service/vendor-csv-fidelity.test.ts", "test/domain/vendor-dates.test.ts"],
   },
   {
     id: "M01",
@@ -270,6 +269,20 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Respect erasures"],
     scope: "Local vendor overlap, erasure and profile rollback with synthetic stores.",
     files: ["test/service/migration-cutover.test.ts"],
+  },
+  {
+    id: "M03",
+    tasks: ["Map variants"],
+    scope:
+      "Persists an explicit variant on three synthetic CSV formats. No live catalog resolution.",
+    files: ["test/service/vendor-csv-fidelity.test.ts"],
+  },
+  {
+    id: "M06",
+    tasks: ["Recheck purchase evidence"],
+    scope:
+      "Checks local order timing for a claimed purchase. Invalid source dates cannot qualify it. No retroactive badge change.",
+    files: ["test/service/vendor-csv-fidelity.test.ts"],
   },
   {
     id: "M04",
@@ -417,6 +430,58 @@ export const localChecks: LocalCheck[] = [
     ],
   },
   {
+    id: "R03",
+    tasks: ["Review pending media"],
+    scope:
+      "Moderation and recovery of a later attachment, including the separate media-only queue.",
+    files: [
+      "test/api/media-upload-hardening.test.ts",
+      "test/api/ugc-media-publish-workflow.test.ts",
+      "apps/admin/test/w0r2-queue-media-only.test.tsx",
+    ],
+  },
+  {
+    id: "R03",
+    tasks: ["Handle flagged text"],
+    scope:
+      "Screening spans, human resolution and refusal of ungrounded rejection. No multilingual accuracy measurement.",
+    files: ["test/service/screening.test.ts", "apps/admin/test/reviews-view.test.tsx"],
+  },
+  {
+    id: "R03",
+    tasks: ["Escalate a decision"],
+    scope:
+      "Private, versioned escalation on a pending review and follow-up after decision. No change to publication, deadline or external ticket.",
+    files: [
+      "test/service/review-follow-up.test.ts",
+      "apps/admin/test/follow-up.test.tsx",
+      "apps/admin/test/admin-client-routes.test.ts",
+    ],
+  },
+  {
+    id: "R03",
+    tasks: ["Inspect deadlines"],
+    scope:
+      "Alert scheduling, edits, photo deadlines and static display. No installed countdown verification.",
+    files: [
+      "test/service/moderation-alerts.test.ts",
+      "apps/admin/test/admin-ui.test.tsx",
+      "test/api/admin-moderation-alerts.test.ts",
+    ],
+  },
+  {
+    id: "R03",
+    tasks: ["Reconcile queue badges"],
+    scope:
+      "Partial pages, stale totals, pending media and sample publication. Cross-surface concurrency remains open.",
+    files: [
+      "apps/admin/test/r6-queue-sessions.test.tsx",
+      "apps/admin/test/reviews-ia-overhaul.test.tsx",
+      "apps/admin/test/studio-server.test.ts",
+      "test/service/moderation-alerts.test.ts",
+    ],
+  },
+  {
     id: "R04",
     tasks: ["Check the audit trail"],
     scope:
@@ -483,6 +548,35 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/review-follow-up.test.ts", "apps/admin/test/follow-up.test.tsx"],
   },
   {
+    id: "R07",
+    tasks: ["Review claims against evidence", "Approve a draft manually"],
+    scope:
+      "Studio requires human confirmation for a generated reply. Edits and stale reads invalidate confirmation. Service rechecks the decided source. No automatic verification of fulfillment claims.",
+    files: [
+      "apps/admin/test/r4-reviews-drafts.test.tsx",
+      "apps/admin/test/r5-decision-sessions.test.tsx",
+      "test/service/qa-and-ai.test.ts",
+    ],
+  },
+  {
+    id: "R08",
+    tasks: ["Moderate an answer"],
+    scope:
+      "Answer visibility, hide and republish, edit rights and idempotent actions. No subscriber delivery.",
+    files: [
+      "test/api/w0d-qa-answers.test.ts",
+      "test/service/w0d-qa-answers.test.ts",
+      "apps/admin/test/w0d-qa-answers.test.tsx",
+    ],
+  },
+  {
+    id: "C01",
+    tasks: ["Respect an unsubscribe"],
+    scope:
+      "Imported email and SMS opt-outs, one-click email retries and reminder suppression with simulated delivery on both hosts.",
+    files: ["test/api/opt-out-import.test.ts", "test/service/w0a-reminders.test.ts"],
+  },
+  {
     id: "C01",
     tasks: ["Cancel an order"],
     scope:
@@ -502,6 +596,24 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Skip excluded items"],
     scope: "Excluded products on a synthetic multi-item order and hosted form.",
     files: ["test/service/request-parity.test.ts"],
+  },
+  {
+    id: "C02",
+    tasks: ["Preview by order"],
+    scope:
+      "Synthetic order preview with event timing, product limits, consent and paused schedules.",
+    files: ["test/domain/request-preview.test.ts"],
+  },
+  {
+    id: "C02",
+    tasks: ["Set product order"],
+    scope:
+      "Preserves eligible order lines in a capped email. Rechecks changes during claim. Merchant-defined ordering and live delivery remain open.",
+    files: [
+      "test/service/request-parity.test.ts",
+      "test/domain/request-preview.test.ts",
+      "test/service/r4-c-request-fencing.test.ts",
+    ],
   },
   {
     id: "C02",

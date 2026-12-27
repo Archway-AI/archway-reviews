@@ -35,6 +35,14 @@ Use the existing migration runner in numeric order. Check the target history bef
 3. A lead can export the filtered list using **Export review index** or `GET /v1/admin/reviews?export=rows` with decided filters and no pagination. The JSON contains only `id`, `productId`, `rating`, `revisionN`, `state`, `subjectKind` and `submittedAt`. A result over 5,000 rows or 1.5 MiB fails without truncation. A changed total requires a refresh. Equal counts alone cannot prove unchanged membership between requests. Oversized streams fail even when upstream cancellation stalls.
 4. Saved views exclude search text. Check personal and shared filters, notes, tags, self-assignment, escalation and exclusions before a cross-page update. Those updates do not publish reviews. Keep pending moderation rating-blind. Delegation to another operator, linked support tickets and production sign-in across stores still need work or proof.
 
+### Escalate a pending review
+
+In **Needs review**, choose **Escalate** to flag a pending review for your team. **Clear escalation** removes the flag. Neither action contacts a customer, opens a support case, changes visibility, nor pauses the publication deadline. A held import stays on hold. The escalation follows the review into the decided list, where the team can filter for it and inspect its history. Published edits and media-only items still use the decided review's team controls.
+
+Only a moderator or lead can send `POST /v1/admin/moderation/items/:reviewId/escalation` with `revision`, `version` and `escalated`. Copy the revision from the pending text and the version from the escalation on that queue item. After a conflict or an uncertain response, reload before deciding whether to retry. A completed decision removes the pending action. The queue exposes the flag and its version without ratings, internal notes, owner or history.
+
+To reproduce the query measurement, set `REVIEWS_QUEUE_BENCH=1` and run `pnpm test --maxWorkers=1 --silent=false test/service/review-follow-up.test.ts` with the disposable PostgreSQL harness. A synthetic 200-item queue has 100 escalations. The test alternates plain and team reads, warms both twice and samples 101 pairs at each of three page sizes. Times include the transaction and response budget check. CPU and RSS describe the test process.
+
 ## Local evidence by workstream
 
 | Area         | Exercised locally                                                                                                                                                                                                  | Still required                                                                                                                                                              |
