@@ -122,10 +122,13 @@ async function verifyQueue(driver, origin, { width, colorScheme, count, shell, a
     else {
       await byKey(page.locator("button.aui-frame__person"));
       await byKey(page.getByRole("menuitem", { name: "Use dark mode" }));
+      // The account menu restores focus asynchronously after a keyboard choice.
+      await page.locator("button.aui-frame__person:focus").waitFor();
     }
   }
   assert.equal((await root.getAttribute("data-ds-mode")) ?? "light", colorScheme);
-  await byKey(all, "Space");
+  await all.press("Space");
+  assert(await all.isChecked(), "Space selects the current page before opening moderation");
   await byKey(button("Publish selected (" + count + ")"));
   const check = page.getByRole("button", { name: /^Check review for Buyer 1 ·/ });
   const retry = button("Retry publishing this review");
