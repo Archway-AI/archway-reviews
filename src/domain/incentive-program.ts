@@ -172,7 +172,7 @@ export function couponEmail(input: CouponEmailInput): CouponEmail {
     `Expires: ${expires}`,
   ];
   const thanks = `Thank you for reviewing your order from ${input.storeName}.`;
-  const same = "Every reviewer gets the same thank-you, whatever their rating.";
+  const same = "Every reviewer gets the same thank-you, whatever their rating, one per order.";
   return {
     subject: `Your thank-you coupon from ${input.storeName}`,
     text: [thanks, "", `Your coupon code: ${input.couponCode}`, ...facts, "", same].join("\n"),
