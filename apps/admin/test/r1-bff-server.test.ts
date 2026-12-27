@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_CONFIG_RESPONSE_BYTES } from "../../../src/domain/json-structure.ts";
 import { MAX_VIDEO_BYTES } from "../../../src/domain/media-upload.ts";
+import { createKlaviyoEventMailProvider } from "../../../src/service/mail-providers.ts";
 import {
   buildStudioSession,
   createReviewsStudioHandler,
@@ -143,5 +144,80 @@ describe("Shopify frame store resolution", () => {
     expect(s.storeName).toBe("c.myshopify.com");
     expect(s.storeDomain).toBe("c.myshopify.com");
     expect(s.stores.map((x) => x.name)).toEqual(["c.myshopify.com"]);
+  });
+});
+
+describe("how long the Studio waits for an answer", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  /** An API that answers after `ms`, unless the Studio gives up first. */
+  const answersAfter = (ms: number) =>
+    vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+          setTimeout(() => resolve(Response.json({ ok: true }, { status: 201 })), ms);
+        }),
+    );
+
+  async function statusOf(path: string, method: string, ms: number) {
+    const response = call(answersAfter(ms), `/api/v1/admin/${path}`, {
+      method,
+      headers: { authorization: "Bearer mine" },
+      ...(method === "GET" ? {} : { body: "{}" }),
+    });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    return (await response).status;
+  }
+
+  /** The slowest mail service there is: Klaviyo, when no try is ever answered. */
+  async function slowestMail() {
+    const klaviyo = createKlaviyoEventMailProvider({
+      apiKey: "key",
+      resolveHostIps: async () => ["93.184.216.34"],
+      transport: ({ timeoutMs }) =>
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error("lost")), timeoutMs)),
+    });
+    const started = Date.now();
+    const took = klaviyo
+      .sendRaw({
+        workspaceId: "w",
+        tenantKey: "t",
+        idempotencyKey: "k",
+        fromName: "Store",
+        fromEmail: "store@example.com",
+        toEmail: "sam@example.com",
+        subject: "A reply",
+        html: "",
+        text: "",
+        headers: { "x-archway-event": "reply_posted" },
+      })
+      .then(
+        () => 0,
+        () => Date.now() - started,
+      );
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    return took;
+  }
+
+  it("outlasts the slowest mail service for a reply, and keeps 15 seconds elsewhere", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), ms);
+      return controller.signal;
+    });
+    const mail = await slowestMail();
+    expect(mail).toBeGreaterThan(45_000);
+
+    const databaseTime = 30_000;
+    expect(await statusOf("reviews/r1/replies", "POST", mail + databaseTime)).toBe(201);
+    expect(await statusOf("reviews/r1/replies", "POST", 5 * 60_000)).toBe(502);
+    expect(await statusOf("reviews/r1/replies", "GET", 16_000)).toBe(502);
+    expect(await statusOf("reviews/r1/affiliation", "POST", 16_000)).toBe(502);
+    expect(await statusOf("reviews/r1/affiliation", "POST", 14_000)).toBe(201);
   });
 });
