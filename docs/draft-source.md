@@ -28,6 +28,10 @@ Studio can select the first matching term for each of three topics in an English
 
 The shared reply checks also flag some Spanish threats, accusations and offers tied to changing a review. They use the same approval rules as English checks. For a new CSV row, a flagged reply can reject the **whole row** as `invalid_content`. Preserve the source and investigate these rows before cutover. Reconcile ratings and source references even if the importer reports successful repeats. Two distinct source IDs may point at one review when the author, day, product and body coincide.
 
+## Repair saved templates after an upgrade
+
+A moderator can still insert templates that pass the current checks. A lead can see previously saved templates flagged by newer wording checks and revise them together. Check the private or public destination before saving. Refreshing discards unsaved corrections. If someone else updates the library, reload the current version before trying again. A corrected entry becomes usable after the server accepts the whole set. Repairing a template never sends it.
+
 ## Reproduce with PostgreSQL 18
 
 Run the [service tests](../test/service/qa-and-ai.test.ts) with the repository's disposable database harness and a local provider.

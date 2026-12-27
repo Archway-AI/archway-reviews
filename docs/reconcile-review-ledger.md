@@ -78,6 +78,14 @@ inactive host installations, scope mismatches and malformed completed
 counts raise a generic error without returning a partial report. A tenant
 without a host installation record is checked against the tenant row alone.
 
+## Investigate warnings before relying on totals
+
+A merged row can carry a `shared_source_review` warning when different IDs from the same source point to one review. Check the source records together. A buyer identity or display name, day, product and matching text can link two submissions even when their ratings differ. The warning does not look at the ratings. It neither splits a record nor authorizes publication. The count is a subset of merged rows. The report caps details, so use the full ledger before cutover.
+
+On a multipart retry, Studio reports only the parts with new results. Check **Activity** for counts and warnings from earlier parts. A repeated upload does not reconstruct the old result or recalculate earlier warnings. Retain the files and reconcile the current snapshot even if every part has finished.
+
+For an email-only correction, compare the exact stored reply and its source, product and variant. The importer recognizes older Okendo product IDs such as `shopify-17` for `17`. When newer checks reject the text, an explicit restriction can still withdraw the matching untouched imported reply. The rejected row remains unmapped. Check edited and previously emailed replies separately. Retrying a rejected row cannot undo an earlier email.
+
 ## Read the result
 
 - **Source** counts changes, transitions and unpaired identities. Each final
