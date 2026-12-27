@@ -297,7 +297,11 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       if (!fresh) {
         const prior = await readSmsSend(db, tenantId, key);
         return prior?.state === "sent"
-          ? { action: "sent" as const, providerMessageId: prior.providerMessageId }
+          ? {
+              action: "sent" as const,
+              providerMessageId: prior.providerMessageId,
+              reminderPlanned: false,
+            }
           : { action: "exit" as const, reason: "interrupted" as const };
       }
       return checked;

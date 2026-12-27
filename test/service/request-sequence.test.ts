@@ -302,6 +302,29 @@ it.each(hosts)("does not revive reminders disabled during %s email delivery", as
 });
 
 it.each(hosts)(
+  "does not infer %s reminder permission from a sent idempotency row",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: "already-sent.example.org" });
+    await configure(id, policy("Current", true));
+    await schedule(id, "order", null);
+    await w.pool.query(
+      `insert into sms_send_idempotency(tenant_id,idempotency_key,phone_hmac,state,provider,provider_message_id)
+   values ($1,'sms:order:first',$2,'sent','capture','receipt')`,
+      [id, "b".repeat(64)],
+    );
+    w.clock.advance(DAY);
+    await requests.processDueJobs("recover");
+    const prior = await w.pool.query(
+      "select output_json from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_sms_request'",
+      [id],
+    );
+    expect(prior.rows).toEqual([{ output_json: { action: "sent", providerMessageId: "receipt" } }]);
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("remind");
+    expect(sms.sent).toEqual([]);
+  },
+);
+it.each(hosts)(
   "skips an unproven %s SMS continuation when replaying a legacy dispatch receipt",
   async (host) => {
     const { id } = await w.core.createTenant({ host, shopKey: "replayed.example.org" });
