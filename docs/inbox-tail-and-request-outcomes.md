@@ -131,3 +131,22 @@ REVIEWS_COHORT_PROFILE=1 pnpm test --maxWorkers=1 --silent=false \
 ```
 
 The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. Product, variant, channel and locale drilldowns and full provider reconciliation remain open.
+
+## Empty pages after a deep offset
+
+The decided inbox already reads an exact count in a repeatable-read tenant transaction. For an unfiltered offset of at least 1,000 at or beyond that count, the reader now returns the empty page directly. It preserves the limit, offset and total. The threshold bounds this optimization to the deep path exercised by the regression. It is not an estimated break-even point. Filtered, partial and populated pages still use the existing selection and hydration logic.
+
+On December 27, 2026 the shared Mini compared signed `a2853946` against `4b625151` on PostgreSQL 18.7 with 4 MB work memory and Node 24.24.0. The 10,000-row synthetic fixture had 8,500 eligible rows. At offsets 8,500 and 10,000 the candidate won all twelve paired batches of ten reads. Total time fell from 3,203.3 to 889.2 ms. PostgreSQL leader CPU fell from 3,050 to 850 ms. The separate execution plans showed one statement and 1,003 shared buffer accesses per empty page, down from two statements and 46,992 accesses. Neither empty case used temporary storage.
+
+Populated controls at offsets 0, 4,000 and 8,490 took 1.21% less elapsed time overall and 9.54% more Node CPU. The unchanged filtered empty control took 4.36% longer. These warm measurements exclude transaction setup and commit. The CPU sample resolution is 10 ms per batch. The results do not establish request p99, production throughput or performance at other offsets.
+
+Run from a clean candidate with an installed, clean checkout of the baseline on the same machine. Use the repository's disposable PostgreSQL 18 test setup. Each side has six batches per case with alternating order. Retain the 72 timing records and 28 separate statement plans along with the two revisions.
+
+```sh
+REVIEWS_INBOX_PROFILE_BASELINE=/absolute/path/to/4b625151 \
+REVIEWS_INBOX_PROFILE_EMPTY=1 \
+pnpm test --maxWorkers=1 --silent=false --no-color \
+  test/store/inbox-backend-profile.test.ts \
+  test/store/decided-reviews-perf.test.ts \
+  test/store/decided-publication.test.ts
+```
