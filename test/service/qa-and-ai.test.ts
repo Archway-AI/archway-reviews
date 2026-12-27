@@ -535,8 +535,10 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
             limitAiGeneration: limiter,
           })
         : qa;
+      const { revision, decision } = await w.core.decidedReview(id, reviewId);
+      const expectedSource = { revision: revision.n, decisionId: decision.id };
       const generate = () =>
-        service.draftReplyForReview(id, reviewId, async () => "Thank you.", lead);
+        service.draftReplyForReview(id, reviewId, async () => "Thank you.", lead, expectedSource);
       await generate();
       const samples = [];
       const cpu = process.cpuUsage();

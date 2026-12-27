@@ -4,6 +4,7 @@ import { allowsCapability, requireCapability, type GetEntitlements } from "../do
 import { isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { parseReplySource } from "../domain/reply-source.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import {
@@ -460,13 +461,19 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             }),
           );
         }
-        case "POST ai/reviews/draft-reply":
+        case "POST ai/reviews/draft-reply": {
           if (!draftProvider) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const input = request.body ? await readJsonBody(request) : {};
+          if (!input || Object.keys(input).some((key) => key !== "expectedSource"))
+            throw new ReviewError("invalid_command");
+          const expectedSource =
+            "expectedSource" in input ? parseReplySource(input.expectedSource) : undefined;
           return jsonResponse(
             200,
-            await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor),
+            await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor, expectedSource),
           );
+        }
         case "POST ai/reviews/translate": {
           if (!deps.translations) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");

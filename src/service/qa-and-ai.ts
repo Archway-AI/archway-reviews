@@ -32,6 +32,7 @@ import {
   type SummaryModelOutput,
   type SummaryReview,
 } from "../domain/qa-and-ai.ts";
+import { assertReplySource, type ReplySource } from "../domain/reply-source.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
@@ -781,7 +782,13 @@ export function createQaAndAiService({
       }
       return { refreshed, modelCalls, failed, rateLimited };
     },
-    async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
+    async draftReplyForReview(
+      tenant: string,
+      id: string,
+      provider: DraftProvider,
+      actor: Actor,
+      expectedSource?: ReplySource,
+    ) {
       person(actor);
       checkId(id);
       const readSource = () =>
@@ -794,15 +801,12 @@ export function createQaAndAiService({
           return { generation, source };
         });
       const { generation, source: review } = await readSource();
+      if (expectedSource !== undefined) assertReplySource(expectedSource, review);
       const checkSource = async () => {
         const current = await readSource();
         if (current.generation !== generation)
           throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
-        if (
-          current.source.revision !== review.revision ||
-          current.source.decisionId !== review.decisionId
-        )
-          throw new ReviewError("stale_revision");
+        assertReplySource(review, current.source);
       };
       // Shared budget admission and generation can each outlive the source or the installation.
       if (limitAiGeneration) {
