@@ -478,13 +478,17 @@ export function createApi(config: ApiConfig): ReviewsApi {
   const pk = encodeURIComponent(config.publicKey);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  async function request(path: string, init?: { method: string; body: unknown }) {
+  async function request(
+    path: string,
+    init?: { method: string; body: unknown; signal?: AbortSignal | undefined },
+  ) {
     const res = await doFetch(`${origin}${path}`, {
       method: init?.method ?? "GET",
       headers: init
         ? { accept: "application/json", "content-type": "application/json" }
         : { accept: "application/json" },
       ...(init ? { body: JSON.stringify(init.body) } : {}),
+      ...(init?.signal ? { signal: init.signal } : {}),
     });
     const text = await res.text();
     let body: unknown = null;
@@ -578,12 +582,15 @@ export function createApi(config: ApiConfig): ReviewsApi {
         uploadToken: str(rec.uploadToken),
       };
     },
-    async askQuestion(productId, { body, authorDisplayName, email, website }) {
+    async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
       await request(`${product(productId)}/questions`, {
         method: "POST",
+        // Retrying a timed-out post reuses the same receipt.
+        signal: globalThis.AbortSignal?.timeout?.(30_000),
         // A blank name or email is left out, never sent as an empty string.
         body: {
           body,
+          ...(submissionId !== undefined ? { submissionId } : {}),
           ...(authorDisplayName ? { authorDisplayName } : {}),
           ...(email ? { email } : {}),
           website,

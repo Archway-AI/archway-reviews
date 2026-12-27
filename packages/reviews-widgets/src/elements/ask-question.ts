@@ -24,6 +24,8 @@ export interface AskQuestionContext {
 /** Fills the slot with the form and focuses the question. */
 export function openAskQuestion(ctx: AskQuestionContext): void {
   const { slot, toggle, closeForm } = ctx;
+  // Keep the key in the form, never in browser storage or the public submission event.
+  const submissionId = globalThis.crypto?.randomUUID?.();
   const question = h("textarea", { class: "ar-in", maxlength: "1000" });
   const name = h("input", { type: "text", class: "ar-in", autocomplete: "name" });
   const email = h("input", { type: "email", class: "ar-in", autocomplete: "email" });
@@ -98,18 +100,21 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     alert.replaceChildren();
     try {
       await ctx.api.askQuestion(ctx.productId, {
+        ...(submissionId ? { submissionId } : {}),
         body: asked,
         authorDisplayName: name.value.trim(),
         email: email.value.trim(),
         website: trap.input.value,
       });
-    } catch {
+    } catch (error) {
       setPending(false);
       alert.replaceChildren(
         h(
           "p",
           { class: "ar-err", role: "alert" },
-          "We could not send your question. Please try again.",
+          error instanceof Error && "status" in error && error.status === 409
+            ? "This submission conflicts with a previous question. Check before starting another."
+            : "We could not confirm your question. Try again in this form.",
         ),
       );
       return;

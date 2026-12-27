@@ -804,6 +804,7 @@ describe("tabs and Q&A", () => {
     expect(mock.calls.filter((c) => c.path.endsWith("/questions"))).toHaveLength(1);
     expect(mock.submittedQuestions[0]).toEqual({
       productId: "p1",
+      submissionId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       body: "Is it machine washable?",
       website: "",
     });

@@ -75,13 +75,14 @@ try {
               return route.fulfill({ status: 422, json: { error: "invalid_content" } });
             }
             if (attempts.length === 2) {
-              await approve.promise;
+              // Commit the question, then lose the HTTP response.
               const res = await api.fetch(url.href, { method: "POST", body: req.postData() });
-              return route.fulfill({
-                status: res.status,
-                contentType: "application/json",
-                body: await res.text(),
-              });
+              assert(res.ok);
+              return route.abort("connectionreset");
+            }
+            if (attempts.length === 3) {
+              await approve.promise;
+              return route.fulfill({ status: 201, json: { state: "pending" } });
             }
           }
           errors.push(req.method() + " " + path);
@@ -136,6 +137,12 @@ try {
             path: join(out, [host, width, theme].join("-") + ".png"),
             fullPage: true,
           });
+        const lost = post();
+        await submit.press("Enter");
+        await lost;
+        await form.getByRole("alert").waitFor();
+        assert.equal(await question.inputValue(), body);
+        assert.deepEqual(await page.evaluate(() => window.questions), []);
         const accepted = post();
         await submit.press("Enter");
         await accepted;
@@ -143,11 +150,16 @@ try {
         approve.resolve();
         await review.getByRole("status").filter({ hasText: "Thanks!" }).waitFor();
         assert(await focused(width === 390 ? page.locator("#after") : toggle));
+        const { submissionId } = attempts[0];
+        assert.match(submissionId, /^[a-f0-9-]{36}$/);
         assert.deepEqual(attempts, [
-          { body: draft, website: "" },
-          { body, website: "" },
+          { body: draft, website: "", submissionId },
+          { body, website: "", submissionId },
+          { body, website: "", submissionId },
         ]);
-        assert.deepEqual(api.submittedQuestions, [{ productId: "hat", body, website: "" }]);
+        assert.deepEqual(api.submittedQuestions, [
+          { productId: "hat", body, website: "", submissionId },
+        ]);
         assert.deepEqual(await page.evaluate(() => window.questions), [{ productId: "hat" }]);
         assert.equal(await review.getByText(body, { exact: true }).count(), 0);
         await toggle.press("Enter");

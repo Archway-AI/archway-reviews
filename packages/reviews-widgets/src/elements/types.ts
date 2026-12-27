@@ -236,6 +236,8 @@ export interface ReviewSubmission {
 }
 
 export interface QuestionSubmission {
+  /** A new UUID per question. Reuse it for a retry of the same submission. */
+  readonly submissionId?: string;
   readonly body: string;
   /** Blank means "not given": the client leaves it out of the request. */
   readonly authorDisplayName: string;
