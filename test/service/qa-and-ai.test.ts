@@ -7,7 +7,7 @@ import {
   validateQuestionBody,
   validateReviewAttributes,
 } from "../../src/domain/qa-and-ai.ts";
-import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { createQaAndAiService, type DraftProvider } from "../../src/service/qa-and-ai.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import * as qaStore from "../../src/store/qa-and-ai.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
@@ -328,6 +328,108 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       ),
     ).rejects.toMatchObject({ code: "stale_revision" });
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
+  });
+
+  function draftEndpoint(id: string, reviewId: string) {
+    const url = "https://reviews.example/v1/admin/ai/reviews/" + reviewId + "/draft-reply";
+    const limitAiGeneration = vi.fn(async () => ({ allowed: true, retryAfterSec: 0 }));
+    const draftProvider = vi.fn<DraftProvider>(async () => "Thank you.");
+    const handle = createAdminQaAndAiHandler({
+      qaAndAi: createQaAndAiService({ pool: w.pool, keyring, clock: w.clock, limitAiGeneration }),
+      authenticate: async () => ({ tenantId: id, actor: moderator }),
+      draftProvider,
+    });
+    return { url, handle, draftProvider, limitAiGeneration };
+  }
+
+  it.each(["shopify", "commerce"] as const)(
+    "rejects a stale Studio source on %s before budget admission or generation",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "draft-source.example.org" });
+      const reviewId = await review(id, 2);
+      const { url, handle, draftProvider, limitAiGeneration } = draftEndpoint(id, reviewId);
+      const source = async () => {
+        const item = await w.core.decidedReview(id, reviewId);
+        return { revision: item.revision.n, decisionId: item.decision.id };
+      };
+      const stale = async (expectedSource: Awaited<ReturnType<typeof source>>) => {
+        const response = await handle(post(url, { expectedSource }));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "stale_revision" });
+        expect(limitAiGeneration).not.toHaveBeenCalled();
+        expect(draftProvider).not.toHaveBeenCalled();
+      };
+
+      const original = await source();
+      await w.core.submitRevision(id, reviewId, { body: "The replacement works.", rating: 4 });
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-edit");
+      const updated = await source();
+      expect(updated.revision).toBe(original.revision + 1);
+      await stale(original);
+      await stale({ ...updated, revision: original.revision });
+      await w.decide(
+        id,
+        reviewId,
+        { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "works" } },
+        lead,
+        "withdraw-edit",
+      );
+      const current = await source();
+      expect(current.revision).toBe(updated.revision);
+      expect(current.decisionId).not.toBe(updated.decisionId);
+      await stale(updated);
+
+      const response = await handle(
+        post(url, {
+          expectedSource: { ...current, decisionId: current.decisionId.toUpperCase() },
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ requiresHumanApproval: true });
+      expect(limitAiGeneration).toHaveBeenCalledTimes(1);
+      expect(draftProvider).toHaveBeenCalledExactlyOnceWith({
+        id: reviewId,
+        revision: current.revision,
+        title: null,
+        rating: 4,
+        body: "The replacement works.",
+      });
+      expect(
+        (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it("rejects malformed draft sources without treating them as legacy requests", async () => {
+    const { id } = await w.tenant();
+    const reviewId = await review(id, 2);
+    const { decision } = await w.core.decidedReview(id, reviewId);
+    const expectedSource = { revision: 1, decisionId: decision.id };
+    const { url, handle, draftProvider, limitAiGeneration } = draftEndpoint(id, reviewId);
+    for (const payload of [
+      null,
+      [],
+      { expectedSource: null },
+      { expectedSource: {} },
+      { expectedSource: { ...expectedSource, revision: 0 } },
+      { expectedSource: { ...expectedSource, revision: "1" } },
+      { expectedSource: { ...expectedSource, decisionId: "invalid" } },
+      { expectedSource: { ...expectedSource, email: "must-not-leak@example.org" } },
+      { expectedSource, reviewId },
+      { expectedRevision: 1 },
+    ]) {
+      const response = await handle(post(url, payload));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_command" });
+    }
+    expect((await handle(new Request(url, { method: "POST", body: "{" }))).status).toBe(400);
+    expect(limitAiGeneration).not.toHaveBeenCalled();
+    expect(draftProvider).not.toHaveBeenCalled();
+
+    expect((await handle(post(url, {}))).status).toBe(200);
+    expect((await handle(new Request(url, { method: "POST" }))).status).toBe(200);
+    expect(limitAiGeneration).toHaveBeenCalledTimes(2);
+    expect(draftProvider).toHaveBeenCalledTimes(2);
   });
 
   it.each(["shopify", "commerce"] as const)(
