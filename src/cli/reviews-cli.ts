@@ -614,7 +614,7 @@ function usageText(): string {
       "  archway-reviews config validate <config.json> [--overlay <overlay.json>] [--json] [--compact]",
       "  archway-reviews config diff <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--json] [--compact]",
       "  archway-reviews config drift <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--json] [--compact]",
-      "  archway-reviews config apply <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--dry-run] [--confirm --expected-revision <rev> --plan-hash <hash>] [--idempotency-key <key>] [--json] [--compact]",
+      "  archway-reviews config apply <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--authorize-destructive] [--dry-run] [--confirm --expected-revision <rev> --plan-hash <hash>] [--idempotency-key <key>] [--json] [--compact]",
       "  archway-reviews permissions audit <permissions.json|pack-dir> [--mcp <mcp.json>] [--manifest <archway.manifest.json>] [--json] [--compact]",
       "  archway-reviews pack verify <dir> [--json] [--compact]",
       "  archway-reviews mcp",

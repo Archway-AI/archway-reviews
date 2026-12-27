@@ -228,8 +228,10 @@ export interface ReplyResult {
   readonly reviewId?: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
-  /** Set when the email went out and the reply may not be on the site. */
+  /** Set when the email or the place on the site is in doubt. */
   readonly notice?: string;
+  /** The mail service may or may not have the email. */
+  readonly emailUnconfirmed?: true;
 }
 
 export interface UpsertProductGroupInput extends ProductGroupInput {
@@ -888,6 +890,8 @@ export interface ReviewsAdminClient {
   postReply(
     reviewId: string,
     input: {
+      /** A UUID. The same reply sent again under the same id is stored and emailed once. */
+      readonly replyId?: string;
       readonly body: string;
       readonly shownOnSite: boolean;
       readonly emailed: boolean;
@@ -1363,6 +1367,7 @@ const isReviewReply = shape<AdminReviewReplyPage["items"][number]>({
   body: isString,
   shownOnSite: isBoolean,
   emailed: isBoolean,
+  emailUnconfirmed: optional(isBoolean),
   createdAt: isDate,
 });
 const isTimeline = shape<AdminReviewTimeline>({
@@ -1436,6 +1441,7 @@ const isReply = shape<ReplyResult>({
   shownOnSite: isBoolean,
   emailed: isBoolean,
   notice: optional(isString),
+  emailUnconfirmed: optional(isBoolean),
 });
 const isEditedReply = shape<AdminReply>({
   id: isId,
@@ -1510,6 +1516,8 @@ const isIssueResult = anyOf(
       loyalty_connector_missing: true,
       free_product_review: true,
       tenant_inactive: true,
+      checks_not_passed: true,
+      order_already_rewarded: true,
     }),
   }),
 );

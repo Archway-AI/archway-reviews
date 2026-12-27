@@ -1119,7 +1119,7 @@ export function IncentiveForm(props: {
     <div className="min-w-0 space-y-4">
       <ToggleField
         label="Thank reviewers with a coupon"
-        description="A coupon is issued after a review is submitted and passes checks."
+        description="A coupon is issued after a review is submitted and passes checks, one per order."
         checked={draft.enabled}
         onChange={(enabled) => set("enabled", enabled)}
       />

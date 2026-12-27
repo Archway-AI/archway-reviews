@@ -240,11 +240,11 @@ const RAW_SECRET_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern:
   },
   {
     rule: "jwt_token",
-    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+    pattern: /\.eyJ(?<=\beyJ[A-Za-z0-9_-]{8,}\.eyJ)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   },
   {
     rule: "embedded_url_credentials",
-    pattern: /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^/\s@]{0,128}:[^/\s@]{1,256}@/i,
+    pattern: /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^/\s@:]{0,128}:[^/\s@]{1,256}@/i,
   },
   {
     rule: "auth_header_credential",
@@ -252,12 +252,13 @@ const RAW_SECRET_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern:
   },
   {
     rule: "bearer_token",
-    pattern: /\bBearer\s+(?=[A-Za-z0-9+/_.-]{12,}=*\b)(?=.*[0-9_.-])[A-Za-z0-9+/_.-]+={0,2}\b/,
+    pattern:
+      /\bBearer\s+(?=[A-Za-z0-9+/_.-]{12,}=*\b)(?=[A-Za-z0-9+/_.-]*[0-9_.-])[A-Za-z0-9+/_.-]+={0,2}\b/,
   },
   {
     rule: "basic_auth_credential",
     pattern:
-      /\bBasic\s+(?:[A-Za-z0-9+/]{12,}={1,2}|(?=[A-Za-z0-9+/]{12,}\b)(?:(?=.*[0-9+/])|(?=.*[a-z][A-Z]))[A-Za-z0-9+/]+)\b/,
+      /\bBasic\s+(?:[A-Za-z0-9+/]{12,}={1,2}|(?=[A-Za-z0-9+/]{12,}\b)(?:(?=[A-Za-z0-9+/]*[0-9+/])|(?=[A-Za-z0-9+/]*[a-z][A-Z]))[A-Za-z0-9+/]+)\b/,
   },
   {
     rule: "pem_private_key",
@@ -709,10 +710,10 @@ export function isSecretQueryParamName(paramKey: string): boolean {
 }
 
 export function findSecretQueryParam(url: URL): string | null {
-  if (!url.search) return null;
-  for (const paramKey of url.searchParams.keys()) {
-    if (isSecretQueryParamName(paramKey)) {
-      return paramKey;
+  // One parameter at a time: Node reads a query of many names without values in quadratic time.
+  for (const part of new Set(url.search.slice(1).split("&"))) {
+    for (const paramKey of new URLSearchParams(part).keys()) {
+      if (isSecretQueryParamName(paramKey)) return paramKey;
     }
   }
   return null;
@@ -733,12 +734,16 @@ export const REVIEWS_SECRET_REF_SCHEMES = [
   "connect",
 ] as const;
 
+const MAX_SECRET_ISSUES = 100;
+
+/** At most `MAX_SECRET_ISSUES` findings: each repeats its path, so the answer could outgrow the input. */
 export function scanValueForRawSecrets(value: unknown, basePath = ""): ConfigValidationIssue[] {
   const safe = assertSafeJsonStructure(value);
   if (!safe.ok) return [safe.issue];
   const issues: ConfigValidationIssue[] = [];
   const seen = new Set<string>();
   const pushUnique = (issue: ConfigValidationIssue): void => {
+    if (issues.length >= MAX_SECRET_ISSUES) return;
     const key = `${issue.path}\0${issue.code}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -2476,6 +2481,26 @@ function adaptLegacyInput(
   };
 }
 
+/** No setting has free field names. Every issue below one repeats it, so a long name costs time. */
+const MAX_FIELD_NAME_LENGTH = 256;
+
+function assertSafeSettings(value: unknown) {
+  return assertSafeJsonStructure(value, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_FIELD_NAME_LENGTH);
+}
+
+/** `next` without every value that equals the stored one. */
+function withoutStored(next: unknown, stored: unknown): unknown {
+  if (!isPlainObject(next) || !isPlainObject(stored) || isSecretRefObject(next)) {
+    return canonicalJson(next) === canonicalJson(stored) ? undefined : next;
+  }
+  return Object.fromEntries(
+    Object.entries(next).flatMap(([key, value]) => {
+      const changed = withoutStored(value, stored[key]);
+      return changed === undefined ? [] : [[key, changed]];
+    }),
+  );
+}
+
 export function validateReviewsConfigV1(
   raw: unknown,
   options: {
@@ -2488,7 +2513,7 @@ export function validateReviewsConfigV1(
   const warnings: ConfigValidationIssue[] = [];
 
   let candidate: unknown = raw;
-  const rawSafe = assertSafeJsonStructure(raw);
+  const rawSafe = assertSafeSettings(raw);
   if (!rawSafe.ok) {
     issues.push(rawSafe.issue);
     return {
@@ -2503,7 +2528,7 @@ export function validateReviewsConfigV1(
     };
   }
   if (options.overlay !== undefined && options.overlay !== null) {
-    const overlaySafe = assertSafeJsonStructure(options.overlay);
+    const overlaySafe = assertSafeSettings(options.overlay);
     if (!overlaySafe.ok) {
       issues.push(overlaySafe.issue);
       return {
@@ -2670,6 +2695,12 @@ export function validateReviewsConfigV1(
       issues,
     ),
   };
+
+  // Parsing trims, lowercases and drops control characters, which can join the parts of a key.
+  if (issues.length === 0) {
+    const sent = Object.fromEntries(specifiedSections.map((key) => [key, resources[key]]));
+    issues.push(...scanValueForRawSecrets(withoutStored(sent, base), "resources"));
+  }
 
   if (issues.length > 0) {
     return {

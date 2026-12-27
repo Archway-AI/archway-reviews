@@ -457,7 +457,11 @@ describe("GDPR redaction completeness", () => {
       for (const orderId of ["o-1", "o-2"]) {
         const { reviewId } = await w.core.submitReview(
           id,
-          reviewInput({ order: { orderId, lineItemId: `li-${orderId}` } }),
+          // Repeated text is held by the duplicate check and earns nothing yet.
+          reviewInput({
+            content: { rating: 5, body: `The mug for ${orderId} holds tea.` },
+            order: { orderId, lineItemId: `li-${orderId}` },
+          }),
         );
         expect(await incentives.issueForReview(id, reviewId)).toMatchObject({ issued: true });
       }

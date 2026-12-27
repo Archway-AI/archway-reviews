@@ -48,6 +48,12 @@ export interface ReviewsStudioHandlerOptions {
 
 const DEFAULT_CLIENT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/client");
 const UPSTREAM_TIMEOUT_MS = 15_000;
+/**
+ * Posting a reply may email the buyer first. The slowest mail service takes 46.5 seconds (three tries
+ * of 15 with pauses), and the database work around it can wait for locks and connections.
+ */
+const REPLY_TIMEOUT_MS = 100_000;
+const REPLY_PATH = /^\/v1\/admin\/reviews\/[^/]+\/replies\/?$/;
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
 /** 200 pending reviews at the maximum body length in 3-byte UTF-8 plus metadata stays under this. */
 export const MAX_MODERATION_QUEUE_BYTES = 8 * 1024 * 1024;
@@ -639,6 +645,10 @@ async function proxy(
     if (!read) return json(413, { error: "payload_too_large" }, { connection: "close" });
     body = read.byteLength ? read : undefined;
   }
+  const timeoutMs =
+    request.method === "POST" && REPLY_PATH.test(upstreamPath)
+      ? REPLY_TIMEOUT_MS
+      : UPSTREAM_TIMEOUT_MS;
   const target = new URL(base.pathname.replace(/\/+$/, "") + upstreamPath + search, base.origin);
   let upstream: Response;
   try {
@@ -646,7 +656,7 @@ async function proxy(
       method: request.method,
       headers,
       redirect: "error",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]),
       ...(body ? { body } : {}),
     });
   } catch {

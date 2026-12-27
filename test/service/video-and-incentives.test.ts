@@ -47,9 +47,13 @@ describe("review incentives", () => {
     const reads = createPublicReads(w.pool);
     for (const rating of [1, 2, 3, 4, 5]) {
       const body = rating < 3 ? "The handle broke immediately." : "The mug holds tea.";
+      // One reward per order, and repeated text is held by the duplicate check.
       const { reviewId } = await w.core.submitReview(
         id,
-        reviewInput({ content: { rating, body } }),
+        reviewInput({
+          content: { rating, body: `${body} Mug ${rating}.` },
+          order: { orderId: `order-${rating}`, lineItemId: "li-1" },
+        }),
       );
       expect(await incentives.issueForReview(id, reviewId)).toMatchObject({
         issued: true,
