@@ -119,7 +119,7 @@ export function ratingHead(
   shape: StarShape,
   filter?: RatingFilter | false,
 ): HTMLElement {
-  const verified = t("verified_only", "");
+  const verified = t("verified_buyer", "");
   const breakdown = t("rating_breakdown", "Rating breakdown");
   return h(
     "div",

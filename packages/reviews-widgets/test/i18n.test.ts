@@ -2,7 +2,7 @@
 // Storefront chrome strings come from the theme locale files: the `reviews-core` app embed writes
 // `<script type="application/json" data-archway-i18n>` and the elements read it through `t()`.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ArchwayAllReviews, ALL_REVIEWS_TAG } from "../src/elements/all-reviews.ts";
+import { ArchwayAllReviews, ALL_REVIEWS_TAG, ratingHead } from "../src/elements/all-reviews.ts";
 import { ArchwayElement, define } from "../src/elements/base.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import { ArchwayReviewsCarousel, CAROUSEL_TAG } from "../src/elements/carousel.ts";
@@ -256,6 +256,24 @@ describe("translated storefront chrome", () => {
       await until(() => titles().length === 1);
       expect(titles()).toEqual(["Title photo"]);
       expect(sort.value).toBe("with_media");
+    },
+  );
+
+  it.each(["zh-CN", "ja-JP"])(
+    "separates the verified count from the buyer filter in %s",
+    async (locale) => {
+      const labels = widgetTrustLabels(locale);
+      dictionary(JSON.stringify(labels));
+      setup([review("one"), review("two", { verifiedBuyer: false })]);
+      const root = await hub();
+      const summary = ratingHead(
+        { count: 2, verifiedCount: 1, average: 5, histogram: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 2 } },
+        "star",
+      );
+      expect(labels.verified_buyer).not.toBe(labels.verified_only);
+      expect(summary.textContent).toContain(`${labels.verified_buyer} · 1`);
+      expect(summary.textContent).not.toContain(labels.verified_only);
+      expect(root.querySelector("[data-k=verified]")?.textContent).toBe(labels.verified_only);
     },
   );
 
