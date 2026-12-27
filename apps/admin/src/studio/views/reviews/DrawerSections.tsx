@@ -462,7 +462,12 @@ export function ReplyComposer(props: {
   const { client, invalidate } = useStudio();
   const [body, setBody] = useState("");
   const [privateDraft, setPrivateDraft] = useState(false);
-  const [shownOnSite, setShownOnSite] = useState(true);
+  const [publicChoice, setShownOnSite] = useState<boolean | null>(null);
+  const shownOnSite = publicChoice ?? !props.item.unconfirmedEmail;
+  // Once a warning removes the public default, refreshing history must not restore it.
+  useEffect(() => {
+    if (props.item.unconfirmedEmail) setShownOnSite((choice) => choice ?? false);
+  }, [props.item.unconfirmedEmail]);
   const [emailed, setEmailed] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
   const [override, setOverride] = useState(false);
@@ -564,6 +569,8 @@ export function ReplyComposer(props: {
     () => {
       if (!canSend) throw new Error("The reply is not ready to send.");
       submittedRef.current = body;
+      // Pin the chosen destination across a retry, even if history refreshes mid-request.
+      setShownOnSite(shownOnSite);
       // An email-only attempt stays private even when its response is lost.
       if (emailed && !shownOnSite) setPrivateDraft(true);
       const firstSend = commandId.current === null;

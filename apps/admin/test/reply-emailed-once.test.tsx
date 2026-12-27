@@ -84,6 +84,40 @@ describe("an emailed reply that is not on the site", () => {
     expect(view.container.querySelector("[data-reply-history]")).toBeNull();
   });
 
+  it.each([false, true])(
+    "requires a destination when uncertainty is known at mount or refresh (%s)",
+    async (onOpen) => {
+      const [first] = (await sample.listDecidedReviews({ state: "published", limit: 1 })).items;
+      if (!first) throw new Error("sample has no published review");
+      const postReply = vi.fn();
+      const composer = (unconfirmedEmail: boolean) => (
+        <ReplyComposer item={{ ...first, replyCount: 0, unconfirmedEmail }} />
+      );
+      const view = mount(composer(onOpen), { client: { ...sample, postReply } });
+      mounted.push(view);
+      await settle();
+      const { container } = view;
+      const send = () => byText(container, "button", "Send reply") as HTMLButtonElement;
+      setValue(
+        textareaByLabel(container, "Your reply"),
+        "Please check the status of this request.",
+      );
+      if (!onOpen) {
+        expect(send().disabled).toBe(false);
+        view.rerender(composer(true));
+        await settle();
+      }
+      expect(container.textContent).toContain("Choose where to send this reply");
+      expect(send().disabled).toBe(true);
+      view.rerender(composer(false));
+      await settle();
+      expect(send().disabled).toBe(true);
+      expect(postReply).not.toHaveBeenCalled();
+      click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
+      expect(send().disabled).toBe(false);
+    },
+  );
+
   it("is reported as such, and can be shown on the site without another email", async () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
     const first = page.items[0];
