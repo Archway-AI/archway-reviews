@@ -453,17 +453,14 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         break;
       }
 
+      const planned =
+        step === "first" && outcome.action === "sent" && outcome.reminderPlanned === true;
       const reminderAt = await ctx.step("finish", () =>
         withTenantTransaction(pool, tenantId, async (db) => {
           const active = (await lockTenantLifecycle(db, tenantId)) === "active";
           // New settings may cancel a reminder, never add one to an accepted
           // send. Older dispatch receipts have no evidence of a planned reminder.
-          if (
-            active &&
-            outcome.action === "sent" &&
-            step === "first" &&
-            outcome.reminderPlanned === true
-          ) {
+          if (active && planned) {
             const policy = await readPolicy(db, tenantId);
             if (requestStepEnabled(policy, "reminder") && resolveSmsSettings(policy.sms).enabled) {
               return new Date(
@@ -475,7 +472,20 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           return null;
         }),
       );
-      if (reminderAt) {
+      // A cached finish can predate the dispatch permission check. Preserve an
+      // outstanding child, but never create one from the saved date alone.
+      if (reminderAt && !planned) {
+        await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockTenantLifecycle(db, tenantId);
+          const child = await db.query(
+            `select 1 from workflow_runs
+             where workspace_id = $1 and workflow_name = $2 and idempotency_key = $3
+               and status in ('queued','running','sleeping','waiting_signal')`,
+            [tenantId, WORKFLOW_SEND_SMS_REQUEST, smsIdempotencyKey(orderId, "reminder")],
+          );
+          if (child.rows.length === 0) await clearOrderPhone(db, tenantId, orderId);
+        });
+      } else if (reminderAt) {
         await runner.start({
           workspaceId: tenantId,
           workflowName: WORKFLOW_SEND_SMS_REQUEST,

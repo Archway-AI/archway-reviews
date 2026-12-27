@@ -419,33 +419,59 @@ it.each(hosts)(
     expect(sms.sent).toEqual([]);
   },
 );
-it.each(hosts)(
-  "skips an unproven %s SMS continuation when replaying a legacy dispatch receipt",
-  async (host) => {
-    const { id } = await w.core.createTenant({ host, shopKey: "replayed.example.org" });
-    await configure(id, policy("Current", true));
-    await schedule(id, "order", null);
-    const restored = await w.pool.query(
-      `insert into workflow_steps (run_id,step_id,status,output_json,completed_at)
+for (const recovery of ["dispatch only", "cached finish", "queued child"] as const) {
+  it.each(hosts)(
+    `replays a legacy %s SMS receipt without authorizing a new reminder (${recovery})`,
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "replayed.example.org" });
+      await configure(id, policy("Current", true));
+      await schedule(id, "order", null);
+      const restored = await w.pool.query(
+        `insert into workflow_steps (run_id,step_id,status,output_json,completed_at)
     select run_id,'dispatch_0','completed','{"action":"sent","providerMessageId":"synthetic"}',$2
     from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_sms_request'`,
-      [id, w.clock.now()],
-    );
-    expect(restored.rowCount).toBe(1);
-    w.clock.advance(DAY);
-    await requests.processDueJobs("resume");
-    const result = await w.pool.query(
-      `select recipient_phone_enc is null as cleared,
+        [id, w.clock.now()],
+      );
+      expect(restored.rowCount).toBe(1);
+      const queued = recovery === "queued child";
+      const due = new Date(w.clock.now().getTime() + 4 * DAY);
+      await w.pool.query(
+        `insert into sms_send_idempotency(tenant_id,idempotency_key,phone_hmac,state,provider,provider_message_id)
+       values ($1,'sms:order:first',$2,'sent','capture','synthetic')`,
+        [id, "b".repeat(64)],
+      );
+      if (recovery !== "dispatch only") {
+        const finish = await w.pool.query(
+          `insert into workflow_steps(run_id,step_id,status,output_json,completed_at)
+         select run_id,'finish','completed',$2::jsonb,$3 from workflow_runs
+         where workspace_id=$1 and idempotency_key='sms:order:first'`,
+          [id, JSON.stringify(due.toISOString()), w.clock.now()],
+        );
+        expect(finish.rowCount).toBe(1);
+      }
+      if (queued) {
+        await w.pool.query(
+          `insert into workflow_runs(run_id,workspace_id,workflow_name,idempotency_key,status,input_json,wake_at)
+         values (gen_random_uuid(),$1,'reviews.send_sms_request','sms:order:reminder','sleeping',$2,$3)`,
+          [id, { tenantId: id, orderId: "order", step: "reminder" }, due],
+        );
+      }
+      w.clock.advance(DAY);
+      await requests.processDueJobs("resume");
+      const result = await w.pool.query(
+        `select recipient_phone_enc is null as cleared,
      (select count(*)::int from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_sms_request') as jobs
      from review_request_order where tenant_id=$1::uuid`,
-      [id],
-    );
-    expect(result.rows).toEqual([{ cleared: true, jobs: 1 }]);
-    w.clock.advance(3 * DAY);
-    await requests.processDueJobs("reminder");
-    expect(sms.sent).toEqual([]);
-  },
-);
+        [id],
+      );
+      expect(result.rows).toEqual([{ cleared: !queued, jobs: queued ? 2 : 1 }]);
+      expect(sms.sent).toEqual([]);
+      w.clock.advance(3 * DAY);
+      await requests.processDueJobs("reminder");
+      expect(sms.sent).toHaveLength(queued ? 1 : 0);
+    },
+  );
+}
 it.each(hosts)(
   "does not add an unplanned %s SMS reminder while acknowledging the initial send",
   async (host) => {
