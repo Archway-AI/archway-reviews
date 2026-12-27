@@ -2,6 +2,12 @@ import { expect, it } from "vitest";
 import { parseJudgemeCsv, parseOkendoCsv, parseYotpoCsv } from "../../src/domain/import-key.ts";
 
 it.each([
+  ["2026-02-28 UTC", "2026-02-28T00:00:00.000Z"],
+  ["2026-02-28Z", "2026-02-28T00:00:00.000Z"],
+  ["2026-02-28 15:30:45 GMT", "2026-02-28T15:30:45.000Z"],
+  ["2026-02-28 GMT-04", "2026-02-28T04:00:00.000Z"],
+  ["2026-02-28 15:30:45 GMT+01:00", "2026-02-28T14:30:45.000Z"],
+  ["2026-02-28 15:30:45  utc", "2026-02-28T15:30:45.000Z"],
   ["2024-02-29", "2024-02-29T00:00:00.000Z"],
   ["2024-02-29 15:20", "2024-02-29T15:20:00.000Z"],
   ["2024-02-29 15:20:30 UTC", "2024-02-29T15:20:30.000Z"],
@@ -13,10 +19,21 @@ it.each([
     `rating,body,status,dateCreated,reply,replyDateCreated\n1,Loose lid,approved,${source},Thanks,${source}`,
   );
   expect(rows).toMatchObject([{ submittedAt: new Date(utc), replyDate: new Date(utc) }]);
+  expect(
+    parseYotpoCsv(
+      `Review ID,Product ID,Review Score,Review Content,Review Creation Date,Published\n7,9,5,,${source},true`,
+    ),
+  ).toMatchObject([{ submittedAt: new Date(utc), ratingOnly: true }]);
 });
 
 it.each([
   "2026-02-29",
+  "2026-02-29 UTC",
+  "2026-02-29Z",
+  "2026-02-29 15:30:45 GMT",
+  "2026-02-28 15:30:45 GMT+01:60",
+  "2026-02-28 GMT-24",
+  "2026-02-28Z+01",
   "2026-04-31T11:20:00.500Z",
   "2024-02-29T24:00:00Z",
   "2026-03-01T10:00:00+01:60",

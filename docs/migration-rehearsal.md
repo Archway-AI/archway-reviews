@@ -29,8 +29,11 @@ review text out of test logs.
 For Yotpo, Judge.me and Okendo CSV files, verify the export timezone with the source
 owner. Use `YYYY-MM-DD` for dates and an explicit offset for times. The importer
 accepts ISO and SQL forms such as `2026-03-01T00:30:00.123+01:00` and
-`2026-02-28 23:30:00 UTC`. A date alone starts at midnight UTC. A timestamp
-without an offset uses UTC. Convert local wall times before import. CSV precision
+`2026-02-28 23:30:00 UTC`. A date alone starts at midnight UTC, including dates
+with an explicit zone such as `2026-02-28 UTC`, `2026-02-28Z` or `2026-02-28 GMT`.
+The importer also accepts `2026-02-28 15:30:45 GMT` and numeric offsets after
+UTC or GMT. A bare numeric suffix on a date such as `2026-02-28-01` is ambiguous.
+A timestamp without an offset uses UTC. Convert local wall times before import. CSV precision
 stops at milliseconds.
 
 Resolve every missing, ambiguous or invalid date in the source file before cutover.

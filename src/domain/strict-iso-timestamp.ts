@@ -3,11 +3,15 @@ const ISO_TIMESTAMP =
 
 // The two grammars use the same capture order for calendar and offset checks.
 const CSV_TIMESTAMP =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3})\d*)?)?(?: ?(Z|UTC|([+-])(\d{2})(?::?(\d{2}))?))?)?$/i;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3})\d*)?)?)?(?: *(Z|UTC|GMT|(?:(?:UTC|GMT) *)?([+-])(\d{2})(?::?(\d{2}))?))?$/i;
 
 /** Bare dates and times follow canonical migration and use UTC. */
 export function parseCsvTimestamp(raw: string | undefined): Date | null {
-  return raw ? fromParts(CSV_TIMESTAMP.exec(raw)) : null;
+  if (!raw) return null;
+  const parts = CSV_TIMESTAMP.exec(raw);
+  // A bare numeric suffix on a day (2026-03-01-01) is ambiguous.
+  if (parts && !parts[4] && /^[+-]/.test(parts[8] ?? "")) return null;
+  return fromParts(parts);
 }
 
 /** Parses `YYYY-MM-DDTHH:mm:ss(.sss)?(Z|±HH:MM)`, rejecting any date that would roll over. */
