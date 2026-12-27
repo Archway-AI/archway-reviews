@@ -562,10 +562,12 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     };
     await expect(apply(sent)).rejects.toMatchObject(refused);
     await expect(apply({}, { resources: sent })).rejects.toMatchObject({ code: "SECRET_DETECTED" });
-    const key = ["shpat", "a1B2c3D4e5F6g7H8i9J0"].join("_");
-    const echoed = await apply({ publish_policy: { [key]: 1 } }).catch((error: unknown) => error);
-    expect(JSON.stringify(echoed)).toContain("issues");
-    expect(JSON.stringify(echoed)).not.toContain(key);
+    for (const prefix of ["shpat_", "sk-", "sk-proj-", "sk-ant-", "re_", "mcp_"]) {
+      const key = `${prefix}a1B2c3D4e5F6g7H8i9J0`;
+      const echoed = await apply({ publish_policy: { [key]: 1 } }).catch((error: unknown) => error);
+      expect(JSON.stringify(echoed)).toContain("issues");
+      expect(JSON.stringify(echoed)).not.toContain(key);
+    }
     await expect(apply({ publish_policy: { deadline_days: 0 } })).rejects.toMatchObject({
       code: "VALIDATION_FAILED",
       detail: { issues: [{ message: "deadline_days must be a whole number from 1 to 14" }] },

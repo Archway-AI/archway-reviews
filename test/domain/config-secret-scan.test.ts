@@ -1,13 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { scanStringForRawSecrets as scanKit } from "../../src/domain/config-kit/secrets.ts";
-import { scanValueForRawSecrets } from "../../src/domain/config-v1.ts";
+import {
+  REVIEWS_CONFIG_SCHEMA_ID,
+  REVIEWS_CONFIG_SCHEMA_VERSION,
+  defaultReviewsConfigResources,
+  scanValueForRawSecrets,
+  validateReviewsConfigV1,
+} from "../../src/domain/config-v1.ts";
 
 const long = (piece: string, length: number) =>
   piece.repeat(Math.ceil(length / piece.length)).slice(0, length);
+const settings = (resources: object) => ({
+  schema: REVIEWS_CONFIG_SCHEMA_ID,
+  schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+  resources,
+});
 const found = (value: string) => scanValueForRawSecrets({ title: value }).map((i) => i.code);
 
+const shopKey = ["shpat", "a1B2c3D4e5F6g7H8i9J0"].join("_");
+
 describe("the secret scan of the settings", () => {
-  // Each took between 4 seconds and minutes. The sizes let a slow pattern fail instead of hang.
+  // The sizes let a slow pattern fail instead of hang.
   it.each([
     ["words with dots", long("a.", 200_000)],
     ["words with hyphens", long("a-", 200_000)],
@@ -22,6 +35,7 @@ describe("the secret scan of the settings", () => {
     ["two token parts", `eyJ${"a".repeat(250_000)}.eyJ${"-".repeat(250_000)}`],
     ["token parts without an end", long(".eyJaaaaaaaa", 500_000)],
     ["an address without an end", `a://${long("a:", 500_000)}`],
+    ["addresses and colons", long(`a.a.a.a.a.a.a.a://${":".repeat(280)}`, 1_000_000)],
   ])("reads a long text once: %s", (_, text) => {
     const start = performance.now();
     scanValueForRawSecrets({ title: text });
@@ -29,7 +43,55 @@ describe("the secret scan of the settings", () => {
   });
 
   it.each([
+    ["a long field name over many keys", { [long("aB", 17_000)]: Array(2_000).fill(shopKey) }],
+    ["many keys", { publish_policy: { [long("aB", 256)]: Array(9_000).fill(shopKey) } }],
+    [
+      "a long address",
+      { host: { storefront_base_url: `https://a.example/?${long("a&", 500_000)}` } },
+    ],
+  ])("answers quickly and briefly: %s", (_, resources) => {
+    const start = performance.now();
+    const { valid, issues } = validateReviewsConfigV1(settings(resources));
+    expect(valid).toBe(false);
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(JSON.stringify(issues).length).toBeLessThan(100_000);
+  });
+
+  const hook = (url: string) => ({
+    outbound_webhooks: [
+      {
+        key: "hook",
+        url,
+        topics: ["review.published"],
+        signing_secret_ref: { $secretRef: "env:A" },
+      },
+    ],
+  });
+  const split = shopKey.replace("_", "_\t");
+  it.each([
+    ["a tab in the shop address", { host: { storefront_base_url: `https://a.example/${split}` } }],
+    ["a tab in a webhook address", hook(`https://a.example/${split}`)],
+    ["capitals in the domain", { host: { shop_domain: "SK-ABC123DEF456GHIJ789.example" } }],
+  ])("refuses a key that only shows after the clean-up: %s", (_, resources) => {
+    const refused = { valid: false, issues: [{ code: "RAW_SECRET_FORBIDDEN" }] };
+    expect(validateReviewsConfigV1(settings(resources))).toMatchObject(refused);
+    const overlay = { resources };
+    expect(validateReviewsConfigV1(settings({}), { overlay })).toMatchObject(refused);
+  });
+
+  it("changes a section that already holds a refused value, but takes no new one", () => {
+    const base = defaultReviewsConfigResources("shopify");
+    const storefront_base_url = `https://a.example/${shopKey}`;
+    const stored = { ...base, host: { ...base.host, storefront_base_url } };
+    const send = (host: object) => validateReviewsConfigV1(settings({ host }), { base: stored });
+    expect(send({ shop_domain: "b.example" }).valid).toBe(true);
+    expect(send({ storefront_base_url: `https://b.example/${split}` }).valid).toBe(false);
+  });
+
+  it.each([
     "sk-ii-facial-treatment-essence",
+    "sk-hyperpigmentation-serum-30ml",
+    "sk-ii-skinpower-airy-milky-lotion-2pack",
     "sk-ii-facial-treatment-essence-230ml",
     "Our basic skincare-routine-set",
     "A basic 2-step-cleanser-and-toner",
@@ -49,6 +111,13 @@ describe("the secret scan of the settings", () => {
     ["a provider key", ["sk", mixed].join("-")],
     ["a provider key with a project", ["sk", "proj", `${mixed}-x_y`].join("-")],
     ["a provider key with a version", ["sk", "or", "v1", mixed.toLowerCase()].join("-")],
+    ["a provider key of small letters", ["sk", "abcdefghijklmnopqrstuvwx"].join("-")],
+    ["a provider key with a long name", ["sk", "observabilityplatform", mixed].join("-")],
+    [
+      "a provider key in short groups",
+      ["sk", "helicone", "a1b2c3d", "e4f5g6h", "i7j8k9l"].join("-"),
+    ],
+    ["a provider key as uuid", ["sk", "550e8400-e29b-41d4-a716-446655440000"].join("-")],
     ["a private key", `${"-----"}BEGIN RSA PRIVATE KEY${"-----"}`],
     ["a private key without a type", `${"-----"}BEGIN PRIVATE KEY${"-----"}`],
     ["a signed token", ["eyJhbGciOiJI", "eyJzdWIiOiIx", "c2lnbmF0dXJl"].join(".")],
