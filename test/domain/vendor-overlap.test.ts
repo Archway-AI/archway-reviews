@@ -368,6 +368,24 @@ it("retains conflicting Okendo product and variant aliases on a scoreless remova
 
 it.each([
   [
+    "judgeme",
+    "id,rating,body,status,review_type,product_handle",
+    "x,,,removed,store_review,cup",
+    ["product", "deletionLabel"],
+  ],
+  [
+    "okendo",
+    "reviewId,rating,body,status,handle,productId",
+    "x,,,removed,site_review,shopify-42",
+    ["product", "deletionLabel"],
+  ],
+  [
+    "yotpo",
+    "Review ID,Review Score,Review Content,Review Status,Product ID,Product SKU",
+    "x,,,removed,yotpo_site_reviews,CUP",
+    ["product", "deletionLabel"],
+  ],
+  [
     "okendo",
     "reviewId,rating,body,status,handle,variantId",
     "x,,,removed,site_review,42",

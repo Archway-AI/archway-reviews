@@ -124,6 +124,55 @@ it.each(pairs)(
   },
 );
 
+it("accepts the Judge.me store annotation on a Spanish copy without granting visibility", () => {
+  const columns =
+    "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Fecha de la reseña,review_type";
+  const data = [
+    columns,
+    "a,,5,,,2026-01-01,STORE_REVIEW",
+    "b,,1,Reservada,hidden,2026-01-02,store_review",
+    "c,42,4,Bien,published,2026-01-03,store_review",
+    "d,,2,Duda,published,2026-01-04,unrecognized",
+    "e,,3,Falta,published,2026-01-05,product_review",
+    "f,42,3,Producto,published,2026-01-06,product_review",
+  ].join("\n");
+  const rows = parseJudgemeCsv(data);
+  expect(rows).toMatchObject([
+    { subjectKind: "store", ratingOnly: true, sourceStatus: "hidden", visibilityUnconfirmed: true },
+    { subjectKind: "store", sourceStatus: "hidden" },
+    { productConflict: true },
+    { productConflict: true },
+    { productConflict: true },
+    { subjectKind: "product", productId: "42", sourceStatus: "published" },
+  ]);
+  expect(rows[5]).not.toHaveProperty("productConflict");
+  expect(() => parseOkendoCsv(data)).toThrow("csv_unsupported_column");
+  expect(() => parseYotpoCsv(data)).toThrow("csv_unsupported_column");
+});
+
+it("treats store sentinels as vendor specific and rejects additional product aliases", () => {
+  const yotpo = parseYotpoCsv(
+    [
+      "Review ID,Review Score,Review Content,Product ID,Product Handle,Review Type",
+      "a,1,Late,YOTPO_SITE_REVIEWS,,site_review",
+      "b,5,Fast,yotpo_site_reviews,cup,",
+    ].join("\n"),
+  );
+  expect(yotpo[0]).toMatchObject({ subjectKind: "store", productId: null });
+  expect(yotpo[0]).not.toHaveProperty("productConflict");
+  expect(yotpo[1]).toMatchObject({ productConflict: true });
+  for (const column of ["product_id", "productHandle", "productSku", "product_sku"]) {
+    const row = parseOkendoCsv(`reviewId,rating,body,handle,${column}\nx,3,Fine,SITE_REVIEW,42`)[0];
+    expect(row).toMatchObject({ productConflict: true });
+  }
+  expect(
+    parseJudgemeCsv("id,rating,body,product_id\nx,3,Fine,yotpo_site_reviews")[0],
+  ).toMatchObject({
+    subjectKind: "product",
+    productId: "yotpo_site_reviews",
+  });
+});
+
 it("keeps ambiguous Yotpo visibility private even with an affirmative Published flag", () => {
   expect(
     parseYotpoCsv(

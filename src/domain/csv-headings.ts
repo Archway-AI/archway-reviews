@@ -72,6 +72,7 @@ export function importColumns(headers: readonly string[], source?: ImportSource,
     const aliases = new Map(Object.entries(template));
     const native = new Set<string>(Object.values(template));
     native.add("reply_email_only");
+    if (source === "import_judgeme") native.add("review_type");
     columns = headers.map((name) => {
       const key = aliases.get(name.normalize("NFC")) ?? name;
       // Dropping an unfamiliar field could discard a disclosure or a privacy veto.

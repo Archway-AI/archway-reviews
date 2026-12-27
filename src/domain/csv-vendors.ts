@@ -153,13 +153,13 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
   if (rating === 0) return null;
   const productId = r.product_id || null;
   const productHandle = r.product_handle || null;
-  const isStore = !productId && !productHandle;
+  const isStore = explicitStoreReview("import_judgeme", r) || (!productId && !productHandle);
   return {
     source: "import_judgeme",
     sourceId: r.id || null,
     subjectKind: isStore ? "store" : "product",
-    productId,
-    productHandle,
+    productId: isStore ? null : productId,
+    productHandle: isStore ? null : productHandle,
     sku: null,
     title: r.title || null,
     body,
@@ -316,13 +316,42 @@ export function importRowConflict(row: NormalizedImportRow) {
   return null;
 }
 
-function explicitStoreReview(source: ImportSource, record: Readonly<Record<string, string>>) {
+const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
+const OKENDO_SITE_REVIEW_HANDLE = "site_review";
+
+export function explicitStoreReview(
+  source: ImportSource,
+  record: Readonly<Record<string, string>>,
+) {
+  // An Archway annotation on a Judge.me migration copy, not a native export guarantee.
+  if (source === "import_judgeme") return record.review_type?.toLowerCase() === "store_review";
   if (source === "import_yotpo")
     return (
       record.product_id?.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
       /^site[ _]review$/i.test(record.review_type ?? "")
     );
-  return source === "import_okendo" && record.handle?.toLowerCase() === "site_review";
+  return source === "import_okendo" && record.handle?.toLowerCase() === OKENDO_SITE_REVIEW_HANDLE;
+}
+
+// A store marker must not silently discard a product reference. Check the raw
+// fields because a normalized store row has already cleared its product keys.
+function storeMappingConflict(source: ImportSource, record: Readonly<Record<string, string>>) {
+  const siteId =
+    source === "import_yotpo" && record.product_id?.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID;
+  const siteHandle =
+    source === "import_okendo" && record.handle?.toLowerCase() === OKENDO_SITE_REVIEW_HANDLE;
+  return (
+    (!!record.product_id && !siteId) ||
+    (!!record.handle && !siteHandle) ||
+    !!record.productid ||
+    !!record.product_handle ||
+    !!record.producthandle ||
+    !!record.sku ||
+    !!record.product_sku ||
+    !!record.productsku ||
+    /^product[ _]review$/i.test(record.review_type ?? "") ||
+    (source === "import_judgeme" && !!record.review_type && !explicitStoreReview(source, record))
+  );
 }
 
 /** Scoreless removal rows can still carry contradictory catalog identifiers. */
@@ -333,7 +362,7 @@ export function importMapping(
 ) {
   const store = subjectKind ? subjectKind === "store" : explicitStoreReview(source, record);
   const productConflict =
-    (source === "import_yotpo" && /^product[ _]review$/i.test(record.review_type ?? "") && store) ||
+    (store && storeMappingConflict(source, record)) ||
     (source === "import_okendo" &&
       !!record.productid &&
       !!record.product_id &&
@@ -494,9 +523,6 @@ export const normalizePowerReviewsRecord: CsvRecordNormalizer = (r) =>
     },
     false,
   );
-
-/** Yotpo marks site (store) reviews with this product ID in its exports. */
-const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
 
 /**
  * Yotpo CSV export. Yotpo documents headers such as `Review Score` and `Reviewer Display Name`;
