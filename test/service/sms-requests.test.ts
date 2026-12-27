@@ -162,6 +162,8 @@ describe("SMS review requests", () => {
         ["variant", [cup, { ...pen, variantId: "other" }]],
         ["product", [cup, { ...pen, productId: "bag" }]],
         ["duplicate", [cup, cup]],
+        ["incomplete", []],
+        ["sparse", []],
         ["unchanged", [{ ...pen, title: "New pen" }, cup]],
         ["reminder", [cup, pen]],
       ] as const;
@@ -184,8 +186,13 @@ describe("SMS review requests", () => {
         await order(id, name, { ...buyer, items: [cup, pen] });
         await requests.handleFulfillmentDelivered(id, name);
         if (name === "added") await saveEligibility(id);
-        await order(id, name, { ...buyer, items });
-        await order(id, name, { ...buyer, items });
+        const revision = {
+          ...buyer,
+          items,
+          ...(name === "incomplete" ? { incompleteShipment: true as const } : {}),
+        };
+        await order(id, name, revision);
+        await order(id, name, revision);
         if (name === "reminder") reminderTenant = id;
       }
       w.clock.advance(7 * DAY);
@@ -198,17 +205,20 @@ describe("SMS review requests", () => {
       });
       expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
         "reminder@example.org",
+        "sparse@example.org",
         "unchanged@example.org",
       ]);
-      expect(sms.sent).toHaveLength(2);
+      expect(sms.sent).toHaveLength(3);
       w.clock.advance(3 * DAY);
       await requests.processDueJobs("reminder");
       expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
         "reminder@example.org",
+        "sparse@example.org",
+        "sparse@example.org",
         "unchanged@example.org",
         "unchanged@example.org",
       ]);
-      expect(sms.sent).toHaveLength(3);
+      expect(sms.sent).toHaveLength(5);
     },
   );
 

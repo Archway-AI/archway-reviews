@@ -128,7 +128,7 @@ export function invitationDispatch(
           const reviewed = await db.query<{ withheld: boolean }>(
             `select state='not_requested' as withheld from request where tenant_id=$1 and order_id=$2
                 and ((step='first' and state='submitted') or
-                     (id=$6 and state='not_requested' and exit_reason='suppressed'))
+                     (id=$6 and state='not_requested' and exit_reason='paused'))
              union all
              select false from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
                 and verification_method='signed_link' and product_id is not null

@@ -1993,12 +1993,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (
           !input.cancelled &&
           existing?.triggeredItems &&
-          input.items.length > 0 &&
-          !sameShipmentItems(existing.triggeredItems, input.items)
+          (input.incompleteShipment ||
+            (input.items.length > 0 && !sameShipmentItems(existing.triggeredItems, input.items)))
         ) {
           await clearOrderPhone(db, tenantId, input.orderId);
           await db.query(
-            `update request set state = 'not_requested', exit_reason = 'suppressed', scheduled_at = null
+            `update request set state = 'not_requested', exit_reason = 'paused', scheduled_at = null
              where tenant_id = $1 and order_id = $2 and state in ('waiting_for_trigger','scheduled')`,
             [tenantId, input.orderId],
           );
