@@ -112,6 +112,10 @@ try {
           await more.textContent(),
           themeBlock ? "Voir plus d’avis" : "Cargar más reseñas",
         );
+        const list = page.locator("archway-all-reviews");
+        assert.equal(await list.locator("h2").textContent(), labels.customer_reviews);
+        assert.equal(await list.locator("[part=chip]").textContent(), labels.with_media);
+        assert.equal(await list.locator("option:checked").textContent(), labels.sort_most_recent);
         assert.equal(await tiles.count(), 2);
         await page.keyboard.press("Tab");
         assert(await focused(tiles.first()));

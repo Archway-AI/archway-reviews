@@ -147,6 +147,16 @@ describe("theme widget strings", () => {
     const strings = data.archway_reviews!.widget!;
     const expected: Record<string, unknown> = {
       reviews: strings.reviews,
+      customer_reviews: strings.customer_reviews,
+      with_media: strings.with_media,
+      clear_filters: strings.clear_filters,
+      no_matches: strings.no_matches,
+      sort_reviews: strings.sort_reviews,
+      sort_most_recent: strings.sort_most_recent,
+      sort_most_helpful: strings.sort_most_helpful,
+      sort_highest_rating: strings.sort_highest_rating,
+      sort_lowest_rating: strings.sort_lowest_rating,
+      sort_with_media: strings.sort_with_media,
       verified_only: strings.verified_only,
       filter_reviews: strings.filter_reviews,
       remove_filter: strings.remove_filter,

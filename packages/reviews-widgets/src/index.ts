@@ -186,6 +186,14 @@ export function widgetTrustLabels(tag?: string) {
     recent_media: s.recentMedia,
     ...CAROUSEL_LABELS[locale],
     ...RATING_LABELS[locale],
+    ...(locale === "pt" && /^pt[-_]pt(?:[-_]|$)/i.test(tag?.trim() ?? "")
+      ? {
+          with_media: "Com fotografias e vídeo",
+          sort_highest_rating: "Classificação mais alta",
+          sort_lowest_rating: "Classificação mais baixa",
+          no_reviews: "Ainda não existem avaliações",
+        }
+      : {}),
     stars_label: s.starsLabel,
     note_insider: s.noteInsider,
     note_incentive: s.noteIncentivized,

@@ -233,6 +233,13 @@ describe("plurals and numbers", () => {
 });
 
 describe("trust labels for signed and imported reviews", () => {
+  it("keeps Portuguese display variants distinct without changing API language", () => {
+    expect(widgetTrustLabels(" PT_pt ").no_reviews).toBe("Ainda não existem avaliações");
+    expect(widgetTrustLabels("pt-BR").no_reviews).toBe("Ainda não há avaliações");
+    expect(widgetTrustLabels("pt-x-PT")).toEqual(widgetTrustLabels("pt"));
+    expect(widgetTrustLabels("pt-PT-!")).toEqual(widgetTrustLabels("en"));
+  });
+
   it.each(WIDGET_LOCALES)(
     "%s shows independent, localized explanations and specific disclosures",
     (locale) => {
