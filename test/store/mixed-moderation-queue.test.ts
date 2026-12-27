@@ -79,11 +79,18 @@ describe("mixed moderation queue", () => {
     await w.close();
   });
 
+  // Each new subject can hold a transaction-scoped lock. Bound the fixture
+  // writes independently of the history size, including the final partial batch.
+  function* batches(count: number, start = 1) {
+    for (let first = start; first < start + count; first += 1000)
+      yield [first, Math.min(first + 999, start + count - 1)] as const;
+  }
   // Historical photos arrive in the opposite order to their review dates.
   async function seed(text: number, media: number, { history = 0, olderText = false } = {}) {
     const { id } = await w.tenant();
-    await w.pool.query(
-      `with created as (
+    for (const [first, last] of batches(text + media + history)) {
+      await w.pool.query(
+        `with created as (
          insert into review (tenant_id, subject_kind, product_id, source, collection_method,
            app_verification_status, verification_method, state, current_revision, published_revision, published_rating,
            submitted_at, created_at, updated_at)
@@ -91,7 +98,7 @@ describe("mixed moderation queue", () => {
            case when n > $3 then 'published' else 'pending' end::publication_state, 1,
            case when n > $3 then 1 end, case when n > $3 then 1 + n % 5 end,
            $2::timestamptz - (n + case when n <= $3 then $6::int else 0 end) * interval '1 minute', $2, $2
-         from generate_series(1, $3::int + $4::int + $5::int) n
+         from generate_series($5::int, $7::int) n
          returning tenant_id, id, product_id, submitted_at
        ), revisions as (
          insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
@@ -107,8 +114,9 @@ describe("mixed moderation queue", () => {
        select p.tenant_id, p.id, p.storage_key, 'image/jpeg', 20, repeat('a', 64),
          $2::timestamptz - (1 + $3 + $4 - c.product_id::int) * interval '1 millisecond'
        from photos p join created c on p.review_id = c.id`,
-      [id, w.clock.now(), text, media, history, olderText ? text + media : 0],
-    );
+        [id, w.clock.now(), text, media, first, olderText ? text + media : 0, last],
+      );
+    }
     return id;
   }
 
@@ -250,14 +258,15 @@ describe("mixed moderation queue", () => {
       }
 
       async function addPhotos(pending: boolean) {
-        const inserted = await w.pool.query(
-          `with media as (
+        for (const [first, last] of batches(history, 402)) {
+          const inserted = await w.pool.query(
+            `with media as (
              insert into review_media (tenant_id, review_id, kind, storage_key, status, requires_media_approval)
              select tenant_id, id, 'image',
                (case when $3 then 'fresh/' else 'old/' end) || id,
                (case when $3 then 'pending' when product_id::int % 5 = 0 then 'rejected' else 'published' end)::media_status,
                $3
-             from review where tenant_id=$1 and product_id::int > 401
+             from review where tenant_id=$1 and product_id::int between $4 and $5
              returning tenant_id, review_id, id, storage_key
            )
            insert into review_media_blob (tenant_id, media_id, storage_key, mime_type, byte_length, sha256, created_at)
@@ -266,18 +275,21 @@ describe("mixed moderation queue", () => {
              case when $3 then $2::timestamptz - interval '1 second' + r.product_id::int * interval '1 microsecond'
                else r.submitted_at + interval '1 minute' end
            from media m join review r on r.tenant_id = m.tenant_id and r.id = m.review_id`,
-          [...params, pending],
-        );
-        expect(inserted.rowCount).toBe(history);
+            [...params, pending, first, last],
+          );
+          expect(inserted.rowCount).toBe(last - first + 1);
+        }
       }
 
       await check("reviews");
       await addPhotos(false);
       await check("settled");
-      const rejected = await w.pool.query(
-        `with edited as (
+      let rejectedCount = 0;
+      for (const [first, last] of batches(history, 402)) {
+        const rejected = await w.pool.query(
+          `with edited as (
            update review set current_revision = 2, edited_at=submitted_at + interval '2 minutes'
-           where tenant_id=$1 and product_id::int > 401 and product_id::int % 10 = 2
+           where tenant_id=$1 and product_id::int between $2 and $3 and product_id::int % 10 = 2
            returning tenant_id,id,edited_at
          ), drafts as (
            insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
@@ -289,9 +301,11 @@ describe("mixed moderation queue", () => {
          select tenant_id,review_id,2,'revision','reject','unrelated','{"kind":"span","quote":"edit"}',
            'person','fixture','moderator','published','published','reject/' || review_id,
            submitted_at + interval '1 minute' from drafts`,
-        [tenantId],
-      );
-      expect(rejected.rowCount).toBe(Math.ceil(history / 10));
+          [tenantId, first, last],
+        );
+        rejectedCount += rejected.rowCount ?? 0;
+      }
+      expect(rejectedCount).toBe(Math.ceil(history / 10));
       await check("rejected edits");
       await addPhotos(true);
       await check("pending uploads", true);
