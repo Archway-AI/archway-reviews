@@ -44,22 +44,83 @@ const REVIEW_CHANGE = new RegExp(
   "i",
 );
 const REMEDY = /\b(?:refund|coupon|discount|gift|credit|replacement|voucher|cashback)s?\b/i;
+
+// foldForChecks removes accents and readings collapses runs of whitespace.
+// Match phrases directed at the reviewer. "Demanda" can just mean demand.
+function spanishPhrases(...phrases: string[]) {
+  return new RegExp("\\b(?:" + phrases.join("|") + ")\\b", "gi");
+}
+
+const SPANISH: Record<ReplyLintRule, RegExp> = {
+  legal_threat: spanishPhrases(
+    "(?:te|le|lo|la|les|os) (?:demandare(?:mos)?|denunciare(?:mos)?|(?:voy|vamos) a (?:demandar|denunciar))",
+    "(?:voy|vamos) a (?:demandar|denunciar)(?:te|le|lo|la|les|os)",
+    "(?:te|le|lo|la|les|os) llevare(?:mos)? (?:a juicio|a los tribunales)",
+    "(?:iniciar|emprender|tomar|ejercer)e(?:mos)? (?:acciones|medidas) legales",
+    "(?:voy|vamos) a (?:iniciar|emprender|tomar|ejercer) (?:acciones|medidas) legales",
+    "(?:presentare|interpondre|pondre)(?:mos)? (?:una )?(?:demanda|denuncia)",
+    "nos veremos en (?:los tribunales|el juzgado)",
+    "(?:nuestr[oa]s?|mis?) abogad[oa]s? (?:se pondran? en contacto (?:contigo|con usted)|(?:te|le) contactaran?)",
+  ),
+  public_accusation: spanishPhrases(
+    "(?:eres|usted es|es usted|sois|ustedes son) (?:un(?:a|os|as)? )?(?:mentiros[oa]s?|estafador(?:a|es|as)?)",
+    "(?:estas|usted (?:nos )?esta|esta usted|estais|ustedes estan) mintiendo",
+    "mientes|usted miente|mentiste|has mentido|deja de mentir",
+    "(?:esto|eso|(?:tu|su) (?:resena|comentario|opinion)) es una mentira",
+    "(?:tu|su|esta) (?:resena|opinion|valoracion|critica) es (?:completamente |totalmente )?(?:falsa|inventada|fabricada|fraudulenta)",
+    "(?:esta|esa) es una resena falsa",
+    "(?:tu|su|este) comentario es (?:falso|inventado|fabricado|fraudulento)",
+  ),
+  conditional_incentive: spanishPhrases(
+    "(?:(?:cambi|borr|retir|elimin|quit|edit|mejor)(?:a[rsnd]?|e[ns]?)|(?:actualiz|modific)a[rsnd]?|(?:actualic|modifiqu)e[ns]?|sub(?:ir|e[sn]?|a[sn]?)) " +
+      "(?:tu|su|la|esta|esa|una|el|este|ese|un) (?:(?:mala|mal|negativa|negativo) )?" +
+      "(?:resena|opinion|valoracion|calificacion|puntuacion|comentario|critica)",
+  ),
+};
+const SPANISH_BENEFIT =
+  /\b(?:reembols(?:os?|amos|are(?:mos)?)|devolucion(?:es)?|descuentos?|cupon(?:es)?|regalos?|creditos?|reemplazos?|vale de compra|devolv(?:emos|ere(?:mos)?) (?:el|tu|su) dinero)\b/i;
+const DENIAL = /\b(?:no|nunca|jamas|tampoco) (?:nos |decimos que |creemos que )?$/i;
+const NO_CHANGE_REQUIRED =
+  /\b(?:no|sin|aunque|independientemente|libre de|si quieres|si deseas|si decides)(?: [a-z]+){0,5} $/i;
+
+function spanishMatch(rule: ReplyLintRule, text: string): string | undefined {
+  for (const match of text.matchAll(SPANISH[rule])) {
+    const before = text.slice(Math.max(0, match.index - 80), match.index);
+    if (rule !== "conditional_incentive") {
+      if (!DENIAL.test(before)) return match[0];
+      continue;
+    }
+    // A refund and an optional edit can appear together. Require a nearby
+    // benefit, and never return the intervening customer text in a hit.
+    const end = match.index + match[0].length;
+    const after = text.slice(end, end + 120);
+    if (NO_CHANGE_REQUIRED.test(before) && !/\b(?:si no|hasta que) $/i.test(before)) continue;
+    if (
+      /\bpuede[sn]? $/i.test(before) &&
+      !/^ (?:a cambio de|para recibir|para obtener) /i.test(after)
+    )
+      continue;
+    const benefit = SPANISH_BENEFIT.exec(before) ?? SPANISH_BENEFIT.exec(after);
+    if (benefit) return match[0] + " … " + benefit[0];
+  }
+}
+
 const SEPARATOR_BETWEEN_LETTERS = /(?<=\p{L})[-._/\\]+(?=\p{L})/gu;
 const SPACE_RUN = /\s+/g;
 
 function readings(body: string): readonly string[] {
   const folded = foldForChecks(body).replace(SPACE_RUN, " ");
-  return [
-    folded.replace(SEPARATOR_BETWEEN_LETTERS, " "),
-    folded.replace(SEPARATOR_BETWEEN_LETTERS, ""),
-  ];
+  const spaced = folded.replace(SEPARATOR_BETWEEN_LETTERS, " ");
+  return spaced === folded ? [folded] : [spaced, folded.replace(SEPARATOR_BETWEEN_LETTERS, "")];
 }
 
 export function lintMerchantReply(body: string): ReplyLintResult {
   const hits: ReplyLintHit[] = [];
   const texts = readings(body);
   for (const { rule, re } of RULES) {
-    const match = texts.map((text) => re.exec(text)?.[0]).find(Boolean);
+    const match =
+      texts.map((text) => re.exec(text)?.[0]).find(Boolean) ??
+      texts.map((text) => spanishMatch(rule, text)).find(Boolean);
     if (match) hits.push({ rule, match });
   }
   if (!hits.some((hit) => hit.rule === "conditional_incentive")) {
