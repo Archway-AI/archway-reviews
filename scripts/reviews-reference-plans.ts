@@ -301,6 +301,13 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/vendor-csv-fidelity.test.ts"],
   },
   {
+    id: "M05",
+    tasks: ["Copy approved photos", "Resume an interrupted transfer", "Replace expired links"],
+    scope:
+      "Synthetic pictures on three CSV formats and both hosts. Exercises cursor resume, a refused link replaced on an incomplete row and individual approval before display. No license validation, same-count replacement or live provider.",
+    files: ["test/service/import-pictures.test.ts", "apps/admin/test/import-screen.test.tsx"],
+  },
+  {
     id: "M06",
     tasks: ["Recheck purchase evidence"],
     scope:

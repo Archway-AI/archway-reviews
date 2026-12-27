@@ -177,6 +177,18 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Leave a private note")).toContain("test/api/team-handoff.test.ts");
     expect(files("Tag a review")).toContain("scripts/check-studio-inbox.mjs");
     expect(files("Assign a teammate")).toEqual([]);
+    for (const task of [
+      "Copy approved photos",
+      "Resume an interrupted transfer",
+      "Replace expired links",
+    ]) {
+      expect(files(task)).toEqual([
+        "test/service/import-pictures.test.ts",
+        "apps/admin/test/import-screen.test.tsx",
+      ]);
+    }
+    expect(files("Verify reuse permission")).toEqual([]);
+    expect(files("Copy video")).toEqual([]);
     expect(files("Open the linked support case")).toEqual([]);
     expect(files("Review claims against evidence")).toContain(
       "apps/admin/test/r4-reviews-drafts.test.tsx",
