@@ -339,3 +339,20 @@ it.each([
 ])("withholds indirect and non-shoe descriptions in %s", (text) => {
   expect([...fitExcerpts(text, "es")]).toEqual([]);
 });
+
+it.each([
+  "El paquete llegó ayer y es de ancho normal.",
+  "El pedido llegó hoy. Es estrecho a los lados.",
+  "El paquete llegó ayer, el ancho es normal.",
+  "El paquete llegó ayer y viene estrecho de ancho.",
+  "La suela es flexible y es estrecha a los lados.",
+])("does not treat the size of another object as a fit claim in %s", (text) => {
+  expect([...fitExcerpts(text, "es")]).toEqual([]);
+});
+
+it.each([
+  ["El paquete llegó ayer y las zapatillas son estrechas.", "las zapatillas son estrechas."],
+  ["El paquete llegó ayer. Me quedan estrechas de ancho.", "Me quedan estrechas de ancho."],
+])("preserves explicit shoe observations after delivery in %s", (text, expected) => {
+  expect([...fitExcerpts(text, "es")]).toEqual([["narrow", expected]]);
+});

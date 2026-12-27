@@ -94,6 +94,8 @@ export function spanishFitExcerpts(body: string) {
   const found = new Map<FitSignal, string>();
   if (!/(?:estrech|angost|anch|ampli|aprieta|horma)/i.test(body)) return found;
   let hasContext = false;
+  let packageMentioned = false;
+  let separateObject = false;
   for (const quote of body.trim().split(/(?<=[.!?])\s+/u)) {
     if (quote.length > 240) return new Map<FitSignal, string>();
     const parts = quote.split(/,? (?:pero|y) |[,;] /i);
@@ -107,7 +109,21 @@ export function spanishFitExcerpts(body: string) {
       first,
     );
     for (const [index, clause] of clauses.entries()) {
-      if (index === contextIndex || directLength.test(clause)) continue;
+      if (index === contextIndex) {
+        // A later subjectless adjective can refer to the package or a separate component.
+        if (/^el (?:paquete|pedido) /.test(clause)) packageMentioned = true;
+        if (appearance.test(clause) || delivery.test(clause)) separateObject = true;
+        continue;
+      }
+      if (directLength.test(clause)) continue;
+      if (separateObject && /^(?:(?:para|a) m[ií] )?(?:es|viene|queda|resulta) /.test(clause))
+        return new Map<FitSignal, string>();
+      if (
+        packageMentioned &&
+        !footwear.test(clause) &&
+        !/(?:^| )(?:me|puntera|horma|antepi[eé]|dedos)(?: |$)/.test(clause)
+      )
+        return new Map<FitSignal, string>();
       if (triedShoes && index === 0 && clauses.length === 2) continue;
       let observation = clause;
       if (triedShoes && index === 1 && /^me quedan? /.test(clause))
