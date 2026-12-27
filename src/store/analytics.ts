@@ -105,6 +105,8 @@ export async function readAnalytics(
 
   // A reminder is an observation on the original order. Fold all sent steps
   // before counting orders, even if several messages recorded the same event.
+  // The signed-link unique index gives one live review per order and product.
+  // Several products can contribute to one published order. Never add the rows.
   type Outcomes = NonNullable<ReviewAnalytics["requestCohort"]>;
   type Requests = ReviewAnalytics["requests"] & Omit<Outcomes, "measuredAt">;
   const { rows: requestRows } = await db.query<Requests>(
@@ -123,6 +125,18 @@ export async function readAnalytics(
        where q.tenant_id = $1 and q.step = 'first' and q.state in ${accepted} and q.sent_at <= $5
          and ($3::timestamptz is null or q.sent_at >= $3)
        group by q.tenant_id, q.order_id, q.sent_at
+     ), reviewed_products as (
+       select v.order_id, v.product_id collate "C" as product_id, v.state = 'published' as published
+       from orders o join review v on v.tenant_id = o.tenant_id and v.order_id = o.order_id
+       where o.selected and o.reviewed and v.state <> 'erased'
+         and v.verification_method = 'signed_link' and v.source = 'request_email'
+         and v.product_id is not null and v.submitted_at between o.sent_at and $5
+     ), leading_products as (
+       select product_id as "productId", count(*) as submitted,
+         count(*) filter (where published) as published
+       from reviewed_products
+       where product_id ~ '^[A-Za-z0-9_:./-]{1,128}$'
+       group by product_id order by submitted desc, product_id limit ${TOP_PRODUCTS}
      )
      select count(*) filter (where selected)::int as sent,
        count(*) filter (where ${inPrevious("sent_at")})::int as "previousSent",
@@ -131,12 +145,9 @@ export async function readAnalytics(
        count(*) filter (where selected and opened)::int as opened,
        count(*) filter (where selected and clicked)::int as clicked,
        count(*) filter (where selected and bounced)::int as bounced,
-       count(*) filter (where selected and reviewed and exists (
-         select 1 from review v
-         where v.tenant_id = orders.tenant_id and v.order_id = orders.order_id
-           and v.state = 'published' and v.verification_method = 'signed_link'
-           and v.product_id is not null and v.source = 'request_email'
-           and v.submitted_at between orders.sent_at and $5))::int as published,
+       (select count(distinct order_id)::int from reviewed_products where published) as published,
+       (select coalesce(json_agg(p order by submitted desc, "productId"), '[]')
+        from leading_products p) as products,
        (select json_build_object(
          'due', count(*),
          'sent', count(*) filter (where confirmed),
