@@ -174,6 +174,10 @@ it("keeps current fixture pointers separate from build results and host verifica
       "test/service/reconcile-review-ledger.test.ts",
     ]);
     expect(files("Escalate a decision")).toContain("test/service/review-follow-up.test.ts");
+    expect(files("Leave a private note")).toContain("test/api/team-handoff.test.ts");
+    expect(files("Tag a review")).toContain("scripts/check-studio-inbox.mjs");
+    expect(files("Assign a teammate")).toEqual([]);
+    expect(files("Open the linked support case")).toEqual([]);
     expect(files("Review claims against evidence")).toContain(
       "apps/admin/test/r4-reviews-drafts.test.tsx",
     );

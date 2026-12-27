@@ -117,6 +117,14 @@ Exit 0 means all supplied buckets agree. Exit 1 reports candidate minus source b
 - **Storefront API** accepts `variantId` and up to six distinct attributes, for example `?variantId=blue&attribute.fit=Large&attribute.style=Classic&verifiedOnly=true`. The legacy attribute pair is still accepted. Counts follow the filtered list. Headline ratings remain unfiltered. See [combined widget controls and their limits](storefront-filters.md).
 - **Fit evidence** in the review drawer is fetched on demand. The shopper route is `GET /v1/public/{publicKey}/products/{productId}/fit-evidence?variantId=blue`. Responses are uncached and use active, published revisions for this store and product. Review links are API paths. Each 28-day period uses up to 500 recent English or untagged reviews by default. Choosing [Spanish](fit-spanish.md) limits both periods to Spanish reviews. Below three current matches the fallback is to read reviews. To report a change in narrow-fit share, each period needs at least ten reviews, at least three distinct reviews with width evidence and no truncation. A null change means insufficient evidence. A zero change means the shares agree at the displayed precision. These thresholds are provisional. This is a descriptive signal. Validate before turning it into shopper copy.
 
+### Hand off a decided review
+
+In **All reviews**, open the review and its team follow-up. The owner or a lead can choose **Hand off to team**. Check any unsaved tags and the private note. **Save follow-up** saves those edits, releases the claim and escalates the review together. **Undo assignment change** cancels the staged assignment change before saving. If another operator has edited the record, check the current version before retrying. Discarding the draft also discards unsaved note and tag edits.
+
+Another authorized operator can open **Unassigned escalations**, review the note and claim the review. A handoff leaves the publication decision intact. It sends no message and gives no particular coworker a claim. A named assignment still requires a trusted, current list of eligible operators in that store. Pending reviews keep their separate rating-blind escalation flow.
+
+Run `REVIEWS_QUEUE_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/api/team-handoff.test.ts` with a disposable PostgreSQL 18 cluster and `TEST_DATABASE_URL` unset. The Commerce benchmark compares one combined save with two sequential saves over the same API. The follow-up already permits a combined save. The shortcut makes that operation explicit.
+
 ## Build verification records
 
 Run [the generator](../scripts/reviews-scorecard.ts) separately for each licensed tier, region, host and build. Store results in a restricted QA location. Example using shell variables for the real tier and region follows.

@@ -605,8 +605,13 @@ export const localChecks: LocalCheck[] = [
     id: "R06",
     tasks: ["Tag a review", "Leave a private note"],
     scope:
-      "Team-only notes, self-assignment and escalation. Delegation and linked tickets remain open.",
-    files: ["test/service/review-follow-up.test.ts", "apps/admin/test/follow-up.test.tsx"],
+      "Private tags and notes through self-claim and handoff to the unassigned escalation queue on both synthetic hosts. Named delegation and linked tickets remain open.",
+    files: [
+      "test/service/review-follow-up.test.ts",
+      "apps/admin/test/follow-up.test.tsx",
+      "test/api/team-handoff.test.ts",
+      "scripts/check-studio-inbox.mjs",
+    ],
   },
   {
     id: "R07",
