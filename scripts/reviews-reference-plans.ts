@@ -205,6 +205,17 @@ type LocalCheck = {
 export const localChecks: LocalCheck[] = [
   {
     id: "M01",
+    tasks: ["Parse translated headers"],
+    scope:
+      "Curated Spanish CSV heading templates, including local Studio preview and repeat import on both tenant types. Unknown status values stay held. No confirmation of vendor export editions or general translation.",
+    files: [
+      "test/domain/csv-headings.test.ts",
+      "apps/admin/test/review-migration.test.tsx",
+      "test/service/migration-cutover.test.ts",
+    ],
+  },
+  {
+    id: "M01",
     tasks: ["Account for rating-only rows"],
     scope: "Rating-only product row in the small synthetic cutover.",
     files: ["test/service/migration-cutover.test.ts"],
@@ -826,9 +837,10 @@ export const localChecks: LocalCheck[] = [
     id: "S06",
     tasks: ["Surface counterexamples", "Abstain with sparse evidence", "Refresh after erasure"],
     scope:
-      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Spanish permits brief delivery, wear and appearance comments alongside one width direction. No general product advice.",
+      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. A single quote can include opposite directions for explicit shoe sides or fit areas. Ambiguous descriptions may be missed. No general product advice.",
     files: [
       "test/domain/fit-evidence.test.ts",
+      "test/domain/fit-spanish.test.ts",
       "test/service/fit-evidence.test.ts",
       "test/service/fit-spanish.test.ts",
     ],
@@ -911,7 +923,7 @@ export const localChecks: LocalCheck[] = [
   },
   ...Object.entries({
     Delivery:
-      "The signed points award identifies the buyer on the correct host. The recipient verifies the signature in a capture transport.",
+      "The signed points award identifies the buyer on the correct host. The test verifies the signature on the captured request.",
     Retry:
       "A simulated HTTP 503 triggers one retry with a fresh signature timestamp, stable issuance time and stable event ID.",
     Disconnect:
@@ -925,9 +937,9 @@ export const localChecks: LocalCheck[] = [
   })),
   ...Object.entries({
     Delivery:
-      "A published review produces one Klaviyo event and private Gorgias and Zendesk tickets. Replaying the event adds no deliveries.",
+      "A published review produces one Klaviyo event, a Gorgias internal note and a private Zendesk comment. Replaying the event adds no deliveries.",
     Retry:
-      "HTTP 429 delays each delivery for two minutes. The retry preserves the body and completes once.",
+      "HTTP 429 with a 120-second Retry-After delays each delivery for two minutes. The retry preserves the body and completes once.",
     Disconnect:
       "Deleting and recreating the connector drops pending retries in one shop without interrupting the other shop.",
   }).map(([stage, scope]) => ({

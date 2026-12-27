@@ -150,6 +150,11 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
     const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
     const shopify = host === "Shopify Plus";
+    expect(files("Parse translated headers")).toEqual([
+      "test/domain/csv-headings.test.ts",
+      "apps/admin/test/review-migration.test.tsx",
+      "test/service/migration-cutover.test.ts",
+    ]);
     for (const task of [
       "Match multiline records",
       "Preserve source dates",
