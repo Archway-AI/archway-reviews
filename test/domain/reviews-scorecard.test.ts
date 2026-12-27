@@ -241,7 +241,7 @@ it("keeps current fixture pointers separate from build results and host verifica
       ["Removal", ["test/api/multi-product-journey.test.ts"]],
     ]);
     expect(files("Roll back writers")).toEqual(
-      vendor === "Yotpo" && shopify ? ["test/service/migration-switch-recovery.test.ts"] : [],
+      shopify ? ["test/service/migration-switch-recovery.test.ts"] : [],
     );
     expect(files("Explain trust indicators")).toContain(
       "packages/reviews-widgets/scripts/verify-trust.mjs",

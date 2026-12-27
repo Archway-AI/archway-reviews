@@ -365,11 +365,10 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M10",
-    vendor: "Yotpo",
     host: "Shopify Plus",
     tasks: ["Roll back writers"],
     scope:
-      "Synthetic pause and resume of captured Shopify rating writes after Yotpo recovery. Open jobs remain queued. No prior-provider restoration.",
+      "Synthetic pause and resume of captured Shopify rating writes after each vendor import recovers. Open jobs remain queued. No prior-provider restoration.",
     files: ["test/service/migration-switch-recovery.test.ts"],
   },
   {
@@ -533,9 +532,11 @@ export const localChecks: LocalCheck[] = [
       "Retry without sending twice",
     ],
     scope:
-      "Sample Studio and capture sender. Replay protection requires the original command UUID.",
+      "Studio and capture sender. Saved status distinguishes a queue receipt, acceptance and uncertainty. Replay protection requires the original command UUID. No buyer delivery proof.",
     files: [
       "test/service/replies-and-mcp.test.ts",
+      "test/api/r7-admin-client-contract.test.ts",
+      "apps/admin/test/reply-emailed-once.test.tsx",
       "apps/admin/test/r4-reviews-drafts.test.tsx",
       "scripts/check-studio-inbox.mjs",
     ],

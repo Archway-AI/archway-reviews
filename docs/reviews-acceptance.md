@@ -2,7 +2,11 @@
 
 Use a clean checkout with Node 24, pnpm 10.34.7 and local PostgreSQL 18. Use only the generated fixtures and capture adapters. None of these tests authorizes a merchant cutover. Follow the [pilot runbook](pilot-cutover-runbook.md) for writer ownership and approval.
 
-## Recover an interrupted Yotpo overlap
+## Recover an interrupted import
+
+Use the [six-case recovery procedure](migration-switch-recovery.md) for Yotpo, Judge.me and Okendo on both hosts. The initial Yotpo-only results below are a historical baseline. The Commerce fixture has no Shopify writer.
+
+For the native rating comparison, see [memory and timing results](rating-file-memory.md). For held email attempts and publication checks, follow [reply delivery recovery](reply-delivery.md).
 
 ```sh
 unset TEST_DATABASE_URL
