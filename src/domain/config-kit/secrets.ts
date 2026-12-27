@@ -56,14 +56,17 @@ export const FORBIDDEN_SECRET_FIELD_NAMES = [
   "bridgeToken",
 ] as const;
 
-const SECRET_REF_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}$/;
+const SECRET_REF_IDENTIFIER_PATTERN = /^[A-Za-z0-9_./:-]{1,128}$/;
 const PLAIN_ENGLISH_WORD_PATTERN = /^[A-Za-z]?[a-z]+$/;
+const SHORT_WORD_PATTERN = /^[A-Za-z][a-z]{0,22}$/;
+const SHORT_NUMBER_PATTERN = /^\d{1,4}$/;
+// Callers send texts of up to 1 MB. No pattern below may read the same stretch once per start.
 const AUTH_HEADER_SCHEME_PATTERN =
   /(?:^|[\s=:'"`(,[{])authorization\s*[:=]\s*(?:bearer|basic)\s+(\$\{[A-Z_][A-Z0-9_]{0,127}\}|[^\s'"`,)\]}]{8,})/gi;
 const BEARER_OR_BASIC_TOKEN_PATTERN =
   /(?:^|[\s=:'"`(,[{])(?:bearer|basic)\s+(\$\{[A-Z_][A-Z0-9_]{0,127}\}|[^\s'"`,)\]}]{16,})/gi;
 const URL_EMBEDDED_CREDENTIALS_PATTERN =
-  /\b[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
+  /[a-z][a-z0-9+.-]{0,31}:\/\/(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
 const URL_PLACEHOLDER_CREDENTIALS_PATTERN =
   /^[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]*|\$\{[A-Z_][A-Z0-9_]{0,127}\}):\$\{[A-Z_][A-Z0-9_]{0,127}\}@[^\s/]+$/i;
 
@@ -117,12 +120,12 @@ function buildRawSecretRules(): readonly RawSecretRule[] {
     },
     {
       rule: "pem_private_key",
-      pattern: new RegExp(`${pemBegin}\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY${pemEnd}`),
+      pattern: new RegExp(`${pemBegin}(?=\\s)[A-Z0-9\\s]*?\\sPRIVATE KEY${pemEnd}`),
     },
     {
       rule: "jwt_token",
       pattern: new RegExp(
-        `\\b${jwtPrefix}[A-Za-z0-9_-]{8,}\\.${jwtPrefix}[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b`,
+        `\\.${jwtPrefix}(?<=\\b${jwtPrefix}[A-Za-z0-9_-]{8,}\\.${jwtPrefix})[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b`,
       ),
     },
     {
@@ -132,7 +135,7 @@ function buildRawSecretRules(): readonly RawSecretRule[] {
     {
       rule: "provider_sk_key",
       pattern: new RegExp(
-        `(?:^|[\\s=:'"\`(,[{/:])${providerSkPrefix}(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\\b`,
+        `(?:^|[\\s=:'"\`(,[{/:])${providerSkPrefix}(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|(?:[A-Za-z0-9]{1,12}-){0,3}(?=[A-Za-z0-9_]*[0-9A-Z])[A-Za-z0-9_]{16,})\\b`,
       ),
     },
     {
@@ -172,9 +175,19 @@ function buildRawSecretRules(): readonly RawSecretRule[] {
 
 const RAW_SECRET_RULES: readonly RawSecretRule[] = buildRawSecretRules();
 
+/** Shop text such as "2-step-cleanser-and-toner", which also follows "basic" or "bearer". */
+function isHyphenatedWords(token: string): boolean {
+  const parts = token.split("-");
+  return (
+    parts.length > 1 &&
+    parts.some((part) => part.length >= 3 && SHORT_WORD_PATTERN.test(part)) &&
+    parts.every((part) => SHORT_WORD_PATTERN.test(part) || SHORT_NUMBER_PATTERN.test(part))
+  );
+}
+
 function isCredentialShapedToken(token: string): boolean {
-  if (token.length >= 24) return true;
-  return !PLAIN_ENGLISH_WORD_PATTERN.test(token);
+  if (isHyphenatedWords(token)) return false;
+  return token.length >= 24 || !PLAIN_ENGLISH_WORD_PATTERN.test(token);
 }
 
 /**

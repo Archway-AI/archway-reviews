@@ -240,7 +240,7 @@ const RAW_SECRET_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern:
   },
   {
     rule: "jwt_token",
-    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+    pattern: /\.eyJ(?<=\beyJ[A-Za-z0-9_-]{8,}\.eyJ)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
   },
   {
     rule: "embedded_url_credentials",
@@ -252,12 +252,13 @@ const RAW_SECRET_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern:
   },
   {
     rule: "bearer_token",
-    pattern: /\bBearer\s+(?=[A-Za-z0-9+/_.-]{12,}=*\b)(?=.*[0-9_.-])[A-Za-z0-9+/_.-]+={0,2}\b/,
+    pattern:
+      /\bBearer\s+(?=[A-Za-z0-9+/_.-]{12,}=*\b)(?=[A-Za-z0-9+/_.-]*[0-9_.-])[A-Za-z0-9+/_.-]+={0,2}\b/,
   },
   {
     rule: "basic_auth_credential",
     pattern:
-      /\bBasic\s+(?:[A-Za-z0-9+/]{12,}={1,2}|(?=[A-Za-z0-9+/]{12,}\b)(?:(?=.*[0-9+/])|(?=.*[a-z][A-Z]))[A-Za-z0-9+/]+)\b/,
+      /\bBasic\s+(?:[A-Za-z0-9+/]{12,}={1,2}|(?=[A-Za-z0-9+/]{12,}\b)(?:(?=[A-Za-z0-9+/]*[0-9+/])|(?=[A-Za-z0-9+/]*[a-z][A-Z]))[A-Za-z0-9+/]+)\b/,
   },
   {
     rule: "pem_private_key",

@@ -18,6 +18,6 @@ allowed-tools: reviews_config_export reviews_config_validate reviews_config_diff
 
 ## Approval guards
 
-- Review every deletion in the diff before passing `prune: true`.
+- Review every deletion in the diff before passing `prune: true`. When the diff removes something, the live apply also needs `authorize_destructive: true`, from a signed-in lead.
 - Review the `high` risk warning with a human lead before weakening moderation checks or enabling `auto_publish_clean`.
 - Give every integration credential as `credential_ref: { "$secretRef": "env:..." }`. Only a person may change `outbound_webhooks`, `retail_syndication_targets` or `ecosystem_integrations`; an agent export shows them as `redacted_sections`.

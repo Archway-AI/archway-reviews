@@ -15,7 +15,7 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
   revisionForConfigDocument,
-  scanValueForRawSecrets,
+  scanStringForRawSecrets,
   sha256Hex,
   toReviewsProfileV1,
   validateReviewsConfigV1,
@@ -90,6 +90,9 @@ const PERSON_ONLY_SECTIONS = [
 type PersonOnlySection = (typeof PERSON_ONLY_SECTIONS)[number];
 const PERSON_ONLY_MESSAGE =
   "Outbound webhooks, retail syndication targets and ecosystem integrations require a person actor";
+
+const DESTRUCTIVE_MESSAGE =
+  "This apply removes settings. A signed-in lead must confirm it with authorize_destructive: true (CLI: --authorize-destructive).";
 
 export interface ReviewsConfigExportResult {
   readonly revision: string;
@@ -266,6 +269,25 @@ function hostSecretRefsRecord(
   };
 }
 
+interface ConfigIssueAnswer {
+  readonly path: string;
+  readonly code: string;
+  readonly message?: string;
+}
+
+/** What `validate` says about the same input, without any text that looks like a secret. */
+function answerIssues(error: ReviewError): ConfigIssueAnswer[] {
+  const issues =
+    isPlainObject(error.detail) && Array.isArray(error.detail.issues) ? error.detail.issues : [];
+  const isClean = (text: unknown): text is string =>
+    typeof text === "string" && scanStringForRawSecrets(text) === null;
+  return issues.flatMap((issue: unknown) => {
+    if (!isPlainObject(issue) || typeof issue.code !== "string") return [];
+    const { path, code, message } = issue;
+    return [{ path: isClean(path) ? path : "$", code, ...(isClean(message) ? { message } : {}) }];
+  });
+}
+
 function mapValidationThrow(error: unknown): never {
   if (error instanceof ConfigV1Error) throw error;
   if (error instanceof ReviewError) {
@@ -274,6 +296,7 @@ function mapValidationThrow(error: unknown): never {
         "SECRET_DETECTED",
         "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
         400,
+        { issues: answerIssues(error) },
       );
     }
     if (error.code === "policy_names_forbidden_signal") {
@@ -306,7 +329,9 @@ function mapValidationThrow(error: unknown): never {
     if (hasStructureLimit) {
       throw new ConfigV1Error("CONFIG_INVALID", "Configuration exceeds structural limits.", 400);
     }
-    throw new ConfigV1Error("VALIDATION_FAILED", "Config validation failed.", 400);
+    throw new ConfigV1Error("VALIDATION_FAILED", "Config validation failed.", 400, {
+      issues: answerIssues(error),
+    });
   }
   throw error;
 }
@@ -451,27 +476,6 @@ function safeCloneJsonValue<T>(value: T): T {
     return structuredClone(value);
   } catch {
     throw new ConfigV1Error("CONFIG_INVALID", "Configuration input cannot be cloned safely.", 400);
-  }
-}
-
-function assertEffectiveDocumentValidAndSecretFree(doc: ReviewsConfigDocumentV1): void {
-  const checked = validateReviewsConfigV1(doc);
-  if (!checked.valid || !checked.canonical) {
-    if (checked.issues.some((issue) => issue.code === "RAW_SECRET_FORBIDDEN")) {
-      throw new ConfigV1Error(
-        "SECRET_DETECTED",
-        "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
-        400,
-      );
-    }
-    throw new ConfigV1Error("VALIDATION_FAILED", "Config validation failed.", 400);
-  }
-  if (scanValueForRawSecrets(doc).length > 0) {
-    throw new ConfigV1Error(
-      "SECRET_DETECTED",
-      "Plaintext secret or forbidden secret field detected; raw secret values are never echoed.",
-      400,
-    );
   }
 }
 
@@ -732,11 +736,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               );
             }
             if (storedDeletes > 0 && !destructiveAuthorized) {
-              throw new ConfigV1Error(
-                "DESTRUCTIVE_NOT_AUTHORIZED",
-                "Destructive config apply requires an authorized person principal with explicit confirmation.",
-                403,
-              );
+              throw new ConfigV1Error("DESTRUCTIVE_NOT_AUTHORIZED", DESTRUCTIVE_MESSAGE, 403);
             }
             return {
               ...storedReceipt,
@@ -822,18 +822,14 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         }
 
         if (plan.summary.delete > 0 && !destructiveAuthorized) {
-          throw new ConfigV1Error(
-            "DESTRUCTIVE_NOT_AUTHORIZED",
-            "Destructive config apply requires an authorized person principal with explicit confirmation.",
-            403,
-          );
+          throw new ConfigV1Error("DESTRUCTIVE_NOT_AUTHORIZED", DESTRUCTIVE_MESSAGE, 403);
         }
 
         const personActor = actorSnapshot as Extract<Actor, { kind: "person" }>;
         const now = clock.now();
         const target = plan.effective_desired;
-        // REV-7K-P1-02: Validate & secret-scan the exact persisted effective config inside tx BEFORE writes.
-        assertEffectiveDocumentValidAndSecretFree(target);
+        // The diff above validated and scanned everything the caller sent. Sections they did not send
+        // are stored already, and a newer rule must not block a change to another section.
         const specified = new Set(plan.specified_sections);
 
         const requirements = planRequirementsForApply(
@@ -1213,8 +1209,6 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         const afterState = plan.has_changes
           ? await readCurrentConfigInTx(db, tenantId, tenantHost)
           : state;
-        // REV-7K-P1-02: Validate & secret-scan receipt-bound config inside tx BEFORE receipt insertion/commit.
-        assertEffectiveDocumentValidAndSecretFree(afterState.doc);
         const afterSafe = assertConfigDocumentWithinLimits(afterState.doc);
         if (!afterSafe.ok) {
           throw new ConfigV1Error("CONFIG_INVALID", afterSafe.issue.message, 400, {

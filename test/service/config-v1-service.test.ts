@@ -523,6 +523,55 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     );
   });
 
+  it("changes one section although a rule refuses a stored value in another", async () => {
+    const { configV1, productGroups } = buildStack();
+    const { id } = await w.tenant();
+    // The admin page stores this title. The scan takes its second word for a sign-in.
+    const title = "Basic Moisturizing/Cleanser Duo";
+    await productGroups.upsertGroup(id, { groupKey: "duo", scope: "bundle", title });
+    const apply = async (resources: object, overlay?: Record<string, unknown>) => {
+      const doc = {
+        schema: REVIEWS_CONFIG_SCHEMA_ID,
+        schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+        resources,
+      };
+      const options = overlay ? { overlay } : {};
+      const plan = await configV1.diffConfigV1(id, doc, options);
+      return configV1.applyConfigV1(id, lead, doc, {
+        ...options,
+        dryRun: false,
+        expectedRevision: plan.base_revision,
+        planHash: plan.plan_hash,
+      });
+    };
+
+    await apply({ publish_policy: { deadline_days: 5 } });
+    const { resources } = (await configV1.exportConfigV1(id)).config;
+    expect(resources.publish_policy.deadline_days).toBe(5);
+    expect(resources.product_review_groups).toMatchObject([{ group_key: "duo", title }]);
+
+    // What is sent is still scanned, in the overlay too. The answer names the place, not the value.
+    const sent = { product_review_groups: [{ group_key: "duo", scope: "bundle", title }] };
+    const refused = {
+      code: "SECRET_DETECTED",
+      detail: {
+        issues: [
+          { path: "resources.product_review_groups[0].title", code: "RAW_SECRET_FORBIDDEN" },
+        ],
+      },
+    };
+    await expect(apply(sent)).rejects.toMatchObject(refused);
+    await expect(apply({}, { resources: sent })).rejects.toMatchObject({ code: "SECRET_DETECTED" });
+    const key = ["shpat", "a1B2c3D4e5F6g7H8i9J0"].join("_");
+    const echoed = await apply({ publish_policy: { [key]: 1 } }).catch((error: unknown) => error);
+    expect(JSON.stringify(echoed)).toContain("issues");
+    expect(JSON.stringify(echoed)).not.toContain(key);
+    await expect(apply({ publish_policy: { deadline_days: 0 } })).rejects.toMatchObject({
+      code: "VALIDATION_FAILED",
+      detail: { issues: [{ message: "deadline_days must be a whole number from 1 to 14" }] },
+    });
+  });
+
   it("enforces FORCE RLS tenant isolation and append-only immutability on config_apply_receipt", async () => {
     const { configV1 } = buildStack();
     const tenantA = await w.tenant("rls-cfg-a.myshopify.com");
