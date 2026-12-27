@@ -227,3 +227,78 @@ it.each([
   expect([...signals.keys()]).toEqual(expected);
   expect([...signals.values()].every((q) => q === body)).toBe(true);
 });
+
+it.each([
+  ["El envío fue rápido.", "La puntera es estrecha.", "narrow"],
+  ["Me encanta el diseño.", "Los zapatos me aprietan en los dedos.", "narrow"],
+  ["Las estrené ayer.", "Estas botas me quedan algo anchas.", "wide"],
+  ["La suela es flexible.", "Las zapatillas son de ancho normal.", "standard"],
+  ["El color es bonito.", "El ancho de las botas es el habitual.", "standard"],
+  ["Llegaron a tiempo.", "La puntera de estos zapatos es muy amplia.", "wide"],
+  ["Me gusta mucho el material.", "Son de horma estrecha.", "narrow"],
+  ["Las usé todo el día.", "El ancho me va perfecto.", "standard"],
+  ["La entrega fue puntual.", "Me quedan de ancho normal.", "standard"],
+  ["Son muy cómodas.", "La horma de las sandalias es ancha.", "wide"],
+  ["El paquete llegó ayer.", "En la zona de los dedos me aprietan.", "narrow"],
+] as const)("cites only the fit sentence alongside %s", (context, quote, direction) => {
+  for (const body of [context + " " + quote, quote + " " + context]) {
+    expect([...fitExcerpts(body, "es")]).toEqual([[direction, quote]]);
+    expect([...fitExcerpts(body + " Me confundí de par.", "es")]).toEqual([]);
+  }
+});
+
+it.each([
+  "El envío fue rápido. La puntera es estrecha. Los zapatos son anchos.",
+  "Las botas son estrechas. La suela es flexible. El ancho es normal.",
+  "Me gusta el material. Las botas son estrechas. Era otro modelo.",
+  "La entrega fue puntual. El ancho es normal según el vendedor.",
+  "Llegaron a tiempo. La puntera de mis zapatos anteriores es amplia.",
+  "La suela es flexible. La puntera de otros zapatos es estrecha.",
+  "Me encanta el color. La horma es ancha. Mi teléfono es 555 111 2222.",
+  "La horma es ancha. La entrega fue puntual en calle Luna.",
+  "Llegaron ayer. La puntera no es estrecha.",
+  "El color es bonito. El ancho de la caja es normal.",
+  "Son muy cómodas. De largo me quedan bien.",
+  "El material es suave. Me quedarían de ancho normal.",
+  "La entrega fue puntual. Me aprietan los cordones.",
+  "Las usé todo el día. La bota es ancha para mi hija.",
+  "La suela es flexible. Cuando las tenga miraré si son de horma ancha.",
+  "Me gusta el diseño, según mi amigo la puntera es amplia.",
+  "La puntera es amplia. El material es suave pero rectifico mi valoración.",
+  "Me gusta el diseño. El envío fue rápido.",
+])("withholds ambiguous or unsupported mixed feedback in %s", (body) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([]);
+});
+
+it.each([
+  ["Me gusta el color, pero la puntera es estrecha.", "la puntera es estrecha.", "narrow"],
+  ["La horma es ancha y el material es suave.", "La horma es ancha", "wide"],
+  ["La suela es flexible; el ancho es normal.", "el ancho es normal.", "standard"],
+  ["El envío fue rápido. Para mí la horma es amplia.", "Para mí la horma es amplia.", "wide"],
+  ["Llegaron ayer. Son de horma normal.", "Son de horma normal.", "standard"],
+  ["La horma de ancho estándar.", "La horma de ancho estándar.", "standard"],
+] as const)("cites a verbatim observation within %s", (body, quote, direction) => {
+  expect([...fitExcerpts(body, "es")]).toEqual([[direction, quote]]);
+  expect([...fitExcerpts(body + " No es así.", "es")]).toEqual([]);
+});
+
+it("counts mixed reviews once in merchant alerts and excludes retractions", () => {
+  const quote = "La puntera es estrecha.";
+  const period = (offset: number) =>
+    Array.from({ length: 10 }, (_, index) => ({
+      id: String(offset + index),
+      revision: 1,
+      variantId: "rojo",
+      body:
+        index < 3
+          ? `La suela es flexible. ${quote} De ancho me aprietan.`
+          : "La horma es estrecha. Llegaron ayer. Era otro modelo.",
+    }));
+  const report = merchantFitReport(period(0), period(10), FIT_PERIOD * 3, "es");
+  expect(report.recurringNarrowFit).toBe(true);
+  expect(report.recurringVariants).toMatchObject([{ variantId: "rojo" }]);
+  for (const window of [report.current, report.previous]) {
+    expect(window).toMatchObject({ sampled: 10, matched: 3, mentions: { narrow: 3 } });
+    expect(window.citations.map((citation) => citation.quote)).toEqual(Array(3).fill(quote));
+  }
+});

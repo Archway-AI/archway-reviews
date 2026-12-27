@@ -826,7 +826,7 @@ export const localChecks: LocalCheck[] = [
     id: "S06",
     tasks: ["Surface counterexamples", "Abstain with sparse evidence", "Refresh after erasure"],
     scope:
-      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Compound Spanish sentences require a direct claim in every clause. No general product advice.",
+      "English and Spanish width statements on local published revisions. A missing trend is distinct from zero change. Spanish permits brief delivery, wear and appearance comments alongside one width direction. No general product advice.",
     files: [
       "test/domain/fit-evidence.test.ts",
       "test/service/fit-evidence.test.ts",
@@ -865,7 +865,7 @@ export const localChecks: LocalCheck[] = [
     id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
     scope:
-      "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish accepts explicit shoe and width claims with limited try-on and length context. It misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
+      "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish accepts explicit shoe and width claims with limited try-on, length and product context. Unknown statements and conflicting observations with unrelated remarks suppress the review. Merchant recurrence requires complete samples. No causal claim.",
     files: [
       "test/service/fit-evidence.test.ts",
       "test/domain/fit-spanish.test.ts",

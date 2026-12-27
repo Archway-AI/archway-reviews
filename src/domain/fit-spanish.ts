@@ -15,7 +15,26 @@ const widthLocation =
   / (?:de ancho|de horma|en la puntera|en el antepi[eé]|en la zona de los dedos|a la altura de los dedos|por delante)$/;
 const relativeWidth = /^(?:el ancho|la anchura) es (menor|mayor) de lo normal$/;
 
+// A neighboring sentence is safe to omit only when its entire meaning is known.
+const appearance =
+  /^(?:(?:me gust[aó]|me encant[aó])(?: mucho)? (?:el (?:diseño|color|material|acabado)|la (?:suela|calidad|piel))|(?:el (?:color|diseño|material|acabado)|la (?:suela|piel|calidad)) es (?:muy )?(?:bonit[oa]|precios[oa]|flexible|suave|buen[oa]|excelente))$/;
+const delivery =
+  /^(?:(?:el envío|la entrega) (?:fue|ha sido) (?:muy )?(?:rápid[oa]|puntual)|(?:el paquete |el pedido )?(?:llegó|llegaron) (?:ayer|hoy|a tiempo|(?:muy )?(?:rápido|bien)))$/;
+const wear =
+  /^(?:(?:los|las) (?:estrené|usé|probé) (?:ayer|hoy|esta mañana|todo el día)|son (?:muy )?cómod[oa]s)$/;
+
+function isContext(text: string) {
+  return appearance.test(text) || delivery.test(text) || wear.test(text);
+}
+
 function signalFor(clause: string): FitSignal | null {
+  clause = clause.replace(/^para m[ií] /, "");
+  const areaOf = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/.exec(clause);
+  if (areaOf) {
+    const object = areaOf[2]!;
+    const shoe = footwear.exec(object);
+    if (shoe) clause = areaOf[1] + object.slice(shoe[0].length);
+  }
   if (normalWidth.test(clause)) return "standard";
   if (/^de ancho me aprietan?(?: mucho| bastante| demasiado)?$/.test(clause)) return "narrow";
   if (
@@ -37,6 +56,7 @@ function signalFor(clause: string): FitSignal | null {
   const area = fitArea.exec(clause);
   const subject = area ?? footwear.exec(clause);
   const predicate = subject ? clause.slice(subject[0].length + 1) : clause;
+  if (area?.[0].startsWith("en ") && /^me aprietan?$/.test(predicate)) return "narrow";
   if (!area && pressure.test(predicate)) return "narrow";
   if (/^me (?:quedan?|van?) (?:bien|perfect[oa]s?) de ancho$/.test(predicate)) return "standard";
   if (
@@ -47,13 +67,15 @@ function signalFor(clause: string): FitSignal | null {
 
   // An omitted shoe noun needs an explicit fit area, as in "me quedan anchas de horma".
   const location = widthLocation.exec(predicate);
-  if (!subject && !location) return null;
+  if (!subject && !location && !/^(?:son|es|me quedan?) de (?:horma|ancho) /.test(predicate))
+    return null;
   const verb = /^(?:es|son|vienen?|(?:me )?(?:quedan?|resultan?)|tienen? (?:una|la) horma) /.exec(
     predicate,
   );
   if (!area && !verb) return null;
   const description = predicate.slice(verb?.[0].length ?? 0, location?.index);
-  if (/^de ancho (?:normal|est[aá]ndar|medio|regular)$/.test(description)) return "standard";
+  if (/^de (?:ancho|horma) (?:normal|est[aá]ndar|medio|regular)$/.test(description))
+    return "standard";
   const width =
     /^(?:de horma )?(?:(?:muy|algo|bastante|demasiado|un poco) )?(estrech|angost|anch|ampli)[oa]s?(?: para (?:m[ií]|mis pies))?$/.exec(
       description,
@@ -66,11 +88,13 @@ function signalFor(clause: string): FitSignal | null {
 export function spanishFitExcerpts(body: string) {
   const found = new Map<FitSignal, string>();
   if (!/(?:estrech|angost|anch|ampli|aprieta|horma)/i.test(body)) return found;
-  // A detached claim can omit its own retraction. Require direct evidence throughout.
+  let hasContext = false;
   for (const quote of body.trim().split(/(?<=[.!?])\s+/u)) {
     if (quote.length > 240) return new Map<FitSignal, string>();
-    const statement = quote.toLowerCase().replace(/^¡/, "").replace(/[.!]$/, "");
-    const clauses = statement.split(/,? (?:pero|y) |[,;] /);
+    const parts = quote.split(/,? (?:pero|y) |[,;] /i);
+    const clauses = parts.map((part) => part.toLowerCase().replace(/^¡/, "").replace(/[.!]$/, ""));
+    const contextIndex = clauses.length <= 2 ? clauses.findIndex(isContext) : -1;
+    if (contextIndex >= 0) hasContext = true;
     const first = clauses[0]!;
     const tried = first.replace(/^me probé /, "").replace(/ (?:esta mañana|ayer|hoy)$/, "");
     const triedShoes = first.startsWith("me probé ") && footwear.exec(tried)?.[0] === tried;
@@ -78,7 +102,7 @@ export function spanishFitExcerpts(body: string) {
       first,
     );
     for (const [index, clause] of clauses.entries()) {
-      if (directLength.test(clause)) continue;
+      if (index === contextIndex || directLength.test(clause)) continue;
       if (triedShoes && index === 0 && clauses.length === 2) continue;
       let observation = clause;
       if (triedShoes && index === 1 && /^me quedan? /.test(clause))
@@ -94,9 +118,11 @@ export function spanishFitExcerpts(body: string) {
         continue;
       const direction = signalFor(observation);
       if (!direction) return new Map<FitSignal, string>();
-      if (!found.has(direction)) found.set(direction, quote);
+      if (!found.has(direction)) found.set(direction, contextIndex >= 0 ? parts[index]! : quote);
     }
     if (!isSafeAiExcerpt(quote)) return new Map<FitSignal, string>();
   }
+  // Never turn mixed feedback into a one-sided citation.
+  if (hasContext && found.size > 1) return new Map<FitSignal, string>();
   return found;
 }
