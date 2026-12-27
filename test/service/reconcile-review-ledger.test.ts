@@ -323,6 +323,46 @@ const withReply = (id: string, reply: string, shown: string, status = "published
   [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
 
 it.each(cases)(
+  "withdraws a legacy reply rejected by current lint on $vendor and $host",
+  async ({ vendor, host }) => {
+    const legacy = "Si cambias tu reseña te daremos un descuento.";
+    const rows = ["withdraw", "other", "edited", "absent"];
+    const before = rows.map(
+      (ref) => withReply(ref, ref === "absent" ? "" : "Previously accepted", "yes") + ",false",
+    );
+    const after = rows.map(
+      (ref) => withReply(ref, ref === "other" ? "Te demandaremos." : legacy, "yes") + ",true",
+    );
+    const { a, b, id, receive } = await fixture(vendor, host, before, after, {
+      header: headers[vendor] + replyHeaders[vendor] + ",reply_email_only",
+    });
+    await receive(a);
+    // Restore untouched legacy imports as they existed under the previous rules.
+    const result = await world.pool.query(
+      `update reply r set body=$2, edited_at=case when x.source_id='edited' then now() else null end
+       from review_external_ref x where r.tenant_id=$1 and x.tenant_id=r.tenant_id
+         and x.review_id=r.review_id and r.author_id='import' and r.shown_on_site`,
+      [id, legacy],
+    );
+    expect(result.rowCount).toBe(3);
+    const visible = async () =>
+      (await createPublicReads(pool).productPage(id, "17", {})).reviews
+        .filter((row) => row.replies.length > 0)
+        .map((row) => row.body)
+        .toSorted();
+    expect(await visible()).toEqual(["edited", "other", "withdraw"]);
+    const preview = await importer.previewCsv!(id, `${vendor}_csv`, b.csv.toString());
+    expect(preview.rows.every((r) => r.privateReply && r.reason === "invalid_content")).toBe(true);
+    expect(await visible()).toEqual(["edited", "other", "withdraw"]);
+    const update = await receive(b);
+    expect(update.counts).toMatchObject({ unmapped: 4, created: 0, merged: 0 });
+    expect(await visible()).toEqual(["edited", "other"]);
+    const replies = await world.pool.query("select emailed from reply where tenant_id=$1", [id]);
+    expect(replies.rows).toEqual(Array(3).fill({ emailed: false }));
+  },
+);
+
+it.each(cases)(
   "requires reconciliation when distinct $vendor rows share an import key and disagree on rating on $host",
   async ({ vendor, host }) => {
     for (const scores of [

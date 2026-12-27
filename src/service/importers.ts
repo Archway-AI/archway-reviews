@@ -166,12 +166,8 @@ export function csvImportHashes(
 
 const MAX_REPLY_CHARS = 5000;
 
-function isImportableReply(reply: string): boolean {
-  return (
-    reply.length <= MAX_REPLY_CHARS &&
-    !hasControlChars(reply, true) &&
-    lintMerchantReply(reply).clean
-  );
+function validReplyText(reply: string): boolean {
+  return reply.length <= MAX_REPLY_CHARS && !hasControlChars(reply, true);
 }
 
 export interface CsvStreamImportInput {
@@ -424,7 +420,8 @@ function prepareImportRow(
   const parsedContent = parseImportedContent(sliceRow);
   const parsedName = parseAuthorDisplayName(sliceRow.authorName);
   const replyBody = sliceRow.replyBody?.trim() || null;
-  const replyOk = replyBody === null || isImportableReply(replyBody);
+  const replyOk =
+    replyBody === null || (validReplyText(replyBody) && lintMerchantReply(replyBody).clean);
   if (!parsedContent.ok || !parsedName.ok || !replyOk) {
     return "invalid_content";
   }
@@ -462,9 +459,14 @@ function prepareImportRow(
 
 type MatchInput = Pick<PreparedRow, "row" | "resolvedProductId" | "keyCandidates">;
 
-// A rejected score cannot supply content, evidence or a new identity. It can
-// still withdraw an exact imported reply by stable reference under the same lock.
-function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): MatchInput | null {
+// A rejected score or a legacy reply blocked by newer rules can withdraw
+// an exact import. Neither can supply new content, evidence or an identity.
+function privateReplyVeto(
+  deps: ImportServiceDeps,
+  row: NormalizedImportRow,
+  reason: string,
+): MatchInput | null {
+  if (reason !== "score_conflict" && reason !== "invalid_content") return null;
   const replyBody = row.replyBody?.trim();
   if (
     !row.sourceId ||
@@ -472,7 +474,8 @@ function privateReplyVeto(deps: ImportServiceDeps, row: NormalizedImportRow): Ma
     row.replyIsPublic ||
     row.productConflict ||
     row.variantConflict ||
-    !isImportableReply(replyBody)
+    !validReplyText(replyBody) ||
+    (reason === "invalid_content" && lintMerchantReply(replyBody).clean)
   )
     return null;
   const resolvedProductId =
@@ -740,8 +743,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
         if (typeof result === "string") {
-          if (result === "score_conflict" && existingRefMode !== "noop") {
-            const veto = privateReplyVeto(deps, sliceRow);
+          if (existingRefMode !== "noop") {
+            const veto = privateReplyVeto(deps, sliceRow, result);
             if (veto && sliceRow.sourceId) {
               vetoes.push(veto);
               refMap.set(`${sliceRow.source}\0${sliceRow.sourceId}`, {
@@ -943,7 +946,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             replyMatches.push({ prep, matched: match });
           restrictedInputs.push(prep);
         }
-        // Remember accepted email-only rows as well as rejected score vetoes.
+        // Remember accepted email-only rows as well as rejected row vetoes.
         // Later files may reverse permission or link a different source alias.
         for (const prep of restrictedInputs) {
           const { source, sourceId, replyBody, variantId } = prep.row;
@@ -1757,10 +1760,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
           if (typeof item === "string") {
             rows[index] = { ...rows[index]!, reason: item };
-            if (item === "score_conflict") {
-              const veto = privateReplyVeto(deps, row);
-              if (veto) vetoes.push(veto);
-            }
+            const veto = privateReplyVeto(deps, row, item);
+            if (veto) vetoes.push(veto);
             continue;
           }
           rows[index] = {
