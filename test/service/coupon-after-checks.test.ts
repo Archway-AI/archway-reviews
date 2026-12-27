@@ -701,9 +701,14 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     expect(s.issued()).toBe(0);
   });
 
-  it.each(["shopify", "commerce"] as const)(
-    "never retroactively rewards a historical %s review without an offer",
-    async (host) => {
+  it.each([
+    ["shopify", true],
+    ["shopify", false],
+    ["commerce", true],
+    ["commerce", false],
+  ] as const)(
+    "never retroactively rewards a historical %s review without an offer (submission queued=%s)",
+    async (host, queued) => {
       const s = await shop({ host, enabled: false });
       const { reviewId } = await app.core.submitReview(
         s.tenantId,
@@ -714,7 +719,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
           verification: { status: "verified_buyer", method: "signed_link" },
         }),
       );
-      await s.work();
+      if (!queued) await s.work();
       const { rows } = await db.pool.query(
         "select incentive,app_verification_status,import_key from review where tenant_id=$1 and id=$2",
         [s.tenantId, reviewId],

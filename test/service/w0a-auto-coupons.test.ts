@@ -3,6 +3,7 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
+import { invitationOffer } from "../../src/domain/incentives.ts";
 import { couponEmail, rewardSummary } from "../../src/domain/incentive-program.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -164,7 +165,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       couponProvider: options.couponProvider ?? coupons,
       ...shadow,
     });
-    await incentives.upsertProgram(
+    const program = await incentives.upsertProgram(
       tenantId,
       { ...PROGRAM, requireMedia: options.requireMedia ?? false },
       lead,
@@ -178,7 +179,12 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       sender: requests.sender,
     });
 
-    async function buyer(rating: number, verified = true) {
+    const offer = {
+      kind: "coupon" as const,
+      disclosed: true,
+      offerRef: invitationOffer(program).ref,
+    };
+    async function buyer(rating: number, verified = true, offered = true) {
       const n = randomUUID();
       const email = `buyer-${n}@example.com`;
       await requests.recordOrderCreated(tenantId, {
@@ -197,6 +203,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
           content: { body: "It is a mug and it holds tea.", rating },
           author: { customerId: `cust-${n}`, displayName: "Buyer", email },
           order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
+          ...(offered ? { incentive: offer } : {}),
           verification: verified
             ? { status: "verified_buyer", method: "signed_link" }
             : { status: "unverified", method: "none" },
@@ -240,6 +247,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       buyer,
       issuance,
       incentiveOf,
+      offer,
       couponMails,
       drain,
     };
@@ -254,7 +262,7 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
     for (const review of [low, high]) {
       const [row] = await t.issuance(review.reviewId);
       expect(row).toMatchObject({ state: "issued", emailed_at: expect.any(Date) });
-      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "coupon", disclosed: true });
+      expect(await t.incentiveOf(review.reviewId)).toEqual(t.offer);
       const mails = t.couponMails(review.email);
       expect(mails).toHaveLength(1);
       expect(mails[0]!.text).toContain(`Your coupon code: ${row!.coupon_code}`);
@@ -285,6 +293,27 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
     );
     await t.automation.enqueue(t.tenantId, reviewId, "media_attached");
   }
+
+  it.each([true, false])(
+    "requires original terms before automated dispatch (photo required=%s)",
+    async (requireMedia) => {
+      const t = await setup({ requireMedia });
+      const review = await t.buyer(3, true, false);
+      await t.drain();
+      await attachPhoto(t, review.reviewId);
+      await t.drain();
+      expect(await t.issuance(review.reviewId)).toEqual([]);
+      expect(t.coupons.issued).toEqual([]);
+      expect(t.couponMails(review.email)).toEqual([]);
+      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "none", disclosed: false });
+
+      const manual = await t.incentives.issueForReview(t.tenantId, review.reviewId);
+      expect(manual).toMatchObject({ issued: true, alreadyIssued: false });
+      expect(t.coupons.issued).toHaveLength(1);
+      expect(t.couponMails(review.email)).toEqual([]);
+      expect(await t.incentiveOf(review.reviewId)).toEqual({ kind: "coupon", disclosed: true });
+    },
+  );
 
   it("keeps a manual award made after attachment out of the automatic sender", async () => {
     const t = await setup({ requireMedia: true });
@@ -788,10 +817,22 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       shopKey: "no-mail.myshopify.com",
     });
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
-    await app.incentives.upsertProgram(tenantId, PROGRAM, lead);
+    const program = await app.incentives.upsertProgram(tenantId, PROGRAM, lead);
+    await app.requests.recordOrderCreated(tenantId, {
+      orderId: "ord-no-mail",
+      customerId: "cust-no-mail",
+      email: null,
+      displayName: "Buyer",
+      hasMarketingConsent: false,
+      isTestOrder: false,
+      items: [
+        { lineItemId: "li-no-mail", productId: "prod-no-mail", title: "Mug", imageUrl: null },
+      ],
+    });
     const { reviewId } = await app.core.submitReview(
       tenantId,
       reviewInput({
+        incentive: { kind: "coupon", disclosed: true, offerRef: invitationOffer(program).ref },
         subject: { kind: "product", productId: "prod-no-mail" },
         content: { body: "It is a mug and it holds tea.", rating: 3 },
         author: { customerId: "cust-no-mail", displayName: "Buyer" },

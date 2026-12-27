@@ -141,6 +141,35 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     return { id, reviewId, orderId: `ord-${n}`, email, requests, incentives, capture, issuance };
   }
 
+  it.each(["shopify", "commerce"] as const)(
+    "checks the original %s offer again on email after an older issue step",
+    async (host) => {
+      const provider = createMemoryCouponProvider();
+      const t = await shop(provider, true, { host, rating: 5 });
+      const issued = await t.incentives.issueForReview(t.id, t.reviewId);
+      expect(issued.issued).toBe(true);
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives: { issueForReview: async () => issued },
+        sender: t.requests.sender,
+      });
+      await automation.enqueue(t.id, t.reviewId, "submitted");
+      expect(await automation.processDueJobs("resume-email")).toBe(1);
+      const job = await w.pool.query(
+        "select status,output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+        [t.id, "incentive:" + t.reviewId + ":submitted"],
+      );
+      expect(job.rows).toMatchObject([
+        { status: "completed", result: { issued: true, emailed: false, reason: "offer_changed" } },
+      ]);
+      expect(t.capture.payloads).toEqual([]);
+      expect(provider.issued).toHaveLength(1);
+    },
+  );
+
   it("leaves a manual reservation alone when an optional legacy photo precedes a program change", async () => {
     const provider = createMemoryCouponProvider();
     const t = await shop(provider, true);

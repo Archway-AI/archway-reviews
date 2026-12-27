@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { LoyaltySettings } from "../../src/domain/ecosystem-integrations.ts";
-import type { RewardType } from "../../src/domain/incentives.ts";
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import { createRequestService } from "../../src/service/requests.ts";
+import { invitationOffer, type RewardType } from "../../src/domain/incentives.ts";
 import { derivedKeyring, encryptTenantText } from "../../src/domain/keyring.ts";
 import { verifyOutboundWebhookSignature } from "../../src/domain/outbound-webhooks.ts";
 import {
@@ -71,7 +73,7 @@ describe("W2-C loyalty points incentive", () => {
         notified.push(event);
       },
     });
-    await incentives.upsertProgram(tenantId, POINTS_PROGRAM, lead);
+    const program = await incentives.upsertProgram(tenantId, POINTS_PROGRAM, lead);
     if (connector !== "none") {
       await withTenantTransaction(w.pool, tenantId, (db) =>
         upsertConnector(
@@ -95,11 +97,40 @@ describe("W2-C loyalty points incentive", () => {
       );
     }
 
-    async function review(rating: number, orderId?: string) {
+    async function review(rating: number, orderId?: string, offered = false) {
       const n = randomUUID();
+      if (offered) {
+        const requests = createRequestService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          mailProvider: new CaptureMailProvider(),
+          senderHmacSecret: "sender-hmac-secret-32bytes-test!",
+          appBaseUrl: "https://reviews.example.com",
+        });
+        await requests.recordOrderCreated(tenantId, {
+          orderId: orderId ?? `ord-${n}`,
+          customerId: `cust-${n}`,
+          email: `b-${n}@example.com`,
+          displayName: "Buyer",
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: `li-${n}`, productId: `prod-${n}`, title: "Mug", imageUrl: null }],
+        });
+      }
       const { reviewId } = await w.core.submitReview(
         tenantId,
         reviewInput({
+          ...(offered
+            ? {
+                incentive: {
+                  kind: "points" as const,
+                  disclosed: true,
+                  offerRef: invitationOffer(program).ref,
+                },
+              }
+            : {}),
           subject: { kind: "product", productId: `prod-${n}` },
           content: { title: TITLE_TEXT, body: BODY_TEXT, rating },
           author: { customerId: `cust-${n}`, displayName: "Buyer", email: `b-${n}@example.com` },
@@ -348,7 +379,13 @@ describe("W2-C loyalty points incentive", () => {
         },
       },
     });
-    const reviewId = await t.review(1);
+    const historical = await t.review(1);
+    await automation.enqueue(t.tenantId, historical, "submitted");
+    await automation.processDueJobs("w");
+    expect(await t.issuanceRow(historical)).toBeUndefined();
+    expect(await t.deliveries(historical)).toEqual([]);
+
+    const reviewId = await t.review(1, undefined, true);
     await automation.enqueue(t.tenantId, reviewId, "submitted");
     await automation.processDueJobs("w");
     expect(await t.issuanceRow(reviewId)).toMatchObject({ state: "issued", coupon_code: null });
