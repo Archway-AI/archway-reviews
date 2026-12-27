@@ -197,6 +197,7 @@ export interface ImportReport {
     readonly remoderationOpened: number;
     readonly tombstoneSkipped: number;
     readonly unmapped: number;
+    /** Merged rows that share a review with a different ID from the same source. */
     readonly conflicts: number;
     /**
      * Usable picture links in the file. This run copies none, `ImportPictures` does that after it.
@@ -702,6 +703,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let publishedOnImport = 0;
     let queuedForModeration = 0;
     let merged = 0;
+    let conflictCount = 0;
     let remoderationOpened = 0;
     let tombstoneSkipped = 0;
     let unmappedCount = 0;
@@ -1318,22 +1320,23 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
 
         if (replyMatches.length > 0) {
-          const mergeRefs: { reviewId: string; source: string; sourceId: string }[] = [];
-          const mergeRefSeen = new Set<string>();
+          const mergeRefs: {
+            reviewId: string;
+            source: string;
+            sourceId: string;
+            rowIndex: number;
+          }[] = [];
           const mergeHoldBacks = new Map<string, HeldBackAs>();
 
           for (const { prep, matched } of merges) {
             const { row } = prep;
             if (row.sourceId) {
-              const refKey = `${row.source}\0${row.sourceId}`;
-              if (!mergeRefSeen.has(refKey)) {
-                mergeRefSeen.add(refKey);
-                mergeRefs.push({
-                  reviewId: matched.id,
-                  source: row.source,
-                  sourceId: row.sourceId,
-                });
-              }
+              mergeRefs.push({
+                reviewId: matched.id,
+                source: row.source,
+                sourceId: row.sourceId,
+                rowIndex: prep.index,
+              });
             }
             const mark = heldBackAs(row.sourceStatus);
             if (mark !== null && !mergeHoldBacks.has(matched.id)) {
@@ -1342,18 +1345,42 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
 
           if (mergeRefs.length > 0) {
-            await db.query(
-              `insert into review_external_ref (tenant_id, review_id, source, source_id)
-               select $1::uuid, u.review_id, u.source, u.source_id
-               from unnest($2::uuid[], $3::text[], $4::text[]) as u(review_id, source, source_id)
-               on conflict do nothing`,
+            // The statement sees existing links, including newly created reviews,
+            // but not its own inserts. Check earlier rows of this slice separately
+            // so changing the batch size cannot change which rows warn.
+            const shared = await db.query<{ rowIndex: number }>(
+              `with incoming as materialized (
+                 select *, min(source_id) over seen <> max(source_id) over seen as multiple
+                 from unnest($2::uuid[], $3::text[], $4::text[], $5::int[])
+                   as u(review_id, source, source_id, row_index)
+                 window seen as (partition by review_id, source order by row_index)
+               ), linked as (
+                 insert into review_external_ref (tenant_id, review_id, source, source_id)
+                 select distinct $1::uuid, review_id, source, source_id from incoming
+                 on conflict do nothing
+               )
+               select i.row_index as "rowIndex" from incoming i
+               left join lateral (
+                 select true as shared from review_external_ref ref
+                 where ref.tenant_id = $1 and ref.review_id = i.review_id
+                   and ref.source = i.source and ref.source_id <> i.source_id
+                 limit 1
+               ) prior on true
+               where i.multiple or prior.shared
+               order by i.row_index`,
               [
                 tenantId,
                 mergeRefs.map((r) => r.reviewId),
                 mergeRefs.map((r) => r.source),
                 mergeRefs.map((r) => r.sourceId),
+                mergeRefs.map((r) => r.rowIndex),
               ],
             );
+            conflictCount += shared.rows.length;
+            for (const { rowIndex } of shared.rows) {
+              if (conflicts.length >= MAX_IMPORT_REPORT_DETAILS) break;
+              conflicts.push({ rowIndex, reason: "shared_source_review" });
+            }
           }
 
           if (mergeHoldBacks.size > 0) {
@@ -1567,7 +1594,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         remoderationOpened,
         tombstoneSkipped,
         unmapped: unmappedCount,
-        conflicts: conflicts.length,
+        conflicts: conflictCount,
         mediaNotImported,
       };
 
