@@ -21,7 +21,7 @@ import {
 } from "../index.ts";
 import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { appendNew, bar, cardActions, ratingHead, reviewSort } from "./all-reviews.ts";
+import { appendNew, bar, cardActions, noMatches, ratingHead, reviewSort } from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -616,16 +616,7 @@ export class ArchwayReviews extends ArchwayElement {
     } else if (reviews.length === 0 && list !== "error") {
       nodes.push(
         isFiltered(query)
-          ? h(
-              "div",
-              { class: "ar-empty" },
-              h("p", { role: "status" }, t("no_matches", "No reviews match these filters.")),
-              h(
-                "button",
-                { type: "button", class: "ar-btn", onClick: () => this.#clearFilters() },
-                t("clear_filters", "Clear filters"),
-              ),
-            )
+          ? noMatches(() => this.#clearFilters())
           : h(
               "p",
               { class: "ar-empty" },

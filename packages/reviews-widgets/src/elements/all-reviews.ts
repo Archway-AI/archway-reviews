@@ -192,7 +192,21 @@ export function reviewSort(className: string, onSort: (value: Sort) => void): HT
   return select;
 }
 
+export function noMatches(clear: () => void): HTMLElement {
+  return h(
+    "div",
+    { class: "ar-empty" },
+    h("p", { role: "status" }, t("no_matches", "No reviews match these filters.")),
+    h(
+      "button",
+      { type: "button", class: "ar-btn", onClick: clear },
+      t("clear_filters", "Clear filters"),
+    ),
+  );
+}
+
 interface Shell {
+  readonly chip: HTMLButtonElement;
   readonly list: HTMLElement;
   readonly more: HTMLButtonElement;
   readonly status: HTMLElement;
@@ -264,6 +278,7 @@ export class ArchwayAllReviews extends ArchwayElement {
 
   #requery(next: ReviewQuery): void {
     this.#query = next;
+    this.#shell?.chip.setAttribute("aria-pressed", String(next.withMedia));
     void this.#load("query");
   }
 
@@ -291,15 +306,20 @@ export class ArchwayAllReviews extends ArchwayElement {
         actions,
       }),
     );
-    shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
-    if (replace) {
-      shell.list.replaceChildren(
-        ...(cards.length
-          ? cards
-          : [h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet."))]),
-      );
-    } else {
+    if (!replace) {
+      shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
       shell.list.append(...cards);
+    } else if (cards.length) {
+      shell.list.replaceChildren(...cards);
+    } else {
+      shell.list.replaceChildren(
+        this.#query.withMedia
+          ? noMatches(() => {
+              this.#requery({ ...this.#query, withMedia: false });
+              shell.chip.focus();
+            })
+          : h("p", { class: "ar-empty" }, t("no_reviews", "No reviews yet.")),
+      );
     }
     shell.more.hidden = this.#cursor === null;
     shell.more.disabled = false;
@@ -322,11 +342,7 @@ export class ArchwayAllReviews extends ArchwayElement {
         class: "ar-chip",
         part: "chip",
         "aria-pressed": "false",
-        onClick: () => {
-          const on = !this.#query.withMedia;
-          chip.setAttribute("aria-pressed", String(on));
-          this.#requery({ ...this.#query, withMedia: on });
-        },
+        onClick: () => this.#requery({ ...this.#query, withMedia: !this.#query.withMedia }),
       },
       t("with_media", "With photos & video"),
     );
@@ -338,7 +354,7 @@ export class ArchwayAllReviews extends ArchwayElement {
       () => void this.#load("more"),
     );
     const status = h("p", { class: "ar-sr", role: "status" });
-    this.#shell = { list, more, status };
+    this.#shell = { chip, list, more, status };
     this.mount(
       h(
         "section",

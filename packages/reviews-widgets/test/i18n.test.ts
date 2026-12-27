@@ -250,6 +250,36 @@ describe("translated storefront chrome", () => {
     },
   );
 
+  it("clears an empty media filter in French and restores focus without resetting sort", async () => {
+    dictionary(JSON.stringify(FR));
+    setup([review("new", { submittedAt: "2026-12-02T00:00:00Z" }), review("low", { rating: 1 })]);
+    const element = document.createElement(ALL_REVIEWS_TAG);
+    element.setAttribute("page-size", "1");
+    document.body.append(element);
+    const root = element.shadowRoot!;
+    const title = () => root.querySelector("[part=review-title]")?.textContent;
+    await until(() => title() === "Title new");
+    const sort = root.querySelector<HTMLSelectElement>("select")!;
+    sort.value = "lowest_rating";
+    sort.dispatchEvent(new Event("change"));
+    await until(() => title() === "Title low");
+
+    const media = root.querySelector<HTMLButtonElement>("[part=chip]")!;
+    media.click();
+    await until(() => !!root.querySelector(".ar-empty"));
+    expect(root.querySelector(".ar-empty [role=status]")?.textContent).toBe(FR.no_matches);
+    expect(root.querySelector(".ar-empty")?.textContent).not.toContain(FR.no_reviews);
+    const clear = root.querySelector<HTMLButtonElement>(".ar-empty button")!;
+    expect(clear.textContent).toBe(FR.clear_filters);
+    clear.focus();
+    clear.click();
+    await until(() => title() === "Title low");
+    expect(root.activeElement).toBe(media);
+    expect(media.getAttribute("aria-pressed")).toBe("false");
+    expect(sort.value).toBe("lowest_rating");
+    expect(root.querySelector(".ar-empty")).toBeNull();
+  });
+
   it("honors the all-reviews locale and merchant heading alongside a partial dictionary", async () => {
     dictionary(JSON.stringify({ sort_reviews: "ترتيب التقييمات", sort_most_recent: "الأحدث" }));
     setup([review("one")]);
