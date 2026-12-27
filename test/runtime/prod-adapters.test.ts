@@ -988,6 +988,37 @@ it("drains published reviews through configured host, CDN and storefront adapter
   }
 });
 
+it("keeps the rating job open without reading a grant when the installation belongs to a different shop", async () => {
+  const world = await createWorld();
+  const custody = createMemoryTokenCustody();
+  const getGrant = vi.spyOn(custody, "get");
+  const send = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No upstream access"));
+  try {
+    const { id } = await world.tenant("rating-install.myshopify.com");
+    await world.pool.query(
+      `insert into host_install (tenant_id, host, deployment, shop_domain, installed_at, updated_at)
+       values ($1,'shopify','424242','other-install.myshopify.com',$2,$2)`,
+      [id, world.clock.now()],
+    );
+    const { reviewId } = await world.core.submitReview(
+      id,
+      reviewInput({ subject: { kind: "product", productId: "123" } }),
+    );
+    await world.decide(id, reviewId, { action: "publish" }, lead, "mismatch-rating");
+    const deps = composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock, { custody });
+    await expect(deps.ratingSync!.drainOutbox(id)).rejects.toThrow("No host session for tenant");
+    expect(getGrant).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect((await world.core.outbox(id, { open: true })).map((job) => job.kind)).toContain(
+      "sync_rating",
+    );
+  } finally {
+    send.mockRestore();
+    getGrant.mockRestore();
+    await world.close();
+  }
+});
+
 it("keeps the Shop App rewrite job open when the token refresh fails for a reason that may pass", async () => {
   const world = await createWorld();
   const shopDomain = "refresh-outage.myshopify.com";
