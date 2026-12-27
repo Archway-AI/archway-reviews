@@ -401,13 +401,18 @@ export async function lockTenantLifecycle(
   return state === "active" ? "active" : "inactive";
 }
 
-/** Throws `not_found` for a missing tenant and `illegal_transition` for an inactive one. */
-export async function assertTenantActive(db: Db, tenantId: string): Promise<void> {
-  const lifecycle = await lockTenantLifecycle(db, tenantId);
-  if (!lifecycle) throw new ReviewError("not_found");
-  if (lifecycle === "inactive") {
+/** Throws for an unavailable tenant and identifies the active installation across async work. */
+export async function lockActiveTenantGeneration(db: Db, tenantId: string): Promise<string> {
+  const tenant = await lockTenantStateWithGeneration(db, tenantId);
+  if (!tenant) throw new ReviewError("not_found");
+  if (tenant.state !== "active") {
     throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
   }
+  return tenant.lifecycleGeneration;
+}
+
+export async function assertTenantActive(db: Db, tenantId: string): Promise<void> {
+  await lockActiveTenantGeneration(db, tenantId);
 }
 
 export interface PolicyRow {

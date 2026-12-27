@@ -9,7 +9,7 @@ import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
-import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
+import { assertTenantActive, lockActiveTenantGeneration } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
 
@@ -115,15 +115,6 @@ interface LockedReview {
   readonly authorEmailHmac: string | null;
   readonly authorCustomerId: string | null;
   readonly orderId: string | null;
-}
-
-async function lockActiveTenantGeneration(db: Db, tenantId: string): Promise<string> {
-  const tenant = await lockTenantStateWithGeneration(db, tenantId);
-  if (!tenant) throw new ReviewError("not_found");
-  if (tenant.state !== "active") {
-    throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
-  }
-  return tenant.lifecycleGeneration;
 }
 
 async function lockLiveReview(db: Db, tenantId: string, reviewId: string): Promise<LockedReview> {

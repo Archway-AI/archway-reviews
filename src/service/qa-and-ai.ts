@@ -38,6 +38,7 @@ import {
   assertTenantActive,
   bumpMatchingOpenRedactionJobsInTx,
   lockTenantLifecycle,
+  lockActiveTenantGeneration,
   lockTenantRedactionGateExclusive,
   lockTenantRedactionGateShared,
 } from "../store/tenants.ts";
@@ -785,14 +786,29 @@ export function createQaAndAiService({
       checkId(id);
       const readSource = () =>
         run(tenant, async (db) => {
-          await assertTenantActive(db, tenant);
+          const generation = await lockActiveTenantGeneration(db, tenant);
           const source = await store.decidedReview(db, tenant, id);
           if (source.effectiveReason === "personal_info") {
             throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
           }
-          return source;
+          return { generation, source };
         });
-      const review = await readSource();
+      const { generation, source: review } = await readSource();
+      const checkSource = async () => {
+        const current = await readSource();
+        if (current.generation !== generation)
+          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+        if (
+          current.source.revision !== review.revision ||
+          current.source.decisionId !== review.decisionId
+        )
+          throw new ReviewError("stale_revision");
+      };
+      // Shared budget admission and generation can each outlive the source or the installation.
+      if (limitAiGeneration) {
+        await spendAiBudget(tenant, actor);
+        await checkSource();
+      }
       const scrubbed: SummaryReview = {
         id: review.id,
         revision: review.revision,
@@ -800,12 +816,8 @@ export function createQaAndAiService({
         title: review.title === null ? null : redactPiiForAi(review.title),
         body: review.body === null ? null : redactPiiForAi(review.body),
       };
-      await spendAiBudget(tenant, actor);
       const draft = validateAiDraftReply(await provider(scrubbed));
-      // The provider runs outside the transaction. A decision may change even on the same revision.
-      const current = await readSource();
-      if (current.revision !== review.revision || current.decisionId !== review.decisionId)
-        throw new ReviewError("stale_revision");
+      await checkSource();
       return draft;
     },
   };

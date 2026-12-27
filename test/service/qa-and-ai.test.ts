@@ -333,7 +333,14 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
   it.each(["shopify", "commerce"] as const)(
     "checks the source again before returning a late AI draft on %s",
     async (host) => {
-      for (const change of ["pending", "publish", "unpublish", "erase", "uninstall"] as const) {
+      for (const change of [
+        "pending",
+        "publish",
+        "unpublish",
+        "erase",
+        "uninstall",
+        "reinstall",
+      ] as const) {
         const { id } = await w.core.createTenant({ host, shopKey: `draft-${change}.example.org` });
         const reviewId = await review(id, 2);
         const provider = vi.fn(async (source) => {
@@ -345,8 +352,10 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
             body: "Review at 2 stars",
           });
           if (change === "erase") await w.core.eraseReview(id, reviewId);
-          else if (change === "uninstall") {
+          else if (change === "uninstall" || change === "reinstall") {
             await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+            if (change === "reinstall")
+              await w.pool.query("update tenant set uninstalled_at = null where id = $1", [id]);
           } else if (change === "unpublish") {
             await w.decide(
               id,
@@ -375,6 +384,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
             unpublish: "stale_revision",
             erase: "not_found",
             uninstall: "illegal_transition",
+            reinstall: "illegal_transition",
           };
           await expect(result).rejects.toMatchObject({ code: codes[change] });
         }
@@ -386,12 +396,45 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     },
   );
 
-  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1")(
-    "measures draft round trips with a local provider",
-    async () => {
+  it("withholds a late AI draft source erased during budget admission", async () => {
+    const { id } = await w.tenant();
+    const reviewId = await review(id, 2);
+    const limitAiGeneration = vi.fn(async () => {
+      await w.core.eraseReview(id, reviewId);
+      return { allowed: true, retryAfterSec: 0 };
+    });
+    const limited = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      limitAiGeneration,
+    });
+    const provider = vi.fn(async () => "Thank you.");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(limited.draftReplyForReview(id, reviewId, provider, lead)).rejects.toMatchObject(
+        { code: "not_found" },
+      );
+    }
+    expect(limitAiGeneration).toHaveBeenCalledTimes(1);
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1").each([false, true])(
+    "measures draft round trips with a local provider and budget enabled %s",
+    async (budget) => {
       const { id } = await w.tenant();
       const reviewId = await review(id, 2);
-      const generate = () => qa.draftReplyForReview(id, reviewId, async () => "Thank you.", lead);
+      const limiter = vi.fn(async () => ({ allowed: true, retryAfterSec: 0 }));
+      const service = budget
+        ? createQaAndAiService({
+            pool: w.pool,
+            keyring,
+            clock: w.clock,
+            limitAiGeneration: limiter,
+          })
+        : qa;
+      const generate = () =>
+        service.draftReplyForReview(id, reviewId, async () => "Thank you.", lead);
       await generate();
       const samples = [];
       const cpu = process.cpuUsage();
@@ -402,9 +445,11 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
         expect(result.requiresHumanApproval).toBe(true);
       }
       const { user, system } = process.cpuUsage(cpu);
+      expect(limiter).toHaveBeenCalledTimes(budget ? 102 : 0);
       console.info(
         JSON.stringify({
           phase: "draft-local",
+          budget,
           samples,
           cpuMs: (user + system) / 1000,
           rssKiB: process.resourceUsage().maxRSS,
