@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -234,8 +235,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     }
   }
 
-  async function replyWorld(shop: string) {
-    const { id: tenantId } = await w.tenant(shop);
+  async function replyWorld(shop: string, host: "shopify" | "commerce" = "shopify") {
+    const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
     const capture = new HtmlCaptureMailProvider();
     const requests = createRequestService({
@@ -255,7 +256,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
     });
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
-    await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shop}`);
+    const decision = await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shop}`);
+    const expectedSource = { revision: 1, decisionId: decision.id };
     const replyCount = async () =>
       Number(
         (
@@ -265,8 +267,177 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
           )
         ).rows[0]!.n,
       );
-    return { tenantId, reviewId, capture, requests, replies, replyCount, keyring };
+    return { tenantId, reviewId, capture, requests, replies, replyCount, keyring, expectedSource };
   }
+
+  describe("posting a reply against the checked review", () => {
+    const destinations = [
+      [true, false],
+      [false, true],
+      [true, true],
+    ] as const;
+
+    async function target(host: "shopify" | "commerce") {
+      const t = await replyWorld(randomUUID() + ".example.org", host);
+      const handler = createAdminModerationHandler({
+        clock: w.clock,
+        core: w.core,
+        requests: t.requests,
+        replies: t.replies,
+        authenticate: async () => ({ tenantId: t.tenantId, actor: moderator }),
+      });
+      const post = (body: unknown) =>
+        handler(
+          new Request(`https://reviews.example.org/v1/admin/reviews/${t.reviewId}/replies`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          }),
+        );
+      const effects = async () => {
+        const { rows } = await w.pool.query<{ replies: number; commands: number; events: number }>(
+          `select (select count(*)::int from reply where review_id=$1) as replies,
+                  (select count(*)::int from reply_command where review_id=$1) as commands,
+                  (select count(*)::int from outbox where review_id=$1) as events`,
+          [t.reviewId],
+        );
+        return { ...rows[0]!, sends: t.capture.sent.length };
+      };
+      const input = {
+        ...emailedReply("sam@example.com"),
+        shownOnSite: true,
+        commandId: randomUUID(),
+        expectedSource: t.expectedSource,
+      };
+      return { ...t, post, effects, input };
+    }
+
+    it("refuses malformed source and missing retry identity before any effect", async () => {
+      const t = await target("commerce");
+      const before = await t.effects();
+      const { decisionId } = t.expectedSource;
+      for (const expectedSource of [
+        null,
+        [],
+        { decisionId },
+        { revision: 0, decisionId },
+        { revision: 1, decisionId: "bad" },
+        { ...t.expectedSource, extra: true },
+      ]) {
+        const result = await t.post({ ...t.input, expectedSource });
+        expect(result.status).toBe(400);
+        expect(await result.json()).toMatchObject({ error: "invalid_command" });
+      }
+      expect((await t.post({ ...t.input, commandId: undefined })).status).toBe(400);
+      await expect(
+        t.replies.postReply(
+          t.tenantId,
+          t.reviewId,
+          {
+            ...t.input,
+            expectedSource: { revision: 1.2, decisionId },
+          },
+          moderator,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_command" });
+      expect(await t.effects()).toEqual(before);
+    });
+
+    it.each(["shopify", "commerce"] as const)(
+      "withholds all %s destinations after publication or redecision and refuses private evidence",
+      async (host) => {
+        for (const change of ["edit", "unrelated", "personal_info"] as const) {
+          const t = await target(host);
+          if (change === "edit") {
+            await w.core.submitRevision(t.tenantId, t.reviewId, {
+              rating: 2,
+              body: "My mug broke.",
+            });
+            await w.decide(t.tenantId, t.reviewId, { action: "publish" }, lead, "revised");
+          } else {
+            const decision = await w.decide(
+              t.tenantId,
+              t.reviewId,
+              {
+                action: "unpublish",
+                reason: change,
+                evidence: { kind: "span", quote: "tea" },
+              },
+              lead,
+              "changed",
+            );
+            if (change === "personal_info")
+              t.input.expectedSource = { revision: 1, decisionId: decision.id };
+          }
+          const before = await t.effects();
+          for (const [shownOnSite, emailed] of destinations) {
+            const result = await t.post({ ...t.input, shownOnSite, emailed });
+            if (change === "personal_info") {
+              expect(result.status).toBe(422);
+              expect(await result.json()).toMatchObject({
+                detail: { reason: "personal_info_redacted" },
+              });
+            } else {
+              expect(result.status).toBe(409);
+              expect(await result.json()).toEqual({ error: "stale_revision" });
+            }
+          }
+          expect(await t.effects()).toEqual(before);
+        }
+      },
+    );
+
+    it.each(["shopify", "commerce"] as const)(
+      "allows one checked %s send per command against the decided version despite a pending edit",
+      async (host) => {
+        const t = await target(host);
+        await w.core.submitRevision(t.tenantId, t.reviewId, {
+          rating: 1,
+          body: "Awaiting moderation.",
+        });
+        for (const [shownOnSite, emailed] of destinations) {
+          const input = { ...t.input, commandId: randomUUID(), shownOnSite, emailed };
+          const first = await t.post(input);
+          expect(first.status).toBe(201);
+          expect(await first.json()).toMatchObject({ shownOnSite, emailed });
+          const before = await t.effects();
+          expect((await t.post(input)).status).toBe(409);
+          expect(await t.effects()).toEqual(before);
+        }
+        expect(await t.effects()).toMatchObject({ replies: 3, commands: 3, sends: 2 });
+      },
+    );
+
+    it("keeps an accepted email private after a mid-send change without sending again", async () => {
+      const t = await target("shopify");
+      let events = -1;
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring: t.keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send(input) {
+            const accepted = await t.requests.sender.send(input);
+            await w.core.submitRevision(t.tenantId, t.reviewId, { rating: 5, body: "It arrived." });
+            await w.decide(t.tenantId, t.reviewId, { action: "publish" }, lead, "revised");
+            events = (await t.effects()).events;
+            return accepted;
+          },
+        },
+      });
+      const post = () => replies.postReply(t.tenantId, t.reviewId, t.input, moderator);
+      await expect(post()).resolves.toMatchObject({
+        emailed: true,
+        shownOnSite: false,
+        notice: expect.stringContaining("do not send it again"),
+      });
+      await expect(post()).rejects.toMatchObject({ code: "stale_revision" });
+      expect(await t.effects()).toEqual({ replies: 1, commands: 1, sends: 1, events });
+      expect(await replies.listReplies(t.tenantId, t.reviewId)).toMatchObject([
+        { shownOnSite: false },
+      ]);
+    });
+  });
 
   it("[7.2] locks the parent review so a reply racing an erasure is refused", async () => {
     const { tenantId, reviewId, replies, replyCount } = await replyWorld("reply-race.example.com");
@@ -592,25 +763,36 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
   it.runIf(process.env.REVIEWS_REPLY_BENCH === "1")(
     "measures repeated reply claims under RLS",
     async () => {
-      const { tenantId, reviewId, replyCount } = await replyWorld("claim-cost.example.com");
+      const { tenantId, reviewId, replyCount, expectedSource } =
+        await replyWorld("claim-cost.example.com");
       const pool = await reviewsAppPool(w.pool);
       const replies = createReplyService({ pool, clock: w.clock });
-      const times = { legacy: [] as number[], claimed: [] as number[], replay: [] as number[] };
+      const times = {
+        legacy: [] as number[],
+        claimed: [] as number[],
+        replay: [] as number[],
+        sourceChecked: [] as number[],
+      };
       const cpu = process.cpuUsage();
       try {
         const base = { body: "Thank you.", shownOnSite: false, emailed: false };
         for (let i = -5; i < 125; i++) {
           const commandId = randomUUID();
+          const checked = { ...base, commandId: randomUUID(), expectedSource };
           const paths =
             i % 2
-              ? (["legacy", "claimed", "replay"] as const)
-              : (["claimed", "legacy", "replay"] as const);
+              ? (["legacy", "claimed", "sourceChecked", "replay"] as const)
+              : (["sourceChecked", "claimed", "legacy", "replay"] as const);
           for (const path of paths) {
             const start = performance.now();
             const pending = replies.postReply(
               tenantId,
               reviewId,
-              path === "legacy" ? base : { ...base, commandId },
+              path === "legacy"
+                ? base
+                : path === "sourceChecked"
+                  ? checked
+                  : { ...base, commandId },
               moderator,
             );
             const result = await pending.catch((error: unknown) => error);
@@ -619,7 +801,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
             else expect(result).toMatchObject({ reviewId });
           }
         }
-        expect(await replyCount()).toBe(260);
+        expect(await replyCount()).toBe(390);
         const usage = process.cpuUsage(cpu);
         for (const [path, values] of Object.entries(times)) {
           const sorted = values.toSorted((a, b) => a - b);
