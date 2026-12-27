@@ -25,16 +25,16 @@ export type FitSignal = "narrow" | "wide" | "standard";
 // Match the start of a clause so an unrelated subject ("the packaging was narrow")
 // cannot leave behind a free-floating "was narrow" match.
 const product =
-  /^(?:(?:(?:the|these|this|my) )?(?:boots?|shoes?|sneakers?|fit|toe[ -]?box|forefoot|width)|it|these|they|this) /;
+  /^(?:(?:(?:the|these|this|my) )?(?:boots?|shoes?|sneakers?|trainers?|flats?|sandals?|loafers?|fit|toe[ -]?box|forefoot|width)|it|these|they|this) /;
 const predicate = /^(?:runs?|fits?|felt|feels?|is|are|was|were) /;
-const degree = /^(?:(?:a bit|a little|quite|slightly|very) (?:too )?|too )/;
+const degree = /^(?:(?:a bit|a little|quite|slightly|very|really|way) (?:too )?|too )/;
 const uncertain =
-  /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|other shoes|used to|said|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
+  /\b(?:not|never|no|neither|nor|if|might|could|may|maybe|perhaps|possibly|wish|would|expected|thought|usually|normally|other shoes|used to|said|says?|heard|told|according to|previous|worried|whether|enough|rather than)\b|n['’]t\b/i;
 
 const differentProduct =
-  /\b(?:wrong\s+size|(?:wrong|old|previous|other|different)\s+(?:items?|products?|pairs?|shoes?|boots?|models?|styles?|sneakers?|trainers?))\b/i;
+  /\b(?:wrong\s+size|(?:wrong|old|previous|other|different)\s+(?:items?|products?|pairs?|shoes?|boots?|models?|styles?|sneakers?|trainers?|flats?|sandals?|loafers?))\b/i;
 const correction =
-  /\b(?:correction|i\s+was\s+(?:wrong|mistaken)|i\s+(?:retract|withdraw)|(?:i\s+am|i['’]m)\s+(?:wrong|mistaken|retracting|withdrawing))\b/i;
+  /\b(?:correction|scratch (?:that|my (?:review|comment))|i\s+was\s+(?:wrong|mistaken)|i\s+(?:retract|withdraw)|(?:i\s+am|i['’]m)\s+(?:wrong|mistaken|retracting|withdrawing))\b/i;
 const takeBack = /\b(?:i\s+(?:take|took)|(?:i\s+am|i['’]m)\s+taking)\s+(?:that|it)\s+back\b/i;
 const disregard =
   /\b(?:disregard|ignore|(?:take|taking|took)\s+back|retract(?:ing|ed)?|withdraw(?:ing|n)?)\s+(?:(?:that|this|it)(?=\s*(?:$|[.,!?;:]))|what\s+i\s+said|(?:my|the|this|that)\s+(?:(?:previous|earlier|last|original)\s+)?(?:review|comment|statement|feedback|above))\b/i;
@@ -52,41 +52,65 @@ function privateDetails(quote: string): boolean {
 
 function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
   if (
-    /^(?:the )?width (?:is|was|feels?|felt) (?:perfect|just right|normal|standard)\b/.test(clause)
+    /^(?:the )?width (?:is|was|feels?|felt) (?:perfect|(?:just|exactly) right|spot[ -]on|(?:about )?(?:normal|standard|average|regular|medium))(?: for (?:me|my feet)| in size \d{1,2}(?:\.\d)?)?[.!]*$/.test(
+      clause,
+    )
   )
     return "standard";
   if (/^(?:my )?toes (?:feel|felt|are|were) (?:squished|squeezed|cramped|pinched)\b/.test(clause))
     return "narrow";
   if (
-    /^(?:(?:my )?toes have plenty of room|(?:lots|plenty) of (?:toe room|room for (?:my |the )?toes))\b/.test(
+    /^(?:(?:my )?toes have (?:plenty|lots) of (?:room|space)|(?:lots|plenty) of (?:toe room|room for (?:my |the )?toes))\b/.test(
       clause,
     )
   )
     return "wide";
 
-  const subjectless = clause.replace(/^i (?:found|find) (?:that )?/, "").replace(product, "");
-  const description = subjectless.replace(predicate, "").replace(degree, "");
+  const observation = clause.replace(/^i (?:found|find) (?:that )?/, "");
+  const subjectless = observation.replace(product, "");
+  const predicateText = observation === clause ? subjectless : subjectless.replace(/^to be /, "");
+  const description = predicateText.replace(predicate, "").replace(degree, "");
   if (/^(?:has|have) a narrow (?:fit|toe[ -]?box)\b/.test(subjectless)) return "narrow";
-  if (/^(?:has|have) a roomy (?:fit|toe[ -]?box)\b/.test(subjectless)) return "wide";
-  if (/^(?:(?:regular|normal|standard) width|true to width)\b/.test(description)) return "standard";
+  if (/^(?:has|have) a (?:roomy|wide) (?:fit|toe[ -]?box)\b/.test(subjectless)) return "wide";
   if (
-    /^(?:narrow (?:fit|toe[ -]?box|width)|(?:tight|snug) (?:across|around|in|through) (?:the |my )?(?:toes|toe[ -]?box|forefoot)|(?:pinch(?:es)?|squeezes?) (?:my |the )?(?:toes|forefoot))\b/.test(
+    (!continuation || description !== clause) &&
+    /^(?:(?:an? )?(?:regular|normal|standard|medium|average) width|true to width)(?: for (?:me|my feet))?[.!]*$/.test(
       description,
     )
   )
-    return "narrow";
+    return "standard";
+  if (/^narrow (?:fit|toe[ -]?box|width)\b/.test(description)) return "narrow";
+  const fitAt =
+    /^(?:(?:tight|snug|roomy) (?:across|around|in|through)|pinch(?:es)?|squeezes?|(?:there(?: is|['’]s) )?(?:lots|plenty) of room (?:in|across|around|through)) /.exec(
+      description,
+    );
+  if (
+    fitAt &&
+    /^(?:the |my )?(?:toes|toe[ -]?box|forefoot|(?:sides?|balls?) of (?:the |my )?(?:foot|feet))\b/.test(
+      description.slice(fitAt[0].length),
+    )
+  )
+    return fitAt[0].includes("room") ? "wide" : "narrow";
+  if (/^(?:tight|snug) across (?:my |the )?(?:foot|feet)\b/.test(description)) return "narrow";
   if (/^roomy (?:fit|toe[ -]?box)\b/.test(description)) return "wide";
   // A detached adjective after a conjunction may describe a different subject. Require the
   // product again. A following noun ("wide selection") also changes what the adjective means.
-  if (description !== subjectless && (!continuation || product.test(clause))) {
+  const buyerObservation = observation !== clause && product.test(observation);
+  if (
+    buyerObservation ||
+    (description !== subjectless && (!continuation || product.test(clause)))
+  ) {
+    const comparison = /^(narrower|wider) than (?:normal|usual|average)[.!]*$/.exec(description);
+    if (comparison) return comparison[1] === "narrower" ? "narrow" : "wide";
     const width =
-      /^(narrow|wide)(?=$|[.!]| (?:at|on|in|for|across|around|through|near|towards?|especially|only)\b)/.exec(
+      /^(?:on the )?(narrow|wide)(?: side)?(?=$|[.!]| (?:at|on|in|for|across|around|through|near|towards?|especially|only)\b)/.exec(
         description,
       )?.[1];
     if (width === "narrow" || width === "wide") return width;
-    if (/^(?:the |my )?toe[ -]?box /.test(clause)) {
-      if (/^cramped\b/.test(description)) return "narrow";
-      if (/^roomy\b/.test(description)) return "wide";
+    if (/^(?:the |my )?(?:toe[ -]?box|forefoot|width) /.test(observation)) {
+      if (/^(?:cramped|tight|snug)(?: for (?:me|my feet))?[.!]*$/.test(description))
+        return "narrow";
+      if (/^(?:roomy|generous)(?: for (?:me|my feet))?[.!]*$/.test(description)) return "wide";
     }
   }
   return null;
@@ -97,7 +121,10 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
   if (language === "es") return spanishFitExcerpts(body);
   const found = new Map<FitSignal, string>();
   // Most reviews have no relevant terms. Avoid splitting or normalizing those bodies.
-  if (!/\b(?:narrow|wide|width|roomy|toes|toe[ -]?box|forefoot|room)\b/i.test(body)) return found;
+  if (
+    !/\b(?:narrow(?:er)?|wider?|width|roomy|toes|toe[ -]?box|forefoot|foot|feet|room)\b/i.test(body)
+  )
+    return found;
   // A later correction can invalidate an earlier sentence.
   if (
     differentProduct.test(body) ||
@@ -110,7 +137,11 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
     const quote = sentence.trim();
     if (!quote || quote.length > 240 || privateDetails(quote) || uncertain.test(quote)) continue;
     let checked = false;
-    const clauses = quote.toLowerCase().split(/[,;:]\s*|\b(?:but|and|yet)\s+/);
+    const clauses = quote
+      .toLowerCase()
+      .replace(/\bthey['’]re /g, "they are ")
+      .replace(/\bit['’]s /g, "it is ")
+      .split(/[,;:]\s*|\b(?:but|and|yet)\s+/);
     for (const [index, clause] of clauses.entries()) {
       const signal = clauseSignal(clause.trim(), index > 0);
       if (!signal || found.has(signal)) continue;

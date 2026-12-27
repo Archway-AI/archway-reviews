@@ -66,6 +66,77 @@ it.each([
   expect([...fitExcerpts(body)]).toEqual([]);
 });
 
+it.each([
+  ["My trainers run on the narrow side.", "narrow"],
+  ["They're way too narrow for my feet.", "narrow"],
+  ["These flats are tight across the ball of my foot.", "narrow"],
+  ["The toe box is too tight.", "narrow"],
+  ["The width feels a bit snug for me.", "narrow"],
+  ["These shoes fit tight across my feet.", "narrow"],
+  ["I found these boots to be narrow.", "narrow"],
+  ["I found these sneakers narrow.", "narrow"],
+  ["The width is normal in size 8.5.", "standard"],
+  ["These shoes squeeze the sides of my feet.", "narrow"],
+  ["These sandals run a little narrower than usual.", "narrow"],
+  ["These boots are wide in the toe area.", "wide"],
+  ["The forefoot feels really roomy.", "wide"],
+  ["The shoes have a wide toe box.", "wide"],
+  ["They fit wider than average.", "wide"],
+  ["The toe box feels generous.", "wide"],
+  ["There's plenty of room across my forefoot.", "wide"],
+  ["My toes have lots of space.", "wide"],
+  ["These are roomy across the ball of my foot.", "wide"],
+  ["These shoes are a standard width.", "standard"],
+  ["The width is about average.", "standard"],
+  ["The width was spot on for me.", "standard"],
+  ["The width is regular.", "standard"],
+  ["The width was exactly right.", "standard"],
+  ["The width is just right for my feet.", "standard"],
+  ["These are medium width.", "standard"],
+])("cites an explicit width observation verbatim in %s", (quote, signal) => {
+  expect([...fitExcerpts(quote)]).toEqual([[signal, quote]]);
+});
+
+it.each([
+  "The straps are tighter than usual.",
+  "I found the sidewalk narrow.",
+  "These are roomy around my ankles.",
+  "There is plenty of room in the shipping box.",
+  "The toe box has a wide selection of colors.",
+  "I ordered size 8, medium width.",
+  "The width is regular according to the chart.",
+  "The forefoot feels a little tight at the ankle.",
+  "I wanted these to be narrow.",
+  "These shoes are tight at the ankle.",
+  "The shoebox has a wide lid.",
+  "The return window feels generous.",
+  "I ordered these flats in a standard width.",
+  "My own feet are medium width.",
+  "The width is normal for a shipping box.",
+  "The width is about average according to my friend.",
+  "I heard these sandals run on the narrow side.",
+  "The heel seems wider than average.",
+  "I wish they fit wider than average.",
+  "They're too narrow for my feet. I meant my old sandals.",
+  "These flats run narrow. Scratch that.",
+  "These shoes are a standard width, email me at a@example.invalid.",
+  "The forefoot feels roomy, order number 12345.",
+  "The toe box feels generous, but is it wide enough?",
+  "The product page says these shoes are a standard width.",
+  "They fit wider than the belt.",
+  "These sandals come in a wide fit.",
+])("rejects weak, unrelated, withdrawn or unsafe evidence in %s", (quote) => {
+  expect([...fitExcerpts(quote)]).toEqual([]);
+});
+
+it("preserves both directions of a direct mixed-width observation", () => {
+  const quote = "The toe box feels generous but these shoes squeeze the sides of my feet.";
+  expect([...fitExcerpts(quote)]).toEqual([
+    ["wide", quote],
+    ["narrow", quote],
+  ]);
+});
+
 it("keeps the original wording and one citation per direction per review", () => {
   const body = "Too tight across my toes. The toe box is narrow. My toes have plenty of room.";
   const evidence = fitWindow([{ id: "r", revision: 2, body }], FIT_PERIOD);
