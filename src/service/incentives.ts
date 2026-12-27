@@ -609,6 +609,8 @@ export function createIncentiveService(deps: {
             return { done: true, result: { issued: false, reason: "order_inactive" } };
           // Existing `pending` reservation: retry remote creation with the SAME reserved code.
           if (existing?.couponCode) {
+            if (existing.externalDiscountId !== null)
+              throw new ReviewError("command_conflict", { reason: "coupon_expired" });
             return {
               done: false,
               reservation: {
@@ -707,8 +709,9 @@ export function createIncentiveService(deps: {
         });
 
         // Step 3: Finalize the issuance, stamp FTC disclosure, and enqueue propagation if published.
+        let finalized;
         try {
-          const finalized = await withTenantTransaction<
+          finalized = await withTenantTransaction<
             | {
                 readonly outcome: "issued";
                 readonly issuance: Awaited<ReturnType<typeof store.finalizeIssuance>>;
@@ -719,12 +722,13 @@ export function createIncentiveService(deps: {
               }
             | { readonly outcome: "erased" }
             | { readonly outcome: "tenant_inactive" }
+            | { readonly outcome: "coupon_expired" }
           >(pool, tenantId, async (db) => {
             // The tenant row first, as shop/redact does. A shop that ended during step 2 gets no
             // coupon: the remote one is withdrawn as for an erased review.
             const lifecycle = await lockTenantLifecycle(db, tenantId);
             const review = await store.lockReview(db, tenantId, reviewId);
-            const current = await store.getIssuance(db, tenantId, reviewId);
+            const current = await store.getIssuance(db, tenantId, reviewId, "for_update");
             if (
               lifecycle !== "active" ||
               !review ||
@@ -745,35 +749,47 @@ export function createIncentiveService(deps: {
             if (current?.state === "issued") {
               return { outcome: "already_issued", issuance: current };
             }
+            // A provider response or a row lock can outlast the coupon. Keep the receipt
+            // without stamping a new disclosure, issuing an award or sending a message.
+            const now = clock.now();
+            if (
+              current?.state === "pending" &&
+              (current.expiresAt <= now || current.externalDiscountId !== null)
+            ) {
+              if (externalDiscountId !== null)
+                await store.recordLateCouponReceipt(db, tenantId, reviewId, externalDiscountId);
+              return { outcome: "coupon_expired" };
+            }
             const issuance = await store.finalizeIssuance(db, tenantId, {
               reviewId,
               productId: review.productId,
               reviewState: review.state,
               externalDiscountId,
               disclosureKind: "coupon",
-              now: clock.now(),
+              now,
             });
             return { outcome: "issued", issuance };
           });
-
-          if (finalized.outcome === "erased" || finalized.outcome === "tenant_inactive") {
-            if (await tryRevokeRemote(tenantId, externalDiscountId)) {
-              await withTenantTransaction(pool, tenantId, (db) =>
-                store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
-              ).catch(() => {});
-            }
-            return { issued: false, reason: finalized.outcome };
-          }
-          if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
-          return {
-            issued: true,
-            alreadyIssued: finalized.outcome === "already_issued",
-            issuance: finalized.issuance,
-          };
         } catch (error) {
           await tryRevokeRemote(tenantId, externalDiscountId);
           throw error;
         }
+        if (finalized.outcome === "coupon_expired")
+          throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+        if (finalized.outcome === "erased" || finalized.outcome === "tenant_inactive") {
+          if (await tryRevokeRemote(tenantId, externalDiscountId)) {
+            await withTenantTransaction(pool, tenantId, (db) =>
+              store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
+            ).catch(() => {});
+          }
+          return { issued: false, reason: finalized.outcome };
+        }
+        if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
+        return {
+          issued: true,
+          alreadyIssued: finalized.outcome === "already_issued",
+          issuance: finalized.issuance,
+        };
       });
     },
     async eraseForReview(tenantId: string, reviewId: string) {
@@ -968,6 +984,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       if (issuance?.rewardType === "loyalty_points") return { reason: "points_reward" } as const;
       if (!issuance?.couponCode) return { reason: "not_issued" } as const;
       if (issuance.emailedAt) return { reason: "already_emailed" } as const;
+      if (issuance.expiresAt <= clock.now()) return { reason: "coupon_expired" } as const;
       const order = issuance.orderId
         ? await readRequestOrder(db, tenantId, issuance.orderId)
         : undefined;

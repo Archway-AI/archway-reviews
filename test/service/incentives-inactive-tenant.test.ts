@@ -63,8 +63,17 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
   });
   afterAll(() => w.close());
 
-  async function shop(couponProvider = createMemoryCouponProvider(), legacy = false) {
-    const { id } = await w.tenant();
+  async function shop(
+    couponProvider = createMemoryCouponProvider(),
+    legacy = false,
+    deadlineCase?: { host: "shopify" | "commerce"; rating: 1 | 5 },
+  ) {
+    const { id } = deadlineCase
+      ? await w.core.createTenant({
+          host: deadlineCase.host,
+          shopKey: randomUUID() + ".example.org",
+        })
+      : await w.tenant();
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -102,6 +111,9 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       id,
       reviewInput({
         subject: { kind: "product", productId: `prod-${n}` },
+        ...(deadlineCase
+          ? { content: { rating: deadlineCase.rating, body: "A simple everyday mug." } }
+          : {}),
         author: { customerId: `cust-${n}`, displayName: "Buyer", email },
         order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
         verification: { status: "verified_buyer", method: "signed_link" },
@@ -398,11 +410,19 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     "loads delivery details after billing when the order, offer or review is %s",
     async (scenario) => {
       const t = await shop();
+      if (scenario === "expired") {
+        await t.incentives.issueForReview(t.id, t.reviewId);
+        w.clock.advance(PROGRAM.expiresInDays * DAY - 1);
+      }
       let checked = false;
       const automation = createIncentiveAutomation({
         pool: w.pool,
         clock: w.clock,
-        keyring,
+        // Expired offers must not need the recipient's old decryption key.
+        keyring:
+          scenario === "expired"
+            ? derivedKeyring({ k2: new Uint8Array(32).fill(8) }, "k2")
+            : keyring,
         senderHmacSecret: SENDER_SECRET,
         incentives: t.incentives,
         getEntitlements: async () => {
@@ -415,7 +435,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
               "update review_request_order set customer_id = $3 where tenant_id = $1 and order_id = $2",
               [t.id, t.orderId, "new-owner"],
             );
-          if (scenario === "expired") w.clock.advance(PROGRAM.expiresInDays * DAY);
+          if (scenario === "expired") w.clock.advance(1);
           checked = true;
           return resolveEntitlements({ planTier: "growth", status: "active" });
         },
@@ -424,9 +444,170 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       await automation.enqueue(t.id, t.reviewId, "submitted");
       await automation.processDueJobs("delivery");
       expect(checked).toBe(true);
+      if (scenario === "expired") {
+        const { rows } = await w.pool.query(
+          "select status, output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+          [t.id, "incentive:" + t.reviewId + ":submitted"],
+        );
+        expect(rows).toMatchObject([
+          {
+            status: "completed",
+            result: { issued: true, emailed: false, reason: "coupon_expired" },
+          },
+        ]);
+      }
       expect(t.capture.payloads).toHaveLength(scenario === "unchanged" ? 1 : 0);
     },
   );
+
+  describe.each(["shopify", "commerce"] as const)("%s coupon deadline", (host) => {
+    it.each([1, 5] as const)(
+      "reconciles late receipts without awarding or resending for rating %i",
+      async (rating) => {
+        const pool = await reviewsAppPool(w.pool);
+        try {
+          const other = await w.tenant();
+          for (const offset of [-1, 0, 1]) {
+            const memory = createMemoryCouponProvider();
+            const t = await shop(memory, false, { host, rating });
+            // The reservation predates the worker lease. A prior provider call failed before creation.
+            const previous = createIncentiveService({
+              pool,
+              clock: w.clock,
+              couponProvider: {
+                ...memory,
+                async createSingleUseCoupon() {
+                  throw new Error("provider unavailable");
+                },
+              },
+            });
+            await expect(previous.issueForReview(t.id, t.reviewId)).rejects.toThrow(
+              "provider unavailable",
+            );
+            w.clock.advance(PROGRAM.expiresInDays * DAY - 1);
+            const notices: string[] = [];
+            const service = createIncentiveService({
+              pool,
+              clock: w.clock,
+              couponProvider: {
+                ...memory,
+                async createSingleUseCoupon(input) {
+                  const receipt = await memory.createSingleUseCoupon(input);
+                  w.clock.advance(1 + offset);
+                  return receipt;
+                },
+              },
+              onCouponIssued: ({ reviewId }) => {
+                notices.push(reviewId);
+              },
+            });
+            const automation = createIncentiveAutomation({
+              pool: w.pool,
+              clock: w.clock,
+              keyring,
+              senderHmacSecret: SENDER_SECRET,
+              incentives: service,
+              sender: t.requests.sender,
+            });
+            const run = async () => {
+              await automation.enqueue(t.id, t.reviewId, "submitted");
+              return automation.processDueJobs("deadline");
+            };
+            expect(await run()).toBe(1);
+            expect(await run()).toBe(0);
+            const job = await w.pool.query(
+              "select status, output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+              [t.id, "incentive:" + t.reviewId + ":submitted"],
+            );
+            expect(job.rows).toMatchObject([
+              {
+                status: "completed",
+                result:
+                  offset < 0
+                    ? { issued: true, emailed: true }
+                    : { issued: false, reason: "coupon_expired" },
+              },
+            ]);
+            expect(notices).toEqual(offset < 0 ? [t.reviewId] : []);
+            expect(t.capture.payloads).toHaveLength(offset < 0 ? 1 : 0);
+            const retry = () => service.issueForReview(t.id, t.reviewId);
+            if (offset < 0) {
+              await expect(retry()).resolves.toMatchObject({ issued: true, alreadyIssued: true });
+            } else {
+              await expect(retry()).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
+              expect(await service.listIssuances(t.id, {}, lead)).toEqual([]);
+              expect(await service.pendingReservations(t.id, lead, null, 1)).toMatchObject({
+                reservations: [{ reviewId: t.reviewId, expired: true }],
+              });
+              expect(await service.pendingReservations(other.id, lead, null, 1)).toEqual({
+                reservations: [],
+                next: null,
+              });
+              const saved = await w.pool.query(
+                "select state, coupon_code, external_discount_id, emailed_at from incentive_issuance where tenant_id=$1 and review_id=$2",
+                [t.id, t.reviewId],
+              );
+              expect(saved.rows).toEqual([
+                {
+                  state: "pending",
+                  coupon_code: memory.issued[0]!.code,
+                  external_discount_id: "memory:1",
+                  emailed_at: null,
+                },
+              ]);
+            }
+            expect(memory.issued).toHaveLength(1);
+            expect(memory.revoked).toEqual([]);
+          }
+        } finally {
+          await pool.end();
+        }
+      },
+    );
+  });
+
+  it("checks the deadline after waiting on the reserved issuance row", async () => {
+    const memory = createMemoryCouponProvider();
+    const holder = await w.pool.connect();
+    let unlock: Promise<void> | undefined;
+    const t = await shop(memory);
+    try {
+      const service = createIncentiveService({
+        pool: w.pool,
+        clock: w.clock,
+        couponProvider: {
+          ...memory,
+          async createSingleUseCoupon(input) {
+            const receipt = await memory.createSingleUseCoupon(input);
+            await holder.query("begin");
+            await holder.query(
+              "select 1 from incentive_issuance where tenant_id=$1 and review_id=$2 for update",
+              [t.id, t.reviewId],
+            );
+            unlock = (async () => {
+              try {
+                await waitForLockWaiter(w.pool);
+                w.clock.set(input.expiresAt.toISOString());
+              } finally {
+                await holder.query("rollback");
+              }
+            })();
+            return receipt;
+          },
+        },
+      });
+      await expect(service.issueForReview(t.id, t.reviewId)).rejects.toMatchObject({
+        detail: { reason: "coupon_expired" },
+      });
+      expect(await t.issuance()).toMatchObject({ state: "pending", emailedAt: null });
+      await service.eraseForReview(t.id, t.reviewId);
+      expect(memory.revoked).toEqual([{ tenantId: t.id, externalDiscountId: "memory:1" }]);
+      expect(await t.issuance()).toMatchObject({ state: "erased", couponCode: null });
+    } finally {
+      await unlock;
+      holder.release();
+    }
+  });
 
   describe("issueForReview step 3", () => {
     it.each([

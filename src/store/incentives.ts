@@ -167,6 +167,7 @@ export async function pendingCouponForDispatch(
      join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
      join (select ${PROGRAM_COLUMNS} from incentive_program) p on p."tenantId" = i.tenant_id
      where i.tenant_id = $1 and i.review_id = $2 and i.state = 'pending' and i.coupon_code = $3
+       and i.external_discount_id is null
        and r.state <> 'erased' and not (r.incentive ? 'awardBlocked')
        and r.incentive ->> 'kind' is distinct from 'free_product'`,
     [tenantId, reviewId, couponCode],
@@ -178,12 +179,28 @@ export async function getIssuance(
   db: Db,
   tenantId: string,
   reviewId: string,
+  lock?: "for_update",
 ): Promise<IncentiveIssuance | null> {
   const { rows } = await db.query<IncentiveIssuance>(
-    `select ${ISSUANCE_COLUMNS} from incentive_issuance where tenant_id = $1 and review_id = $2`,
+    `select ${ISSUANCE_COLUMNS} from incentive_issuance where tenant_id = $1 and review_id = $2
+       ${lock === "for_update" ? "for update" : ""}`,
     [tenantId, reviewId],
   );
   return rows[0] ?? null;
+}
+
+/** Preserve a late acknowledgement for reconciliation and any subsequent erasure. */
+export async function recordLateCouponReceipt(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  externalDiscountId: string,
+): Promise<void> {
+  await db.query(
+    `update incentive_issuance set external_discount_id = $3
+     where tenant_id = $1 and review_id = $2 and state = 'pending' and external_discount_id is null`,
+    [tenantId, reviewId, externalDiscountId],
+  );
 }
 
 export async function hasMedia(db: Db, tenantId: string, reviewId: string): Promise<boolean> {
