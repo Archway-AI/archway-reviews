@@ -1,6 +1,4 @@
 import { loadavg } from "node:os";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { it, expect } from "vitest";
 import { withRepeatableReadTenantTransaction, withTenantTransaction } from "../../src/store/db.ts";
 import { decidedReviewPage, type DecidedReviewFilter } from "../../src/store/decided-reviews.ts";
@@ -58,11 +56,8 @@ function distribution(values: number[]) {
 it.runIf(!!checkout)(
   "compares two stores sharing two readers during a concurrent team edit",
   async () => {
-    const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
-    const baseline: typeof import("../../src/store/decided-reviews.ts") = await import(
-      /* @vite-ignore */ path
-    );
-    const methods = { baseline: baseline.decidedReviewPage, candidate: decidedReviewPage };
+    const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/mixed");
+    const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     type Side = keyof typeof methods;
     const w = await createWorld();
     const readers = await reviewsAppPool(w.pool, 2);

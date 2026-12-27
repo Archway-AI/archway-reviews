@@ -1,9 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { loadavg } from "node:os";
-import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { it, expect } from "vitest";
 import type pg from "pg";
 import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
@@ -111,11 +109,8 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
         node: process.version,
       }),
     );
-    const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
-    const old: typeof import("../../src/store/decided-reviews.ts") = await import(
-      /* @vite-ignore */ path
-    );
-    const methods = { baseline: old.decidedReviewPage, candidate: decidedReviewPage };
+    const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/paired");
+    const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     const fixture = await createWorld();
     const app = await reviewsAppPool(fixture.pool, 4);
     const pages = new Map<string, Awaited<ReturnType<typeof decidedReviewPage>>>();

@@ -1,5 +1,3 @@
-import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
 import { loadavg } from "node:os";
 import { expect, it } from "vitest";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
@@ -16,11 +14,8 @@ const repeats = 125;
 it.runIf(!!checkout)(
   "compares complete inbox reads with a trusted baseline checkout",
   async () => {
-    const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
-    const baseline: typeof import("../../src/store/decided-reviews.ts") = await import(
-      /* @vite-ignore */ path
-    );
-    const methods = { baseline: baseline.decidedReviewPage, candidate: decidedReviewPage };
+    const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/paired");
+    const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     type Side = keyof typeof methods;
     const w = await createWorld();
     const app = await reviewsAppPool(w.pool, 2);

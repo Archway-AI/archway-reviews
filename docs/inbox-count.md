@@ -6,6 +6,10 @@ The [unfiltered count](../src/store/decided-reviews.ts) reads the tenant’s rev
 
 The lowest review ID in the tenant gives PostgreSQL a starting point in the partial decision index. Looking for the lowest and highest _decided_ IDs made the trial walk a pending-only store twice. The [regressions](../test/store/decided-reviews-perf.test.ts) cover that case, both tenant sizes below, empty results, reversals recorded against another review and a historical review whose only decision was undone.
 
+## Benchmark inputs
+
+Select a trusted, clean Git worktree root for each baseline. Vitest resolves the paired, mixed and backend profile readers through distinct test aliases. A dirty checkout, a subdirectory or the revision under test stops the comparison. With no baselines selected the regular suite still runs the deterministic latency and deadline cases. Arrival and backend tests also check the expected commit for each comparison.
+
 ## Compare the two three-statement versions
 
 Use a trusted clean checkout of `277b583dfc04facd988da9e4c0b65701eeca2bed` for the baseline. Install frozen dependencies in both checkouts and use disposable local PostgreSQL 18. The backend process sampler requires macOS.

@@ -1,7 +1,5 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { it } from "vitest";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
@@ -36,11 +34,8 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
     const sets = baseline === "277b583dfc04facd988da9e4c0b65701eeca2bed";
     if (!sets) assert.equal(baseline, "a68244a4b035ca4f0c3f3591bb019c7ae5df8358");
     console.info(JSON.stringify({ profileBaseline: baseline }));
-    const path = pathToFileURL(resolve(checkout!, "src/store/decided-reviews.ts")).href;
-    const original: typeof import("../../src/store/decided-reviews.ts") = await import(
-      /* @vite-ignore */ path
-    );
-    const methods = { baseline: original.decidedReviewPage, candidate: decidedReviewPage };
+    const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/profile");
+    const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     const world = await createWorld();
     const app = await reviewsAppPool(world.pool, 1);
     try {
