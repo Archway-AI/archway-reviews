@@ -18,6 +18,12 @@ const config = parseRuntimeConfig({
   SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
 });
 
+async function read(pending: Promise<Response>) {
+  const response = await pending;
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
 it.each(["shopify", "commerce"] as const)(
   "keeps width citations current and drops unsupported topics during a model outage on %s",
   async (host) => {
@@ -58,11 +64,6 @@ it.each(["shopify", "commerce"] as const)(
       const get = (path: string) => app(new Request(origin + path));
       const product = (view: string, tenant = shop) =>
         get(`/v1/public/${tenant.publicKey}/products/boots/${view}`);
-      const read = async (pending: Promise<Response>) => {
-        const response = await pending;
-        expect(response.status).toBe(200);
-        return response.json();
-      };
       const refresh = () => deps.aiInsights.refreshDue(shop.id, { maxModelCalls: 1 });
       const publish = async (body: string, rating: number, tenant = shop) => {
         clock.advance(1);
@@ -89,7 +90,7 @@ it.each(["shopify", "commerce"] as const)(
       const wide = await publish("My toes have plenty of room.", 4);
       const original = [narrow, standard, wide];
       expect(await refresh()).toEqual({ refreshed: 1, modelCalls: 1 });
-      expect(provider.mock.calls[0]?.[0].map((r) => r.id).sort()).toEqual(original.toSorted());
+      expect(provider.mock.calls[0]?.[0].map((r) => r.id).toSorted()).toEqual(original.toSorted());
       expect(await read(product("summary-ai"))).toMatchObject({ sourceReviewCount: 3 });
       expect(await read(product("topics"))).toMatchObject({
         topics: expect.arrayContaining([
@@ -140,7 +141,7 @@ it.each(["shopify", "commerce"] as const)(
       const linen = await publish("Linen fabric.", 5);
       clock.advance(INSIGHT_REFRESH.cooldownMs);
       expect(await refresh()).toEqual({ refreshed: 1, modelCalls: 1 });
-      expect(provider.mock.calls[1]?.[0].map((r) => r.id).sort()).toEqual(
+      expect(provider.mock.calls[1]?.[0].map((r) => r.id).toSorted()).toEqual(
         [standard, wide, linen].toSorted(),
       );
       expect((await product("summary-ai")).status).toBe(404);
@@ -162,6 +163,9 @@ it.each(["shopify", "commerce"] as const)(
       ).toMatchObject({
         reviews: [{ id: linen, body: "Linen fabric." }],
       });
+      expect(
+        await read(get(`/v1/${shop.publicKey}/products/boots/reviews?topic=cobalt-fabric`)),
+      ).toMatchObject({ reviews: [] });
       expect(await refresh()).toEqual({ refreshed: 0, modelCalls: 0 });
       clock.advance(INSIGHT_REFRESH.cooldownMs);
       expect(await refresh()).toEqual({ refreshed: 1, modelCalls: 1 });

@@ -250,14 +250,14 @@ export function createQaAndAiService({
     });
   }
 
-  /** Topics without a model call: the stored model topics recounted, or the keyword lexicon. */
+  /** Reuse model topics only if they describe the current reviews. Otherwise use the lexicon. */
   async function refreshTopics(tenant: string, product: string, inputHash: string) {
     const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
     await run(tenant, async (db) => {
       await assertTenantActive(db, tenant);
       if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
         throw new ReviewError("stale_revision");
-      const model = await store.modelTopicDefinitions(db, tenant, product);
+      const model = await store.modelTopicDefinitions(db, tenant, product, inputHash);
       await saveTopicSet(
         db,
         tenant,

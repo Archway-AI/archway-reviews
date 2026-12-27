@@ -29,6 +29,16 @@ Use `data.current.citations` to check the review ID and published revision behin
 
 The [two-host tests](../test/api/wave4-integration.test.ts) exercise the service as an agent, the signed JSON-RPC router, both permission gates, sparse data, mixed evidence and erasure. They use local data without a live MCP client.
 
+## Shopper evidence during a model outage
+
+The [storefront regression](../test/api/shopper-evidence.test.ts) runs the composed app on Shopify and Commerce tenants with synthetic reviews. Under `/v1/public/{publicKey}/products/{productId}/`, the three reads serve different purposes.
+
+- `fit-evidence` quotes published reviews and links each quote to its source. It works without a model. Below three distinct width matches, direct the shopper to read reviews even if individual quotations remain available.
+- `topics` lists sample review IDs. The product reviews route accepts `?topic={slug}`. A model label can describe a review that has since disappeared. For example, recounting the keyword “fabric” could attach “Cobalt fabric” to a review of linen. After a change to the published reviews, the refresh uses the built-in keywords until a new model result succeeds. Model-only topics may disappear during that interval.
+- `summary-ai` returns 404 while no current summary exists. It gives a source count without per-claim citations. The worker retries a failed provider after backoff and cooldown.
+
+These checks cover fresh reads at the origin. They do not verify eviction from caches, already distributed widget content or the quality of a live model. Previously saved labels that already carry the current input hash need a fresh generation to replace them.
+
 ## Reproducing the checks
 
 Use the repository Node and pnpm versions with local PostgreSQL 18 and no `TEST_DATABASE_URL`. The Chromium check needs `playwright-core` on the Node module path and its matching installed browser. It mounts the Studio component, CSS and client against local synthetic responses. Use `--serve` to open the same fixture for the design audit.

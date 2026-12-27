@@ -643,7 +643,7 @@ export async function topicKeywords(db: Db, tenant: string, product: string, slu
 }
 
 /**
- * The model's topic definitions, so a refresh without a model call can recount them. A recount
+ * A label can quote a removed review even when its keywords still match other reviews. A recount
  * derives each sentiment again from the ratings, under the ceiling the stored sentiment implies:
  * a topic the model held below positive stays below positive.
  */
@@ -651,9 +651,10 @@ export async function modelTopicDefinitions(
   db: Db,
   tenant: string,
   product: string,
+  currentInputHash: string,
 ): Promise<TopicCandidate[]> {
   return (await findTopics(db, tenant, product))
-    .filter((topic) => topic.source === "model")
+    .filter((topic) => topic.source === "model" && topic.inputHash === currentInputHash)
     .map(({ slug, label, keywords, sentiment }) => ({
       slug,
       label,
