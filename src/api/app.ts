@@ -189,7 +189,7 @@ export interface ReviewsAppRouterDeps {
   readonly publicWriteIpRateLimitPerMinute?: number;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
-  /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
+  /** Enables Shop sync, ingestion and local intake history under `/v1/admin/shop-app/`. */
   readonly shopAppSync?: ShopAppSyncService;
   /** Enables `/v1/webhooks/video/cloudflare_stream` and `/v1/webhooks/video/mux`. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;

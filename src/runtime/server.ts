@@ -135,6 +135,7 @@ import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts"
 import { createIntegrationDeliveryService } from "../service/integration-delivery.ts";
 import { prepareLoyaltyAward } from "../service/loyalty-incentives.ts";
 import type { PinnedHttpsTransport } from "../service/pinned-https.ts";
+import { tenantInstall } from "../store/setup-status.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
@@ -153,7 +154,10 @@ import {
   type WebhookTransport,
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
-import { resolveInstalledShopifyTenantWithGeneration } from "../store/checkout-cro.ts";
+import {
+  resolveInstalledShopifyTenant,
+  resolveInstalledShopifyTenantWithGeneration,
+} from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
@@ -816,6 +820,8 @@ export function composeReviewsApp(
             clientId: shopify.clientId,
             clientSecret: shopify.clientSecret,
             role: config.shopifyAdminSession.role,
+            resolveInstalledTenant: (shopDomain: string) =>
+              resolveInstalledShopifyTenant(pool, shopDomain),
             resolveTenant: (shopDomain: string) =>
               ensureManagedShopifyTenant(pool, shopDomain, clock.now()),
           },
@@ -918,17 +924,16 @@ export function composeReviewsApp(
   const resolveShopSession: ResolveShopSession =
     adapters.resolveShopSession ??
     (async (tenantId) => {
-      const install = await withTenantTransaction(pool, tenantId, async (db) => {
-        const res = await db.query<{ shopDomain: string; deployment: string }>(
-          `select shop_domain as "shopDomain", deployment from host_install
-           where tenant_id = $1 and host = 'shopify'
-             and install_state = 'installed' and uninstalled_at is null
-           limit 1`,
-          [tenantId],
-        );
-        return res.rows[0] ?? null;
-      });
-      if (!install) return null;
+      const install = await withTenantTransaction(pool, tenantId, (db) =>
+        tenantInstall(db, tenantId),
+      );
+      if (
+        !install?.connected ||
+        install.host !== "shopify" ||
+        !install.shopDomain ||
+        !install.deployment
+      )
+        return null;
       const parsedKey = parseTenantKey({
         kind: "shop",
         host: "shopify",

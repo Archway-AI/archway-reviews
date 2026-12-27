@@ -41,6 +41,16 @@ export const moderator: Extract<Actor, { kind: "person" }> = {
 };
 export const agent: Extract<Actor, { kind: "agent" }> = { kind: "agent", id: "agent-1" };
 
+/** Record an active installation using the tenant's own Shopify identity. */
+export async function installTestShop(w: World, tenantId: string) {
+  const result = await w.pool.query(
+    `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+     select id, host, shop_key, $2, $2 from tenant where id=$1 and host='shopify'`,
+    [tenantId, w.clock.now()],
+  );
+  if (result.rowCount !== 1) throw new Error("Expected one Shopify tenant");
+}
+
 export interface World {
   readonly db: TestDb;
   readonly pool: pg.Pool;

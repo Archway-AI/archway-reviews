@@ -61,6 +61,8 @@ interface ShopifyAdminOptions {
   readonly clientId: string;
   readonly clientSecret: string;
   readonly resolveTenant: (shopDomain: string) => Promise<string | null>;
+  /** Shop operations require an existing installation, even on the first embedded visit. */
+  readonly resolveInstalledTenant?: (shopDomain: string) => Promise<string | null>;
   readonly maxLifetimeSec?: number;
   /** Every Shopify staff session gets this role; defaults to `moderator`. */
   readonly role?: "moderator" | "lead";
@@ -298,6 +300,7 @@ function jwtAlg(token: string): unknown {
 async function verifyShopifyAdmin(
   token: string,
   options: ShopifyAdminOptions,
+  request: Request,
   clock: Clock,
 ): Promise<AdminAuthResult> {
   const verified = verifyShopifySessionToken(token, {
@@ -308,7 +311,10 @@ async function verifyShopifyAdmin(
     maxLifetimeSec: options.maxLifetimeSec ?? 600,
   });
   if (!verified.ok || !verified.sub) return UNAUTHORIZED;
-  const tenantId = await options.resolveTenant(verified.shopDomain);
+  const resolve = new URL(request.url).pathname.startsWith("/v1/admin/shop-app/")
+    ? options.resolveInstalledTenant
+    : options.resolveTenant;
+  const tenantId = await resolve?.(verified.shopDomain);
   if (!tenantId || !isUuid(tenantId)) return UNAUTHORIZED;
   return {
     ok: true,
@@ -351,7 +357,7 @@ export function createDetailedAdminAuthenticator(options: AdminOptions) {
           const token = extractBearerToken(headers);
           // HS256 is only ever a Shopify session token; RS256 and EdDSA fall through unchanged.
           if (token && jwtAlg(token) === "HS256")
-            return await verifyShopifyAdmin(token, options.shopifyAdmin, options.clock);
+            return await verifyShopifyAdmin(token, options.shopifyAdmin, request, options.clock);
         }
         if (consoleOidc) {
           const token = extractBearerToken(headers);

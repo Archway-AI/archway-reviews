@@ -36,7 +36,7 @@ type Route =
       service: RetailSyndicationDeliveryService;
     }
   | { route: "disable"; targetId: string; service: RetailSyndicationDeliveryService }
-  | { route: "shopAppSync" | "shopAppIngest"; service: ShopAppSyncService };
+  | { route: "shopAppSync" | "shopAppIngest" | "shopIntake"; service: ShopAppSyncService };
 
 function route(
   method: string,
@@ -44,6 +44,8 @@ function route(
   delivery: RetailSyndicationDeliveryService | undefined,
   shopAppSync: ShopAppSyncService | undefined,
 ): Route | null {
+  if (method === "GET" && shopAppSync && path === "/v1/admin/shop-app/intake")
+    return { route: "shopIntake", service: shopAppSync };
   if (method === "POST" && shopAppSync) {
     if (path === "/v1/admin/shop-app/sync") return { route: "shopAppSync", service: shopAppSync };
     if (path === "/v1/admin/shop-app/ingest")
@@ -109,6 +111,7 @@ function errorResponse(error: unknown): Response {
  * - POST /v1/admin/syndication/deliveries/dispatch           ({ limit? })
  * - GET  /v1/admin/syndication/gsr-eligibility
  * - GET  /v1/admin/syndication/analytics?days=               (1..365, default 30)
+ * - GET  /v1/admin/shop-app/intake                            (latest local batches, leads only)
  * - POST /v1/admin/shop-app/sync                              ({ productId })
  * - POST /v1/admin/shop-app/ingest                            ({ reviews })
  * A route whose service is not configured answers 404.
@@ -223,11 +226,17 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
             ),
           );
         }
+        case "shopIntake":
+          requireLead(actor);
+          if (url.search) throw new ReviewError("invalid_command");
+          return jsonResponse(200, await matched.service.shopIntake(tenantId));
         case "shopAppSync":
           if (typeof body.productId !== "string") throw new ReviewError("invalid_command");
           return jsonResponse(
             200,
-            await matched.service.syncProductReviewsToShopApp(tenantId, body.productId),
+            await matched.service.syncProductReviewsToShopApp(tenantId, body.productId, {
+              manual: true,
+            }),
           );
         case "shopAppIngest":
           requireLead(actor);
