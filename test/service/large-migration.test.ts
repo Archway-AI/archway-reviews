@@ -462,12 +462,15 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABA
       const check = async (count: number) => {
         const { rows } = await w.pool.query(
           `select count(*)::int as replies,
+             count(*) filter (where body='Thanks')::int as preserved,
              count(*) filter (where shown_on_site or emailed)::int as released,
              (select count(*)::int from import_reply_restriction where tenant_id=$1) as restrictions
            from reply where tenant_id=$1`,
           [id],
         );
-        expect(rows).toEqual([{ replies: count, released: 0, restrictions: count }]);
+        expect(rows).toEqual([
+          { replies: count, preserved: count, released: 0, restrictions: count },
+        ]);
       };
       const restricted = file(true);
       await w.pool.query(
@@ -483,9 +486,72 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABA
       expect(resumed.counts).toMatchObject({ merged: 500, created: 501 });
       await check(size);
       const changed = file(false);
+      const preview = await svc.previewCsv!(id, vendor.source, changed);
+      expect(preview.rows).toHaveLength(size);
+      expect(preview.rows.every((r) => r.privateReply)).toBe(true);
       const reversed = await measure(vendor, "email-only-reversal", size, () => receive(changed));
       expect(reversed.counts).toMatchObject({ merged: size, created: 0 });
       await check(size);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "keeps unrelated text outside email-only preflight and measures annotated uploads",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "shopify")!;
+      const receive = async (phase: string, count: number, csv: string) => {
+        const { id } = await core.createTenant({
+          host: vendor.host,
+          shopKey: phase + ".example.org",
+        });
+        const report = await measure(vendor, phase, count, () =>
+          svc.importCsvStream(id, {
+            source: vendor.source,
+            ...csvImportHashes(vendor.source, csv),
+            chunks: [csv],
+          }),
+        );
+        expect(report.counts.total).toBe(count);
+        return { id, report };
+      };
+      // A conflicting score exercises every record without writing 150,001 reviews.
+      const count = 150001;
+      const large =
+        "Review Score,Rating,Review Content,Product ID,Unused\n" +
+        "5,1,Email only,42,email_only\n".repeat(count);
+      const { report } = await receive("unrelated-text", count, large);
+      expect(report.counts.unmapped).toBe(count);
+      const size = 1001;
+      for (const [phase, fields, shown] of [
+        ["no-marker", "true", size],
+        ["marker-false", "true,false", size],
+        ["marker-true", "false,true", 0],
+        ["marker-conflict", "true,true", 0],
+        ["marker-unclear", "true,unknown", 0],
+        ["marker-literal", "email_only", 0],
+      ] as const) {
+        const csv = [
+          vendor.header +
+            ",Comment Content,Comment Public" +
+            (fields.includes(",") ? ",reply_email_only" : ""),
+          ...Array.from(
+            { length: size },
+            (_, i) => `r${i},42,4,Review ${i},2026-01-01,Ava,true,Thanks,${fields}`,
+          ),
+        ].join("\n");
+        const { id } = await receive(phase, size, csv);
+        const { rows } = await w.pool.query(
+          "select count(*)::int as replies, count(*) filter (where shown_on_site)::int as shown, count(*) filter (where emailed)::int as sent from reply where tenant_id=$1",
+          [id],
+        );
+        expect(rows).toEqual([{ replies: size, shown, sent: 0 }]);
+      }
     } finally {
       await pool.end();
       await w.close();

@@ -25,10 +25,10 @@ import {
   normalizeYotpoRecord,
   parseJudgemeCsv,
   parseOkendoCsv,
+  parseYotpoCsv,
   parsePowerReviewsCsv,
   parsePowerReviewsXml,
   parseTrustpilotCsv,
-  parseYotpoCsv,
   productMatchKeys,
   type CsvRecordNormalizer,
   withRecordLanguage,
@@ -62,7 +62,11 @@ import {
   type ScreeningState,
 } from "../domain/screening.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
-import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-import.ts";
+import {
+  batchByCountAndBytes,
+  replayableCsv,
+  streamCsvRecords,
+} from "../domain/streaming-import.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
@@ -83,6 +87,7 @@ const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 // One distinct restriction per row of the largest supported overlap comparison.
 const MAX_STREAM_REPLY_RESTRICTIONS = 150_000;
+const possibleEmailOnly = /email[ _-]?only/i;
 
 export const CSV_IMPORT_FORMATS = {
   judgeme_csv: {
@@ -328,6 +333,10 @@ export interface ImportService {
  */
 export type ExistingRefMode = "remoderate" | "noop";
 
+function catalogKey(value: string | null | undefined) {
+  return value && /^[a-z0-9_:/.-]{1,160}$/i.test(value) ? value : null;
+}
+
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -478,14 +487,20 @@ function matchesVeto(prep: MatchInput, match: MatchedReview) {
   );
 }
 
+// A restriction on a variant cannot supply that variant to a different reply.
+function scopedWithoutVariant(row: NormalizedImportRow, match: MatchedReview) {
+  return row.replyEmailOnly && row.variantId && !match.variantId;
+}
+
 function replyCandidate(prep: MatchInput, match: MatchedReview) {
+  const scoped = scopedWithoutVariant(prep.row, match);
   return {
     id: match.id,
     source: prep.row.source,
     sourceId: prep.row.sourceId,
     productId: match.productId,
-    variantId: match.variantId ?? prep.row.variantId ?? null,
-    digest: prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
+    variantId: scoped ? null : (match.variantId ?? prep.row.variantId ?? null),
+    digest: !scoped && prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
   };
 }
 
@@ -1375,7 +1390,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               prep: { row },
               matched,
             } of replyMatches) {
-              if (row.replyBody && row.sourceId && !row.replyIsPublic) {
+              if (
+                row.replyBody &&
+                (row.sourceId || row.replyEmailOnly) &&
+                !row.replyIsPublic &&
+                !scopedWithoutVariant(row, matched)
+              ) {
                 const bodies = privateBodies.get(matched.id) ?? new Set<string>();
                 bodies.add(sha256Hex(row.replyBody));
                 privateBodies.set(matched.id, bodies);
@@ -1593,6 +1613,323 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     });
   }
 
+  function guardedCsv(
+    tenantId: string,
+    format: "judgeme_csv" | "okendo_csv" | "yotpo_csv",
+    csv: string,
+  ) {
+    const parse = {
+      judgeme_csv: parseJudgemeCsv,
+      okendo_csv: parseOkendoCsv,
+      yotpo_csv: parseYotpoCsv,
+    }[format];
+    return importWholeCsv(
+      tenantId,
+      format,
+      csv,
+      possibleEmailOnly.test(csv) ? csvBatches(tenantId, format, [csv]) : [parse(csv)],
+    );
+  }
+
+  function csvBatches(
+    tenantId: string,
+    format: CsvImportFormat,
+    chunks: CsvStreamImportInput["chunks"],
+    batchSize = IMPORT_TX_CHUNK_SIZE,
+    offset = 0,
+  ) {
+    const { normalize, source } = CSV_IMPORT_FORMATS[format];
+    async function* normalized(): AsyncGenerator<NormalizedImportRow> {
+      let records = chunks;
+      const withheld = new Set<number>();
+      if (format === "judgeme_csv" || format === "yotpo_csv" || format === "okendo_csv") {
+        const csv = await replayableCsv(chunks);
+        records = [csv];
+        // A later alias can veto the very first public reply. Resolve it before any slice commits.
+        if (possibleEmailOnly.test(csv)) {
+          for await (const { record, rowIndex } of streamCsvRecords(records, { source })) {
+            if (rowIndex % IMPORT_TX_CHUNK_SIZE === 0) await setImmediate();
+            if (!(record.reply || record.comment_content) || !normalize(record)?.replyEmailOnly)
+              continue;
+            await planCsv(tenantId, format, csv, offset, withheld);
+            break;
+          }
+        }
+      }
+      let ordinal = offset;
+      for await (const { record } of streamCsvRecords(records, { source })) {
+        const row = withRecordLanguage(normalize(record), record);
+        if (!row) continue;
+        yield withheld.has(ordinal++)
+          ? { ...row, replyIsPublic: false, replyEmailOnly: "conflict" }
+          : row;
+      }
+    }
+    return batchByCountAndBytes(
+      normalized(),
+      batchSize,
+      IMPORT_STREAM_CHUNK_BYTES,
+      (row) => row.body.length + (row.title?.length ?? 0) + (row.replyBody?.length ?? 0) + 256,
+    );
+  }
+
+  async function planCsv(
+    tenantId: string,
+    source: CsvImportFormat,
+    payload: string,
+    offset = 0,
+    preflight?: Set<number>,
+  ): Promise<ImportPreview> {
+    if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
+      throw new ReviewError("invalid_command");
+    const format = CSV_IMPORT_FORMATS[source];
+    const rows: PreviewRow[] = [];
+    // Forecast restrictions across all groups in this preview, even if an alias arrives last.
+    const publicReplies: (ReturnType<typeof replyCandidate> & {
+      key: string;
+      index: number;
+      ordinal: number;
+      digest: string;
+    })[] = [];
+    const emailOnly = new Set<string>();
+    const scoped = new Map<string, Set<string>>();
+    const unlinked: {
+      ref: string;
+      productId: string | null;
+      digest: string;
+      variantId: string | undefined;
+    }[] = [];
+    function restrict(key: string, variantId: string | undefined) {
+      if (!variantId) {
+        emailOnly.add(key);
+        return;
+      }
+      const variants = scoped.get(key) ?? new Set<string>();
+      variants.add(variantId);
+      scoped.set(key, variants);
+    }
+    const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
+    const refs = new Map<string, MatchedReview>(),
+      keys = new Map<string, MatchedReview>();
+    let normalizedIndex = offset;
+    const id = randomUUID();
+    const records = streamCsvRecords([payload], {
+      strictColumns: !preflight,
+      source: format.source,
+    });
+    // No writes to reviews, outbox, contacts or import_batch. Matching is a forecast.
+    await withTenantTransaction(pool, tenantId, async (db) => {
+      await assertTenantActive(db, tenantId);
+      for await (const group of batchByCountAndBytes(
+        records,
+        IMPORT_TX_CHUNK_SIZE,
+        IMPORT_STREAM_CHUNK_BYTES,
+        (r) => Object.values(r.record).reduce((sum, v) => sum + v.length, 0) + 256,
+      )) {
+        const ready: { item: PreparedRow; index: number }[] = [];
+        const vetoes: MatchInput[] = [];
+        for (const { record, rowIndex } of group) {
+          if (rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
+            throw new ReviewError("invalid_command");
+          const row = withRecordLanguage(format.normalize(record), record);
+          const index = rows.length;
+          const rating = Number(record.review_score || record.rating);
+          const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+          rows.push({
+            row: offset + rowIndex + 1,
+            action: "reject",
+            reason:
+              validRating && !(record.body || record.review_content)
+                ? "rating_only"
+                : "invalid_content",
+            productId: catalogKey(row?.productId ?? record.product_id ?? record.productid),
+            sourceVariantId: catalogKey(
+              row?.variantId || record.variant_id || record.variantid || record.product_variant_id,
+            ),
+            privateReply: !!row?.replyBody && !row.replyIsPublic,
+            rating: validRating && !row?.scoreConflict ? rating : null,
+          });
+          if (!row) continue;
+          const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
+          if (typeof item === "string") {
+            rows[index] = { ...rows[index]!, reason: item };
+            if (item === "score_conflict") {
+              const veto = privateReplyVeto(deps, row);
+              if (veto) vetoes.push(veto);
+            }
+            continue;
+          }
+          rows[index] = {
+            ...rows[index]!,
+            productId: catalogKey(item.resolvedProductId),
+            reason: hasImportDisclosure(record)
+              ? "disclosure"
+              : row.visibilityUnconfirmed
+                ? "unconfirmed_visibility"
+                : row.ratingOnly && row.sourceStatus === "published"
+                  ? "rating_only"
+                  : row.sourceStatus,
+          };
+          ready.push({ item, index });
+        }
+        const items: MatchInput[] = ready.map((x) => x.item);
+        items.push(...vetoes);
+        const erased = await batchTombstoneHits(db, tenantId, {
+          importKeys: items.flatMap((x) => x.keyCandidates),
+          refs: items.flatMap(({ row }) =>
+            row.sourceId ? [{ source: row.source, sourceId: row.sourceId }] : [],
+          ),
+        });
+        await loadImportMatches(db, tenantId, items, refs, keys);
+        const checkReplies = !preflight && (erased.hasReplyRestrictions || vetoes.length > 0);
+        const candidates: Array<ReturnType<typeof replyCandidate> & { index: number }> = [];
+        for (const { item, index } of ready) {
+          const { row } = item;
+          const ref = row.sourceId ? row.source + "\0" + row.sourceId : null;
+          const base = rows[index]!;
+          if (
+            awaitingScrub(item, refs, keys) ||
+            (ref && erased.refs.has(ref)) ||
+            item.keyCandidates.some((k) => erased.importKeys.has(k))
+          ) {
+            rows[index] = {
+              ...base,
+              action: "skip",
+              reason: "erased",
+              rating: null,
+              productId: null,
+              sourceVariantId: null,
+              privateReply: false,
+            };
+            continue;
+          }
+          let match = matchImportRow(item, refs, keys);
+          if (match) {
+            const conflict = mappingConflict(item, match);
+            rows[index] = {
+              ...base,
+              action: conflict ? "reject" : "merge",
+              reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
+            };
+            if (conflict) continue;
+            if (ref) refs.set(ref, match);
+          } else {
+            rows[index] = {
+              ...base,
+              action: row.sourceStatus === "published" ? "create" : "hold",
+            };
+            match = {
+              id: randomUUID(),
+              variantId: row.variantId ?? null,
+              productId: item.resolvedProductId,
+              state: row.sourceStatus,
+            };
+            if (ref) refs.set(ref, match);
+            keys.set(item.importKey, match);
+          }
+          if (!checkReplies && !row.replyBody) continue;
+          const candidate = replyCandidate(item, match);
+          if (checkReplies) candidates.push({ ...candidate, index });
+          if (row.replyEmailOnly && row.replyBody) {
+            restrict(
+              match.id + ":" + (candidate.digest ?? sha256Hex(row.replyBody)),
+              row.variantId,
+            );
+          } else if (row.replyIsPublic && candidate.digest) {
+            publicReplies.push({
+              ...candidate,
+              digest: candidate.digest,
+              key: match.id + ":" + candidate.digest,
+              index,
+              ordinal: item.index,
+            });
+          }
+        }
+        // Resolve the whole group first. A later row can link a private source
+        // reference to a different source ID with the same review content.
+        const pending = [];
+        for (const veto of vetoes) {
+          const { sourceId, replyBody, variantId } = veto.row;
+          const ref = veto.row.source + "\0" + sourceId;
+          const match = refs.get(ref);
+          if (!replyBody || erased.refs.has(ref)) continue;
+          if (!match) {
+            if (veto.row.replyEmailOnly)
+              unlinked.push({
+                ref,
+                productId: veto.resolvedProductId,
+                digest: sha256Hex(replyBody),
+                variantId,
+              });
+            continue;
+          }
+          if (!matchesVeto(veto, match)) continue;
+          const digest = sha256Hex(replyBody);
+          if (veto.row.replyEmailOnly) restrict(match.id + ":" + digest, variantId);
+          pending.push({
+            id: match.id,
+            digest,
+            variantId: variantId ?? null,
+          });
+        }
+        const blocked = await restrictedReplies(db, tenantId, candidates, pending);
+        for (const { id: reviewId, digest, index } of candidates) {
+          if (digest && blocked.get(reviewId)?.has(digest))
+            rows[index] = { ...rows[index]!, privateReply: true };
+        }
+        await setImmediate();
+      }
+      if (!rows.length) throw new ReviewError("invalid_content");
+      // A rejected score cannot create a reference. A later accepted alias can.
+      for (const veto of unlinked) {
+        const match = refs.get(veto.ref);
+        if (
+          match &&
+          match.state !== "erased" &&
+          match.productId === veto.productId &&
+          (!veto.variantId || !match.variantId || veto.variantId === match.variantId)
+        )
+          restrict(match.id + ":" + veto.digest, veto.variantId);
+      }
+      // A specific variant can hold a new unscoped reply, but cannot withdraw one
+      // that was already public. Let the same store query decide both paths.
+      if (scoped.size) {
+        for (let start = 0; start < publicReplies.length; start += IMPORT_TX_CHUNK_SIZE) {
+          const unscoped = [];
+          const pending = [];
+          for (const candidate of publicReplies.slice(start, start + IMPORT_TX_CHUNK_SIZE)) {
+            const variants = scoped.get(candidate.key);
+            if (!variants) continue;
+            if (candidate.variantId) {
+              if (variants.has(candidate.variantId)) emailOnly.add(candidate.key);
+            } else {
+              unscoped.push(candidate);
+              pending.push({
+                id: candidate.id,
+                digest: candidate.digest,
+                variantId: variants.values().next().value!,
+              });
+            }
+          }
+          const blocked = await restrictedReplies(db, tenantId, unscoped, pending);
+          for (const candidate of unscoped)
+            if (blocked.get(candidate.id)?.has(candidate.digest)) emailOnly.add(candidate.key);
+        }
+      }
+      for (const { key, index, ordinal } of publicReplies) {
+        if (!emailOnly.has(key)) continue;
+        if (preflight) preflight.add(ordinal);
+        else rows[index] = { ...rows[index]!, privateReply: true };
+      }
+      if (preflight) return;
+      await db.query(
+        "insert into import_preview(tenant_id,id,source,created_at,manifest) values($1,$2,$3,$4,$5::jsonb)",
+        [tenantId, id, format.source, clock.now(), JSON.stringify(rows)],
+      );
+    });
+    return { id, rows };
+  }
+
   return {
     listImports: (tenantId) =>
       withTenantTransaction(pool, tenantId, async (db) => {
@@ -1609,10 +1946,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         );
         return rows;
       }),
-    importJudgemeCsv: (tenantId, csvText) =>
-      importWholeCsv(tenantId, "judgeme_csv", csvText, [parseJudgemeCsv(csvText)]),
-    importOkendoCsv: (tenantId, csvText) =>
-      importWholeCsv(tenantId, "okendo_csv", csvText, [parseOkendoCsv(csvText)]),
+    importJudgemeCsv: (tenantId, csvText) => guardedCsv(tenantId, "judgeme_csv", csvText),
+    importOkendoCsv: (tenantId, csvText) => guardedCsv(tenantId, "okendo_csv", csvText),
     importTrustpilotCsv: (tenantId, csvText) =>
       importWholeCsv(tenantId, "trustpilot_csv", csvText, [parseTrustpilotCsv(csvText)]),
     importPowerReviewsCsv: async (tenantId, csvText) =>
@@ -1623,8 +1958,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         fileHash: sha256Hex(`powerreviews-xml:${xmlText}`),
         chunks: [parsePowerReviewsXml(xmlText)],
       }),
-    importYotpoCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "yotpo_csv", csvText, [parseYotpoCsv(csvText)]),
+    importYotpoCsv: async (tenantId, csvText) => guardedCsv(tenantId, "yotpo_csv", csvText),
     importLooxCsv: async (tenantId, csvText) =>
       importWholeCsv(tenantId, "loox_csv", csvText, streamLooxCsv(csvText)),
     importJunipCsv: async (tenantId, csvText) =>
@@ -1643,175 +1977,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         return res.rows[0] ?? null;
       });
     },
-    async previewCsv(tenantId, source, payload, offset = 0) {
-      if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
-        throw new ReviewError("invalid_command");
-      const format = CSV_IMPORT_FORMATS[source];
-      const rows: PreviewRow[] = [];
-      // Forecast restrictions across all groups in this preview, even if an alias arrives last.
-      const publicReplies: { key: string; index: number }[] = [];
-      const emailOnly = new Set<string>();
-      const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
-      const refs = new Map<string, MatchedReview>(),
-        keys = new Map<string, MatchedReview>();
-      const catalogKey = (s: string | null | undefined) =>
-        s && /^[a-z0-9_:/.-]{1,160}$/i.test(s) ? s : null;
-      let normalizedIndex = offset;
-      const id = randomUUID();
-      const records = streamCsvRecords([payload], { strictColumns: true, source: format.source });
-      // No writes to reviews, outbox, contacts or import_batch. Matching is a forecast.
-      await withTenantTransaction(pool, tenantId, async (db) => {
-        await assertTenantActive(db, tenantId);
-        for await (const group of batchByCountAndBytes(
-          records,
-          IMPORT_TX_CHUNK_SIZE,
-          IMPORT_STREAM_CHUNK_BYTES,
-          (r) => Object.values(r.record).reduce((sum, v) => sum + v.length, 0) + 256,
-        )) {
-          const ready: { item: PreparedRow; index: number }[] = [];
-          const vetoes: MatchInput[] = [];
-          for (const { record, rowIndex } of group) {
-            if (rowIndex >= 100_001) throw new ReviewError("invalid_command");
-            const row = withRecordLanguage(format.normalize(record), record);
-            const index = rows.length;
-            const rating = Number(record.review_score || record.rating);
-            const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
-            rows.push({
-              row: offset + rowIndex + 1,
-              action: "reject",
-              reason:
-                validRating && !(record.body || record.review_content)
-                  ? "rating_only"
-                  : "invalid_content",
-              productId: catalogKey(row?.productId ?? record.product_id ?? record.productid),
-              sourceVariantId: catalogKey(
-                row?.variantId ||
-                  record.variant_id ||
-                  record.variantid ||
-                  record.product_variant_id,
-              ),
-              privateReply: !!row?.replyBody && !row.replyIsPublic,
-              rating: validRating && !row?.scoreConflict ? rating : null,
-            });
-            if (!row) continue;
-            const item = prepareImportRow(deps, tenantId, retained, row, normalizedIndex++);
-            if (typeof item === "string") {
-              rows[index] = { ...rows[index]!, reason: item };
-              if (item === "score_conflict") {
-                const veto = privateReplyVeto(deps, row);
-                if (veto) vetoes.push(veto);
-              }
-              continue;
-            }
-            rows[index] = {
-              ...rows[index]!,
-              productId: catalogKey(item.resolvedProductId),
-              reason: hasImportDisclosure(record)
-                ? "disclosure"
-                : row.visibilityUnconfirmed
-                  ? "unconfirmed_visibility"
-                  : row.ratingOnly && row.sourceStatus === "published"
-                    ? "rating_only"
-                    : row.sourceStatus,
-            };
-            ready.push({ item, index });
-          }
-          const items: MatchInput[] = ready.map((x) => x.item);
-          items.push(...vetoes);
-          const erased = await batchTombstoneHits(db, tenantId, {
-            importKeys: items.flatMap((x) => x.keyCandidates),
-            refs: items.flatMap(({ row }) =>
-              row.sourceId ? [{ source: row.source, sourceId: row.sourceId }] : [],
-            ),
-          });
-          await loadImportMatches(db, tenantId, items, refs, keys);
-          const checkReplies = erased.hasReplyRestrictions || vetoes.length > 0;
-          const candidates: Array<ReturnType<typeof replyCandidate> & { index: number }> = [];
-          for (const { item, index } of ready) {
-            const { row } = item;
-            const ref = row.sourceId ? row.source + "\0" + row.sourceId : null;
-            const base = rows[index]!;
-            if (
-              awaitingScrub(item, refs, keys) ||
-              (ref && erased.refs.has(ref)) ||
-              item.keyCandidates.some((k) => erased.importKeys.has(k))
-            ) {
-              rows[index] = {
-                ...base,
-                action: "skip",
-                reason: "erased",
-                rating: null,
-                productId: null,
-                sourceVariantId: null,
-                privateReply: false,
-              };
-              continue;
-            }
-            let match = matchImportRow(item, refs, keys);
-            if (match) {
-              const conflict = mappingConflict(item, match);
-              rows[index] = {
-                ...base,
-                action: conflict ? "reject" : "merge",
-                reason: conflict ?? (ref && refs.has(ref) ? "external_id" : "content_match"),
-              };
-              if (conflict) continue;
-              if (ref) refs.set(ref, match);
-            } else {
-              rows[index] = {
-                ...base,
-                action: row.sourceStatus === "published" ? "create" : "hold",
-              };
-              match = {
-                id: randomUUID(),
-                variantId: row.variantId ?? null,
-                productId: item.resolvedProductId,
-                state: row.sourceStatus,
-              };
-              if (ref) refs.set(ref, match);
-              keys.set(item.importKey, match);
-            }
-            if (!checkReplies && !row.replyBody) continue;
-            const candidate = replyCandidate(item, match);
-            if (checkReplies) candidates.push({ ...candidate, index });
-            if (candidate.digest) {
-              const key = match.id + ":" + candidate.digest;
-              if (row.replyEmailOnly && ref) emailOnly.add(key);
-              if (row.replyIsPublic) publicReplies.push({ key, index });
-            }
-          }
-          // Resolve the whole group first. A later row can link a private source
-          // reference to a different source ID with the same review content.
-          const pending = [];
-          for (const veto of vetoes) {
-            const { source, sourceId, replyBody, variantId } = veto.row;
-            const ref = source + "\0" + sourceId;
-            const match = refs.get(ref);
-            if (!replyBody || erased.refs.has(ref) || !match || !matchesVeto(veto, match)) continue;
-            pending.push({
-              id: match.id,
-              digest: sha256Hex(replyBody),
-              variantId: variantId ?? null,
-            });
-          }
-          const blocked = await restrictedReplies(db, tenantId, candidates, pending);
-          for (const { id, digest, index } of candidates) {
-            if (digest && blocked.get(id)?.has(digest))
-              rows[index] = { ...rows[index]!, privateReply: true };
-          }
-          await setImmediate();
-        }
-        if (!rows.length) throw new ReviewError("invalid_content");
-        for (const { key, index } of publicReplies) {
-          if (emailOnly.has(key)) rows[index] = { ...rows[index]!, privateReply: true };
-        }
-        await db.query(
-          "insert into import_preview(tenant_id,id,source,created_at,manifest) values($1,$2,$3,$4,$5::jsonb)",
-          [tenantId, id, format.source, clock.now(), JSON.stringify(rows)],
-        );
-      });
-      return { id, rows };
-    },
+    previewCsv: (tenantId, source, payload, offset) => planCsv(tenantId, source, payload, offset),
     async importCsvStream(tenantId, input) {
       const format = Object.hasOwn(CSV_IMPORT_FORMATS, input.source)
         ? CSV_IMPORT_FORMATS[input.source]
@@ -1826,23 +1992,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      const { normalize, source } = format;
-      async function* normalized(): AsyncGenerator<NormalizedImportRow> {
-        for await (const { record } of streamCsvRecords(input.chunks, { source })) {
-          const row = withRecordLanguage(normalize(record), record);
-          if (row) yield row;
-        }
-      }
       return runImport(tenantId, {
         source: format.source,
         fileHash: csvBatchHash(input.source, input.fileHash),
         ...(input.legacyFileHashes ? { legacyFileHashes: input.legacyFileHashes } : {}),
-        chunks: batchByCountAndBytes(
-          normalized(),
-          batchSize,
-          IMPORT_STREAM_CHUNK_BYTES,
-          (row) => row.body.length + (row.title?.length ?? 0) + (row.replyBody?.length ?? 0) + 256,
-        ),
+        chunks: csvBatches(tenantId, input.source, input.chunks, batchSize, input.part?.offset),
         part: input.part,
       });
     },

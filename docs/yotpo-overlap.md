@@ -139,20 +139,42 @@ uses the import author, sets `emailed=false` and queues no customer message.
 The source copy and comparison retain the distinction between a declaration
 and a conflict. The stored restriction alone cannot reconstruct it.
 
-For ordinary CSV imports with a stable source ID, the same [0056 restrictions](#handle-rejected-scores-and-private-replies)
-protect the exact trimmed text in subsequent files. Server preview also checks
-accepted declarations across groups within the current payload. Review missing
-IDs, mismatched products, changed reply text, operator edits, rejected rows
-and other parts separately. A different response can leave an older reply
-visible. Keep storefront writers paused and verify the final snapshot.
+Before committing the first slice of a guarded CSV with an email-only restriction,
+the importer forecasts aliases across that payload. It withholds matching public
+copies even if a later transaction fails. An ID-less row can restrict the same
+review through its tenant-scoped import key and exact trimmed reply text.
+The [0056 restrictions](#handle-rejected-scores-and-private-replies) also
+protect stable references in subsequent files. An ID-less row cannot supply
+a durable source reference on its own.
+
+The three guarded CSV formats reuse a single input string or snapshot a one-shot
+byte stream within the existing 16 MiB file limit. The preflight handles at most
+150,000 data rows, in groups of up to 500. The importer checks parsed replies
+before applying that bound. A phrase in the review text cannot trigger it.
+The preflight keeps a bounded index of matches and releases the forecast before importing. It stores no extra preview manifest.
+Studio preview remains capped at 100,001 rows. A later upload or a separate
+multipart request falls outside this preflight. Review missing IDs, mismatched
+products, changed reply text, operator edits and rejected rows separately.
+A different response can leave an older reply visible. Keep storefront writers
+paused and verify the final snapshot.
 
 Run `pnpm test --maxWorkers=1 test/service/reconcile-review-ledger.test.ts test/service/import-reply-permissions.test.ts -t email-only`
 for both permission directions and cross-file aliases. On disposable PostgreSQL 18
 with `TEST_DATABASE_URL` unset, run
 `REVIEWS_LARGE_REHEARSAL=1 pnpm test --maxWorkers=1 --silent=false test/service/large-migration.test.ts -t email-only`
-for the 1,001-row failure, recovery and reversal benchmark. Compare elapsed time,
-Node CPU and process peak RSS for each phase. These samples exclude database
-CPU and memory and cannot establish tail latency.
+for 1,001 conflicting declarations on synthetic Yotpo rows in Shopify.
+The initial second-slice failure is untimed. The test counts stored restrictions
+separately from preserved private replies and checks the forecast after replacing
+all markers with false. A private reply remaining private would not establish
+that saved restrictions were consulted. Only retry and reversal report elapsed
+time and Node CPU. Peak RSS covers the whole worker process. The samples exclude
+database CPU and memory and cannot establish tail latency.
+
+The same command separately measures a fresh import for each marker condition
+and an unmarked control. Each case checks 1,001 rows on its own synthetic
+tenant. The unrelated-text control parses 150,001 deliberately conflicting
+scores to exercise the limit without storing reviews. Do not compare its
+throughput to a committed import.
 
 ## Handle rejected scores and private replies
 

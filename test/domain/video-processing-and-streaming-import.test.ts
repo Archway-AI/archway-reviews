@@ -5,6 +5,7 @@ import { ReviewError } from "../../src/domain/errors.ts";
 import { csvRecords } from "../../src/domain/import-key.ts";
 import {
   batchByCountAndBytes,
+  replayableCsv,
   streamCsvRecordBatches,
   streamCsvRecords,
   type StreamingCsvOptions,
@@ -212,6 +213,31 @@ function retainedHeap() {
 }
 
 describe("streaming CSV", () => {
+  it("preserves split Unicode and copies reused bytes for replay without lifting the upload cap", async () => {
+    const csv = "\uFEFFid,body\n1,🥄" + "é".repeat(19_000);
+    const split = csv.indexOf("🥄") + 1;
+    expect(await replayableCsv([csv.slice(0, split), csv.slice(split)])).toBe(csv);
+    async function* reused() {
+      const data = Buffer.from(csv);
+      const part = Buffer.alloc(111);
+      for (let i = 0; i < data.length; i += part.length) {
+        const n = data.copy(part, 0, i, i + part.length);
+        yield part.subarray(0, n);
+      }
+    }
+    expect(await replayableCsv(reused())).toBe(csv);
+    await expect(replayableCsv([Uint8Array.of(0xff)])).rejects.toMatchObject({
+      detail: { reason: "csv_invalid_utf8" },
+    });
+    await expect(replayableCsv(["雪".repeat(6 * 1024 * 1024)])).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+    const mib = new Uint8Array(1024 * 1024);
+    await expect(replayableCsv(Array.from({ length: 17 }, () => mib))).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+  });
+
   it("parses BOM, multiline/escaped values, and UTF-8 across 7-byte chunks", async () => {
     const csv = Buffer.from(
       '\uFEFF ID ,Body,Rating\r\n1,"A🥄 café\r\n""Nice, mug""",5\n\n2,雪,4\r3,Works',

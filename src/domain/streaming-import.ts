@@ -67,6 +67,42 @@ async function* csvByteSlices(chunks: CsvChunks): AsyncGenerator<Uint8Array> {
   if (highSurrogate) yield encoder.encode(highSurrogate);
 }
 
+/** Snapshot a one-shot upload for two identical parser passes. Keep the original BOM. */
+export async function replayableCsv(chunks: CsvChunks): Promise<string> {
+  if (Array.isArray(chunks) && chunks.length === 1 && typeof chunks[0] === "string") {
+    const text = chunks[0];
+    if (
+      text.length > DEFAULT_CSV_TOTAL_BYTES ||
+      (text.length * 3 > DEFAULT_CSV_TOTAL_BYTES &&
+        new TextEncoder().encode(text).byteLength > DEFAULT_CSV_TOTAL_BYTES)
+    )
+      throw invalidCsv("csv_total_too_large");
+    return text;
+  }
+  let data = new Uint8Array(DECODE_SLICE_SIZE);
+  let size = 0;
+  for await (const bytes of csvByteSlices(chunks)) {
+    const required = size + bytes.length;
+    if (required > DEFAULT_CSV_TOTAL_BYTES) throw invalidCsv("csv_total_too_large");
+    if (required > data.length) {
+      const next = new Uint8Array(
+        Math.min(DEFAULT_CSV_TOTAL_BYTES, Math.max(required, data.length * 2)),
+      );
+      next.set(data);
+      data = next;
+    }
+    data.set(bytes, size);
+    size = required;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      data.subarray(0, size),
+    );
+  } catch {
+    throw invalidCsv("csv_invalid_utf8");
+  }
+}
+
 async function* decodeCsv(chunks: CsvChunks, maxTotalBytes: number): AsyncGenerator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let totalBytes = 0;

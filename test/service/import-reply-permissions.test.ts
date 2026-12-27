@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
-import { createImportService } from "../../src/service/importers.ts";
+import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
@@ -455,6 +455,166 @@ it("keeps an email-only veto across aliases, preview chunks and later uploads", 
     ]);
     const preview = await service().previewCsv!(id, "yotpo_csv", payload(open));
     expect(preview.rows[0]?.privateReply).toBe(true);
+  } finally {
+    await close();
+  }
+});
+
+it.each(["whole", "stream", "single-pass", "multipart", "late-link"] as const)(
+  "withholds a later email-only alias before the first commit of a %s upload",
+  async (mode) => {
+    const { w, core, reads, close, service } = await setup();
+    try {
+      const { id } = await core.createTenant({
+        host: "commerce",
+        shopKey: "first-commit.example.org",
+      });
+      const lines = [
+        header + ",Comment Email Only",
+        row("first", "41", "Thanks") + ",false",
+        ...Array.from({ length: 499 }, (_, i) => row("blank" + i, "42", "") + ",false"),
+        row("fail", "43", "") + ",false",
+        row("alias", "41", "Thanks") + ",true",
+      ];
+      if (mode === "late-link") {
+        lines[2] = row("alias", "41", "Thanks", "false") + ",true";
+        lines[lines.length - 1] = row("alias", "41", "") + ",false";
+      }
+      const importer = service();
+      const offset = mode === "multipart" ? 2000 : 0;
+      const csv = lines.join("\n").replaceAll("test@example.org", offset ? "" : "test@example.org");
+      if (offset) {
+        const seed = [header, row("alias", "41", "").replace("test@example.org", "")].join("\n");
+        await importer.importCsvStream(id, {
+          source: "yotpo_csv",
+          chunks: [seed],
+          ...csvImportHashes("yotpo_csv", seed),
+          part: { offset, rows: 1, of: offset + 1 },
+        });
+      }
+      const preview = await importer.previewCsv!(id, "yotpo_csv", csv, offset);
+      expect([
+        preview.rows[0],
+        mode === "late-link" ? preview.rows[1] : preview.rows.at(-1),
+      ]).toMatchObject([{ privateReply: true }, { privateReply: true }]);
+      const upload = () =>
+        mode === "whole"
+          ? importer.importYotpoCsv(id, csv)
+          : importer.importCsvStream(id, {
+              source: "yotpo_csv",
+              ...csvImportHashes("yotpo_csv", csv),
+              ...(offset && { part: { offset, rows: 502, of: offset + 502 } }),
+              chunks:
+                mode === "stream"
+                  ? [csv]
+                  : (async function* () {
+                      yield csv.slice(0, 200);
+                      yield csv.slice(200);
+                    })(),
+            });
+      const verify = async () => {
+        const page = await reads.productPage(id, "41", {});
+        expect(page.reviews).toHaveLength(1);
+        expect(page.reviews[0]?.replies).toEqual([]);
+        expect((await reads.review(id, page.reviews[0]!.id))?.replies).toEqual([]);
+      };
+      await w.pool.query(
+        "alter table outbox add constraint synthetic_fault check (product_id <> '43')",
+      );
+      await expect(upload()).rejects.toMatchObject({
+        code: "23514",
+        constraint: "synthetic_fault",
+      });
+      await verify();
+      await w.pool.query("alter table outbox drop constraint synthetic_fault");
+      await upload();
+      await verify();
+    } finally {
+      await close();
+    }
+  },
+);
+
+it("withholds an email-only response with a missing ID on the same review only", async () => {
+  const { core, reads, close, service } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "no-id.example.org" });
+    const csv = [
+      header + ",Comment Email Only",
+      row("first", "41", "Thanks") + ",false",
+      row("", "41", "Thanks") + ",true",
+      row("other", "41", "Thanks").replace("Original", "Other") + ",false",
+      row("another", "42", "Thanks") + ",false",
+    ].join("\n");
+    const preview = await service().previewCsv!(id, "yotpo_csv", csv);
+    await service().importYotpoCsv(id, csv);
+    const page = await reads.productPage(id, "41", {});
+    expect(page.reviews.find((r) => r.body === "Original 41")?.replies).toEqual([]);
+    expect(page.reviews.find((r) => r.body === "Other 41")?.replies).toMatchObject([
+      { body: "Thanks" },
+    ]);
+    expect((await reads.productPage(id, "42", {})).reviews[0]?.replies).toMatchObject([
+      { body: "Thanks" },
+    ]);
+    expect(preview.rows.map((r) => r.privateReply)).toEqual([true, true, false, false]);
+  } finally {
+    await close();
+  }
+});
+
+it("rejects an invalid last record before any whole file review commits", async () => {
+  const { core, reads, close, service } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "shopify", shopKey: "malformed.example.org" });
+    const csv = [
+      header,
+      ...Array.from({ length: 500 }, (_, i) => row("r" + i, "41", "Thanks")),
+      'bad,43,5,5,"unfinished',
+    ].join("\n");
+    await expect(service().importYotpoCsv(id, csv)).rejects.toMatchObject({
+      code: "invalid_content",
+    });
+    expect((await reads.productPage(id, "41", {})).reviews).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
+it("retains variant scope for email-only rows across an unscoped sibling", async () => {
+  const { core, reads, close, service, upload } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "scoped.example.org" });
+    await upload(id, row("published", "42", "Thanks"));
+    const csv = [
+      header + ",Comment Email Only",
+      row("one", "41", "Thanks", "false", "22") + ",true",
+      row("one", "41", "") + ",false",
+      row("one", "41", "Thanks", "true", "23") + ",false",
+      row("published", "42", "Thanks", "false", "22") + ",true",
+      row("published", "42", "Thanks") + ",false",
+      row("three", "43", "") + ",false",
+      row("three", "43", "Thanks", "true", "23") + ",false",
+      row("three", "43", "Thanks", "true", "22") + ",true",
+    ].join("\n");
+    const preview = await service().previewCsv!(id, "yotpo_csv", csv);
+    await service().importYotpoCsv(id, csv);
+    expect(preview.rows.map((r) => r.privateReply)).toEqual([
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+    ]);
+    const replay = await service().previewCsv!(id, "yotpo_csv", csv);
+    expect(replay.rows.map((r) => r.privateReply)).toEqual(preview.rows.map((r) => r.privateReply));
+    for (const product of ["41", "42", "43"]) {
+      expect((await reads.productPage(id, product, {})).reviews[0]?.replies).toMatchObject([
+        { body: "Thanks" },
+      ]);
+    }
   } finally {
     await close();
   }
