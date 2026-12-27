@@ -6,6 +6,7 @@ import {
   normalizeOkendoRecord,
   normalizeYotpoRecord,
 } from "../src/domain/csv-vendors.ts";
+import { importLanguage } from "../src/domain/import-key.ts";
 import { heldBackAs } from "../src/domain/publication.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 import { isUuid } from "../src/domain/uuid.ts";
@@ -90,6 +91,8 @@ export type SourceRow = {
   subject: string | null;
   rating: number | null;
   time: number;
+  language: string | null;
+  unresolvedLanguage: boolean;
   reply: { digest: string; shown: boolean; time: number | null } | null;
 };
 
@@ -140,6 +143,7 @@ async function index(
       subject: product == null ? null : sha(product + "\0" + (row?.variantId ?? "")),
       rating: row?.rating ?? null,
       time: row?.submittedAt.getTime() ?? 0,
+      ...importLanguage(record),
       reply:
         row && reply
           ? { digest: sha(reply), shown: row.replyIsPublic, time: row.replyDate?.getTime() ?? null }

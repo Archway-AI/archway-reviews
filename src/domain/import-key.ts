@@ -21,17 +21,27 @@ export * from "./csv-vendors.ts";
 /** Export columns that carry a review's language or locale, checked in this order. */
 const LANGUAGE_COLUMNS = ["language", "review_language", "locale", "lang", "language_code"];
 
-/** Adds the record's language column, normalized, to a row. Any vendor export may carry one. */
+/** Import keeps the first valid tag. Reconciliation also checks the other declarations. */
+export function importLanguage(record: Readonly<Record<string, string>>) {
+  let language: string | null = null;
+  let unresolvedLanguage = false;
+  for (const column of LANGUAGE_COLUMNS) {
+    const value = record[column];
+    if (!value?.trim()) continue;
+    const normalized = normalizeLanguageTag(value);
+    if (!normalized || (language && language !== normalized)) unresolvedLanguage = true;
+    language ??= normalized;
+  }
+  return { language, unresolvedLanguage };
+}
+
 export function withRecordLanguage(
   row: NormalizedImportRow | null,
   record: Readonly<Record<string, string>>,
 ): NormalizedImportRow | null {
   if (!row || row.language) return row;
-  for (const column of LANGUAGE_COLUMNS) {
-    const language = normalizeLanguageTag(record[column]);
-    if (language) return { ...row, language };
-  }
-  return row;
+  const { language } = importLanguage(record);
+  return language ? { ...row, language } : row;
 }
 
 /**
@@ -236,13 +246,13 @@ function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
 
 export function parseJudgemeCsv(csvText: string): NormalizedImportRow[] {
   return [...csvRecords(csvText, { source: "import_judgeme" })]
-    .map(normalizeJudgemeRecord)
+    .map((record) => withRecordLanguage(normalizeJudgemeRecord(record), record))
     .filter(isRow);
 }
 
 export function parseOkendoCsv(csvText: string): NormalizedImportRow[] {
   return [...csvRecords(csvText, { source: "import_okendo" })]
-    .map(normalizeOkendoRecord)
+    .map((record) => withRecordLanguage(normalizeOkendoRecord(record), record))
     .filter(isRow);
 }
 
@@ -256,7 +266,7 @@ export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
 
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
   return [...csvRecords(csvText, { source: "import_yotpo" })]
-    .map(normalizeYotpoRecord)
+    .map((record) => withRecordLanguage(normalizeYotpoRecord(record), record))
     .filter(isRow);
 }
 

@@ -7,6 +7,7 @@ Choose the original provider in Studio. Use a comma-separated UTF-8 file. Keep t
 | ID de la reseña         | Review ID             | id              | reviewId         |
 | ID del producto         | Product ID            | product_id      | productId        |
 | ID de la variante       | Variant ID            | variant_id      | variant_id       |
+| Idioma de la reseña     | language              | language        | language         |
 | Puntuación de la reseña | Review Score          | rating          | rating           |
 | Contenido de la reseña  | Review Content        | body            | body             |
 | Título de la reseña     | Review Title          | title           | title            |
@@ -27,6 +28,8 @@ The first recognized Spanish heading selects the template for the chosen provide
 - Headings change, values stay as supplied. A new review marked `oculta` or `publicada` in the status column stays held indefinitely, even alongside Yotpo's `Published=true`. A supported explicit Yotpo flag can supply visibility if the status value is blank. Recognized pending states can have a deadline. A reply marked `sí` lacks recognized public consent and stays private. An incentive marked `sí` triggers a disclosure hold.
 - Check existing public reviews separately during remoderation. A new hold does not automatically remove an earlier published version. Resolve store versus product assignments and compare star totals before switching traffic.
 - Preview and import use the same mapping, including the separate picture transfer. The API checks each CSV payload before starting that batch. A multipart upload still requires checking every part. Direct streams can commit earlier chunks before a later row fails. Reconciliation retains the normalized source heading names, so a renamed field can change a receipt comparison even with identical values.
+
+The optional review language describes the text. The heading language does not determine it. For example, `pt-BR` and `pt_PT` both store `pt`. The [ledger](reconcile-review-ledger.md) flags conflicting or invalid declarations. Keep the source file when region or script matters.
 
 ## Repeat the local checks
 

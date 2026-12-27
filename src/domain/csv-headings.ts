@@ -5,6 +5,7 @@ import { ReviewError } from "./errors.ts";
 // are the exact fields read by that vendor's normalizer.
 const shared = {
   id_de_la_variante: "variant_id",
+  idioma_de_la_reseña: "language",
   reseña_incentivada: "incentivized",
 };
 const judgemeAndOkendo = {

@@ -102,12 +102,81 @@ async function fixture(
   return { a, b, id, pin, receive };
 }
 
+it.each(cases)(
+  "checks declared $vendor review languages against the $host snapshot without rewriting them",
+  async ({ vendor, host }) => {
+    const rows = [
+      text("explicit", "Wonderful product") + ",pt-BR,pt_PT",
+      text("alias", "A fine purchase") + ",,iw-IL",
+      text("inferred", "This was made for my son") + ",,",
+    ];
+    const { a, b, id, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      header: headers[vendor] + ",Review Language,locale",
+    });
+    await receive(a);
+    await receive(b);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    const snapshot = await read();
+    expect(snapshot).toMatchObject({
+      needsReview: false,
+      snapshot: {
+        matchedFields: 3,
+        languageChecks: 2,
+        languageDifferences: 0,
+        unresolvedLanguages: 0,
+      },
+    });
+    const stored = await world.pool.query(
+      "select language from review where tenant_id=$1 and language in ('pt','he') order by language",
+      [id],
+    );
+    expect(stored.rows).toEqual([{ language: "he" }, { language: "pt" }]);
+    await world.pool.query("update review set language=null where tenant_id=$1 and language='pt'", [
+      id,
+    ]);
+    const drift = await read();
+    expect(drift).toMatchObject({
+      needsReview: true,
+      snapshot: { matchedFields: 2, languageChecks: 2, languageDifferences: 1 },
+    });
+    expect(JSON.stringify(drift)).not.toMatch(/pt-BR|iw-IL|Wonderful product/);
+    expect(await read()).toEqual(drift);
+  },
+);
+
+it.each(cases)(
+  "requires manual review of invalid or conflicting $vendor language fields on $host",
+  async ({ vendor, host }) => {
+    const rows = [
+      text("invalid") + ",not a language,",
+      text("conflict") + ",es-MX,en",
+      text("mixed") + ",invalid,ja",
+    ];
+    const { a, b, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      header: headers[vendor] + ",language,lang",
+    });
+    await receive(a);
+    await receive(b);
+    const report = await reconcileReviewLedger(pool, pin, a, b);
+    expect(report).toMatchObject({
+      needsReview: true,
+      snapshot: {
+        matchedFields: 0,
+        unresolvedLanguages: 3,
+        languageChecks: 0,
+        languageDifferences: 0,
+      },
+    });
+    expect(JSON.stringify(report)).not.toContain("not a language");
+  },
+);
+
 it("reconciles translated headers without dropping a held review", async () => {
-  const before = [text("a", "Hola")];
-  const after = [...before, text("b", "Otra", "oculta")];
+  const before = [text("a", "Hola") + ",es-ES"];
+  const after = [...before, text("b", "Otra", "oculta") + ",es-MX"];
   const { a, b, pin, receive } = await fixture("okendo", "commerce", before, after, {
     header:
-      "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Fecha de la reseña,Nombre del autor",
+      "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Fecha de la reseña,Nombre del autor,Idioma de la reseña",
   });
   await receive(a);
   await receive(b);
@@ -119,6 +188,8 @@ it("reconciles translated headers without dropping a held review", async () => {
       linked: 2,
       sourceHeld: 1,
       observedHeld: 1,
+      languageChecks: 2,
+      languageDifferences: 0,
       visibilityDifferences: 0,
     },
   });
@@ -658,10 +729,15 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
   const size =
     process.env.REVIEWS_LEDGER_SCALE === "1" && !process.env.TEST_DATABASE_URL ? 100001 : 2101;
   const replies = process.env.REVIEWS_LEDGER_REPLIES === "1";
-  const rows = Array.from({ length: size }, (_, i) =>
-    replies ? withReply("row-" + i, "Thanks " + i, i % 2 ? "yes" : "no") : text("row-" + i),
-  );
-  const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed(), { replies });
+  const rows = Array.from({ length: size }, (_, i) => {
+    const row = replies
+      ? withReply("row-" + i, "Thanks " + i, i % 2 ? "yes" : "no")
+      : text("row-" + i);
+    return row + (i % 2 ? ",pt_BR" : ",es-MX");
+  });
+  const { a, b, id, pin } = await fixture("yotpo", "shopify", rows, rows.toReversed(), {
+    header: headers.yotpo + (replies ? replyHeaders.yotpo : "") + ",language",
+  });
   const parts = [a, b].flatMap((f) => splitCsv(f.csv.toString()));
   const source = "yotpo_csv";
   const upload = async ({ payload, part }: (typeof parts)[number]) =>
@@ -692,6 +768,9 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
       snapshot: {
         identities: size,
         matchedFields: size,
+        languageChecks: size,
+        languageDifferences: 0,
+        unresolvedLanguages: 0,
         sourceReplies: replies ? size : 0,
         importedReplies: replies ? size : 0,
       },
@@ -703,6 +782,7 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
         JSON.stringify({
           size,
           replies,
+          languageChecks: result.snapshot.languageChecks,
           run,
           ms,
           statements: counter.statements.length,

@@ -46,6 +46,14 @@ const pairs = [
   },
 ] as const;
 
+it.each(pairs)("preserves the primary review language for $vendor CSV", ({ parse, native }) => {
+  const data = "a,42,1,Hola,published,2026-01-02,,,,,,,,,,pt_BR";
+  for (const headings of [native + ",language", header + ",Idioma de la reseña"]) {
+    expect(parse(headings + "\n" + data)).toMatchObject([{ sourceId: "a", language: "pt" }]);
+  }
+  expect(() => parse(header + ",language,Idioma de la reseña\n" + data + ",es")).toThrow();
+});
+
 it.each(pairs)(
   "reads Spanish headings like the native $vendor fields without translating values",
   ({ parse, native }) => {

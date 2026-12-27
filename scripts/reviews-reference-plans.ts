@@ -296,6 +296,13 @@ export const localChecks: LocalCheck[] = [
     files: ["test/service/vendor-csv-fidelity.test.ts"],
   },
   {
+    id: "M07",
+    tasks: ["Preserve language"],
+    scope:
+      "Synthetic CSV primary language on both hosts. Reconciles explicit tags and flags ambiguous or changed values. Does not preserve region, script or inferred-language accuracy.",
+    files: ["test/domain/csv-headings.test.ts", "test/service/reconcile-review-ledger.test.ts"],
+  },
+  {
     id: "M04",
     tasks: [
       "Keep private replies private",

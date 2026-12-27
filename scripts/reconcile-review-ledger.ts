@@ -114,6 +114,7 @@ type Observation = {
   subject: string | null;
   rating: number | null;
   time: Date;
+  language: string | null;
   projection: number | null;
   tombstone: boolean;
   copies: number;
@@ -152,6 +153,7 @@ async function* observations(db: Db, tenant: string, source: string) {
            count(*) over(partition by f.review_id)>1 as shared,f.tombstone,
            r.state,r.held_back_as as hold,r.source as origin,r.submitted_at as time,
            r.published_rating as projection,v.rating,
+           case when not f.tombstone and r.state <> 'erased' then r.language end as language,
            p.copies,p.reply,p.shown,p.emailed,p.posted,
            case when p.shown and p.copies=1 then exists (
              select 1
@@ -171,7 +173,7 @@ async function* observations(db: Db, tenant: string, source: string) {
                   convert_to(coalesce(r.variant_id,''),'UTF8')),'hex') as subject
     from refs f
     join lateral (
-      select id,state,held_back_as,source,submitted_at,published_rating,product_id,variant_id,
+      select id,state,held_back_as,source,submitted_at,published_rating,product_id,variant_id,language,
              case when state='published' then published_revision else current_revision end as revision
       from review where tenant_id=$1 and id=f.review_id limit 1
     ) r on true
@@ -223,6 +225,9 @@ async function compareSnapshot(
     ratingDifferences: 0,
     mappingDifferences: 0,
     timestampDifferences: 0,
+    languageChecks: 0,
+    languageDifferences: 0,
+    unresolvedLanguages: 0,
     uncomparable: 0,
     unavailableRevisions: 0,
     sourceReplies: 0,
@@ -308,6 +313,11 @@ async function compareSnapshot(
       flag("holdDifferences");
     if (!row.comparable || row.time <= 0) flag("uncomparable");
     if (row.time > 0 && actual.time.getTime() !== row.time) flag("timestampDifferences");
+    if (row.unresolvedLanguage) flag("unresolvedLanguages");
+    else if (row.language) {
+      status.languageChecks++;
+      if (row.language !== actual.language) flag("languageDifferences");
+    }
     if (actual.rating === null || actual.content === null) flag("unavailableRevisions");
     if (row.comparable) {
       if (actual.content !== row.content) flag("contentDifferences");
