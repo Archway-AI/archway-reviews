@@ -418,7 +418,7 @@ describe("the import screen", () => {
       .fn<ReviewsAdminClient["copyImportPictures"]>()
       .mockResolvedValueOnce({ next: 1, added: 3, refused: 0, failed: 0 })
       .mockReturnValueOnce(rest.promise);
-    const { root } = open(async () => report({ mediaNotImported: 6 }), copy);
+    const { root, runtime } = open(async () => report({ mediaNotImported: 6 }), copy);
     await addFile(root, OKENDO);
     await click(root, "Run import");
     expect(root.querySelector('[role="status"]')?.textContent).toContain(
@@ -430,10 +430,13 @@ describe("the import screen", () => {
     expect(
       [...root.querySelectorAll("[data-import-notes] li")].map((li) => li.textContent),
     ).toEqual([
+      "Check reuse permission for each new picture before choosing Approve media.",
       "4 pictures were copied.",
       "Okendo refused 1 picture.",
-      "1 picture could not be copied. They may be gone, and a review holds up to 5.",
+      "1 picture could not be copied. Check the link, the review status and the limit of 5 pictures per review.",
     ]);
+    await click(root, "Review pending media");
+    expect(runtime.navigate).toHaveBeenCalledWith("reviews", { tab: "queue" });
   });
 
   it("adds the missing pictures of a file whose reviews are here already", async () => {
@@ -444,8 +447,30 @@ describe("the import screen", () => {
     await addFile(root, OKENDO);
     await click(root, "Run import");
     expect(byText(root, "h2", "2 pictures added from Okendo")).toBeTruthy();
-    expect(root.textContent).toContain("Now their pictures are too.");
-    expect(root.querySelector("[data-import-notes]")).toBeNull();
+    expect(root.textContent).toContain("New pictures are waiting for approval.");
+    expect(root.querySelector("[data-import-notes]")?.textContent).toContain(
+      "Check reuse permission for each new picture before choosing Approve media.",
+    );
+
+    await click(root, "Import another file");
+    await addFile(root, OKENDO);
+    copy
+      .mockResolvedValueOnce({ ...NO_PICTURES, next: 1, unverifiedRows: 1 })
+      .mockResolvedValueOnce({ ...NO_PICTURES, unverifiedRows: 1 });
+    await click(root, "Run import");
+    expect(root.textContent).toContain(
+      "2 rows reached the requested count or the copy limit. Compare the files before assuming they match.",
+    );
+
+    await click(root, "Import another file");
+    await addFile(root, OKENDO);
+    copy
+      .mockResolvedValueOnce({ ...NO_PICTURES, next: 1, withheldRows: 1 })
+      .mockResolvedValueOnce({ ...NO_PICTURES, withheldRows: 1 });
+    await click(root, "Run import");
+    expect(root.textContent).toContain(
+      "Pictures from 2 rows were withheld. Check source visibility before copying to a published review.",
+    );
 
     await click(root, "Import another file");
     await addFile(root, OKENDO);
@@ -461,11 +486,13 @@ describe("the import screen", () => {
       ...withoutPictures({ created: 0, publishedOnImport: 0, merged: 1 }),
       pictures: { added: 1, refused: 0, failed: 0, ended: "done" },
     } as const;
-    expect(describeImport(copied, "Okendo", 1).summary).toContain("Now their pictures are too.");
+    expect(describeImport(copied, "Okendo", 1).summary).toContain(
+      "New pictures are waiting for approval.",
+    );
     expect(
       describeImport({ ...copied, rejectedMediaUrls: ["http://a.example/1.jpg"] }, "Okendo", 1)
         .summary,
-    ).toContain("Now some of their pictures are too.");
+    ).toContain("New pictures are waiting for approval.");
   });
 
   it("says why a second run of the same file brought no pictures, or only some", async () => {
@@ -490,7 +517,7 @@ describe("the import screen", () => {
     await click(root, "Import another file");
     copy.mockResolvedValueOnce({ ...NO_PICTURES, added: 1, failed: 1 });
     await runAgain();
-    expect(root.textContent).toContain("Now some of their pictures are too.");
+    expect(root.textContent).toContain("New pictures are waiting for approval.");
   });
 
   it("stops asking for pictures when the other app hands over none", async () => {

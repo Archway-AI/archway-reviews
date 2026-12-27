@@ -30,13 +30,19 @@ function describePictures(
     ];
   return [
     added > 0 ? `${count(added, "picture was", "pictures were")} copied.` : null,
+    pictures.withheldRows
+      ? `Pictures from ${count(pictures.withheldRows, "row", "rows")} were withheld. Check source visibility before copying to a published review.`
+      : null,
+    pictures.unverifiedRows
+      ? `${count(pictures.unverifiedRows, "row", "rows")} reached the requested count or the copy limit. Compare the files before assuming they match.`
+      : null,
     ended === "refused"
       ? `${vendor} does not hand over its pictures, so copying stopped. Import the same file again to try once more.`
       : refused > 0
         ? `${vendor} refused ${count(refused, "picture", "pictures")}.`
         : null,
     failed > 0
-      ? `${count(failed, "picture", "pictures")} could not be copied. They may be gone, and a review holds up to 5.`
+      ? `${count(failed, "picture", "pictures")} could not be copied. Check the link, the review status and the limit of 5 pictures per review.`
       : null,
     ended === "stopped"
       ? "Copying pictures stopped early. Import the same file again to get the rest."
@@ -46,7 +52,11 @@ function describePictures(
 
 /** False when a second run of the same file has something to say about its pictures. */
 export const gotEverything = (pictures: NonNullable<ImportOutcome["pictures"]>): boolean =>
-  pictures.ended === "done" && pictures.refused === 0 && pictures.failed === 0;
+  pictures.ended === "done" &&
+  pictures.refused === 0 &&
+  pictures.failed === 0 &&
+  !pictures.unverifiedRows &&
+  !pictures.withheldRows;
 
 /** What happened to every row, in words, leaving out whatever did not happen. */
 export function describeImport(
@@ -61,14 +71,10 @@ export function describeImport(
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
   const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
-  const allPictures =
-    pictures !== null && gotEverything(pictures) && rejectedMediaUrls.length === 0;
   const summary =
     created === 0
       ? onlyPictures
-        ? allPictures
-          ? "The reviews were already here. Now their pictures are too."
-          : "The reviews were already here. Now some of their pictures are too."
+        ? "The reviews were already here. New pictures are waiting for approval."
         : counts.merged > 0
           ? "These reviews were already here. Nothing was added twice."
           : "None of the rows could be used. The reasons are below."
@@ -80,6 +86,9 @@ export function describeImport(
           ? `${created === 1 ? "It waits" : "They wait"} for your decision.`
           : `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
   const notes = [
+    pictures?.added
+      ? "Check reuse permission for each new picture before choosing Approve media."
+      : null,
     created > 0 && counts.merged > 0
       ? `${count(counts.merged, "row repeats", "rows repeat")} a review that is already here, so ${counts.merged === 1 ? "it was" : "they were"} not added again.`
       : null,
@@ -180,7 +189,8 @@ export function ImportResult(props: {
   useEffect(() => heading.current?.focus(), []);
   const { counts } = props.report;
   const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
-  const worked = counts.created > 0 || (props.report.pictures?.added ?? 0) > 0;
+  const hasNewPictures = (props.report.pictures?.added ?? 0) > 0;
+  const worked = counts.created > 0 || hasNewPictures;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
       <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
@@ -215,16 +225,20 @@ export function ImportResult(props: {
             <Button variant="primary" onClick={props.onSeeQueue}>
               Decide on {count(counts.queuedForModeration, "review", "reviews")}
             </Button>
+          ) : hasNewPictures ? (
+            <Button variant="primary" onClick={props.onSeeQueue}>
+              Review pending media
+            </Button>
           ) : null}
           {counts.publishedOnImport > 0 || counts.merged > 0 ? (
             <Button
-              variant={counts.queuedForModeration > 0 ? "secondary" : "primary"}
+              variant={counts.queuedForModeration > 0 || hasNewPictures ? "secondary" : "primary"}
               onClick={props.onSeePublished}
             >
               See published reviews
             </Button>
           ) : null}
-          {counts.created === 0 && counts.merged > 0 ? (
+          {!hasNewPictures && counts.created === 0 && counts.merged > 0 ? (
             <Button variant="secondary" onClick={props.onSeeQueue}>
               See waiting reviews
             </Button>

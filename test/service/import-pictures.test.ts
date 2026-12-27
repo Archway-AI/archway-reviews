@@ -168,12 +168,35 @@ describe("pictures of imported reviews", () => {
 
     gone = false;
     s.fetched.length = 0;
-    expect(await s.copy(payload)).toEqual({ next: null, added: 1, refused: 0, failed: 0 });
+    expect(await s.copy(payload)).toEqual({
+      next: null,
+      added: 1,
+      refused: 0,
+      failed: 0,
+      unverifiedRows: 1,
+    });
     expect(s.fetched.toSorted()).toEqual([2, 3]);
     expect((await s.media()).map(({ width }) => width)).toEqual([1, 2, 3]);
     // The second copy of picture 3 was not needed, so its bytes are gone again.
     expect(s.deleted).toHaveLength(1);
     expect(s.stored).toHaveLength(4);
+  });
+
+  it("reports a same-size replacement as unverified without fetching or changing an existing photo", async () => {
+    const s = await setup("picture-replaced.example.com");
+    const original = file(row("same", [picture(1), picture(2)]));
+    await s.import(original);
+    expect(await s.copy(original)).toMatchObject({ added: 2 });
+    s.fetched.length = 0;
+    expect(await s.copy(file(row("same", [picture(1), picture(3)])))).toEqual({
+      next: null,
+      added: 0,
+      refused: 0,
+      failed: 0,
+      unverifiedRows: 1,
+    });
+    expect(s.fetched).toEqual([]);
+    expect((await s.media()).map((m) => m.width)).toEqual([1, 2]);
   });
 
   it("stops in time and says where to go on", async () => {
@@ -205,7 +228,13 @@ describe("pictures of imported reviews", () => {
 
     const more = file(row("full", [4, 5, 6, 7, 8, 9].map(picture)));
     expect(await s.copy(more)).toEqual({ next: null, added: 2, refused: 0, failed: 4 });
-    expect(await s.copy(more)).toEqual({ next: null, added: 0, refused: 0, failed: 0 });
+    expect(await s.copy(more)).toEqual({
+      next: null,
+      added: 0,
+      refused: 0,
+      failed: 1,
+      unverifiedRows: 1,
+    });
     expect(s.deleted).toHaveLength(3);
   });
 
@@ -298,7 +327,13 @@ describe("pictures of imported reviews", () => {
       [file(held, visible), 1],
       [file(row("same", [], ""), visible), 1],
     ] as const) {
-      expect(await s.copy(csv, from)).toEqual({ next: null, added: 0, refused: 0, failed: 0 });
+      expect(await s.copy(csv, from)).toEqual({
+        next: null,
+        added: 0,
+        refused: 0,
+        failed: 0,
+        withheldRows: 2 - from,
+      });
       expect(s.fetched).toEqual([]);
       expect(await s.media()).toEqual([]);
     }
@@ -329,7 +364,7 @@ describe("pictures of imported reviews", () => {
     await s.import(file(row("waiting", [], "spam")));
     const [review] = await s.read<{ id: string }>("select id from review where tenant_id = $1");
     reviewId = review!.id;
-    expect(await s.copy(file(row("waiting", [picture(6)])))).toMatchObject({ added: 0, failed: 0 });
+    expect(await s.copy(file(row("waiting", [picture(6)])))).toMatchObject({ added: 0, failed: 1 });
     expect(await s.media()).toEqual([]);
     expect(s.stored).toHaveLength(1);
     expect(s.deleted).toEqual(s.stored);
@@ -485,6 +520,7 @@ describe("CSV picture recovery through the admin API", () => {
         const retry = await client.runImport({ format, payload: refreshed });
         expect(retry).toMatchObject({ counts: { merged: 4, created: 0 } });
         expect(await transfer(refreshed)).toEqual({
+          unverifiedRows: 2,
           next: null,
           added: 1,
           refused: 0,
@@ -513,6 +549,9 @@ describe("CSV picture recovery through the admin API", () => {
           [header, line(44, "hidden", [19]), line(44, "published", [18])].join("\n"),
         ]) {
           expect(await transfer(input)).toEqual({
+            ...(input === payload || input === refreshed
+              ? { unverifiedRows: 3 }
+              : { withheldRows: 2 }),
             next: null,
             added: 0,
             refused: 0,
@@ -520,7 +559,7 @@ describe("CSV picture recovery through the admin API", () => {
           });
         }
         const resume = [header, line(44, "hidden", [19]), line(44, "published", [18])].join("\n");
-        expect(await transfer(resume, 1)).toMatchObject({ added: 0, next: null });
+        expect(await transfer(resume, 1)).toMatchObject({ withheldRows: 1, added: 0, next: null });
         expect(fetched).toEqual([]);
         const pending = [
           header,

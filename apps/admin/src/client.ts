@@ -2248,6 +2248,8 @@ const isImportReport = shape<ImportReport>({
   rejectedMediaUrls: isStringArray,
 });
 const isImportPicturesReport = shape<ImportPicturesReport>({
+  unverifiedRows: optional(isCount),
+  withheldRows: optional(isCount),
   next: nullable(isCount),
   added: isCount,
   refused: isCount,

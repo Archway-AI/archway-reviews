@@ -212,7 +212,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   ) {
     const reviewId = target.id;
     const kept = new Set<string>();
-    let noRoom = 0;
+    let failed = 0;
     try {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
@@ -233,8 +233,10 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           review.productId !== target.productId ||
           review.variantId !== target.variantId ||
           (review.state === "published" && target.state !== "published")
-        )
+        ) {
+          failed += pictures.length;
           return;
+        }
         const have = await db.query<{ sha256: string | null }>(
           `select b.sha256 from review_media m
            left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
@@ -245,10 +247,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const now = clock.now();
         for (const picture of pictures) {
           const reservedGen = generations.get(picture.storageKey);
-          if (reservedGen !== undefined && reservedGen !== currentGeneration) continue;
+          if (reservedGen !== undefined && reservedGen !== currentGeneration) {
+            failed++;
+            continue;
+          }
           if (known.has(picture.sha256)) continue;
           if (have.rows.length + kept.size >= MAX_IMAGES_PER_REVIEW) {
-            noRoom++;
+            failed++;
             continue;
           }
           // Atomically claim the live upload intent BEFORE attaching `review_media`: if the intent
@@ -261,7 +266,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             now,
           );
           if (!intentClaimed) {
-            noRoom++;
+            failed++;
             continue;
           }
           known.add(picture.sha256);
@@ -286,7 +291,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         if (!kept.has(storageKey)) await discardMediaBlob(deps, tenantId, storageKey);
       }
     }
-    return { added: kept.size, noRoom };
+    return { added: kept.size, failed };
   }
 
   return {
@@ -300,7 +305,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       // Resolve all visibility signals before scheduling any fetch. Different
       // vendor references and fallback keys can identify the same review.
       const heldReviews = new Set<string>();
-      const matches = rows.flatMap((origin) => {
+      const work = rows.flatMap((origin) => {
         const { index, ref, keys, urls } = origin;
         const known = [...(ref ? [refKey(ref)] : []), ...keys].find((key) => reviews.has(key));
         const review = known === undefined ? undefined : reviews.get(known);
@@ -311,11 +316,17 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const tooMany = urls.length - wanted.length;
         return [{ review, index, wanted, tooMany }];
       });
-      const work = matches.filter(
-        ({ review }) => review.state !== "published" || !heldReviews.has(review.id),
-      );
-
-      const report = { added: 0, refused: 0, failed: 0 };
+      const report: {
+        added: number;
+        refused: number;
+        failed: number;
+        unverifiedRows?: number;
+        withheldRows?: number;
+      } = {
+        added: 0,
+        refused: 0,
+        failed: 0,
+      };
       let at = 0;
       while (at < work.length) {
         if (at > 0 && performance.now() - startedAt >= startFetchesForMs)
@@ -323,10 +334,17 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const slice: typeof work = [];
         for (let held = 0; at < work.length; at++) {
           const row = work[at]!;
+          if (row.review.state === "published" && heldReviews.has(row.review.id)) {
+            report.withheldRows = (report.withheldRows ?? 0) + 1;
+            continue;
+          }
           const missing = row.review.pictures < row.wanted.length ? row.wanted.length : 0;
           if (slice.length > 0 && held + missing > PICTURES_AT_ONCE) break;
-          if (missing === 0) continue;
           report.failed += row.tooMany;
+          if (missing === 0) {
+            report.unverifiedRows = (report.unverifiedRows ?? 0) + 1;
+            continue;
+          }
           held += missing;
           slice.push(row);
         }
@@ -375,9 +393,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            const { added, noRoom } = await attach(tenantId, review, pictures, generations);
+            const { added, failed } = await attach(tenantId, review, pictures, generations);
             report.added += added;
-            report.failed += noRoom;
+            report.failed += failed;
           } catch (error) {
             problem ??= { error };
           }

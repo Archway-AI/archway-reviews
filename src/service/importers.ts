@@ -219,7 +219,11 @@ export interface ImportPicturesReport {
   readonly added: number;
   /** The other app's server answered, and said no. */
   readonly refused: number;
-  /** Gone, broken, too large, or more than a review holds. */
+  /** Source visibility withheld the row from a published review. */
+  readonly withheldRows?: number;
+  /** Existing counts met the request or reached the cap. Individual files were not checked. */
+  readonly unverifiedRows?: number;
+  /** Gone, broken, too large, no longer attachable, or more than a review holds. */
   readonly failed: number;
 }
 
