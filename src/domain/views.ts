@@ -97,6 +97,7 @@ export interface PublishedContextView {
 
 /** One queue item: the pending revision, blind, beside the published text when there is one. */
 export interface ModerationItem {
+  readonly escalation?: { readonly version: number; readonly escalated: boolean };
   readonly review: BlindReviewView;
   readonly published: PublishedContextView | null;
 }

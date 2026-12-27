@@ -111,6 +111,8 @@ export function BlindQueueList(props: {
   readonly highlightId?: string | null;
   readonly busyIds?: ReadonlySet<string>;
   readonly previews?: Readonly<Record<string, MediaPreview>>;
+  readonly onEscalate?:
+    ((item: ModerationItem, version: number, escalated: boolean) => void) | undefined;
   readonly onPublish?: ((item: ModerationItem) => void) | undefined;
   readonly onReject?: ((item: ModerationItem) => void) | undefined;
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
@@ -162,6 +164,11 @@ export function BlindQueueList(props: {
               </span>
               <ScreeningStatus review={review} />
             </div>
+            {item.escalation?.escalated ? (
+              <p className="text-sm text-ds-muted">
+                <Badge tone="warn">Escalated</Badge> The moderation deadline stays the same.
+              </p>
+            ) : null}
             {review.heldBackAs ? (
               <p className="text-sm text-ds-muted">
                 {published
@@ -293,6 +300,19 @@ export function BlindQueueList(props: {
                 >
                   Reject…
                 </Button>
+                {item.escalation && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!props.onEscalate || props.busyIds?.has(reviewKey) === true}
+                    onClick={() => {
+                      const team = item.escalation;
+                      if (team) props.onEscalate?.(item, team.version, !team.escalated);
+                    }}
+                  >
+                    {item.escalation.escalated ? "Clear escalation" : "Escalate"}
+                  </Button>
+                )}
               </div>
             )}
           </li>
@@ -903,6 +923,20 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queue.status === "ready" ? queue.data : null, pinned]);
 
+  const escalation = useAction(
+    (item: ModerationItem, version: number, escalated: boolean) =>
+      client
+        .setPendingEscalation(item.review.id, {
+          revision: item.review.pending.n,
+          version,
+          escalated,
+        })
+        .catch(revalidateAfterConflict(item.review.id, null)),
+    {
+      success: (result) =>
+        result.escalated ? "Escalated for the review team" : "Escalation cleared",
+    },
+  );
   const publish = useAction(
     (item: ModerationItem) =>
       deciding({ reviewId: item.review.id, evidenceSession: null }, () =>
@@ -1243,6 +1277,11 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
                 onToggleSelected={toggleSelected}
                 onViewAll={() => setTab("published")}
                 previews={previews}
+                onEscalate={
+                  escalation.disabled
+                    ? undefined
+                    : (item, version, escalated) => void escalation.run(item, version, escalated)
+                }
                 onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
                 onReject={reject.blocked ? undefined : openRejecting}
                 onPreviewMedia={(reviewId, media) => {

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { ReviewsAdminApiError } from "../src/client.ts";
 import { FollowUpPanel } from "../src/studio/views/reviews/FollowUpPanel.tsx";
+import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import { ReviewsView } from "../src/studio/views/ReviewsView.tsx";
 import { mount, byText, click, settle, setValue, runtimeFor, deferred } from "./dom-harness.tsx";
 import type { ReviewWorkspace } from "../../../src/domain/review-views.ts";
@@ -42,6 +43,33 @@ const saved: ReviewWorkspace = {
     },
   ],
 };
+
+it("escalates and clears a pending review without a decision or a public reply", async () => {
+  const client = createSampleReviewsAdminClient();
+  const decide = vi.spyOn(client, "decideReview");
+  const send = vi.spyOn(client, "postReply");
+  const view = mount(<QueueTab />, { client });
+  mounted.push(view);
+  await settle();
+  const pending = (await client.getModerationQueue()).find((i) => i.review.state === "pending")!;
+  const read = () => client.getModerationItem(pending.review.id);
+  const card = () =>
+    view.container.querySelector<HTMLElement>('[data-queue-item="' + pending.review.id + '"]')!;
+  click(byText(card(), "button", "Escalate"));
+  await settle();
+  expect((await read()).escalation).toEqual({ escalated: true, version: 1 });
+  expect(view.runtime.invalidate).toHaveBeenCalledOnce();
+  view.rerender(<QueueTab key="reopened" />);
+  await settle();
+  expect(card().textContent).toContain("Escalated");
+  expect(card().textContent).toContain("deadline");
+  click(byText(card(), "button", "Clear escalation"));
+  await settle();
+  expect((await read()).escalation).toEqual({ escalated: false, version: 2 });
+  expect((await read()).review).toEqual(pending.review);
+  expect(decide).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
 
 it("loads a note on demand, saves it separately and exposes only badges in the list", async () => {
   const client = createSampleReviewsAdminClient();

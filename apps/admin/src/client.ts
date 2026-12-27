@@ -632,6 +632,7 @@ import {
   isFollowUp,
   type FollowUp,
   type FollowUpEdit,
+  type PendingEscalation,
 } from "../../../src/domain/review-follow-up.ts";
 import {
   isBulkResult as isBulkFollowUpResult,
@@ -829,6 +830,10 @@ export interface ReviewsAdminClient {
     filters: Omit<AdminDecidedReviewListOptions, "limit" | "offset">,
     cmd: BulkFollowUpRequest,
   ): Promise<BulkFollowUpResult>;
+  setPendingEscalation(
+    reviewId: string,
+    edit: PendingEscalation,
+  ): Promise<NonNullable<ModerationItem["escalation"]>>;
   getReviewFollowUp(reviewId: string): Promise<FollowUp>;
   saveReviewFollowUp(reviewId: string, edit: FollowUpEdit): Promise<FollowUp>;
   exportReviewRows(
@@ -1313,7 +1318,11 @@ const isMedia = shape<ModerationMediaView>({
   width: nullable(isCount),
   height: nullable(isCount),
 });
+function isEscalation(value: unknown): value is NonNullable<ModerationItem["escalation"]> {
+  return hasFields(value, { version: isCount, escalated: isBoolean });
+}
 const isModerationItem = shape<ModerationItem>({
+  escalation: optional(isEscalation),
   review: shape<ModerationItem["review"]>({
     id: isId,
     subjectKind: isSubjectKind,
@@ -2691,6 +2700,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           v.applied === (cmd.confirm !== undefined) &&
           (!cmd.confirm || v.selection === cmd.confirm),
         cmd,
+      ),
+    setPendingEscalation: (reviewId, edit) =>
+      call(
+        "POST",
+        `/v1/admin/moderation/items/${seg(reviewId)}/escalation`,
+        (value) =>
+          isEscalation(value) &&
+          value.escalated === edit.escalated &&
+          (value.version === edit.version || value.version === edit.version + 1),
+        edit,
       ),
     getReviewFollowUp: (reviewId) =>
       call(

@@ -382,6 +382,8 @@ type SampleAlert = Omit<AdminModerationAlert, "active">;
 
 import {
   emptyFollowUp,
+  updatePendingEscalation,
+  parsePendingEscalation,
   updateFollowUp,
   visibleFollowUp,
   type FollowUpRecord,
@@ -1641,13 +1643,16 @@ function blindRevision(revision: Revision): BlindRevisionView {
   };
 }
 
-function moderationItem(review: ReviewRecord): ModerationItem | null {
+function moderationItem(review: ReviewRecord, team?: FollowUpRecord): ModerationItem | null {
   if (!isAwaitingDecision(review)) return null;
   const published =
     review.decided !== null && review.state === "published"
       ? { n: review.decided.n, title: review.decided.title, body: review.decided.body }
       : null;
   return out({
+    ...(team && review.state === "pending"
+      ? { escalation: { version: team.version, escalated: team.escalated } }
+      : {}),
     review: {
       id: review.id,
       subjectKind: "product",
@@ -6769,10 +6774,17 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
   const { state } = ctx;
   return {
     async getModerationQueue() {
-      return waitingReviews(state).flatMap((review) => moderationItem(review) ?? []);
+      return waitingReviews(state).flatMap(
+        (review) => moderationItem(review, state.followUps.get(review.id) ?? emptyFollowUp()) ?? [],
+      );
     },
     async getModerationItem(reviewId) {
-      return moderationItem(requireReview(state, reviewId)) ?? fail(404, "not_found");
+      return (
+        moderationItem(
+          requireReview(state, reviewId),
+          state.followUps.get(reviewId) ?? emptyFollowUp(),
+        ) ?? fail(404, "not_found")
+      );
     },
     async bulkReviewFollowUp(filters, cmd) {
       const rows = listDecided(state, { ...filters, limit: 100 }).items.map((item) => ({
@@ -6816,6 +6828,22 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         applied: !!cmd.confirm,
         selection,
       };
+    },
+    async setPendingEscalation(id, edit) {
+      const review = requireReview(state, id);
+      if (review.state !== "pending" || !review.pending) return fail(404, "not_found");
+      const current = state.followUps.get(id) ?? emptyFollowUp();
+      if (review.pending.n !== edit.revision || current.version !== edit.version)
+        return fail(409, "command_conflict");
+      const record = updatePendingEscalation(
+        current,
+        parsePendingEscalation(edit),
+        review.pending.n,
+        "demo",
+        ctx.now().getTime(),
+      );
+      state.followUps.set(id, record);
+      return { version: record.version, escalated: record.escalated };
     },
     async getReviewFollowUp(id) {
       requireDecided(state, id);

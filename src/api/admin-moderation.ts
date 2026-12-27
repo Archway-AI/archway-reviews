@@ -3,7 +3,11 @@ import { replyTemplates } from "../service/reply-templates.ts";
 import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { bulkFollowUp } from "../service/bulk-follow-up.ts";
-import { reviewFollowUp } from "../service/review-follow-up.ts";
+import {
+  canManageFollowUp,
+  reviewFollowUp,
+  setPendingEscalation,
+} from "../service/review-follow-up.ts";
 import {
   isReplyScope,
   validExtraFilters,
@@ -236,6 +240,7 @@ const LOCK_NOT_AVAILABLE = "55P03";
 
 /** Routes of the main switch that save everything in one transaction and call nothing before it. */
 const ONE_TRANSACTION_ROUTES = new Set([
+  "POST moderation/items/:id/escalation",
   "POST moderation/items/:id/decide",
   "POST reviews/:id/affiliation",
   "POST imports/opt-outs",
@@ -367,6 +372,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/moderation/items/:reviewId
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
+ *   POST /v1/admin/moderation/items/:reviewId/escalation            { revision, version, escalated }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
  *   POST /v1/admin/moderation/bulk-decide        { action, reason?, requireNoPendingMedia?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
  *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
@@ -516,6 +522,7 @@ export function createAdminModerationHandler(
         return reviewErrorResponse(error);
       }
     }
+    const team = !!deps.pool && canManageFollowUp(auth.actor);
     const withId = /^(moderation\/items|reviews)\/([^/]+)(\/.*)?$/.exec(rest);
     const route = `${request.method} ${withId ? `${withId[1]}/:id${withId[3] ?? ""}` : rest}`;
     const id = decodePathSegment(withId?.[2] ?? "");
@@ -547,7 +554,7 @@ export function createAdminModerationHandler(
           const rawLimit = url.searchParams.get("limit");
           const limit = intParam(rawLimit);
           if (limit !== undefined && limit < 1) throw new ReviewError("invalid_command");
-          const queue = await deps.core.moderationQueue(auth.tenantId, limit);
+          const queue = await deps.core.moderationQueue(auth.tenantId, limit, team);
           const items =
             auth.actor.kind === "agent" ? queue.map(redactModerationItemForAgent) : queue;
           return jsonResponse(200, takeWithinByteBudget(items, MAX_QUEUE_RESPONSE_BYTES, limit));
@@ -569,10 +576,25 @@ export function createAdminModerationHandler(
         }
 
         case "GET moderation/items/:id": {
-          const item = await deps.core.moderationItem(auth.tenantId, id);
+          const item = await deps.core.moderationItem(auth.tenantId, id, team);
           return jsonResponse(
             200,
             auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item,
+          );
+        }
+
+        case "POST moderation/items/:id/escalation": {
+          if (!deps.pool) break;
+          return jsonResponse(
+            200,
+            await setPendingEscalation(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              id,
+              (deps.clock ?? systemClock).now(),
+              await readJsonBody(request),
+            ),
           );
         }
 

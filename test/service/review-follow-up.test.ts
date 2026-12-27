@@ -4,6 +4,7 @@ import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts"
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { reviewFollowUp } from "../../src/service/review-follow-up.ts";
 import { randomUUID } from "node:crypto";
+import { isRecord } from "../../src/domain/policy.ts";
 import type { Actor } from "../../src/domain/actor.ts";
 
 describe("Operator follow-up", () => {
@@ -44,7 +45,7 @@ describe("Operator follow-up", () => {
       authenticate: async () => ({ tenantId: id, actor }),
     })(
       new Request(
-        "https://localhost/v1/admin/reviews" + path,
+        "https://localhost/v1/admin" + (path.startsWith("/moderation/") ? "" : "/reviews") + path,
         edit === undefined ? {} : { method: "POST", body: JSON.stringify(edit) },
       ),
     );
@@ -115,6 +116,110 @@ describe("Operator follow-up", () => {
     expect((await call(id, lead, route)).status).toBe(404);
     expect((await call(id, lead, route, write)).status).toBe(404);
   });
+  it.each(["shopify", "commerce"] as const)(
+    "keeps pending escalations blind and versioned on %s",
+    async (host) => {
+      const { id } = await w.core.createTenant({
+        host,
+        shopKey: "queue-" + randomUUID() + ".myshopify.com",
+      });
+      const other = (await w.tenant()).id;
+      const { reviewId } = await w.core.submitReview(id, reviewInput());
+      const item = "/moderation/items/" + reviewId;
+      const path = item + "/escalation";
+      const cmd = { revision: 1, version: 0, escalated: true };
+      const before = await (await call(id, moderator, item)).json();
+      if (!isRecord(before)) throw new Error("Missing moderation item");
+      expect(before.escalation).toEqual({ version: 0, escalated: false });
+      expect((await call(other, lead, path, cmd)).status).toBe(404);
+      for (const actor of [agent, { ...moderator, role: "viewer" }]) {
+        expect((await call(id, actor, path, cmd)).status).toBe(403);
+        expect(await (await call(id, actor, item)).json()).not.toHaveProperty("escalation");
+      }
+      for (const bad of [
+        { rating: 3 },
+        { note: "private" },
+        { revision: 0 },
+        { version: -1 },
+        { escalated: 1 },
+      ]) {
+        expect((await call(id, lead, path, { ...cmd, ...bad })).status).toBe(400);
+      }
+      expect((await call(id, lead, path, { ...cmd, revision: 2 })).status).toBe(409);
+      const results = await Promise.all(
+        [moderator, lead].map((actor) => call(id, actor, path, cmd)),
+      );
+      expect(results.map((r) => r.status).toSorted()).toEqual([200, 409]);
+      const saved = { version: 1, escalated: true };
+      expect(await results.find((r) => r.ok)!.json()).toEqual(saved);
+      const queue = await (await call(id, lead, "/moderation/queue")).json();
+      expect(queue).toEqual([{ ...before, escalation: saved }]);
+      expect(JSON.stringify(queue)).not.toMatch(/rating|owner|history|note|tags/i);
+      expect((await call(id, lead, "/" + reviewId + "/follow-up")).status).toBe(404);
+      expect(await (await call(id, moderator, path, { ...cmd, version: 1 })).json()).toEqual(saved);
+      const clear = { ...cmd, version: 1, escalated: false };
+      expect(await (await call(id, moderator, path, clear)).json()).toEqual({
+        version: 2,
+        escalated: false,
+      });
+      expect((await call(id, lead, path, cmd)).status).toBe(409);
+      await w.core.decide(id, reviewId, { action: "publish", revision: 1 }, lead, randomUUID());
+      expect((await call(id, lead, path, { ...cmd, version: 2 })).status).toBe(404);
+      const team = await (await call(id, lead, "/" + reviewId + "/follow-up")).json();
+      expect(team).toMatchObject({
+        version: 2,
+        escalated: false,
+        history: [{ changes: ["Cleared escalation"] }, { changes: ["Escalated"] }],
+      });
+      await w.core.eraseReview(id, reviewId);
+      expect((await call(id, lead, path, cmd)).status).toBe(404);
+    },
+  );
+  it.runIf(process.env.REVIEWS_QUEUE_BENCH === "1")(
+    "measures a bounded queue with and without escalation status",
+    async () => {
+      const { id, submit } = await fixture();
+      for (let i = 0; i < 200; i++) {
+        const review = await submit();
+        if (i % 2 === 0) {
+          const response = await call(id, lead, "/moderation/items/" + review + "/escalation", {
+            revision: 1,
+            version: 0,
+            escalated: true,
+          });
+          expect(response.status).toBe(200);
+        }
+      }
+      for (const limit of [1, 50, 200]) {
+        const plain: number[] = [];
+        const team: number[] = [];
+        const cpu = process.cpuUsage();
+        for (let i = -2; i < 101; i++) {
+          for (const include of i % 2 === 0 ? [false, true] : [true, false]) {
+            const start = performance.now();
+            const queue = await w.core.moderationQueue(id, limit, include);
+            const elapsed = performance.now() - start;
+            if (i >= 0) (include ? team : plain).push(elapsed);
+            expect(queue).toHaveLength(limit);
+            expect(queue.every((item) => Boolean(item.escalation) === include)).toBe(true);
+            if (include && limit === 200)
+              expect(queue.filter((item) => item.escalation?.escalated)).toHaveLength(100);
+          }
+        }
+        console.log(
+          JSON.stringify({
+            operation: "pending-escalation",
+            limit,
+            plain,
+            team,
+            cpu: process.cpuUsage(cpu),
+            rssKiB: process.memoryUsage.rss() / 1024,
+          }),
+        );
+      }
+    },
+    120_000,
+  );
   it("serializes simultaneous claims and keeps mine scoped to the signed actor", async () => {
     const { id, review } = await fixture();
     const route = "/" + review + "/follow-up";

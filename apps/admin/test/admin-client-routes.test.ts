@@ -485,6 +485,14 @@ const rows: readonly Row[] = [
     respond: QR_CODE,
   },
   {
+    name: "setPendingEscalation",
+    run: (c) => c.setPendingEscalation(ID, { revision: 2, version: 0, escalated: true }),
+    method: "POST",
+    path: `/v1/admin/moderation/items/${ID_SEG}/escalation`,
+    body: { revision: 2, version: 0, escalated: true },
+    respond: { version: 1, escalated: true },
+  },
+  {
     name: "getModerationItem",
     run: (c) => c.getModerationItem("r"),
     method: "GET",
@@ -1380,6 +1388,8 @@ describe("R7 P2-05 nested elements Studio reads", () => {
 const EVERY_JSON_CALL = {
   getModerationQueue: (c) => c.getModerationQueue(),
   getModerationItem: (c) => c.getModerationItem("r"),
+  setPendingEscalation: (c) =>
+    c.setPendingEscalation("r", { revision: 2, version: 0, escalated: true }),
   bulkReviewFollowUp: (c) => c.bulkReviewFollowUp({}, { action: "escalate", exclude: [] }),
   getReviewFollowUp: (c) => c.getReviewFollowUp("rev-d-201"),
   saveReviewFollowUp: (c) =>

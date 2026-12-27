@@ -599,8 +599,8 @@ export interface ReviewCore {
   }>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
-  moderationQueue(tenantId: string, limit?: number): Promise<ModerationItem[]>;
-  moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
+  moderationQueue(tenantId: string, limit?: number, team?: boolean): Promise<ModerationItem[]>;
+  moderationItem(tenantId: string, reviewId: string, team?: boolean): Promise<ModerationItem>;
   /** Person-only, rating-blind per-media reject/restore without rejecting the entire review. */
   moderateMedia(
     tenantId: string,
@@ -1281,6 +1281,7 @@ function toModerationItem(row: QueueRow): ModerationItem {
       ? { n: row.pubN, title: row.pubTitle, body: row.pubBody }
       : null;
   return {
+    ...(row.escalation ? { escalation: row.escalation } : {}),
     review: {
       id: row.id,
       subjectKind: row.subjectKind,
@@ -2678,17 +2679,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         ? ttx(tenantId, (db) => tombstoneHits(db, tenantId, probe))
         : Promise.resolve({ importKey: false, refs: [] }),
 
-    async moderationQueue(tenantId, limit = MAX_QUEUE_ITEMS) {
+    async moderationQueue(tenantId, limit = MAX_QUEUE_ITEMS, team = false) {
       if (!isUuid(tenantId)) return [];
       const rows = await ttx(tenantId, (db) =>
-        queueRows(db, tenantId, Math.min(MAX_QUEUE_ITEMS, limit)),
+        queueRows(db, tenantId, Math.min(MAX_QUEUE_ITEMS, limit), team),
       );
       return takeWithinByteBudget(rows.map(toModerationItem), MAX_QUEUE_RESPONSE_BYTES, limit);
     },
 
-    async moderationItem(tenantId, reviewId) {
+    async moderationItem(tenantId, reviewId, team = false) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId));
+      const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId, { team }));
       if (!row) throw new ReviewError("not_found");
       return toModerationItem(row);
     },

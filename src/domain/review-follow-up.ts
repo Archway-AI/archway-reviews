@@ -1,5 +1,28 @@
 import { ReviewError } from "./errors.ts";
 
+export interface PendingEscalation {
+  revision: number;
+  version: number;
+  escalated: boolean;
+}
+
+export function parsePendingEscalation(input: unknown): PendingEscalation {
+  if (
+    !isRecord(input) ||
+    Object.keys(input).length !== 3 ||
+    typeof input.revision !== "number" ||
+    !Number.isSafeInteger(input.revision) ||
+    input.revision < 1 ||
+    typeof input.version !== "number" ||
+    !Number.isSafeInteger(input.version) ||
+    input.version < 0 ||
+    input.version >= 2147483647 ||
+    typeof input.escalated !== "boolean"
+  )
+    throw new ReviewError("invalid_command");
+  return { revision: input.revision, version: input.version, escalated: input.escalated };
+}
+
 export interface FollowUpEdit {
   version: number;
   assignment: "keep" | "claim" | "release";
@@ -87,6 +110,29 @@ function isEdit(value: unknown): value is FollowUpEdit {
 
 export function emptyFollowUp(): FollowUpRecord {
   return { version: 0, owner: null, tags: [], note: "", escalated: false, history: [] };
+}
+
+export function updatePendingEscalation(
+  current: FollowUpRecord,
+  cmd: PendingEscalation,
+  revision: number,
+  person: string,
+  whenMs: number,
+): FollowUpRecord {
+  if (cmd.revision !== revision) throw new ReviewError("command_conflict");
+  return updateFollowUp(
+    current,
+    {
+      version: cmd.version,
+      assignment: "keep",
+      escalated: cmd.escalated,
+      tags: current.tags,
+      note: current.note,
+    },
+    person,
+    false,
+    whenMs,
+  );
 }
 
 export function visibleFollowUp(

@@ -11,6 +11,7 @@ import type { Db } from "./db.ts";
 
 /** One pending item for the moderation queue. The query never selects the pending rating. */
 export interface QueueRow {
+  readonly escalation?: { version: number; escalated: boolean } | null;
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
@@ -72,13 +73,21 @@ export const TEXT_ON_THE_CLOCK = `(${TEXT_AWAITING} and r.held_back_as is null)`
 
 // The revision a moderator decides: the current one while text waits, else the published one,
 // so a wait on media alone shows the live text and never a rejected edit.
-const QUEUE_SELECT = `
+const queueSelect = (team: boolean) => `
   select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
     r.held_back_as as "heldBackAs", cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
     coalesce(fl.flags, '[]'::jsonb) as flags,
     coalesce(md.media, '[]'::jsonb) as media,
+    ${
+      team
+        ? `case when r.state = 'pending' then coalesce((
+      select jsonb_build_object('version', f.version, 'escalated', f.escalated)
+      from review_follow_up f where f.tenant_id = r.tenant_id and f.review_id = r.id
+    ), '{"version":0,"escalated":false}'::jsonb) end as escalation,`
+        : ""
+    }
     pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
   join review_revision cur on cur.review_id = r.id and cur.n =
@@ -108,10 +117,11 @@ export async function queueRows(
   db: Pick<Db, "query">,
   tenantId: string,
   limit = 200,
+  team = false,
 ): Promise<QueueRow[]> {
   const pageSize = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 200;
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING}
+    `${queueSelect(team)} where r.tenant_id = $1 and ${AWAITING}
      order by (r.held_back_as is not null), cur.submitted_at, r.id limit $2`,
     [tenantId, pageSize],
   );
@@ -148,10 +158,10 @@ export async function queueRow(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
-  options: { readonly textOnly?: boolean } = {},
+  options: { readonly textOnly?: boolean; readonly team?: boolean } = {},
 ): Promise<QueueRow | undefined> {
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2
+    `${queueSelect(options.team === true)} where r.tenant_id = $1 and r.id = $2
        and ${options.textOnly ? TEXT_AWAITING : AWAITING}`,
     [tenantId, reviewId],
   );
