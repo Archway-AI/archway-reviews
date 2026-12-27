@@ -213,14 +213,30 @@ the restriction with its other changes. Earlier committed slices keep their
 restrictions. Stop at the limit of 150,000 distinct restrictions per stream,
 inspect the source and reconcile all committed slices before retrying.
 
-The server preview reports incoming private flags. Within each group of up to
-500 rows it checks saved restrictions and private replies on rejected score
-conflicts, even when the conflicting row comes last. Preview saves the
-manifest without committing those restrictions. Treat it as a forecast. Uncommitted aliases from other groups and later uploads can change
-the result. The importer rechecks after taking the store and erasure locks.
-Keep storefront and downstream writers paused through reconciliation. A
-future transaction cannot reverse past exposure. Check mismatched identifiers,
-other rejection reasons and changed text separately.
+### Check for a veto in a later batch
+
+One CSV can propose a public reply before a rejected private copy appears.
+Yotpo can express this conflict with Review Score and Rating even when the
+export has no email-only column. Preview resolves the references across
+groups of up to 500 rows. It saves a manifest without committing the restrictions.
+The writer checks the payload before the first affected public insert. It can
+keep that insert private even when the transaction containing the rejected
+copy later fails. Only the rejected copy's own transaction records its durable
+restriction. A forecast cannot authorize publication.
+
+For a rehearsal, interrupt the write after the first batch. Read the review
+through both its product page and its detail endpoint. Compare the same
+reference and a later blank alias against controls with another product,
+text or known variant. Verify that no email was sent and no permission
+record survived the failed transaction. Resume using the original bytes and
+part offset, check the final ledger and confirm the private replies stayed
+hidden. The regression is in [deferred-score-restriction.test.ts](../test/service/deferred-score-restriction.test.ts).
+
+The importer rechecks saved restrictions after taking the store and erasure
+locks. A new alias in an unseen file or later multipart request falls outside
+the current forecast. A later withdrawal cannot undo past exposure. Keep
+storefront and downstream writers paused until reconciliation. Check mismatched
+identifiers, other rejection reasons and changed text separately.
 
 ### Measure the cost of persistence
 

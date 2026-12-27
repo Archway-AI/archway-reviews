@@ -371,6 +371,10 @@ export function importKeyInput(
 // accepted source references from the replay, never a previous grant.
 interface CsvReplyGuard {
   readonly aliases: Map<number, ReadonlySet<string>>;
+  // A future score conflict can withhold an insert, but only its own
+  // transaction may save a durable restriction for the rejected source.
+  readonly scoreHolds: Set<number>;
+  hasPrivateScoreConflict?: boolean;
   plan?: () => Promise<void>;
 }
 
@@ -867,7 +871,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         // counted or written in this transaction, and order checks stay outside it.
         if (
           guard?.plan &&
-          (hits.hasReplyRestrictions || vetoes.length) &&
+          (hits.hasReplyRestrictions || vetoes.length || guard.hasPrivateScoreConflict) &&
           probed.some(({ row }) => row.replyIsPublic && row.replyBody)
         ) {
           const plan = guard.plan;
@@ -1019,10 +1023,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             candidates.push(replyCandidate(prep, matched, guard));
         }
         const privateBodies = await restrictedReplies(db, tenantId, candidates);
-        const canShow = (id: string, row: NormalizedImportRow) =>
+        const canShow = (id: string, { row, index }: PreparedRow) =>
           Boolean(
             row.replyIsPublic &&
             row.replyBody &&
+            !guard?.scoreHolds.has(index) &&
             !privateBodies.get(id)?.has(sha256Hex(row.replyBody)),
           );
 
@@ -1211,7 +1216,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [
                 tenantId,
                 withReply.map((p) => p.reviewId),
-                withReply.map(({ prep, reviewId }) => canShow(reviewId, prep.row)),
+                withReply.map(({ prep, reviewId }) => canShow(reviewId, prep)),
                 withReply.map((p) => p.prep.row.replyBody),
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
@@ -1524,7 +1529,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               const { row } = prep;
               if (row.replyBody && !hasReplySet.has(matched.id)) {
                 hasReplySet.add(matched.id);
-                const shownOnSite = canShow(matched.id, row);
+                const shownOnSite = canShow(matched.id, prep);
                 repliesToInsert.push({
                   reviewId: matched.id,
                   shownOnSite,
@@ -1693,7 +1698,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       okendo_csv: parseOkendoCsv,
       yotpo_csv: parseYotpoCsv,
     }[format];
-    const guard: CsvReplyGuard = { aliases: new Map() };
+    const guard: CsvReplyGuard = { aliases: new Map(), scoreHolds: new Set() };
     if (possibleEmailOnly.test(csv))
       return importWholeCsv(
         tenantId,
@@ -1703,6 +1708,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         guard,
       );
     const rows = parse(csv);
+    guard.hasPrivateScoreConflict =
+      format === "yotpo_csv" &&
+      rows.some((row) => row.scoreConflict && row.replyBody && !row.replyIsPublic);
     if (rows.length > IMPORT_TX_CHUNK_SIZE)
       guard.plan = async () => {
         await planCsv(tenantId, format, csv, 0, { guard });
@@ -1728,15 +1736,34 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         guard.plan = async () => {
           await planCsv(tenantId, format, csv, offset, { guard });
         };
-        // A later alias can veto the very first public reply. Resolve it before any slice commits.
-        if (possibleEmailOnly.test(csv)) {
-          for await (const { record, rowIndex } of streamCsvRecords(records, { source })) {
+        // A dual-score Yotpo export can include a private rejected reply even
+        // without an email-only column. Check the actual record before planning.
+        const checkEmail = possibleEmailOnly.test(csv);
+        if (checkEmail || format === "yotpo_csv") {
+          for await (const { record, rowIndex, headers } of streamCsvRecords(records, { source })) {
+            if (
+              rowIndex === 0 &&
+              !checkEmail &&
+              !(
+                headers.includes("review_score") &&
+                headers.includes("rating") &&
+                headers.includes("comment_content")
+              )
+            )
+              break;
             if (rowIndex % IMPORT_TX_CHUNK_SIZE === 0) await setImmediate();
-            if (!(record.reply || record.comment_content) || !normalize(record)?.replyEmailOnly)
-              continue;
-            await planCsv(tenantId, format, csv, offset, { guard, withheld });
-            delete guard.plan;
-            break;
+            if (!(record.reply || record.comment_content)) continue;
+            if (!checkEmail && record.rating === record.review_score) continue;
+            const row = normalize(record);
+            if (row?.replyEmailOnly) {
+              await planCsv(tenantId, format, csv, offset, { guard, withheld });
+              delete guard.plan;
+              break;
+            }
+            if (row?.scoreConflict && row.replyBody && !row.replyIsPublic) {
+              guard.hasPrivateScoreConflict = true;
+              if (!checkEmail) break;
+            }
           }
         }
       }
@@ -1781,6 +1808,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const aliases = new Map<string, Set<string>>();
     let hasSavedRestrictions = false;
     const emailOnly = new Set<string>();
+    const scoreRestrictions = new Map<string, Set<string | undefined>>();
+    let sawPublic = false;
     const scoped = new Map<string, Set<string>>();
     const unlinked: {
       ref: string;
@@ -1788,8 +1817,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       productId: string | null;
       digest: string;
       variantId: string | undefined;
+      declared: boolean;
     }[] = [];
-    function restrict(key: string, variantId: string | undefined) {
+    function restrict(key: string, variantId: string | undefined, declared = true) {
+      if (preflight && !declared) {
+        const variants = scoreRestrictions.get(key) ?? new Set<string | undefined>();
+        variants.add(variantId);
+        scoreRestrictions.set(key, variants);
+        return;
+      }
       if (!variantId) {
         emailOnly.add(key);
         return;
@@ -1827,9 +1863,14 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const item = row
             ? prepareImportRow(deps, tenantId, retained, row, normalizedIndex++)
             : null;
-          // A rejected row cannot link an alias. The writer still applies
-          // its veto and counts it against the durable restriction limit.
-          if (aliasesOnly && (!item || typeof item === "string")) continue;
+          // Earlier rejected rows already participate in the locked slice check.
+          // Only a later veto can arrive too late to protect a proposed insert.
+          if (aliasesOnly) {
+            if (!item || typeof item === "string") {
+              if (!sawPublic || item !== "score_conflict" || !row?.replyBody || row.replyIsPublic)
+                continue;
+            } else if (row?.replyBody && row.replyIsPublic) sawPublic = true;
+          }
           const index = rows.length;
           const rating = Number(record.review_score || record.rating);
           const validRating = Number.isInteger(rating) && rating >= 1 && rating <= 5;
@@ -1869,6 +1910,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
         const items: MatchInput[] = ready.map((x) => x.item);
         items.push(...vetoes);
+        if (items.length === 0) {
+          await setImmediate();
+          continue;
+        }
         const erased = await batchTombstoneHits(db, tenantId, {
           importKeys: items.flatMap((x) => x.keyCandidates),
           refs: items.flatMap(({ row }) =>
@@ -1962,19 +2007,21 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const match = refs.get(ref);
           if (!replyBody || erased.refs.has(ref)) continue;
           if (!match) {
-            if (veto.row.replyEmailOnly)
-              unlinked.push({
-                ref,
-                source: veto.row.source,
-                productId: veto.resolvedProductId,
-                digest: sha256Hex(replyBody),
-                variantId,
-              });
+            if (unlinked.length >= MAX_STREAM_REPLY_RESTRICTIONS)
+              throw new ReviewError("invalid_command");
+            unlinked.push({
+              declared: Boolean(veto.row.replyEmailOnly),
+              ref,
+              source: veto.row.source,
+              productId: veto.resolvedProductId,
+              digest: sha256Hex(replyBody),
+              variantId,
+            });
             continue;
           }
           if (!matchesVeto(veto, match)) continue;
           const digest = sha256Hex(replyBody);
-          if (veto.row.replyEmailOnly) restrict(match.id + ":" + digest, variantId);
+          restrict(match.id + ":" + digest, variantId, Boolean(veto.row.replyEmailOnly));
           pending.push({
             id: match.id,
             digest,
@@ -2016,7 +2063,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           sameImportProduct(veto.source, veto.productId, match.productId) &&
           (!veto.variantId || !match.variantId || veto.variantId === match.variantId)
         )
-          restrict(match.id + ":" + veto.digest, veto.variantId);
+          restrict(match.id + ":" + veto.digest, veto.variantId, veto.declared);
       }
       // A specific variant can hold a new unscoped reply, but cannot withdraw one
       // that was already public. Let the same store query decide both paths.
@@ -2043,7 +2090,18 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (blocked.get(candidate.id)?.has(candidate.digest)) emailOnly.add(candidate.key);
         }
       }
+      // A matching sibling must also hold the first copy of that text. Only
+      // new inserts use this forecast. Existing replies require a locked match.
+      const scoreHolds = new Set<string>();
+      if (scoreRestrictions.size) {
+        for (const { key, variantId } of publicReplies) {
+          const variants = scoreRestrictions.get(key);
+          if (variants && (!variantId || variants.has(undefined) || variants.has(variantId)))
+            scoreHolds.add(key);
+        }
+      }
       for (const { key, index, ordinal } of publicReplies) {
+        if (preflight && scoreHolds.has(key)) preflight.guard.scoreHolds.add(ordinal);
         if (!emailOnly.has(key)) continue;
         if (preflight) preflight.withheld?.add(ordinal);
         else rows[index] = { ...rows[index]!, privateReply: true };
@@ -2119,7 +2177,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      const guard: CsvReplyGuard = { aliases: new Map() };
+      const guard: CsvReplyGuard = { aliases: new Map(), scoreHolds: new Set() };
       return runImport(
         tenantId,
         {
