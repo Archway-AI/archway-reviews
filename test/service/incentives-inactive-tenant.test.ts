@@ -5,6 +5,11 @@ import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/se
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createShopifyFlowActionService } from "../../src/service/shopify-flow-actions.ts";
+import {
+  createShopifyFlowActionsHandler,
+  FLOW_HMAC_HEADER,
+  signFlowBody,
+} from "../../src/api/shopify-flow-actions.ts";
 import { createAdminIncentivesHandler } from "../../src/api/incentives.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
@@ -198,6 +203,94 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       expect(t.capture.payloads).toEqual([]);
     },
   );
+
+  it("replays a Flow reward only within its store and refuses runs after uninstall", async () => {
+    const provider = createMemoryCouponProvider();
+    const first = await shop(provider);
+    const second = await shop(provider);
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const secret = randomUUID();
+      const handle = "issue-review-incentive";
+      const actionRunId = randomUUID();
+      const stores = await w.pool.query<{ id: string; domain: string }>(
+        "select id,shop_key as domain from tenant where id = any($1::uuid[])",
+        [[first.id, second.id]],
+      );
+      const actions = createShopifyFlowActionService({
+        pool,
+        clock: w.clock,
+        requests: {
+          async handleOrderFulfilled() {
+            throw new Error("Unexpected review request");
+          },
+        },
+        incentives: createIncentiveService({
+          pool,
+          clock: w.clock,
+          keyring,
+          couponProvider: provider,
+        }),
+        qaAndAi: {
+          async generateProductSummary() {
+            throw new Error("Unexpected summary");
+          },
+        },
+      });
+      const deliver = createShopifyFlowActionsHandler({
+        pool,
+        clock: w.clock,
+        clientSecret: secret,
+        actions,
+        // Keep both resolutions cached so the run must check the current installation again.
+        resolveTenant: async (domain) => stores.rows.find((s) => s.domain === domain)?.id ?? null,
+      });
+      const post = async (store: typeof first, action = actionRunId, review = store.reviewId) => {
+        const body = JSON.stringify({
+          shopify_domain: stores.rows.find((s) => s.id === store.id)!.domain,
+          handle,
+          action_run_id: action,
+          properties: { "Review ID": review },
+        });
+        const response = await deliver(
+          new Request("https://reviews.example.com/v1/shopify/flow/actions/" + handle, {
+            method: "POST",
+            body,
+            headers: { [FLOW_HMAC_HEADER]: signFlowBody(secret, body) },
+          }),
+        );
+        return { status: response.status, body: await response.json() };
+      };
+      const accepted = {
+        status: 200,
+        body: { status: "completed", issued: true, alreadyIssued: false },
+      };
+      expect(await post(first, randomUUID(), second.reviewId)).toMatchObject({
+        status: 422,
+        body: { reason: "review_not_found" },
+      });
+      expect(provider.issued).toEqual([]);
+      expect(await post(first)).toEqual(accepted);
+      expect(await post(first)).toEqual(accepted);
+      expect(await post(first, randomUUID())).toMatchObject({
+        status: 200,
+        body: { alreadyIssued: true },
+      });
+      expect(provider.issued).toHaveLength(1);
+      await w.pool.query("update tenant set uninstalled_at=$2 where id=$1", [
+        first.id,
+        w.clock.now(),
+      ]);
+      expect(await post(first)).toEqual({ status: 404, body: { error: "shop_not_installed" } });
+      expect(await post(first, randomUUID())).toMatchObject({ status: 404 });
+      expect(await post(second)).toEqual(accepted);
+      expect(provider.issued).toHaveLength(2);
+      expect(first.capture.payloads).toEqual([]);
+      expect(second.capture.payloads).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
 
   it("does not treat a saved job missing its trigger as a manual award", async () => {
     const provider = createMemoryCouponProvider();

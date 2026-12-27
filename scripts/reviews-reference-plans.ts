@@ -1044,6 +1044,25 @@ export const localChecks: LocalCheck[] = [
   })),
   ...Object.entries({
     Delivery:
+      "A verified buyer with matching original terms receives one captured award. An absent offer or another shop's review never triggers issuance.",
+    Retry:
+      "Replaying the same run returns its first receipt. A fresh run reports the existing award. The same run identifier is independent in another shop.",
+    Disconnect:
+      "After uninstall, both new and replayed runs are refused even with cached tenant resolution. Another shop can still issue its award.",
+  }).map(([stage, scope]) => ({
+    id: "A04",
+    host: "Shopify Plus" as const,
+    tasks: ["Shopify Flow"],
+    stage,
+    scope: `Local signed incentive action through the handler under reviews_app. ${scope} No real email, installed workflow or provider receipt.`,
+    files: [
+      "test/api/w2c-flow-actions.test.ts",
+      "test/service/incentives-inactive-tenant.test.ts",
+      "test/service/w2c-flow-actions.test.ts",
+    ],
+  })),
+  ...Object.entries({
+    Delivery:
       "A published review produces one Klaviyo event, a Gorgias internal note and a private Zendesk comment. Replaying the event adds no deliveries.",
     Retry:
       "HTTP 429 with a 120-second Retry-After delays each delivery for two minutes. The retry preserves the body and completes once.",

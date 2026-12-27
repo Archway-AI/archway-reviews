@@ -275,7 +275,22 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(loyalty.map((row) => row.stage)).toEqual(["Delivery", "Retry", "Disconnect"]);
     for (const row of loyalty)
       expect(row.regressionFiles).toEqual(["test/service/w2c-loyalty-incentives.test.ts"]);
-    for (const task of ["Shopify Flow", "Attentive", "Postscript", "Omnisend"]) {
+    const flow = rows.filter((row) => row.id === "A04" && row.task === "Shopify Flow");
+    expect(flow.map((row) => row.stage)).toEqual(["Delivery", "Retry", "Disconnect"]);
+    for (const row of flow) {
+      expect(row.regressionFiles).toEqual(
+        shopify
+          ? [
+              "test/api/w2c-flow-actions.test.ts",
+              "test/service/incentives-inactive-tenant.test.ts",
+              "test/service/w2c-flow-actions.test.ts",
+            ]
+          : [],
+      );
+      if (shopify) expect(row.localScope).toContain("No real email");
+      else expect(row.localScope).toBeNull();
+    }
+    for (const task of ["Attentive", "Postscript", "Omnisend"]) {
       const rowsForTask = rows.filter((row) => row.id === "A04" && row.task === task);
       expect(rowsForTask.map((row) => row.regressionFiles)).toEqual([[], [], []]);
     }
