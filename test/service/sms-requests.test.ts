@@ -99,13 +99,13 @@ describe("SMS review requests", () => {
   });
   afterEach(() => w.close());
 
-  function requestService(pool: World["pool"]) {
+  function requestService(pool: World["pool"], mailProvider = new CaptureMailProvider()) {
     return createRequestService({
       pool,
       clock: w.clock,
       keyring,
       core: w.core,
-      mailProvider: new CaptureMailProvider(),
+      mailProvider,
       smsProvider: sms,
       senderHmacSecret: SENDER_SECRET,
       appBaseUrl: "https://reviews.example.com",
@@ -147,6 +147,70 @@ describe("SMS review requests", () => {
   }
 
   const sentTo = (tenantId: string) => sms.sent.filter((m) => m.tenantId === tenantId);
+
+  it.each(["shopify", "commerce"] as const)(
+    "blocks email and SMS for changed %s shipments without suppressing cosmetic edits",
+    async (host) => {
+      const mail = new CaptureMailProvider();
+      requests = requestService(w.pool, mail);
+      const cup = { lineItemId: "a", productId: "cup", title: "Cup", imageUrl: null, quantity: 1 };
+      const pen = { ...cup, lineItemId: "b", productId: "pen" };
+      const cases = [
+        ["added", [cup, pen, { ...cup, lineItemId: "c" }]],
+        ["removed", [cup]],
+        ["quantity", [cup, { ...pen, quantity: 2 }]],
+        ["variant", [cup, { ...pen, variantId: "other" }]],
+        ["product", [cup, { ...pen, productId: "bag" }]],
+        ["duplicate", [cup, cup]],
+        ["unchanged", [{ ...pen, title: "New pen" }, cup]],
+        ["reminder", [cup, pen]],
+      ] as const;
+      async function saveEligibility(id: string) {
+        const checkpoint = await w.pool.query(
+          `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+           select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":2}', $2
+           from workflow_runs where workspace_id=$1 and workflow_name='reviews.send_request'
+           and not exists(select 1 from workflow_steps s where s.run_id=workflow_runs.run_id and s.step_id='evaluate_eligibility')`,
+          [id, w.clock.now()],
+        );
+        expect(checkpoint.rowCount).toBe(1);
+      }
+      let reminderTenant = "";
+      for (const [name, items] of cases) {
+        const { id } = await w.core.createTenant({ host, shopKey: name + ".example.org" });
+        const profile = smsPolicy();
+        await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+        const buyer = { email: name + "@example.org", hasMarketingConsent: true };
+        await order(id, name, { ...buyer, items: [cup, pen] });
+        await requests.handleFulfillmentDelivered(id, name);
+        if (name === "added") await saveEligibility(id);
+        await order(id, name, { ...buyer, items });
+        await order(id, name, { ...buyer, items });
+        if (name === "reminder") reminderTenant = id;
+      }
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("first");
+      await saveEligibility(reminderTenant);
+      await order(reminderTenant, "reminder", {
+        email: "reminder@example.org",
+        hasMarketingConsent: true,
+        items: [cup],
+      });
+      expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
+        "reminder@example.org",
+        "unchanged@example.org",
+      ]);
+      expect(sms.sent).toHaveLength(2);
+      w.clock.advance(3 * DAY);
+      await requests.processDueJobs("reminder");
+      expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
+        "reminder@example.org",
+        "unchanged@example.org",
+        "unchanged@example.org",
+      ]);
+      expect(sms.sent).toHaveLength(3);
+    },
+  );
 
   it("requires the quota and coupon resolver alongside the dispatch resolver", () => {
     const billing = createBillingService({ pool: w.pool, clock: w.clock });

@@ -97,6 +97,7 @@ export async function lockExistingRequestOrderForUpsert(
       readonly recipientEmailEnc: string | null;
       readonly recipientEmailEncKeyId: string | null;
       readonly revokedAt: Date | null;
+      readonly triggeredItems: readonly OrderLineItemMeta[] | null;
     }
   | undefined
 > {
@@ -114,6 +115,7 @@ export async function lockExistingRequestOrderForUpsert(
     recipientEmailEnc: string | null;
     recipientEmailEncKeyId: string | null;
     revokedAt: Date | null;
+    triggeredItems: OrderLineItemMeta[] | null;
   }>(
     `select
        order_id as "orderId",
@@ -123,7 +125,8 @@ export async function lockExistingRequestOrderForUpsert(
        retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
-       revoked_at as "revokedAt"
+       revoked_at as "revokedAt",
+       case when delivered_at is not null or fulfilled_at is not null then items end as "triggeredItems"
      from review_request_order
      where tenant_id = $1 and order_id = $2
      for update`,

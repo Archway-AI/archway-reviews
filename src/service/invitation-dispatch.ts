@@ -45,6 +45,7 @@ export function invitationDispatch(
   pool: pg.Pool,
   order: ReviewRequestOrderRow,
   invitation: {
+    requestId: string;
     policy: RequestPolicyConfig;
     offer: InvitationOffer | null;
     billing: InvitationBilling;
@@ -123,14 +124,16 @@ export function invitationDispatch(
           // Eligibility can be replayed. Recheck after lock waits and the sender claim.
           // A signed link can collect a review for this order outside the invitation
           // cap. For other orders only match the buyer and the rendered products.
-          const reviewed = await db.query(
-            `select 1 from request where tenant_id=$1 and order_id=$2
-                and step='first' and state='submitted'
+          // An order revision can also withdraw this specific step after eligibility.
+          const reviewed = await db.query<{ withheld: boolean }>(
+            `select state='not_requested' as withheld from request where tenant_id=$1 and order_id=$2
+                and ((step='first' and state='submitted') or
+                     (id=$6 and state='not_requested' and exit_reason='suppressed'))
              union all
-             select 1 from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
+             select false from review where tenant_id=$1 and order_id=$2 and state <> 'erased'
                 and verification_method='signed_link' and product_id is not null
              union all
-             select 1 from review where tenant_id=$1 and state <> 'erased'
+             select false from review where tenant_id=$1 and state <> 'erased'
                 and product_id = any($3::text[])
                 and (author_customer_id = $4 or author_email_hmac = any($5::text[]))
              limit 1`,
@@ -140,8 +143,10 @@ export function invitationDispatch(
               invitation.items.map((item) => item.productId),
               customerId,
               recipientEmailHmacs,
+              invitation.requestId,
             ],
           );
+          if (reviewed.rows[0]?.withheld) return { reason: "paused" } as const;
           if (reviewed.rows.length) return { reason: "already_reviewed" } as const;
           // Start delivery while holding the row, but release it before waiting for the network.
           const delivery = provider.sendRaw(payload);

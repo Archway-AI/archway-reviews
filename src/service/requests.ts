@@ -471,6 +471,25 @@ async function readPolicy(
   return { version: null, config: profile?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY };
 }
 
+function sameShipmentItems(
+  previous: readonly OrderLineItemMeta[],
+  incoming: readonly OrderLineItemMeta[],
+) {
+  if (previous.length !== incoming.length) return false;
+  const lines = new Map(previous.map((item) => [item.lineItemId, item]));
+  return incoming.every((item) => {
+    const prior = lines.get(item.lineItemId);
+    return (
+      prior !== undefined &&
+      lines.delete(item.lineItemId) &&
+      item.quantity !== null &&
+      prior.quantity === item.quantity &&
+      prior.productId === item.productId &&
+      prior.variantId === item.variantId
+    );
+  });
+}
+
 async function cancelOrderInTransaction(db: Db, tenantId: string, orderId: string, now: Date) {
   await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
   await removeCheckoutOrders(db, tenantId, [orderId], "cancelled", now);
@@ -950,6 +969,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               policy,
               offer,
               billing,
+              requestId,
               policyVersion,
               items,
               senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,
@@ -1958,6 +1978,22 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                email_key_id = null
              where tenant_id = $1
                and order_id = $2`,
+            [tenantId, input.orderId],
+          );
+        }
+
+        // A schedule is tied to the items that were delivered or fulfilled. Do not
+        // send its invitation or reminder for a later revision of the order.
+        if (
+          !input.cancelled &&
+          existing?.triggeredItems &&
+          input.items.length > 0 &&
+          !sameShipmentItems(existing.triggeredItems, input.items)
+        ) {
+          await clearOrderPhone(db, tenantId, input.orderId);
+          await db.query(
+            `update request set state = 'not_requested', exit_reason = 'suppressed', scheduled_at = null
+             where tenant_id = $1 and order_id = $2 and state in ('waiting_for_trigger','scheduled')`,
             [tenantId, input.orderId],
           );
         }
