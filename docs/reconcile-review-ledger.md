@@ -125,6 +125,23 @@ Keep the switch paused for any previously visible copy. Run the comparison again
   identifiers stay out of the result. Compare the aggregate counts even if
   the examples omit a particular category.
 
+### Private follow-up tags
+
+Use this comparison only when the merchant can supply a private, reviewed annotation. Preserve original exports separately. In a working copy using the vendor's standard headers, add the column `archway_private_tags_json` **before** approving receipts and importing the same bytes. Keep these files inside the store's private retention boundary. Adding the field later invalidates the pins. The curated Spanish templates reject this extra header. Ordinary `tags` fields have no private workflow meaning here.
+
+| Cell after CSV decoding  | Meaning                                                       |
+| ------------------------ | ------------------------------------------------------------- |
+| Absent or blank          | Skip the check for this identity                              |
+| `[]`                     | Expect no tags. A missing follow-up also satisfies this check |
+| `["returns","priority"]` | Expect exactly these tags in either order                     |
+| Malformed or oversized   | Hold a linked review for investigation                        |
+
+For example, encode the last nonempty array as `"[""returns"",""priority""]"` inside a CSV row. The trimmed cell may contain at most 4,096 UTF-8 bytes and twelve distinct entries. Each tag must already satisfy the [team tag rules](../src/domain/review-follow-up.ts). Use lowercase, NFC text beginning with a letter, with a maximum of 32 UTF-16 code units. Later characters may include letters, marks, digits, underscores and hyphens.
+
+Use the final row when present, even when its annotation is blank. An identity omitted from the final file uses its baseline row. A valid declaration counts toward `privateTagChecks` only on an eligible, uniquely mapped review of the same origin. A disagreement increments `privateTagDifferences`. Invalid nonblank declarations on linked reviews increment `unresolvedPrivateTags`. Either discrepancy requires review. Check `sharedTargets` for aliases, including other sources. Erased and missing records cannot establish a match. Use the existing holds for mapping or origin conflicts.
+
+The verifier compares digests in a read-only snapshot under tenant row security. The report omits tags and digests. Staff assignments, notes and history stay untouched. Importing the annotation does not create or update tags. A reviewer must reconcile discrepancies against the private records before cutover.
+
 ### Imported replies
 
 Reply counters cover linked, unerased ledger identities. A review can have
@@ -182,7 +199,10 @@ REVIEWS_LEDGER_BENCH=1 repo-run pnpm test --maxWorkers=1 --silent=false test/ser
 Set `REVIEWS_LEDGER_SCALE=1` alongside the benchmark flag to increase the
 multipart case from 2,101 to 100,001 records per file on a disposable
 database. Add `REVIEWS_LEDGER_REPLIES=1` to include a dated reply on every
-record, alternating private and public permission. Both cases check every
+record, alternating private and public permission. Set `REVIEWS_LEDGER_PRIVATE_TAGS=1`
+on the disposable database to add two explicit private tags to each row and independently
+seed matching follow-ups in reverse order. Run once without that flag for the control.
+Both paths check every
 identity and require the same statement count. Each run measures three
 reconciliations after the actual imports.
 Times cover receipt validation, regenerated comparisons, split reconstruction,

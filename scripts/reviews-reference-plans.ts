@@ -327,6 +327,13 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M07",
+    tasks: ["Preserve tags"],
+    scope:
+      "Read-only reconciliation of declared private follow-up tags in merchant-prepared CSV against synthetic PostgreSQL snapshots. No tag writes, automatic mapping of vendor tags or licensed acceptance.",
+    files: ["test/service/reconcile-review-ledger.test.ts"],
+  },
+  {
+    id: "M07",
     tasks: ["Preserve language"],
     scope:
       "Synthetic CSV primary language on both hosts. Reconciles explicit tags and flags ambiguous or changed values. Does not preserve region, script or inferred-language accuracy.",
