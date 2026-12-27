@@ -7,7 +7,7 @@ import { bulkFollowUp } from "../../src/service/bulk-follow-up.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { readTenantStateWithGeneration, type TenantRow } from "../../src/store/tenants.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { fingerprint, ratingFiles } from "../support/rating-files.ts";
+import { ratingFiles } from "../support/rating-files.ts";
 import { createWorld, lead } from "../support/world.ts";
 
 const vendors = [
@@ -98,16 +98,16 @@ function checkPinnedExport(
   expected: ReadonlyMap<string, number>,
   snapshot: readonly RatingSnapshot[],
 ) {
-  const { file, compare } = ratingFiles(onTestFinished);
+  const { pinnedFile, compare } = ratingFiles(onTestFinished);
   const subjects = ["1", "2", "3", "4", "5", "6", "7"].map((id) => ({ scope: "product", id }));
   const reference = subjects.map((subject) => ({
     ...subject,
     stars: [1, 2, 3, 4, 5].map((star) => expected.get(subject.id + "/" + star)!),
   }));
-  const source = file("source", reference);
-  const first = file("inventory-a", subjects.slice(0, 3));
-  const last = file("inventory-b", subjects.slice(3));
-  const candidate = file("published", snapshot);
+  const source = pinnedFile("source", reference);
+  const first = pinnedFile("inventory-a", subjects.slice(0, 3));
+  const last = pinnedFile("inventory-b", subjects.slice(3));
+  const candidate = pinnedFile("published", snapshot);
   const receipt = {
     schema: "archway.reviews.rating-files.v2",
     vendor: vendor.source.replace("_csv", ""),
@@ -117,22 +117,22 @@ function checkPinnedExport(
     host: tenant.host,
     lifecycleGeneration,
     cutoffUnixMs,
-    inventory: [fingerprint(first), fingerprint(last)],
-    source: [fingerprint(source)],
-    candidate: [fingerprint(candidate)],
+    inventory: [first.sha256, last.sha256],
+    source: [source.sha256],
+    candidate: [candidate.sha256],
   };
-  const manifest = file("receipt", receipt);
-  const pin = fingerprint(manifest);
+  const manifest = pinnedFile("receipt", receipt);
+  const pin = manifest.sha256;
   const args = [
-    source,
-    candidate,
+    source.path,
+    candidate.path,
     "--inventory",
-    first,
+    first.path,
     "--receipt",
-    manifest,
+    manifest.path,
     pin,
     "--inventory-part",
-    last,
+    last.path,
   ];
   const inventory = { subjects: 7, missingFromBoth: [], unexpected: [] };
   expect(compare(args, 0)).toEqual({
@@ -149,10 +149,9 @@ function checkPinnedExport(
     const [one, two, ...rest] = row.stars;
     return { ...row, stars: [one! - 1, two! + 1, ...rest] };
   });
-  file("published", changed);
+  const altered = pinnedFile("published", changed);
   compare(args, 2);
-  file("receipt", { ...receipt, candidate: [fingerprint(candidate)] });
-  const updated = fingerprint(manifest);
+  const { sha256: updated } = pinnedFile("receipt", { ...receipt, candidate: [altered.sha256] });
   expect(compare(args.with(6, updated), 1)).toEqual({
     matched: false,
     subjects: 7,

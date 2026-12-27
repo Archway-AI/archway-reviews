@@ -1,19 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, openSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
-import { fingerprint, ratingFiles } from "../support/rating-files.ts";
+import { ratingFiles, writePinned } from "../support/rating-files.ts";
 
-const { dir, file, compare } = ratingFiles(afterAll);
+const { dir, file, pinnedFile, readOnlyOutput, compare } = ratingFiles(afterAll);
 const row = { scope: "product", id: "42", stars: [1, 0, 1, 0, 0] };
 const group = { ...row, scope: "group" };
 const list = [
   { scope: "product", id: "42" },
   { scope: "group", id: "42" },
 ];
-const a = file("a", [row]);
-const b = file("b", [group]);
-const catalog = file("subjects", list);
+const { path: a, sha256: aHash } = pinnedFile("a", [row]);
+const { path: b, sha256: bHash } = pinnedFile("b", [group]);
+const { path: catalog, sha256: catalogHash } = pinnedFile("subjects", list);
 
 it("keeps the old two-file format and catches an omission from both files with an independent inventory", () => {
   expect(compare([a, a], 0)).toEqual({ matched: true, subjects: 1, differences: [] });
@@ -135,7 +135,7 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
 );
 
 it("never certifies a comparison when stdout cannot accept the report", () => {
-  const fd = openSync(a, "r");
+  const fd = readOnlyOutput();
   try {
     const commands = [[process.execPath, "scripts/reconcile-ratings.ts"]];
     if (process.env.REVIEWS_TEST_NATIVE_RATINGS === "1")
@@ -209,7 +209,7 @@ it.skipIf(process.env.REVIEWS_TEST_NATIVE_RATINGS !== "1")(
 );
 
 function approvedFiles() {
-  const all = file("complete", [row, group]);
+  const { path: all, sha256: allHash } = pinnedFile("complete", [row, group]);
   const receipt = {
     schema: "archway.reviews.rating-files.v1",
     vendor: "judgeme",
@@ -219,24 +219,26 @@ function approvedFiles() {
     store: "approved-store.example",
     host: "shopify",
     cutoffUnixMs: 1798300000000,
-    inventory: fingerprint(catalog),
-    source: [fingerprint(a), fingerprint(b)],
-    candidate: [fingerprint(all)],
+    inventory: catalogHash,
+    source: [aHash, bHash],
+    candidate: [allHash],
   };
-  const manifest = file("approved", receipt);
-  const pin = fingerprint(manifest);
+  const { path: manifest, sha256: pin } = pinnedFile("approved", receipt);
   const args = [a, all, "--inventory", catalog, "--receipt", manifest, pin, "--source-part", b];
-  return { manifest, pin, receipt, args };
+  return { manifest, pin, receipt, args, candidate: all };
 }
 
 it("binds ordered inventory pages independently from both observed partitions", () => {
   const { receipt, args } = approvedFiles();
-  const first = file("catalog-a", [list[1]]);
-  const last = file("catalog-b", [list[0]]);
+  const { path: first, sha256: firstHash } = pinnedFile("catalog-a", [list[1]]);
+  const { path: last, sha256: lastHash } = pinnedFile("catalog-b", [list[0]]);
   const schema = "archway.reviews.rating-files.v2";
-  const inventory = [fingerprint(first), fingerprint(last)];
-  const manifest = file("approved-pages", { ...receipt, schema, inventory });
-  const pin = fingerprint(manifest);
+  const inventory = [firstHash, lastHash];
+  const { path: manifest, sha256: pin } = pinnedFile("approved-pages", {
+    ...receipt,
+    schema,
+    inventory,
+  });
   const inputs = [...args.with(3, first).with(5, manifest).with(6, pin), "--inventory-part", last];
   expect(compare(inputs, 0)).toEqual({
     matched: true,
@@ -260,8 +262,8 @@ it("binds ordered inventory pages independently from both observed partitions", 
     { schema, inventory: [] },
     { schema, inventory: [inventory[0], "bad"] },
   ]) {
-    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
-    compare(inputs.with(6, fingerprint(manifest)), 2);
+    const replacement = writePinned(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(inputs.with(6, replacement.sha256), 2);
   }
 });
 
@@ -292,8 +294,10 @@ it("binds the ordered files and inventory to the independently reviewed rating r
     { vendor: "okendo", host: "commerce" },
     { vendor: "yotpo", host: "shopify" },
   ]) {
-    writeFileSync(manifest, JSON.stringify({ ...receipt, ...scope, candidate: [fingerprint(a)] }));
-    const replacement = fingerprint(manifest);
+    const { sha256: replacement } = writePinned(
+      manifest,
+      JSON.stringify({ ...receipt, ...scope, candidate: [aHash] }),
+    );
     const delta = compare(args.with(1, a).with(6, replacement), 1);
     expect(delta).toMatchObject({
       matched: false,
@@ -304,8 +308,27 @@ it("binds the ordered files and inventory to the independently reviewed rating r
   }
 });
 
+it("requires a new receipt and approval before reporting a changed candidate at the same path", () => {
+  const { args, candidate, receipt, manifest } = approvedFiles();
+  const changed = writePinned(
+    candidate,
+    JSON.stringify([{ ...row, stars: [0, 1, 1, 0, 0] }, group]),
+  );
+  compare(args, 2);
+  const updated = writePinned(
+    manifest,
+    JSON.stringify({ ...receipt, candidate: [changed.sha256] }),
+  );
+  compare(args, 2);
+  expect(compare(args.with(6, updated.sha256), 1)).toMatchObject({
+    matched: false,
+    receiptSha256: updated.sha256,
+    differences: [{ subject: "product/42", reason: "rating_delta", byStar: [-1, 1, 0, 0, 0] }],
+  });
+});
+
 it("rejects moved scope, reserialized counts, swapped parts and unapproved inventory", () => {
-  const { manifest, receipt, args } = approvedFiles();
+  const { manifest, receipt, args, pin } = approvedFiles();
   const alternate = join(dir, "same-values");
   writeFileSync(alternate, JSON.stringify([row], null, 2));
   for (const altered of [
@@ -317,7 +340,7 @@ it("rejects moved scope, reserialized counts, swapped parts and unapproved inven
     args.slice(0, 6),
     args.with(6, "bad"),
     [...args, "--candidate-part", b],
-    [...args, "--receipt", manifest, fingerprint(manifest)],
+    [...args, "--receipt", manifest, pin],
   ])
     compare(altered, 2);
   for (const changed of [
@@ -348,11 +371,11 @@ it("requires a bounded complete rating receipt even with a matching approval dig
     { extra: true },
     { inventory: null },
   ]) {
-    writeFileSync(manifest, JSON.stringify({ ...receipt, ...bad }));
-    compare(args.with(6, fingerprint(manifest)), 2);
+    const replacement = writePinned(manifest, JSON.stringify({ ...receipt, ...bad }));
+    compare(args.with(6, replacement.sha256), 2);
   }
-  writeFileSync(manifest, JSON.stringify(receipt).padEnd(16385, " "));
-  compare(args.with(6, fingerprint(manifest)), 2);
+  const padded = writePinned(manifest, JSON.stringify(receipt).padEnd(16385, " "));
+  compare(args.with(6, padded.sha256), 2);
 });
 
 it("retains every one-sided subject and detects duplicates after a match", () => {
@@ -407,44 +430,50 @@ it("rejects ambiguous receipt fields even if the approved bytes include both val
     '"source":[]',
     '"host":"commerce"',
   ]) {
-    writeFileSync(manifest, "{" + field + "," + JSON.stringify(receipt).slice(1));
-    compare(args.with(6, fingerprint(manifest)), 2);
+    const duplicate = writePinned(manifest, "{" + field + "," + JSON.stringify(receipt).slice(1));
+    compare(args.with(6, duplicate.sha256), 2);
   }
-  writeFileSync(manifest, JSON.stringify(Object.values(receipt)));
-  compare(args.with(6, fingerprint(manifest)), 2);
+  const array = writePinned(manifest, JSON.stringify(Object.values(receipt)));
+  compare(args.with(6, array.sha256), 2);
   const valid = { ...receipt, account: "merchant:42", store: "store:demo" };
-  writeFileSync(manifest, JSON.stringify(valid, null, 2));
-  compare(args.with(6, fingerprint(manifest)), 0);
+  const formatted = writePinned(manifest, JSON.stringify(valid, null, 2));
+  compare(args.with(6, formatted.sha256), 0);
 });
 
 it("rejects ambiguous fields inside the approved pages even when the final value matches", () => {
   const { manifest, receipt, args } = approvedFiles();
-  const source = file("repeat-source", [group]);
-  const candidate = file("repeat-candidate", [row, group]);
-  const inventory = file("repeat-inventory", list);
-  const inputs = args.with(8, source).with(1, candidate).with(3, inventory);
-  function check(status: number) {
-    writeFileSync(
+  const pages = {
+    source: pinnedFile("repeat-source", [group]),
+    candidate: pinnedFile("repeat-candidate", [row, group]),
+    inventory: pinnedFile("repeat-inventory", list),
+  };
+  const inputs = args
+    .with(8, pages.source.path)
+    .with(1, pages.candidate.path)
+    .with(3, pages.inventory.path);
+  function check(status: number, { source, candidate, inventory } = pages) {
+    const { sha256 } = writePinned(
       manifest,
       JSON.stringify({
         ...receipt,
-        source: [fingerprint(a), fingerprint(source)],
-        candidate: [fingerprint(candidate)],
-        inventory: fingerprint(inventory),
+        source: [aHash, source.sha256],
+        candidate: [candidate.sha256],
+        inventory: inventory.sha256,
       }),
     );
-    compare(inputs.with(6, fingerprint(manifest)), status);
+    compare(inputs.with(6, sha256), status);
   }
   check(0);
-  for (const [path, rows, shadow] of [
-    [source, [group], '"stars":[0,0,0,0,9]'],
-    [candidate, [row, group], String.raw`"\u0069d":"other"`],
-    [inventory, list, '"scope":"store"'],
-    [inventory, list, '"id":"42"'],
+  for (const [key, rows, shadow] of [
+    ["source", [group], '"stars":[0,0,0,0,9]'],
+    ["candidate", [row, group], String.raw`"\u0069d":"other"`],
+    ["inventory", list, '"scope":"store"'],
+    ["inventory", list, '"id":"42"'],
   ] as const) {
     const original = JSON.stringify(rows);
-    writeFileSync(path, original.replace("{", "{" + shadow + ","));
-    check(2);
+    const { path } = pages[key];
+    const altered = writePinned(path, original.replace("{", "{" + shadow + ","));
+    check(2, { ...pages, [key]: altered });
     writeFileSync(path, original);
   }
   check(0);
@@ -474,7 +503,7 @@ it("requires integer buckets before rounding, including in approved receipts", (
     ["1798300000000.00001", 2],
     ["17983000000000e-1", 0],
   ] as const) {
-    writeFileSync(manifest, raw.replace(String(receipt.cutoffUnixMs), stamp));
-    compare(args.with(6, fingerprint(manifest)), status);
+    const replacement = writePinned(manifest, raw.replace(String(receipt.cutoffUnixMs), stamp));
+    compare(args.with(6, replacement.sha256), status);
   }
 });

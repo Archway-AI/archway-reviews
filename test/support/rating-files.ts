@@ -1,21 +1,33 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
 
-export const fingerprint = (path: string) =>
-  createHash("sha256").update(readFileSync(path)).digest("hex");
+export function writePinned(path: string, text: string) {
+  const bytes = Buffer.from(text);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  writeFileSync(path, bytes);
+  return { path, sha256 };
+}
 
 export function ratingFiles(cleanup: (fn: () => void) => void) {
   const dir = mkdtempSync(join(tmpdir(), "reviews-snapshots-"));
   cleanup(() => rmSync(dir, { recursive: true, force: true }));
 
+  function pinnedFile(name: string, rows: unknown) {
+    return writePinned(join(dir, name), JSON.stringify(rows));
+  }
+
   function file(name: string, rows: unknown) {
-    const path = join(dir, name);
-    writeFileSync(path, JSON.stringify(rows));
-    return path;
+    return pinnedFile(name, rows).path;
+  }
+
+  function readOnlyOutput() {
+    const path = join(dir, "read-only-output");
+    writeFileSync(path, "");
+    return openSync(path, "r");
   }
 
   function compare(args: string[], code: number) {
@@ -44,5 +56,5 @@ export function ratingFiles(cleanup: (fn: () => void) => void) {
     }
   }
 
-  return { dir, file, compare };
+  return { dir, file, pinnedFile, readOnlyOutput, compare };
 }
