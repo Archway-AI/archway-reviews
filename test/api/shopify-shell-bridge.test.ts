@@ -634,6 +634,44 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       );
       expect(credited.rows).toEqual([{ order_id: "88004" }]);
 
+      const firstOrder = {
+        id: 88005,
+        order_number: 1005,
+        email: "late@example.com",
+        line_items: [{ id: 33, product_id: 551 }],
+      };
+      for (const [topic, body] of [
+        ["orders/cancelled", { ...firstOrder, cancelled_at: "2026-12-23T18:00:00Z" }],
+        ["orders/paid", firstOrder],
+        ["fulfillments/update", { order_id: 88005, shipment_status: "delivered" }],
+      ] as const) {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain: "orders-alpha.myshopify.com",
+              shopId: "5001",
+              topic,
+              body: JSON.stringify(body),
+            },
+            { nowMs },
+          ),
+        );
+        expect(await response.json()).toEqual({
+          status: "accepted",
+          tenantId: tenantA,
+          orderId: "88005",
+        });
+      }
+      const firstCancellation = await w.pool.query(
+        `
+        select o.cancelled_at is not null as cancelled,r.state from review_request_order o
+        left join request r using (tenant_id,order_id)
+        where o.tenant_id=$1 and o.order_id='88005'`,
+        [tenantA],
+      );
+      expect(firstCancellation.rows).toEqual([{ cancelled: true, state: null }]);
+
       // 3. Uninstalled tenant skips order events cleanly instead of throwing.
       await app(
         signedBridgeRequest(

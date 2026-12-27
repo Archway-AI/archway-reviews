@@ -380,7 +380,9 @@ export function createShopifyShellBridgeHandler(
             return respond(200, { status: "ignored", tenantId });
           }
           const orderId = String(orderBody.id);
-          await deps.requests.handleOrderCancelled(tenantId, orderId);
+          await deps.requests.handleOrderCancelled(tenantId, orderId, {
+            verifiedFullOrder: isOrderPayload(orderBody),
+          });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return respond(200, { status: "accepted", tenantId, orderId });
         }

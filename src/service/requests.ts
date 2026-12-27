@@ -266,7 +266,11 @@ export interface RequestService {
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
   handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
-  handleOrderCancelled(tenantId: string, orderId: string): Promise<void>;
+  handleOrderCancelled(
+    tenantId: string,
+    orderId: string,
+    options?: { readonly verifiedFullOrder: boolean },
+  ): Promise<void>;
   handleCustomerConsentUpdate(
     tenantId: string,
     customerId: string,
@@ -2106,11 +2110,20 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     handleOrderFulfilled: (tenantId, orderId) =>
       scheduleOrderRequest(tenantId, orderId, "fulfilled"),
 
-    async handleOrderCancelled(tenantId, orderId) {
+    async handleOrderCancelled(tenantId, orderId, options) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
+        const state = await lockTenantState(db, tenantId);
         await lockTenantRedactionGateShared(db, tenantId);
+        // A verified cancellation can arrive first. Keep only the order key and timestamp.
+        // The unique key serializes a concurrent create, whose upsert preserves cancelled_at.
+        if (state === "active" && options?.verifiedFullOrder) {
+          await db.query(
+            `insert into review_request_order (tenant_id, order_id, cancelled_at, created_at, updated_at)
+             values ($1, $2, $3, $3, $3) on conflict (tenant_id, order_id) do nothing`,
+            [tenantId, orderId, now],
+          );
+        }
         await cancelOrderInTransaction(db, tenantId, orderId, now);
       });
     },

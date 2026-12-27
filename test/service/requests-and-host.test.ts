@@ -592,7 +592,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     async (host) => {
       const shop = host + "-order-replay.myshopify.com";
       const { id: tenantId } = await w.core.createTenant({ host, shopKey: shop });
-      await enableRequests(tenantId);
+      await enableRequests(tenantId, "subscribed_only", true);
       const capture = new CaptureMailProvider();
       const requests = hardeningRequests(capture);
       const secret = host === "shopify" ? SHOPIFY_SECRET : "cm_per_shop_secret_32bytes_test!";
@@ -626,10 +626,20 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       const trigger = (id: number) =>
         deliver("fulfillments/update", { order_id: id, shipment_status: "delivered" });
 
+      const phoneStored = async () =>
+        (
+          await w.pool.query(
+            "select recipient_phone_enc is not null as present from review_request_order where tenant_id=$1 and order_id='101'",
+            [tenantId],
+          )
+        ).rows[0]?.present;
       await snapshot(101);
+      expect(await phoneStored()).toBe(true);
       await trigger(101);
+      expect(await phoneStored()).toBe(true);
       expect((await requests.healthCard(tenantId)).byState.scheduled).toBe(1);
       await snapshot(101, { cancelled_at: w.clock.now().toISOString() });
+      expect(await phoneStored()).toBe(false);
       await snapshot(102, { financial_status: "voided" });
       await snapshot(103, { cancel_reason: "customer" });
       await snapshot(106);
@@ -643,13 +653,42 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         await trigger(id);
         await trigger(id);
       }
+      expect(await phoneStored()).toBe(false);
+      const other = await w.core.createTenant({ host, shopKey: host + "-other.myshopify.com" });
+      await enableRequests(other.id);
+      await seedDelivered(requests, other.id, "107", "other@example.com");
+      const cancelledFirst = {
+        id: 107,
+        line_items: [{ id: 5, product_id: 6 }],
+        cancel_reason: "customer",
+        email: "excluded@example.com",
+      };
+      await deliver("orders/cancelled", cancelledFirst);
+      await deliver("orders/cancelled", cancelledFirst);
+      // Direct Shopify must still require a recorded order, even for a full cancellation.
+      const marker = await w.pool.query(
+        `select cancelled_at is not null as cancelled,recipient_email_enc is null as private
+        from review_request_order where tenant_id=$1 and order_id='107'`,
+        [tenantId],
+      );
+      expect(marker.rows).toEqual(host === "commerce" ? [{ cancelled: true, private: true }] : []);
+      if (host === "commerce") {
+        await snapshot(107);
+        await trigger(107);
+      }
       const health = await requests.healthCard(tenantId);
       const { rows } = await w.pool.query(
         `select order_id from review_request_order where tenant_id=$1 and cancelled_at is not null
            and recipient_phone_enc is null order by order_id`,
         [tenantId],
       );
-      expect(rows.map((row) => row.order_id)).toEqual(["101", "102", "103", "106"]);
+      expect(rows.map((row) => row.order_id)).toEqual([
+        "101",
+        "102",
+        "103",
+        "106",
+        ...(host === "commerce" ? ["107"] : []),
+      ]);
       if (process.env.REVIEWS_JOURNEY_BENCH === "1") {
         await snapshot(105);
         await requests.handleOrderCancelled(tenantId, "105");
@@ -686,7 +725,10 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       }
       w.clock.advance(15 * DAY);
       await requests.processDueJobs("replay");
-      expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["buyer-104@example.com"]);
+      expect(capture.sent.map((mail) => mail.toEmail).toSorted()).toEqual([
+        "buyer-104@example.com",
+        "other@example.com",
+      ]);
       expect(health.byState.scheduled).toBe(1);
       expect(health.byExitReason.order_cancelled).toBe(1);
     },

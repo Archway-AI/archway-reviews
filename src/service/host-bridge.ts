@@ -476,7 +476,9 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         if (isCancelledOrderPayload(body)) {
-          await deps.requests.handleOrderCancelled(tenantId, orderId);
+          await deps.requests.handleOrderCancelled(tenantId, orderId, {
+            verifiedFullOrder: hostKind === "commerce" && isOrderPayload(body),
+          });
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return;
         }
@@ -489,7 +491,9 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || !isCancelledOrderPayload(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleOrderCancelled(tenantId, orderId);
+        await deps.requests.handleOrderCancelled(tenantId, orderId, {
+          verifiedFullOrder: hostKind === "commerce" && isOrderPayload(body),
+        });
         await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
 
