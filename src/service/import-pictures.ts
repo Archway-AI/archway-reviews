@@ -94,18 +94,13 @@ interface PictureRow {
   readonly urls: readonly string[];
 }
 
-// A prior association by external ID does not authorize moving photos onto another
-// product or exposing a more restrictive export on an already published review.
-function canAttach(row: PictureRow, target: PictureTarget) {
+// A prior association by external ID does not authorize moving photos onto another product.
+function matchesTarget(row: PictureRow, target: PictureTarget) {
   const productId =
     row.source === "okendo_csv" && target.productId
       ? okendoProductId(target.productId)
       : target.productId;
-  return (
-    row.productId === productId &&
-    (!row.variantId || row.variantId === target.variantId) &&
-    (row.publicAtSource || target.state !== "published")
-  );
+  return row.productId === productId && (!row.variantId || row.variantId === target.variantId);
 }
 
 const refKey = ({ source, sourceId }: SourceRef) => `${source}\0${sourceId}`;
@@ -124,11 +119,15 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       source,
     })) {
       index++;
-      if (index < input.from) continue;
       const row = normalize(record);
       if (!row || importRowConflict(row)) continue;
-      const urls = [...new Set(row.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
-      if (urls.length === 0) continue;
+      // The cursor limits transfers, never visibility evidence. Even a held row
+      // with an expired or missing URL can contradict a public sibling.
+      const urls =
+        index < input.from
+          ? []
+          : [...new Set(row.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
+      if (urls.length === 0 && row.sourceStatus === "published") continue;
       const content = parseImportedContent(row);
       const name = parseAuthorDisplayName(row.authorName);
       if (!content.ok || !name.ok) continue;
@@ -208,11 +207,11 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   /** Attaches what was fetched, and drops what the review has already or cannot hold. */
   async function attach(
     tenantId: string,
-    reviewId: string,
-    origin: PictureRow,
+    target: FoundReview,
     pictures: readonly ImportedMedia[],
     generations: ReadonlyMap<string, string>,
   ) {
+    const reviewId = target.id;
     const kept = new Set<string>();
     let noRoom = 0;
     try {
@@ -229,7 +228,14 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           [tenantId, reviewId],
         );
         const review = rows[0];
-        if (!review || !canAttach(origin, review)) return;
+        // A text decision during the fetch cannot authorize releasing the photos.
+        if (
+          !review ||
+          review.productId !== target.productId ||
+          review.variantId !== target.variantId ||
+          (review.state === "published" && target.state !== "published")
+        )
+          return;
         const have = await db.query<{ sha256: string | null }>(
           `select b.sha256 from review_media m
            left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
@@ -265,9 +271,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             ...picture,
             tenantId,
             reviewId,
-            // Publishing the review text cannot release a photo held by the source.
-            // A person can approve that image separately once reuse is authorized.
-            requiresMediaApproval: !origin.publicAtSource,
+            // Every photo on a non-public target needs its own approval. Neither a
+            // later duplicate nor a refreshed URL can relax this on a text decision.
+            requiresMediaApproval: !published,
             status: published ? "published" : "pending",
             now,
           });
@@ -300,18 +306,26 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       const startedAt = performance.now();
       await withTenantTransaction(pool, tenantId, (db) => assertTenantActive(db, tenantId));
       const rows = await readRows(tenantId, input);
-      if (rows.length === 0) return { next: null, added: 0, refused: 0, failed: 0 };
+      if (!rows.some(({ urls }) => urls.length))
+        return { next: null, added: 0, refused: 0, failed: 0 };
       const reviews = await findReviews(tenantId, rows);
-      const work = rows.flatMap((origin) => {
+      // Resolve all visibility signals before scheduling any fetch. Different
+      // vendor references and fallback keys can identify the same review.
+      const heldReviews = new Set<string>();
+      const matches = rows.flatMap((origin) => {
         const { index, ref, keys, urls } = origin;
         const known = [...(ref ? [refKey(ref)] : []), ...keys].find((key) => reviews.has(key));
         const review = known === undefined ? undefined : reviews.get(known);
+        if (!review || !matchesTarget(origin, review)) return [];
+        if (!origin.publicAtSource) heldReviews.add(review.id);
+        if (!urls.length) return [];
         const wanted = urls.slice(0, MAX_IMAGES_PER_REVIEW);
         const tooMany = urls.length - wanted.length;
-        return review && canAttach(origin, review)
-          ? [{ ...review, origin, index, wanted, tooMany }]
-          : [];
+        return [{ review, index, wanted, tooMany }];
       });
+      const work = matches.filter(
+        ({ review }) => review.state !== "published" || !heldReviews.has(review.id),
+      );
 
       const report = { added: 0, refused: 0, failed: 0 };
       let at = 0;
@@ -321,7 +335,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const slice: typeof work = [];
         for (let held = 0; at < work.length; at++) {
           const row = work[at]!;
-          const missing = row.pictures < row.wanted.length ? row.wanted.length : 0;
+          const missing = row.review.pictures < row.wanted.length ? row.wanted.length : 0;
           if (slice.length > 0 && held + missing > PICTURES_AT_ONCE) break;
           if (missing === 0) continue;
           report.failed += row.tooMany;
@@ -330,9 +344,8 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         }
         const generations = new Map<string, string>();
         const fetched = await Promise.all(
-          slice.map(async ({ id, origin, wanted }) => ({
-            id,
-            origin,
+          slice.map(async ({ review, wanted }) => ({
+            review,
             results: await Promise.allSettled(
               wanted.map((rawUrl) =>
                 media.importFromUrl({
@@ -353,7 +366,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           })),
         );
         let problem: { readonly error: unknown } | undefined;
-        for (const { id, origin, results } of fetched) {
+        for (const { review, results } of fetched) {
           const pictures: ImportedMedia[] = [];
           for (const result of results) {
             if (result.status === "fulfilled") pictures.push(result.value);
@@ -374,7 +387,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            const { added, noRoom } = await attach(tenantId, id, origin, pictures, generations);
+            const { added, noRoom } = await attach(tenantId, review, pictures, generations);
             report.added += added;
             report.failed += noRoom;
           } catch (error) {

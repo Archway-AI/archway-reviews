@@ -293,6 +293,54 @@ describe("pictures of imported reviews", () => {
     expect(await s.copy(input("42", "a", "ok"))).toMatchObject({ added: 1 });
   });
 
+  it("withholds mixed visibility on a public target regardless of row order and resume offset", async () => {
+    const s = await setup("picture-mixed");
+    const visible = row("same", [picture(7)]);
+    const held = row("same", [picture(7)], "spam");
+    await s.import(file(visible));
+    for (const [csv, from] of [
+      [file(visible, held), 0],
+      [file(held, visible), 0],
+      [file(held, visible), 1],
+      [file(row("same", [], ""), visible), 1],
+    ] as const) {
+      expect(await s.copy(csv, from)).toEqual({ next: null, added: 0, refused: 0, failed: 0 });
+      expect(s.fetched).toEqual([]);
+      expect(await s.media()).toEqual([]);
+    }
+  });
+
+  it("limits a visibility hold to the matching review, product and variant", async () => {
+    const s = await setup("picture-mixed-identity");
+    const header = "id,product_id,variant_id,rating,body,curated,picture_urls";
+    const visible = `x,42,a,4,Great,ok,${picture(7)}`;
+    await s.import([header, visible].join("\n"));
+    const csv = [
+      header,
+      `x,43,a,4,Great,spam,${picture(7)}`,
+      `x,42,b,4,Great,spam,${picture(7)}`,
+      `y,42,a,4,Great,spam,${picture(7)}`,
+      visible,
+    ].join("\n");
+    expect(await s.copy(csv)).toMatchObject({ added: 1 });
+    expect(s.fetched).toEqual([7]);
+  });
+
+  it("discards an in-flight copy when a person publishes the waiting review", async () => {
+    let reviewId = "";
+    const s = await setup("picture-state-change", async (n) => {
+      await w.decide(s.tenantId, reviewId, { action: "publish" }, moderator, "publish-text");
+      return new Response(jpeg(n));
+    });
+    await s.import(file(row("waiting", [], "spam")));
+    const [review] = await s.read<{ id: string }>("select id from review where tenant_id = $1");
+    reviewId = review!.id;
+    expect(await s.copy(file(row("waiting", [picture(6)])))).toMatchObject({ added: 0, failed: 0 });
+    expect(await s.media()).toEqual([]);
+    expect(s.stored).toHaveLength(1);
+    expect(s.deleted).toEqual(s.stored);
+  });
+
   it("gives an erased review no picture, also when it is erased meanwhile", async () => {
     let reviewId = "";
     const s = await setup("pictures-erased.example.com", async (n) => {
@@ -467,6 +515,8 @@ describe("CSV picture recovery through the admin API", () => {
           payload,
           refreshed,
           [header, line(44, "hidden", [18]), line(44, "", [19])].join("\n"),
+          [header, line(44, "published", [18]), line(44, "hidden", [19])].join("\n"),
+          [header, line(44, "hidden", [19]), line(44, "published", [18])].join("\n"),
         ]) {
           expect(await transfer(input)).toEqual({
             next: null,
@@ -475,7 +525,35 @@ describe("CSV picture recovery through the admin API", () => {
             failed: 0,
           });
         }
+        const resume = [header, line(44, "hidden", [19]), line(44, "published", [18])].join("\n");
+        expect(await transfer(resume, 1)).toMatchObject({ added: 0, next: null });
         expect(fetched).toEqual([]);
+        const pending = [
+          header,
+          line(45, "hidden", []),
+          line(46, "hidden", []),
+          line(47, "hidden", [31]),
+        ].join("\n");
+        expect(await client.runImport({ format, payload: pending })).toMatchObject({
+          counts: { created: 3, queuedForModeration: 3 },
+        });
+        expect(await transfer(pending)).toMatchObject({ added: 0, refused: 1 });
+        const renewed = [header, line(47, "published", [22])].join("\n");
+        expect(await client.runImport({ format, payload: renewed })).toMatchObject({
+          counts: { merged: 1 },
+        });
+        expect(await transfer(renewed)).toMatchObject({ added: 1 });
+        const mixed = [
+          header,
+          line(45, "published", [20]),
+          line(45, "hidden", [20]),
+          line(46, "hidden", [21]),
+          line(46, "published", [21]),
+        ].join("\n");
+        expect(await transfer(mixed)).toMatchObject({ added: 2 });
+        expect(await transfer(mixed)).toMatchObject({ added: 0 });
+        expect(fetched.toSorted()).toEqual([20, 20, 21, 21, 22, 31]);
+        fetched.length = 0;
         const photos = await withTenantTransaction(
           pool,
           tenant.id,
@@ -487,11 +565,7 @@ describe("CSV picture recovery through the admin API", () => {
               )
             ).rows,
         );
-        expect(photos.map((p) => p.width)).toEqual([11, 12, 13, 14, 15, 16, 17]);
-        const held = photos[6]!;
-        expect(held.status).toBe("pending");
-        expect(await reads.review(tenant.id, held.review)).toBeNull();
-        expect((await download(held.id)).status).toBe(404);
+        expect(photos.map((p) => p.width)).toEqual([11, 12, 13, 14, 15, 16, 17, 20, 21, 22]);
         expect((await download(photos[0]!.id, other.publicKey)).status).toBe(404);
         const recovered = await download(photos[4]!.id);
         expect(recovered.status).toBe(200);
@@ -501,32 +575,41 @@ describe("CSV picture recovery through the admin API", () => {
             .map((m) => m.width)
             .toSorted(),
         ).toEqual([14, 15, 16]);
-        const item = "moderation/items/" + held.review;
-        expect(
-          (
-            await post(item + "/decide", {
-              commandId: "publish-review",
-              decision: { action: "publish", revision: 1 },
-            })
-          ).status,
-        ).toBe(200);
-        expect((await download(held.id)).status).toBe(404);
-        expect((await reads.review(tenant.id, held.review, (id) => id))?.media).toEqual([]);
-        const restore = item + "/media/" + held.id + "/decide";
-        expect(
-          (await post(restore, { action: "restore" }, { tenantId: other.id, actor: lead })).status,
-        ).toBe(404);
-        expect(
-          (await post(restore, { action: "restore" }, { tenantId: tenant.id, actor: agent }))
-            .status,
-        ).toBe(403);
-        expect((await download(held.id)).status).toBe(404);
-        // Approval is a separate human decision on this synthetic fixture.
-        expect((await post(restore, { action: "restore" })).status).toBe(200);
-        expect(
-          (await reads.review(tenant.id, held.review, (id) => id))?.media.map((m) => m.id),
-        ).toEqual([held.id]);
-        expect((await download(held.id)).status).toBe(200);
+        for (const held of photos.slice(6)) {
+          expect(held.status).toBe("pending");
+          expect(await reads.review(tenant.id, held.review)).toBeNull();
+          expect((await download(held.id)).status).toBe(404);
+          const item = "moderation/items/" + held.review;
+          expect(
+            (
+              await post(item + "/decide", {
+                commandId: "publish-review-" + held.review,
+                decision: { action: "publish", revision: 1 },
+              })
+            ).status,
+          ).toBe(200);
+          expect((await download(held.id)).status).toBe(404);
+          expect((await reads.review(tenant.id, held.review, (id) => id))?.media).toEqual([]);
+          const restore = item + "/media/" + held.id + "/decide";
+          expect(
+            (await post(restore, { action: "restore" }, { tenantId: other.id, actor: lead }))
+              .status,
+          ).toBe(404);
+          expect(
+            (await post(restore, { action: "restore" }, { tenantId: tenant.id, actor: agent }))
+              .status,
+          ).toBe(403);
+          expect((await download(held.id)).status).toBe(404);
+          // Approval is a separate human decision on this synthetic fixture.
+          expect(
+            (await post(restore, { action: "restore" }, { tenantId: tenant.id, actor: moderator }))
+              .status,
+          ).toBe(200);
+          expect(
+            (await reads.review(tenant.id, held.review, (id) => id))?.media.map((m) => m.id),
+          ).toEqual([held.id]);
+          expect((await download(held.id)).status).toBe(200);
+        }
         expect(fetched).toEqual([]);
       },
     );
