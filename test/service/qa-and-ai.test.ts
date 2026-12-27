@@ -581,11 +581,29 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1").each([false, true])(
-    "measures draft round trips with a local provider and budget enabled %s",
-    async (budget) => {
-      const { id } = await w.tenant();
-      const reviewId = await review(id, 2);
+  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1").each([
+    { host: "shopify", budget: false, language: null },
+    { host: "shopify", budget: true, language: null },
+    { host: "shopify", budget: true, language: "es" },
+    { host: "commerce", budget: true, language: "es" },
+  ] as const)(
+    "measures draft round trips on $host in $language with a local provider and budget enabled $budget",
+    async ({ budget, host, language }) => {
+      const { id } = await w.core.createTenant({
+        host,
+        shopKey: "draft-bench-" + host + "-" + language + "-" + budget + ".example.org",
+      });
+      const { reviewId } = await w.core.submitReview(
+        id,
+        reviewInput({
+          ...(language ? { language } : {}),
+          content: {
+            rating: 2,
+            body: language ? "No me quedó bien el tamaño." : "Review at 2 stars",
+          },
+        }),
+      );
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
       const limiter = vi.fn(async () => ({ allowed: true, retryAfterSec: 0 }));
       const service = budget
         ? createQaAndAiService({
@@ -597,8 +615,13 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
         : qa;
       const { revision, decision } = await w.core.decidedReview(id, reviewId);
       const expectedSource = { revision: revision.n, decisionId: decision.id };
+      let matched = 0;
+      const provider: DraftProvider = async (source) => {
+        if (language && source.sourceLangHint === language) matched++;
+        return language ? "Gracias por compartir su experiencia." : "Thank you.";
+      };
       const generate = () =>
-        service.draftReplyForReview(id, reviewId, async () => "Thank you.", lead, expectedSource);
+        service.draftReplyForReview(id, reviewId, provider, lead, expectedSource);
       await generate();
       const samples = [];
       const cpu = process.cpuUsage();
@@ -610,9 +633,12 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       }
       const { user, system } = process.cpuUsage(cpu);
       expect(limiter).toHaveBeenCalledTimes(budget ? 102 : 0);
+      expect(matched).toBe(language ? 102 : 0);
       console.info(
         JSON.stringify({
-          phase: "draft-local",
+          phase: language ? "draft-es" : "draft-local",
+          host,
+          matched,
           budget,
           samples,
           cpuMs: (user + system) / 1000,

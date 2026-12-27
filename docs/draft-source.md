@@ -2,7 +2,7 @@
 
 A human must review and send every reply. Generating a draft never saves or sends one. An operator can start a fresh draft after reloading the current review.
 
-The [service](../src/service/qa-and-ai.ts) checks that the tenant is active and that a decided review is eligible. The provider receives the review ID, revision, rating, and redacted title and body. The moderation decision and reason stay inside Reviews. The provider runs once, outside the database transaction.
+The [service](../src/service/qa-and-ai.ts) checks that the tenant is active and that a decided review is eligible. The provider receives the review ID, revision, rating, an optional primary language hint, and redacted title and body. The moderation decision and reason stay inside Reviews. The provider runs once, outside the database transaction.
 
 If a budget limiter is configured, Reviews checks the source again after admission and before calling the provider. Before returning the draft, Reviews reads the [effective decision](../src/store/qa-and-ai.ts) again under the same tenant. A new revision or a different decision on the same revision invalidates the draft. An erased review, an inactive or reinstalled store, or a personal information restriction also prevents a result. A pending edit does not replace the decided source. A budget reservation still counts if the source changes while admission is pending. No model call runs for a source already erased at the admission recheck.
 
@@ -20,15 +20,26 @@ Studio clears approval and hides the comparison when generation or posting repor
 
 Existing clients that omit the source still use the legacy manual contract. For generation, send an empty request body, an empty JSON object or an object containing only `expectedSource`. Malformed JSON and unrelated fields are rejected. The two fields establish which decision the operator saw. They do not certify a model's claims or prove that an operator inspected a fulfillment record. Upgrade the server before enabling Studio clients that rely on these checks.
 
+## Reply language and review checks
+
+The configured adapters ask for the language of the review text. When the text is ambiguous, they use the stored language hint and fall back to English if the hint is absent. For example, a shopper who submitted `es-MX` supplies the hint `es`. A translation can correct a stored language without changing the review revision. If that happens during admission or generation, reload and request another draft. Check language and tone before sending. Simulated adapter tests verify the request and response handling. They cannot establish model quality.
+
+Studio can select the first matching term for each of three topics in an English or Spanish draft. Use **Find refund**, **Find replacement** or **Find delivery** to inspect that part of the reply. Each button appears only when its vocabulary matches. The buttons cannot determine whether an action happened. Check the rest of the draft as well, including dates and amounts.
+
+The shared reply checks also flag some Spanish threats, accusations and offers tied to changing a review. They use the same approval rules as English checks. For a new CSV row, a flagged reply can reject the **whole row** as `invalid_content`. Preserve the source and investigate these rows before cutover. Reconcile ratings and source references even if the importer reports successful repeats. Two distinct source IDs may point at one review when the author, day, product and body coincide.
+
 ## Reproduce with PostgreSQL 18
 
 Run the [service tests](../test/service/qa-and-ai.test.ts) with the repository's disposable database harness and a local provider.
 
 ```sh
-REVIEWS_DRAFT_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/service/qa-and-ai.test.ts
+REVIEWS_DRAFT_BENCH=1 REVIEWS_REPLY_BENCH=1 pnpm test --maxWorkers=1 --silent=false \
+  test/service/qa-and-ai.test.ts test/service/token-custody-and-ai-providers.test.ts \
+  test/service/reply-lint-es.test.ts test/domain/reply-lint-es.test.ts \
+  test/service/reconcile-review-ledger.test.ts
 ```
 
-The Shopify and Commerce fixtures change the review or tenant during generation and check that the provider runs once and no reply is stored. Each timing case, with and without local budget admission, warms once, measures 101 sequential calls and reports elapsed samples, process CPU time and peak RSS. Sort the milliseconds and use observations 51, 96 and 100 for nearest-rank p50, p95 and p99. The measurement excludes model inference, external network time and Studio rendering.
+The Shopify and Commerce fixtures change the review or tenant during generation and check that the provider runs once and no reply is stored. Each draft timing case, including the Spanish prompt with local admission on both hosts, warms once, measures 101 sequential calls and reports elapsed samples, process CPU time and peak RSS. Sort the milliseconds and use observations 51, 96 and 100 for nearest-rank p50, p95 and p99. The measurement excludes model inference, external network time and Studio rendering.
 
 ## Check a generated reply in Studio
 

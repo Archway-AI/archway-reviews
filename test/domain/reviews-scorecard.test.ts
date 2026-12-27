@@ -196,6 +196,12 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Verify reuse permission")).toEqual([]);
     expect(files("Copy video")).toEqual([]);
     expect(files("Open the linked support case")).toEqual([]);
+    expect(files("Draft in the buyer language")).toEqual([
+      "test/service/qa-and-ai.test.ts",
+      "test/service/token-custody-and-ai-providers.test.ts",
+      "test/service/reply-lint-es.test.ts",
+      "test/domain/reply-lint-es.test.ts",
+    ]);
     expect(files("Review claims against evidence")).toContain(
       "apps/admin/test/r4-reviews-drafts.test.tsx",
     );

@@ -622,9 +622,21 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "R07",
+    tasks: ["Draft in the buyer language"],
+    scope:
+      "Both synthetic hosts pass a language hint and discard stale drafts. Mocked provider requests prefer the review text. Spanish lint and manual approval are exercised locally. Model language quality and brand voice remain unverified.",
+    files: [
+      "test/service/qa-and-ai.test.ts",
+      "test/service/token-custody-and-ai-providers.test.ts",
+      "test/service/reply-lint-es.test.ts",
+      "test/domain/reply-lint-es.test.ts",
+    ],
+  },
+  {
+    id: "R07",
     tasks: ["Review claims against evidence", "Approve a draft manually"],
     scope:
-      "Studio requires human confirmation for a generated reply. Edits and stale reads invalidate confirmation. Service checks the displayed decision at generation and posting. No automatic verification of fulfillment claims.",
+      "Studio locates common refund, replacement and delivery terms in English and Spanish and requires human confirmation. Edits and stale reads invalidate confirmation. Service checks the displayed decision at generation and posting. No automatic verification of fulfillment claims.",
     files: [
       "apps/admin/test/r4-reviews-drafts.test.tsx",
       "apps/admin/test/r5-decision-sessions.test.tsx",
