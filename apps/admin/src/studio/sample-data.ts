@@ -248,6 +248,8 @@ type StoredAttribute = DecidedItem["attributes"][number];
 export interface SampleReviewsAdminClientOptions {
   readonly now?: () => Date;
   readonly latencyMs?: number;
+  /** Simulates a provider response only for a newly saved email, never a replay. */
+  readonly replyEmailStatus?: () => "accepted" | "unconfirmed";
 }
 
 function fail(status: number, code: string, detail?: unknown): never {
@@ -433,6 +435,7 @@ interface State {
 interface Ctx {
   readonly state: State;
   readonly now: () => Date;
+  readonly replyEmailStatus: () => "accepted" | "unconfirmed";
 }
 
 function nextId(state: State, prefix: string): string {
@@ -1708,6 +1711,7 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
       actorRole: decision.actor.role,
     },
     replyCount: review.replies.length,
+    ...(review.replies.some((reply) => reply.emailUnconfirmed) ? { unconfirmedEmail: true } : {}),
     latestReply:
       review.replies
         .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -2205,6 +2209,8 @@ function showReply(ctx: Ctx, reviewId: string, replyId: string): AdminReply {
   const review = requireDecided(ctx.state, reviewId);
   const index = review.replies.findIndex((reply) => reply.id === replyId);
   const current = review.replies[index] ?? fail(404, "not_found");
+  if (current.emailUnconfirmed)
+    fail(409, "command_conflict", { reason: "reply_email_unconfirmed" });
   if (!current.emailed) fail(409, "command_conflict", { reason: "reply_not_emailed" });
   review.replies[index] = { ...current, shownOnSite: true };
   return {
@@ -2298,6 +2304,22 @@ interface SampleReplyReceipt {
   readonly recipient: string | null;
 }
 
+function replyResult(reviewId: string, reply: StoredReply): ReplyResult {
+  return {
+    id: reply.id,
+    reviewId,
+    shownOnSite: reply.shownOnSite,
+    emailed: reply.emailed,
+    ...(reply.emailUnconfirmed
+      ? {
+          emailUnconfirmed: true,
+          notice:
+            "We could not confirm the email. It may have arrived, so we will not send it again by ourselves.",
+        }
+      : {}),
+  };
+}
+
 function postReply(
   ctx: Ctx,
   reviewId: string,
@@ -2332,32 +2354,27 @@ function postReply(
       (!prior.emailed && prior.shownOnSite !== input.shownOnSite)
     )
       fail(409, "command_conflict", { reason: "reply_id_taken" });
-    if (input.shownOnSite && !prior.shownOnSite) showReply(ctx, reviewId, replyId);
-    return {
-      id: replyId,
-      reviewId,
-      shownOnSite: prior.shownOnSite || input.shownOnSite,
-      emailed: prior.emailed,
-    };
+    if (input.shownOnSite && !prior.shownOnSite && !prior.emailUnconfirmed) {
+      showReply(ctx, reviewId, replyId);
+      return replyResult(reviewId, { ...prior, shownOnSite: true });
+    }
+    return replyResult(reviewId, prior);
   }
   if (replyId && Array.from(replyCommands.values()).some((saved) => saved.id === replyId))
     fail(409, "command_conflict", { reason: "reply_id_taken" });
+  const emailStatus = input.emailed ? ctx.replyEmailStatus() : undefined;
   const reply: StoredReply = {
     id: replyId ?? nextId(ctx.state, "reply"),
     body,
-    shownOnSite: input.shownOnSite,
+    shownOnSite: input.shownOnSite && emailStatus !== "unconfirmed",
     emailed: input.emailed,
-    ...(input.emailed ? { emailStatus: "accepted" as const } : {}),
+    ...(emailStatus ? { emailStatus } : {}),
+    ...(emailStatus === "unconfirmed" ? { emailUnconfirmed: true as const } : {}),
     createdAt: ctx.now(),
   };
   review.replies.push(reply);
   if (key) replyCommands.set(key, { id: reply.id, reviewId, recipient });
-  return {
-    id: reply.id,
-    reviewId,
-    shownOnSite: reply.shownOnSite,
-    emailed: reply.emailed,
-  };
+  return replyResult(reviewId, reply);
 }
 
 function setAttributes(
@@ -6980,6 +6997,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         revision: { n, title, body, rating },
         decision,
         replyCount: review.replies.length,
+        ...(review.replies.some((reply) => reply.emailUnconfirmed)
+          ? { unconfirmedEmail: true }
+          : {}),
         flags: review.decided.flags,
       });
     },
@@ -7242,7 +7262,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async postReply(reviewId, input) {
       if (
-        input.expectedSource !== undefined &&
+        (input.expectedSource !== undefined || input.commandId !== undefined) &&
         (typeof input.commandId !== "string" || !isUuid(input.commandId))
       )
         fail(400, "invalid_command", { field: "commandId" });
@@ -7678,7 +7698,11 @@ export function createSampleReviewsAdminClient(
   options: SampleReviewsAdminClientOptions = {},
 ): ReviewsAdminClient {
   const now = options.now ?? (() => new Date());
-  const ctx: Ctx = { state: createState(now()), now };
+  const ctx: Ctx = {
+    state: createState(now()),
+    now,
+    replyEmailStatus: options.replyEmailStatus ?? (() => "accepted"),
+  };
   const client = buildClient(ctx);
   return options.latencyMs !== undefined && options.latencyMs > 0
     ? withLatency(client, options.latencyMs)

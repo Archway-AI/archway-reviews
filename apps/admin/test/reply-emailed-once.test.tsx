@@ -55,6 +55,8 @@ describe("an emailed reply that is not on the site", () => {
     await settle();
     const row = (id: string) => view.container.querySelector(`[data-reply="${id}"]`)?.textContent;
     expect(row("legacy")).toContain("Email status unavailable");
+    expect(row("legacy")).not.toContain("Accepted by email service");
+    expect(row("legacy")).toContain("Show on site");
     expect(row("unconfirmed")).toContain("Email status unconfirmed");
     expect(row("unconfirmed")).not.toContain("Show on site");
     expect(row("unconfirmed")).not.toContain("Emailed");

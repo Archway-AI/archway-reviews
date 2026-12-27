@@ -256,6 +256,38 @@ describe("a reply that is sent again", () => {
     expect(await listed()).toHaveLength(1);
   });
 
+  it("rejects edited text on an unconfirmed command and preserves the private original", async () => {
+    const replyId = randomUUID();
+    const commandId = randomUUID();
+    mailService.answer = async () => {
+      throw new DOMException("timed out", "TimeoutError");
+    };
+    expect(await answer(await post(replyId, { commandId }))).toMatchObject({
+      emailUnconfirmed: true,
+      shownOnSite: false,
+    });
+    mailService.answer = accept;
+    const body = "A separate private message.";
+    const conflict = await post(randomUUID(), { commandId, body });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: "command_conflict",
+      detail: { reason: "reply_already_attempted" },
+    });
+    expect(mailService.emails).toEqual([TEXT]);
+    expect(await listed()).toHaveLength(1);
+
+    const fresh = randomUUID();
+    expect((await post(fresh, { commandId: randomUUID(), body })).status).toBe(201);
+    expect(mailService.emails).toEqual([TEXT, body]);
+    expect(await listed()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: replyId, emailStatus: "unconfirmed", shownOnSite: false }),
+        expect.objectContaining({ id: fresh, emailStatus: "accepted", shownOnSite: false }),
+      ]),
+    );
+  });
+
   it("recovers only the original Studio command and reply pair", async () => {
     const replyId = randomUUID();
     const commandId = randomUUID();
