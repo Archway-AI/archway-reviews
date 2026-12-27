@@ -38,6 +38,7 @@ export async function saveReplyRestrictions(
 interface Candidate extends Omit<Restriction, "sourceId" | "digest"> {
   id: string;
   sourceId: string | null;
+  aliases?: ReadonlySet<string> | undefined;
   digest: string | null;
 }
 
@@ -68,8 +69,31 @@ export async function restrictedReplies(
 ) {
   const result = new Map<string, Set<string>>();
   if (!rows.length) return result;
-  const blocked = await db.query<{ id: string; digest: string }>(
-    `with incoming as materialized (
+  // The CSV planner shares one set per review across all public candidates.
+  // A blank sibling contributes its reference only, never its variant or text.
+  const seen = new Map<string, Set<ReadonlySet<string>>>();
+  const extra: Candidate[] = [];
+  for (const row of rows) {
+    if (!row.aliases) continue;
+    const groups = seen.get(row.id) ?? new Set<ReadonlySet<string>>();
+    if (groups.has(row.aliases)) continue;
+    groups.add(row.aliases);
+    seen.set(row.id, groups);
+    for (const sourceId of row.aliases) {
+      if (sourceId === row.sourceId) continue;
+      if (extra.length === 500) {
+        await check([...rows, ...extra]);
+        extra.length = 0;
+      }
+      extra.push({ ...row, sourceId, digest: null });
+    }
+  }
+  await check(extra.length ? [...rows, ...extra] : rows);
+  return result;
+
+  async function check(incoming: readonly Candidate[]) {
+    const blocked = await db.query<{ id: string; digest: string }>(
+      `with incoming as materialized (
        select * from unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
          as u(id,source,source_id,product,variant,body)
      ), refs as materialized (
@@ -106,23 +130,23 @@ export async function restrictedReplies(
      join unnest($8::uuid[],$9::text[],$10::text[]) as p(id,body,variant)
        on r.id=p.id and r.digest=decode(p.body,'hex')
        and (p.variant is null or p.variant=r.variant or r.new_unscoped)`,
-    [
-      tenantId,
-      rows.map((r) => r.id),
-      rows.map((r) => r.source),
-      rows.map((r) => r.sourceId),
-      rows.map((r) => r.productId),
-      rows.map((r) => r.variantId),
-      rows.map((r) => r.digest),
-      pending.map((r) => r.id),
-      pending.map((r) => r.digest),
-      pending.map((r) => r.variantId),
-    ],
-  );
-  for (const { id, digest } of blocked.rows) {
-    const bodies = result.get(id) ?? new Set<string>();
-    bodies.add(digest);
-    result.set(id, bodies);
+      [
+        tenantId,
+        incoming.map((r) => r.id),
+        incoming.map((r) => r.source),
+        incoming.map((r) => r.sourceId),
+        incoming.map((r) => r.productId),
+        incoming.map((r) => r.variantId),
+        incoming.map((r) => r.digest),
+        pending.map((r) => r.id),
+        pending.map((r) => r.digest),
+        pending.map((r) => r.variantId),
+      ],
+    );
+    for (const { id, digest } of blocked.rows) {
+      const bodies = result.get(id) ?? new Set<string>();
+      bodies.add(digest);
+      result.set(id, bodies);
+    }
   }
-  return result;
 }

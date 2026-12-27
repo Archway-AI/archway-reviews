@@ -619,3 +619,124 @@ it("retains variant scope for email-only rows across an unscoped sibling", async
     await close();
   }
 });
+
+it.each(["shopify", "commerce"] as const)(
+  "checks a saved veto on a blank alias in a later slice before exposing a %s reply",
+  async (host) => {
+    const { w, core, upload, reads, close, service } = await setup();
+    try {
+      const { id } = await core.createTenant({ host, shopKey: "blank.example.org" });
+      const denied = row("blank", "50", "Thanks", "false");
+      expect((await upload(id, denied)).counts.unmapped).toBe(1);
+      const open = row("alias", "50", "Thanks");
+      const blank = row("blank", "50", "");
+      const csv = [header, open, blank].join("\n");
+      const offset = 2000;
+      const stream = {
+        source: "yotpo_csv",
+        ...csvImportHashes("yotpo_csv", csv),
+        chunks: [csv],
+        batchSize: 1,
+        part: { offset, rows: 2, of: offset + 2 },
+      } as const;
+      const preview = await service().previewCsv!(id, "yotpo_csv", csv, offset);
+      expect(preview.rows.map((r) => r.privateReply)).toEqual([true, false]);
+      let lookups = 0;
+      const interrupted = service(async () => {
+        if (++lookups === 2) throw new Error("second slice interrupted");
+        return false;
+      });
+      await expect(interrupted.importCsvStream(id, stream)).rejects.toThrow(
+        "second slice interrupted",
+      );
+      const verify = async () => {
+        const { reviews } = await reads.productPage(id, "50", {});
+        expect(reviews).toHaveLength(1);
+        expect(reviews[0]!.replies).toEqual([]);
+        expect((await reads.review(id, reviews[0]!.id))?.replies).toEqual([]);
+      };
+      await verify();
+      expect((await service().importCsvStream(id, stream)).counts).toMatchObject({
+        created: 0,
+        merged: 2,
+      });
+      await verify();
+      await expect(service().importCsvStream(id, stream)).rejects.toMatchObject({
+        code: "command_conflict",
+      });
+      expect(
+        (
+          await w.pool.query(
+            "select 1 from reply where tenant_id=$1 and emailed union all select 1 from reply_command where tenant_id=$1",
+            [id],
+          )
+        ).rowCount,
+      ).toBe(0);
+    } finally {
+      await close();
+    }
+  },
+);
+
+it("checks a saved veto on a blank alias in a later preview group in either order", async () => {
+  const { core, upload, close, service } = await setup();
+  try {
+    const { id } = await core.createTenant({ host: "commerce", shopKey: "group.example.org" });
+    await upload(id, row("blank", "50", "Thanks", "false"));
+    const open = row("alias", "50", "Thanks");
+    const blank = row("blank", "50", "");
+    const filler = Array.from({ length: 499 }, (_, i) => row("control-" + i, "60", "Thanks"));
+    for (const reversed of [false, true]) {
+      const lines = [open, ...filler, blank];
+      if (reversed) lines.reverse();
+      const preview = await service().previewCsv!(id, "yotpo_csv", [header, ...lines].join("\n"));
+      expect
+        .soft(preview.rows.flatMap((r, i) => (r.privateReply ? [i] : [])))
+        .toEqual([reversed ? 500 : 0]);
+    }
+  } finally {
+    await close();
+  }
+});
+
+it.each([false, true])(
+  "rechecks the later reference after an order lookup writes a veto, explicit email-only preflight %s",
+  async (preplanned) => {
+    const { core, upload, service, reads, close } = await setup();
+    try {
+      const { id } = await core.createTenant({ host: "commerce", shopKey: "fresh.example.org" });
+      if (preplanned) await upload(id, row("unrelated", "50", "Thanks", "false"));
+      const csv = (
+        preplanned
+          ? [
+              header + ",Comment Email Only",
+              row("public", "50", "Thanks") + ",false",
+              row("unrelated", "60", "Other") + ",true",
+              row("later", "50", "") + ",false",
+            ]
+          : [header, row("public", "50", "Thanks"), row("later", "50", "")]
+      ).join("\n");
+      let calls = 0;
+      const importer = service(async () => {
+        if (++calls > 1) throw new Error("interrupt after first slice");
+        await upload(id, row("later", "50", "Thanks", "false"));
+        return false;
+      });
+      await expect(
+        importer.importCsvStream(id, {
+          source: "yotpo_csv",
+          ...csvImportHashes("yotpo_csv", csv),
+          batchSize: 1,
+          chunks: (async function* () {
+            yield csv.slice(0, 64);
+            yield csv.slice(64);
+          })(),
+        }),
+      ).rejects.toThrow("interrupt after first slice");
+      expect(calls).toBe(2);
+      expect((await reads.productPage(id, "50", {})).reviews).toMatchObject([{ replies: [] }]);
+    } finally {
+      await close();
+    }
+  },
+);

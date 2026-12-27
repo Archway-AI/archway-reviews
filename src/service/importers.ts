@@ -367,6 +367,13 @@ export function importKeyInput(
   };
 }
 
+// The writer rechecks permissions under the tenant lock. Keep only
+// accepted source references from the replay, never a previous grant.
+interface CsvReplyGuard {
+  readonly aliases: Map<number, ReadonlySet<string>>;
+  plan?: () => Promise<void>;
+}
+
 interface PreparedRow {
   readonly index: number;
   readonly row: NormalizedImportRow;
@@ -458,7 +465,9 @@ function prepareImportRow(
   };
 }
 
-type MatchInput = Pick<PreparedRow, "row" | "resolvedProductId" | "keyCandidates">;
+type MatchInput = Pick<PreparedRow, "row" | "resolvedProductId" | "keyCandidates"> & {
+  readonly index?: number;
+};
 
 // A rejected score or a legacy reply blocked by newer rules can withdraw
 // an exact import. Neither can supply new content, evidence or an identity.
@@ -496,7 +505,7 @@ function scopedWithoutVariant(row: NormalizedImportRow, match: MatchedReview) {
   return row.replyEmailOnly && row.variantId && !match.variantId;
 }
 
-function replyCandidate(prep: MatchInput, match: MatchedReview) {
+function replyCandidate(prep: MatchInput, match: MatchedReview, guard?: CsvReplyGuard) {
   const scoped = scopedWithoutVariant(prep.row, match);
   return {
     id: match.id,
@@ -504,6 +513,7 @@ function replyCandidate(prep: MatchInput, match: MatchedReview) {
     sourceId: prep.row.sourceId,
     productId: match.productId,
     variantId: scoped ? null : (match.variantId ?? prep.row.variantId ?? null),
+    aliases: prep.index === undefined ? undefined : guard?.aliases.get(prep.index),
     digest: !scoped && prep.row.replyBody ? sha256Hex(prep.row.replyBody) : null,
   };
 }
@@ -657,6 +667,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       readonly existingRefMode?: ExistingRefMode;
       readonly part?: ImportPart | undefined;
     },
+    guard?: CsvReplyGuard,
   ): Promise<ImportReport> {
     const now = clock.now();
     const part = input.part ? { part: input.part } : {};
@@ -844,7 +855,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await Promise.all(workers);
       }
 
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      const writeSlice = async (db: pg.PoolClient) => {
         await assertTenantActive(db, tenantId);
         await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
           tenantId,
@@ -852,6 +863,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         await lockImportTombstones(db, tenantId);
         const hits = await batchTombstoneHits(db, tenantId, tombstoneProbe);
+        // Release both locks before replaying a large CSV. Nothing has been
+        // counted or written in this transaction, and order checks stay outside it.
+        if (
+          guard?.plan &&
+          (hits.hasReplyRestrictions || vetoes.length) &&
+          probed.some(({ row }) => row.replyIsPublic && row.replyBody)
+        ) {
+          const plan = guard.plan;
+          delete guard.plan;
+          return plan;
+        }
         const live = dropTombstoned(probed, hits);
         const activeVetoes = vetoes.filter(
           ({ row }) => !hits.refs.has(`${row.source}\0${row.sourceId}`),
@@ -930,7 +952,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, newMatch);
           }
           if (item.row.replyEmailOnly) restrictedInputs.push(item);
-          if (checkReplies) candidates.push(replyCandidate(item, newMatch));
+          if (checkReplies) candidates.push(replyCandidate(item, newMatch, guard));
           existingByKey.set(item.importKey, newMatch);
         }
 
@@ -994,7 +1016,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await saveReplyRestrictions(db, tenantId, restrictionsToSave);
         if (hits.hasReplyRestrictions || restrictionsToSave.length) {
           for (const { prep, matched } of replyMatches)
-            candidates.push(replyCandidate(prep, matched));
+            candidates.push(replyCandidate(prep, matched, guard));
         }
         const privateBodies = await restrictedReplies(db, tenantId, candidates);
         const canShow = (id: string, row: NormalizedImportRow) =>
@@ -1574,7 +1596,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
           }
         }
-      });
+      };
+      const plan = await withTenantTransaction(pool, tenantId, writeSlice);
+      if (plan) {
+        await plan();
+        await withTenantTransaction(pool, tenantId, writeSlice);
+      }
     }
 
     let total = 0;
@@ -1641,14 +1668,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     format: CsvImportFormat,
     csvText: string,
     chunks: ImportRowChunkStream,
+    guard?: CsvReplyGuard,
   ): Promise<ImportReport> {
     const { fileHash, legacyFileHashes } = csvImportHashes(format, csvText);
-    return runImport(tenantId, {
-      source: CSV_IMPORT_FORMATS[format].source,
-      fileHash: csvBatchHash(format, fileHash),
-      legacyFileHashes,
-      chunks,
-    });
+    return runImport(
+      tenantId,
+      {
+        source: CSV_IMPORT_FORMATS[format].source,
+        fileHash: csvBatchHash(format, fileHash),
+        legacyFileHashes,
+        chunks,
+      },
+      guard,
+    );
   }
 
   function guardedCsv(
@@ -1661,18 +1693,28 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       okendo_csv: parseOkendoCsv,
       yotpo_csv: parseYotpoCsv,
     }[format];
-    return importWholeCsv(
-      tenantId,
-      format,
-      csv,
-      possibleEmailOnly.test(csv) ? csvBatches(tenantId, format, [csv]) : [parse(csv)],
-    );
+    const guard: CsvReplyGuard = { aliases: new Map() };
+    if (possibleEmailOnly.test(csv))
+      return importWholeCsv(
+        tenantId,
+        format,
+        csv,
+        csvBatches(tenantId, format, [csv], guard),
+        guard,
+      );
+    const rows = parse(csv);
+    if (rows.length > IMPORT_TX_CHUNK_SIZE)
+      guard.plan = async () => {
+        await planCsv(tenantId, format, csv, 0, { guard });
+      };
+    return importWholeCsv(tenantId, format, csv, [rows], guard);
   }
 
   function csvBatches(
     tenantId: string,
     format: CsvImportFormat,
     chunks: CsvStreamImportInput["chunks"],
+    guard: CsvReplyGuard,
     batchSize = IMPORT_TX_CHUNK_SIZE,
     offset = 0,
   ) {
@@ -1683,13 +1725,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       if (format === "judgeme_csv" || format === "yotpo_csv" || format === "okendo_csv") {
         const csv = await replayableCsv(chunks);
         records = [csv];
+        guard.plan = async () => {
+          await planCsv(tenantId, format, csv, offset, { guard });
+        };
         // A later alias can veto the very first public reply. Resolve it before any slice commits.
         if (possibleEmailOnly.test(csv)) {
           for await (const { record, rowIndex } of streamCsvRecords(records, { source })) {
             if (rowIndex % IMPORT_TX_CHUNK_SIZE === 0) await setImmediate();
             if (!(record.reply || record.comment_content) || !normalize(record)?.replyEmailOnly)
               continue;
-            await planCsv(tenantId, format, csv, offset, withheld);
+            await planCsv(tenantId, format, csv, offset, { guard, withheld });
+            delete guard.plan;
             break;
           }
         }
@@ -1702,6 +1748,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           ? { ...row, replyIsPublic: false, replyEmailOnly: "conflict" }
           : row;
       }
+      // No later slice can introduce a previously unseen reference.
+      delete guard.plan;
     }
     return batchByCountAndBytes(
       normalized(),
@@ -1716,7 +1764,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     source: CsvImportFormat,
     payload: string,
     offset = 0,
-    preflight?: Set<number>,
+    preflight?: { guard: CsvReplyGuard; withheld?: Set<number> },
   ): Promise<ImportPreview> {
     if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
       throw new ReviewError("invalid_command");
@@ -1729,6 +1777,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ordinal: number;
       digest: string;
     })[] = [];
+    const aliases = new Map<string, Set<string>>();
+    let hasSavedRestrictions = false;
     const emailOnly = new Set<string>();
     const scoped = new Map<string, Set<string>>();
     const unlinked: {
@@ -1765,6 +1815,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         IMPORT_STREAM_CHUNK_BYTES,
         (r) => Object.values(r.record).reduce((sum, v) => sum + v.length, 0) + 256,
       )) {
+        // A preflight only needs the current group's display fields.
+        if (preflight) rows.length = 0;
         const ready: { item: PreparedRow; index: number }[] = [];
         const vetoes: MatchInput[] = [];
         for (const { record, rowIndex } of group) {
@@ -1818,7 +1870,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           ),
         });
         await loadImportMatches(db, tenantId, items, refs, keys);
-        const checkReplies = !preflight && (erased.hasReplyRestrictions || vetoes.length > 0);
+        hasSavedRestrictions ||= erased.hasReplyRestrictions;
+        const checkReplies = !preflight && vetoes.length > 0;
         const candidates: Array<ReturnType<typeof replyCandidate> & { index: number }> = [];
         for (const { item, index } of ready) {
           const { row } = item;
@@ -1863,6 +1916,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             };
             if (ref) refs.set(ref, match);
             keys.set(item.importKey, match);
+          }
+          if (row.sourceId && (preflight || hasSavedRestrictions)) {
+            const ids = aliases.get(match.id) ?? new Set<string>();
+            ids.add(row.sourceId);
+            aliases.set(match.id, ids);
           }
           if (!checkReplies && !row.replyBody) continue;
           const candidate = replyCandidate(item, match);
@@ -1918,6 +1976,24 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await setImmediate();
       }
       if (!rows.length) throw new ReviewError("invalid_content");
+      // Complete the set of accepted aliases before probing a reply in
+      // any preview group or rechecking a permission in a locked slice.
+      if (preflight || hasSavedRestrictions) {
+        for (let start = 0; start < publicReplies.length; start += IMPORT_TX_CHUNK_SIZE) {
+          const batch = publicReplies.slice(start, start + IMPORT_TX_CHUNK_SIZE);
+          for (const candidate of batch) {
+            const ids = aliases.get(candidate.id);
+            if (!ids || (ids.size === 1 && candidate.sourceId && ids.has(candidate.sourceId)))
+              continue;
+            if (preflight) preflight.guard.aliases.set(candidate.ordinal, ids);
+            else candidate.aliases = ids;
+          }
+          if (preflight) continue;
+          const blocked = await restrictedReplies(db, tenantId, batch);
+          for (const candidate of batch)
+            if (blocked.get(candidate.id)?.has(candidate.digest)) emailOnly.add(candidate.key);
+        }
+      }
       // A rejected score cannot create a reference. A later accepted alias can.
       for (const veto of unlinked) {
         const match = refs.get(veto.ref);
@@ -1956,7 +2032,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
       for (const { key, index, ordinal } of publicReplies) {
         if (!emailOnly.has(key)) continue;
-        if (preflight) preflight.add(ordinal);
+        if (preflight) preflight.withheld?.add(ordinal);
         else rows[index] = { ...rows[index]!, privateReply: true };
       }
       if (preflight) return;
@@ -2030,13 +2106,25 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      return runImport(tenantId, {
-        source: format.source,
-        fileHash: csvBatchHash(input.source, input.fileHash),
-        ...(input.legacyFileHashes ? { legacyFileHashes: input.legacyFileHashes } : {}),
-        chunks: csvBatches(tenantId, input.source, input.chunks, batchSize, input.part?.offset),
-        part: input.part,
-      });
+      const guard: CsvReplyGuard = { aliases: new Map() };
+      return runImport(
+        tenantId,
+        {
+          source: format.source,
+          fileHash: csvBatchHash(input.source, input.fileHash),
+          ...(input.legacyFileHashes ? { legacyFileHashes: input.legacyFileHashes } : {}),
+          chunks: csvBatches(
+            tenantId,
+            input.source,
+            input.chunks,
+            guard,
+            batchSize,
+            input.part?.offset,
+          ),
+          part: input.part,
+        },
+        guard,
+      );
     },
     importNormalizedRows: (tenantId, input) =>
       runImport(tenantId, { ...input, chunks: [input.rows] }),

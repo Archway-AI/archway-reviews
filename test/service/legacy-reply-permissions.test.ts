@@ -43,6 +43,17 @@ afterAll(async () => {
   await w.close();
 });
 
+function withVerification(verifyOrderMatch: () => Promise<boolean>) {
+  return createImportService({
+    pool: counter.pool,
+    clock: w.clock,
+    keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+    core,
+    resolveProductId: ({ productId }) => productId,
+    verifyOrderMatch,
+  });
+}
+
 async function legacy(id: string, records: string[], productId = "shopify-17") {
   await importer.importNormalizedRows(id, {
     source: "import_okendo",
@@ -206,3 +217,140 @@ it.each([
     await noMail(id);
   },
 );
+
+it.each(["shopify", "commerce"] as const)(
+  "checks an Okendo legacy restriction on a blank alias in a later slice on %s",
+  async (host) => {
+    const { id } = await core.createTenant({ host, shopKey: "legacy-slice-" + host });
+    const cases = [
+      ["normalized", "17", "21", "Thanks"],
+      ["stored", "shopify-17", "21", "Thanks"],
+      ["other-variant", "17", "22", "Thanks"],
+      ["other-product", "18", "21", "Thanks"],
+      ["other-text", "17", "21", "Different"],
+      ["conflict", "17", "21", "Thanks"],
+    ] as const;
+    await legacy(
+      id,
+      cases.map(([name]) => row("original-" + name, name)),
+    );
+    await withTenantTransaction(pool, id, (db) =>
+      saveReplyRestrictions(
+        db,
+        id,
+        cases.map(([name, productId, variantId, text]) => ({
+          source: "import_okendo",
+          sourceId: "new-" + name,
+          productId,
+          variantId,
+          digest: digest(text),
+        })),
+      ),
+    );
+    const payload = [
+      header + ",email",
+      ...cases.map(([name]) => row("original-" + name, name, "Thanks") + ","),
+      row("fault", "Unrelated") + ",fault@example.org",
+      ...cases.map(([name]) => {
+        const blank = row("new-" + name, name);
+        return (name === "conflict" ? blank.replace(/21$/, "22") : blank) + ",";
+      }),
+    ].join("\n");
+    const broken = withVerification(async () => {
+      throw new Error("interrupted before linking aliases");
+    });
+    const stream = {
+      source: "okendo_csv",
+      fileHash: digest(payload),
+      chunks: [payload],
+      batchSize: cases.length,
+    } as const;
+    const preview = await importer.previewCsv!(id, "okendo_csv", payload);
+    expect(preview.rows.slice(0, cases.length).map((r) => r.privateReply)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(preview.rows.at(-1)).toMatchObject({ action: "reject", reason: "variant_conflict" });
+    counter.reset();
+    await expect(broken.importCsvStream(id, stream)).rejects.toThrow(
+      "interrupted before linking aliases",
+    );
+    const visibleBodies = ["conflict", "other-product", "other-text", "other-variant"];
+    expect(await visible(id)).toEqual(visibleBodies);
+    const savedChecks = counter.statements.filter((s) =>
+      s.includes("join import_reply_restriction p"),
+    ).length;
+    expect(savedChecks).toBe(1);
+    const result = await importer.importCsvStream(id, stream);
+    expect(result.counts).toMatchObject({ merged: 11, created: 1, unmapped: 1 });
+    expect(await visible(id)).toEqual(visibleBodies);
+    await noMail(id);
+  },
+);
+
+it("checks a Judge.me alias in a later group with bounded SQL only for tenants with saved restrictions", async () => {
+  const count = 1001;
+  const payload = [
+    "id,product_id,rating,body,status,review_date,reviewer_email,reply,reply_public",
+    ...Array.from({ length: count }, (_, index) =>
+      [
+        "alias-" + index,
+        "17",
+        3,
+        "Judge.me",
+        "published",
+        "2026-01-01",
+        "test@example.org",
+        index ? "" : "Thanks",
+        true,
+      ].join(","),
+    ),
+  ].join("\n");
+  for (const restricted of [false, true]) {
+    const { id } = await core.createTenant({
+      host: "commerce",
+      shopKey: "judgeme-large-" + restricted,
+    });
+    if (restricted)
+      await withTenantTransaction(pool, id, (db) =>
+        saveReplyRestrictions(db, id, [
+          {
+            source: "import_judgeme",
+            sourceId: "alias-1000",
+            productId: "17",
+            variantId: null,
+            digest: digest("Thanks"),
+          },
+        ]),
+      );
+    counter.reset();
+    const preview = await importer.previewCsv!(id, "judgeme_csv", payload);
+    expect(preview.rows[0]?.privateReply).toBe(restricted);
+    expect(preview.rows.at(-1)).toMatchObject({ action: "merge", privateReply: false });
+    const previewSql = counter.sqlCount();
+    let checks = 0;
+    const interrupted = withVerification(async () => {
+      if (++checks === 2) throw new Error("second slice stopped");
+      return false;
+    });
+    counter.reset();
+    const start = performance.now();
+    await expect(interrupted.importJudgemeCsv(id, payload)).rejects.toThrow("second slice stopped");
+    const firstSliceMs = performance.now() - start;
+    const permissions = counter.statements.filter((s) =>
+      s.includes("join import_reply_restriction p"),
+    ).length;
+    const sql = counter.sqlCount();
+    console.info(JSON.stringify({ count, restricted, previewSql, sql, permissions, firstSliceMs }));
+    expect(checks).toBe(2);
+    expect(permissions).toBe(restricted ? 2 : 0);
+    expect(previewSql).toBeLessThanOrEqual(restricted ? 13 : 11);
+    expect(sql).toBeLessThanOrEqual(restricted ? 65 : 48);
+    expect(await visible(id, "17")).toEqual(restricted ? [] : ["Judge.me"]);
+    await noMail(id);
+  }
+});
