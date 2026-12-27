@@ -250,6 +250,49 @@ export async function reserveIssuance(
 }
 
 /**
+ * 16 CFR 465: a free-product or product review keeps its own kind. Points or a coupon never
+ * overwrite it, and the review stays disclosed either way.
+ */
+const DISCLOSED_INCENTIVE = (kind: string) => `case
+    when incentive ->> 'kind' in ('product', 'free_product')
+      then incentive || jsonb_build_object('disclosed', true)
+    else jsonb_build_object('kind', ${kind}::text, 'disclosed', true)
+  end`;
+
+/**
+ * Discloses the offer on a review that gets no reward of its own, because its order already has
+ * one. The buyer wrote it under the same offer. A review that is disclosed already stays as it is.
+ */
+export async function discloseOffer(
+  db: Db,
+  tenantId: string,
+  input: {
+    readonly reviewId: string;
+    readonly productId: string | null;
+    readonly reviewState: string;
+    readonly disclosureKind: IncentiveDisclosureKind;
+    readonly now: Date;
+  },
+): Promise<void> {
+  const { rowCount } = await db.query(
+    `update review set incentive = ${DISCLOSED_INCENTIVE("$3")}, updated_at = $4
+     where tenant_id = $1 and id = $2 and state <> 'erased'
+       and coalesce((incentive ->> 'disclosed')::boolean, false) = false`,
+    [tenantId, input.reviewId, input.disclosureKind, input.now],
+  );
+  if (rowCount && input.reviewState === "published") {
+    await enqueue(db, {
+      tenantId,
+      reviewId: input.reviewId,
+      productId: input.productId,
+      cause: "publish_revision",
+      decisionId: null,
+      now: input.now,
+    });
+  }
+}
+
+/**
  * Finalizes a reserved issuance once the remote provider confirms creation (or in the reserving
  * transaction for loyalty points, which have no remote coupon), stamps automatic FTC
  * 16 CFR 465 material-connection disclosure on the review, and enqueues storefront/CDN propagation
@@ -267,16 +310,9 @@ export async function finalizeIssuance(
     readonly now: Date;
   },
 ): Promise<IncentiveIssuance> {
-  // 16 CFR 465: a free-product or product review keeps its own kind. Points or a coupon never
-  // overwrite it, and the review stays disclosed either way.
   const { rows } = await db.query<IncentiveIssuance>(
     `with disclosed as (
-       update review set incentive = case
-           when incentive ->> 'kind' in ('product', 'free_product')
-             then incentive || jsonb_build_object('disclosed', true)
-           else jsonb_build_object('kind', $5::text, 'disclosed', true)
-         end,
-         updated_at = $4
+       update review set incentive = ${DISCLOSED_INCENTIVE("$5")}, updated_at = $4
        where tenant_id = $1 and id = $2 and state <> 'erased'
        returning tenant_id as r_tenant_id, id as r_id
      )

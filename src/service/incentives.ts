@@ -589,6 +589,13 @@ export function createIncentiveService(deps: {
             review.orderId &&
             (await store.orderHasReward(db, tenantId, review.orderId, reviewId))
           ) {
+            await store.discloseOffer(db, tenantId, {
+              reviewId,
+              productId: review.productId,
+              reviewState: review.state,
+              disclosureKind: program.rewardType === "loyalty_points" ? "points" : "coupon",
+              now: clock.now(),
+            });
             return { done: true, result: { issued: false, reason: "order_already_rewarded" } };
           }
           if (program.rewardType === "loyalty_points") {

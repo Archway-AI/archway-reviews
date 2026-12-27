@@ -272,6 +272,44 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     }
   });
 
+  it.each([1, 5])(
+    "marks every review of the order as written for a reward, a %i-star one without a coupon too",
+    async (rating) => {
+      const s = await shop({ autoPublishClean: true });
+      const rewarded = await s.send(CLEAN);
+      await s.work();
+      const other = await s.send("The jug pours well.", rating, "prod-2");
+      const refreshes = async () => {
+        const { rows } = await db.pool.query(
+          "select 1 from outbox where review_id = $1 and cause = 'publish_revision'",
+          [other],
+        );
+        return rows.length;
+      };
+      const before = await refreshes();
+      await s.work();
+
+      const { rows } = await db.pool.query<{ id: string; incentive: unknown }>(
+        "select id, incentive from review where tenant_id = $1",
+        [s.tenantId],
+      );
+      const disclosed = { kind: "coupon", disclosed: true };
+      expect(new Map(rows.map((row) => [row.id, row.incentive]))).toEqual(
+        new Map([
+          [rewarded, disclosed],
+          [other, disclosed],
+        ]),
+      );
+      expect(s.issued()).toBe(1);
+
+      // The site learns it once, however often the reward is asked for.
+      const after = await refreshes();
+      expect(after).toBeGreaterThan(before);
+      await s.issue(other);
+      expect(await refreshes()).toBe(after);
+    },
+  );
+
   it("still rewards each review that has no order", async () => {
     const s = await shop();
     const ids = [await s.send(CLEAN), await s.send("The jug pours well.", 5, "prod-2")];
