@@ -240,12 +240,19 @@ it.each(hosts)(
       );
       expect(saved.rowCount).toBe(1);
     }
+    // A completed schedule can recover its worker during a pause. The due
+    // worker must still honor the live cap, even on a later retry.
+    await configure(id, 0);
     expect(await requests.processDueJobs("resume-checkpoints")).toBe(3);
     expect((await reminderJobs(id)).map((r) => r.input_json.orderId)).toEqual(["allowed"]);
     expect(mail.sent).toHaveLength(0);
     w.clock.advance(3 * DAY);
-    await requests.processDueJobs("due");
-    expect(mail.sent).toHaveLength(1);
+    expect(await requests.processDueJobs("due")).toBe(1);
+    expect(mail.sent).toHaveLength(0);
+    await configure(id);
+    w.clock.advance(DAY);
+    expect(await requests.processDueJobs("after-pause")).toBe(0);
+    expect(mail.sent).toHaveLength(0);
   },
 );
 
