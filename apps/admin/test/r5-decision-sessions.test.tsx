@@ -559,6 +559,72 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
 
 const UNREACHABLE = "We couldn't check this review's latest status.";
 
+describe("AI reply approval needs the current review", () => {
+  it.each(["list", "single"])(
+    "invalidates approval during a failed %s read and after recovery",
+    async (read) => {
+      const { page, item } = await decidedSample("published");
+      const first = { ...page, items: [item], total: 1 };
+      const list = deferred<typeof first>();
+      const single = deferred<Awaited<ReturnType<ReviewsAdminClient["getDecidedReview"]>>>();
+      const listDecidedReviews = vi
+        .fn<ReviewsAdminClient["listDecidedReviews"]>()
+        .mockResolvedValueOnce(first)
+        .mockReturnValueOnce(
+          read === "list" ? list.promise : Promise.resolve({ ...first, items: [] }),
+        )
+        .mockResolvedValue(first);
+      const getDecidedReview = vi.fn(sample.getDecidedReview).mockReturnValueOnce(single.promise);
+      const draftAiReply = vi.fn(sample.draftAiReply);
+      const postReply = vi.fn(sample.postReply);
+      const view = mountRefreshable(<DecidedTab />, {
+        ...sample,
+        listDecidedReviews,
+        getDecidedReview,
+        draftAiReply,
+        postReply,
+      });
+      await settle();
+      openDrawer(view, item.id);
+      await settle();
+      const button = (name: string) => byText<HTMLButtonElement>(drawer()!, "button", name);
+      click(button("Draft with AI"));
+      await settle();
+      const check = () =>
+        byText(drawer()!, "label", /I checked this reply/).querySelector<HTMLButtonElement>(
+          '[role="checkbox"]',
+        )!;
+      click(check());
+      expect(button("Send reply").disabled).toBe(false);
+      const draft = textareaByLabel(drawer()!, "Your reply").value;
+      view.refresh();
+      await settle();
+      const blocked = () => {
+        expect(button("Draft with AI").disabled).toBe(true);
+        expect(check().disabled).toBe(true);
+        expect(button("Send reply").disabled).toBe(true);
+        click(button("Send reply"));
+        click(button("Draft with AI"));
+        expect(draftAiReply).toHaveBeenCalledOnce();
+        expect(postReply).not.toHaveBeenCalled();
+      };
+      blocked();
+      (read === "list" ? list : single).reject(new Error("offline"));
+      await settle();
+      blocked();
+      if (read === "list") view.refresh();
+      else click(button("Retry"));
+      await settle();
+      expect(button("Draft with AI").disabled).toBe(false);
+      expect(textareaByLabel(drawer()!, "Your reply").value).toBe(draft);
+      expect(check().getAttribute("aria-checked")).toBe("false");
+      expect(button("Send reply").disabled).toBe(true);
+      click(check());
+      expect(button("Send reply").disabled).toBe(false);
+    },
+  );
+});
+
 async function openUnlistedDraft(getDecidedReview: ReviewsAdminClient["getDecidedReview"]) {
   const { page, item: a } = await decidedSample("rejected");
   let items: readonly Item[] = [a];

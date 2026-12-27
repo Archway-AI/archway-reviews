@@ -536,6 +536,7 @@ function StoreDecidedTab() {
   const fresh = unlisted && settled?.review ? fromReview(unlisted.item, settled.review) : null;
   const latest = fresh ?? listed ?? selected?.item ?? null;
   const current = latest && { ...latest, id: canonicalId(latest.id) };
+  const listUnavailable = resource.status !== "ready" || resource.stale;
   const metaBusy = current !== null && metaWrites.isBusy(current.id, resource.settledFetchId);
   const hold: DrawerHold | null =
     unlisted === null || fresh
@@ -969,8 +970,9 @@ function StoreDecidedTab() {
         <ReviewDrawer
           item={current}
           hold={hold}
+          listUnavailable={listUnavailable || resource.refreshing}
           metadataHold={
-            unlisted !== null || resource.status !== "ready" || resource.stale
+            unlisted !== null || listUnavailable
               ? "unavailable"
               : resource.refreshing || metaBusy
                 ? "refreshing"

@@ -200,7 +200,7 @@ describe("Checking AI replies against the buyer's review", () => {
       emailed: false,
       commandId: expect.any(String),
     });
-    expect(field.value).toBe("");
+    expect(textareaByLabel(container, "Your reply").value).toBe("");
     expect(container.textContent).not.toContain("Compare with the review");
   });
 
@@ -223,8 +223,21 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(send.disabled).toBe(true);
     expect(field.value).toBe(message);
     expect(postReply).not.toHaveBeenCalled();
+  });
+
+  it("keeps restored AI text under review until the operator discards the draft", async () => {
+    const message = "We sent a refund.";
+    const { container, send, field, check, postReply } = await draftReply(message);
+    click(check());
     setValue(field, "");
-    setValue(field, "Thank you for letting us know.");
+    setValue(field, message);
+    expect(send.disabled).toBe(true);
+    expect(check().getAttribute("aria-checked")).toBe("false");
+    click(byText(container, "button", "Discard AI draft"));
+    expect(postReply).not.toHaveBeenCalled();
+    const manual = textareaByLabel(container, "Your reply");
+    expect(manual.value).toBe("");
+    setValue(manual, "Thank you for letting us know.");
     expect(send.disabled).toBe(false);
   });
 
@@ -340,7 +353,7 @@ describe("P2-9 late replies never erase a newer draft", () => {
     click(byText(container, "button", "Draft with AI"));
     gate.resolve({ ...(await sample.draftAiReply(item.id)), draftBody: "Machine wording." });
     await settle();
-    expect(field.value).toBe("Machine wording.");
+    expect(textareaByLabel(container, "Your reply").value).toBe("Machine wording.");
     expect(container.textContent).toContain("AI draft, review before sending");
   });
 

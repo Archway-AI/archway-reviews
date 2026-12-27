@@ -104,6 +104,7 @@ const sameTarget = (a: DecisionTarget, b: DecisionTarget): boolean =>
 export function ReviewDrawer(props: {
   readonly item: DecidedItem | null;
   readonly hold?: DrawerHold | null;
+  readonly listUnavailable?: boolean;
   readonly metadataHold?: MetadataHold | null;
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
@@ -133,6 +134,7 @@ export function ReviewDrawer(props: {
             key={item.id}
             item={item}
             hold={hold}
+            listUnavailable={props.listUnavailable === true}
             metadataHold={metadataHold}
             listFetchGen={listFetchGen}
             onMetaWriteStart={onMetaWriteStart}
@@ -153,6 +155,7 @@ export function ReviewDrawer(props: {
 export function DrawerBody(props: {
   readonly item: DecidedItem;
   readonly hold?: DrawerHold | null;
+  readonly listUnavailable?: boolean;
   readonly metadataHold?: MetadataHold | null;
   readonly listFetchGen?: MetadataFetchGen | undefined;
   readonly onMetaWriteStart?: ((reviewId: string) => void) | undefined;
@@ -340,7 +343,12 @@ export function DrawerBody(props: {
         />
       )}
       <AuditTimeline reviewId={item.id} />
-      <ReplyComposer key={"reply:" + item.id} item={item} autoFocus={startInReply} />
+      <ReplyComposer
+        key={"reply:" + item.id}
+        item={item}
+        sourceUnavailable={drawerHold !== null || props.listUnavailable === true}
+        autoFocus={startInReply}
+      />
       {/* The translate endpoint answers 404 for a review that is not published. */}
       {item.state === "published" ? (
         <TranslateReview key={"translation:" + item.id} item={item} />
