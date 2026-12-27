@@ -54,6 +54,22 @@ const publishedEvent = (
   hasMedia: false,
 });
 
+function checkRequests(reviewId: string, requests: PinnedHttpsRequest[]) {
+  expect(requests).toHaveLength(3);
+  for (const request of requests) {
+    expect(request.method ?? "POST").toBe("POST");
+    expect(request.body).toContain(reviewId);
+  }
+  const requestFor = (host: string) => requests.find((req) => req.url.hostname === host)!;
+  const event = requestFor("a.klaviyo.com");
+  expect(event.body).not.toMatch(/rating|Secret title|tea warm/i);
+  expect(bodyOf(event).data.attributes.properties.review_id).toBe(reviewId);
+  expect(bodyOf(requestFor("acme.zendesk.com")).ticket.comment.public).toBe(false);
+  expect(bodyOf(requestFor("acme.gorgias.com")).messages).toMatchObject([
+    { channel: "internal-note", from_agent: true },
+  ]);
+}
+
 describe("W2-C integration delivery engine", () => {
   let w: World;
   let svc: IntegrationDeliveryService;
@@ -532,22 +548,6 @@ describe("W2-C integration delivery engine", () => {
       for (const [kind, config] of Object.entries(connectors)) {
         await svc.saveConnector(tenantId, kind, { enabled: true, ...config }, lead);
       }
-    }
-
-    function checkRequests(reviewId: string, requests: PinnedHttpsRequest[]) {
-      expect(requests).toHaveLength(3);
-      for (const request of requests) {
-        expect(request.method ?? "POST").toBe("POST");
-        expect(request.body).toContain(reviewId);
-      }
-      const requestFor = (host: string) => requests.find((req) => req.url.hostname === host)!;
-      const event = requestFor("a.klaviyo.com");
-      expect(event.body).not.toMatch(/rating|Secret title|tea warm/i);
-      expect(bodyOf(event).data.attributes.properties.review_id).toBe(reviewId);
-      expect(bodyOf(requestFor("acme.zendesk.com")).ticket.comment.public).toBe(false);
-      expect(bodyOf(requestFor("acme.gorgias.com")).messages).toMatchObject([
-        { channel: "internal-note", from_agent: true },
-      ]);
     }
 
     it.each(["shopify", "commerce"] as const)(
