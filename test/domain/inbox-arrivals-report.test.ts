@@ -14,7 +14,12 @@ const header = {
 type Offer = { index: number; task: (typeof tasks)[number] };
 type Read = Offer & { lag: number; pool: number; total: number; phases: number[] };
 
-function arrivalBlock(perSecond: number, round: number, side: (typeof sides)[number], burst: boolean) {
+function arrivalBlock(
+  perSecond: number,
+  round: number,
+  side: (typeof sides)[number],
+  burst: boolean,
+) {
   const delayMs = perSecond === 40 ? 2 : 0;
   const count = side === "baseline" ? 6 : 3;
   const rows: Read[] = [];
@@ -78,7 +83,9 @@ function latency(values: number[]) {
 
 function scenario(perSecond: number, burst: boolean) {
   const blocks = [0, 1, 2, 3].flatMap((round) =>
-    (round % 2 ? sides.toReversed() : sides).map((side) => arrivalBlock(perSecond, round, side, burst)),
+    (round % 2 ? sides.toReversed() : sides).map((side) =>
+      arrivalBlock(perSecond, round, side, burst),
+    ),
   );
   const summaries = sides.flatMap((side) =>
     tasks.map((task) => {
