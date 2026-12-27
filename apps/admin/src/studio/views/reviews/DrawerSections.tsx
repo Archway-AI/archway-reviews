@@ -508,8 +508,13 @@ export function ReplyComposer(props: {
     (lint.clean || override) &&
     reviewed;
 
-  function clearDraft() {
+  function finishCommand() {
     commandId.current = null;
+    setHistoryCheck(0);
+  }
+
+  function clearDraft() {
+    finishCommand();
     setBody("");
     setRecipientEmail("");
     setPrivateDraft(false);
@@ -520,7 +525,7 @@ export function ReplyComposer(props: {
   function handleReplyError(error: unknown, attempt?: "first" | "retry"): never {
     // A definitive refusal cannot rule out delivery on an earlier attempt.
     if (refusedReplySource(error)) {
-      if (attempt === "first") commandId.current = null;
+      if (attempt === "first") finishCommand();
       setAiReview((current) => (current === "manual" ? current : "stale"));
       invalidate();
     } else if (attempt) {
@@ -531,7 +536,7 @@ export function ReplyComposer(props: {
         error.code === "invalid_content"
       ) {
         // The service validates the text and recipient before saving or sending.
-        commandId.current = null;
+        finishCommand();
       } else {
         setHistoryCheck((previous) => previous + 1);
       }
@@ -566,7 +571,7 @@ export function ReplyComposer(props: {
         const message = reply.notice;
         if (message) setNotices((current) => new Map(current).set(reply.id, message));
         if (bodyRef.current === submittedRef.current) clearDraft();
-        else commandId.current = null;
+        else finishCommand();
       },
     },
   );
@@ -599,7 +604,8 @@ export function ReplyComposer(props: {
     },
   );
 
-  const checkDelivery = send.error != null && commandId.current !== null;
+  // The action clears its last error as soon as a retry starts. Delivery is still uncertain.
+  const checkDelivery = historyCheck > 0;
   return (
     <SectionCard
       title="Reply to this review"
@@ -653,7 +659,7 @@ export function ReplyComposer(props: {
               draftSeqRef.current++;
               setBody(event.target.value);
               if (event.target.value === "" && aiReview === "manual") {
-                commandId.current = null;
+                finishCommand();
                 setPrivateDraft(false);
                 setRecipientEmail("");
               } else if (typeof aiReview === "object" && aiReview.checked) {

@@ -431,6 +431,19 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(body.value).toBe("Committed before the connection dropped.");
     expect(container.textContent).toContain("The last attempt may have succeeded");
     expect(postReply).toHaveBeenCalledOnce();
+
+    const pending = deferred<Awaited<ReturnType<ReviewsAdminClient["postReply"]>>>();
+    postReply.mockReturnValueOnce(pending.promise);
+    click(byText(container, "button", "Send reply"));
+    await settle();
+    expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    expect(history.textContent).toContain("Email requested");
+    expect(history.textContent).not.toContain("Show on site");
+    pending.reject(new ReviewsAdminApiError(409, "command_conflict", "Already attempted"));
+    await settle();
+    expect(container.textContent).toContain("The last attempt may have succeeded");
+    expect(history.textContent).not.toContain("Show on site");
   });
 
   it("retains the command UUID and pinned source when an AI reply's receipt is lost", async () => {
