@@ -1,5 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { StudioApp } from "../src/studio/StudioApp.tsx";
+import { useStudio } from "../src/studio/runtime.tsx";
+import { parseStudioSession } from "../src/studio/session.ts";
+import { STUDIO_VIEWS } from "../src/studio/views.ts";
 import { BulkFollowUp } from "../src/studio/views/reviews/BulkFollowUp.tsx";
 import { afterEach, expect, it, vi } from "vitest";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
@@ -7,7 +12,17 @@ import { ReviewsAdminApiError } from "../src/client.ts";
 import { FollowUpPanel } from "../src/studio/views/reviews/FollowUpPanel.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import { ReviewsView } from "../src/studio/views/ReviewsView.tsx";
-import { mount, byText, click, settle, setValue, runtimeFor, deferred } from "./dom-harness.tsx";
+import {
+  mount,
+  byText,
+  click,
+  settle,
+  setValue,
+  runtimeFor,
+  deferred,
+  textareaByLabel,
+} from "./dom-harness.tsx";
+import { setupStatus } from "./setup-fixture.ts";
 import type { ReviewWorkspace } from "../../../src/domain/review-views.ts";
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -16,9 +31,10 @@ afterEach(() => {
 });
 const sampleId = "rev-d-201";
 const mountPanel = (client: ReturnType<typeof createSampleReviewsAdminClient>) => {
-  const view = mount(<FollowUpPanel reviewId={sampleId} />, { client });
+  const onSaved = vi.fn();
+  const view = mount(<FollowUpPanel reviewId={sampleId} onSaved={onSaved} />, { client });
   mounted.push(view);
-  return view;
+  return { ...view, onSaved };
 };
 const saved: ReviewWorkspace = {
   version: 1,
@@ -90,7 +106,7 @@ it("loads a note on demand, saves it separately and exposes only badges in the l
   const client = createSampleReviewsAdminClient();
   const read = vi.spyOn(client, "getReviewFollowUp");
   const send = vi.spyOn(client, "postReply");
-  const { container: root, runtime } = mountPanel(client);
+  const { container: root, runtime, onSaved } = mountPanel(client);
   const button = (name: string) => byText<HTMLButtonElement>(root, "button", name);
   expect(read).not.toHaveBeenCalled();
   click(button("Open team follow-up"));
@@ -120,7 +136,8 @@ it("loads a note on demand, saves it separately and exposes only badges in the l
   expect(JSON.stringify(filtered)).not.toContain("For colleagues only");
   expect(await client.exportReviewRatings({ assignment: "mine" })).toHaveLength(1);
   expect(send).not.toHaveBeenCalled();
-  expect(runtime.invalidate).toHaveBeenCalled();
+  expect(onSaved).toHaveBeenCalledOnce();
+  expect(runtime.invalidate).not.toHaveBeenCalled();
 });
 
 it("stages a handoff, restores the draft on undo and saves the release and escalation together", async () => {
@@ -164,6 +181,116 @@ it("stages a handoff, restores the draft on undo and saves the release and escal
   expect(send).not.toHaveBeenCalled();
 });
 
+function ReviewsWithRecheck() {
+  const { invalidate } = useStudio();
+  return (
+    <>
+      <button onClick={invalidate}>Recheck tenant</button>
+      <ReviewsView />
+    </>
+  );
+}
+
+it("keeps a verified drawer, draft and filters through claim and handoff until tenant revalidation", async ({
+  onTestFinished,
+}) => {
+  const client = createSampleReviewsAdminClient();
+  await client.saveReviewFollowUp(sampleId, {
+    version: 0,
+    tags: [],
+    assignment: "keep",
+    escalated: true,
+    note: "",
+  });
+  const nextSetup = deferred<ReturnType<typeof setupStatus>>();
+  const write = client.saveReviewFollowUp;
+  const saves = vi.spyOn(client, "saveReviewFollowUp");
+  const setup = vi
+    .spyOn(client, "getSetupStatus")
+    .mockResolvedValueOnce(setupStatus())
+    .mockReturnValue(nextSetup.promise);
+  const list = vi.spyOn(client, "listDecidedReviews");
+  const send = vi.spyOn(client, "postReply");
+  const session = parseStudioSession({
+    mode: "live",
+    shopifyEmbedded: true,
+    shopifyApiKey: "test",
+    storeName: "Fieldwork Goods",
+    storeDomain: "fieldwork-goods.myshopify.com",
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  onTestFinished(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  act(() =>
+    root.render(
+      <StudioApp
+        session={session}
+        client={client}
+        views={{ ...STUDIO_VIEWS, reviews: ReviewsWithRecheck }}
+        initialLocation={{ route: "reviews", tab: "published", focus: false, embedded: true }}
+      />,
+    ),
+  );
+  await settle();
+  click(byText(container, "button", "Unassigned escalations"));
+  await settle();
+  const card = () => container.querySelector<HTMLElement>(`[data-review-card="${sampleId}"]`);
+  click(byText(card()!, "button", "Reply"));
+  await settle();
+  const drawer = document.querySelector<HTMLElement>("[data-review-drawer]")!;
+  const button = (name: string) => byText<HTMLButtonElement>(drawer, "button", name);
+  const reply = textareaByLabel(drawer, "Your reply");
+  setValue(reply, "Unsent draft");
+  click(button("Open team follow-up"));
+  await settle();
+  for (const action of ["Assign to me", "Hand off to team"]) {
+    const pending = deferred<void>();
+    saves.mockClear().mockImplementationOnce(async (id, edit) => {
+      await pending.promise;
+      return write(id, edit);
+    });
+    list.mockClear();
+    click(button(action));
+    const save = button("Save follow-up");
+    save.focus();
+    click(save);
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(textareaByLabel(drawer, "Private team note").disabled).toBe(true);
+    click(save);
+    expect(saves).toHaveBeenCalledOnce();
+    expect(list).not.toHaveBeenCalled();
+    if (action === "Hand off to team") reply.focus();
+    await act(async () => pending.resolve());
+    expect(drawer.isConnected).toBe(true);
+    expect(document.activeElement).toBe(action === "Assign to me" ? save : reply);
+    expect(save.hasAttribute("aria-disabled")).toBe(false);
+    expect(textareaByLabel(drawer, "Your reply").value).toBe("Unsent draft");
+    expect(setup).toHaveBeenCalledOnce();
+    expect(list).toHaveBeenCalledExactlyOnceWith({
+      assignment: "unassigned",
+      escalation: "open",
+      limit: 25,
+      offset: 0,
+    });
+    expect(Boolean(card())).toBe(action === "Hand off to team");
+  }
+  expect(send).not.toHaveBeenCalled();
+  click(byText(container, "button", "Recheck tenant"));
+  await settle();
+  expect(setup).toHaveBeenCalledTimes(2);
+  expect(drawer.isConnected).toBe(false);
+  expect(container.textContent).not.toContain("Unassigned escalations");
+  await act(async () =>
+    nextSetup.resolve(setupStatus({ host: { shopDomain: "other.myshopify.com" } })),
+  );
+  expect(container.textContent).not.toContain("Unassigned escalations");
+  expect(document.querySelector("[data-review-drawer]")).toBeNull();
+});
+
 it("keeps the draft when the receipt cannot confirm both handoff changes", async () => {
   const client = createSampleReviewsAdminClient();
   const claimed = await client.saveReviewFollowUp(sampleId, {
@@ -173,7 +300,7 @@ it("keeps the draft when the receipt cannot confirm both handoff changes", async
     escalated: false,
     note: "",
   });
-  const { container: root } = mountPanel(client);
+  const { container: root, onSaved } = mountPanel(client);
   const press = (label: string) => click(byText(root, "button", label));
   press("Open team follow-up");
   await settle();
@@ -189,6 +316,7 @@ it("keeps the draft when the receipt cannot confirm both handoff changes", async
   press("Save follow-up");
   await settle();
   expect(root.textContent).toContain("Could not confirm your changes");
+  expect(onSaved).not.toHaveBeenCalled();
   expect(root.querySelector("textarea")!.value).toBe("Private draft");
   expect(byText<HTMLButtonElement>(root, "button", "Save follow-up").disabled).toBe(true);
   press("Discard draft and reload");
@@ -229,7 +357,7 @@ it("preserves a conflicting draft until discarded and clears the panel on review
   click(byText(root, "button", "Discard draft and reload"));
   await settle();
   expect(root.querySelector("textarea")!.value).toBe("");
-  rerender(<FollowUpPanel reviewId="rev-d-202" />);
+  rerender(<FollowUpPanel reviewId="rev-d-202" onSaved={vi.fn()} />);
   expect(root.querySelector("textarea")).toBeNull();
 });
 
@@ -279,6 +407,48 @@ it("opens every unassigned escalation without carrying over an earlier filter or
     limit: 25,
     offset: 0,
   });
+});
+
+it("checks again for a colleague’s handoff when the empty queue is reopened", async () => {
+  const client = createSampleReviewsAdminClient();
+  const list = vi.spyOn(client, "listDecidedReviews");
+  const runtime = runtimeFor(client);
+  const view = mount(<ReviewsView />, {
+    runtime: { ...runtime, location: { ...runtime.location, tab: "published" } },
+  });
+  mounted.push(view);
+  await settle();
+  const open = async () => {
+    list.mockClear();
+    click(byText(view.container, "button", "Unassigned escalations"));
+    await settle();
+    expect(list).toHaveBeenCalledExactlyOnceWith({
+      assignment: "unassigned",
+      escalation: "open",
+      limit: 25,
+      offset: 0,
+    });
+  };
+  await open();
+  expect(view.container.querySelector("[data-review-card]")).toBeNull();
+  await client.saveReviewFollowUp(sampleId, {
+    version: 0,
+    tags: [],
+    assignment: "claim",
+    escalated: false,
+    note: "",
+  });
+  await client.saveReviewFollowUp(sampleId, {
+    version: 1,
+    tags: [],
+    assignment: "release",
+    escalated: true,
+    note: "",
+  });
+  await open();
+  expect(view.container.querySelector("[data-review-card]")?.getAttribute("data-review-card")).toBe(
+    sampleId,
+  );
 });
 
 it("previews across pages, keeps exclusions and requires confirmation to make changes", async () => {
@@ -337,7 +507,7 @@ it("keeps private team content and saved selections closed for a mismatched stor
   const view = mount(
     <>
       <ReviewsView />
-      <FollowUpPanel reviewId={sampleId} />
+      <FollowUpPanel reviewId={sampleId} onSaved={vi.fn()} />
       <BulkFollowUp page={page} options={{}} />
     </>,
     {

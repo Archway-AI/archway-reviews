@@ -464,9 +464,8 @@ function StoreDecidedTab() {
     setFilters({ ...INITIAL_DECIDED_FILTERS, ...v.filters });
   }, []);
   const drawerSessionRef = useRef(0);
-  const resource = useResource(decidedReviewsKey(filters), () =>
-    client.listDecidedReviews(decidedOptions(filters)),
-  );
+  const listKey = decidedReviewsKey(filters);
+  const resource = useResource(listKey, () => client.listDecidedReviews(decidedOptions(filters)));
   useEffect(() => {
     if (resource.settledFetchId > 0) {
       metaWrites.settleListFetch(resource.settledFetchId);
@@ -588,10 +587,12 @@ function StoreDecidedTab() {
           draft={searchDraft}
           layout={view}
           apply={(next, layout) => {
+            const firstPage = { ...next, offset: 0 };
             setSearchDraft(next.search);
             setView(layout);
             setHistory([]);
-            setFilters({ ...next, offset: 0 });
+            setFilters(firstPage);
+            if (decidedReviewsKey(firstPage) === listKey) resource.reload();
           }}
         />
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -982,6 +983,7 @@ function StoreDecidedTab() {
           listFetchGen={listFetchGen}
           onMetaWriteStart={metaWrites.start}
           onMetaWriteEnd={metaWrites.end}
+          onFollowUpSaved={resource.reload}
           startInReply={selected?.toReply === true}
           onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />

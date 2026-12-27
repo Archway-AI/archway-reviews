@@ -128,6 +128,7 @@ try {
       const openedId = await cards.first().getAttribute("data-review-card");
       assert(openedId);
       await byKey(openReview.first());
+      await body.fill("An unsent reply");
       await byKey(button("Open team follow-up"));
       await byKey(button("Assign to me"));
       await byKey(button("Save follow-up"));
@@ -149,6 +150,8 @@ try {
       await byKey(button("Save follow-up"));
       await drawer.getByText("Unassigned", { exact: true }).waitFor();
       const handoffMs = performance.now() - handoffStart;
+      assert.equal(await body.inputValue(), "An unsent reply");
+      assert(await button("Save follow-up").evaluate((el) => el === document.activeElement));
       await page.keyboard.press("Escape");
       await drawer.waitFor({ state: "hidden" });
       await byKey(button("Unassigned escalations"));

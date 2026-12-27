@@ -18,25 +18,26 @@ interface Draft {
   escalated: boolean;
 }
 
-export function FollowUpPanel(props: { reviewId: string; disabled?: boolean }) {
+interface FollowUpPanelProps {
+  reviewId: string;
+  disabled?: boolean;
+  onSaved: () => void;
+}
+
+export function FollowUpPanel(props: FollowUpPanelProps) {
   const tenant = useTenant();
   if (!canMutate(tenant)) return null;
   return (
     <VerifiedFollowUp key={tenant.state === "verified" ? tenant.tenantId : "sample"} {...props} />
   );
 }
-function VerifiedFollowUp({
-  reviewId,
-  disabled = false,
-}: {
-  reviewId: string;
-  disabled?: boolean;
-}) {
-  const { client, invalidate, notify } = useStudio();
+function VerifiedFollowUp({ reviewId, disabled = false, onSaved }: FollowUpPanelProps) {
+  const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [draft, setDraft] = useState<Draft>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const locked = busy || disabled;
   const epoch = useRef(0);
   useEffect(() => {
     setDraft(undefined);
@@ -55,7 +56,7 @@ function VerifiedFollowUp({
       .filter(Boolean) ?? [];
   const invalid = tags.length > 12 || !tags.every(validTag) || new Set(tags).size !== tags.length;
   async function request(edit?: FollowUpEdit) {
-    if (busy || disabled) return;
+    if (locked) return;
     const token = ++epoch.current;
     setError("");
     setBusy(true);
@@ -81,7 +82,7 @@ function VerifiedFollowUp({
       });
       if (edit) {
         notify({ tone: "ok", title: "Team follow-up saved" });
-        invalidate();
+        onSaved();
       }
     } catch (e) {
       if (epoch.current !== token) return;
@@ -111,16 +112,11 @@ function VerifiedFollowUp({
         </p>
       )}
       {!current ? (
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={disabled || busy}
-          onClick={() => void request()}
-        >
+        <Button variant="secondary" size="sm" disabled={locked} onClick={() => void request()}>
           {busy ? "Loading…" : "Open team follow-up"}
         </Button>
       ) : (
-        <fieldset disabled={busy || disabled} className="min-w-0 space-y-3 text-sm">
+        <fieldset className="min-w-0 space-y-3 text-sm">
           <div className="flex flex-wrap items-center gap-2">
             <span role="status" className="mr-auto min-w-0 [overflow-wrap:anywhere]">
               {handoff
@@ -140,6 +136,7 @@ function VerifiedFollowUp({
                 type="button"
                 variant="secondary"
                 size="sm"
+                disabled={locked}
                 onClick={() =>
                   setDraft({
                     ...current,
@@ -166,6 +163,7 @@ function VerifiedFollowUp({
                   type="button"
                   variant="secondary"
                   size="sm"
+                  disabled={locked}
                   onClick={() => setDraft({ ...current, assignment: handoff ? "keep" : "handoff" })}
                 >
                   {handoff ? "Undo assignment change" : "Hand off to team"}
@@ -183,6 +181,7 @@ function VerifiedFollowUp({
               <input
                 id={id}
                 value={current.tags}
+                disabled={locked}
                 maxLength={410}
                 className={inputClass}
                 placeholder="fit, packaging"
@@ -200,6 +199,7 @@ function VerifiedFollowUp({
                 id={id}
                 className={inputClass + " min-h-24"}
                 value={current.note}
+                disabled={locked}
                 maxLength={2000}
                 rows={3}
                 onChange={(e) => setDraft({ ...current, note: e.target.value })}
@@ -209,17 +209,20 @@ function VerifiedFollowUp({
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
-              disabled={handoff}
+              disabled={handoff || locked}
               checked={handoff || current.escalated}
               onChange={(e) => setDraft({ ...current, escalated: e.target.checked })}
             />{" "}
             Escalate for team review
           </label>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Keep focus while the request guard blocks repeat saves. */}
             <Button
               size="sm"
               type="button"
-              disabled={invalid || busy || disabled || !!error}
+              disabled={invalid || !!error}
+              aria-disabled={locked || undefined}
+              className="aria-disabled:pointer-events-none aria-disabled:opacity-50"
               onClick={() =>
                 void request({
                   version: current.saved.version,
@@ -233,7 +236,13 @@ function VerifiedFollowUp({
               {busy ? "Working…" : "Save follow-up"}
             </Button>
             {error && (
-              <Button size="sm" type="button" variant="secondary" onClick={() => void request()}>
+              <Button
+                size="sm"
+                type="button"
+                variant="secondary"
+                disabled={locked}
+                onClick={() => void request()}
+              >
                 Discard draft and reload
               </Button>
             )}
