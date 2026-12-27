@@ -19,6 +19,8 @@ The matcher accepts a limited set of direct Spanish statements about footwear, t
 
 A compound statement can contribute more than one direction. For example, “La horma es ancha, pero la puntera es estrecha.” contributes one wide and one narrow mention from a single review. Both citations include the complete sentence. Each clause on either side of a comma, semicolon, “y” or “pero” must independently describe fit. An explicit area can supply context when the shoe noun is omitted. “Puntera muy amplia” names the toe box. “Me quedan estrechas” alone is too vague. “De largo me quedan bien, pero de ancho me aprietan” contributes a single narrow observation with both clauses intact. An observation about length alone contributes no width evidence. An uncertain clause or later correction withholds all evidence, including earlier sentences.
 
+A try-on with a named shoe can introduce a width claim in the same sentence. Explicit length statements such as “De largo me van bien” can accompany a width observation. A recognized length alone contributes no width evidence. For paired observations both directions can count, and each direction cites the original sentence. Do not infer that an unrecognized review agreed with the reported trend.
+
 The rules miss informal descriptions, clauses that share a subject and untagged statements. They cannot reliably resolve sarcasm, every correction, mixed languages or incorrect language tags. No translation, general fit advice, automatic publication or new customer messaging is involved. Both commerce hosts were exercised locally with synthetic tenants. Live host acceptance, independent Spanish labeling and a licensed evaluation corpus remain open.
 
 ## Reproduction and measurements

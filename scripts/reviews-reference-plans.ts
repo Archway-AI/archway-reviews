@@ -583,7 +583,7 @@ export const localChecks: LocalCheck[] = [
     id: "C01",
     tasks: ["Cancel an order"],
     scope:
-      "Signed Shopify shell snapshots, late fulfillment and email eligibility after a durable claim and before capture transport.",
+      "Signed Shopify shell handles full and timestamp-only cancellations before creation. Direct Shopify requires a recorded order. Tests cover late fulfillment and the final email eligibility check before capture.",
     host: "Shopify Plus",
     files: [
       "test/service/r4-c-request-fencing.test.ts",
@@ -596,8 +596,8 @@ export const localChecks: LocalCheck[] = [
     tasks: ["Cancel an order"],
     host: "Archway Commerce",
     scope:
-      "Signed order snapshots with cancellation evidence and late delivery replay. Local capture only.",
-    files: ["test/service/requests-and-host.test.ts"],
+      "Signed Commerce cancellations before creation, including a timestamp-only event, and late delivery replay. Local capture only.",
+    files: ["test/service/requests-and-host.test.ts", "test/api/w2b-attribution-wiring.test.ts"],
   },
   {
     id: "C01",
@@ -865,7 +865,7 @@ export const localChecks: LocalCheck[] = [
     id: "A02",
     tasks: ["Identify emerging defects", "Compare equal windows", "Inspect variant evidence"],
     scope:
-      "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish requires direct claims throughout a review and misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
+      "English and opt-in Spanish width evidence in paired 28-day windows in Studio. Each period requires at least three matched reviews for a comparison. Spanish accepts explicit shoe and width claims with limited try-on and length context. It misses mixed content. Merchant recurrence requires complete samples. No causal claim.",
     files: [
       "test/service/fit-evidence.test.ts",
       "test/domain/fit-spanish.test.ts",
@@ -894,7 +894,7 @@ export const localChecks: LocalCheck[] = [
     id: "A03",
     tasks: ["Separate influenced revenue"],
     scope:
-      "Interaction attribution covers matched order lines, exclusions, cancellation and currency breakdowns. Checkout experiments use distinct exposed carts. Synthetic fixtures only.",
+      "Interaction attribution covers matched lines, exclusions and currency breakdowns. Signed Commerce and Shopify shell replays keep cancelled orders out of paid totals. Checkout experiments use distinct exposed carts. Synthetic fixtures only.",
     files: [
       "test/service/w2b-attribution.test.ts",
       "test/api/w2b-attribution-wiring.test.ts",
