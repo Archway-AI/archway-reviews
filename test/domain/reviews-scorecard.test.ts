@@ -288,7 +288,7 @@ it("keeps current fixture pointers separate from build results and host verifica
             "test/api/shopify-shell-bridge.test.ts",
             "test/service/requests-and-host.test.ts",
           ]
-        : ["test/service/requests-and-host.test.ts"],
+        : ["test/service/requests-and-host.test.ts", "test/api/w2b-attribution-wiring.test.ts"],
     );
     expect(files("Opt out of SMS")).toEqual(
       shopify
