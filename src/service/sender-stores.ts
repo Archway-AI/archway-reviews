@@ -199,7 +199,6 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           async recordResult(result, options) {
             await withTenantTransaction(pool, tenantId, async (db) => {
               if (!(await lockUnredactedTenant(db, tenantId))) return;
-              if (!(await lockReplyForSend(db, tenantId, scopedKey))) return;
               const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
                 `select record
                  from mail_send_idempotency
@@ -208,6 +207,10 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
                 [tenantId, scopedKey],
               );
               const existing = rows[0]?.record;
+              // An existing dispatch is locked through commit. Final erasure must
+              // delete that row, so an import holding the review need not block
+              // recording acceptance. Only a new row needs the parent lock.
+              if (!existing && !(await lockReplyForSend(db, tenantId, scopedKey))) return;
               const workspaceId = options?.workspaceId ?? existing?.workspaceId ?? tenantId;
               const occurredAtMs =
                 options?.occurredAtMs ?? existing?.occurredAtMs ?? clock.now().getTime();
