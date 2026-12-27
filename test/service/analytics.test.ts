@@ -305,6 +305,27 @@ describe("review analytics through the RLS-bound app role", () => {
     },
   );
 
+  it.each(["shopify", "commerce"] as const)(
+    "keeps a published order with a legacy product key out of the product breakdown on %s",
+    async (host) => {
+      const shopKey = host === "shopify" ? "legacy.myshopify.com" : "legacy.example.com";
+      const { id } = await w.core.createTenant({ host, shopKey });
+      await w.pool.query(
+        `insert into request (tenant_id, order_id, step, state, sent_at, submitted_at)
+         values ($1,'legacy','first','submitted',$2,$2)`,
+        [id, w.clock.now()],
+      );
+      const reviewId = await requestReview(id, "legacy", "old-sku");
+      await w.pool.query("update review set product_id='old sku' where tenant_id=$1 and id=$2", [
+        id,
+        reviewId,
+      ]);
+      const report = await read("30d", id);
+      expect(report.requests).toEqual({ sent: 1, reviewed: 1, previousSent: 0 });
+      expect(report.requestCohort).toMatchObject({ published: 1, products: [] });
+    },
+  );
+
   it("breaks top-five ties by product ID bytes and counts published orders beyond the cutoff", async () => {
     const { id } = await w.tenant();
     await w.pool.query(
