@@ -22,6 +22,7 @@ import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { hasNul, isSafeKey } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
 import { displayEvidence } from "../domain/reasons.ts";
+import { parseReplySource } from "../domain/reply-source.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
 import {
@@ -383,7 +384,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId= or ?batchId=
  *   GET  /v1/admin/products?search=&limit=
- *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId? }
+ *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId?, expectedSource? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *                                                                     or { shownOnSite: true }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
@@ -757,6 +758,9 @@ export function createAdminModerationHandler(
               shownOnSite: body.shownOnSite,
               emailed: body.emailed,
               ...(commandId !== undefined ? { commandId } : {}),
+              ...(body.expectedSource !== undefined
+                ? { expectedSource: parseReplySource(body.expectedSource) }
+                : {}),
               ...(typeof body.recipientEmail === "string"
                 ? { recipientEmail: body.recipientEmail }
                 : {}),

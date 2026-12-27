@@ -270,6 +270,40 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     return { tenantId, reviewId, capture, requests, replies, replyCount, keyring, expectedSource };
   }
 
+  async function checkedReplyWorld(host: "shopify" | "commerce") {
+    const t = await replyWorld(randomUUID() + ".example.org", host);
+    const handler = createAdminModerationHandler({
+      clock: w.clock,
+      core: w.core,
+      requests: t.requests,
+      replies: t.replies,
+      authenticate: async () => ({ tenantId: t.tenantId, actor: moderator }),
+    });
+    const post = (body: unknown) =>
+      handler(
+        new Request(`https://reviews.example.org/v1/admin/reviews/${t.reviewId}/replies`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+      );
+    const effects = async () => {
+      const { rows } = await w.pool.query<{ replies: number; commands: number; events: number }>(
+        `select (select count(*)::int from reply where review_id=$1) as replies,
+                  (select count(*)::int from reply_command where review_id=$1) as commands,
+                  (select count(*)::int from outbox where review_id=$1) as events`,
+        [t.reviewId],
+      );
+      return { ...rows[0]!, sends: t.capture.sent.length };
+    };
+    const input = {
+      ...emailedReply("sam@example.com"),
+      shownOnSite: true,
+      commandId: randomUUID(),
+      expectedSource: t.expectedSource,
+    };
+    return { ...t, post, effects, input };
+  }
+
   describe("posting a reply against the checked review", () => {
     const destinations = [
       [true, false],
@@ -277,42 +311,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       [true, true],
     ] as const;
 
-    async function target(host: "shopify" | "commerce") {
-      const t = await replyWorld(randomUUID() + ".example.org", host);
-      const handler = createAdminModerationHandler({
-        clock: w.clock,
-        core: w.core,
-        requests: t.requests,
-        replies: t.replies,
-        authenticate: async () => ({ tenantId: t.tenantId, actor: moderator }),
-      });
-      const post = (body: unknown) =>
-        handler(
-          new Request(`https://reviews.example.org/v1/admin/reviews/${t.reviewId}/replies`, {
-            method: "POST",
-            body: JSON.stringify(body),
-          }),
-        );
-      const effects = async () => {
-        const { rows } = await w.pool.query<{ replies: number; commands: number; events: number }>(
-          `select (select count(*)::int from reply where review_id=$1) as replies,
-                  (select count(*)::int from reply_command where review_id=$1) as commands,
-                  (select count(*)::int from outbox where review_id=$1) as events`,
-          [t.reviewId],
-        );
-        return { ...rows[0]!, sends: t.capture.sent.length };
-      };
-      const input = {
-        ...emailedReply("sam@example.com"),
-        shownOnSite: true,
-        commandId: randomUUID(),
-        expectedSource: t.expectedSource,
-      };
-      return { ...t, post, effects, input };
-    }
-
     it("refuses malformed source and missing retry identity before any effect", async () => {
-      const t = await target("commerce");
+      const t = await checkedReplyWorld("commerce");
       const before = await t.effects();
       const { decisionId } = t.expectedSource;
       for (const expectedSource of [
@@ -328,6 +328,12 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         expect(await result.json()).toMatchObject({ error: "invalid_command" });
       }
       expect((await t.post({ ...t.input, commandId: undefined })).status).toBe(400);
+      const wrongRevision = await t.post({
+        ...t.input,
+        expectedSource: { decisionId, revision: 2 },
+      });
+      expect(wrongRevision.status).toBe(409);
+      expect(await wrongRevision.json()).toEqual({ error: "stale_revision" });
       await expect(
         t.replies.postReply(
           t.tenantId,
@@ -346,7 +352,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       "withholds all %s destinations after publication or redecision and refuses private evidence",
       async (host) => {
         for (const change of ["edit", "unrelated", "personal_info"] as const) {
-          const t = await target(host);
+          const t = await checkedReplyWorld(host);
           if (change === "edit") {
             await w.core.submitRevision(t.tenantId, t.reviewId, {
               rating: 2,
@@ -389,7 +395,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     it.each(["shopify", "commerce"] as const)(
       "allows one checked %s send per command against the decided version despite a pending edit",
       async (host) => {
-        const t = await target(host);
+        const t = await checkedReplyWorld(host);
         await w.core.submitRevision(t.tenantId, t.reviewId, {
           rating: 1,
           body: "Awaiting moderation.",
@@ -408,7 +414,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     );
 
     it("keeps an accepted email private after a mid-send change without sending again", async () => {
-      const t = await target("shopify");
+      const t = await checkedReplyWorld("shopify");
       let events = -1;
       const replies = createReplyService({
         pool: w.pool,

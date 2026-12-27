@@ -6,8 +6,10 @@ import { emailHmac, isSingleEmailAddress, normalizeEmail } from "../domain/email
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
+import { assertReplySource, parseReplySource, type ReplySource } from "../domain/reply-source.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { decidedReview } from "../store/qa-and-ai.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive, lockActiveTenantGeneration } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
@@ -37,6 +39,8 @@ const EMAILED_NOT_SHOWN =
 export interface PostReplyInput {
   /** Reuse for retries of a single draft. Previously accepted commands fail closed. */
   readonly commandId?: string;
+  /** The decision reviewed with an AI draft. Requires a command ID. */
+  readonly expectedSource?: ReplySource;
   readonly body: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
@@ -117,7 +121,12 @@ interface LockedReview {
   readonly orderId: string | null;
 }
 
-async function lockLiveReview(db: Db, tenantId: string, reviewId: string): Promise<LockedReview> {
+async function lockLiveReview(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  expectedSource?: ReplySource,
+): Promise<LockedReview> {
   const { rows } = await db.query<LockedReview & { state: string }>(
     `select state, product_id as "productId", author_email_hmac as "authorEmailHmac",
             author_customer_id as "authorCustomerId", order_id as "orderId"
@@ -127,6 +136,12 @@ async function lockLiveReview(db: Db, tenantId: string, reviewId: string): Promi
   );
   const review = rows[0];
   if (!review || review.state === "erased") throw new ReviewError("not_found");
+  if (expectedSource) {
+    const source = await decidedReview(db, tenantId, reviewId);
+    if (source.effectiveReason === "personal_info")
+      throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
+    assertReplySource(expectedSource, source);
+  }
   return review;
 }
 
@@ -218,7 +233,10 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
     async postReply(tenantId, reviewId, input, actor) {
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      if (input.commandId !== undefined && !isUuid(input.commandId))
+      const { commandId } = input;
+      const expectedSource =
+        input.expectedSource === undefined ? undefined : parseReplySource(input.expectedSource);
+      if (commandId === undefined ? expectedSource !== undefined : !isUuid(commandId))
         throw new ReviewError("invalid_command", { field: "commandId" });
       const body = checkReplyBody(input.body, actor, input.leadOverride);
       if (input.emailed && !input.recipientEmail) {
@@ -237,7 +255,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       let productId: string | null = null;
       const reply = await withTenantTransaction(pool, tenantId, async (db) => {
         lifecycleGeneration = await lockActiveTenantGeneration(db, tenantId);
-        const review = await lockLiveReview(db, tenantId, reviewId);
+        const review = await lockLiveReview(db, tenantId, reviewId, expectedSource);
         productId = review.productId;
         if (input.emailed) {
           await assertRecipientMayBeEmailed(
@@ -259,12 +277,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           [tenantId, reviewId, input.shownOnSite && !emailing, input.emailed, body, actor.id, now],
         );
         const inserted = rows[0]!;
-        if (input.commandId !== undefined) {
+        if (commandId !== undefined) {
           // A conflict rolls back the tentative reply before any public event or send.
           const claim = await db.query(
             `insert into reply_command (tenant_id, command_id, review_id, reply_id)
              values ($1,$2,$3,$4) on conflict do nothing`,
-            [tenantId, input.commandId, reviewId, inserted.id],
+            [tenantId, commandId, reviewId, inserted.id],
           );
           if (claim.rowCount !== 1)
             throw new ReviewError("command_conflict", { reason: "reply_already_attempted" });
@@ -357,14 +375,17 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           if ((await lockActiveTenantGeneration(db, tenantId)) !== lifecycleGeneration) {
             throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
           }
-          const review = await lockLiveReview(db, tenantId, reviewId);
+          const review = await lockLiveReview(db, tenantId, reviewId, expectedSource);
           await showOnSite(db, tenantId, reviewId, reply.id, review.productId, now);
           return { ...reply, shownOnSite: true };
         });
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         console.error("An emailed reply could not be shown on the site", code);
-        return { ...reply, notice: EMAILED_NOT_SHOWN };
+        const notice = expectedSource
+          ? "The email was sent, so do not send it again. Check the latest review and the reply before deciding whether to show it on your site."
+          : EMAILED_NOT_SHOWN;
+        return { ...reply, notice };
       }
     },
 
