@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createCollectionHandler } from "../../src/api/collection.ts";
 import { createWebhooksHandler, signSesFeedback } from "../../src/api/webhooks.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -38,8 +39,14 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
   });
   afterAll(() => w.close());
 
-  async function setup(reminders: 0 | 1 | 2, requestKeys = keyring) {
-    const { id: tenantId, publicKey } = await w.tenant();
+  async function setup(
+    reminders: 0 | 1 | 2,
+    requestKeys = keyring,
+    host: "shopify" | "commerce" = "shopify",
+    email = `buyer-${randomUUID()}@example.com`,
+  ) {
+    const shopKey = `${randomUUID()}.example.com`;
+    const { id: tenantId, publicKey } = await w.core.createTenant({ host, shopKey });
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -74,7 +81,6 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       senderHmacSecret: "sender-hmac-secret-32bytes-test!",
       appBaseUrl: "https://reviews.example.com",
     });
-    const email = `buyer-${randomUUID()}@example.com`;
     const orderId = `ord-${randomUUID()}`;
     await requests.recordOrderCreated(tenantId, {
       orderId,
@@ -86,7 +92,8 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
     });
     await requests.handleFulfillmentDelivered(tenantId, orderId);
-    const sentTo = () => capture.sent.filter((m) => m.toEmail === email);
+    const sentTo = () =>
+      capture.sent.filter((m) => m.workspaceId === tenantId && m.toEmail === email);
     const steps = async () =>
       (
         await w.pool.query<{ step: string; state: string; exit_reason: string | null }>(
@@ -117,6 +124,7 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
     return {
       tenantId,
       publicKey,
+      shopKey,
       orderId,
       email,
       capture,
@@ -356,6 +364,147 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
         { step: "reminder", state: "sent", exit_reason: null },
         { step: "reminder_2", state: "not_requested", exit_reason: "already_reviewed" },
       ]);
+    },
+  );
+
+  async function suppressions(tenantId: string) {
+    const { rows } = await w.pool.query(
+      "select reason, source, suppressed_at, xmin::text as version from mail_suppression_v2 where tenant_id=$1",
+      [tenantId],
+    );
+    return rows;
+  }
+
+  it.each(["shopify", "commerce"] as const)(
+    "one-click retries on %s preserve the first opt-out and stop a resumed reminder only in that shop",
+    async (host) => {
+      const t = await setup(1, keyring, host);
+      const other = await setup(1, keyring, host === "shopify" ? "commerce" : "shopify", t.email);
+      const handler = createCollectionHandler({
+        requests: t.requests,
+        collection: createCollectionService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+        }),
+      });
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("first");
+      expect(t.sentTo()).toHaveLength(1);
+      await t.checkpoint("reminder");
+      const mail = t.sentTo()[0]!;
+      const link = mail.headers["List-Unsubscribe"]!.slice(1, -1);
+      expect(mail.headers["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
+      expect((await handler(new Request(link))).status).toBe(200);
+      expect(await suppressions(t.tenantId)).toEqual([]);
+
+      async function unsubscribe() {
+        const result = await handler(
+          new Request(link, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: mail.headers["List-Unsubscribe-Post"]!,
+          }),
+        );
+        expect(result.status).toBe(200);
+        expect(await result.json()).toEqual({ unsubscribed: true });
+      }
+
+      await unsubscribe();
+      const original = await suppressions(t.tenantId);
+      expect(original).toMatchObject([
+        { reason: "unsubscribe", source: "rfc8058_one_click", suppressed_at: w.clock.now() },
+      ]);
+      w.clock.advance(DAY);
+      await Promise.all([unsubscribe(), unsubscribe()]);
+      if (process.env.REVIEWS_UNSUBSCRIBE_BENCH === "1") {
+        const elapsedMs = [];
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 100; i++) {
+          const start = performance.now();
+          await unsubscribe();
+          elapsedMs.push(performance.now() - start);
+        }
+        const usage = process.cpuUsage(cpu);
+        const sorted = elapsedMs.toSorted((a, b) => a - b);
+        console.info(
+          JSON.stringify({
+            operation: "unsubscribe-replay",
+            host,
+            p50Ms: sorted[49],
+            p95Ms: sorted[94],
+            p99Ms: sorted[98],
+            nodeCpuMs: (usage.user + usage.system) / 1000,
+            nodePeakRssKiB: process.resourceUsage().maxRSS,
+            elapsedMs,
+          }),
+        );
+      }
+      w.clock.advance(2 * DAY);
+      await t.requests.processDueJobs("reminders");
+      await t.requests.processDueJobs("retry");
+      expect(t.sentTo()).toHaveLength(1);
+      expect((await t.steps()).at(-1)).toEqual({
+        step: "reminder",
+        state: "not_requested",
+        exit_reason: "suppressed",
+      });
+      expect(
+        t.capture.sent.filter((m) => m.workspaceId === other.tenantId).map((m) => m.toEmail),
+      ).toEqual([t.email, t.email]);
+      expect(await suppressions(other.tenantId)).toEqual([]);
+      expect(await suppressions(t.tenantId)).toEqual(original);
+    },
+  );
+
+  it.each(["import", "complaint"] as const)(
+    "one-click preserves earlier %s evidence and still permits stronger suppression",
+    async (existing) => {
+      const t = await setup(0);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("first");
+      const mail = t.sentTo()[0]!;
+      const token = new URL(mail.headers["List-Unsubscribe"]!.slice(1, -1)).searchParams.get(
+        "token",
+      )!;
+      const feedback = {
+        workspaceId: t.tenantId,
+        email: t.email,
+        provider: "capture",
+        providerMessageId: mail.providerMessageId,
+      } as const;
+      if (existing === "import") {
+        const input = {
+          vendor: "okendo",
+          host: "shopify",
+          shopKey: t.shopKey,
+          rows: [
+            {
+              channel: "email",
+              address: t.email,
+              optOut: true,
+              optedOutAt: w.clock.now().toISOString(),
+            },
+          ],
+        };
+        const { planHash } = await t.requests.importOptOuts(t.tenantId, lead, {
+          ...input,
+          mode: "preview",
+        });
+        await t.requests.importOptOuts(t.tenantId, lead, { ...input, mode: "apply", planHash });
+      } else {
+        await t.requests.sender.handleFeedback({ ...feedback, kind: "complaint" });
+      }
+      const before = await suppressions(t.tenantId);
+      expect(before).toMatchObject([
+        existing === "import" ? { source: "import:okendo" } : { reason: "spam_complaint" },
+      ]);
+      w.clock.advance(DAY);
+      expect((await t.requests.handleOneClickUnsubscribe(token)).ok).toBe(true);
+      expect(await suppressions(t.tenantId)).toEqual(before);
+      await t.requests.sender.handleFeedback({ ...feedback, kind: "hard_bounce" });
+      expect(await suppressions(t.tenantId)).toMatchObject([{ reason: "hard_bounce" }]);
     },
   );
 
