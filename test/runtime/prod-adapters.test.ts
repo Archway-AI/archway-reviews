@@ -2249,6 +2249,7 @@ describe("database role preflight", () => {
         `Database role ${role} lacks select, insert or delete on moderation_alert.`,
         `Database role ${role} lacks select, insert, update or delete on product_name.`,
         `Database role ${role} lacks usage on sequence product_ai_summary_generation_seq.`,
+        `Database role ${role} requires migration 0065 and the erased order reward grants.`,
       ]);
       await client.query("reset role");
       await client.query(
@@ -2257,6 +2258,8 @@ describe("database role preflight", () => {
       await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
       await client.query(`grant select, insert, update, delete on product_name to ${role}`);
       await client.query(`grant usage on sequence product_ai_summary_generation_seq to ${role}`);
+      await client.query(`grant select, insert, delete on review_erased_order_key to ${role}`);
+      await client.query(`grant select, insert on review_erased_order_reward to ${role}`);
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),

@@ -2297,6 +2297,7 @@ export async function databaseRoleProblems(
     moderationAlert: boolean | null;
     productName: boolean | null;
     summarySequence: boolean | null;
+    rewardMarkers: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
        array(
@@ -2322,7 +2323,11 @@ export async function databaseRoleProblems(
         from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "productName",
        has_sequence_privilege(
          current_user, to_regclass('public.product_ai_summary_generation_seq'), 'usage'
-       ) as "summarySequence"
+       ) as "summarySequence",
+       (select bool_and(coalesce(has_table_privilege(current_user, to_regclass(t.name), p.privilege), false))
+          from (values ('public.review_erased_order_key', array['select','insert','delete']),
+                       ('public.review_erased_order_reward', array['select','insert'])) as t(name, required)
+          cross join lateral unnest(t.required) as p(privilege)) as "rewardMarkers"
      from pg_roles r where r.rolname = current_user`,
     [lookups],
   );
@@ -2357,6 +2362,11 @@ export async function databaseRoleProblems(
   if (row.summarySequence !== true) {
     problems.push(
       `Database role ${row.role} lacks usage on sequence product_ai_summary_generation_seq.`,
+    );
+  }
+  if (row.rewardMarkers !== true) {
+    problems.push(
+      `Database role ${row.role} requires migration 0065 and the erased order reward grants.`,
     );
   }
   const unforced = await db.query<{ relname: string }>(

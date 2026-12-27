@@ -497,6 +497,13 @@ describe("PR #16 security audit hardening suite", () => {
       expect(await databaseRoleProblems(client, { video: true })).toEqual([]);
       await client.query("reset role");
       await client.query("begin");
+      await client.query("revoke insert on public.review_erased_order_reward from reviews_app");
+      await client.query("set local role reviews_app");
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([
+        "Database role reviews_app requires migration 0065 and the erased order reward grants.",
+      ]);
+      await client.query("reset role");
+      await client.query("grant insert on public.review_erased_order_reward to reviews_app");
       await client.query("revoke delete on public.product_rating_sync_state from reviews_app");
       await client.query("set local role reviews_app");
       expect(await databaseRoleProblems(client, { video: true })).toEqual([
