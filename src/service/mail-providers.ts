@@ -98,6 +98,21 @@ function outcomeOf(status: number): FailedMailOutcome {
   return refused ? "refused" : "unknown";
 }
 
+/** The connection never opened, so the mail service saw nothing. `fetch` puts the code on the cause. */
+const NEVER_CONNECTED = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function outcomeOfThrown(error: unknown): FailedMailOutcome {
+  const codes = [error, isRecord(error) ? error.cause : null].map((e) => isRecord(e) && e.code);
+  return codes.some((code) => typeof code === "string" && NEVER_CONNECTED.has(code))
+    ? "refused"
+    : "unknown";
+}
+
 async function postMail(
   fetchImpl: typeof fetch,
   url: string,
@@ -113,8 +128,8 @@ async function postMail(
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch {
-    throw new MailDeliveryError("Mail delivery failed", "unknown");
+  } catch (error) {
+    throw new MailDeliveryError("Mail delivery failed", outcomeOfThrown(error));
   }
 }
 
@@ -527,9 +542,9 @@ export function createKlaviyoEventMailProvider(options: {
         let status: number;
         try {
           ({ status } = await transport({ url, pinnedIp, headers, body, timeoutMs }));
-        } catch {
+        } catch (error) {
           lastStatus = null;
-          outcome = "unknown";
+          if (outcomeOfThrown(error) === "unknown") outcome = "unknown";
           continue;
         }
         if (status >= 200 && status < 300) return { providerMessageId: `klaviyo:${uniqueId}` };

@@ -292,6 +292,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       let lifecycleGeneration: string | undefined;
       let productId: string | null = null;
       let repeated = false;
+      // An earlier call started this email, and we have no record of how it ended.
+      let inDoubt = false;
       // Stays undefined when the mail service may have the email but did not say so.
       let result: SendEmailResult | undefined;
       const reply = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -312,7 +314,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
               send.recipientEmailHmac ===
                 deriveWorkspaceEmailHmac(senderHmacSecret!, tenantId, input.recipientEmail!));
           if (!sameReply) throw replyIdTaken();
-        } else if (send?.state === "unknown") {
+        } else if (send && send.state !== "completed") {
           // Only a refused email leaves its record without a reply.
           throw notDelivered("rejected");
         }
@@ -330,7 +332,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
         if (kept) {
           repeated = true;
           // While the first call still sends, asking the sender again waits for the same answer.
-          if (send && send.state !== "dispatching") result = send.result;
+          inDoubt = send?.state === "dispatching";
+          if (send && !inDoubt) result = send.result;
           return kept;
         }
 
@@ -431,6 +434,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           throw repeated ? error : await withdraw(error);
         }
       }
+      // A store that changed its mail service is turned away before its earlier email is looked up.
+      if (inDoubt && !result?.ok) result = undefined;
       const confirmed = result !== undefined && result.status !== "unknown";
       if (result && confirmed && !(result.ok && ["sent", "queued"].includes(result.status))) {
         throw await withdraw(notDelivered(result.status, result.suppressReason));

@@ -166,6 +166,33 @@ describe("a reply that is sent again", () => {
     }
   }
 
+  /** Runs a call whose email gets an answer that we then cannot record. */
+  async function unrecorded(call: () => Promise<Response>) {
+    const holder = await w.pool.connect();
+    const mail = holdAnswer();
+    try {
+      const response = call();
+      await mail.reached;
+      await holder.query("begin");
+      await holder.query("select 1 from tenant where id = $1 for update", [store.id]);
+      mail.release();
+      return await response;
+    } finally {
+      await holder.query("rollback");
+      holder.release();
+    }
+  }
+
+  async function changeMailService() {
+    const { core } = composeReviewsApp(impatient, config, w.clock, { mailProvider });
+    const { profile, version } = await core.exportProfile(store.id);
+    const requestPolicy = { ...profile.requestPolicy, senderAdapter: "resend" as const };
+    const proposal = { ...profile, requestPolicy };
+    const { planHash } = await core.planProfile(store.id, proposal);
+    const expected = { tenantId: store.id, baseVersion: version, planHash };
+    await core.applyProfile(store.id, proposal, expected, lead);
+  }
+
   it.each([
     ["never comes", () => Promise.reject(new DOMException("timed out", "TimeoutError"))],
     ["is a 500", async () => new Response("oops", { status: 500 })],
@@ -347,18 +374,48 @@ describe("a reply that is sent again", () => {
   it("keeps an emailed reply that is sent again after the store changed its mail service", async () => {
     const id = randomUUID();
     expect((await post(id)).status).toBe(201);
-    const { core } = composeReviewsApp(impatient, config, w.clock, { mailProvider });
-    const { profile, version } = await core.exportProfile(store.id);
-    const requestPolicy = { ...profile.requestPolicy, senderAdapter: "resend" as const };
-    const proposal = { ...profile, requestPolicy };
-    const { planHash } = await core.planProfile(store.id, proposal);
-    const expected = { tenantId: store.id, baseVersion: version, planHash };
-    await core.applyProfile(store.id, proposal, expected, lead);
+    await changeMailService();
 
     expect((await post(randomUUID())).status).toBe(400);
     expect(await answer(await post(id))).toMatchObject({ id, emailed: true });
     expect(await listed()).toEqual([expect.objectContaining({ id })]);
     expect(mailService.emails).toEqual([TEXT]);
+  });
+
+  it("keeps it too when our record of that email could not be saved", async () => {
+    const id = randomUUID();
+    expect((await unrecorded(() => post(id))).status).toBe(201);
+    await changeMailService();
+
+    const repeat = await post(id);
+    expect(repeat.status).toBe(201);
+    expect(await answer(repeat)).toMatchObject({ id, emailUnconfirmed: true });
+    expect(await listed()).toEqual([expect.objectContaining({ id })]);
+    expect(mailService.emails).toEqual([TEXT]);
+  });
+
+  it("says again that nothing was sent when the refusal could not be recorded", async () => {
+    const id = randomUUID();
+    mailService.answer = refuse;
+    expect((await unrecorded(() => post(id, { shownOnSite: true }))).status).toBe(400);
+
+    mailService.answer = accept;
+    const repeat = await post(id, { shownOnSite: true });
+    expect(repeat.status).toBe(400);
+    expect(await repeat.json()).toMatchObject({ detail: { reason: "reply_not_delivered" } });
+    expect(await listed()).toEqual([]);
+  });
+
+  it("withdraws a reply when the mail service cannot be reached, and a new try is sent", async () => {
+    const cause = Object.assign(new Error("connect"), { code: "ECONNREFUSED" });
+    mailService.answer = () => Promise.reject(new TypeError("fetch failed", { cause }));
+    expect((await post(randomUUID(), { shownOnSite: true })).status).toBe(400);
+    expect(await listed()).toEqual([]);
+
+    mailService.answer = accept;
+    const id = randomUUID();
+    expect((await post(id, { shownOnSite: true })).status).toBe(201);
+    expect(await listed()).toEqual([expect.objectContaining({ id, shownOnSite: true })]);
   });
 
   it("emails once when an MCP client sends the same reply again", async () => {

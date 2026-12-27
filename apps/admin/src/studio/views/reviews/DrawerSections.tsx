@@ -407,7 +407,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
   const openHere = openReplies.filter((open) => open.reviewId === reviewId);
   // Sent again unchanged, it is the same reply to the server, which emails it once.
   const same = openHere.find((open) => open.text === text && open.to === to);
-  const mayEmailTwice = emailed && !same && openHere.some((open) => open.to !== null);
+  const mayEmailTwice =
+    emailed && text !== "" && !same && openHere.some((open) => open.to !== null);
 
   const send = useAction(
     async () => {
@@ -424,7 +425,12 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           ...(to === null ? {} : { recipientEmail: to }),
           ...(override && !lint.clean ? { leadOverride: true } : {}),
         });
-        setOpenReplies(others.filter((open) => open.reviewId !== reviewId));
+        // Once an email surely reached the buyer, the next one is another message.
+        const emailSure = to !== null && !reply.emailUnconfirmed;
+        setOpenReplies([
+          ...others.filter((open) => open.reviewId !== reviewId || !emailSure),
+          ...(reply.emailUnconfirmed ? [{ id, reviewId, text, to }] : []),
+        ]);
         return reply;
       } catch (error) {
         const closed = same ? isAnswerAboutReply(error) : isDefiniteWriteRejection(error);

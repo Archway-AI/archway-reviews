@@ -24,6 +24,7 @@ const sent: Answer = async () => ({});
 const gaveUp: Answer = async () => {
   throw new ReviewsAdminApiError(502, "upstream_unavailable", "the Studio stopped waiting");
 };
+const inDoubt: Answer = async () => ({ notice: "It may have arrived.", emailUnconfirmed: true });
 const offline: Answer = async () => {
   throw new TypeError("Failed to fetch");
 };
@@ -165,6 +166,40 @@ describe("sending a reply again", () => {
       expect(view.text()).not.toContain(WARNING);
     },
   );
+
+  it("stays the same reply when the server could not confirm the email", async () => {
+    const view = await composer(inDoubt, inDoubt, sent, sent);
+    const first = await view.send();
+    expect(view.text()).not.toContain(WARNING);
+    view.write("Sorry.");
+    expect(await view.send()).toBe(first);
+
+    view.write("Sorry, Sam.");
+    expect(view.text()).toContain(WARNING);
+    expect(await view.send()).not.toBe(first);
+
+    // The buyer has this one, and what comes next is another message.
+    view.write("One more thing.");
+    expect(view.text()).not.toContain(WARNING);
+  });
+
+  it("still knows the email in doubt after a reply that was only for the site", async () => {
+    const view = await composer(gaveUp, sent, sent);
+    const email = () =>
+      click(view.container.querySelector('[aria-label="Email privately to buyer"]') as Element);
+    const first = await view.send();
+    email();
+    if (!view.container.querySelector('[aria-label="Show publicly on site"][aria-checked="true"]'))
+      view.toggleSite();
+    expect(await view.send()).not.toBe(first);
+
+    email();
+    view.writeTo("sam@example.com");
+    view.write("Sorry, Sam.");
+    expect(view.text()).toContain(WARNING);
+    view.write("Sorry.");
+    expect(await view.send()).toBe(first);
+  });
 
   it("does not warn when no email can be sent twice", async () => {
     const view = await composer(gaveUp);

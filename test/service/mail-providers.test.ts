@@ -121,6 +121,9 @@ describe("mail headers", () => {
 
 describe("what is known about an email whose send failed", () => {
   const lost = new DOMException("timed out", "TimeoutError");
+  const UNREACHABLE = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"];
+  const closed = Object.assign(new Error("connect"), { code: "ECONNREFUSED" });
+  const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
   const tenantKey = "8d0f5c1e-6d0b-4b0e-9d8e-0c7f1d2a3b4c";
   const services = {
     Resend: (fetch: typeof globalThis.fetch) =>
@@ -160,6 +163,11 @@ describe("what is known about an email whose send failed", () => {
       expect(await failure(answer)).toMatchObject({ outcome: "unknown" });
     });
 
+    it.each(UNREACHABLE)("did not send it when the connection failed with %s", async (code) => {
+      const failed = new TypeError("fetch failed", { cause: Object.assign(new Error(), { code }) });
+      expect(await failure(() => Promise.reject(failed))).toMatchObject({ outcome: "refused" });
+    });
+
     it.each([400, 401, 403, 422, 429])("did not send it after a %i", async (status) => {
       expect(await failure(async () => new Response(null, { status }))).toMatchObject({
         outcome: "refused",
@@ -184,6 +192,8 @@ describe("what is known about an email whose send failed", () => {
     { answers: [503, 429, 429], outcome: "unknown" },
     { answers: [429, 409], outcome: "unknown" },
     { answers: [lost, lost, lost], outcome: "unknown" },
+    { answers: [closed, closed, closed], outcome: "refused" },
+    { answers: [closed, reset, closed], outcome: "unknown" },
   ])("counts every try inside Klaviyo: $answers is $outcome", async ({ answers, outcome }) => {
     const left = [...answers];
     const klaviyo = createKlaviyoEventMailProvider({
