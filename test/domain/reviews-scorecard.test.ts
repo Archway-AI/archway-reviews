@@ -286,6 +286,7 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Transfer opt-outs")).toEqual(["test/api/opt-out-import.test.ts"]);
     expect(files("Show variant questions")).toContain("scripts/check-question-targets.mjs");
     expect(files("Show category questions")).toEqual([]);
+    expect(files("Compare distributions")).toEqual(["test/api/custom-questions.test.ts"]);
     expect(files("Undo a bulk action")).toContain("apps/admin/test/w0d-queue-bulk.test.tsx");
     expect(files("Repeat with ratings permuted")).toContain(
       "test/service/w0d-bulk-moderation.test.ts",

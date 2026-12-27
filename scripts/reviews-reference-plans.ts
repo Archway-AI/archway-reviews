@@ -675,6 +675,13 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C04",
+    tasks: ["Compare distributions"],
+    scope:
+      "Public per-question counts and percentages on two local host tenants sharing product and order IDs. Check edits, unpublishing, erasure, multi-select totals and card visibility. Aggregate profile answers can count even when hidden on individual cards.",
+    files: ["test/api/custom-questions.test.ts"],
+  },
+  {
+    id: "C04",
     tasks: ["Show variant questions", "Edit answers"],
     scope:
       "Unambiguous purchased variants, edits and retargeting on synthetic orders. No category targeting or installed host evidence.",

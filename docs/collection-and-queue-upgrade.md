@@ -31,3 +31,11 @@ pnpm build:admin
 node scripts/check-question-targets.mjs
 node scripts/check-studio-inbox.mjs
 ```
+
+## Compare product answer distributions
+
+Use the product's public `attribute-summary` response. Compare the number of responses on each question. The denominator excludes buyers who skipped that question. A multi-select response can contribute to several options, so their percentages may sum to more than 100. A five-point scale is the buyer's answer to that question. It is separate from the review rating.
+
+An answer with card display off still contributes to the aggregate. Changing that setting later does not expose the earlier individual value on the review card. If aggregation itself would reveal sensitive information about a small cohort, avoid collecting that attribute. The synthetic check establishes no minimum group size.
+
+Run `pnpm test --maxWorkers=1 test/api/custom-questions.test.ts` with PostgreSQL 18. Two stores share product and order IDs. A pending review does not enter the public totals. Editing an answer, unpublishing and marking a review erased update the totals. The test simulates completion of the outbox work before finalization removes the erased rows. This leaves real outbox delivery and the installed storefronts unverified.
