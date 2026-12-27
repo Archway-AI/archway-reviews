@@ -4,7 +4,7 @@ Studio, server preview, streamed imports and the offline comparison tools share 
 
 ## Reproduce the comparison
 
-Use Node 24.22.2 and rustc 1.95.0 with the `wasm32-unknown-unknown` target. The baseline argument must point to a trusted clean checkout at `4b3de66597b7a5836cfec353b90e6dcbda093540`. The [benchmark](../scripts/benchmark-csv.mjs) loads executable code from that checkout. It generates its own files in memory and needs no store access.
+Use Node 24.22.2 and rustc 1.95.0 with the `wasm32-unknown-unknown` target. The baseline argument must point to a trusted clean checkout at `4b3de66597b7a5836cfec353b90e6dcbda093540`. The [benchmark](../scripts/benchmark-csv.mjs) loads executable code from that checkout. It generates its own files in memory and needs no store access. The harness reads the compiled module from the compiler’s standard output so an interrupted comparison leaves no benchmark directory to clean up.
 
 ```sh
 node scripts/benchmark-csv.mjs /path/to/baseline 1000 15

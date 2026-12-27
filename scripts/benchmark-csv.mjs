@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { cpus, loadavg, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { cpus, loadavg } from "node:os";
+import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepare, work } from "./benchmark-csv-wasm.mjs";
 
@@ -22,8 +22,7 @@ assert.ok(
 );
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 const source = fileURLToPath(new URL("./benchmark-csv.rs", import.meta.url));
-const wasmPath = join(mkdtempSync(join(tmpdir(), "reviews-csv-")), "csv.wasm");
-execFileSync("rustc", [
+const bytes = execFileSync("rustc", [
   "--edition=2024",
   "--crate-type=cdylib",
   "--target=wasm32-unknown-unknown",
@@ -34,9 +33,8 @@ execFileSync("rustc", [
   "strip=symbols",
   source,
   "-o",
-  wasmPath,
+  "-",
 ]);
-const bytes = readFileSync(wasmPath);
 await prepare(bytes);
 const parsers = {
   baseline: pathToFileURL(resolve(baselineRoot, "src/domain/streaming-import.ts")),
