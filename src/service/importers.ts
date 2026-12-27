@@ -488,11 +488,7 @@ function privateReplyVeto(
 }
 
 function matchesVeto(prep: MatchInput, match: MatchedReview) {
-  return (
-    match.state !== "erased" &&
-    match.productId === prep.resolvedProductId &&
-    (!prep.row.variantId || !match.variantId || prep.row.variantId === match.variantId)
-  );
+  return match.state !== "erased" && mappingConflict(prep, match) === null;
 }
 
 // A restriction on a variant cannot supply that variant to a different reply.
@@ -609,15 +605,21 @@ function awaitingScrub(
   );
 }
 
+// Match only the legacy aliases recognized by the import-key lookup. Keep
+// the stored product for both erasure and imported reply permissions.
+function sameImportProduct(
+  source: NormalizedImportRow["source"],
+  incoming: string | null,
+  stored: string | null,
+) {
+  return (
+    stored === incoming ||
+    (stored !== null && incoming !== null && productMatchKeys(source, incoming).includes(stored))
+  );
+}
+
 function mappingConflict(item: MatchInput, match: MatchedReview) {
-  // Match the same narrowly scoped legacy aliases as the import-key lookup.
-  // Keep the existing product assignment so erasure still follows that record.
-  if (
-    match.productId !== item.resolvedProductId &&
-    (!match.productId ||
-      !item.resolvedProductId ||
-      !productMatchKeys(item.row.source, item.resolvedProductId).includes(match.productId))
-  )
+  if (!sameImportProduct(item.row.source, item.resolvedProductId, match.productId))
     return "product_conflict";
   if (item.row.variantId && match.variantId && item.row.variantId !== match.variantId)
     return "variant_conflict";
@@ -946,7 +948,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           // unscoped reply until a valid row confirms the variant.
           if (match && (!prep.row.variantId || match.variantId))
             replyMatches.push({ prep, matched: match });
-          restrictedInputs.push(prep);
+          restrictedInputs.push(
+            match ? { row: prep.row, resolvedProductId: match.productId } : prep,
+          );
         }
         // Remember accepted email-only rows as well as rejected row vetoes.
         // Later files may reverse permission or link a different source alias.
@@ -1729,6 +1733,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const scoped = new Map<string, Set<string>>();
     const unlinked: {
       ref: string;
+      source: NormalizedImportRow["source"];
       productId: string | null;
       digest: string;
       variantId: string | undefined;
@@ -1889,6 +1894,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (veto.row.replyEmailOnly)
               unlinked.push({
                 ref,
+                source: veto.row.source,
                 productId: veto.resolvedProductId,
                 digest: sha256Hex(replyBody),
                 variantId,
@@ -1918,7 +1924,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         if (
           match &&
           match.state !== "erased" &&
-          match.productId === veto.productId &&
+          sameImportProduct(veto.source, veto.productId, match.productId) &&
           (!veto.variantId || !match.variantId || veto.variantId === match.variantId)
         )
           restrict(match.id + ":" + veto.digest, veto.variantId);

@@ -4,6 +4,7 @@ import { splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
 import { compareReviewExports } from "../../scripts/compare-review-exports.ts";
 import { reconcileReviewLedger } from "../../scripts/reconcile-review-ledger.ts";
 import type { LedgerScope } from "../../scripts/review-ledger-source.ts";
+import { parseOkendoCsv } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
@@ -322,9 +323,12 @@ it.each(cases)(
 const withReply = (id: string, reply: string, shown: string, status = "published") =>
   [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
 
-it.each(cases)(
-  "withdraws a legacy reply rejected by current lint on $vendor and $host",
-  async ({ vendor, host }) => {
+it.each([
+  ...cases.map((c) => ({ ...c, stored: "17" })),
+  ...cases.filter((c) => c.vendor === "okendo").map((c) => ({ ...c, stored: "shopify-17" })),
+])(
+  "withdraws a legacy reply rejected by current lint on $vendor and $host under $stored",
+  async ({ vendor, host, stored }) => {
     const legacy = "Si cambias tu reseña te daremos un descuento.";
     const rows = ["withdraw", "other", "edited", "absent"];
     const before = rows.map(
@@ -336,7 +340,13 @@ it.each(cases)(
     const { a, b, id, receive } = await fixture(vendor, host, before, after, {
       header: headers[vendor] + replyHeaders[vendor] + ",reply_email_only",
     });
-    await receive(a);
+    if (stored === "17") await receive(a);
+    else
+      await importer.importNormalizedRows(id, {
+        source: "import_okendo",
+        fileHash: "older-form",
+        rows: parseOkendoCsv(a.csv.toString()).map((r) => ({ ...r, productId: stored })),
+      });
     // Restore untouched legacy imports as they existed under the previous rules.
     const result = await world.pool.query(
       `update reply r set body=$2, edited_at=case when x.source_id='edited' then now() else null end
@@ -346,7 +356,7 @@ it.each(cases)(
     );
     expect(result.rowCount).toBe(3);
     const visible = async () =>
-      (await createPublicReads(pool).productPage(id, "17", {})).reviews
+      (await createPublicReads(pool).productPage(id, stored, {})).reviews
         .filter((row) => row.replies.length > 0)
         .map((row) => row.body)
         .toSorted();
@@ -357,6 +367,13 @@ it.each(cases)(
     const update = await receive(b);
     expect(update.counts).toMatchObject({ unmapped: 4, created: 0, merged: 0 });
     expect(await visible()).toEqual(["edited", "other"]);
+    const held = await world.pool.query(
+      `select 1 from import_reply_restriction
+       where tenant_id=$1 and reference_digest=import_reply_reference($1,$2,'withdraw')
+         and product_digest=import_reply_permission(reference_digest,$3,null,decode($4,'hex'))`,
+      [id, "import_" + vendor, stored, sha(legacy)],
+    );
+    expect(held.rowCount).toBe(1);
     const replies = await world.pool.query("select emailed from reply where tenant_id=$1", [id]);
     expect(replies.rows).toEqual(Array(3).fill({ emailed: false }));
   },
