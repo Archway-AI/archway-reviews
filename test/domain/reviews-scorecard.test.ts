@@ -173,6 +173,13 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Approve a draft manually")).toContain(
       "apps/admin/test/r5-decision-sessions.test.tsx",
     );
+    expect(files("Replay partial delivery")).toEqual([
+      "test/service/requests-and-host.test.ts",
+      "test/service/sms-requests.test.ts",
+    ]);
+    expect(files("Refund a purchase")).toEqual(["test/service/requests-and-host.test.ts"]);
+    for (const task of ["Compare cited answers", "Test model outage"])
+      expect(files(task)).toEqual(["test/api/shopper-evidence.test.ts"]);
     expect(files("Respect an unsubscribe")).toContain("test/service/w0a-reminders.test.ts");
     expect(files("Set product order")).toContain("test/service/r4-c-request-fencing.test.ts");
     expect(files("Find unanswered reviews")).toContain("scripts/check-studio-inbox.mjs");

@@ -592,6 +592,20 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C01",
+    tasks: ["Replay partial delivery"],
+    scope:
+      "Both synthetic hosts replay partial and sparse delivery before a complete shipment or full fulfillment. Checks first requests, reminders and resumed jobs after order edits. Does not aggregate separate shipments.",
+    files: ["test/service/requests-and-host.test.ts", "test/service/sms-requests.test.ts"],
+  },
+  {
+    id: "C01",
+    tasks: ["Refund a purchase"],
+    scope:
+      "Paid, partially refunded and refunded order snapshots on both hosts. Refund or rating alone cannot filter buyers. Consent and cancellation still apply. No standalone refund event or payment action.",
+    files: ["test/service/requests-and-host.test.ts"],
+  },
+  {
+    id: "C01",
     tasks: ["Respect an unsubscribe"],
     scope:
       "Imported email and SMS opt-outs, one-click email retries and reminder suppression with simulated delivery on both hosts.",
@@ -846,6 +860,20 @@ export const localChecks: LocalCheck[] = [
       "packages/reviews-widgets/scripts/verify-trust.mjs",
       "packages/reviews-widgets/scripts/verify-carousel.mjs",
     ],
+  },
+  {
+    id: "S06",
+    tasks: ["Compare cited answers"],
+    scope:
+      "Synthetic storefront width evidence links to exact published review text on both hosts. A second tenant cannot resolve those review IDs. This does not establish citations for generated summaries.",
+    files: ["test/api/shopper-evidence.test.ts"],
+  },
+  {
+    id: "S06",
+    tasks: ["Test model outage"],
+    scope:
+      "Simulated model failure after a source review is erased on both hosts. Checks topic fallback, stale summary removal and recovery. No live provider or CDN tests.",
+    files: ["test/api/shopper-evidence.test.ts"],
   },
   {
     id: "S06",
