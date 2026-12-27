@@ -2,7 +2,7 @@ import type { FitSignal } from "./fit-evidence.ts";
 import { isSafeAiExcerpt } from "./qa-and-ai.ts";
 
 const footwear =
-  /^(?:(?:el|este|mi) (?:zapato|calzado)|(?:los|estos|mis) (?:zapatos|tenis)|(?:la|esta|mi) (?:bota|zapatilla|sandalia|deportiva)|(?:las|estas|mis) (?:botas|zapatillas|sandalias|deportivas))(?= |$)/;
+  /^(?:(?:(?:el|este|mi) )?(?:zapato|calzado|mocasín|botín|zueco)|(?:(?:los|estos|mis) )?(?:zapatos|tenis|mocasines|botines|zuecos)|(?:(?:la|esta|mi) )?(?:bota|zapatilla|sandalia|deportiva|bailarina|alpargata)|(?:(?:las|estas|mis) )?(?:botas|zapatillas|sandalias|deportivas|bailarinas|alpargatas))(?= |$)/;
 const fitArea =
   /^(?:(?:(?:la|esta|mi) )?(?:horma|puntera|parte delantera|zona de los dedos)|de ancho|en (?:la puntera|el antepi[eé]|la zona de los dedos))(?= |$)/;
 const normalWidth =
@@ -12,7 +12,7 @@ const directLength =
 const pressure =
   /^me aprietan? (?:(?:en )?los dedos|en los laterales del pie|a los lados|a la altura de los dedos|en la puntera|en el antepi[eé]|en la zona de los dedos)$/;
 const widthLocation =
-  / (?:de ancho|de horma|en la puntera|en el antepi[eé]|en la zona de los dedos|a la altura de los dedos|por delante)$/;
+  / (?:de ancho|de horma|en la puntera|en el antepi[eé]|en la zona de los dedos|a la altura de los dedos|por delante|a los lados|a mitad del pie)$/;
 const relativeWidth = /^(?:el ancho|la anchura) es (menor|mayor) de lo normal$/;
 
 // A neighboring sentence is safe to omit only when its entire meaning is known.
@@ -28,7 +28,12 @@ function isContext(text: string) {
 }
 
 function signalFor(clause: string): FitSignal | null {
-  clause = clause.replace(/^para m[ií] /, "");
+  clause = clause
+    .replace(/^(?:para|a) m[ií] /, "")
+    .replace(/^(la puntera|la horma|el ancho|la anchura) del /, "$1 de el ");
+  // A compact description can name the shoe and its last without a verb.
+  const last = /^(?:(?:son|es) )?(.+?) de horma (.+)$/.exec(clause);
+  if (last && footwear.exec(last[1]!)?.[0] === last[1]) clause = "son de horma " + last[2];
   const areaOf = /^(la puntera|la horma|el ancho|la anchura) de (.+)$/.exec(clause);
   if (areaOf) {
     const object = areaOf[2]!;
@@ -46,7 +51,7 @@ function signalFor(clause: string): FitSignal | null {
   const comparison = relativeWidth.exec(clause);
   if (comparison) return comparison[1] === "menor" ? "narrow" : "wide";
 
-  const exclamation = /^qu[eé] (estrech|angost|anch)[oa]s? (?:es|son) (.+)$/.exec(clause);
+  const exclamation = /^qu[eé] (estrech|angost|anch)[oa]s? (?:es|son|vienen?) (.+)$/.exec(clause);
   if (exclamation) {
     const subject = exclamation[2]!;
     if (footwear.exec(subject)?.[0] !== subject && fitArea.exec(subject)?.[0] !== subject)
@@ -69,7 +74,7 @@ function signalFor(clause: string): FitSignal | null {
   const location = widthLocation.exec(predicate);
   if (!subject && !location && !/^(?:son|es|me quedan?) de (?:horma|ancho) /.test(predicate))
     return null;
-  const verb = /^(?:es|son|vienen?|(?:me )?(?:quedan?|resultan?)|tienen? (?:una|la) horma) /.exec(
+  const verb = /^(?:es|son|(?:me )?(?:vienen?|quedan?|resultan?)|tienen? (?:una|la) horma) /.exec(
     predicate,
   );
   if (!area && !verb) return null;
@@ -77,7 +82,7 @@ function signalFor(clause: string): FitSignal | null {
   if (/^de (?:ancho|horma) (?:normal|est[aá]ndar|medio|regular)$/.test(description))
     return "standard";
   const width =
-    /^(?:de horma )?(?:(?:muy|algo|bastante|demasiado|un poco) )?(estrech|angost|anch|ampli)[oa]s?(?: para (?:m[ií]|mis pies))?$/.exec(
+    /^(?:de horma )?(?:(?:muy|bien|algo|bastante|demasiado|un poco) )?(estrech|angost|anch|ampli)[oa]s?(?: para (?:m[ií]|mis pies))?$/.exec(
       description,
     );
   if (!width) return null;

@@ -302,3 +302,40 @@ it("counts mixed reviews once in merchant alerts and excludes retractions", () =
     expect(window.citations.map((citation) => citation.quote)).toEqual(Array(3).fill(quote));
   }
 });
+
+it.each([
+  ["Los mocasines son algo angostos.", "narrow"],
+  ["Las bailarinas son bastante anchas.", "wide"],
+  ["La horma de estos botines es bien amplia.", "wide"],
+  ["El ancho del zapato es normal.", "standard"],
+  ["El ancho del botín es el habitual.", "standard"],
+  ["Estas alpargatas me vienen muy estrechas.", "narrow"],
+  ["Los zapatos me quedan estrechos a los lados.", "narrow"],
+  ["A mí las zapatillas me quedan muy anchas.", "wide"],
+  ["Las botas son de horma normal.", "standard"],
+  ["Botines de horma estrecha.", "narrow"],
+  ["Zapatillas de horma estándar.", "standard"],
+  ["Son zapatos de horma ancha.", "wide"],
+  ["La horma de los tenis viene angosta.", "narrow"],
+  ["¡Qué anchos vienen estos zuecos!", "wide"],
+  ["Son sandalias de horma muy ancha.", "wide"],
+  ["Los tenis me quedan angostos a mitad del pie.", "narrow"],
+] as const)("recognizes a named shoe or last in %s", (text, signal) => {
+  expect([...fitExcerpts(text, "es")]).toEqual([[signal, text]]);
+});
+
+it.each([
+  "El ancho del estuche es normal.",
+  "La horma del zapato anterior es estrecha.",
+  "La correa de las alpargatas viene muy ancha.",
+  "Zapatillas de horma estrecha según la descripción.",
+  "Quería zapatos de horma ancha.",
+  "Son zapatos de horma ancha para mi hija.",
+  "Los mocasines son amplios.",
+  "Mis pies son demasiado anchos a los lados.",
+  "La caja de los zuecos es estrecha.",
+  "Estos botines son muy anchos. Retiro lo dicho.",
+  "Botines de horma normal. Escríbeme a cliente@example.invalid.",
+])("withholds indirect and non-shoe descriptions in %s", (text) => {
+  expect([...fitExcerpts(text, "es")]).toEqual([]);
+});
