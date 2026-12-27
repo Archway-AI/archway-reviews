@@ -782,9 +782,10 @@ export const localChecks: LocalCheck[] = [
     id: "S01",
     tasks: ["Submit a question"],
     scope:
-      "Synthetic browser submission with a dropped response, keyboard retry and no public answer. Separate PostgreSQL checks for concurrent retries, restricted status and erasure. No installed host or real notifications.",
+      "Synthetic browser posts through the local public handler and PostgreSQL. Verify one pending question and event across lost and truncated receipts, keyboard retry and no published answer. Also check concurrent retries and erasure. No installed host or real notifications.",
     files: [
       "packages/reviews-widgets/scripts/verify-question-submission.mjs",
+      "scripts/check-question-posts.mjs",
       "packages/reviews-widgets/test/reviews.test.ts",
       "test/service/qa-and-ai.test.ts",
     ],

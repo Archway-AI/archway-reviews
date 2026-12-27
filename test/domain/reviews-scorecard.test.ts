@@ -235,6 +235,7 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Explain a rating discrepancy")).toEqual([
       "test/domain/rating-explanation.test.ts",
     ]);
+    expect(files("Submit a question")).toContain("scripts/check-question-posts.mjs");
     expect(files("Submit a question")).toContain(
       "packages/reviews-widgets/scripts/verify-question-submission.mjs",
     );
