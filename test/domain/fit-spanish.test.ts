@@ -204,3 +204,26 @@ it.each([
 ])("requires direct Spanish fit evidence throughout %s", (body) => {
   expect([...fitExcerpts(body, "es")]).toEqual([]);
 });
+
+it.each([
+  ["Me probé las botas y me quedan muy estrechas.", ["narrow"]],
+  ["Me probé estos zapatos y me quedan anchos de horma.", ["wide"]],
+  ["De largo me va bien, pero de ancho me aprieta mucho.", ["narrow"]],
+  ["Me sobra un poco de ancho en los zapatos.", ["wide"]],
+  ["La horma es amplia y puedo mover los dedos.", ["wide"]],
+  ["Las zapatillas tienen una horma normal.", ["standard"]],
+  ["El zapato izquierdo me queda estrecho y el derecho me queda ancho.", ["narrow", "wide"]],
+  ["Me probé el vestido y me queda estrecho.", []],
+  ["Me probé otras botas y me quedan estrechas.", []],
+  ["Me sobran tres centímetros de largo.", []],
+  ["Puedo mover los dedos.", []],
+  ["El guante izquierdo me queda estrecho y el derecho me queda ancho.", []],
+  ["Las botas tienen una horma normal según la tienda.", []],
+  ["Me probé las botas y me quedan estrechas. Rectifico.", []],
+  ["La horma es amplia y puedo mover bien los dedos. Teléfono 555-0123.", []],
+  ["La horma es amplia y apenas puedo mover los dedos.", []],
+] as const)("requires an unambiguous observation about the footwear in %s", (body, expected) => {
+  const signals = fitExcerpts(body, "es");
+  expect([...signals.keys()]).toEqual(expected);
+  expect([...signals.values()].every((q) => q === body)).toBe(true);
+});

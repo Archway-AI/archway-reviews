@@ -285,3 +285,29 @@ it("keeps withdrawn reports out of product and variant trends", () => {
     previous: { sampled: 10, matched: 0, citations: [] },
   });
 });
+
+it.each([
+  ["Both sandals feel too wide even with socks.", ["wide"]],
+  ["The left boot runs narrow and the right boot runs wide.", ["narrow", "wide"]],
+  ["The right sneaker feels too narrow, but the left one fits wide.", ["narrow", "wide"]],
+  ["On my feet these loafers feel like a regular width.", ["standard"]],
+  ["I would call them wide if I tried them.", []],
+  ["My left foot is wide and the right one is narrow.", []],
+  ["The toe box feels cramped around my toes.", ["narrow"]],
+  ["The toe box is roomy in the front.", ["wide"]],
+  ["The left shoe rack is wide.", []],
+  ["These have a really wide selection.", []],
+  ["The loafers are narrow even though I have never tried them.", []],
+  ["The shipping box has a nice wide toe box.", []],
+  ["The left shoe rack is wide, but the right one is narrow.", []],
+  ["The right sneaker runs wide, but the right one feels narrow.", ["wide"]],
+  ["These flats run narrow. I meant the old ones.", []],
+  ["These trainers feel wider than usual. That was for another pair.", []],
+  ["The right boot runs narrow. Correction, I meant the old one.", []],
+  ["The shoes feel wide even with socks. I retract this.", []],
+  ["The shoes are narrow even with socks, phone 555-0101.", []],
+] as const)("checks shoe-specific context in %s", (body, expected) => {
+  const signals = fitExcerpts(body);
+  expect([...signals.keys()]).toEqual(expected);
+  expect([...signals.values()].every((q) => q === body)).toBe(true);
+});
