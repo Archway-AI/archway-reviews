@@ -313,6 +313,13 @@ it.each([
 });
 
 it.each([
+  ["My forefoot is wide while my heel is narrow.", []],
+  ["Wide across the forefoot but narrow at the heel, that's my foot shape.", []],
+  ["The left boot feels narrow while the right sandal feels wide.", []],
+  ["The shipping box is short while the width is narrow.", []],
+  ["My forefoot is wide while the heel is narrow.", []],
+  ["The toe box feels roomy while the heel feels tight.", ["wide", "narrow"]],
+  ["The heel cup is roomy while the toe box is narrow.", ["wide", "narrow"]],
   ["The heel is narrow but the toe box looks fine.", []],
   ["The heel is wide but the toe box is narrow.", ["wide", "narrow"]],
   ["Narrow across the forefoot but wide at the heel.", ["narrow", "wide"]],

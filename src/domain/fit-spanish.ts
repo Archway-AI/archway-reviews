@@ -108,6 +108,9 @@ export function spanishFitExcerpts(body: string) {
     const tried = first.replace(/^me probé /, "").replace(/ (?:esta mañana|ayer|hoy)$/, "");
     const triedShoes = first.startsWith("me probé ") && footwear.exec(tried)?.[0] === tried;
     const shoe = footwear.exec(first)?.[0];
+    const secondShoe = shoe && clauses[1] && footwear.exec(clauses[1])?.[0];
+    if (shoe && secondShoe && secondShoe.split(" ").at(-1) !== shoe.split(" ").at(-1))
+      return new Map<FitSignal, string>();
     const side = shoe && /^ (izquierd|derech)([oa]) /.exec(first.slice(shoe.length));
     const pairedArea =
       clauses.length === 2 && (!!shoe || fitArea.test(first) || widthLocation.test(first));
@@ -135,13 +138,8 @@ export function spanishFitExcerpts(body: string) {
       if (shoe && side && index === 1) {
         const opposite = (side[1] === "derech" ? "izquierd" : "derech") + side[2];
         const article = side[2] === "o" ? "el" : "la";
-        const repeated = footwear.exec(clause)?.[0];
-        const prefix = (repeated ?? article) + " " + opposite + " ";
-        if (
-          clause.startsWith(prefix) &&
-          (!repeated || repeated.split(" ").at(-1) === shoe.split(" ").at(-1))
-        )
-          observation = shoe + " " + clause.slice(prefix.length);
+        const prefix = (secondShoe ?? article) + " " + opposite + " ";
+        if (clause.startsWith(prefix)) observation = shoe + " " + clause.slice(prefix.length);
       }
       if (
         index === 1 &&

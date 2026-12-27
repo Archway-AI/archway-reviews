@@ -358,6 +358,8 @@ it.each([
 });
 
 it.each([
+  ["La bota izquierda es estrecha pero la sandalia ancha en la puntera.", []],
+  ["El zapato izquierdo es estrecho pero la bota es ancha en el talón.", []],
   ["El talón es ancho pero la puntera es estrecha.", ["wide", "narrow"]],
   ["La bota izquierda es estrecha y la bota derecha es ancha.", ["narrow", "wide"]],
   ["El botín derecho es ancho pero el izquierdo es estrecho.", ["wide", "narrow"]],

@@ -120,7 +120,7 @@ function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
         description,
       )?.[1];
     if (width === "narrow" || width === "wide") return width;
-    if (/^(?:the |my )?(?:toe[ -]?box|forefoot|width) /.test(observation)) {
+    if (/^(?:the |my )?(?:toe[ -]?box|forefoot|heel cup|width) /.test(observation)) {
       const fit =
         /^(cramped|tight|snug|roomy|generous)(?: for (?:me|my feet)| around (?:my|the) toes| in the front)?[.!]*$/.exec(
           description,
@@ -157,6 +157,16 @@ export function fitExcerpts(body: string, language: FitLanguage = "en") {
       .replace(/\bthey['’]re /g, "they are ")
       .replace(/\bit['’]s /g, "it is ")
       .split(/[,;:]\s*(?:(?:but|and|yet|while)\s+)?|\b(?:but|and|yet|while)\s+/);
+    if (clauses.length > 1) {
+      const first = clauses[0]!;
+      if (/\b(?:my|our) (?:foot shape|foot width|forefoot|feet shape)\b/i.test(quote)) continue;
+      const shoe = /\b(boot|shoe|sneaker|trainer|flat|sandal|loafer)s?\b/;
+      const firstShoe = shoe.exec(first)?.[1];
+      if (/\bwhile\s/i.test(quote) && !firstShoe && !/\b(?:toe[ -]?box|heel cup)\b/.test(first))
+        continue;
+      const secondShoe = firstShoe && shoe.exec(clauses[1]!)?.[1];
+      if (secondShoe && firstShoe !== secondShoe) continue;
+    }
     let pair: RegExpExecArray | null = null;
     let shoeContext = false;
     for (const [index, clause] of clauses.entries()) {
