@@ -164,6 +164,8 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
              source = excluded.source,
              suppressed_at = excluded.suppressed_at
            where mail_suppression_v2.reason <> 'erased_tombstone'
+             -- A repeated opt-out must not replace its first receipt or earlier complaint.
+             and excluded.reason <> 'unsubscribe'
              and excluded.severity >= mail_suppression_v2.severity`,
           [
             record.workspaceId,

@@ -16,6 +16,12 @@ After waiting for locks and checking suppressions, email dispatch checks for a s
 
 The dispatch check covers changes visible to its database statement. It cannot recall an accepted send or eliminate the interval between a database check and an external provider call. A paused invitation needs review before any attempt to deliver it again. Existing suppression, idempotency and publication controls remain in place.
 
+### Retry one-click email opt-outs
+
+The first one-click POST stores the tenant-scoped email suppression. A valid retry acknowledges the opt-out without rewriting its time or replacing an earlier import or complaint. A later hard bounce still escalates the suppression. Sender feedback can update the effective reason, so the table is not an event history. Email opt-outs do not grant or withdraw SMS consent.
+
+Run `REVIEWS_UNSUBSCRIBE_BENCH=1 pnpm test --maxWorkers=1 --silent=false test/service/w0a-reminders.test.ts -t one-click` against isolated PostgreSQL 18. Each synthetic host sends a captured invitation. A GET leaves the address eligible. The first POST, two concurrent retries and 100 measured sequential retries leave one unchanged row version. The reminder with a saved eligibility decision stops and the other shop still sends to the same address. Timings cover the in-process HTTP handler, response assertions and local database. They exclude the network and external providers. This check covers neither installed mail clients nor carrier delivery.
+
 ### Recheck the plan for queued requests
 
 The runtime checks the current subscription on the dispatch transaction for both email and SMS, including reminders and resumed workflow steps. A cancelled or frozen plan pauses delivery. A plan in its grace period remains eligible. For an advertised reward, dispatch checks the incentive capability and locks the current program for a shared read. A missing or disabled program or a change in any signed offer term, including disclosure text, pauses the email. Re-saving identical terms still permits delivery. Emails without an advertised reward do not acquire a program lock. These checks do not change submitted reviews, the quota calculation for a first email, or buyer preferences.
