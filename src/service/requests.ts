@@ -629,7 +629,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     db: Db,
     order: ReviewRequestOrderRow,
     parent: RequestRow,
-    plannedNextStep: unknown,
+    plannedNextStep: RequestStep,
   ) {
     const { tenantId, orderId } = order;
     if (
@@ -1191,6 +1191,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       { sideEffect: true },
     );
 
+    // Compute this outside record_send_result. Old runs can replay its saved
+    // child and date without executing any of the scheduling checks below.
+    const successor = nextRequestStep(step, REQUEST_STEPS.length - 1);
+    const nextStep = sendOutcome.ok && sendOutcome.plannedNextStep === successor ? successor : null;
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG: Level 0 (tenant) -> Level 0.5 (SHARED gate) ->
@@ -1224,10 +1228,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             sendOutcome.ok !== true ||
             !req.providerMessageId ||
             req.providerMessageId !== sendOutcome.providerMessageId ||
-            !("plannedNextStep" in sendOutcome)
+            !nextStep
           )
             return null;
-          return recoverScheduledReminder(db, order, req, sendOutcome.plannedNextStep);
+          return recoverScheduledReminder(db, order, req, nextStep);
         }
         if (!req || req.state !== "scheduled") return null;
 
@@ -1265,8 +1269,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         // Only the exact successor authorized at dispatch may continue. An
         // older workflow receipt has no proof of the original reminder cap.
-        const nextStep = nextRequestStep(step, REQUEST_STEPS.length - 1);
-        if (!nextStep || sendOutcome.plannedNextStep !== nextStep) return null;
+        if (!nextStep) return null;
         const remStart = requestTransition("none", "create_reminder");
         const orderStillMatchesRequest =
           order !== undefined &&
@@ -1304,7 +1307,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     if (!sendOutcome.ok) return { action: "exit" as const, reason: sendOutcome.reason };
 
-    if (reminderToSchedule) {
+    if (nextStep && reminderToSchedule?.reminderStep === nextStep) {
       await runner.start({
         workspaceId: tenantId,
         workflowName: WORKFLOW_SEND_REVIEW_REQUEST,

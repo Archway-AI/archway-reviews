@@ -206,6 +206,50 @@ it.each(hosts)(
 );
 
 it.each(hosts)(
+  "requires the original %s dispatch permission even for a completed result checkpoint",
+  async (host) => {
+    const { id } = await w.core.createTenant({ host, shopKey: "legacy-checkpoint.example.org" });
+    await configure(id);
+    for (const receipt of ["legacy", "stale", "allowed"]) {
+      await schedule(id, receipt);
+      const child = await interrupt(
+        id,
+        receipt,
+        "first",
+        receipt === "legacy"
+          ? {}
+          : {
+              plannedNextStep: receipt === "stale" ? "reminder_2" : "reminder",
+            },
+      );
+      if (!child) throw new Error("Missing child fixture");
+      const saved = await w.pool.query(
+        `update workflow_steps s set status='completed', output_json=$3, completed_at=$4
+         from workflow_runs r where s.run_id=r.run_id and r.workspace_id=$1
+           and r.input_json->>'orderId'=$2 and s.step_id='record_send_result'`,
+        [
+          id,
+          receipt,
+          {
+            reminderRequestId: child.input_json.requestId,
+            reminderStep: child.input_json.step,
+            reminderAtIso: child.wake_at.toISOString(),
+          },
+          w.clock.now(),
+        ],
+      );
+      expect(saved.rowCount).toBe(1);
+    }
+    expect(await requests.processDueJobs("resume-checkpoints")).toBe(3);
+    expect((await reminderJobs(id)).map((r) => r.input_json.orderId)).toEqual(["allowed"]);
+    expect(mail.sent).toHaveLength(0);
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("due");
+    expect(mail.sent).toHaveLength(1);
+  },
+);
+
+it.each(hosts)(
   "refuses stale or unmatched %s continuations without creating or changing requests",
   async (host) => {
     const { id } = await w.core.createTenant({ host, shopKey: "decline.example.org" });
