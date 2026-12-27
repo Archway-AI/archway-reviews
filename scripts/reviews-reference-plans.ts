@@ -745,14 +745,12 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C07",
-    host: "Shopify Plus",
     tasks: ["Opt out of SMS"],
     scope: "Synthetic inbound Twilio STOP and suppression during the final dispatch decision.",
     files: ["test/runtime/sms-twilio-webhook.test.ts", "test/service/sms-requests.test.ts"],
   },
   {
     id: "C07",
-    host: "Shopify Plus",
     tasks: ["Enforce quiet hours"],
     scope: "Simulated SMS quiet hours before and after a claim, with a capture sender.",
     files: ["test/service/sms-requests.test.ts"],

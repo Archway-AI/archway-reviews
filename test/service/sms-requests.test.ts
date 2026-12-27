@@ -205,7 +205,7 @@ describe("SMS review requests", () => {
         hasMarketingConsent: true,
         items: [cup],
       });
-      expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
+      expect(mail.sent.map((m) => m.toEmail).toSorted()).toEqual([
         "reminder@example.org",
         "sparse@example.org",
         "unchanged@example.org",
@@ -213,7 +213,7 @@ describe("SMS review requests", () => {
       expect(sms.sent).toHaveLength(3);
       w.clock.advance(3 * DAY);
       await requests.processDueJobs("reminder");
-      expect(mail.sent.map((m) => m.toEmail).sort()).toEqual([
+      expect(mail.sent.map((m) => m.toEmail).toSorted()).toEqual([
         "reminder@example.org",
         "sparse@example.org",
         "sparse@example.org",

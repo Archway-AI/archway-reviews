@@ -328,14 +328,11 @@ it("keeps current fixture pointers separate from build results and host verifica
           ]
         : ["test/service/requests-and-host.test.ts", "test/api/w2b-attribution-wiring.test.ts"],
     );
-    expect(files("Opt out of SMS")).toEqual(
-      shopify
-        ? ["test/runtime/sms-twilio-webhook.test.ts", "test/service/sms-requests.test.ts"]
-        : [],
-    );
-    expect(files("Enforce quiet hours")).toEqual(
-      shopify ? ["test/service/sms-requests.test.ts"] : [],
-    );
+    expect(files("Opt out of SMS")).toEqual([
+      "test/runtime/sms-twilio-webhook.test.ts",
+      "test/service/sms-requests.test.ts",
+    ]);
+    expect(files("Enforce quiet hours")).toEqual(["test/service/sms-requests.test.ts"]);
   }
   for (const check of localChecks) {
     for (const file of check.files) expect(statSync(file).isFile(), file).toBe(true);
