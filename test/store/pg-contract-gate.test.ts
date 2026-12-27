@@ -1,0 +1,366 @@
+// Live PostgreSQL 18 catalog, dual-GUC RLS, single-backend pooling, and schema.sql drift gate.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createTestDb, reviewsAppPool, TestPool, type TestDb } from "../support/db.ts";
+import { createWorld, reviewInput, type World } from "../support/world.ts";
+
+const COMMITTED_SCHEMA_SQL = readFileSync(
+  new URL("../../migrations/schema.sql", import.meta.url),
+  "utf8",
+);
+
+function normalizePg18SchemaDump(raw: string): string {
+  return (
+    raw
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .filter((line) => {
+        if (line.startsWith("--")) return false;
+        if (/^\\(?:un)?restrict\b/.test(line)) return false;
+        if (
+          /^SET\s+(?:transaction_timeout|idle_in_transaction_session_timeout|default_table_access_method)\s*=/.test(
+            line,
+          )
+        ) {
+          return false;
+        }
+        if (line.includes("pg_attver")) return false;
+        return true;
+      })
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim() + "\n"
+  );
+}
+
+function findLocalPg18Dump(): string | null {
+  const candidates: string[] = [];
+  if (process.env.PG_BIN) candidates.push(join(process.env.PG_BIN, "pg_dump"));
+  candidates.push(
+    "/opt/homebrew/opt/postgresql@18/bin/pg_dump",
+    "/usr/local/opt/postgresql@18/bin/pg_dump",
+    "/usr/lib/postgresql/18/bin/pg_dump",
+    "pg_dump",
+  );
+  for (const candidate of candidates) {
+    if (candidate.includes("/") && !existsSync(candidate)) continue;
+    try {
+      const version = execFileSync(candidate, ["--version"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const match = version.match(/\(PostgreSQL\)\s+(\d+)/);
+      if (match && Number(match[1]) >= 18) return candidate;
+    } catch {
+      // Continue searching candidates.
+    }
+  }
+  return null;
+}
+
+function findDockerPg18Image(): string {
+  if (process.env.TEST_POSTGRES_IMAGE) return process.env.TEST_POSTGRES_IMAGE;
+  try {
+    const out = execFileSync("docker", ["images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = out
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const tagged18 = lines.find((l) => /^postgres:18\b/.test(l));
+    if (tagged18) return tagged18.split(" ")[0]!;
+    const digestPostgres = lines.find((l) => /^postgres:<none>\s/.test(l));
+    if (digestPostgres) return digestPostgres.split(" ")[1]!;
+  } catch {
+    // Fall back to canonical tag.
+  }
+  return "postgres:18";
+}
+
+function dumpNormalizedSchema(connectionString: string): string {
+  const parsed = new URL(connectionString);
+  const password = decodeURIComponent(parsed.password);
+  parsed.password = "";
+  const extraArgs = [
+    "--schema-only",
+    "--no-owner",
+    "--no-privileges",
+    "--exclude-table=public.schema_migrations",
+  ];
+  const localPgDump = findLocalPg18Dump();
+  if (localPgDump) {
+    const raw = execFileSync(localPgDump, [...extraArgs, "--dbname", parsed.toString()], {
+      encoding: "utf8",
+      maxBuffer: 32 << 20,
+      env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
+    });
+    return normalizePg18SchemaDump(raw);
+  }
+  if (
+    process.platform === "darwin" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+  ) {
+    parsed.hostname = "host.docker.internal";
+  }
+  const image = findDockerPg18Image();
+  const dockerArgs = ["run", "--rm", "--network", "host"];
+  if (password) dockerArgs.push("-e", "PGPASSWORD");
+  dockerArgs.push(image, "pg_dump", ...extraArgs, "--dbname", parsed.toString());
+  const raw = execFileSync("docker", dockerArgs, {
+    encoding: "utf8",
+    maxBuffer: 32 << 20,
+    env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
+  });
+  return normalizePg18SchemaDump(raw);
+}
+
+describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", () => {
+  let w: World;
+  let appPool: pg.Pool;
+  let singleAppPool: pg.Pool;
+  let freshDb: TestDb;
+  let tenantA: string;
+  let tenantB: string;
+
+  beforeAll(async () => {
+    freshDb = await createTestDb();
+    w = await createWorld();
+    tenantA = (await w.tenant("gate-alpha.myshopify.com")).id;
+    tenantB = (await w.tenant("gate-beta.myshopify.com")).id;
+    await w.core.submitReview(
+      tenantA,
+      reviewInput({ subject: { kind: "product", productId: "prod-a" } }),
+    );
+    await w.core.submitReview(
+      tenantB,
+      reviewInput({ subject: { kind: "product", productId: "prod-b" } }),
+    );
+    appPool = await reviewsAppPool(w.pool, 2);
+    singleAppPool = new TestPool({
+      connectionString: w.pool.options.connectionString,
+      options: "-c role=reviews_app",
+      max: 1,
+    });
+  });
+
+  afterAll(async () => {
+    await singleAppPool?.end();
+    await appPool?.end();
+    await w?.close();
+    await freshDb?.drop();
+  });
+
+  it("defines public.archway_tenant_id() as STABLE SECURITY INVOKER PARALLEL RESTRICTED with pinned pg_catalog search_path", async () => {
+    const { rows } = await w.pool.query<{
+      volatile: string;
+      secdef: boolean;
+      parallel: string;
+      proconfig: string[];
+      appExec: boolean;
+    }>(`
+      select
+        p.provolatile as volatile,
+        p.prosecdef as secdef,
+        p.proparallel as parallel,
+        p.proconfig as proconfig,
+        has_function_privilege('reviews_app', p.oid, 'execute') as "appExec"
+      from pg_proc p
+      where p.oid = 'public.archway_tenant_id()'::regprocedure
+    `);
+    expect(rows).toEqual([
+      {
+        volatile: "s",
+        secdef: false,
+        parallel: "r",
+        proconfig: ["search_path=pg_catalog"],
+        appExec: true,
+      },
+    ]);
+  });
+
+  it("enforces two-tenant isolation under reviews_app via dual-write, canonical-only, and legacy-only scopes", async () => {
+    const roleCheck = await appPool.query<{
+      role: string;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+    }>(
+      "select current_user as role, rolsuper, rolbypassrls from pg_roles where rolname = current_user",
+    );
+    expect(roleCheck.rows).toEqual([{ role: "reviews_app", rolsuper: false, rolbypassrls: false }]);
+
+    // Dual-write runtime scoper sets both GUCs identically.
+    const dualA = await withTenantTransaction(appPool, tenantA, async (db) => {
+      const gucs = await db.query<{ ws: string; tn: string; resolved: string }>(
+        `select current_setting('app.workspace_id', true) as ws,
+                current_setting('app.tenant_id', true) as tn,
+                public.archway_tenant_id()::text as resolved`,
+      );
+      const reviews = await db.query<{ tenant_id: string; product_id: string }>(
+        "select tenant_id::text, product_id from review",
+      );
+      return { gucs: gucs.rows[0], reviews: reviews.rows };
+    });
+    expect(dualA.gucs).toEqual({ ws: tenantA, tn: tenantA, resolved: tenantA });
+    expect(dualA.reviews).toEqual([{ tenant_id: tenantA, product_id: "prod-a" }]);
+
+    // Canonical app.workspace_id alone and legacy app.tenant_id alone both isolate cleanly.
+    for (const [guc, tenantId, productId] of [
+      ["app.workspace_id", tenantA, "prod-a"],
+      ["app.tenant_id", tenantB, "prod-b"],
+    ] as const) {
+      const client = await appPool.connect();
+      try {
+        await client.query("begin");
+        await client.query("select set_config($1, $2, true)", [guc, tenantId]);
+        const { rows } = await client.query<{ tenant_id: string; product_id: string }>(
+          "select tenant_id::text, product_id from review",
+        );
+        expect(rows, guc).toEqual([{ tenant_id: tenantId, product_id: productId }]);
+      } finally {
+        await client.query("rollback");
+        client.release();
+      }
+    }
+  });
+
+  it("fails closed when scope is missing, rejects conflicting GUCs with 22023, and rejects malformed UUIDs with 22P02", async () => {
+    const client = await appPool.connect();
+    try {
+      // Missing scope: SELECT sees 0 rows, INSERT rejected with 42501.
+      await client.query("begin");
+      expect((await client.query("select 1 from review")).rowCount).toBe(0);
+      await expect(
+        client.query(
+          `insert into email_opt_out_inbox (tenant_id, workspace_id, event_id, recipient_digest)
+           values ($1, gen_random_uuid(), gen_random_uuid(), decode(repeat('aa', 32), 'hex'))`,
+          [tenantA],
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+      await client.query("rollback");
+
+      // Conflicting app.workspace_id vs app.tenant_id -> 22023.
+      await client.query("begin");
+      await client.query(
+        "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
+        [tenantA, tenantB],
+      );
+      await expect(client.query("select 1 from review")).rejects.toMatchObject({
+        code: "22023",
+      });
+      await client.query("rollback");
+
+      // Malformed non-empty UUID in either GUC (even when the other is valid) -> 22P02.
+      for (const [ws, tn] of [
+        ["not-a-uuid", ""],
+        ["", "not-a-uuid"],
+        ["not-a-uuid", tenantA],
+        [tenantA, "not-a-uuid"],
+      ] as const) {
+        await client.query("begin");
+        await client.query(
+          "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
+          [ws, tn],
+        );
+        await expect(client.query("select 1 from review"), `${ws}|${tn}`).rejects.toMatchObject({
+          code: "22P02",
+        });
+        await client.query("rollback");
+      }
+    } finally {
+      client.release();
+    }
+  });
+
+  it("prevents cross-tenant GUC leakage across single-backend pool reuse, errors, and savepoint rollback", async () => {
+    const pidA = await withTenantTransaction(singleAppPool, tenantA, async (db) => {
+      const res = await db.query<{ pid: number; count: string }>(
+        "select pg_backend_pid() as pid, count(*)::text as count from review",
+      );
+      expect(res.rows[0]!.count).toBe("1");
+      return res.rows[0]!.pid;
+    });
+
+    // Unscoped query on the exact same physical backend sees NULL helper and 0 rows.
+    const unscoped = await singleAppPool.query<{
+      pid: number;
+      resolved: string | null;
+      count: string;
+    }>(
+      "select pg_backend_pid() as pid, public.archway_tenant_id()::text as resolved, count(*)::text as count from review",
+    );
+    expect(unscoped.rows[0]).toEqual({ pid: pidA, resolved: null, count: "0" });
+
+    // Error rollback + subsequent transaction on the same backend.
+    await expect(
+      withTenantTransaction(singleAppPool, tenantA, async (db) => {
+        await db.query("select 1 from review");
+        await db.query("select 1 from public.nonexistent_contract_table");
+      }),
+    ).rejects.toMatchObject({ code: "42P01" });
+
+    // ROLLBACK TO SAVEPOINT restores prior tenant scope cleanly.
+    const afterSavepoint = await withTenantTransaction(singleAppPool, tenantB, async (db) => {
+      const pid = (await db.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!.pid;
+      await db.query("savepoint sp_conflict");
+      await db.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+      await expect(db.query("select 1 from review")).rejects.toMatchObject({ code: "22023" });
+      await db.query("rollback to savepoint sp_conflict");
+      const rows = await db.query<{ tenant_id: string }>("select tenant_id::text from review");
+      return { pid, tenants: rows.rows.map((r) => r.tenant_id) };
+    });
+    expect(afterSavepoint).toEqual({ pid: pidA, tenants: [tenantB] });
+  });
+
+  it("covers all public tables with comments, rewrites standard tenant policies, and preserves 0009/0017/0023 predicates", async () => {
+    const missingComments = await w.pool.query<{ table_name: string }>(`
+      select c.relname as table_name
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public'
+        and c.relkind in ('r', 'p')
+        and c.relname <> 'schema_migrations'
+        and obj_description(c.oid, 'pg_class') is null
+      order by c.relname
+    `);
+    expect(missingComments.rows).toEqual([]);
+
+    // Only the 4 specialized 0009/0017/0023 policies still reference current_setting directly.
+    const rawPolicies = await w.pool.query<{ relname: string; polname: string }>(`
+      select c.relname, p.polname
+      from pg_policy p
+      join pg_class c on c.oid = p.polrelid
+      join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public'
+        and (coalesce(pg_get_expr(p.polqual, p.polrelid), '') like '%current_setting%'
+             or coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '') like '%current_setting%')
+      order by c.relname, p.polname
+    `);
+    expect(rawPolicies.rows).toEqual([
+      { relname: "host_token_custody", polname: "host_token_custody_grant_isolation" },
+      { relname: "host_webhook_delivery", polname: "host_webhook_delivery_tenant_key_isolation" },
+      { relname: "host_webhook_replay", polname: "host_webhook_replay_tenant_key_isolation" },
+      { relname: "workflow_runs", polname: "workflow_runs_workspace_isolation" },
+    ]);
+
+    // email_opt_out_inbox preserves both distinct tenant_id and workspace_id columns in its PK.
+    const pkCols = await w.pool.query<{ attname: string }>(`
+      select a.attname
+      from pg_index i
+      join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+      where i.indrelid = 'public.email_opt_out_inbox'::regclass and i.indisprimary
+      order by array_position(i.indkey, a.attnum)
+    `);
+    expect(pkCols.rows.map((r) => r.attname)).toEqual(["tenant_id", "workspace_id", "event_id"]);
+  });
+
+  it("matches committed migrations/schema.sql with zero drift on live PostgreSQL 18", () => {
+    const live = dumpNormalizedSchema(freshDb.pool.options.connectionString!);
+    expect(live).toBe(COMMITTED_SCHEMA_SQL);
+  });
+});

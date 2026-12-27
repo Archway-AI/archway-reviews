@@ -17,7 +17,7 @@ export interface MigrateResult {
  */
 export async function migrate(pool: pg.Pool, dir: string = MIGRATIONS_DIR): Promise<MigrateResult> {
   const files = readdirSync(dir)
-    .filter((name) => name.endsWith(".sql"))
+    .filter((name) => name.endsWith(".sql") && name !== "schema.sql")
     .toSorted();
   const client = await pool.connect();
   const applied: string[] = [];

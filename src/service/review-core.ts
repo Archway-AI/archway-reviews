@@ -835,7 +835,10 @@ async function syncStoreSummaryIncremental(
     readonly now: Date;
   },
 ): Promise<void> {
-  await db.query("select set_config('app.tenant_id', $1, true)", [input.tenantId]);
+  await db.query(
+    "select set_config('app.tenant_id', $1, true), set_config('app.workspace_id', $1, true)",
+    [input.tenantId],
+  );
   if (
     (input.wasPublished && input.oldRating === null) ||
     (input.isPublished && input.newRating === null)
@@ -1461,7 +1464,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         approvedByRole,
         now: clock.now(),
       });
-      await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await db.query(
+        "select set_config('app.tenant_id', $1, true), set_config('app.workspace_id', $1, true)",
+        [tenantId],
+      );
       const existingProfile = await activeProfileRevision(db, tenantId);
       if (existingProfile) {
         const syncedProfile: ReviewsProfileV1 = {
@@ -1491,7 +1497,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return tx(async (db) => {
         const now = clock.now();
         const tenant = await insertTenant(db, { ...input, now });
-        await db.query("select set_config('app.tenant_id', $1, true)", [tenant.id]);
+        await db.query(
+          "select set_config('app.tenant_id', $1, true), set_config('app.workspace_id', $1, true)",
+          [tenant.id],
+        );
         await insertPolicy(db, {
           tenantId: tenant.id,
           config: DEFAULT_PUBLISH_POLICY,
