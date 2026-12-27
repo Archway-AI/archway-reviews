@@ -533,7 +533,13 @@ export function ReplyComposer(props: {
     setHistoryCheck(0);
   }
 
+  function releaseDestination() {
+    // A public choice belongs to one draft. Never switch a private draft to public on clear.
+    setShownOnSite(shownOnSite && !props.item.unconfirmedEmail ? null : false);
+  }
+
   function clearDraft() {
+    releaseDestination();
     finishCommand();
     setBody("");
     setRecipientEmail("");
@@ -693,6 +699,7 @@ export function ReplyComposer(props: {
               setBody(event.target.value);
               if (event.target.value === "" && aiReview === "manual") {
                 finishCommand();
+                releaseDestination();
                 setPrivateDraft(false);
                 setRecipientEmail("");
               } else if (typeof aiReview === "object" && aiReview.checked) {

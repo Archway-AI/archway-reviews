@@ -118,6 +118,38 @@ describe("an emailed reply that is not on the site", () => {
     },
   );
 
+  it.each(["complete", "clear"])("releases the previous public choice after %s", async (end) => {
+    const [first] = (await sample.listDecidedReviews({ state: "published", limit: 1 })).items;
+    if (!first) throw new Error("sample has no published review");
+    const postReply = vi.fn().mockResolvedValue({ id: "one", emailed: false, shownOnSite: true });
+    const composer = (unconfirmedEmail: boolean) => (
+      <ReplyComposer item={{ ...first, replyCount: 0, unconfirmedEmail }} />
+    );
+    const view = mount(composer(false), { client: { ...sample, postReply } });
+    mounted.push(view);
+    await settle();
+    const { container } = view;
+    const body = () => textareaByLabel(container, "Your reply");
+    const send = () => byText(container, "button", "Send reply") as HTMLButtonElement;
+    setValue(body(), "Thank you.");
+    if (end === "complete") {
+      click(send());
+      await settle();
+      expect(postReply).toHaveBeenCalledOnce();
+    } else {
+      const toggle = container.querySelector('[aria-label="Show publicly on site"]') as Element;
+      click(toggle);
+      click(toggle);
+      setValue(body(), "");
+    }
+    expect(body().value).toBe("");
+    view.rerender(composer(true));
+    await settle();
+    setValue(body(), "Follow up privately.");
+    expect(send().disabled).toBe(true);
+    expect(container.textContent).toContain("Choose where to send this reply");
+  });
+
   it("is reported as such, and can be shown on the site without another email", async () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
     const first = page.items[0];
