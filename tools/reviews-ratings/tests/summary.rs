@@ -49,10 +49,10 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
         "inventory":[inventory,missing],"source":[source],"candidate":[candidate]
     });
     let pin = write("receipt", receipt.clone());
-    let run = |args: &[&str]| {
+    let run = |catalog: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_reviews-ratings"))
             .current_dir(&dir)
-            .args(["source", "candidate", "--inventory", "catalog"])
+            .args(["source", "candidate", "--inventory", catalog])
             .args(args)
             .output()
             .unwrap()
@@ -65,7 +65,7 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
         "--inventory-part",
         "extra",
     ];
-    let result = run(&args);
+    let result = run("catalog", &args);
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stderr.is_empty());
     assert_eq!(
@@ -80,7 +80,7 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
     );
 
     let invalid = |args: &[&str]| {
-        let result = run(args);
+        let result = run("catalog", args);
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
         assert!(
@@ -95,10 +95,29 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
     fs::copy(dir.join("source"), dir.join("candidate")).unwrap();
     invalid(&args);
     receipt["candidate"] = receipt["source"].clone();
+    let partial = write("partial", json!([{"scope":"store","id":"store"}]));
+    for (file, catalog, absent, unexpected) in [
+        ("catalog", json!([inventory, missing]), 1, 0),
+        ("partial", json!([partial]), 0, 2),
+    ] {
+        receipt["inventory"] = catalog;
+        let new_pin = write("receipt", receipt.clone());
+        let mut flags = vec!["--receipt", "receipt", &new_pin, "--summary"];
+        if absent == 1 {
+            flags.extend(["--inventory-part", "extra"]);
+        }
+        let result = run(file, &flags);
+        assert_eq!(result.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["matched"], false);
+        assert_eq!(report["missingFromBoth"], absent);
+        assert_eq!(report["unexpected"], unexpected);
+        assert_eq!(report["ratingDelta"], 0);
+    }
     receipt["inventory"] = json!([inventory]);
     let rebound = write("receipt", receipt);
     invalid(&args);
-    let result = run(&["--receipt", "receipt", &rebound, "--summary"]);
+    let result = run("catalog", &["--receipt", "receipt", &rebound, "--summary"]);
     assert_eq!(result.status.code(), Some(0));
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["matched"], true);
