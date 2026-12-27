@@ -306,6 +306,9 @@ export async function orderHasReward(
   );
   const { rows } = await db.query<{ rewarded: boolean }>(
     `select exists (
+       select 1 from review_request_order
+       where tenant_id = $1 and order_id = $2 and review_reward_consumed
+     ) or exists (
        select 1 from incentive_issuance i
        join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
        left join incentive_issuance own on own.tenant_id = i.tenant_id and own.review_id = $3

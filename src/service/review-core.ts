@@ -2010,6 +2010,18 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
         // redaction itself finalizes erasures.
         await lockTenantState(db, tenantId);
+        // Erasure takes the exclusive gate before changing review state. Under the shared
+        // gate an erased review cannot gain another reservation. Lock its order before
+        // its review, as collection does. The order flag and the scrub commit together.
+        await lockTenantRedactionGateShared(db, tenantId);
+        await db.query(
+          `update review_request_order o set review_reward_consumed = true
+           from review r join incentive_issuance i on i.tenant_id = r.tenant_id and i.review_id = r.id
+           where r.tenant_id = $1 and r.id = $2 and r.state = 'erased'
+             and o.tenant_id = r.tenant_id and o.order_id = r.order_id
+             and not o.review_reward_consumed`,
+          [tenantId, reviewId],
+        );
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");

@@ -47,6 +47,14 @@ Run `pnpm test --maxWorkers=1 test/service/coupon-after-checks.test.ts test/api/
 
 The first reservation holds the order during provider work. A second submission can schedule recovery of an unfinished reservation after one minute if it will still be valid then. A late screening pass can authorize an undispatched reservation within its original lifetime. Automatic publication, edit and order recovery jobs require a stored offer reference that matches the active program. A historical verified review without that reference stays ineligible for these jobs. Enabling a program later cannot replace missing evidence. All retries preserve the original code and expiration. A provider reporting an occupied code or losing its response requires reconciliation. Never extend the deadline or mint a replacement automatically.
 
+#### Preserve an order limit through erasure
+
+In a disposable PostgreSQL 18 database, pause reward, mail and erasure workers and apply migrations through `0064_order_reward_consumed.sql` as the migration owner. Measure the table lock wait and check that the application role still sees only its own orders. Upgrade all writers and readers together. Verify both hosts with the one-reward test above.
+
+The new flag starts false. Existing linked reservations, including revoked and pending ones, already count. When individual erasure removes the link, that transaction sets the flag on the existing order. The flag keeps no buyer or review identifier. Provider revocation leaves it set. Store redaction removes it with the order. Erasing an unrewarded review leaves the order eligible.
+
+The upgrade cannot infer order links scrubbed earlier or create orders for historical references. Reconcile affected orders separately before enabling rewards. For rollback, keep rewards paused and preserve the column and all marked rows. Older workers ignore the flag. Resume only with compatible readers and erasure writers or after reconciling affected orders and pending provider work.
+
 ### Reconcile pending coupons
 
 A lead can read `GET /v1/admin/incentives/reservations?limit=50` in the active store. Follow the returned `next` value as `after` until it is null. The limit is 1–200. The list uses review UUID order and contains only review ID, reservation time, expiration time and an expiry flag. Erased reviews are excluded. A page is a live read. For a cutoff, pause writers and check again from the beginning.
