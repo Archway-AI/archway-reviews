@@ -87,7 +87,11 @@ export async function findEngagementMatches(
   }));
 }
 
-/** Writes the order once. False when the order id is already attributed. */
+/**
+ * Lock the order before testing its flags so a concurrent cancellation or erasure
+ * takes effect even if the replay started with an older snapshot. Attribution also
+ * works without collection, in which case there is no order context to exclude.
+ */
 export async function insertAttributedOrder(
   db: Query,
   input: {
@@ -103,10 +107,19 @@ export async function insertAttributedOrder(
   },
 ): Promise<boolean> {
   const { rowCount } = await db.query(
-    `insert into review_attributed_order
+    `with context as (
+       select cancelled_at, revoked_at, is_test_order from review_request_order
+       where tenant_id = $1 and order_id = $2
+       for share
+     )
+     insert into review_attributed_order
        (tenant_id, order_id, ordered_at, matched_by, influenced, influenced_revenue_cents,
         currency_code, product_ids, attributed_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     select $1, $2, $3, $4, $5, $6, $7, $8, $9
+     where not exists (
+       select 1 from context
+       where cancelled_at is not null or revoked_at is not null or is_test_order
+     )
      on conflict (tenant_id, order_id) do nothing`,
     [
       input.tenantId,

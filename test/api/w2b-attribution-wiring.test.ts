@@ -326,4 +326,64 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
     const tools = await deps.mcp.listTools();
     expect(JSON.stringify(tools)).toContain("reviews_attribution_summary");
   });
+
+  const influencedTotals = async () => {
+    const response = await summary();
+    expect(response.status).toBe(200);
+    const { influencedOrders, influencedRevenueCents } = (await response.json()) as {
+      influencedOrders: number;
+      influencedRevenueCents: number | null;
+    };
+    return { influencedOrders, influencedRevenueCents };
+  };
+
+  it("keeps revenue out of the summary when orders/paid replays after cancellation", async () => {
+    expect((await beacon([{ type: "review_clicked", productId: "44" }])).status).toBe(204);
+    const input = {
+      id: 9003,
+      order_number: 1003,
+      created_at: w.clock.now().toISOString(),
+      currency: "USD",
+      note_attributes: [{ name: "_archway_rev_session", value: SESSION }],
+      line_items: [{ id: 5, product_id: 44, price: "12.00", quantity: 1, total_discount: "0" }],
+    };
+    const paid = async () => {
+      w.clock.advance(60_000);
+      const response = await orderEvent("orders/paid", input);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        status: "accepted",
+        orderId: String(input.id),
+      });
+    };
+    const baseline = await influencedTotals();
+    await paid();
+    expect(await influencedTotals()).toEqual({
+      influencedOrders: baseline.influencedOrders + 1,
+      influencedRevenueCents: (baseline.influencedRevenueCents ?? 0) + 1200,
+    });
+    const cancelled = await orderEvent("orders/cancelled", {
+      id: input.id,
+      cancelled_at: w.clock.now().toISOString(),
+    });
+    expect(cancelled.status).toBe(200);
+    expect(await influencedTotals()).toEqual(baseline);
+    if (process.env.REVIEWS_PAID_REPLAY_BENCH === "1") {
+      const samples = [];
+      for (let i = -5; i < 101; i++) {
+        const start = performance.now();
+        await paid();
+        if (i >= 0) samples.push(performance.now() - start);
+      }
+      console.info(JSON.stringify({ phase: "cancelled-paid-replay", samples }));
+    } else {
+      await paid();
+    }
+    const replayed = await w.pool.query(
+      "select 1 from review_attributed_order where tenant_id=$1 and order_id=$2",
+      [tenantId, String(input.id)],
+    );
+    expect(replayed.rowCount).toBe(0);
+    expect(await influencedTotals()).toEqual(baseline);
+  });
 });
