@@ -264,7 +264,9 @@ export async function createThrowawayDatabase(
     poolErrors.push(`owner pool idle connection failed: ${error.code ?? error.message}`);
   });
   cleanup.defer("owner pool", () => owner.end());
-  const migrationFiles = readdirSync(MIGRATIONS_DIR).filter((file) => file.endsWith(".sql"));
+  const migrationFiles = readdirSync(MIGRATIONS_DIR).filter(
+    (file) => file.endsWith(".sql") && file !== "schema.sql",
+  );
   const migrated = await migrate(owner, MIGRATIONS_DIR);
   await owner.query(readFileSync(GRANT_SCRIPT, "utf8"));
   const version = await owner.query<{ version: string }>(

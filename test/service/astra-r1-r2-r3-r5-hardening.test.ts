@@ -12032,7 +12032,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       try {
         // Apply migrations 0001..0040 to simulate a pre-0041 database.
         const files = readdirSync(MIGRATIONS_DIR)
-          .filter((file) => file.endsWith(".sql"))
+          .filter((file) => file.endsWith(".sql") && file !== "schema.sql")
           .toSorted();
         const pre0041 = files.filter((file) => file < "0041_");
         expect(pre0041.at(-1)).toMatch(/^0040_/);

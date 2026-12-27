@@ -112,9 +112,10 @@ begin
     public.resolve_video_asset_tenant(text, text),
     public.shared_readable_products()
     to reviews_app;
-  -- The one-statement hot reads and the cold-cart variant assignment. Each is SECURITY INVOKER:
-  -- it runs as reviews_app under FORCE row level security, scoped to the tenant it is called for.
+  -- The one-statement hot reads, tenant scope helper, and cold-cart variant assignment. Each is
+  -- SECURITY INVOKER: it runs as reviews_app under FORCE row level security.
   grant execute on function
+    public.archway_tenant_id(),
     public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
     public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text),
     public.product_feeding_groups(uuid, text),

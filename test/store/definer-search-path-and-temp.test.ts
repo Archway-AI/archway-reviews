@@ -37,7 +37,7 @@ function stripSqlComments(sql: string): string {
 
 function collectFinalDefinerHeaders(): Map<string, ParsedDefiner> {
   const files = readdirSync(MIGRATIONS_DIR)
-    .filter((name) => name.endsWith(".sql"))
+    .filter((name) => name.endsWith(".sql") && name !== "schema.sql")
     .toSorted();
   const latest = new Map<string, ParsedDefiner>();
   const fnPattern =
