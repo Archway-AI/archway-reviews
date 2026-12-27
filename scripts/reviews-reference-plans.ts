@@ -647,6 +647,18 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "R08",
+    tasks: ["Test anonymous display"],
+    scope:
+      "Anonymous and named question bylines, private email excluded from public listings, publication, hiding, tenant isolation and erasure on both local hosts. No content anonymization, installed host or notification claim.",
+    files: [
+      "test/api/question-public-byline.test.ts",
+      "packages/reviews-widgets/test/reviews.test.ts",
+      "test/domain/theme-widget-i18n.test.ts",
+      "packages/reviews-widgets/scripts/verify-question-display.mjs",
+    ],
+  },
+  {
+    id: "R08",
     tasks: ["Moderate an answer"],
     scope:
       "Answer visibility, hide and republish, edit rights and idempotent actions. No subscriber delivery.",
