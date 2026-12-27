@@ -202,6 +202,20 @@ it.each(hosts)(
     await configure(active, policy("Final", true));
     w.clock.advance(3 * DAY);
     await dispatch(host, "second");
+    const receipts = await w.pool.query(
+      `select r.step, m.record->'result'->>'invitationNextStep' as sender, s.output_json->>'plannedNextStep' as workflow
+       from request r
+       join mail_send_idempotency m on m.tenant_id=r.tenant_id and m.scoped_key=r.tenant_id::text||':reviews:'||r.id::text||':'||r.step
+       join workflow_runs w on w.workspace_id=r.tenant_id::text and w.idempotency_key='req:'||r.id::text||':'||r.step
+       join workflow_steps s on s.run_id=w.run_id and s.step_id='dispatch_mail'
+       where r.tenant_id=$1 order by r.step`,
+      [active],
+    );
+    expect(receipts.rows).toEqual([
+      { step: "first", sender: "reminder", workflow: "reminder" },
+      { step: "reminder", sender: "reminder_2", workflow: "reminder_2" },
+      { step: "reminder_2", sender: null, workflow: null },
+    ]);
     w.clock.advance(30 * DAY);
     expect(await requests.processDueJobs("replay")).toBe(0);
     expect(emails(active).map((m) => m.subject)).toEqual([
@@ -279,6 +293,87 @@ it.each(hosts)(
     ]);
   },
 );
+
+for (const receipt of [
+  "legacy workflow",
+  "wrong successor",
+  "sender cache",
+  "planned sender cache",
+  "planned workflow",
+] as const) {
+  it.each(hosts)(
+    `replays a ${receipt} receipt on %s without adding an unplanned email`,
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "receipt.example.org" });
+      const second = receipt === "wrong successor";
+      const step = second ? "reminder" : "first";
+      const expected = receipt === "planned workflow" || receipt === "planned sender cache";
+      await configure(id, { ...policy("Original"), reminders: second || expected ? 1 : 0 });
+      await schedule(id);
+      w.clock.advance(DAY);
+      if (second) {
+        await requests.processDueJobs("first");
+        expect(mail.sent).toHaveLength(1);
+        w.clock.advance(3 * DAY);
+      }
+      const request = await w.pool.query("select id from request where tenant_id=$1 and step=$2", [
+        id,
+        step,
+      ]);
+      const rid = request.rows[0].id;
+      const key = "req:" + rid + ":" + step;
+      const checkpoint = async (name: string, output: object) => {
+        const saved = await w.pool.query(
+          `insert into workflow_steps(run_id,step_id,status,output_json,completed_at)
+       select run_id,$3,'completed',$4::jsonb,$5 from workflow_runs where workspace_id=$1 and idempotency_key=$2`,
+          [id, key, name, JSON.stringify(output), w.clock.now()],
+        );
+        expect(saved.rowCount).toBe(1);
+      };
+      await checkpoint("evaluate_eligibility", { action: "send", itemCount: 1 });
+      if (receipt === "sender cache" || receipt === "planned sender cache") {
+        const result = {
+          ...(expected ? { invitationNextStep: "reminder" } : {}),
+          ok: true,
+          status: "sent",
+          provider: "capture",
+          providerMessageId: "original",
+          deliveryId: "saved",
+        };
+        const record = {
+          state: "completed",
+          workspaceId: id,
+          deliveryId: "saved",
+          provider: "capture",
+          occurredAtMs: w.clock.now().getTime(),
+          countsForDeliverability: false,
+          sentRecorded: true,
+          eventPublished: true,
+          result,
+        };
+        await w.pool.query(
+          "insert into mail_send_idempotency(tenant_id,scoped_key,record) values ($1,$2,$3)",
+          [id, id + ":reviews:" + rid + ":" + step, record],
+        );
+      } else {
+        await checkpoint("dispatch_mail", {
+          ok: true,
+          providerMessageId: "original",
+          ...(expected || second ? { plannedNextStep: "reminder" } : {}),
+        });
+      }
+      await configure(id, { ...policy("Resumed"), reminders: 2 });
+      const sent = mail.sent.length;
+      await requests.processDueJobs("resume");
+      expect(mail.sent).toHaveLength(sent);
+      const rows = await steps(id);
+      expect(rows.find((row) => row.step === step)).toMatchObject({ state: "sent" });
+      expect(rows.filter((row) => row.state === "scheduled").map((row) => row.step)).toEqual(
+        expected ? ["reminder"] : [],
+      );
+    },
+  );
+}
 
 it.each(hosts)("does not revive reminders disabled during %s email delivery", async (host) => {
   const { id } = await w.core.createTenant({ host, shopKey: "cap.example.org" });

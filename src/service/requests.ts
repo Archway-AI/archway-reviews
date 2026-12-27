@@ -1012,6 +1012,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               billing,
               requestId,
               policyVersion,
+              plannedNextStep: nextRequestStep(step, policy.reminders),
               items,
               senderAdapter: bypassSenderAdapterCheck ? null : policy.senderAdapter,
             },
@@ -1054,6 +1055,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return {
             ok: true as const,
             providerMessageId: result.providerMessageId ?? result.deliveryId,
+            plannedNextStep:
+              "invitationNextStep" in result &&
+              (result.invitationNextStep === "reminder" ||
+                result.invitationNextStep === "reminder_2")
+                ? result.invitationNextStep
+                : null,
           };
         }
         if (result.status === "paused_deliverability") {
@@ -1138,7 +1145,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         });
         if (next.to === "submitted") return null;
 
-        const nextStep = nextRequestStep(step, policy.reminders);
+        // Only the exact successor authorized at dispatch may continue. An
+        // older workflow receipt has no proof of the original reminder cap.
+        const nextStep = nextRequestStep(step, REQUEST_STEPS.length - 1);
+        if (!nextStep || sendOutcome.plannedNextStep !== nextStep) return null;
         const remStart = requestTransition("none", "create_reminder");
         const orderStillMatchesRequest =
           order !== undefined &&
@@ -1146,7 +1156,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.cancelledAt === null &&
           req.emailHmac !== null &&
           (order.emailHmac === req.emailHmac || order.retainedEmailHmacs.includes(req.emailHmac));
-        if (state === "active" && nextStep && remStart.ok && orderStillMatchesRequest) {
+        if (state === "active" && remStart.ok && orderStillMatchesRequest) {
           // The provider may have acknowledged after the merchant changed the
           // sequence. Check the next step under the tenant lock before creating it.
           const current = await readPolicy(db, tenantId);

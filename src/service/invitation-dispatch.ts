@@ -13,6 +13,7 @@ import {
 import { invitationOffer, type InvitationOffer } from "../domain/incentives.ts";
 import { getProgram } from "../store/incentives.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
+import type { RequestStep } from "../domain/request.ts";
 import { requestItems } from "../domain/request-preview.ts";
 import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
@@ -51,6 +52,7 @@ export function invitationDispatch(
     billing: InvitationBilling;
     senderAdapter: RequestPolicyConfig["senderAdapter"] | null;
     policyVersion: number | null;
+    plannedNextStep: RequestStep | null;
     items: readonly OrderLineItemMeta[];
   },
   senderHash: string,
@@ -66,6 +68,14 @@ export function invitationDispatch(
       : [];
   let blocked: "missing_consent" | "unsubscribe" | "paused" | "already_reviewed" | undefined;
   const withheld = new Error("Invitation withheld before provider dispatch");
+  // A replayed sender receipt cannot inherit a more permissive policy.
+  // Bind the next step to this provider call in both persisted and live results.
+  let dispatched = false;
+  function withPlan(result: SendEmailResult) {
+    if (!dispatched || !result.ok || (result.status !== "sent" && result.status !== "queued"))
+      return result;
+    return { ...result, invitationNextStep: invitation.plannedNextStep };
+  }
 
   return {
     marketingProvider: {
@@ -150,6 +160,7 @@ export function invitationDispatch(
           if (reviewed.rows.length) return { reason: "already_reviewed" } as const;
           // Start delivery while holding the row, but release it before waiting for the network.
           const delivery = provider.sendRaw(payload);
+          dispatched = true;
           void delivery.catch(() => {}); // A fast rejection may precede COMMIT.
           return { delivery };
         });
@@ -165,7 +176,7 @@ export function invitationDispatch(
         return store.runOnce(key, async (ctx) => {
           let deliveryId: string | undefined;
           try {
-            return await run({
+            const outcome = await run({
               ...ctx,
               async markDispatchStarted(params) {
                 await ctx.markDispatchStarted(params);
@@ -176,9 +187,9 @@ export function invitationDispatch(
                 // scheduled policy can differ from the one checked at dispatch.
                 if (result.ok && result.status === "sent" && result.provider === "resend") {
                   const receipt = { ...result, invitationAdapter: invitation.senderAdapter };
-                  return ctx.recordResult(receipt, options);
+                  return ctx.recordResult(withPlan(receipt), options);
                 }
-                return ctx.recordResult(result, options);
+                return ctx.recordResult(withPlan(result), options);
               },
               async markDispatchUnknown() {
                 // sender-port treats every provider exception as ambiguous. Only this local
@@ -186,6 +197,7 @@ export function invitationDispatch(
                 if (!blocked) await ctx.markDispatchUnknown();
               },
             });
+            return withPlan(outcome);
           } catch (error) {
             // The store refused the claim: shop/redact has begun. Nothing was sent and nothing is
             // recorded, since shop/redact erases these rows.
