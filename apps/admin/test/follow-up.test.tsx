@@ -123,6 +123,95 @@ it("loads a note on demand, saves it separately and exposes only badges in the l
   expect(runtime.invalidate).toHaveBeenCalled();
 });
 
+it("stages a handoff, restores the draft on undo and saves the release and escalation together", async () => {
+  const client = createSampleReviewsAdminClient();
+  const save = vi.spyOn(client, "saveReviewFollowUp");
+  const send = vi.spyOn(client, "postReply");
+  const { container: root } = mountPanel(client);
+  const press = (label: string) => click(byText(root, "button", label));
+  press("Open team follow-up");
+  await settle();
+  expect(root.textContent).not.toContain("Hand off to team");
+  press("Assign to me");
+  press("Save follow-up");
+  await settle();
+  const check = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  setValue(root.querySelector("textarea")!, "Keep this private");
+  press("Hand off to team");
+  expect(check.checked).toBe(true);
+  expect(check.disabled).toBe(true);
+  expect(save).toHaveBeenCalledTimes(1);
+  press("Undo assignment change");
+  expect(check.checked).toBe(false);
+  expect(check.disabled).toBe(false);
+  expect(root.querySelector("textarea")!.value).toBe("Keep this private");
+  press("Hand off to team");
+  press("Save follow-up");
+  await settle();
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenLastCalledWith(sampleId, {
+    assignment: "release",
+    version: 1,
+    escalated: true,
+    note: "Keep this private",
+    tags: [],
+  });
+  expect(root.textContent).toContain("Unassigned");
+  expect(root.textContent).not.toContain("Hand off to team");
+  const page = await client.listDecidedReviews({ assignment: "unassigned", escalation: "open" });
+  expect(page.items.map((item) => item.id)).toEqual([sampleId]);
+  expect(JSON.stringify(page)).not.toContain("Keep this private");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("keeps the draft when the receipt cannot confirm both handoff changes", async () => {
+  const client = createSampleReviewsAdminClient();
+  const claimed = await client.saveReviewFollowUp(sampleId, {
+    version: 0,
+    tags: [],
+    assignment: "claim",
+    escalated: false,
+    note: "",
+  });
+  const { container: root } = mountPanel(client);
+  const press = (label: string) => click(byText(root, "button", label));
+  press("Open team follow-up");
+  await settle();
+  vi.spyOn(client, "saveReviewFollowUp").mockResolvedValueOnce({
+    ...claimed,
+    owner: null,
+    mine: false,
+    canRelease: false,
+    version: claimed.version + 1,
+  });
+  setValue(root.querySelector("textarea")!, "Private draft");
+  press("Hand off to team");
+  press("Save follow-up");
+  await settle();
+  expect(root.textContent).toContain("Could not confirm your changes");
+  expect(root.querySelector("textarea")!.value).toBe("Private draft");
+  expect(byText<HTMLButtonElement>(root, "button", "Save follow-up").disabled).toBe(true);
+  press("Discard draft and reload");
+  await settle();
+  expect(root.textContent).toContain("Assigned to you");
+});
+
+it("keeps another operator's claim intact when release is unavailable", async () => {
+  const client = createSampleReviewsAdminClient();
+  const current = await client.getReviewFollowUp(sampleId);
+  vi.spyOn(client, "getReviewFollowUp").mockResolvedValue({
+    ...current,
+    owner: "another",
+    mine: false,
+    canRelease: false,
+  });
+  const { container: root } = mountPanel(client);
+  click(byText(root, "button", "Open team follow-up"));
+  await settle();
+  expect(root.textContent).toContain("Assigned to another");
+  expect(root.textContent).not.toMatch(/Hand off to team|Release claim|Assign to me/);
+});
+
 it("preserves a conflicting draft until discarded and clears the panel on review change", async () => {
   const client = createSampleReviewsAdminClient();
   const { container: root, rerender } = mountPanel(client);
@@ -176,6 +265,20 @@ it("does not overwrite operator input when a default arrives late", async () => 
   await load();
   await settle();
   expect(list).toHaveBeenLastCalledWith({ subject: "store", limit: 25, offset: 0 });
+});
+
+it("opens every unassigned escalation without carrying over an earlier filter or late default", async () => {
+  const { root, list, load } = inbox();
+  click(byText(root, "button", "Store reviews"));
+  click(byText(root, "button", "Unassigned escalations"));
+  await load();
+  await settle();
+  expect(list).toHaveBeenLastCalledWith({
+    assignment: "unassigned",
+    escalation: "open",
+    limit: 25,
+    offset: 0,
+  });
 });
 
 it("previews across pages, keeps exclusions and requires confirmation to make changes", async () => {
@@ -251,5 +354,6 @@ it("keeps private team content and saved selections closed for a mismatched stor
   await settle();
   expect(load).not.toHaveBeenCalled();
   expect(view.container.textContent).not.toContain("Open team follow-up");
+  expect(view.container.textContent).not.toContain("Unassigned escalations");
   expect(view.container.textContent).not.toContain("Preview update");
 });

@@ -14,7 +14,7 @@ interface Draft {
   saved: FollowUp;
   tags: string;
   note: string;
-  assignment: FollowUpEdit["assignment"];
+  assignment: FollowUpEdit["assignment"] | "handoff";
   escalated: boolean;
 }
 
@@ -47,6 +47,7 @@ function VerifiedFollowUp({
     };
   }, [client, reviewId]);
   const current = draft?.client === client && draft.saved.reviewId === reviewId ? draft : undefined;
+  const handoff = current?.assignment === "handoff";
   const tags =
     current?.tags
       .split(",")
@@ -63,6 +64,13 @@ function VerifiedFollowUp({
         ? await client.saveReviewFollowUp(reviewId, edit)
         : await client.getReviewFollowUp(reviewId);
       if (epoch.current !== token) return;
+      if (
+        handoff &&
+        edit &&
+        (saved.owner !== null || !saved.escalated || saved.version !== edit.version + 1)
+      ) {
+        throw new Error("Unconfirmed handoff");
+      }
       setDraft({
         client,
         saved,
@@ -113,19 +121,21 @@ function VerifiedFollowUp({
         </Button>
       ) : (
         <fieldset disabled={busy || disabled} className="min-w-0 space-y-3 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              {current.assignment === "claim"
-                ? "Assigning to you"
-                : current.assignment === "release"
-                  ? "Releasing claim"
-                  : current.saved.mine
-                    ? "Assigned to you"
-                    : current.saved.owner
-                      ? "Assigned to " + current.saved.owner
-                      : "Unassigned"}
+          <div className="flex flex-wrap items-center gap-2">
+            <span role="status" className="mr-auto min-w-0 [overflow-wrap:anywhere]">
+              {handoff
+                ? "Saving will release the claim and add this review to Unassigned escalations."
+                : current.assignment === "claim"
+                  ? "Assigning to you"
+                  : current.assignment === "release"
+                    ? "Releasing claim"
+                    : current.saved.mine
+                      ? "Assigned to you"
+                      : current.saved.owner
+                        ? "Assigned to " + current.saved.owner
+                        : "Unassigned"}
             </span>
-            {(!current.saved.owner || current.saved.canRelease) && (
+            {!handoff && (!current.saved.owner || current.saved.canRelease) && (
               <Button
                 type="button"
                 variant="secondary"
@@ -149,6 +159,18 @@ function VerifiedFollowUp({
                     : "Assign to me"}
               </Button>
             )}
+            {current.saved.owner &&
+              current.saved.canRelease &&
+              (current.assignment === "keep" || handoff) && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setDraft({ ...current, assignment: handoff ? "keep" : "handoff" })}
+                >
+                  {handoff ? "Undo assignment change" : "Hand off to team"}
+                </Button>
+              )}
           </div>
           <Field
             label="Tags"
@@ -187,7 +209,8 @@ function VerifiedFollowUp({
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
-              checked={current.escalated}
+              disabled={handoff}
+              checked={handoff || current.escalated}
               onChange={(e) => setDraft({ ...current, escalated: e.target.checked })}
             />{" "}
             Escalate for team review
@@ -200,9 +223,9 @@ function VerifiedFollowUp({
               onClick={() =>
                 void request({
                   version: current.saved.version,
-                  assignment: current.assignment,
+                  assignment: current.assignment === "handoff" ? "release" : current.assignment,
                   tags,
-                  escalated: current.escalated,
+                  escalated: handoff || current.escalated,
                   note: current.note,
                 })
               }

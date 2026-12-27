@@ -119,6 +119,48 @@ try {
       const replyFilterMs = Math.round(performance.now() - started);
       await byKey(button("Clear filters"));
       await page.locator("[data-active-filters]").waitFor({ state: "hidden" });
+      const html = page.locator("html");
+      if (colorScheme === "dark" && (await html.getAttribute("data-ds-mode")) !== "dark")
+        await byKey(button("Switch to dark mode"));
+      assert.equal((await html.getAttribute("data-ds-mode")) ?? "light", colorScheme);
+      const openReview = page.getByRole("button", { name: /^Open the review by/ });
+      const cards = page.locator("[data-review-card]");
+      const openedId = await cards.first().getAttribute("data-review-card");
+      assert(openedId);
+      await byKey(openReview.first());
+      await byKey(button("Open team follow-up"));
+      await byKey(button("Assign to me"));
+      await byKey(button("Save follow-up"));
+      const handoff = button("Hand off to team");
+      await handoff.waitFor();
+      const note = page.getByLabel("Private team note", { exact: true });
+      await note.fill("Check the parcel reference");
+      await byKey(handoff);
+      const escalation = page.getByRole("checkbox", { name: "Escalate for team review" });
+      assert(await escalation.isChecked());
+      assert(await escalation.isDisabled());
+      const drawer = page.getByRole("dialog");
+      assert(await drawer.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await byKey(button("Undo assignment change"));
+      assert(!(await escalation.isChecked()));
+      assert.equal(await note.inputValue(), "Check the parcel reference");
+      const handoffStart = performance.now();
+      await byKey(handoff);
+      await byKey(button("Save follow-up"));
+      await drawer.getByText("Unassigned", { exact: true }).waitFor();
+      const handoffMs = performance.now() - handoffStart;
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+      await byKey(button("Unassigned escalations"));
+      await page.locator('[data-active-filters="2"]').waitFor();
+      await cards.nth(1).waitFor({ state: "hidden" });
+      await cards.getByText("Escalated", { exact: true }).waitFor();
+      assert.equal(await cards.count(), 1);
+      assert.equal(await cards.first().getAttribute("data-review-card"), openedId);
+      assert.doesNotMatch(await page.locator("body").innerText(), /Check the parcel reference/);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await byKey(button("Clear filters"));
+      await page.locator("[data-active-filters]").waitFor({ state: "hidden" });
       const views = page.getByRole("group", { name: "Review views", exact: true });
       const editName = views.getByRole("textbox", { name: "View name" });
       for (const name of ["Morning", "Evening"]) {
@@ -169,7 +211,6 @@ try {
       const dana = checkbox("Dana R.");
       const marcus = checkbox("Marcus T.");
       await dana.waitFor();
-      const html = page.locator("html");
       if (colorScheme === "dark" && (await html.getAttribute("data-ds-mode")) !== "dark")
         await byKey(button("Switch to dark mode"));
       assert.equal((await html.getAttribute("data-ds-mode")) ?? "light", colorScheme);
@@ -311,6 +352,7 @@ try {
           separateQaApprovals: true,
           downloadRecovery: true,
           replyFilterMs,
+          handoffMs,
           requestExports: 6,
           reorders,
           rejectMs,

@@ -41,6 +41,17 @@ export function SavedViews(props: {
         >
           Store reviews
         </Button>
+        {canMutate(tenant) && typeof props.client.getReviewFollowUp === "function" && (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() =>
+              start({ ...initial, assignment: "unassigned", escalation: "open" }, layout)
+            }
+          >
+            Unassigned escalations
+          </Button>
+        )}
         {canMutate(tenant) && typeof props.client.getReviewViews === "function" && (
           <StoreViews key={tenant.state === "verified" ? tenant.tenantId : "sample"} {...props} />
         )}
