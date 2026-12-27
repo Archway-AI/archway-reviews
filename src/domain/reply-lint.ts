@@ -59,6 +59,7 @@ const SPANISH: Record<ReplyLintRule, RegExp> = {
     "(?:iniciar|emprender|tomar|ejercer)e(?:mos)? (?:acciones|medidas) legales",
     "(?:voy|vamos) a (?:iniciar|emprender|tomar|ejercer) (?:acciones|medidas) legales",
     "(?:presentare|interpondre|pondre)(?:mos)? (?:una )?(?:demanda|denuncia)",
+    "(?:voy|vamos) a (?:presentar|interponer|poner) (?:una )?(?:demanda|denuncia)",
     "nos veremos en (?:los tribunales|el juzgado)",
     "(?:nuestr[oa]s?|mis?) abogad[oa]s? (?:se pondran? en contacto (?:contigo|con usted)|(?:te|le) contactaran?)",
   ),
@@ -80,8 +81,29 @@ const SPANISH: Record<ReplyLintRule, RegExp> = {
 const SPANISH_BENEFIT =
   /\b(?:reembols(?:os?|amos|are(?:mos)?)|devolucion(?:es)?|descuentos?|cupon(?:es)?|regalos?|creditos?|reemplazos?|vale de compra|devolv(?:emos|ere(?:mos)?) (?:el|tu|su) dinero)\b/i;
 const DENIAL = /\b(?:no|nunca|jamas|tampoco) (?:nos |decimos que |creemos que )?$/i;
-const NO_CHANGE_REQUIRED =
-  /\b(?:no|sin|aunque|independientemente|libre de|si quieres|si deseas|si decides)(?: [a-z]+){0,5} $/i;
+const NO_CHANGE_REQUIRED = new RegExp(
+  "\\b(?:no|nunca|jamas) (?:(?:te|le|les|se) )?" +
+    "(?:exig(?:imos|iremos|e)|ped(?:imos|iremos)|solicit(?:amos|aremos)|oblig(?:amos|aremos) a|" +
+    "necesita[sn]?|debe[sn]?|tiene[sn]? (?:por )?que|hay que|hace falta|es necesario|es obligatorio|" +
+    "depende de|esta condicionad[oa] a|requiere) (?:que )?$",
+  "i",
+);
+const UNCONDITIONAL_BENEFIT =
+  /\b(?:aunque|(?:incluso|aun) si|independientemente de (?:que|si)) (?:no )?(?:pued[ae][sn]? )?$/i;
+
+function optionalEdit(before: string, after: string) {
+  if (NO_CHANGE_REQUIRED.test(before) || UNCONDITIONAL_BENEFIT.test(before)) return true;
+  // "Sin retirar" may waive a requirement or withhold the benefit.
+  if (/\bsin (?:que |tener que |necesidad de )?$/i.test(before)) {
+    return !/\bno (?:[a-z]+ ){1,6}sin /i.test(before) && !/^,? no /i.test(after);
+  }
+  if (
+    /\bsi puede[sn]? $/i.test(before) ||
+    /^ (?:a cambio de|para recibir|para obtener) /i.test(after)
+  )
+    return false;
+  return /\b(?:puede[sn]?|libre de|si (?:quiere|desea|decide)s?) $/i.test(before);
+}
 
 function spanishMatch(rule: ReplyLintRule, text: string): string | undefined {
   for (const match of text.matchAll(SPANISH[rule])) {
@@ -94,12 +116,7 @@ function spanishMatch(rule: ReplyLintRule, text: string): string | undefined {
     // benefit, and never return the intervening customer text in a hit.
     const end = match.index + match[0].length;
     const after = text.slice(end, end + 120);
-    if (NO_CHANGE_REQUIRED.test(before) && !/\b(?:si no|hasta que) $/i.test(before)) continue;
-    if (
-      /\bpuede[sn]? $/i.test(before) &&
-      !/^ (?:a cambio de|para recibir|para obtener) /i.test(after)
-    )
-      continue;
+    if (optionalEdit(before, after)) continue;
     const benefit = SPANISH_BENEFIT.exec(before) ?? SPANISH_BENEFIT.exec(after);
     if (benefit) return match[0] + " … " + benefit[0];
   }
