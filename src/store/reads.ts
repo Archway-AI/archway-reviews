@@ -120,9 +120,45 @@ export async function queueRows(
   team = false,
 ): Promise<QueueRow[]> {
   const pageSize = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 200;
+  // Start with text, then alternate while both kinds of work remain. Keep
+  // each prefix stable for smaller limits and the response byte budget.
+  // Bound the ranking to two pages and load bodies, flags and media only
+  // for the final page. An edit with attachments belongs to text alone.
+  // Use the unique blob key and single-row review lookups. Before ANALYZE
+  // a nested loop can otherwise scan the import again for every attachment.
   const { rows } = await db.query<QueueRow>(
-    `${queueSelect(team)} where r.tenant_id = $1 and ${AWAITING}
-     order by (r.held_back_as is not null), cur.submitted_at, r.id limit $2`,
+    `with candidates as (
+       (select r.id, false as media_only, r.held_back_as is not null as held,
+               cur.submitted_at as waiting_since
+        from review r
+        join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
+        where r.tenant_id = $1 and ${TEXT_AWAITING}
+        order by held, waiting_since, r.id limit $2)
+       union all
+       (select r.id, true, false, coalesce(uploads.since, r.submitted_at) as waiting_since
+        from (
+          select pm.review_id, min(pb.created_at) as since
+          from review_media pm
+          left join review_media_blob pb on pb.storage_key = pm.storage_key
+            and pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
+          where pm.tenant_id = $1 and pm.status = 'pending'
+          group by pm.review_id
+        ) uploads
+        cross join lateral (
+          select id, state, submitted_at, current_revision, published_revision
+          from review where tenant_id = $1 and id = uploads.review_id limit 1
+        ) r
+        where r.state = 'published' and not ${TEXT_AWAITING}
+        order by waiting_since, r.id limit $2)
+     ), page as materialized (
+       select id, media_only,
+              row_number() over (partition by media_only order by held, waiting_since, id) as position
+       from candidates order by position, media_only limit $2
+     )
+     select item.* from page cross join lateral (
+       ${queueSelect(team)} where r.tenant_id = $1 and r.id = page.id limit 1
+     ) item
+     order by page.position, page.media_only`,
     [tenantId, pageSize],
   );
   return rows;
