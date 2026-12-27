@@ -1,5 +1,6 @@
 import { requestDelay, requestItems } from "../domain/request-preview.ts";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   CaptureMailProvider,
   InMemoryTenantDeliverabilityStore,
@@ -84,6 +85,8 @@ import {
   withdrawCustomerSmsConsent,
   type OrderLineItemMeta,
   type RequestEngagement,
+  type RequestRow,
+  type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import {
   assertTenantActive,
@@ -620,6 +623,107 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     return withTenantTransaction(pool, tenantId, (db) => readPolicy(db, tenantId));
   }
 
+  // A retry may observe the committed send and reminder before the runner
+  // has checkpointed record_send_result. Only resume that exact reminder.
+  async function recoverScheduledReminder(
+    db: Db,
+    order: ReviewRequestOrderRow,
+    parent: RequestRow,
+    plannedNextStep: unknown,
+  ) {
+    const { tenantId, orderId } = order;
+    if (
+      !parent.sentAt ||
+      parent.submittedAt ||
+      parent.bouncedAt ||
+      !parent.emailHmac ||
+      !parent.emailKeyId ||
+      order.cancelledAt ||
+      order.revokedAt ||
+      order.isTestOrder ||
+      !order.emailHmac ||
+      !order.emailKeyId ||
+      !order.recipientEmailEnc ||
+      !order.recipientEmailEncKeyId
+    )
+      return null;
+    const { config } = await readPolicy(db, tenantId);
+    const next = nextRequestStep(parent.step, config.reminders);
+    if (
+      !next ||
+      next !== plannedNextStep ||
+      !requestStepEnabled(config, next) ||
+      (!bypassSenderAdapterCheck && config.senderAdapter !== expectedSenderAdapter) ||
+      (config.consentMode === "subscribed_only" && !order.hasMarketingConsent)
+    )
+      return null;
+    const rows = await listRequestsForOrder(db, tenantId, orderId);
+    const first = rows.find((row) => row.step === "first");
+    const child = rows.find((row) => row.step === next);
+    if (
+      first?.state !== "sent" ||
+      first.emailHmac !== parent.emailHmac ||
+      first.emailKeyId !== parent.emailKeyId ||
+      child?.state !== "scheduled" ||
+      !(child.scheduledAt instanceof Date) ||
+      !(child.scheduledAt > parent.sentAt) ||
+      !isDeepStrictEqual(child.lineItemIds, parent.lineItemIds) ||
+      child.emailHmac !== parent.emailHmac ||
+      child.emailKeyId !== parent.emailKeyId ||
+      child.sentAt ||
+      child.submittedAt ||
+      child.providerMessageId !== null
+    )
+      return null;
+
+    // Retained hashes can identify a previous address for erasure. Check
+    // the current address under the original key, including after rotation.
+    let email: string;
+    try {
+      email = decryptTenantText(
+        keyring,
+        tenantId,
+        "order_pii",
+        order.recipientEmailEncKeyId,
+        order.recipientEmailEnc,
+      );
+    } catch {
+      return null;
+    }
+    const hashes = new Map(
+      emailHmacsForAllKeys(keyring, tenantId, email).map(({ keyId, hmac }) => [keyId, hmac]),
+    );
+    if (
+      hashes.get(parent.emailKeyId) !== parent.emailHmac ||
+      hashes.get(order.emailKeyId) !== order.emailHmac
+    )
+      return null;
+    const items = requestItems(config, order.items);
+    if (
+      !items.length ||
+      (await isSuppressedInDb(
+        db,
+        tenantId,
+        [...hashes.values()],
+        order.customerId,
+        deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email),
+      )) ||
+      (await hasExistingReviewForProducts(
+        db,
+        tenantId,
+        order.emailHmac,
+        order.customerId,
+        items.map(({ productId }) => productId),
+      ))
+    )
+      return null;
+    return {
+      reminderRequestId: child.id,
+      reminderStep: next,
+      reminderAtIso: child.scheduledAt.toISOString(),
+    };
+  }
+
   async function scheduleOrderRequest(
     tenantId: string,
     orderId: string,
@@ -1110,6 +1214,20 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             "update request set submitted_at = null where tenant_id = $1 and id = $2 and state = 'not_requested'",
             [tenantId, requestId],
           );
+        }
+        if (req?.state === "sent") {
+          if (
+            state !== "active" ||
+            !order ||
+            req.orderId !== orderId ||
+            req.step !== step ||
+            sendOutcome.ok !== true ||
+            !req.providerMessageId ||
+            req.providerMessageId !== sendOutcome.providerMessageId ||
+            !("plannedNextStep" in sendOutcome)
+          )
+            return null;
+          return recoverScheduledReminder(db, order, req, sendOutcome.plannedNextStep);
         }
         if (!req || req.state !== "scheduled") return null;
 
