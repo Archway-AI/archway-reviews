@@ -15,7 +15,7 @@ export interface AskQuestionContext {
   /** The form goes here. */
   readonly slot: HTMLElement;
   /** The "Ask a question" button. Gets focus back on cancel. */
-  readonly toggle: HTMLElement;
+  readonly toggle: HTMLButtonElement;
   /** Empties the slot and collapses the toggle. */
   closeForm(): void;
   onAsked(): void;
@@ -34,6 +34,18 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
   const trap = honeypot();
   const alert = h("div");
   const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, "Submit question");
+  const cancel = h(
+    "button",
+    {
+      type: "button",
+      class: "ar-btn",
+      onClick: () => {
+        closeForm();
+        toggle.focus();
+      },
+    },
+    "Cancel",
+  );
   const form = h(
     "form",
     { class: "ar-ask", novalidate: true, "aria-label": t("ask_question", "Ask a question") },
@@ -43,32 +55,23 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     emailField.el,
     trap.el,
     alert,
-    h(
-      "div",
-      { class: "ar-act" },
-      h(
-        "button",
-        {
-          type: "button",
-          class: "ar-btn",
-          onClick: () => {
-            closeForm();
-            toggle.focus();
-          },
-        },
-        "Cancel",
-      ),
-      send,
-    ),
+    h("div", { class: "ar-act" }, cancel, send),
   );
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void submit();
   });
 
-  let sending = false;
+  function setPending(pending: boolean) {
+    // Keep one form and the submitted values until the request settles.
+    if (pending && send.matches(":focus")) question.focus({ preventScroll: true });
+    send.disabled = cancel.disabled = toggle.disabled = pending;
+    question.readOnly = name.readOnly = email.readOnly = pending;
+    form.setAttribute("aria-busy", String(pending));
+  }
+
   async function submit() {
-    if (sending) return;
+    if (send.disabled) return;
     const asked = question.value.trim();
     const checks: [Field, string | null][] = [
       [
@@ -91,7 +94,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     }
     if (first) return focusFirst(first.control);
     // Lock before the first await, so a second click or Enter cannot send it twice.
-    sending = send.disabled = true;
+    setPending(true);
     alert.replaceChildren();
     try {
       await ctx.api.askQuestion(ctx.productId, {
@@ -101,7 +104,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
         website: trap.input.value,
       });
     } catch {
-      sending = send.disabled = false;
+      setPending(false);
       alert.replaceChildren(
         h(
           "p",
@@ -111,7 +114,8 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
       );
       return;
     }
-    ctx.onAsked();
+    const restoreFocus = form.matches(":focus-within");
+    toggle.disabled = false;
     slot.replaceChildren(
       h(
         "p",
@@ -120,6 +124,8 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
       ),
     );
     toggle.setAttribute("aria-expanded", "false");
+    if (restoreFocus) toggle.focus();
+    ctx.onAsked();
   }
 
   slot.replaceChildren(form);

@@ -809,6 +809,51 @@ describe("tabs and Q&A", () => {
     });
   });
 
+  it("opens a new blank question on the first activation after a successful post", async () => {
+    setup();
+    const el = await ready();
+    const toggle = byText(el, "#ar-panel-qa button", "Ask a question")!;
+    toggle.click();
+    const form = q<HTMLFormElement>(el, "#ar-panel-qa form")!;
+    form.querySelector("textarea")!.value = "Is it machine washable?";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await until(() => !form.isConnected);
+    toggle.click();
+    expect(q<HTMLTextAreaElement>(el, "#ar-panel-qa textarea")?.value).toBe("");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(mock.submittedQuestions).toHaveLength(1);
+  });
+
+  it("keeps one question open through a slow submit and allows edits on rejection", async () => {
+    let respond!: (value: Response) => void;
+    const reply = new Promise<Response>((resolve) => {
+      respond = resolve;
+    });
+    setup({}, ((input, init) =>
+      init?.method === "POST" && String(input).endsWith("/questions")
+        ? reply
+        : mock.fetch(input, init)) as typeof fetch);
+    const el = await ready();
+    const toggle = byText(el, "#ar-panel-qa button", "Ask a question")!;
+    toggle.click();
+    const form = q<HTMLFormElement>(el, "#ar-panel-qa form")!;
+    const area = form.querySelector("textarea")!;
+    area.value = "Can I put this in the dryer?";
+    const cancel = form.querySelector<HTMLButtonElement>("button[type=button]")!;
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    cancel.click();
+    toggle.click();
+    expect(q(el, "#ar-panel-qa form")).toBe(form);
+    expect(area.readOnly).toBe(true);
+    respond(new Response("{}", { status: 422 }));
+    await until(() => !!form.querySelector("[role=alert]"));
+    expect(area.readOnly).toBe(false);
+    expect(area.value).toBe("Can I put this in the dryer?");
+    cancel.click();
+    expect(form.isConnected).toBe(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("shows the date a question was asked", async () => {
     setup({
       questions: {

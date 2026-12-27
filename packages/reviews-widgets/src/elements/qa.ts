@@ -82,9 +82,10 @@ export function buildQa(ctx: QaContext): HTMLElement {
 
   // The form loads on the first click in the storefront build (see lazy-forms.ts).
   toggle.addEventListener("click", () => {
-    if (slot.firstChild) return closeForm();
+    if (toggle.getAttribute("aria-expanded") === "true") return closeForm();
     if (toggle.getAttribute("aria-busy")) return;
     toggle.setAttribute("aria-busy", "true");
+    slot.replaceChildren();
     note.textContent = "";
     withForms(
       "openAskQuestion",
