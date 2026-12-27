@@ -26,7 +26,12 @@ def snapshots(count, case):
     random.Random(59).shuffle(rows)
     candidate, changes = [], []
     for i, row in enumerate(reversed(rows)):
-        if case in ("dense", "approved-dense") or (case not in ("match", "approved-match") and i % 17 == 1):
+        if case == "one-sided" and i % 17 == 0:
+            key = row["scope"] + "/" + row["id"]
+            candidate.append(dict(row, id=row["id"] + "-new"))
+            changes.append(dict(subject=key, reason="missing_in_candidate", byStar=None))
+            changes.append(dict(subject=key + "-new", reason="only_in_candidate", byStar=None))
+        elif case in ("dense", "approved-dense") or (case not in ("match", "approved-match") and i % 17 == 1):
             stars = row["stars"].copy()
             stars[3] += 1
             candidate.append(dict(row, stars=stars))
@@ -60,7 +65,7 @@ def long_id_snapshots(count):
 def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
     full = case == "full-pages"
     paged = case in ("paged", "paged-missing") or full
-    approved = case in ("approved", "approved-match", "approved-dense") or paged
+    approved = case in ("approved", "approved-match", "approved-dense", "one-sided") or paged
     rows, candidate, changes = long_id_snapshots(count) if full else snapshots(count, case)
     expected = dict(matched=not changes, subjects=count,
                     differences=sorted(changes, key=lambda r: r["subject"]))
@@ -76,6 +81,10 @@ def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
     if case == "inventory" or approved:
         catalog = [dict(scope=r["scope"], id=r["id"]) for r in rows]
         missing, unexpected = [], []
+        if case == "one-sided":
+            # A replacement adds a new observed subject outside the original catalog.
+            unexpected = [d["subject"] for d in changes if d["reason"] == "only_in_candidate"]
+            expected["subjects"] += len(unexpected)
         if case == "paged-missing":
             for item in catalog:
                 unexpected.append(item["scope"] + "/" + item["id"])
@@ -119,8 +128,7 @@ def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
     return args, int(not expected["matched"]), (json.dumps(expected, indent=2) + "\n").encode()
 
 
-def summary_bytes(full_report):
-    report = json.loads(full_report)
+def summary_bytes(report):
     changes = report["differences"]
     inventory = report["inventory"]
     reasons = [row["reason"] for row in changes]
@@ -134,6 +142,23 @@ def summary_bytes(full_report):
         changedSubjectsByStar=[sum(delta[i] != 0 for delta in deltas) for i in range(5)]
     )
     return (json.dumps(summary, indent=2) + "\n").encode()
+
+
+def triage_bytes(report, summary):
+    # Project the independently generated, sorted full answer, never child output.
+    inventory = report["inventory"]
+    examples = dict(missingFromBoth=inventory["missingFromBoth"][:8],
+                    unexpected=inventory["unexpected"][:8],
+                    missingInCandidate=[], onlyInCandidate=[], ratingDelta=[])
+    buckets = {"missing_in_candidate": "missingInCandidate",
+               "only_in_candidate": "onlyInCandidate", "rating_delta": "ratingDelta"}
+    for change in report["differences"]:
+        sample = examples[buckets[change["reason"]]]
+        if len(sample) < 8:
+            sample.append(change["subject"])
+    triage = dict(schema="archway.reviews.rating-triage.v1", summary=json.loads(summary),
+                  examples=examples)
+    return (json.dumps(triage, indent=2) + "\n").encode()
 
 
 def explanation_case(args, full_report, key=None):
@@ -231,6 +256,7 @@ def benchmark_batches(pairs, single):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=21)
+    parser.add_argument("--count", type=int, help="Subjects per triage input (default 100001)")
     parser.add_argument("--baseline-native", type=Path, help="Compare a trusted prior release binary instead of Node")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paged", action="store_true", help="Include paged catalogs up to 300,000 subjects")
@@ -239,6 +265,8 @@ def main():
                       help="Compare 64 files per input and 128-byte product IDs for each receipt scope")
     mode.add_argument("--summaries", action="store_true",
                       help="Compare complete native reports with native count-only reports")
+    mode.add_argument("--triage", action="store_true",
+                      help="Compare native full, summary and bounded private triage reports")
     mode.add_argument("--explanation-batches", action="store_true",
                       help="Compare repeated single-subject commands with one bounded batch")
     mode.add_argument("--explanations", action="store_true",
@@ -248,16 +276,23 @@ def main():
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
+    if options.count is not None and (not options.triage or not 7 <= options.count <= 300000):
+        parser.error("--count requires --triage and must be in [7, 300000]")
     engines = {"node": ["node", str(ROOT / "scripts/reconcile-ratings.ts")],
                "rust": [str(NATIVE)]}
     reference = "node"
     previous = None
     compact = "explanation" if options.explanations else "summary" if options.summaries else None
-    if compact:
+    columns = ["elapsedMs", "cpuMs", "peakKiB"]
+    if compact or options.triage:
         if options.baseline_native:
             parser.error("Compact reports use a single release binary")
         reference = "full"
-        engines = {reference: [str(NATIVE)], compact: [str(NATIVE)]}
+        if options.triage:
+            engines = {name: [str(NATIVE)] for name in ("full", "summary", "triage")}
+            columns.append("outputBytes")
+        else:
+            engines = {reference: [str(NATIVE)], compact: [str(NATIVE)]}
     if options.baseline_native:
         reference = "baseline"
         previous = hashlib.sha256(options.baseline_native.read_bytes()).hexdigest()
@@ -265,7 +300,7 @@ def main():
     print(json.dumps(dict(previousSha256=previous,host=platform.platform(), cores=os.cpu_count(), load=os.getloadavg(),
                           node=subprocess.check_output(["node", "-v"], text=True).strip(),
                           binarySha256=hashlib.sha256(NATIVE.read_bytes()).hexdigest(),
-                          columns=["elapsedMs", "cpuMs", "peakKiB"],
+                          columns=columns,
                           summary=["min", "max", "p50", "p95", "p99"],
                           warmups=2, pairs=options.pairs)), flush=True)
     if options.explanation_batches:
@@ -282,6 +317,12 @@ def main():
     if compact:
         cases = [(size, "approved-dense") for size in (7, 10000, 100001, 300000)]
         cases.extend([(100001, case) for case in ("approved-match", "approved", "paged-missing")])
+    if options.triage:
+        count = options.count or 100001
+        cases = [(count, case) for case in ("approved-match", "approved", "approved-dense",
+                                            "paged-missing", "one-sided")]
+        if count >= 64:
+            cases.append((count, "full-pages"))
     runs = [(count, case, {}) for count, case in cases]
     if options.full_pages:
         runs = [(100001, "full-pages", dict(host=host, vendor=vendor))
@@ -290,26 +331,46 @@ def main():
         with tempfile.TemporaryDirectory() as directory:
             args, code, expected = fixture(Path(directory), count, case, **scope)
             inputs = {name: (args, expected) for name in engines}
-            if compact:
+            if compact or options.triage:
                 pos = args.index("--receipt") + 3
-                flags, report = (explanation_case(args, expected) if options.explanations
-                                 else (["--summary"], summary_bytes(expected)))
-                inputs[compact] = (args[:pos] + flags + args[pos:], report)
+                if options.explanations:
+                    flags, report = explanation_case(args, expected)
+                    inputs["explanation"] = (args[:pos] + flags + args[pos:], report)
+                else:
+                    report = json.loads(expected)
+                    summary = summary_bytes(report)
+                    inputs["summary"] = (args[:pos] + ["--summary"] + args[pos:], summary)
+                    if options.triage:
+                        inputs["triage"] = (args[:pos] + ["--triage"] + args[pos:],
+                                            triage_bytes(report, summary))
+                    del report
             samples = {name: [] for name in engines}
+            order = list(engines)
             for i in range(-2, options.pairs):
-                for name in (engines if i % 2 == 0 else reversed(engines)):
+                start = i % len(order)
+                for name in order[start:] + order[:start]:
                     flags, output = inputs[name]
                     trial = measure(engines[name], flags, code, output)
                     if i >= 0:
+                        if options.triage:
+                            trial.append(len(output))
                         samples[name].append(trial)
-            target = compact or "rust"
+            target = "triage" if options.triage else compact or "rust"
             wins = sum(b[0] < a[0] for a, b in zip(samples[reference], samples[target]))
             comparison = {target + "Faster": wins}
             if compact:
                 comparison[compact + "Bytes"] = len(inputs[compact][1])
-            print(json.dumps(dict(subjects=count, case=case, expectedExit=code,
+            if options.triage:
+                comparison["inputSubjects"] = count
+                comparison["observedSubjects"] = json.loads(inputs["summary"][1])["subjects"]
+                comparison["triageFasterThanSummary"] = sum(
+                    b[0] < a[0] for a, b in zip(samples["summary"], samples["triage"]))
+                comparison["summaryBytes"] = len(inputs["summary"][1])
+                comparison["triageBytes"] = len(inputs["triage"][1])
+            subjects = comparison.get("observedSubjects", count)
+            print(json.dumps(dict(subjects=subjects, case=case, expectedExit=code,
                                   inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir()),
-                                  outputBytes=len(expected), matchedRuns=2*(options.pairs+2),
+                                  outputBytes=len(expected), matchedRuns=len(engines)*(options.pairs+2),
                                   **comparison,
                                   summary={k:list(map(stats,zip(*v))) for k,v in samples.items()},
                                   samples=samples, load=os.getloadavg(), **scope)), flush=True)

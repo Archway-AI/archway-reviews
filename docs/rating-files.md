@@ -173,13 +173,39 @@ For initial triage with the Rust tool, put `--summary` immediately after the app
 tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --summary --candidate-part second.json
 ```
 
-Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha256`, the exit code and `matched`. Keep the result private. The digest can link it to a migration. A failure to read or verify the complete export is still exit 2. A discrepancy is still exit 1. Run the detailed comparison with the same approved files in the private workspace to investigate. A summary grants no authority to switch stores.
+Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha256`, the exit code and `matched`. Keep the result private. The digest can link it to a migration. A failure to read or verify the complete export is still exit 2. A discrepancy is still exit 1. To investigate, open a few [private examples](#find-examples-before-exporting-a-full-report) or run the detailed comparison on the same approved files. A summary grants no authority to switch stores.
 
 - `subjects` counts the observed union. `inventorySubjects` counts the separate catalog. `missingFromBoth` and `unexpected` count coverage gaps.
 - `missingInCandidate` and `onlyInCandidate` count one-sided subjects. A one-sided subject outside the catalog also counts as unexpected.
 - `ratingDelta` counts subjects present on both sides with at least one changed bucket. Each entry in `changedSubjectsByStar` counts those subjects whose corresponding bucket changed. The array runs from one to five stars. Opposite changes count twice. A subject can affect several buckets, so never sum these numbers to count subjects.
 
 Run `python3 tools/reviews-ratings/benchmark.py --summaries --pairs 21` with a release build. It checks the full and summary bytes against generated expectations, alternates run order, and measures elapsed time, CPU, peak RSS and output size separately. A clean comparison can produce a shorter full report. The summary is most useful for widespread differences or when a report should omit subject keys.
+
+## Find examples before exporting a full report
+
+Use `--summary` to keep identifiers out of the result. If the comparison is on hold and you need keys to investigate, run the Rust binary with `--triage` in a private workspace. Use the same inventory, receipt, approved digest and exact page sequence.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json first.json \
+  --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" \
+  --triage --candidate-part second.json
+```
+
+Look for `archway.reviews.rating-triage.v1` and verify `summary.receiptSha256`. The nested `summary` matches the identifier-free command. Exit 0 means the inputs match. Exit 1 holds the comparison for differences. Exit 2 means the command failed. Discard output on failure. Keep identifiers out of shared logs and tickets.
+
+Each array in `examples` contains the first eight keys in the full report’s lexicographic order, or all keys when fewer exist. Selection ignores the size and direction of rating changes.
+
+| Array                | Where to look                                                        |
+| -------------------- | -------------------------------------------------------------------- |
+| `missingFromBoth`    | Inventory subjects absent from both snapshots                        |
+| `unexpected`         | Observed subjects outside the inventory, including identical ratings |
+| `missingInCandidate` | Source subjects missing from the candidate                           |
+| `onlyInCandidate`    | Candidate subjects missing from the source                           |
+| `ratingDelta`        | Shared subjects whose star counts differ                             |
+
+A key can be unexpected and have a rating difference. Remove duplicate keys before [batch lookup](#explain-a-group-of-discrepancies-in-one-pass). Use [one lookup](#explain-one-rating-difference) for a single key. The examples are deterministic and can favor early IDs. Use the full report to account for every discrepancy. Only the complete approved inputs determine the comparison result. No command authorizes a store switch.
+
+After building the release binary, run `python3 -B tools/reviews-ratings/benchmark.py --triage --count 100001 --pairs 21`. The benchmark verifies each command’s output and status before comparing wall time, CPU, peak RSS and output size. In each case, `inputSubjects` counts one snapshot and `observedSubjects` counts the union. The union grows when one side replaces keys. Use at least 100 measured rounds for p99. For rollback, use `--summary` or the full report from the last verified binary with the original inputs.
 
 ## Explain one rating difference
 
