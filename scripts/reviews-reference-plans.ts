@@ -433,7 +433,7 @@ export const localChecks: LocalCheck[] = [
     id: "R03",
     tasks: ["Review pending media"],
     scope:
-      "Moderation and recovery of a later attachment, including the separate media-only queue.",
+      "Moderation and recovery of a later attachment, with separate controls for media-only items in the shared queue.",
     files: [
       "test/api/media-upload-hardening.test.ts",
       "test/api/ugc-media-publish-workflow.test.ts",

@@ -87,6 +87,9 @@ it.each(["shopify", "commerce"] as const)(
       expect(mailProvider.html).toContain("Product boots");
       expect(mailProvider.html).not.toContain("Another pair of boots");
       expect(mailProvider.html).toContain("Product socks");
+      expect(mailProvider.html.indexOf("Product boots")).toBeLessThan(
+        mailProvider.html.indexOf("Product socks"),
+      );
       expect(mailProvider.html).not.toContain("Product bag");
       const token = /\/v1\/collect\/([^"?]+)/.exec(mailProvider.html)?.[1] ?? "";
       const view = await form.loadFormByToken(token);

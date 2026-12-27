@@ -154,6 +154,7 @@ describe("Operator follow-up", () => {
         expect((await call(id, lead, path, { ...cmd, ...bad })).status).toBe(400);
       }
       expect((await call(id, lead, path, { ...cmd, revision: 2 })).status).toBe(409);
+      w.clock.advance(DAY);
       const results = await Promise.all(
         [moderator, lead].map((actor) => call(id, actor, path, cmd)),
       );
@@ -172,7 +173,7 @@ describe("Operator follow-up", () => {
       });
       expect((await call(id, lead, path, cmd)).status).toBe(409);
       expect((await call(id, lead, path, { ...cmd, version: 2 })).status).toBe(200);
-      w.clock.advance(14 * DAY - 1);
+      w.clock.advance(13 * DAY - 1);
       expect(await w.core.sweepDeadlines(id)).toEqual([]);
       w.clock.advance(1);
       expect(await w.core.sweepDeadlines(id)).toMatchObject([
