@@ -626,3 +626,51 @@ it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABA
   },
   120_000,
 );
+
+it.runIf(process.env.REVIEWS_LARGE_REHEARSAL === "1" && !process.env.TEST_DATABASE_URL)(
+  "counts identical score vetoes once before a late source ID links",
+  async () => {
+    const { w, pool, core, svc } = await migrationFixture();
+    try {
+      const vendor = scenarios.find((s) => s.source === "yotpo_csv" && s.host === "commerce")!;
+      const { id } = await core.createTenant({
+        host: vendor.host,
+        shopKey: "duplicate-veto.example.org",
+      });
+      const count = 150_501;
+      // The alias is in its own final transaction, beyond 300 full batches.
+      const csv = [
+        "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Reviewer Display Name",
+        "first,42,4,4,Valid,true,Thanks,true,Sam",
+        "last,42,5,1,Wrong,false,Thanks,false,Sam\n".repeat(count - 2).trimEnd(),
+        "last,42,4,4,Valid,true,,true,Sam",
+      ].join("\n");
+      const report = await measure(vendor, "duplicate-score-veto", count, () =>
+        svc.importCsvStream(id, {
+          source: vendor.source,
+          ...csvImportHashes(vendor.source, csv),
+          chunks: [csv],
+        }),
+      );
+      expect(report.counts).toMatchObject({
+        total: count,
+        created: 1,
+        merged: 1,
+        unmapped: count - 2,
+      });
+      const result = await w.pool.query(
+        "select shown_on_site, emailed from reply where tenant_id=$1",
+        [id],
+      );
+      expect(result.rows).toEqual([{ shown_on_site: false, emailed: false }]);
+      expect(
+        (await w.pool.query("select 1 from import_reply_restriction where tenant_id=$1", [id]))
+          .rowCount,
+      ).toBe(1);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+  120_000,
+);

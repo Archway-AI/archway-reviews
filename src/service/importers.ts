@@ -1860,6 +1860,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let hasSavedRestrictions = false;
     const emailOnly = new Set<string>();
     const scoreRestrictions = new Map<string, Set<string | undefined>>();
+    const plannedVetoes = new Set<string>();
     let sawPublic = false;
     const scoped = new Map<string, Set<string>>();
     const unlinked: {
@@ -1943,6 +1944,31 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (typeof item === "string") {
             rows[index] = { ...rows[index]!, reason: item };
             const veto = privateReplyVeto(deps, row, item);
+            if (veto && deferredPlan) {
+              // A repeated rejected copy cannot link a new review. Keep the
+              // first restriction for the later alias, including its full scope.
+              const {
+                source: vetoSource,
+                sourceId,
+                replyBody,
+                variantId,
+                replyEmailOnly,
+              } = veto.row;
+              const key = sha256Hex(
+                JSON.stringify([
+                  vetoSource,
+                  sourceId,
+                  veto.resolvedProductId,
+                  variantId,
+                  replyBody,
+                  replyEmailOnly,
+                ]),
+              );
+              if (plannedVetoes.has(key)) continue;
+              if (plannedVetoes.size >= MAX_STREAM_REPLY_RESTRICTIONS)
+                throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
+              plannedVetoes.add(key);
+            }
             if (veto) vetoes.push(veto);
             continue;
           }
@@ -2066,8 +2092,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const match = refs.get(ref);
           if (!replyBody || erased.refs.has(ref)) continue;
           if (!match) {
-            if (unlinked.length >= MAX_STREAM_REPLY_RESTRICTIONS)
-              throw new ReviewError("invalid_command");
             unlinked.push({
               declared: Boolean(veto.row.replyEmailOnly),
               ref,
