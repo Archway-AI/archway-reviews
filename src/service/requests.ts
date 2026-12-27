@@ -203,7 +203,10 @@ function shipmentCoversOrder(
 
 export interface OrderCreatedInput {
   readonly incompleteShipment?: true;
-  readonly fulfillmentSnapshot?: true;
+  readonly fulfillmentSnapshot?: {
+    readonly emailConsentProvided: boolean;
+    readonly smsConsentProvided: boolean;
+  };
   /** Positive cancellation evidence only. An older active snapshot never reopens the order. */
   readonly cancelled?: true;
   readonly orderId: string;
@@ -1941,6 +1944,22 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                 ]),
               ]
             : incomingAllKeyedHmacs.map((entry) => entry.hmac);
+        // A sparse fulfillment describes the existing order. Never transfer its consent
+        // to a replacement customer or to a different address, even a historical one.
+        let emailConsent = input.hasMarketingConsent;
+        let smsConsent = hasSmsConsent;
+        if (existing && input.fulfillmentSnapshot) {
+          const sameRecipient = !hasIncomingIdentity || incomingPositivelyLinked;
+          emailConsent =
+            sameRecipient &&
+            (!email || email.toLowerCase() === priorEmail) &&
+            (input.fulfillmentSnapshot.emailConsentProvided
+              ? emailConsent
+              : existing.hasMarketingConsent);
+          smsConsent =
+            sameRecipient &&
+            (input.fulfillmentSnapshot.smsConsentProvided ? smsConsent : existing.hasSmsConsent);
+        }
         const rowVersion = await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -1951,14 +1970,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           recipientEmailEnc: encrypted?.ciphertext ?? null,
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
-          hasMarketingConsent: input.hasMarketingConsent,
+          hasMarketingConsent: emailConsent,
           recipientPhoneEnc: phoneEnc?.ciphertext ?? null,
           recipientPhoneEncKeyId: phoneEnc?.keyId ?? null,
-          hasSmsConsent,
+          hasSmsConsent: smsConsent,
           isTestOrder: input.isTestOrder,
           items: input.items,
           incompleteShipment: input.incompleteShipment ?? false,
-          fulfillmentSnapshot: input.fulfillmentSnapshot ?? false,
+          fulfillmentSnapshot: input.fulfillmentSnapshot !== undefined,
           now,
           preserveExistingEmail,
           identityUpdateMode,

@@ -22,6 +22,8 @@ import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { receiveEmailOptOut } from "../../src/service/email-opt-out.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
+import { checkFulfillmentConsent } from "../support/fulfillment-consent.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 import { createHostAdminStub, custodyHolding, heldToken } from "../support/host-probe.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
@@ -517,12 +519,14 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     capture: CaptureMailProvider,
     pool: pg.Pool = w.pool,
     idempotencyStore?: SendIdempotencyStore,
+    smsProvider?: CaptureSmsProvider,
   ) {
     return createRequestService({
       pool,
       clock: w.clock,
       keyring: hardeningKeyring,
       ...(idempotencyStore ? { idempotencyStore } : {}),
+      ...(smsProvider ? { smsProvider } : {}),
       core: w.core,
       mailProvider: capture,
       senderHmacSecret: "sender-hmac-secret-32bytes-test!",
@@ -881,6 +885,25 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       await requests.processDueJobs("withdrawn");
       expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["buyer-503@example.com"]);
       expect((await requests.healthCard(tenantId)).byExitReason.no_consent).toBe(2);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "applies fulfillment consent independently for email and SMS on %s",
+    async (host) => {
+      const shop = host + "-fulfillment-consent.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      const mail = new CaptureMailProvider();
+      const sms = new CaptureSmsProvider();
+      const requests = hardeningRequests(mail, w.pool, undefined, sms);
+      await checkFulfillmentConsent(
+        w,
+        id,
+        requests,
+        mail,
+        sms,
+        orderDelivery(host, shop, requests),
+      );
     },
   );
 

@@ -96,6 +96,8 @@ export async function lockExistingRequestOrderForUpsert(
       readonly retainedEmailHmacs: readonly string[];
       readonly recipientEmailEnc: string | null;
       readonly recipientEmailEncKeyId: string | null;
+      readonly hasMarketingConsent: boolean;
+      readonly hasSmsConsent: boolean;
       readonly revokedAt: Date | null;
       readonly triggeredItems: readonly OrderLineItemMeta[] | null;
     }
@@ -114,6 +116,8 @@ export async function lockExistingRequestOrderForUpsert(
     retainedEmailHmacs: string[];
     recipientEmailEnc: string | null;
     recipientEmailEncKeyId: string | null;
+    hasMarketingConsent: boolean;
+    hasSmsConsent: boolean;
     revokedAt: Date | null;
     triggeredItems: OrderLineItemMeta[] | null;
   }>(
@@ -125,6 +129,8 @@ export async function lockExistingRequestOrderForUpsert(
        retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
+       has_marketing_consent as "hasMarketingConsent",
+       has_sms_consent as "hasSmsConsent",
        revoked_at as "revokedAt",
        case when delivered_at is not null or fulfilled_at is not null then items end as "triggeredItems"
      from review_request_order

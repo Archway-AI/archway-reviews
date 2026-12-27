@@ -1,4 +1,5 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
+import { CaptureMailProvider } from "@archwayai/sender-port";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -9,8 +10,10 @@ import {
 } from "../../src/api/shopify-shell-bridge.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { checkFulfillmentConsent } from "../support/fulfillment-consent.ts";
 import { createWorld, reviewInput } from "../support/world.ts";
 
 const shellSecret = randomSecret();
@@ -414,6 +417,42 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       expect(await state()).toEqual([{ fulfilled: false, lines: 2, state: null }]);
       await submit("fulfilled", revised);
       expect(await state()).toEqual([{ fulfilled: true, lines: 2, state: "scheduled" }]);
+    } finally {
+      await appPool.end();
+      await w.close();
+    }
+  });
+
+  it("applies fulfillment consent independently for email and SMS on the signed shell", async () => {
+    const w = await createWorld();
+    const appPool = await reviewsAppPool(w.pool);
+    try {
+      const mail = new CaptureMailProvider();
+      const sms = new CaptureSmsProvider();
+      const deps = composeReviewsApp(appPool, parseRuntimeConfig(baseEnv), w.clock, {
+        mailProvider: mail,
+        smsProvider: sms,
+      });
+      const app = createReviewsAppHandler(deps);
+      const shopDomain = "orders-consent.myshopify.com";
+      const id = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      if (!id) throw new Error("Missing shell tenant");
+      await deps.billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "ACTIVE" });
+      await checkFulfillmentConsent(w, id, deps.requests, mail, sms, async (topic, body) => {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain,
+              shopId: "5002",
+              topic,
+              body: JSON.stringify(body),
+            },
+            { nowMs: w.clock.now().getTime() },
+          ),
+        );
+        expect(response.status).toBe(200);
+      });
     } finally {
       await appPool.end();
       await w.close();

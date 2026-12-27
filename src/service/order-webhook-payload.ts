@@ -387,13 +387,19 @@ export function extractOrderFulfillment(
   if (!orderId) return null;
   const cancelled = isCancelledOrderPayload(body);
   const fulfilled = body.fulfillment_status === "fulfilled";
+  const customer = isRecord(body.customer) ? body.customer : null;
+  const emailConsentProvided = body.buyer_accepts_marketing !== undefined;
+  const smsConsentProvided = customer?.sms_marketing_consent !== undefined;
   const hasSnapshot =
     body.line_items !== undefined ||
-    (body.buyer_accepts_marketing === false &&
+    ((body.buyer_accepts_marketing === false || smsConsentProvided) &&
       (body.fulfillment_status !== undefined || isOrderPayload(body)));
   if (!cancelled && !fulfilled && !hasSnapshot) return null;
   const snapshot = hasSnapshot
-    ? { ...extractOrderCreatedInput(body, normalizeCustomerId), fulfillmentSnapshot: true as const }
+    ? {
+        ...extractOrderCreatedInput(body, normalizeCustomerId),
+        fulfillmentSnapshot: { emailConsentProvided, smsConsentProvided },
+      }
     : null;
   return { orderId, cancelled, fulfilled, snapshot };
 }
