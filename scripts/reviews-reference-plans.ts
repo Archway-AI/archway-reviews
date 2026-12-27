@@ -700,6 +700,13 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "C02",
+    tasks: ["Change templates"],
+    scope:
+      "Email and SMS template edits on synthetic orders in both hosts. Earlier opt-outs and other stores are unchanged. No provider or translated client proof.",
+    files: ["test/service/request-sequence.test.ts"],
+  },
+  {
+    id: "C02",
     tasks: ["Preview by order"],
     scope:
       "Synthetic order preview with event timing, product limits, consent and paused schedules.",
@@ -725,9 +732,18 @@ export const localChecks: LocalCheck[] = [
     files: [
       "test/service/r4-c-request-fencing.test.ts",
       "test/service/w0a-reminders.test.ts",
+      "test/service/request-sequence.test.ts",
       "test/service/sms-requests.test.ts",
       "test/service/request-early-receipt.test.ts",
     ],
+  },
+  {
+    id: "C02",
+    host: "Archway Commerce",
+    tasks: ["Change a reminder"],
+    scope:
+      "Synthetic email and SMS with delayed provider receipts. Rechecks caps and timing before scheduling. Existing dates stay fixed.",
+    files: ["test/service/request-sequence.test.ts"],
   },
   {
     id: "C02",

@@ -2,6 +2,12 @@
 
 Local run on 25 December 2026, based on `402ddd3`. All destinations were synthetic. The release gates in [Reviews parity](reviews-parity.md) still apply.
 
+## Changing an active sequence
+
+An accepted email can start a reminder only when the sending policy planned one and the current policy still permits it. The new row records the current settings version and wait. Pausing email or SMS, switching off SMS or reducing the reminder cap before provider acknowledgement can prevent the next step. A later increase cannot add a reminder to a first text that had none planned. Unfinished older SMS dispatch receipts lack that evidence and skip the follow-up. Terminal SMS workflows clear the stored phone. This does not change existing queued dates or recall accepted deliveries.
+
+The [sequence tests](../test/service/request-sequence.test.ts) use synthetic mail and SMS capture on both host settings. They cover updated templates, delayed receipts, duplicate opt-outs, a restored older dispatch result and an unaffected store. Run with `REVIEWS_SEQUENCE_BENCH=1` to measure three delivery batches and 101 idempotent profile retries per host. Provider delivery and mobile carrier behavior remain unverified.
+
 ## What the tests establish
 
 | Concern              | Behavior                                                                                                                                                                                                                                                                                            | Evidence                                                                                                                                                                     |
