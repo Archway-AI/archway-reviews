@@ -129,7 +129,7 @@ describe("SMS runtime config", () => {
   });
 });
 
-describe("POST /v1/webhooks/sms/twilio", () => {
+describe.each(["shopify", "commerce"] as const)("POST /v1/webhooks/sms/twilio on %s", (host) => {
   let world: World;
   let tenant: { id: string; publicKey: string };
   /** Shares the Twilio account but has no sender number bound to it. */
@@ -149,8 +149,8 @@ describe("POST /v1/webhooks/sms/twilio", () => {
     world = await createWorld();
     // 19:30 UTC is open in UTC and in every US zone.
     world.clock.set("2026-12-01T19:30:00.000Z");
-    tenant = await world.tenant();
-    unbound = await world.tenant();
+    tenant = await world.core.createTenant({ host, shopKey: "bound.example.org" });
+    unbound = await world.core.createTenant({ host, shopKey: "unbound.example.org" });
     const bindings = { [tenant.id]: [SENDER], [BOUND_TENANT]: ["+15550002222"] };
     app = composeReviewsApp(
       world.pool,
@@ -315,6 +315,8 @@ describe("POST /v1/webhooks/sms/twilio", () => {
     sent.length = 0;
     await sendTo("o-stopped", "+1 555 010 0007");
     expect(sent).toHaveLength(0);
+    await sendTo("o-allowed", chatter.From);
+    expect(sent.map((form) => form.get("To"))).toEqual([chatter.From]);
   });
 
   it("records delivery status by message id, and suppresses on error 21610", async () => {
@@ -412,8 +414,11 @@ describe("POST /v1/webhooks/sms/twilio", () => {
   it.each([
     ["uninstalled", "uninstalled_at = $2"],
     ["asked to redact", "uninstalled_at = $2, redact_requested_at = $2"],
-  ])("writes nothing for a tenant that is %s", async (_label, set) => {
-    const gone = await world.tenant();
+  ])("writes nothing for a tenant that is %s", async (label, set) => {
+    const gone = await world.core.createTenant({
+      host,
+      shopKey: label.replaceAll(" ", "-") + ".example.org",
+    });
     await withTenantTransaction(world.pool, gone.id, (db) =>
       db.query(
         `insert into sms_send_idempotency

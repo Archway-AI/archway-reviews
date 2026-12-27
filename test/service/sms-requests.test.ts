@@ -112,8 +112,10 @@ describe("SMS review requests", () => {
     });
   }
 
-  async function tenantWith(policy = smsPolicy()): Promise<string> {
-    const { id } = await w.tenant();
+  async function tenantWith(policy = smsPolicy(), host?: "shopify" | "commerce"): Promise<string> {
+    const { id } = host
+      ? await w.core.createTenant({ host, shopKey: "sms.example.org" })
+      : await w.tenant();
     await w.core.applyProfile(id, policy, await w.core.planProfile(id, policy), lead);
     return id;
   }
@@ -498,34 +500,42 @@ describe("SMS review requests", () => {
     expect(await phoneCipher(tenantId, "o-sup")).toBeNull();
   });
 
-  it("defers a text due at 22:00 in the store zone until 09:00 in Honolulu, the last US zone", async () => {
-    const tenantId = await tenantWith();
-    w.clock.set("2027-01-05T03:00:00.000Z"); // 22:00 in New York
-    await order(tenantId, "o-night");
-    await requests.handleFulfillmentDelivered(tenantId, "o-night");
-    w.clock.advance(7 * DAY);
-    await requests.processDueJobs("w");
-    expect(sentTo(tenantId)).toHaveLength(0);
-    const { rows } = await w.pool.query<{ status: string; wakeAt: Date }>(
-      `select status, wake_at as "wakeAt" from workflow_runs
+  it.each(["shopify", "commerce"] as const)(
+    "holds %s SMS until 09:00 in Honolulu",
+    async (host) => {
+      const tenantId = await tenantWith(smsPolicy(), host);
+      w.clock.set("2027-01-05T03:00:00.000Z"); // 22:00 in New York
+      await order(tenantId, "o-night");
+      await requests.handleFulfillmentDelivered(tenantId, "o-night");
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("w");
+      expect(sentTo(tenantId)).toHaveLength(0);
+      const { rows } = await w.pool.query<{ status: string; wakeAt: Date }>(
+        `select status, wake_at as "wakeAt" from workflow_runs
        where workspace_id = $1 and idempotency_key = 'sms:o-night:first'`,
-      [tenantId],
-    );
-    // 09:00 in New York is 04:00 in Honolulu, where a +1 buyer may be.
-    expect(rows[0]).toEqual({ status: "sleeping", wakeAt: new Date("2027-01-12T19:00:00.000Z") });
+        [tenantId],
+      );
+      // 09:00 in New York is 04:00 in Honolulu, where a +1 buyer may be.
+      expect(rows[0]).toEqual({ status: "sleeping", wakeAt: new Date("2027-01-12T19:00:00.000Z") });
 
-    w.clock.set("2027-01-12T18:59:00.000Z");
-    await requests.processDueJobs("w");
-    expect(sentTo(tenantId)).toHaveLength(0);
-    w.clock.set("2027-01-12T19:00:00.000Z");
-    await requests.processDueJobs("w");
-    expect(sentTo(tenantId)).toHaveLength(1);
-  });
+      w.clock.set("2027-01-12T18:59:00.000Z");
+      await requests.processDueJobs("w");
+      expect(sentTo(tenantId)).toHaveLength(0);
+      w.clock.set("2027-01-12T19:00:00.000Z");
+      await requests.processDueJobs("w");
+      expect(sentTo(tenantId)).toHaveLength(1);
+    },
+  );
 
-  it.each([false, true])(
-    "crosses into quiet hours while claiming, with replacement phone = %s",
-    async (replacePhone) => {
-      const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+  it.each([
+    ["shopify", false],
+    ["shopify", true],
+    ["commerce", false],
+    ["commerce", true],
+  ] as const)(
+    "crosses into %s quiet hours while claiming, with replacement phone = %s",
+    async (host, replacePhone) => {
+      const tenantId = await tenantWith(smsPolicy({ reminders: 0 }), host);
       await order(tenantId, "o-defer");
       await requests.handleFulfillmentDelivered(tenantId, "o-defer");
       if (replacePhone) await order(tenantId, "replacement", { phone: "+15550100003" });
@@ -575,6 +585,37 @@ describe("SMS review requests", () => {
       w.clock.set("2027-01-12T19:00:00.000Z");
       await requests.processDueJobs("sms-wake");
       expect(sentTo(tenantId)).toHaveLength(replacePhone ? 0 : 1);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "honors STOP committed with the %s claim before dispatch",
+    async (host) => {
+      const tenantId = await tenantWith(smsPolicy(), host);
+      await order(tenantId, "o-stop");
+      await requests.handleFulfillmentDelivered(tenantId, "o-stop");
+      await w.pool.query(`
+        create function stop_at_claim() returns trigger language plpgsql as $$
+        begin
+          insert into sms_suppression (tenant_id, phone_hmac, reason, source, suppressed_at)
+            values (new.tenant_id, new.phone_hmac, 'stop', 'twilio_inbound', new.created_at);
+          return new;
+        end $$;
+        create trigger stop_at_claim after insert on sms_send_idempotency
+          for each row execute function stop_at_claim()
+      `);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("sms-stop");
+      const { rows } = await w.pool.query(
+        `select s.state, r.output_json as output from sms_send_idempotency s
+         join workflow_runs r on r.workspace_id = s.tenant_id::text and r.idempotency_key = s.idempotency_key
+         where s.tenant_id=$1 and s.idempotency_key='sms:o-stop:first'`,
+        [tenantId],
+      );
+      expect(rows).toEqual([{ state: "failed", output: { action: "exit", reason: "suppressed" } }]);
+      expect(sentTo(tenantId)).toHaveLength(0);
+      expect(await reminderRuns(tenantId, "o-stop")).toBe(0);
+      expect(await phoneCipher(tenantId, "o-stop")).toBeNull();
     },
   );
 
