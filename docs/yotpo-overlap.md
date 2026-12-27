@@ -19,7 +19,7 @@ Record the vendor's export bounds in UTC, the independent count of nonblank data
 }
 ```
 
-Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Use UTF-8 receipts of at most 4 KiB each without a byte order mark. Supply exactly the eight fields shown above. The legacy Yotpo command also accepts the seven-field format without a vendor. Both commands and the offline ledger check reject repeated names, including equivalent JSON escapes. If a receipt contains conflicting values, collect fresh evidence and obtain approval again. Compare like-for-like filters. A shorter second window may omit old records by design.
+Use `shopify` or `commerce` consistently. The later window must end after the first cutoff and cover at least the preceding 24 hours of the first window. Both files need unique, stable review IDs, UTF-8 and consistent row shapes. Use a maximum of 150,000 data records and 128 MiB per file. Use UTF-8 receipts of at most 4 KiB each without a byte order mark. Supply the eight fields shown above. The [optional submission window](#check-dates-in-split-exports) adds one field to both receipts. The legacy Yotpo command also accepts the seven-field format without a vendor. Both commands and the offline ledger check reject repeated names, including equivalent JSON escapes. If a receipt contains conflicting values, collect fresh evidence and obtain approval again. Compare like-for-like filters. A shorter second window may omit old records by design.
 
 Run with Node 24 from the repository root.
 
@@ -39,7 +39,41 @@ Both receipts must declare the same vendor. Choose the export shape that matches
 
 Check conflicting ID columns before running. The old `node scripts/compare-yotpo-exports.ts` accepts Yotpo receipts with or without a vendor field. Keep it for historical Yotpo runs only. A declared vendor selects a parser. Shared columns cannot prove file provenance. Do not infer that missing IDs are deletions, or that detecting a change to an attribute, answer, private reply or video URL imports it. The comparison counts a change in any trimmed field without printing that field or carrying it into Archway.
 
-The first and last files must each fit the limits. For split exports, check segment boundaries separately. A row repeated in one input is ambiguous even when it carries the same text. Resolve it at the source. Check identically named products against the mapping before reconciling star counts.
+The first and last files must each fit the limits. For split exports, verify the date filter and check segment boundaries. A row repeated in one input is ambiguous even when it carries the same text. Resolve it at the source. Check identically named products against the mapping before reconciling star counts.
+
+## Check dates in split exports
+
+Use this check only when **both exports filter by the original review submission time**.
+Add `"windowBasis": "submittedAt"` to both JSON receipts and run the same
+`compare-review-exports.ts` command. The legacy Yotpo command rejects this mode.
+Leave the field out for export times, last-modified filters or unknown windows.
+
+`from` is inclusive and `through` is exclusive. For example, windows from
+March 28 through March 30 and from March 29 through March 31, all at midnight
+UTC, overlap for all of March 29. Confirm the source timezone and endpoint
+semantics before converting. A local calendar day can be shorter than the
+required 24 hours. In that case extend the overlap before exporting.
+
+The check reads `review_date` and `date` for Judge.me, `dateCreated` and
+`date_created` for Okendo, and `Review Creation Date`, `date` and `created_at`
+for Yotpo. All populated aliases must identify the same instant. Use ISO
+timestamps after the Unix epoch with seconds, optional three-digit milliseconds
+and a zone such as `2026-03-28T20:00:00.000-04:00` or `2026-03-29T00:00:00Z`.
+Keep the original files unchanged. Bare dates or unsupported time formats
+need separate review even if the importer can parse them.
+
+In `submissionOverlap`, `paired` counts equal instants for the same ID, regardless
+of changes to other fields. `changedTime` counts paired IDs with differing valid
+instants. `missingFromBaseline` and `missingFromFinal` count IDs found in just
+one file whose valid submission instant also falls in the other window.
+These exceptions appear as `submissionIssue` on individual `--ledger` entries.
+A missing, invalid, conflicting or out-of-window date adds one to `uncheckedRows`
+and flags that input row for review. Match `missingSubmission`, `invalidSubmission`,
+`conflictingSubmission` or `outsideWindow` to the original CSV row before proceeding.
+
+Review unpaired IDs outside the overlap too. The command still returns exit 1
+for any unpaired ID. No comparison can detect a record absent from both files.
+Keep independent source totals and the [Judge.me split rehearsal](judgeme-split.md).
 
 ## Account for every source record
 

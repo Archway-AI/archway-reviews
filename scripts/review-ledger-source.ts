@@ -183,6 +183,7 @@ export async function checkedLedger(scope: LedgerScope, baseline: ExportFile, fi
     baseline: parts(scope, first.csv, report.baselineRows),
     final: parts(scope, last.csv, report.finalRows),
     source: {
+      ...(report.submissionOverlap && { submissionOverlap: report.submissionOverlap }),
       baselineRows: report.baselineRows,
       finalRows: report.finalRows,
       unchanged: report.unchanged,

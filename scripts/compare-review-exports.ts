@@ -13,6 +13,7 @@ import {
   normalizeOkendoRecord,
 } from "../src/domain/csv-vendors.ts";
 import { isSafeKey } from "../src/domain/safe-key.ts";
+import { parseStrictIsoTimestamp } from "../src/domain/strict-iso-timestamp.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 
 export type Bytes = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
@@ -52,12 +53,17 @@ function receipt(value: unknown, legacyYotpo: boolean) {
     rows,
     from,
     through,
+    windowBasis,
     sha256,
     vendor = legacyYotpo ? "yotpo" : undefined,
   } = value as Record<string, unknown>;
   requireInput(
     vendor === "yotpo" || (!legacyYotpo && (vendor === "judgeme" || vendor === "okendo")),
     "Invalid export vendor",
+  );
+  requireInput(
+    windowBasis === undefined || (!legacyYotpo && windowBasis === "submittedAt"),
+    "Unknown export window basis",
   );
   requireInput(
     typeof store === "string" &&
@@ -78,6 +84,7 @@ function receipt(value: unknown, legacyYotpo: boolean) {
     account,
     host,
     rows,
+    windowBasis,
     sha256,
     from: timestamp(from),
     through: timestamp(through),
@@ -119,6 +126,34 @@ function reviewId(vendor: Vendor, record: Record<string, string>) {
 }
 
 type Snapshot = ReturnType<typeof receipt>;
+// Only check original submission dates when both receipts explicitly use them.
+// Updated-since exports can legitimately include older reviews.
+const timeColumns = {
+  judgeme: ["review_date", "date"],
+  okendo: ["datecreated", "date_created"],
+  yotpo: ["review_creation_date", "date", "created_at"],
+};
+function submissionTime(record: Record<string, string>, expected: Snapshot, issues: string[]) {
+  let time: number | undefined;
+  for (const column of timeColumns[expected.vendor]) {
+    const value = record[column];
+    if (!value) continue;
+    const instant = parseStrictIsoTimestamp(value)?.getTime();
+    if (instant === undefined || instant <= 0) {
+      issues.push("invalidSubmission");
+      return;
+    }
+    if (time !== undefined && instant !== time) {
+      issues.push("conflictingSubmission");
+      return;
+    }
+    time = instant;
+  }
+  if (time === undefined) issues.push("missingSubmission");
+  else if (time < expected.from || time >= expected.through) issues.push("outsideWindow");
+  else return time;
+}
+
 async function* readRows(file: Bytes, expected: Snapshot) {
   const digest = createHash("sha256");
   async function* measured() {
@@ -183,6 +218,7 @@ async function* readRows(file: Bytes, expected: Snapshot) {
     const mapping = normalized ?? importMapping(`import_${vendor}`, record);
     if (mapping.productConflict) issues.push("product");
     if (mapping.variantConflict) issues.push("variant");
+    const submittedAt = expected.windowBasis ? submissionTime(record, expected, issues) : undefined;
     const unresolved = issues.length > 0;
     if (deletionLabel) issues.push("deletionLabel");
     // Manual-review flags are independent of the status the CSV normalizer projects.
@@ -201,6 +237,7 @@ async function* readRows(file: Bytes, expected: Snapshot) {
       published,
       deletionLabel,
       unresolved,
+      submittedAt,
       issues: issues.length ? issues : undefined,
     };
   }
@@ -211,6 +248,7 @@ async function* readRows(file: Bytes, expected: Snapshot) {
 }
 
 type Position = {
+  submittedAt: number | undefined;
   position: number;
   fingerprint: string;
   published: boolean;
@@ -221,6 +259,7 @@ type Comparison = {
   after: number | null;
   reason: "onlyInBaseline" | "onlyInFinal" | "changed" | "unchanged";
   visibility?: "publishedToHeld" | "heldToPublished";
+  submissionIssue?: "changedTime" | "missingFromBaseline" | "missingFromFinal";
   beforeIssues?: string[];
   afterIssues?: string[];
 };
@@ -235,7 +274,11 @@ export async function compareReviewExports(
   const a = receipt(firstReceipt, legacyYotpo);
   const b = receipt(lastReceipt, legacyYotpo);
   requireInput(
-    a.vendor === b.vendor && a.store === b.store && a.account === b.account && a.host === b.host,
+    a.vendor === b.vendor &&
+      a.store === b.store &&
+      a.account === b.account &&
+      a.host === b.host &&
+      a.windowBasis === b.windowBasis,
     "Different export scopes",
   );
   const overlapHours = (a.through - Math.max(a.from, b.from)) / 3_600_000;
@@ -243,13 +286,16 @@ export async function compareReviewExports(
     b.through > a.through && overlapHours >= 24,
     "Need a later export covering at least the final 24 hours",
   );
+  const submissionOverlap = a.windowBasis
+    ? { paired: 0, changedTime: 0, missingFromBaseline: 0, missingFromFinal: 0, uncheckedRows: 0 }
+    : undefined;
   const baseline = new Map<string, Position>();
   const rows: Comparison[] | undefined = ledger ? [] : undefined;
   let unresolvedRows = 0;
   for await (const row of readRows(first, a)) {
     requireInput(!baseline.has(row.key), "Repeated review ID");
-    const { position, fingerprint, published, issues } = row;
-    baseline.set(row.key, { position, fingerprint, published, issues });
+    const { position, fingerprint, published, issues, submittedAt } = row;
+    baseline.set(row.key, { position, fingerprint, published, issues, submittedAt });
     if (row.unresolved) unresolvedRows++;
   }
   const seen = new Set<string>();
@@ -263,10 +309,30 @@ export async function compareReviewExports(
     deletionLabels: 0,
   };
   const examples: { before: number | null; after: number | null; reason: string }[] = [];
+  function checkSubmission(prior?: Position, current?: Position): Comparison["submissionIssue"] {
+    if (!submissionOverlap) return;
+    if (prior && prior.submittedAt === undefined) submissionOverlap.uncheckedRows++;
+    if (current && current.submittedAt === undefined) submissionOverlap.uncheckedRows++;
+    if (prior && current) {
+      if (prior.submittedAt === undefined || current.submittedAt === undefined) return;
+      if (prior.submittedAt !== current.submittedAt) return "changedTime";
+      submissionOverlap.paired++;
+    } else {
+      // Only rows within their own window have a time. An unpaired row
+      // requires a counterpart only if the other file covers its instant.
+      const time = prior?.submittedAt ?? current?.submittedAt;
+      const other = prior ? b : a;
+      if (time !== undefined && time >= other.from && time < other.through)
+        return prior ? "missingFromFinal" : "missingFromBaseline";
+    }
+  }
+
   function account(reason: Comparison["reason"], prior?: Position, current?: Position) {
     const before = prior?.position ?? null,
       after = current?.position ?? null;
     totals[reason]++;
+    const submissionIssue = checkSubmission(prior, current);
+    if (submissionIssue && submissionOverlap) submissionOverlap[submissionIssue]++;
     if (reason !== "unchanged" && examples.length < 25) examples.push({ before, after, reason });
     const visibility =
       prior && current && prior.published !== current.published
@@ -280,6 +346,7 @@ export async function compareReviewExports(
       after,
       reason,
       ...(visibility ? { visibility } : {}),
+      ...(submissionIssue && { submissionIssue }),
       ...(prior?.issues ? { beforeIssues: prior.issues } : {}),
       ...(current?.issues ? { afterIssues: current.issues } : {}),
     });
@@ -309,6 +376,7 @@ export async function compareReviewExports(
     scope: `Declared ${vendors[a.vendor].name} CSV windows and normalized source statuses only`,
     coverageVerified: false,
     overlapHours,
+    ...(submissionOverlap && { submissionOverlap }),
     baselineRows: a.rows,
     finalRows: b.rows,
     ...totals,
@@ -334,7 +402,8 @@ export function parseExportReceipt(bytes: Uint8Array) {
   const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   const value: unknown = JSON.parse(json);
   requireInput(isRecord(value), "Invalid receipt");
-  const expected = Object.hasOwn(value, "vendor") ? 8 : 7;
+  const expected =
+    (Object.hasOwn(value, "vendor") ? 8 : 7) + (Object.hasOwn(value, "windowBasis") ? 1 : 0);
   requireInput(
     Object.keys(value).length === expected && fieldCount(json) === expected,
     "Ambiguous receipt",

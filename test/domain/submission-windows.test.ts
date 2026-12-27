@@ -86,6 +86,11 @@ it.each(cases)(
         uncheckedRows: 0,
       },
     });
+    expect(report.ledger?.rows.filter((row) => row.submissionIssue)).toEqual([
+      { before: null, after: 4, reason: "onlyInFinal", submissionIssue: "missingFromBaseline" },
+      { before: 5, after: 5, reason: "changed", submissionIssue: "changedTime" },
+      { before: 4, after: null, reason: "onlyInBaseline", submissionIssue: "missingFromFinal" },
+    ]);
     expect(JSON.stringify(report)).not.toMatch(/private|2026|absent/);
   },
 );
@@ -136,10 +141,9 @@ it.each(cases)(
 it("binds the window basis to both receipts and retains old comparison semantics", async () => {
   const a = fixture("judgeme", "shopify", ["a|"], false),
     b = fixture("judgeme", "shopify", ["a|"], true);
-  const parse = (receipt: unknown) => parseExportReceipt(Buffer.from(JSON.stringify(receipt)));
   const { windowBasis, ...oldA } = a.receipt;
   const oldB = { ...oldA, through: b.receipt.through };
-  expect(parse(a.receipt)).toEqual(a.receipt);
+  expect(parseExportReceipt(Buffer.from(JSON.stringify(a.receipt)))).toEqual(a.receipt);
   const ordinary = await compareReviewExports(oldA, a.chunks, oldB, b.chunks);
   expect(ordinary.needsReview).toBe(false);
   expect(ordinary).not.toHaveProperty("submissionOverlap");
@@ -161,7 +165,9 @@ it("binds the window basis to both receipts and retains old comparison semantics
       ),
     ).rejects.toThrow();
   }
-  expect(() => parse({ ...a.receipt, unrelated: true })).toThrow();
+  expect(() =>
+    parseExportReceipt(Buffer.from(JSON.stringify({ ...a.receipt, unrelated: true }))),
+  ).toThrow();
   expect(() =>
     parseExportReceipt(
       Buffer.from('{"windowBasis":"' + windowBasis + '",' + JSON.stringify(a.receipt).slice(1)),

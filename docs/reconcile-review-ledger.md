@@ -64,6 +64,10 @@ above, `LedgerScope` requires `baselineReceiptSha256`, `finalReceiptSha256`
 and `comparisonSha256` as lowercase hex. The verifier checks receipt scope,
 row counts, stable IDs and file digests, regenerates the complete version 1
 comparison and checks it against the approved digest before reading the store.
+If both receipts include the [submission window](yotpo-overlap.md#check-dates-in-split-exports)
+field, `source.submissionOverlap` also reports the paired instants and date
+exceptions from that comparison. Changing the basis requires a new comparison
+and fresh approvals for the changed evidence.
 
 Bound input reads to 4 KiB per receipt and 20 MiB per CSV. The verifier
 allows 150,000 data records per file, 256 distinct batch digests, 1,024

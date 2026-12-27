@@ -61,8 +61,9 @@ async function fixture(
   {
     bom,
     replies,
+    submissionWindows,
     header = headers[vendor],
-  }: { bom?: boolean; replies?: boolean; header?: string } = {},
+  }: { bom?: boolean; replies?: boolean; submissionWindows?: boolean; header?: string } = {},
 ) {
   const store = "private-store-" + ++n;
   const { id } = await core.createTenant({ host, shopKey: store });
@@ -73,6 +74,7 @@ async function fixture(
     );
     const info = {
       ...scope,
+      ...(submissionWindows && { windowBasis: "submittedAt" }),
       rows: rows.length,
       sha256: sha(csv),
       from: "2025-12-01T00:00:00Z",
@@ -101,6 +103,43 @@ async function fixture(
     });
   return { a, b, id, pin, receive };
 }
+
+it.each(cases)(
+  "checks a pinned $vendor submission window against the $host snapshot",
+  async ({ vendor, host }) => {
+    const rows = [
+      text("first"),
+      text("second").replace("2026-01-01T12:00:00Z", "2025-12-31T19:00:00-05:00"),
+    ];
+    const { a, b, pin, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      submissionWindows: true,
+    });
+    await receive(a);
+    await receive(b);
+    const report = await reconcileReviewLedger(pool, pin, a, b);
+    expect(report).toMatchObject({
+      needsReview: false,
+      coverageVerified: false,
+      source: {
+        submissionOverlap: {
+          paired: 2,
+          changedTime: 0,
+          missingFromBaseline: 0,
+          missingFromFinal: 0,
+          uncheckedRows: 0,
+        },
+      },
+      snapshot: { matchedFields: 2, timestampDifferences: 0 },
+    });
+    const withoutBasis = Buffer.from(JSON.stringify({ ...b.info, windowBasis: undefined }));
+    await expect(
+      reconcileReviewLedger(pool, { ...pin, finalReceiptSha256: sha(withoutBasis) }, a, {
+        ...b,
+        receipt: withoutBasis,
+      }),
+    ).rejects.toThrow("Unable to reconcile");
+  },
+);
 
 it.each(cases)(
   "checks declared $vendor review languages against the $host snapshot without rewriting them",
