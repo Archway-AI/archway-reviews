@@ -112,6 +112,8 @@ function leafStrings(node: unknown): string[] {
 }
 
 describe("theme app extension: schema, locales and Liquid contracts", () => {
+  const reviews = read("blocks", "reviews.liquid");
+  const reviewsWithSnippets = withRenderedSnippets(reviews);
   const schemaLocale = readJson("locales", "en.default.schema.json");
   const storefrontLocale = readJson("locales", "en.default.json");
 
@@ -174,12 +176,12 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       one: "{{ count }} review",
       other: "{{ count }} reviews",
     });
-    expect(read("blocks", "reviews.liquid")).toContain("'reviews.count' | t: count: review_count");
+    expect(reviews).toContain("'reviews.count' | t: count: review_count");
     expect(read("blocks", "star-rating.liquid")).toContain("'reviews.count' | t: count:");
   });
 
   it("renders visual stars with an accessible label on every review card", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = reviews;
     expect(liquid).toContain("★");
     expect(liquid).toContain("☆");
     expect(liquid).toContain("'reviews.stars_label' | t: rating: rating_int");
@@ -188,7 +190,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("draws the histogram from summary.histogram without dividing by zero", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = reviews;
     expect(liquid).toContain("payload.summary.histogram");
     expect(liquid).toContain("for star in (1..5) reversed");
     expect(liquid).toContain('style="width: {{ hist_pct }}%"');
@@ -200,7 +202,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("honors the payload toggles and treats a missing config as all on", () => {
-    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
+    const liquid = reviewsWithSnippets;
     expect(liquid).toContain("{%- assign show_verified = true -%}");
     expect(liquid).toContain("{%- assign show_photos = true -%}");
     expect(liquid).toContain("{%- assign show_product_jsonld = true -%}");
@@ -213,30 +215,28 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("keeps translated text and its original independent of the theme direction", () => {
-    const liquid = read("blocks", "reviews.liquid");
     expect(
-      liquid.split(
+      reviews.split(
         `{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="ltr"{% endif %}`,
       ),
     ).toHaveLength(3);
-    expect(liquid).toContain(
+    expect(reviews).toContain(
       `{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}`,
     );
-    expect(liquid).toContain('<h3 dir="auto">{{ rev.originalTitle | escape }}');
-    expect(liquid).toContain('<p dir="auto">{{ rev.originalBody | escape }}');
+    expect(reviews).toContain('<h3 dir="auto">{{ rev.originalTitle | escape }}');
+    expect(reviews).toContain('<p dir="auto">{{ rev.originalBody | escape }}');
   });
 
   it("isolates untranslated buyer text in RTL theme sections", () => {
-    const liquid = read("blocks", "reviews.liquid");
     for (const field of ["title", "body"]) {
-      expect(liquid).toContain(
+      expect(reviews).toContain(
         `{% elsif ui_primary == 'ar' or ui_primary == 'he' %} dir="auto"{% endif %}>{{ rev.${field} | escape }}`,
       );
     }
   });
 
   it("never lets a toggle hide the insider or incentive disclosures (FTC 16 CFR 465)", () => {
-    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
+    const liquid = reviewsWithSnippets;
     const labels = liquid.split("capture review_badges")[1]!.split("endcapture")[0]!;
     expect(labels).toContain(`{% if rev.verifiedBuyer and show_verified %}`);
     expect(labels.indexOf("rev.insiderLabel")).toBeGreaterThan(labels.indexOf("endif"));
@@ -272,7 +272,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("guards every JSON-LD value with | json and the < and > escapes", () => {
-    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
+    const liquid = reviewsWithSnippets;
     const outputs = [...liquid.matchAll(/\{\{[^}]*\|\s*json[^}]*\}\}/g)].map((m) => m[0]);
     expect(outputs.length).toBeGreaterThanOrEqual(10);
     for (const output of outputs) {
@@ -315,7 +315,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("applies colors as inline custom properties on the block element", () => {
-    const reviews = read("blocks", "reviews.liquid");
     expect(reviews).toContain("--archway-star-color: {{ block.settings.star_color | escape }}");
     expect(reviews).toContain("--archway-accent-color: {{ block.settings.accent_color | escape }}");
     expect(reviews).toContain("{{ block.shopify_attributes }}");
@@ -395,7 +394,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   );
 
   it("reviews.liquid assigns published_questions before deciding render_block and counts it as content", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = reviews;
     const questionsAt = liquid.indexOf("{%- assign published_questions = payload.qa | where:");
     const decideAt = liquid.indexOf("{%- assign render_block = true -%}");
     const hideAt = liquid.indexOf("{%- assign render_block = false -%}");
@@ -418,7 +417,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("bypasses hide_when_empty in the Theme Editor and keeps shopify_attributes on the root element", () => {
-    const reviews = read("blocks", "reviews.liquid");
     expect(reviews).toContain(
       "block.settings.hide_when_empty != false and request.design_mode != true",
     );
@@ -473,7 +471,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   );
 
   it("shows a labelled note in the Theme Editor for an empty reviews block, a star badge and the embed", () => {
-    const reviews = read("blocks", "reviews.liquid");
     // render_block can only turn false outside the editor.
     expect(reviews).toMatch(/render_block = false/);
     expect(reviews).toMatch(
@@ -509,7 +506,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("reviews: every show-* attribute is the string true or false computed with != false", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = reviews;
     const host = /<archway-reviews\n[\s\S]*?\n {2}>/.exec(liquid)?.[0] ?? "";
     for (const [attribute, flag, setting] of [
       ["show-histogram", "attr_histogram", "show_histogram"],
@@ -556,7 +553,6 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       publicWidgetTheme({ ...DEFAULT_WIDGET_THEME, colorScheme: "auto" }).autoDarkCssVars ?? {},
     ).toSorted();
     expect(darkEmitted).toEqual(["--ar-bg", "--ar-border", "--ar-fg", "--ar-muted"]);
-    const reviews = read("blocks", "reviews.liquid");
     expect(reviews).toContain(`assign allowed_vars = '${names.join(",")}' | split: ','`);
     expect(reviews).toContain("{%- if allowed_vars contains pair[0] -%}");
     expect(reviews).not.toContain("var_prefix");
@@ -691,6 +687,32 @@ describe("reviews-widgets package: copy", () => {
     expect(coreRenderStarBadgeHtml(one)).toBe(renderStarBadgeHtml(one));
     expect(coreRenderStarBadgeHtml(two)).toBe(renderStarBadgeHtml(two));
     expect(renderStarBadgeHtml({ average: 4.9, count: 9412 })).toContain("(9,412 reviews)");
+  });
+});
+
+describe("reviews-widgets package: mixed review languages", () => {
+  it.each(["ar", "he"])("isolates each review in a %s storefront", (locale) => {
+    const html = renderReviewListHtml(
+      [
+        review({
+          id: "translation",
+          isTranslated: true,
+          translatedTo: "en-US",
+          translatedFrom: locale,
+          originalTitle: "A & B",
+          originalBody: "<original>",
+        }),
+        review({ id: "untranslated", title: "<title>", body: "A & B" }),
+      ],
+      { locale },
+    );
+    expect(html).toContain(
+      '<h3 lang="en-US" dir="ltr">Great</h3><p lang="en-US" dir="ltr">Loved it.</p>',
+    );
+    expect(html).toContain(
+      `<div lang="${locale}" dir="rtl"><h3>A &amp; B</h3><p>&lt;original&gt;</p></div>`,
+    );
+    expect(html).toContain('<h3 dir="auto">&lt;title&gt;</h3><p dir="auto">A &amp; B</p>');
   });
 });
 

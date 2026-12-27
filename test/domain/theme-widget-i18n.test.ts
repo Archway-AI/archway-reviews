@@ -53,20 +53,32 @@ describe("theme widget strings", () => {
     ["ugc-gallery.liquid", "archway-ugc-gallery", 1],
   ];
 
+  const blocks = new Map(ELEMENT_BLOCKS.map(([file]) => [file, read("blocks", file)] as const));
+
   it.each(ELEMENT_BLOCKS)("%s passes the storefront locale to <%s>", (file, tag, count) => {
-    const liquid = read("blocks", file);
+    const liquid = blocks.get(file)!;
     const tags = openingTags(liquid).filter((t) => t.tag === tag);
     expect(tags).toHaveLength(count);
     for (const { text } of tags) expect(expandCaptures(liquid, text)).toContain(LOCALE_ATTR);
   });
 
   it("binds a complete product variant list with escaped IDs and names within one Liquid loop", () => {
-    const block = read("blocks", "reviews.liquid");
-    expect(block).toContain("if product.variants_count > 1 and product.variants_count <= 50");
-    expect(block).toContain('<template data-review-variants="{{ product.id | escape }}">');
-    expect(block).toContain("for variant in product.variants");
-    expect(block).toContain(
-      '<option value="{{ variant.id | escape }}">{{ variant.title | escape }}</option>',
+    const block = blocks.get("reviews.liquid")!;
+    const host = openingTags(block).find(({ tag }) => tag === "archway-reviews")!;
+    expect(host.text).toContain('product-id="{{ product.id | escape }}"');
+    // The widget looks for a direct child template tied to the same product.
+    expect(block.match(/<template data-review-variants=/g)).toHaveLength(1);
+    expect(block.replace(/\s+/g, " ")).toContain(
+      [
+        host.text.replace(/\s+/g, " "),
+        "{% if product.variants_count > 1 and product.variants_count <= 50 %}",
+        '<template data-review-variants="{{ product.id | escape }}">',
+        "{% for variant in product.variants %}",
+        '<option value="{{ variant.id | escape }}">{{ variant.title | escape }}</option>',
+        "{% endfor %}",
+        "</template>",
+        "{% endif %}",
+      ].join(" "),
     );
   });
 
