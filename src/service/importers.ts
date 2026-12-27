@@ -2053,7 +2053,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (!checkReplies && !row.replyBody) continue;
           const candidate = replyCandidate(item, match);
           if (checkReplies) candidates.push({ ...candidate, index });
-          if ((preflight || hasSavedRestrictions) && candidate.digest && !match.variantId) {
+          if (candidate.digest && !match.variantId) {
             const key = match.id + ":" + candidate.digest;
             const values = replyVariants.get(key) ?? new Set<string | null>();
             if (!values.has(candidate.variantId)) variantCount++;
@@ -2162,6 +2162,18 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         )
           restrict(match.id + ":" + veto.digest, veto.variantId, veto.declared);
       }
+      // A private copy can carry variant evidence for the same text. Check
+      // each observed variant once, even if many source IDs repeat that text.
+      const scoreHolds = new Set<string>();
+      for (const [key, observed] of replyVariants) {
+        const scores = scoreRestrictions.get(key);
+        const marked = scoped.get(key);
+        if (!scores && !marked) continue;
+        for (const variant of observed) {
+          if (variant && marked?.has(variant)) emailOnly.add(key);
+          if (scores && (!variant || scores.has(variant))) scoreHolds.add(key);
+        }
+      }
       // A specific variant can hold a new unscoped reply, but cannot withdraw one
       // that was already public. Let the same store query decide both paths.
       if (scoped.size) {
@@ -2171,10 +2183,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           for (const candidate of publicReplies.slice(start, start + IMPORT_TX_CHUNK_SIZE)) {
             const variants = scoped.get(candidate.key);
             if (!variants) continue;
-            if (candidate.variantId) {
+            if (candidate.variantId && !replyVariants.get(candidate.key)?.has(null)) {
               if (variants.has(candidate.variantId)) emailOnly.add(candidate.key);
             } else {
-              unscoped.push(candidate);
+              unscoped.push({ ...candidate, variantId: null });
               pending.push({
                 id: candidate.id,
                 digest: candidate.digest,
@@ -2189,7 +2201,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
       // A matching sibling must also hold the first copy of that text. Only
       // new inserts use this forecast. Existing replies require a locked match.
-      const scoreHolds = new Set<string>();
       if (scoreRestrictions.size) {
         for (const { key, variantId } of publicReplies) {
           const variants = scoreRestrictions.get(key);
