@@ -21,7 +21,7 @@ interface Draft {
 interface FollowUpPanelProps {
   reviewId: string;
   disabled?: boolean;
-  onSaved: () => void;
+  reloadList: () => void;
 }
 
 export function FollowUpPanel(props: FollowUpPanelProps) {
@@ -31,7 +31,7 @@ export function FollowUpPanel(props: FollowUpPanelProps) {
     <VerifiedFollowUp key={tenant.state === "verified" ? tenant.tenantId : "sample"} {...props} />
   );
 }
-function VerifiedFollowUp({ reviewId, disabled = false, onSaved }: FollowUpPanelProps) {
+function VerifiedFollowUp({ reviewId, disabled = false, reloadList }: FollowUpPanelProps) {
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [draft, setDraft] = useState<Draft>();
@@ -64,7 +64,6 @@ function VerifiedFollowUp({ reviewId, disabled = false, onSaved }: FollowUpPanel
       const saved = edit
         ? await client.saveReviewFollowUp(reviewId, edit)
         : await client.getReviewFollowUp(reviewId);
-      if (epoch.current !== token) return;
       if (
         handoff &&
         edit &&
@@ -72,6 +71,10 @@ function VerifiedFollowUp({ reviewId, disabled = false, onSaved }: FollowUpPanel
       ) {
         throw new Error("Unconfirmed handoff");
       }
+      // The tenant-scoped list can outlive this drawer. Refresh it on a save
+      // or a successful reload of an existing draft, never on an initial read.
+      if (edit || current) reloadList();
+      if (epoch.current !== token) return;
       setDraft({
         client,
         saved,
@@ -80,10 +83,7 @@ function VerifiedFollowUp({ reviewId, disabled = false, onSaved }: FollowUpPanel
         assignment: "keep",
         escalated: saved.escalated,
       });
-      if (edit) {
-        notify({ tone: "ok", title: "Team follow-up saved" });
-        onSaved();
-      }
+      if (edit) notify({ tone: "ok", title: "Team follow-up saved" });
     } catch (e) {
       if (epoch.current !== token) return;
       const status = e instanceof ReviewsAdminApiError ? e.status : null;

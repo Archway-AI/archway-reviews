@@ -120,7 +120,7 @@ describe("P2 #5 revert only for rejected and unpublished reviews", () => {
       return renderToStaticMarkup(
         <StudioProvider runtime={runtime(client)}>
           <Dialog open>
-            <DrawerBody item={item!} onFollowUpSaved={vi.fn()} onClose={() => undefined} />
+            <DrawerBody item={item!} reloadList={vi.fn()} onClose={() => undefined} />
           </Dialog>
         </StudioProvider>,
       );
@@ -141,7 +141,7 @@ describe("W2-A translate only published reviews", () => {
       return renderToStaticMarkup(
         <StudioProvider runtime={runtime(client)}>
           <Dialog open>
-            <DrawerBody item={item!} onFollowUpSaved={vi.fn()} onClose={() => undefined} />
+            <DrawerBody item={item!} reloadList={vi.fn()} onClose={() => undefined} />
           </Dialog>
         </StudioProvider>,
       );

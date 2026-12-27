@@ -983,7 +983,7 @@ function StoreDecidedTab() {
           listFetchGen={listFetchGen}
           onMetaWriteStart={metaWrites.start}
           onMetaWriteEnd={metaWrites.end}
-          onFollowUpSaved={resource.reload}
+          reloadList={resource.reload}
           startInReply={selected?.toReply === true}
           onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />

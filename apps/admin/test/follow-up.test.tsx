@@ -25,16 +25,22 @@ import {
 import { setupStatus } from "./setup-fixture.ts";
 import type { ReviewWorkspace } from "../../../src/domain/review-views.ts";
 
-const mounted: ReturnType<typeof mount>[] = [];
+const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
   for (const v of mounted.splice(0)) v.unmount();
 });
 const sampleId = "rev-d-201";
+const queueOptions = {
+  assignment: "unassigned",
+  escalation: "open",
+  limit: 25,
+  offset: 0,
+} as const;
 const mountPanel = (client: ReturnType<typeof createSampleReviewsAdminClient>) => {
-  const onSaved = vi.fn();
-  const view = mount(<FollowUpPanel reviewId={sampleId} onSaved={onSaved} />, { client });
+  const reloadList = vi.fn();
+  const view = mount(<FollowUpPanel reviewId={sampleId} reloadList={reloadList} />, { client });
   mounted.push(view);
-  return { ...view, onSaved };
+  return { ...view, reloadList };
 };
 const saved: ReviewWorkspace = {
   version: 1,
@@ -106,7 +112,7 @@ it("loads a note on demand, saves it separately and exposes only badges in the l
   const client = createSampleReviewsAdminClient();
   const read = vi.spyOn(client, "getReviewFollowUp");
   const send = vi.spyOn(client, "postReply");
-  const { container: root, runtime, onSaved } = mountPanel(client);
+  const { container: root, runtime, reloadList } = mountPanel(client);
   const button = (name: string) => byText<HTMLButtonElement>(root, "button", name);
   expect(read).not.toHaveBeenCalled();
   click(button("Open team follow-up"));
@@ -136,7 +142,7 @@ it("loads a note on demand, saves it separately and exposes only badges in the l
   expect(JSON.stringify(filtered)).not.toContain("For colleagues only");
   expect(await client.exportReviewRatings({ assignment: "mine" })).toHaveLength(1);
   expect(send).not.toHaveBeenCalled();
-  expect(onSaved).toHaveBeenCalledOnce();
+  expect(reloadList).toHaveBeenCalledOnce();
   expect(runtime.invalidate).not.toHaveBeenCalled();
 });
 
@@ -191,9 +197,7 @@ function ReviewsWithRecheck() {
   );
 }
 
-it("keeps a verified drawer, draft and filters through claim and handoff until tenant revalidation", async ({
-  onTestFinished,
-}) => {
+async function openVerifiedQueue() {
   const client = createSampleReviewsAdminClient();
   await client.saveReviewFollowUp(sampleId, {
     version: 0,
@@ -203,14 +207,11 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
     note: "",
   });
   const nextSetup = deferred<ReturnType<typeof setupStatus>>();
-  const write = client.saveReviewFollowUp;
-  const saves = vi.spyOn(client, "saveReviewFollowUp");
   const setup = vi
     .spyOn(client, "getSetupStatus")
     .mockResolvedValueOnce(setupStatus())
     .mockReturnValue(nextSetup.promise);
   const list = vi.spyOn(client, "listDecidedReviews");
-  const send = vi.spyOn(client, "postReply");
   const session = parseStudioSession({
     mode: "live",
     shopifyEmbedded: true,
@@ -221,9 +222,11 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  onTestFinished(() => {
-    act(() => root.unmount());
-    container.remove();
+  mounted.push({
+    unmount: () => {
+      act(() => root.unmount());
+      container.remove();
+    },
   });
   act(() =>
     root.render(
@@ -243,10 +246,19 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
   await settle();
   const drawer = document.querySelector<HTMLElement>("[data-review-drawer]")!;
   const button = (name: string) => byText<HTMLButtonElement>(drawer, "button", name);
-  const reply = textareaByLabel(drawer, "Your reply");
-  setValue(reply, "Unsent draft");
   click(button("Open team follow-up"));
   await settle();
+  return { client, container, drawer, button, card, list, setup, nextSetup };
+}
+
+it("keeps a verified drawer, draft and filters through claim and handoff until tenant revalidation", async () => {
+  const { client, container, drawer, button, card, list, setup, nextSetup } =
+    await openVerifiedQueue();
+  const write = client.saveReviewFollowUp;
+  const saves = vi.spyOn(client, "saveReviewFollowUp");
+  const send = vi.spyOn(client, "postReply");
+  const reply = textareaByLabel(drawer, "Your reply");
+  setValue(reply, "Unsent draft");
   for (const action of ["Assign to me", "Hand off to team"]) {
     const pending = deferred<void>();
     saves.mockClear().mockImplementationOnce(async (id, edit) => {
@@ -270,12 +282,7 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
     expect(save.hasAttribute("aria-disabled")).toBe(false);
     expect(textareaByLabel(drawer, "Your reply").value).toBe("Unsent draft");
     expect(setup).toHaveBeenCalledOnce();
-    expect(list).toHaveBeenCalledExactlyOnceWith({
-      assignment: "unassigned",
-      escalation: "open",
-      limit: 25,
-      offset: 0,
-    });
+    expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
     expect(Boolean(card())).toBe(action === "Hand off to team");
   }
   expect(send).not.toHaveBeenCalled();
@@ -291,6 +298,96 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
   expect(document.querySelector("[data-review-drawer]")).toBeNull();
 });
 
+it.each(["saved", "conflict", "shop changed"])(
+  "handles a claim that settles after the drawer closes (%s)",
+  async (outcome) => {
+    const { client, container, drawer, button, card, list, setup, nextSetup } =
+      await openVerifiedQueue();
+    const pending = deferred<void>();
+    const write = client.saveReviewFollowUp;
+    const save = vi.spyOn(client, "saveReviewFollowUp").mockImplementationOnce(async (id, edit) => {
+      await pending.promise;
+      if (outcome === "conflict") throw new ReviewsAdminApiError(409, "command_conflict", "busy");
+      return write(id, edit);
+    });
+    list.mockClear();
+    setValue(textareaByLabel(drawer, "Private team note"), "Internal claim details");
+    click(button("Assign to me"));
+    click(button("Save follow-up"));
+    expect(save).toHaveBeenCalledOnce();
+    act(() => {
+      drawer.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await settle();
+    expect(drawer.isConnected).toBe(false);
+    expect(card()).not.toBeNull();
+    expect(list).not.toHaveBeenCalled();
+    if (outcome === "shop changed") {
+      click(byText(container, "button", "Recheck tenant"));
+      await act(async () =>
+        nextSetup.resolve(setupStatus({ host: { shopDomain: "other.myshopify.com" } })),
+      );
+      expect(container.textContent).not.toContain("Unassigned escalations");
+      list.mockClear();
+    }
+    await act(async () => pending.resolve());
+    expect(document.querySelector("[data-review-drawer]")).toBeNull();
+    expect(document.body.textContent).not.toMatch(
+      /Team follow-up saved|Internal claim details|Someone else changed/,
+    );
+    expect(setup).toHaveBeenCalledTimes(outcome === "shop changed" ? 2 : 1);
+    if (outcome === "saved") {
+      expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
+      expect(card()).toBeNull();
+    } else {
+      expect(list).not.toHaveBeenCalled();
+      if (outcome === "conflict") expect(card()).not.toBeNull();
+      else expect(container.textContent).not.toContain("Unassigned escalations");
+    }
+  },
+);
+
+it.each(["lost response", "conflict"])(
+  "refreshes the filtered queue only after a successful reconciliation (%s)",
+  async (failure) => {
+    const { client, drawer, button, card, list, setup } = await openVerifiedQueue();
+    const write = client.saveReviewFollowUp;
+    vi.spyOn(client, "saveReviewFollowUp").mockImplementationOnce(async (id, edit) => {
+      if (failure === "conflict") {
+        await write(id, {
+          ...edit,
+          assignment: "keep",
+          escalated: false,
+          note: "Updated elsewhere",
+        });
+        throw new ReviewsAdminApiError(409, "command_conflict", "busy");
+      }
+      await write(id, edit);
+      throw new Error("Disconnected");
+    });
+    list.mockClear();
+    setValue(textareaByLabel(drawer, "Private team note"), "Team draft");
+    click(button("Assign to me"));
+    click(button("Save follow-up"));
+    await settle();
+    vi.spyOn(client, "getReviewFollowUp").mockRejectedValueOnce(new Error("Still offline"));
+    click(button("Discard draft and reload"));
+    await settle();
+    expect(textareaByLabel(drawer, "Private team note").value).toBe("Team draft");
+    expect(card()).not.toBeNull();
+    expect(list).not.toHaveBeenCalled();
+    click(button("Discard draft and reload"));
+    await settle();
+    expect(textareaByLabel(drawer, "Private team note").value).toBe(
+      failure === "conflict" ? "Updated elsewhere" : "Team draft",
+    );
+    expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
+    expect(card()).toBeNull();
+    expect(setup).toHaveBeenCalledOnce();
+    expect(document.body.textContent).not.toContain("Team follow-up saved");
+  },
+);
+
 it("keeps the draft when the receipt cannot confirm both handoff changes", async () => {
   const client = createSampleReviewsAdminClient();
   const claimed = await client.saveReviewFollowUp(sampleId, {
@@ -300,7 +397,7 @@ it("keeps the draft when the receipt cannot confirm both handoff changes", async
     escalated: false,
     note: "",
   });
-  const { container: root, onSaved } = mountPanel(client);
+  const { container: root, reloadList } = mountPanel(client);
   const press = (label: string) => click(byText(root, "button", label));
   press("Open team follow-up");
   await settle();
@@ -316,7 +413,7 @@ it("keeps the draft when the receipt cannot confirm both handoff changes", async
   press("Save follow-up");
   await settle();
   expect(root.textContent).toContain("Could not confirm your changes");
-  expect(onSaved).not.toHaveBeenCalled();
+  expect(reloadList).not.toHaveBeenCalled();
   expect(root.querySelector("textarea")!.value).toBe("Private draft");
   expect(byText<HTMLButtonElement>(root, "button", "Save follow-up").disabled).toBe(true);
   press("Discard draft and reload");
@@ -357,7 +454,7 @@ it("preserves a conflicting draft until discarded and clears the panel on review
   click(byText(root, "button", "Discard draft and reload"));
   await settle();
   expect(root.querySelector("textarea")!.value).toBe("");
-  rerender(<FollowUpPanel reviewId="rev-d-202" onSaved={vi.fn()} />);
+  rerender(<FollowUpPanel reviewId="rev-d-202" reloadList={vi.fn()} />);
   expect(root.querySelector("textarea")).toBeNull();
 });
 
@@ -401,12 +498,7 @@ it("opens every unassigned escalation without carrying over an earlier filter or
   click(byText(root, "button", "Unassigned escalations"));
   await load();
   await settle();
-  expect(list).toHaveBeenLastCalledWith({
-    assignment: "unassigned",
-    escalation: "open",
-    limit: 25,
-    offset: 0,
-  });
+  expect(list).toHaveBeenLastCalledWith(queueOptions);
 });
 
 it("checks again for a colleague’s handoff when the empty queue is reopened", async () => {
@@ -422,12 +514,7 @@ it("checks again for a colleague’s handoff when the empty queue is reopened", 
     list.mockClear();
     click(byText(view.container, "button", "Unassigned escalations"));
     await settle();
-    expect(list).toHaveBeenCalledExactlyOnceWith({
-      assignment: "unassigned",
-      escalation: "open",
-      limit: 25,
-      offset: 0,
-    });
+    expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
   };
   await open();
   expect(view.container.querySelector("[data-review-card]")).toBeNull();
@@ -507,7 +594,7 @@ it("keeps private team content and saved selections closed for a mismatched stor
   const view = mount(
     <>
       <ReviewsView />
-      <FollowUpPanel reviewId={sampleId} onSaved={vi.fn()} />
+      <FollowUpPanel reviewId={sampleId} reloadList={vi.fn()} />
       <BulkFollowUp page={page} options={{}} />
     </>,
     {

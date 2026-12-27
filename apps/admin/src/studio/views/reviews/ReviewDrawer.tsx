@@ -115,7 +115,7 @@ export function ReviewDrawer(props: {
   readonly onMetaWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
   /** Focus the reply box when the drawer opens, for the feed's Reply button. */
   readonly startInReply?: boolean;
-  readonly onFollowUpSaved: () => void;
+  readonly reloadList: () => void;
   readonly onClose: () => void;
 }) {
   const {
@@ -144,7 +144,7 @@ export function ReviewDrawer(props: {
             listFetchGen={listFetchGen}
             onMetaWriteStart={onMetaWriteStart}
             onMetaWriteEnd={onMetaWriteEnd}
-            onFollowUpSaved={props.onFollowUpSaved}
+            reloadList={props.reloadList}
             startInReply={startInReply}
             onClose={onClose}
           />
@@ -160,7 +160,7 @@ export function ReviewDrawer(props: {
 
 export function DrawerBody(props: {
   readonly item: DecidedItem;
-  readonly onFollowUpSaved: () => void;
+  readonly reloadList: () => void;
   readonly hold?: DrawerHold | null;
   readonly listUnavailable?: boolean;
   readonly metadataHold?: MetadataHold | null;
@@ -346,7 +346,7 @@ export function DrawerBody(props: {
         <FollowUpPanel
           key={"follow-up:" + item.id}
           reviewId={item.id}
-          onSaved={props.onFollowUpSaved}
+          reloadList={props.reloadList}
           disabled={drawerHold !== null}
         />
       )}
