@@ -269,6 +269,10 @@ it("stops after the exact count for empty unfiltered deep pages", async () => {
         page: await expectedPage(w.pool, id, filtered),
         statements: 2,
       });
+      expect(await read({ limit, offset: 999 }, other.id)).toEqual({
+        page: { limit, offset: 999, total: 0, items: [] },
+        statements: 2,
+      });
       expect(await read({ limit, offset: 1_000 }, other.id)).toEqual({
         page: { limit, offset: 1_000, total: 0, items: [] },
         statements: 1,
