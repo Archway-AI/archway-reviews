@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 type Stars = [i64; 5];
-type Observations = HashMap<String, Observation>;
+type Observations = HashMap<Box<str>, Observation>;
 
 // Store the inventory flag next to the variant tag. An outer struct adds a
 // word of padding to every subject, even when no inventory was requested.
@@ -46,7 +46,7 @@ impl Observation {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Difference {
-    subject: String,
+    subject: Box<str>,
     reason: &'static str,
     by_star: Option<Stars>,
 }
@@ -55,8 +55,8 @@ struct Difference {
 #[serde(rename_all = "camelCase")]
 struct Inventory {
     subjects: usize,
-    missing_from_both: Vec<String>,
-    unexpected: Vec<String>,
+    missing_from_both: Vec<Box<str>>,
+    unexpected: Vec<Box<str>>,
 }
 
 #[derive(Serialize)]
@@ -121,10 +121,10 @@ fn read_file(path: &Path, remaining: u64, pin: Option<&str>) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
-fn read_parts(
+fn read_files(
     paths: &[PathBuf],
     digests: Option<&[String]>,
-    mut add: impl FnMut(Row) -> Option<bool>,
+    mut consume: impl FnMut(&[u8]) -> Option<()>,
 ) -> Option<()> {
     if paths.is_empty() || paths.len() > 64 || digests.is_some_and(|list| list.len() != paths.len())
     {
@@ -134,14 +134,50 @@ fn read_parts(
     for (index, path) in paths.iter().enumerate() {
         let bytes = read_file(path, remaining, digests.map(|list| list[index].as_str()))?;
         remaining -= bytes.len() as u64;
-        let mut input = serde_json::Deserializer::from_slice(&bytes);
-        input.deserialize_seq(Rows(&mut add)).ok()?;
-        input.end().ok()?;
+        consume(&bytes)?;
     }
     Some(())
 }
 
-fn observe_candidate(rows: &mut Observations, key: String, counts: Stars) -> Option<()> {
+fn read_rows(bytes: &[u8], add: impl FnMut(Row) -> Option<bool>) -> Option<()> {
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    input.deserialize_seq(Rows(add)).ok()?;
+    input.end().ok()
+}
+
+fn read_parts(
+    paths: &[PathBuf],
+    digests: Option<&[String]>,
+    mut add: impl FnMut(Row) -> Option<bool>,
+) -> Option<()> {
+    read_files(paths, digests, |bytes| read_rows(bytes, &mut add))
+}
+
+const MAX_SUBJECTS: usize = 300_000;
+
+fn read_source_page(bytes: &[u8], rows: &mut Observations) -> Option<()> {
+    // A valid source row is one flat object. Its field names, scope and ID
+    // cannot contain a literal '{'. Use this only as a capacity hint and
+    // ignore implausibly dense input. The parser still checks every row.
+    const MIN_ROW_BYTES: usize = br#"{"scope":"store","id":"1","stars":[0,0,0,0,0]}"#.len();
+    let max_rows = bytes.len() / MIN_ROW_BYTES;
+    if max_rows > rows.capacity() - rows.len() {
+        let count = bytes.iter().filter(|&&b| b == b'{').count();
+        if count <= MAX_SUBJECTS - rows.len() && count <= max_rows {
+            rows.reserve(count);
+        }
+    }
+    read_rows(bytes, |row| {
+        Some(
+            rows.len() < MAX_SUBJECTS
+                && rows
+                    .insert(row.key, Observation::source(row.stars?))
+                    .is_none(),
+        )
+    })
+}
+
+fn observe_candidate(rows: &mut Observations, key: Box<str>, counts: Stars) -> Option<()> {
     match rows.entry(key) {
         Entry::Vacant(entry) => {
             entry.insert(Observation::Candidate { expected: false });
@@ -174,7 +210,7 @@ fn check_inventory(
     let mut missing_from_both = Vec::new();
     read_parts(paths, digests, |row| {
         subjects += 1;
-        if subjects > 300_000 || row.stars.is_some() {
+        if subjects > MAX_SUBJECTS || row.stars.is_some() {
             return None;
         }
         if let Some(subject) = rows.get_mut(&row.key) {
@@ -272,17 +308,10 @@ fn run() -> Option<bool> {
         }
     }
     let mut rows = Observations::new();
-    read_parts(
+    read_files(
         &source,
         approval.as_ref().map(|r| r.source.as_slice()),
-        |row| {
-            Some(
-                rows.len() < 300_000
-                    && rows
-                        .insert(row.key, Observation::source(row.stars?))
-                        .is_none(),
-            )
-        },
+        |bytes| read_source_page(bytes, &mut rows),
     )?;
     let mut candidates = 0;
     read_parts(
@@ -291,7 +320,7 @@ fn run() -> Option<bool> {
         |row| {
             candidates += 1;
             Some(
-                candidates <= 300_000
+                candidates <= MAX_SUBJECTS
                     && observe_candidate(&mut rows, row.key, row.stars?).is_some(),
             )
         },

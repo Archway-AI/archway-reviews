@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 pub struct Row {
-    pub key: String,
+    pub key: Box<str>,
     pub stars: Option<Stars>,
 }
 
@@ -51,7 +51,10 @@ impl<'de> Visitor<'de> for Object {
         key.push_str(&scope);
         key.push('/');
         key.push_str(&id);
-        Ok(Row { key, stars })
+        Ok(Row {
+            key: key.into_boxed_str(),
+            stars,
+        })
     }
 }
 
@@ -110,7 +113,7 @@ mod tests {
         }
         let row = r#"{"scope":"group","id":"gid://example/1.x_-"}"#;
         assert_eq!(
-            serde_json::from_str::<Row>(row).unwrap().key,
+            serde_json::from_str::<Row>(row).unwrap().key.as_ref(),
             "group/gid://example/1.x_-"
         );
     }
