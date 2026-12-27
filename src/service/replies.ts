@@ -28,6 +28,7 @@ import {
   sendReplyEmail,
 } from "./mail-providers.ts";
 import { replyMailKeys } from "./reply-mail-key.ts";
+import { ReplyDispatchRemovedError } from "./sender-stores.ts";
 
 export interface ReplyRecord {
   readonly id: string;
@@ -50,6 +51,8 @@ export interface PostedReply extends ReplyRecord {
 
 const EMAIL_UNCONFIRMED =
   "We could not confirm the email. It may have arrived, so we will not send it again by ourselves.";
+const EMAIL_NOT_RECORDED =
+  "The email provider accepted the request but we could not confirm the saved status. Do not send it again. Check the latest review before taking further action.";
 // MCP callers read this too, and a failed commit can leave the reply either shown or not.
 const EMAILED_NOT_SHOWN =
   "The email service accepted the request, so do not send it again. The reply may not be on your site. Check it in Reviews: on a published review, Show on site puts it there without an email, unless the store has closed.";
@@ -299,6 +302,7 @@ async function assertRecipientMayBeEmailed(
 
 export function createReplyService(deps: ReplyServiceDeps): ReplyService {
   const { pool, clock, sender, keyring, senderHmacSecret } = deps;
+  const activeSends = new Map<string, Promise<SendEmailResult>>();
 
   return {
     async postReply(rawTenantId, reviewId, input, actor) {
@@ -489,34 +493,42 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
             () => cause,
           );
 
-      if (repeated && !inDoubt && !result)
-        return { ...reply, notice: EMAIL_UNCONFIRMED, emailUnconfirmed: true };
-
       try {
-        result ??= await sendReplyEmail(sender, {
-          idempotencyKey: mail.idempotencyKey,
-          workspaceId: tenantId,
-          tenantKey: tenantId,
-          stream: "support",
-          toEmail: input.recipientEmail,
-          fromName: "Store Support",
-          fromEmail: "support@reviews.archwayai.com",
-          subject: "A reply to your review",
-          html: `<p>${escapeReplyHtml(body)}</p>`,
-          text: body,
-          ...(deps.contextHeaders
-            ? {
-                headers: archwayContextHeaders("reply_posted", {
-                  review_id: reviewId,
-                  reply_id: reply.id,
-                  // Header values are one line; keep the words apart.
-                  reply_body: body.replace(/\s*\r?\n\s*/g, " "),
-                }),
-              }
-            : {}),
-          metadata: { sourceApp: "reviews" },
-        });
+        if (repeated) {
+          // Redaction can remove a dispatch between the lookup and the sender's own read.
+          // Observe a local send only. Another replica cannot authorize a new dispatch.
+          if (inDoubt && !result) result = await activeSends.get(mail.scopedKey);
+        } else {
+          const pending = sendReplyEmail(sender, {
+            idempotencyKey: mail.idempotencyKey,
+            workspaceId: tenantId,
+            tenantKey: tenantId,
+            stream: "support",
+            toEmail: input.recipientEmail,
+            fromName: "Store Support",
+            fromEmail: "support@reviews.archwayai.com",
+            subject: "A reply to your review",
+            html: `<p>${escapeReplyHtml(body)}</p>`,
+            text: body,
+            ...(deps.contextHeaders
+              ? {
+                  headers: archwayContextHeaders("reply_posted", {
+                    review_id: reviewId,
+                    reply_id: reply.id,
+                    // Header values are one line; keep the words apart.
+                    reply_body: body.replace(/\s*\r?\n\s*/g, " "),
+                  }),
+                }
+              : {}),
+            metadata: { sourceApp: "reviews" },
+          });
+          activeSends.set(mail.scopedKey, pending);
+          result = await pending;
+        }
       } catch (error) {
+        if (error instanceof ReplyDispatchRemovedError) {
+          return { ...reply, emailUnconfirmed: true, notice: EMAIL_NOT_RECORDED };
+        }
         if (error instanceof MailDeliveryError) {
           if (error.outcome === "refused" && !repeated) {
             const cause =
@@ -533,8 +545,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           // This says nothing about an email that an earlier call sent, so that reply stays.
           throw repeated ? error : await withdraw(error);
         }
+      } finally {
+        if (!repeated) activeSends.delete(mail.scopedKey);
       }
-      // A store that changed its mail service is turned away before its earlier email is looked up.
       if (!result || result.status === "unknown" || (repeated && !result.ok)) {
         return { ...reply, notice: EMAIL_UNCONFIRMED, emailUnconfirmed: true };
       }
@@ -544,12 +557,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
         throw failure;
       }
       if (!repeated && !(await recordOutcome(result.status === "queued" ? "queued" : "accepted"))) {
-        return {
-          ...reply,
-          emailUnconfirmed: true,
-          notice:
-            "The email provider accepted the request but we could not confirm the saved status. Do not send it again. Check the latest review before taking further action.",
-        };
+        return { ...reply, emailUnconfirmed: true, notice: EMAIL_NOT_RECORDED };
       }
       if (!input.shownOnSite || reply.shownOnSite) return reply;
       // Only a recorded acceptance can authorize site visibility. A racing caller

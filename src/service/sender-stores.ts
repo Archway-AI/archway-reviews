@@ -14,6 +14,8 @@ import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { lockTenantState } from "../store/tenants.ts";
 
+export class ReplyDispatchRemovedError extends Error {}
+
 function parseScopedWorkspaceId(scopedKey: string): string {
   const sep = scopedKey.indexOf(":");
   if (sep <= 0) throw new Error("Invalid send idempotency key");
@@ -210,6 +212,11 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
                 [tenantId, scopedKey],
               );
               const existing = rows[0]?.record;
+              // An accepted reply always had a dispatch. Customer redaction can
+              // remove it before erasing the review itself. Never recreate it.
+              if (!existing && result.ok && scopedKey.startsWith(`${tenantId}:reply:`)) {
+                throw new ReplyDispatchRemovedError();
+              }
               // An existing dispatch is locked through commit. Final erasure must
               // delete that row, so an import holding the review need not block
               // recording acceptance. Only a new row needs the parent lock.
@@ -312,7 +319,14 @@ export function keepAcceptedSends(inner: SendIdempotencyStore): {
               },
             });
           } catch (error) {
-            if (accepted && error instanceof Error) acceptedBefore.set(error, accepted);
+            // A deliberately removed receipt cannot authorize publication.
+            if (
+              accepted &&
+              error instanceof Error &&
+              !(error instanceof ReplyDispatchRemovedError)
+            ) {
+              acceptedBefore.set(error, accepted);
+            }
             throw error;
           }
         }),

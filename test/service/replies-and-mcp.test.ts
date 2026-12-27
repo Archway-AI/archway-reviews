@@ -4,8 +4,9 @@ import {
   type SendEmailResult,
 } from "@archwayai/sender-port";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
 import { emailHmac } from "../../src/domain/email.ts";
@@ -19,6 +20,10 @@ import { createReplyService, type ReplyService } from "../../src/service/replies
 import { createRequestService } from "../../src/service/requests.ts";
 import { escapeReplyHtml } from "../../src/service/replies.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
+import {
+  createPgSendIdempotencyStore,
+  keepAcceptedSends,
+} from "../../src/service/sender-stores.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
@@ -968,6 +973,134 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         }
       },
     );
+
+    it("observes the original local delivery without re-entering the sender", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("retry-observe.example.com");
+      const pool = await reviewsAppPool(w.pool, 1);
+      const input = { ...emailedReply("sam@example.com"), replyId: randomUUID() };
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      let repeat: ReturnType<ReplyService["postReply"]> | undefined;
+      const { sender } = createRequestService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+        transactionalMailProvider: {
+          provider: "capture",
+          async sendRaw() {
+            const read = once(pool, "release");
+            repeat = replies.postReply(tenantId, reviewId, input, moderator);
+            await read;
+            return { providerMessageId: "original" };
+          },
+        },
+      });
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret,
+        sender,
+      });
+      const calls = vi.spyOn(sender, "send");
+      try {
+        const first = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(await repeat).toEqual(first);
+        expect(first).not.toHaveProperty("emailUnconfirmed");
+        expect(calls).toHaveBeenCalledOnce();
+      } finally {
+        await pool.end();
+      }
+    });
+
+    it("never redispatches or restores a receipt removed after another replica read it", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("retry-redact.example.com");
+      const primary = await reviewsAppPool(w.pool);
+      const replica = await reviewsAppPool(w.pool, 1);
+      const settings = {
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        appBaseUrl: "https://reviews.example.com",
+      };
+      const input = {
+        ...emailedReply("sam@example.com"),
+        replyId: randomUUID(),
+        shownOnSite: true,
+      };
+      const captured = new CaptureMailProvider();
+      const retryRequests = createRequestService({
+        ...settings,
+        pool: replica,
+        mailProvider: captured,
+      });
+      const retrySend = vi.spyOn(retryRequests.sender, "send");
+      const retry = createReplyService({
+        ...settings,
+        pool: replica,
+        sender: retryRequests.sender,
+      });
+      let repeated: Awaited<ReturnType<ReplyService["postReply"]>> | undefined;
+      const sends = keepAcceptedSends(createPgSendIdempotencyStore(primary, w.clock));
+      const requests = createRequestService({
+        ...settings,
+        pool: primary,
+        idempotencyStore: sends.store,
+        transactionalMailProvider: {
+          provider: "capture",
+          async sendRaw() {
+            repeated = await retry.postReply(tenantId, reviewId, input, moderator);
+            return { providerMessageId: "original" };
+          },
+        },
+      });
+      // The legacy suppression and deletion commit before the sender tombstone is recorded.
+      const failure = new Error("synthetic interruption before the sender suppression");
+      const suppression = vi
+        .spyOn(requests.sender, "recordSuppression")
+        .mockRejectedValueOnce(failure);
+      replica.once("connect", (client) => {
+        const query = client.query.bind(client);
+        let first = true;
+        client.query = (async (sql: string, params?: unknown[]) => {
+          const result = await query(sql, params);
+          if (sql === "commit" && first) {
+            first = false;
+            await expect(
+              requests.handleCustomerRedact(tenantId, "cust-1", input.recipientEmail),
+            ).rejects.toBe(failure);
+          }
+          return result;
+        }) as typeof client.query;
+      });
+      try {
+        const replies = createReplyService({
+          ...settings,
+          pool: primary,
+          sender: { send: (req) => sends.send(() => requests.sender.send(req)) },
+        });
+        const original = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(suppression).toHaveBeenCalledOnce();
+        expect.soft(original).toMatchObject({ emailUnconfirmed: true, shownOnSite: false });
+        expect.soft(captured.sent).toHaveLength(0);
+        expect.soft(retrySend).not.toHaveBeenCalled();
+        expect.soft(repeated).toMatchObject({ emailUnconfirmed: true, shownOnSite: false });
+        expect((await w.core.listReviewReplies(tenantId, reviewId)).items).toMatchObject([
+          { id: input.replyId, shownOnSite: false, emailStatus: "unconfirmed" },
+        ]);
+        const ledger = await w.pool.query(
+          "select 1 from mail_send_idempotency where tenant_id=$1",
+          [tenantId],
+        );
+        expect(ledger.rows).toEqual([]);
+      } finally {
+        await replica.end();
+        await primary.end();
+      }
+    });
 
     for (const phase of ["before claim", "inside transport"] as const) {
       it(`keeps the sender ledger erased when removal completes ${phase}`, async () => {
