@@ -370,6 +370,11 @@ export async function decidedReviewPage(
       : count,
     filters.readsRevision ? pageParams : params,
   );
+  // The count and page share a snapshot. Avoid walking the skipped decisions
+  // for a deep unfiltered window the count already proves empty.
+  const total = counted[0]?.total ?? 0;
+  if (!filters.sql && filter.offset >= 1_000 && filter.offset >= total)
+    return { items: [], total, limit: filter.limit, offset: filter.offset };
   const ids = counted[0]?.ids;
   const selection = ids
     ? "unnest($2::uuid[]) page(id)"
@@ -416,7 +421,6 @@ export async function decidedReviewPage(
   // A repeatable-read page can be short if a chosen revision is missing.
   // Reject it before byte budgeting. Refilling from later IDs would duplicate
   // items when the caller advances its offset on the original result set.
-  const total = counted[0]?.total ?? 0;
   if (rows.length !== Math.max(0, Math.min(filter.limit, total - filter.offset))) {
     throw new Error("Decided review page does not match the selected window");
   }

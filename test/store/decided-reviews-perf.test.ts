@@ -226,6 +226,60 @@ function revisionVisits({ plan }: Explained): number {
     .reduce((sum, node) => sum + node["Actual Rows"] * node["Actual Loops"], 0);
 }
 
+it("stops after the exact count for empty unfiltered deep pages", async () => {
+  const w = await createWorld();
+  const app = await reviewsAppPool(w.pool, 1);
+  try {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    await seedDecidedReviews(w.pool, id, w.clock.now(), 1_200);
+    await seedDecidedReviews(w.pool, other.id, w.clock.now(), 20);
+    const all = await expectedPage(w.pool, id, { offset: 0, limit: 1_200 });
+    expect(all.total).toBe(1_020);
+    expect(all.items[999]!.submittedAt).toEqual(all.items[1_000]!.submittedAt);
+
+    await withRepeatableReadTenantTransaction(app, id, async (db) => {
+      const read = async (filter: DecidedReviewFilter, tenant = id) => {
+        let statements = 0;
+        const page = await decidedReviewPage(
+          {
+            query(sql: string, params?: unknown[]) {
+              statements++;
+              return db.query(sql, params);
+            },
+          } as Parameters<typeof decidedReviewPage>[0],
+          tenant,
+          filter,
+        );
+        return { page, statements };
+      };
+      const limit = 25;
+      for (const offset of [999, 1_000, all.total - 1, all.total, 10_000]) {
+        const { page, statements } = await read({ limit, offset });
+        expect(page).toEqual({
+          limit,
+          offset,
+          total: all.total,
+          items: all.items.slice(offset, offset + limit),
+        });
+        if (offset >= all.total) expect(statements).toBe(1);
+      }
+      const filtered = { limit, offset: 1_000, state: "published" } as const;
+      expect(await read(filtered)).toEqual({
+        page: await expectedPage(w.pool, id, filtered),
+        statements: 2,
+      });
+      expect(await read({ limit, offset: 1_000 }, other.id)).toEqual({
+        page: { limit, offset: 1_000, total: 0, items: [] },
+        statements: 1,
+      });
+    });
+  } finally {
+    await app.end();
+    await w.close();
+  }
+});
+
 describe(`decided review list over ${REVIEWS} reviews`, () => {
   let w: World;
   let tenantId: string;
