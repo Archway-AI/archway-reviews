@@ -1147,12 +1147,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           req.emailHmac !== null &&
           (order.emailHmac === req.emailHmac || order.retainedEmailHmacs.includes(req.emailHmac));
         if (state === "active" && nextStep && remStart.ok && orderStillMatchesRequest) {
-          const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
+          // The provider may have acknowledged after the merchant changed the
+          // sequence. Check the next step under the tenant lock before creating it.
+          const current = await readPolicy(db, tenantId);
+          if (!requestStepEnabled(current.config, nextStep)) return null;
+          const reminderAt = new Date(now.getTime() + current.config.reminderDelayDays * DAY_MS);
           const remRow = await insertRequestRow(db, {
             tenantId,
             orderId,
             lineItemIds: req.lineItemIds,
-            policyVersion: req.policyVersion,
+            policyVersion: current.version,
             step: nextStep,
             state: remStart.to,
             exitReason: null,

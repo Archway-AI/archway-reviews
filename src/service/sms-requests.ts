@@ -439,11 +439,13 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       const reminderAt = await ctx.step("finish", () =>
         withTenantTransaction(pool, tenantId, async (db) => {
           const active = (await lockTenantLifecycle(db, tenantId)) === "active";
-          const policy = await readPolicy(db, tenantId);
-          if (active && outcome.action === "sent" && step === "first" && policy.reminders >= 1) {
-            return new Date(
-              clock.now().getTime() + policy.reminderDelayDays * DAY_MS,
-            ).toISOString();
+          if (active && outcome.action === "sent" && step === "first") {
+            const policy = await readPolicy(db, tenantId);
+            if (requestStepEnabled(policy, "reminder") && resolveSmsSettings(policy.sms).enabled) {
+              return new Date(
+                clock.now().getTime() + policy.reminderDelayDays * DAY_MS,
+              ).toISOString();
+            }
           }
           await clearOrderPhone(db, tenantId, orderId);
           return null;
