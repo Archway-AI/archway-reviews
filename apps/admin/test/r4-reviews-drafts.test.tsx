@@ -207,6 +207,7 @@ describe("Checking AI replies against the buyer's review", () => {
       expectedSource: { revision: item.revisionN, decisionId: item.decision.id },
       shownOnSite: true,
       emailed: false,
+      replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.any(String),
     });
     expect(textareaByLabel(container, "Your reply").value).toBe("");
@@ -295,6 +296,7 @@ describe("Checking AI replies against the buyer's review", () => {
       click(send);
       await settle();
       expect(postReply).toHaveBeenLastCalledWith(item.id, {
+        replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
         commandId: expect.any(String),
         body: "Manual reply.",
         shownOnSite: true,
@@ -551,6 +553,7 @@ describe("Checking AI replies against the buyer's review", () => {
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
       body: "We sent a replacement.",
       expectedSource: { revision: item.revisionN, decisionId: item.decision.id },
+      replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.any(String),
       emailed: true,
       recipientEmail: "buyer@example.test",
@@ -760,6 +763,7 @@ describe("Team templates", () => {
     );
     click(button("Send reply"));
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
+      replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.any(String),
       body: draft.value,
       shownOnSite: false,

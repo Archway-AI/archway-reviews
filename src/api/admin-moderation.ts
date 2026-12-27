@@ -388,7 +388,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId= or ?batchId=
  *   GET  /v1/admin/products?search=&limit=
- *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId?, expectedSource? }
+ *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId?, replyId?, expectedSource? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *                                                                     or { shownOnSite: true }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
@@ -771,6 +771,10 @@ export function createAdminModerationHandler(
               ...(typeof body.leadOverride === "boolean"
                 ? { leadOverride: body.leadOverride }
                 : {}),
+              // The caller counts on it, so a bad one is refused instead of dropped.
+              ...(body.replyId === undefined
+                ? {}
+                : { replyId: typeof body.replyId === "string" ? body.replyId : "" }),
             },
             auth.actor,
           );

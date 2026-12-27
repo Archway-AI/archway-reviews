@@ -2292,11 +2292,17 @@ function requireReplySource(state: State, reviewId: string, expected?: ReplySour
   return review;
 }
 
+interface SampleReplyReceipt {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly recipient: string | null;
+}
+
 function postReply(
   ctx: Ctx,
   reviewId: string,
   input: Parameters<ReviewsAdminClient["postReply"]>[1],
-  replyCommands: Set<string>,
+  replyCommands: Map<string, SampleReplyReceipt>,
 ): ReplyResult {
   const review =
     input.expectedSource === undefined
@@ -2308,11 +2314,36 @@ function postReply(
   if (input.emailed && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(input.recipientEmail ?? "")) {
     fail(422, "invalid_content", { reason: "recipient_required" });
   }
-  const key = input.commandId?.toLowerCase();
-  if (key && replyCommands.has(key))
-    fail(409, "command_conflict", { reason: "reply_already_attempted" });
+  if (input.replyId !== undefined && (typeof input.replyId !== "string" || !isUuid(input.replyId)))
+    fail(400, "invalid_command", { field: "replyId" });
+  const replyId = input.replyId?.toLowerCase();
+  const key = input.commandId?.toLowerCase() ?? replyId;
+  const recipient = input.emailed ? input.recipientEmail!.trim().toLowerCase() : null;
+  const receipt = key ? replyCommands.get(key) : undefined;
+  if (receipt) {
+    if (!replyId || receipt.id !== replyId)
+      fail(409, "command_conflict", { reason: "reply_already_attempted" });
+    const prior = review.replies.find((reply) => reply.id === replyId);
+    if (
+      !prior ||
+      receipt.reviewId !== reviewId ||
+      prior.body !== body ||
+      receipt.recipient !== recipient ||
+      (!prior.emailed && prior.shownOnSite !== input.shownOnSite)
+    )
+      fail(409, "command_conflict", { reason: "reply_id_taken" });
+    if (input.shownOnSite && !prior.shownOnSite) showReply(ctx, reviewId, replyId);
+    return {
+      id: replyId,
+      reviewId,
+      shownOnSite: prior.shownOnSite || input.shownOnSite,
+      emailed: prior.emailed,
+    };
+  }
+  if (replyId && Array.from(replyCommands.values()).some((saved) => saved.id === replyId))
+    fail(409, "command_conflict", { reason: "reply_id_taken" });
   const reply: StoredReply = {
-    id: nextId(ctx.state, "reply"),
+    id: replyId ?? nextId(ctx.state, "reply"),
     body,
     shownOnSite: input.shownOnSite,
     emailed: input.emailed,
@@ -2320,7 +2351,7 @@ function postReply(
     createdAt: ctx.now(),
   };
   review.replies.push(reply);
-  if (key) replyCommands.add(key);
+  if (key) replyCommands.set(key, { id: reply.id, reviewId, recipient });
   return {
     id: reply.id,
     reviewId,
@@ -6807,7 +6838,7 @@ import {
 } from "../../../../src/domain/csv-vendors.ts";
 import { planChanges } from "../../../../src/domain/bulk-follow-up.ts";
 function buildClient(ctx: Ctx): ReviewsAdminClient {
-  const replyCommands = new Set<string>();
+  const replyCommands = new Map<string, SampleReplyReceipt>();
   let replySet: ReplyTemplates = { version: 0, templates: [], canManage: true };
   let previewKey = "",
     previewId = 0;

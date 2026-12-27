@@ -38,6 +38,8 @@ export interface DecidedReviewReply {
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
   readonly emailStatus?: "unconfirmed" | "queued" | "accepted";
+  /** The mail service may or may not have the email. */
+  readonly emailUnconfirmed?: true;
   readonly createdAt: Date;
 }
 
@@ -501,7 +503,11 @@ export async function decidedReviewReplyPage(
     [tenantId, reviewId, page.limit, page.offset],
   );
   const items = takeWithinByteBudget(
-    rows.map(({ emailStatus, ...reply }) => (emailStatus ? { ...reply, emailStatus } : reply)),
+    rows.map(({ emailStatus, ...reply }) => ({
+      ...reply,
+      ...(emailStatus ? { emailStatus } : {}),
+      ...(emailStatus === "unconfirmed" ? { emailUnconfirmed: true as const } : {}),
+    })),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
     page.limit,
   );

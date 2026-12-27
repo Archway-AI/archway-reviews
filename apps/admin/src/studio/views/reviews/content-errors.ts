@@ -14,6 +14,8 @@ const REASON_COPY: Readonly<Record<string, string>> = {
   reply_emailed_immutable: "Email replies can't be edited. Check delivery in reply history.",
   reply_email_unconfirmed:
     "Email status is unconfirmed. Refresh reply history before showing this reply.",
+  reply_not_delivered:
+    "The email failed, so nothing was sent and the reply was not saved. The address may be wrong, the buyer may have unsubscribed, or the mail service may be busy or down.",
   answer_body_not_editable:
     "Only store answers can be edited. You can still hide or publish this one.",
 };

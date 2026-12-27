@@ -7,7 +7,6 @@ import {
   type SendIdempotencyRecord,
   type SendIdempotencyStore,
 } from "@archwayai/sender-port";
-import { AsyncLocalStorage } from "node:async_hooks";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError, tenantInactiveError } from "../domain/errors.ts";
@@ -285,36 +284,44 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
 /**
  * The shared sender also throws when our own record of an accepted email fails to save, and a
  * caller would then send that email again. It gives `recordResult` the accepted result before
- * anything can fail, so `send` keeps it and answers with it.
+ * anything can fail, so `send` answers with it. The result is kept by the error, because calls that
+ * wait for the same send all get that error.
  */
 export function keepAcceptedSends(inner: SendIdempotencyStore): {
   readonly store: SendIdempotencyStore;
   send(dispatch: () => Promise<SendEmailResult>): Promise<SendEmailResult>;
 } {
-  const current = new AsyncLocalStorage<{ accepted?: SendEmailResult }>();
+  const acceptedBefore = new WeakMap<object, SendEmailResult>();
   return {
     store: {
       runOnce: (scopedKey, run) =>
-        inner.runOnce(scopedKey, (ctx) =>
-          run({
-            ...ctx,
-            recordResult(result, options) {
-              const call = current.getStore();
-              if (call && result.ok) call.accepted = result;
-              return ctx.recordResult(result, options);
-            },
-          }),
-        ),
+        inner.runOnce(scopedKey, async (ctx) => {
+          let accepted = ctx.existing?.result.ok ? ctx.existing.result : undefined;
+          try {
+            return await run({
+              ...ctx,
+              recordResult(result, options) {
+                if (result.ok) accepted = result;
+                return ctx.recordResult(result, options);
+              },
+            });
+          } catch (error) {
+            if (accepted && error instanceof Error) acceptedBefore.set(error, accepted);
+            throw error;
+          }
+        }),
     },
     async send(dispatch) {
-      const call: { accepted?: SendEmailResult } = {};
       try {
-        return await current.run(call, dispatch);
+        return await dispatch();
       } catch (error) {
-        if (!call.accepted) throw error;
-        const code = (error as { code?: unknown } | null)?.code;
-        console.error("An accepted email could not be recorded", code);
-        return call.accepted;
+        const accepted = error instanceof Error ? acceptedBefore.get(error) : undefined;
+        if (!accepted) throw error;
+        console.error(
+          "An accepted email could not be recorded",
+          (error as { code?: unknown }).code,
+        );
+        return accepted;
       }
     },
   };

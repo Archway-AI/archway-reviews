@@ -228,13 +228,16 @@ export function ReplyHistory(props: {
                               ? " · Email requested"
                               : reply.emailStatus
                                 ? ` · ${emailCaption[reply.emailStatus]}`
-                                : " · Email status unavailable"
+                                : reply.emailUnconfirmed
+                                  ? " · Email not confirmed"
+                                  : " · Email status unavailable"
                             : ""}
                         </p>
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <p className="text-xs text-ds-muted">Email replies can't be edited</p>
                             {checkingDelivery ||
+                            reply.emailUnconfirmed ||
                             reply.emailStatus === "unconfirmed" ||
                             reply.shownOnSite ||
                             !props.reviewPublished ? null : (
@@ -437,6 +440,15 @@ function ReplyEditor(props: {
   );
 }
 
+/** A reply whose sending ended without an answer. The server may have stored and emailed it. */
+interface OpenReply {
+  readonly id: string;
+  readonly commandId: string;
+  readonly reviewId: string;
+  readonly text: string;
+  readonly to: string | null;
+}
+
 type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
 
 function refusedReplySource(error: unknown): boolean {
@@ -483,11 +495,12 @@ export function ReplyComposer(props: {
       return next;
     });
   }, []);
+  const [openReplies, setOpenReplies] = useState<readonly OpenReply[]>([]);
 
   const bodyRef = useRef(body);
   bodyRef.current = body;
   const submittedRef = useRef("");
-  const commandId = useRef<string | null>(null);
+  const commandId = useRef<{ reviewId: string; id: string } | null>(null);
   const draftSeqRef = useRef(0);
   const sourceUnavailable = props.sourceUnavailable === true;
 
@@ -554,6 +567,8 @@ export function ReplyComposer(props: {
       if (attempt === "first") finishCommand();
       setAiReview((current) => (current === "manual" ? current : "stale"));
       invalidate();
+    } else if (attempt && isAnswerAboutReply(error)) {
+      finishCommand();
     } else if (attempt) {
       if (
         attempt === "first" &&
@@ -571,33 +586,69 @@ export function ReplyComposer(props: {
     throw error;
   }
 
+  const reviewId = props.item.id;
+  const text = body.trim();
+  const to = emailed ? recipientEmail.trim() : null;
+  const openHere = openReplies.filter((open) => open.reviewId === reviewId);
+  // Sent again unchanged, it is the same reply to the server, which emails it once.
+  const same = openHere.find((open) => open.text === text && open.to === to);
+  const mayEmailTwice =
+    emailed && text !== "" && !same && openHere.some((open) => open.to !== null);
+
   const send = useAction(
-    () => {
+    async () => {
       if (!canSend) throw new Error("The reply is not ready to send.");
       submittedRef.current = body;
       // Pin the chosen destination across a retry, even if history refreshes mid-request.
       setShownOnSite(shownOnSite);
       // An email-only attempt stays private even when its response is lost.
       if (emailed && !shownOnSite) setPrivateDraft(true);
-      const firstSend = commandId.current === null;
-      commandId.current ??= crypto.randomUUID();
-      const result = client.postReply(props.item.id, {
-        commandId: commandId.current,
-        ...(typeof aiReview === "object" ? { expectedSource: aiReview.source } : {}),
-        body: body.trim(),
-        shownOnSite,
-        emailed,
-        ...(emailed ? { recipientEmail: recipientEmail.trim() } : {}),
-        ...(override && !lint.clean ? { leadOverride: true } : {}),
-      });
-      return result.catch((error) => handleReplyError(error, firstSend ? "first" : "retry"));
+      const current = commandId.current?.reviewId === reviewId ? commandId.current.id : undefined;
+      const firstSend = !same && !current;
+      const id = same?.id ?? crypto.randomUUID();
+      const command = same?.commandId ?? current ?? crypto.randomUUID();
+      commandId.current = { reviewId, id: command };
+      const others = openReplies.filter((open) => open.id !== id);
+      const attempt = { id, reviewId, text, to, commandId: command };
+      try {
+        const reply = await client.postReply(reviewId, {
+          replyId: id,
+          commandId: command,
+          ...(typeof aiReview === "object" ? { expectedSource: aiReview.source } : {}),
+          body: text,
+          shownOnSite,
+          emailed,
+          ...(to === null ? {} : { recipientEmail: to }),
+          ...(override && !lint.clean ? { leadOverride: true } : {}),
+        });
+        const emailSure = to !== null && !reply.emailUnconfirmed;
+        setOpenReplies([
+          ...others.filter((open) => open.reviewId !== reviewId || !emailSure),
+          ...(reply.emailUnconfirmed ? [attempt] : []),
+        ]);
+        return reply;
+      } catch (error) {
+        const closed = same ? isAnswerAboutReply(error) : isDefiniteWriteRejection(error);
+        setOpenReplies(closed ? others : [...others, attempt]);
+        return handleReplyError(error, firstSend ? "first" : "retry");
+      }
     },
     {
-      success: (reply) => (reply.notice ? "Check the reply and email status." : "Reply saved"),
+      success: (reply) =>
+        reply.emailUnconfirmed
+          ? "Reply saved. We could not confirm the email."
+          : reply.notice
+            ? "Check the reply and email status."
+            : "Reply saved",
       onSuccess: (reply) => {
         setHasPosted(true);
         const message = reply.notice;
         if (message) setNotices((current) => new Map(current).set(reply.id, message));
+        else clearNotice(reply.id);
+        if (reply.emailUnconfirmed) {
+          setHistoryCheck((previous) => previous + 1);
+          return;
+        }
         if (bodyRef.current === submittedRef.current) clearDraft();
         else finishCommand();
       },
@@ -846,6 +897,18 @@ export function ReplyComposer(props: {
             ? "Private email to the buyer only"
             : "Choose where to send this reply"}
       </p>
+      {contentErrorCopy(send.error)?.map((line) => (
+        <p key={line} role="alert" className="text-sm text-ds-danger">
+          {line}
+        </p>
+      ))}
+      {mayEmailTwice && !send.pending ? (
+        <p role="alert" className="text-sm text-ds-warning">
+          We do not know if your last email reached the buyer, and you changed the reply since. The
+          buyer may get two emails if you send this one.
+        </p>
+      ) : null}
+
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
@@ -1004,6 +1067,13 @@ export type MetadataHold = "refreshing" | "unavailable";
 export interface MetadataFetchGen {
   readonly current: () => number;
   readonly settled: number;
+}
+
+/** Any other refusal of a repeat, such as an expired sign-in, leaves the first try in doubt. */
+function isAnswerAboutReply(error: unknown): boolean {
+  if (!(error instanceof ReviewsAdminApiError)) return false;
+  const reason = (error.detail as { readonly reason?: unknown } | null)?.reason;
+  return reason === "reply_not_delivered" || reason === "reply_id_taken";
 }
 
 function isDefiniteWriteRejection(error: unknown): boolean {

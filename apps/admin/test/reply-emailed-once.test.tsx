@@ -219,6 +219,7 @@ describe("an emailed reply that is not on the site", () => {
       shownOnSite: true,
       emailed: true,
       recipientEmail: "sam@example.com",
+      replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     expect(row("mail").querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);

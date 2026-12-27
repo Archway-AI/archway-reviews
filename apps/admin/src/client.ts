@@ -249,8 +249,10 @@ export interface ReplyResult {
   readonly reviewId?: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
-  /** Set when the email went out and the reply may not be on the site. */
+  /** Set when the email or the place on the site is in doubt. */
   readonly notice?: string;
+  /** The mail service may or may not have the email. */
+  readonly emailUnconfirmed?: true;
 }
 
 export interface UpsertProductGroupInput extends ProductGroupInput {
@@ -948,6 +950,8 @@ export interface ReviewsAdminClient {
     input: {
       readonly commandId?: string;
       readonly expectedSource?: ReplySource;
+      /** A UUID. The same reply sent again under the same id is stored and emailed once. */
+      readonly replyId?: string;
       readonly body: string;
       readonly shownOnSite: boolean;
       readonly emailed: boolean;
@@ -1453,6 +1457,7 @@ const isReviewReply = shape<AdminReviewReplyPage["items"][number]>({
   shownOnSite: isBoolean,
   emailed: isBoolean,
   emailStatus: optional(oneOf("accepted", "queued", "unconfirmed")),
+  emailUnconfirmed: optional(isBoolean),
   createdAt: isDate,
 });
 const isTimeline = shape<AdminReviewTimeline>({
@@ -1526,6 +1531,7 @@ const isReply = shape<ReplyResult>({
   shownOnSite: isBoolean,
   emailed: isBoolean,
   notice: optional(isString),
+  emailUnconfirmed: optional(isBoolean),
 });
 const isEditedReply = shape<AdminReply>({
   id: isId,
