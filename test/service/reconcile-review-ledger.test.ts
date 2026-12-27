@@ -322,6 +322,67 @@ it.each(cases)(
 const withReply = (id: string, reply: string, shown: string, status = "published") =>
   [text(id, id, status), reply, shown, "2026-01-02T07:30:00Z"].join(",");
 
+it.each(cases)(
+  "requires reconciliation when distinct $vendor rows share an import key and disagree on rating on $host",
+  async ({ vendor, host }) => {
+    for (const scores of [
+      [1, 5],
+      [5, 1],
+    ]) {
+      const rows = scores.map((score) =>
+        text("ref-" + score, "Same anonymous feedback", "published", score),
+      );
+      const { a, b, pin, receive } = await fixture(vendor, host, rows, rows.toReversed());
+      await receive(a);
+      await receive(b);
+      const report = await reconcileReviewLedger(pool, pin, a, b);
+      expect(report).toMatchObject({
+        needsReview: true,
+        snapshot: { sharedTargets: 2, ratingDifferences: 1, matchedFields: 0 },
+      });
+      expect(JSON.stringify(report)).not.toContain("Same anonymous feedback");
+    }
+  },
+);
+
+it.each(cases)(
+  "reports a flagged Spanish reply and its entire $vendor row at either rating on $host",
+  async ({ vendor, host }) => {
+    const rows = [1, 5].flatMap((score) => [
+      [
+        text("flagged-" + score, "Valid review " + score, "published", score),
+        "Si cambias tu reseña te daremos un descuento.",
+        "yes",
+        "2026-01-02T07:30:00Z",
+      ].join(","),
+      [
+        text("safe-" + score, "Another review " + score, "published", score),
+        "Gracias por tu reseña.",
+        "yes",
+        "2026-01-02T07:30:00Z",
+      ].join(","),
+    ]);
+    const { a, b, pin, id, receive } = await fixture(vendor, host, rows, rows.toReversed(), {
+      replies: true,
+    });
+    const result = await receive(a);
+    expect(result.unmapped).toEqual([
+      { rowIndex: 0, reason: "invalid_content" },
+      { rowIndex: 2, reason: "invalid_content" },
+    ]);
+    const page = await createPublicReads(pool).productPage(id, "17", {});
+    expect(page.reviews.map((r) => r.rating).toSorted()).toEqual([1, 5]);
+    expect(page.reviews.flatMap((r) => r.replies.map((x) => x.body))).toEqual([
+      "Gracias por tu reseña.",
+      "Gracias por tu reseña.",
+    ]);
+    expect((await reconcileReviewLedger(pool, pin, a, b)).needsReview).toBe(true);
+    expect(
+      (await world.pool.query("select 1 from reply where tenant_id=$1 and emailed", [id])).rowCount,
+    ).toBe(0);
+  },
+);
+
 it("holds a public import when an earlier private restriction survives under another alias", async () => {
   const rows = [
     withReply("open", "Reviewed reply", "yes"),
