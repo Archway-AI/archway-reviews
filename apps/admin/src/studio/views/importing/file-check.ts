@@ -1,4 +1,5 @@
 import {
+  explicitStoreReview,
   hasImportDisclosure,
   normalizeJudgemeRecord,
   normalizeOkendoRecord,
@@ -134,16 +135,7 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
       ids.add(row.sourceId);
     }
     if (row.submittedAt.getTime() <= 0) mark("date");
-    if (
-      row.subjectKind === "store" &&
-      !(
-        (source === "okendo" && record.handle?.toLowerCase() === "site_review") ||
-        (source === "yotpo" &&
-          (record.product_id?.toLowerCase() === "yotpo_site_reviews" ||
-            /^site[ _]review$/i.test(record.review_type ?? "")))
-      )
-    )
-      mark("store");
+    if (row.subjectKind === "store" && !explicitStoreReview(row.source, record)) mark("store");
     result[row.subjectKind]++;
     result[row.sourceStatus === "published" ? "published" : "held"]++;
     if (row.sourceStatus === "published") {

@@ -63,6 +63,18 @@ Preview A consumed about ten CPU seconds in twelve elapsed seconds. Import A use
 | Delivery and partner channels | Demonstrate retries, correction, withdrawal and disconnect at actual destinations. Confirm plan and regional restrictions with each reference account.                                                                                                |
 | Engine                        | Benchmark realistic mixed workloads, validate answer quality and model cost, then verify outcomes with holdouts.                                                                                                                                      |
 
+## Confirm store review markers
+
+Keep the original export intact. In a migration copy, check the source fields before asking Studio to match reviews. These are supported input conventions, with [fixtures](../test/service/vendor-store-markers.test.ts) for both hosts. Obtain actual exports from each merchant before relying on them.
+
+| Source   | Explicit store marker                                                                                                                     |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Yotpo    | `product_id=yotpo_site_reviews` or `review_type=site_review`                                                                              |
+| Okendo   | `handle=site_review`                                                                                                                      |
+| Judge.me | Archway annotation `review_type=store_review` on a reviewed copy. The same header is accepted in the [Spanish template](csv-headings.md). |
+
+Leave product and variant keys empty on these rows apart from the marker itself. When the marker conflicts with a catalog reference, reconcile the rejected row against the original export. Keep publication, notifications and downstream writers paused. Resolve any permission changes on the rejected row separately, including [email-only restrictions](yotpo-overlap.md#separate-email-only-responses). Compare both store and product totals, including rating-only submissions. A missing key can still classify a text review as a store review. Studio flags those implicit classifications for inspection. The marker grants no publication or purchase verification.
+
 ## Rehearse a switch
 
 1. Collect independent product, store and group totals, source visibility, disclosure and reply flags. Keep customer files out of Git. For new Yotpo, Judge.me and Okendo CSV reviews, absent or unknown visibility and recognized positive disclosure fields trigger a hold without a publication timer. Explicit pending status can still carry a deadline. Resolve changed visibility on already published reviews in remoderation before cutover. Missing or conflicting reply permission keeps that response private.

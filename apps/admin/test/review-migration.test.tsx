@@ -569,3 +569,34 @@ it("honors the Archway marker in translated migration copies", async () => {
     });
   }
 });
+
+it.each([
+  ["yotpo", "Review ID,Product ID,Review Type,Review Score,Review Content", "site_review"],
+  ["okendo", "ReviewId,ProductId,Handle,Rating,Body", "site_review"],
+  ["judgeme", "id,product_id,review_type,rating,body", "store_review"],
+  [
+    "judgeme",
+    "ID de la reseña,ID del producto,review_type,Puntuación de la reseña,Contenido de la reseña",
+    "store_review",
+  ],
+] as const)(
+  "distinguishes store review markers from implicit fallback for %s",
+  async (vendor, header, marker) => {
+    const result = await checkFile(
+      vendor,
+      [header, `s,,${marker},5,Delivery`, `c,42,${marker},5,Ambiguous`, "f,,,2,Fallback"].join(
+        "\n",
+      ),
+      signal,
+    );
+    expect(result).toMatchObject({
+      total: 3,
+      store: 2,
+      product: 0,
+      issues: {
+        store: { count: 1, examples: [3] },
+        mapping: { count: 1, examples: [2] },
+      },
+    });
+  },
+);
