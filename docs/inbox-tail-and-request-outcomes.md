@@ -64,6 +64,22 @@ At 20/s all requests completed. All six p99 observations and maxima came from th
 
 The 24 blocks used 2.63 seconds of Node CPU and peaked at 202,576 KiB process RSS. None of 1,588 activity samples saw a lock wait. The reported temporary-byte delta was zero. Brief waits and delayed database statistics can escape these checks. An independent calculation reproduced the 18 summaries from 2,160 scheduled slots. Keep the statement reduction and the existing pool limits. These measurements leave production tail latency and fairness under unequal demand open.
 
+### Check repeated scheduled runs
+
+Save the complete standard output of each successful mode 1 run in a separate private file. Include `--no-color` in the Vitest command. Check the exit status and signed revisions separately. The [arrival report](../scripts/inbox-arrivals.ts) validates the recorded measurements. It cannot attest the process that produced a log.
+
+```sh
+node scripts/inbox-arrivals.ts run-1.log run-2.log run-3.log
+```
+
+Each file must contain one configuration, all 24 alternating blocks and all 18 task summaries. Use one to eight files of at most 8 MiB each for the same baseline, candidate and Node version. The report verifies task rotation, the six and three statement counts, time budgets, offer slots, queue limits and the original task summaries. It checks admitted intervals against the recorded peak and requires four earlier admissions for that store before a refusal. Refusals lack timestamps, so the full admission history cannot be reconstructed. It rejects repeated observations even when resource metadata differs and never prints the raw observations.
+
+Compare each member of `runs` with `combined`. The combined percentiles rank individual observations. `completedMs` includes admitted requests only, measured from scheduled arrival. `offeredP99Ms` treats each refusal as missing every deadline. A null value means the rank was unreachable or there were fewer than 100 offers. Read the refusal and deadline counts beside it. `small` combines first and deep reads for the 10,000-review store. `large` covers the 40,000-review store. Their offer counts differ. Compare fractions and time distributions before judging fairness.
+
+Throughput divides completions by summed block time. Peak RSS covers the Node process. CPU, pool waits, observed lock samples, temporary bytes and block-end load help distinguish changes in the query from pressure on the shared machine. Polling can miss transient waits. Statement times include any injected delay. The admission caps belong to the benchmark harness.
+
+On December 27 the Mini ran `e16c408f` against `402ddd3b`. At 80 arrivals per second, the three-statement candidate refused 47, one and zero offers out of 360 across three runs. The first run shared a two-worker suite. The other two ran with one worker. Pooled completed p50, p95 and p99 were 35.38, 103.87 and 250.21 ms. The smaller store saw 39 refusals among 720 offers and missed 64 deadlines at 100 ms, including refusals. The larger store saw nine refusals and 42 missed deadlines among 360 offers. The candidate completed 974 of 1,080 within 100 ms versus 185 for the baseline. Neither reached the pooled offered p99. The results do not establish sustained production throughput.
+
 ### Recheck the six-to-three statement change
 
 The separate [first-page test](../test/store/inbox-benchmark.test.ts) compared the original integration revision `402ddd3` to `e704f0e` during the combined PostgreSQL run. Each case has 125 paired observations. Run the analyzer against the unabridged Vitest log. It checks contiguous pair numbers and statement counts, then attributes the actual nearest-rank p99 request. It does not add independently sorted percentiles.
