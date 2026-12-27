@@ -375,7 +375,7 @@ it.each([
     );
     expect(held.rowCount).toBe(1);
     const replies = await world.pool.query("select emailed from reply where tenant_id=$1", [id]);
-    expect(replies.rows).toEqual(Array(3).fill({ emailed: false }));
+    expect(replies.rows).toEqual(Array.from({ length: 3 }, () => ({ emailed: false })));
   },
 );
 
@@ -437,6 +437,51 @@ it.each(cases)(
     expect(
       (await world.pool.query("select 1 from reply where tenant_id=$1 and emailed", [id])).rowCount,
     ).toBe(0);
+  },
+);
+
+it.each(["shopify", "commerce"] as const)(
+  "checks legacy product spellings only for the Okendo alias of a stored %s reply",
+  async (host) => {
+    const rows = [
+      withReply("open", "Reviewed reply", "yes"),
+      withReply("two", "Different reply", "yes"),
+    ].map((r) => r.replace(",17,", ",shopify-17,"));
+    const { a, b, pin, id, receive } = await fixture("judgeme", host, rows, rows.toReversed(), {
+      replies: true,
+    });
+    await receive(a);
+    await receive(b);
+    const read = () => reconcileReviewLedger(pool, pin, a, b);
+    const restrict = (
+      source: string,
+      sourceId: string,
+      productId: string,
+      variantId: string | null,
+    ) =>
+      withTenantTransaction(pool, id, (db) =>
+        saveReplyRestrictions(db, id, [
+          { source, sourceId, productId, variantId, digest: sha("Reviewed reply") },
+        ]),
+      );
+    await restrict("import_judgeme", "open", "17", null);
+    await restrict("import_okendo", "later", "18", null);
+    await restrict("import_okendo", "later", "17", "different");
+    await world.pool.query(
+      `insert into review_external_ref(tenant_id,review_id,source,source_id)
+       select tenant_id,review_id,'import_okendo','later' from review_external_ref
+       where tenant_id=$1 and source='import_judgeme' and source_id='open'`,
+      [id],
+    );
+    expect((await read()).needsReview).toBe(false);
+    await restrict("import_okendo", "later", "17", null);
+    const report = await read();
+    expect(report).toMatchObject({
+      needsReview: true,
+      snapshot: { linked: 2, matchedFields: 1, restrictedPublicReplies: 1 },
+    });
+    expect(JSON.stringify(report)).not.toContain("Reviewed reply");
+    expect(await read()).toEqual(report);
   },
 );
 

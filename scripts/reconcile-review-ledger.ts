@@ -1,5 +1,6 @@
 /** Caller supplies a private offline snapshot. No connection or writes on module load. */
 import type pg from "pg";
+import { permissionProducts } from "../src/store/import-reply-restrictions.ts";
 import { withRepeatableReadTenantTransaction, type Db } from "../src/store/db.ts";
 import {
   check,
@@ -131,21 +132,26 @@ type Observation = {
 // an unrestricted join can rescan every tenant revision once per reference.
 // Collect aliases before narrowing to the vendor. Shared targets already fail
 // reconciliation. Do not repeat their entire alias set for every source ID.
+// Keep the vendor flag aligned with the alias from the same window. The
+// review's original vendor may differ from the one that denied permission.
 async function* observations(db: Db, tenant: string, source: string) {
   await db.query(
     `declare ledger_refs no scroll cursor for
     with refs as materialized (
-      select source_id,review_id,false as tombstone,aliases
+      select source_id,review_id,false as tombstone,aliases,okendo
       from (
         select source_id,source,review_id,
                case when count(*) filter(where source=$2) over links=1
                     then array_agg(import_reply_reference(tenant_id,source,source_id)) over links
-               end as aliases
+               end as aliases,
+               case when count(*) filter(where source=$2) over links=1
+                    then array_agg(source='import_okendo') over links
+               end as okendo
         from review_external_ref where tenant_id=$1
         window links as (partition by review_id)
       ) linked where source=$2
       union all
-      select source_id,review_id,true,null from erasure_tombstone
+      select source_id,review_id,true,null,null from erasure_tombstone
         where tenant_id=$1 and source=$2
       limit ${maxReferences + 1}
     )
@@ -157,13 +163,14 @@ async function* observations(db: Db, tenant: string, source: string) {
            p.copies,p.reply,p.shown,p.emailed,p.posted,
            case when p.shown and p.copies=1 then exists (
              select 1
-             from unnest(f.aliases) alias_key(ref)
+             from unnest(f.aliases,f.okendo) alias_key(ref,okendo)
+             ${permissionProducts("r.product_id", "alias_key.okendo")}
              join lateral (
                select 1 from import_reply_restriction h
                where h.tenant_id=$1 and h.reference_digest=alias_key.ref
-                 and h.product_digest=import_reply_permission(alias_key.ref,r.product_id,null,decode(p.reply,'hex'))
+                 and h.product_digest=import_reply_permission(alias_key.ref,scope.product,null,decode(p.reply,'hex'))
                  and (h.permission_digest=h.product_digest
-                      or h.permission_digest=import_reply_permission(alias_key.ref,r.product_id,r.variant_id,decode(p.reply,'hex')))
+                      or h.permission_digest=import_reply_permission(alias_key.ref,scope.product,r.variant_id,decode(p.reply,'hex')))
                limit 1
              ) veto on true
            ) else false end as restricted,
