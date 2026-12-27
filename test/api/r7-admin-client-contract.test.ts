@@ -386,6 +386,46 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     });
   });
 
+  it("preserves a pending email on the list and detail, then shows an accepted queue receipt", async () => {
+    const reviewId = await submit("cup", "Delivery arrived.");
+    await client.bulkDecide({
+      action: "publish",
+      commandId: randomUUID(),
+      items: [{ reviewId, expectedRevision: 1 }],
+    });
+    const replyId = randomUUID();
+    await withTenantTransaction(w.pool, tenantId, async (db) => {
+      await db.query(
+        `insert into reply (id,tenant_id,review_id,shown_on_site,emailed,body,author_id,posted_at)
+        values ($1,$2,$3,false,true,'Thank you.',$4,$5)`,
+        [replyId, tenantId, reviewId, lead.id, w.clock.now()],
+      );
+      await db.query(
+        `insert into reply_command(tenant_id,review_id,command_id,reply_id,email_status) values($1,$2,$3,$4,'unconfirmed')`,
+        [tenantId, reviewId, randomUUID(), replyId],
+      );
+    });
+    const list = await same(client.listDecidedReviews({ limit: 100 }));
+    expect(list.items.find((item) => item.id === reviewId)?.unconfirmedEmail).toBe(true);
+    expect(await same(client.getDecidedReview(reviewId))).toMatchObject({ unconfirmedEmail: true });
+    const history = () => same(client.listReviewReplies(reviewId, { limit: 20 }));
+    expect((await history()).items).toMatchObject([{ id: replyId, emailStatus: "unconfirmed" }]);
+    await expect(client.showReply(reviewId, replyId)).rejects.toMatchObject({
+      status: 409,
+      code: "command_conflict",
+      detail: { reason: "reply_email_unconfirmed" },
+    });
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        "update reply_command set email_status='queued' where tenant_id=$1 and reply_id=$2",
+        [tenantId, replyId],
+      ),
+    );
+    expect((await history()).items).toMatchObject([{ id: replyId, emailStatus: "queued" }]);
+    expect(await same(client.getDecidedReview(reviewId))).not.toHaveProperty("unconfirmedEmail");
+    expect(await same(client.showReply(reviewId, replyId))).toMatchObject({ shownOnSite: true });
+  });
+
   it("W0d decodes bulk decide, reply edits and Q&A answer updates", async () => {
     const reviewId = await submit("cup", "Solid cup for a fair price.");
     const bulk = await same(

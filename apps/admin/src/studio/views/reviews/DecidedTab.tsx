@@ -347,6 +347,7 @@ const fromReview = (item: DecidedItem, review: StillDecided): DecidedItem => ({
   },
   flags: review.flags,
   replyCount: review.replyCount,
+  unconfirmedEmail: review.unconfirmedEmail,
 });
 
 /** Store-wide numbers above the feed. Each shows "-" until its source loads. */

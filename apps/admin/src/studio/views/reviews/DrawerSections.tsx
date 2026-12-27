@@ -113,6 +113,12 @@ export function AuditTimeline(props: { readonly reviewId: string }) {
   );
 }
 
+const emailCaption = {
+  unconfirmed: "Email status unconfirmed",
+  queued: "Queued for email",
+  accepted: "Accepted by email service",
+} as const;
+
 export function ReplyHistory(props: {
   readonly reviewId: string;
   readonly deliveryCheck?: number | undefined;
@@ -121,7 +127,7 @@ export function ReplyHistory(props: {
   readonly notices: ReadonlyMap<string, string>;
   readonly onShown: (replyId: string) => void;
 }) {
-  const { client } = useStudio();
+  const { client, revision } = useStudio();
   const formatTime = useStoreTime();
   const [paging, setPaging] = useState<{
     readonly offset: number;
@@ -132,12 +138,18 @@ export function ReplyHistory(props: {
     client.listReviewReplies(props.reviewId, { limit: REPLIES_PAGE_SIZE, offset }),
   );
   // History runs oldest first. Preserve the current page and any open reply editor.
-  const lastCheck = useRef(props.deliveryCheck);
+  const lastCheck = useRef({ check: props.deliveryCheck, revision });
   const { reload } = replies;
   useEffect(() => {
-    if (props.deliveryCheck !== undefined && props.deliveryCheck !== lastCheck.current) reload();
-    lastCheck.current = props.deliveryCheck;
-  }, [props.deliveryCheck, reload]);
+    // A list invalidation already fetches history for the new revision.
+    if (
+      props.deliveryCheck !== undefined &&
+      props.deliveryCheck !== lastCheck.current.check &&
+      revision === lastCheck.current.revision
+    )
+      reload();
+    lastCheck.current = { check: props.deliveryCheck, revision };
+  }, [props.deliveryCheck, revision, reload]);
   const checkingDelivery = props.deliveryCheck !== undefined;
   const previous = () =>
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
@@ -214,13 +226,16 @@ export function ReplyHistory(props: {
                           {reply.emailed
                             ? checkingDelivery
                               ? " · Email requested"
-                              : " · Emailed to buyer"
+                              : reply.emailStatus
+                                ? ` · ${emailCaption[reply.emailStatus]}`
+                                : " · Email status unavailable"
                             : ""}
                         </p>
                         {reply.emailed ? (
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
                             {checkingDelivery ||
+                            reply.emailStatus === "unconfirmed" ||
                             reply.shownOnSite ||
                             !props.reviewPublished ? null : (
                               <ShowOnSite
@@ -539,6 +554,7 @@ export function ReplyComposer(props: {
         finishCommand();
       } else {
         setHistoryCheck((previous) => previous + 1);
+        if (emailed) invalidate();
       }
     }
     throw error;
@@ -564,8 +580,7 @@ export function ReplyComposer(props: {
       return result.catch((error) => handleReplyError(error, firstSend ? "first" : "retry"));
     },
     {
-      success: (reply) =>
-        reply.notice ? "Email sent. The reply may not be on your site." : "Reply sent",
+      success: (reply) => (reply.notice ? "Check the reply and email status." : "Reply saved"),
       onSuccess: (reply) => {
         setHasPosted(true);
         const message = reply.notice;
@@ -611,6 +626,17 @@ export function ReplyComposer(props: {
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
+      {props.item.unconfirmedEmail && (
+        <div className="space-y-2">
+          <p role="status" className="text-sm text-ds-warning">
+            An earlier email for this review may have gone through. Check delivery before sending
+            another reply.
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => invalidate()}>
+            Refresh email status
+          </Button>
+        </div>
+      )}
       {props.item.replyCount > 0 || hasPosted || checkDelivery ? (
         <ReplyHistory
           reviewId={props.item.id}

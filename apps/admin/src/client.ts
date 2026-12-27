@@ -1410,6 +1410,7 @@ const isDecidedListItem = shape<DecidedListItem>({
     actorRole: isNullableString,
   }),
   replyCount: isCount,
+  unconfirmedEmail: optional(isBoolean),
   latestReply: optional(
     nullable(
       shape<NonNullable<DecidedListItem["latestReply"]>>({
@@ -1444,12 +1445,14 @@ const isDecidedReview = shape<AdminDecidedReview>({
   decision: isDecisionRecord,
   flags: arrayOf(isFlag),
   replyCount: isCount,
+  unconfirmedEmail: optional(isBoolean),
 });
 const isReviewReply = shape<AdminReviewReplyPage["items"][number]>({
   id: isId,
   body: isString,
   shownOnSite: isBoolean,
   emailed: isBoolean,
+  emailStatus: optional(oneOf("accepted", "queued", "unconfirmed")),
   createdAt: isDate,
 });
 const isTimeline = shape<AdminReviewTimeline>({

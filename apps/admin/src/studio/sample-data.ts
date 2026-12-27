@@ -2316,6 +2316,7 @@ function postReply(
     body,
     shownOnSite: input.shownOnSite,
     emailed: input.emailed,
+    ...(input.emailed ? { emailStatus: "accepted" as const } : {}),
     createdAt: ctx.now(),
   };
   review.replies.push(reply);

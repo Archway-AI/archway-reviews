@@ -356,9 +356,10 @@ describe("Checking AI replies against the buyer's review", () => {
       click(check());
       click(send);
       await settle();
+      expect(runtime.invalidate).toHaveBeenCalledOnce();
       click(send);
       await settle();
-      expect(runtime.invalidate).toHaveBeenCalledOnce();
+      expect(runtime.invalidate).toHaveBeenCalledTimes(2);
       expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
       expect(container.textContent).toContain("The last attempt may have succeeded");
       const site = container.querySelector('[aria-label="Show publicly on site"]');

@@ -20,6 +20,69 @@ type Reply = AdminReviewReplyPage["items"][number];
 const NOTICE = "The email was sent. The reply may not be on your site.";
 
 describe("an emailed reply that is not on the site", () => {
+  it("shows the saved status on reopen without resending or publishing pending email", async () => {
+    const [first] = (await sample.listDecidedReviews({ state: "published", limit: 1 })).items;
+    if (!first) throw new Error("sample has no published review");
+    const postReply = vi.fn();
+    const showReply = vi.fn();
+    const legacy = {
+      id: "legacy",
+      emailed: true,
+      shownOnSite: false,
+      body: "Earlier",
+      createdAt: new Date(),
+    };
+    const items: Reply[] = [
+      legacy,
+      ...(["unconfirmed", "queued", "accepted"] as const).map((emailStatus) => ({
+        ...legacy,
+        id: emailStatus,
+        emailStatus,
+      })),
+    ];
+    const view = mount(
+      <ReplyComposer item={{ ...first, replyCount: items.length, unconfirmedEmail: true }} />,
+      {
+        client: {
+          ...sample,
+          postReply,
+          showReply,
+          listReviewReplies: async () => ({ items, total: items.length, offset: 0, limit: 20 }),
+        },
+      },
+    );
+    mounted.push(view);
+    await settle();
+    const row = (id: string) => view.container.querySelector(`[data-reply="${id}"]`)?.textContent;
+    expect(row("legacy")).toContain("Email status unavailable");
+    expect(row("unconfirmed")).toContain("Email status unconfirmed");
+    expect(row("unconfirmed")).not.toContain("Show on site");
+    expect(row("unconfirmed")).not.toContain("Accepted by email service");
+    expect(row("accepted")).toContain("Accepted by email service");
+    expect(row("queued")).toContain("Queued for email");
+    expect(row("queued")).toContain("Show on site");
+    expect(row("queued")).not.toContain("Accepted by email service");
+    expect(view.container.textContent).toContain("Check delivery before sending another reply");
+    click(byText(view.container, "button", "Refresh email status"));
+    await settle();
+    expect(view.runtime.invalidate).toHaveBeenCalledOnce();
+    expect(postReply).not.toHaveBeenCalled();
+    expect(showReply).not.toHaveBeenCalled();
+  });
+
+  it("warns when the provider response was lost even if no reply body remains", async () => {
+    const [first] = (await sample.listDecidedReviews({ state: "published", limit: 1 })).items;
+    if (!first) throw new Error("sample has no published review");
+    const view = mount(
+      <ReplyComposer item={{ ...first, replyCount: 0, unconfirmedEmail: true }} />,
+      { client: sample },
+    );
+    mounted.push(view);
+    await settle();
+    expect(view.container.textContent).toContain("Check delivery before sending another reply");
+    expect(view.container.querySelector("[data-reply-history]")).toBeNull();
+  });
+
   it("is reported as such, and can be shown on the site without another email", async () => {
     const page = await sample.listDecidedReviews({ state: "published", limit: 100 });
     const first = page.items[0];
@@ -29,7 +92,14 @@ describe("an emailed reply that is not on the site", () => {
     const at = new Date("2026-11-30T12:00:00Z");
     const replies: Reply[] = [
       { id: "site", body: "Thanks.", shownOnSite: true, emailed: false, createdAt: at },
-      { id: "mail", body: "Sorry.", shownOnSite: false, emailed: true, createdAt: at },
+      {
+        id: "mail",
+        body: "Sorry.",
+        shownOnSite: false,
+        emailed: true,
+        emailStatus: "accepted",
+        createdAt: at,
+      },
       { id: "older", body: "We can help.", shownOnSite: false, emailed: true, createdAt: at },
     ];
     const listReviewReplies = async () => ({
@@ -113,7 +183,7 @@ describe("an emailed reply that is not on the site", () => {
     expect(showReply).toHaveBeenCalledTimes(2);
     expect(showReply).toHaveBeenLastCalledWith(item.id, "mail");
     expect(postReply).toHaveBeenCalledOnce();
-    expect(row("mail").textContent).toContain("Shown on site · Emailed to buyer");
+    expect(row("mail").textContent).toContain("Shown on site · Accepted by email service");
     expect(row("mail").textContent).not.toContain("Show on site");
     expect(container.querySelector("[data-reply-notice]")).toBeNull();
   });
@@ -217,7 +287,7 @@ describe("an emailed reply on a review that is not published", () => {
       await settle();
 
       const row = view.container.querySelector('[data-reply="mail"]');
-      expect(row?.textContent).toContain("Emailed to buyer");
+      expect(row?.textContent).toContain("Email status unavailable");
       expect(row?.textContent).not.toContain("Show on site");
     },
   );
