@@ -1460,8 +1460,8 @@ export function composeReviewsApp(
       : {}),
     ...shadowServiceFlags,
   });
-  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
-    ? {
+  const guardedTransactionalSender = effectiveMailProvider
+    ? (couponExpiry?: Date): Pick<SenderPort, "send"> => ({
         async send(req) {
           if (!bypassSenderAdapterCheck) {
             const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
@@ -1474,9 +1474,12 @@ export function composeReviewsApp(
               };
             }
           }
-          return sends.send(() => requests.sender.send(req));
+          const sender = couponExpiry
+            ? requests.sender.forCouponDispatch(couponExpiry)
+            : requests.sender;
+          return sends.send(() => sender.send(req));
         },
-      }
+      })
     : undefined;
   const transactionalContextHeaders =
     !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
@@ -1966,13 +1969,20 @@ export function composeReviewsApp(
     keyring,
     senderHmacSecret,
     incentives,
-    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    ...(guardedTransactionalSender
+      ? {
+          sender: {
+            ...guardedTransactionalSender(),
+            forCouponDispatch: guardedTransactionalSender,
+          },
+        }
+      : {}),
     contextHeaders: transactionalContextHeaders,
   });
   const replies = createReplyService({
     ...services,
     senderHmacSecret,
-    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    ...(guardedTransactionalSender ? { sender: guardedTransactionalSender() } : {}),
     contextHeaders: transactionalContextHeaders,
   });
   const productGroups = createProductGroupService({ pool, clock });

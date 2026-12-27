@@ -20,6 +20,7 @@ import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch, type InvitationBilling } from "./invitation-dispatch.ts";
 import { createOptOutImporter } from "./opt-out-import.ts";
+import { couponDispatch } from "./coupon-dispatch.ts";
 import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
 import { allowsCapability } from "../domain/billing.ts";
@@ -278,6 +279,7 @@ export type CustomerRedactionJobCompletionResult =
   | { readonly completed: false; readonly openJob: CustomerRedactionJobScope };
 
 export type RequestSender = UnifiedSenderService & {
+  readonly forCouponDispatch: (expiresAt: Date) => UnifiedSenderService;
   readonly forSamplingDispatch: (fence: SamplingDispatchFence) => UnifiedSenderService;
 };
 
@@ -550,6 +552,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
   const sender: RequestSender = Object.assign(new UnifiedSenderService(senderOptions), {
+    forCouponDispatch(expiresAt: Date) {
+      return new UnifiedSenderService({
+        ...senderOptions,
+        ...couponDispatch(
+          clock,
+          expiresAt,
+          transactionalMailProvider,
+          senderOptions.idempotencyStore,
+        ),
+      });
+    },
     forSamplingDispatch(fence: SamplingDispatchFence) {
       return new UnifiedSenderService({
         ...senderOptions,

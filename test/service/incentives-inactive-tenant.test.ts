@@ -16,6 +16,7 @@ import {
 } from "../../src/service/incentives.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { createWorld, DAY, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -564,6 +565,106 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         }
       },
     );
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "withholds the %s coupon when it expires during the sender claim",
+    async (host) => {
+      const memory = createMemoryCouponProvider();
+      const t = await shop(memory, false, { host, rating: 1 });
+      await t.incentives.issueForReview(t.id, t.reviewId);
+      w.clock.advance(PROGRAM.expiresInDays * DAY - 1);
+      const store = createPgSendIdempotencyStore(w.pool, w.clock);
+      let claims = 0;
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        mailProvider: t.capture,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: "https://reviews.example.com",
+        idempotencyStore: {
+          runOnce: (key, run) =>
+            store.runOnce(key, (ctx) =>
+              run({
+                ...ctx,
+                async markDispatchStarted(params) {
+                  await ctx.markDispatchStarted(params);
+                  claims++;
+                  w.clock.advance(1);
+                },
+              }),
+            ),
+        },
+      });
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives: t.incentives,
+        sender: requests.sender,
+      });
+      await automation.enqueue(t.id, t.reviewId, "submitted");
+      expect(await automation.processDueJobs("deadline")).toBe(1);
+      expect(await automation.processDueJobs("replay")).toBe(0);
+      expect(claims).toBe(1);
+      expect(t.capture.payloads).toHaveLength(0);
+      expect(await t.issuance()).toMatchObject({ state: "issued", emailedAt: null });
+      const { rows } = await w.pool.query(
+        "select record from mail_send_idempotency where tenant_id=$1",
+        [t.id],
+      );
+      expect(rows).toMatchObject([
+        {
+          record: {
+            state: "completed",
+            countsForDeliverability: false,
+            result: { ok: false, status: "rejected", couponExpired: true },
+          },
+        },
+      ]);
+      const job = await w.pool.query(
+        "select status, output_json as result from workflow_runs where workspace_id=$1 and idempotency_key=$2",
+        [t.id, "incentive:" + t.reviewId + ":submitted"],
+      );
+      expect(job.rows).toMatchObject([
+        { status: "completed", result: { issued: true, emailed: false, reason: "coupon_expired" } },
+      ]);
+    },
+  );
+
+  it("keeps a send unknown if the provider times out after dispatch and expiry", async () => {
+    const t = await shop();
+    await t.incentives.issueForReview(t.id, t.reviewId);
+    w.clock.advance(PROGRAM.expiresInDays * DAY - 1);
+    const capture = t.capture.sendRaw.bind(t.capture);
+    t.capture.sendRaw = async (payload) => {
+      await capture(payload);
+      w.clock.advance(1);
+      throw new Error("receipt lost");
+    };
+    const automation = createIncentiveAutomation({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: SENDER_SECRET,
+      incentives: t.incentives,
+      sender: t.requests.sender,
+    });
+    await automation.enqueue(t.id, t.reviewId, "submitted");
+    expect(await automation.processDueJobs("first")).toBe(1);
+    await automation.processDueJobs("retry");
+    expect(t.capture.payloads).toHaveLength(1);
+    const { rows } = await w.pool.query(
+      "select record from mail_send_idempotency where tenant_id=$1",
+      [t.id],
+    );
+    expect(rows).toMatchObject([
+      { record: { state: "unknown", result: { ok: false, status: "unknown" } } },
+    ]);
+    expect(await t.issuance()).toMatchObject({ state: "issued", emailedAt: null });
   });
 
   it("checks the deadline after waiting on the reserved issuance row", async () => {

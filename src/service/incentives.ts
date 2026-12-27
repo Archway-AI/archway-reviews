@@ -842,7 +842,9 @@ export interface IncentiveAutomationDeps {
    * The tenant-guarded sender (suppression, shadow fence, `senderAdapter` check). Without one,
    * coupons are still issued and stay visible to the merchant, but no email goes out.
    */
-  readonly sender?: Pick<SenderPort, "send">;
+  readonly sender?: Pick<SenderPort, "send"> & {
+    readonly forCouponDispatch?: (expiresAt: Date) => Pick<SenderPort, "send">;
+  };
   /** True when the transactional provider reads Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
 }
@@ -1051,7 +1053,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     if (issuance.expiresAt <= clock.now()) return { emailed: false, reason: "coupon_expired" };
     const storeName = policy.senderName ?? "our store";
     const email = couponEmail({ storeName, ...issuance });
-    const result = await sender.send({
+    const dispatch = sender.forCouponDispatch?.(issuance.expiresAt) ?? sender;
+    const result = await dispatch.send({
       idempotencyKey: `incentive:${issuance.issuanceId}:email`,
       workspaceId: tenantId,
       tenantKey: tenantId,
@@ -1068,6 +1071,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       metadata: { sourceApp: "reviews" },
     });
     if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
+      if ("couponExpired" in result && result.couponExpired === true)
+        return { emailed: false, reason: "coupon_expired" };
       return { emailed: false, reason: result.suppressReason ?? result.status };
     }
     await withTenantTransaction(pool, tenantId, async (db) => {
