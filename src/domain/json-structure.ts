@@ -47,6 +47,7 @@ export function assertSafeJsonStructure(
   value: unknown,
   maxDepth = MAX_JSON_DEPTH,
   maxNodes = MAX_JSON_NODES,
+  maxKeyLength = Number.POSITIVE_INFINITY,
 ): { readonly ok: true } | { readonly ok: false; readonly issue: JsonStructureIssue } {
   let nodes = 0;
   const stack: Array<{ readonly node: unknown; readonly depth: number; readonly path: string }> = [
@@ -85,6 +86,16 @@ export function assertSafeJsonStructure(
       }
     } else if (typeof current.node === "object" && current.node !== null) {
       for (const key of Object.keys(current.node)) {
+        if (key.length > maxKeyLength) {
+          return {
+            ok: false,
+            issue: {
+              path: current.path,
+              code: "STRUCTURE_LIMIT_EXCEEDED",
+              message: `JSON document has a field name longer than ${maxKeyLength} characters`,
+            },
+          };
+        }
         stack.push({
           node: (current.node as Record<string, unknown>)[key],
           depth: current.depth + 1,
