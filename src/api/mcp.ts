@@ -770,7 +770,9 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
                 ...(typeof args.leadOverride === "boolean"
                   ? { leadOverride: args.leadOverride }
                   : {}),
-                ...(args.replyId === undefined ? {} : { replyId: String(args.replyId) }),
+                ...(args.replyId === undefined
+                  ? {}
+                  : { replyId: typeof args.replyId === "string" ? args.replyId : "" }),
               },
               auth.actor,
             );

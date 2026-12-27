@@ -33,6 +33,11 @@ const refused: Answer = async () => {
     status: "rejected",
   });
 };
+const turnedAway =
+  (status: number, code: string): Answer =>
+  async () => {
+    throw new ReviewsAdminApiError(status, code, "turned away");
+  };
 const WARNING = "The buyer may get two emails";
 
 /** The composer for a published review, with the email address filled in. */
@@ -99,6 +104,29 @@ describe("sending a reply again", () => {
     expect(await view.send()).toBe(first);
 
     view.write("Sorry.");
+    expect(await view.send()).not.toBe(first);
+  });
+
+  it.each([
+    [401, "unauthorized"],
+    [403, "forbidden"],
+    [429, "rate_limited"],
+  ])("stays the same reply when the repeat is turned away with a %i", async (status, code) => {
+    const view = await composer(gaveUp, turnedAway(status, code), sent);
+    const first = await view.send();
+    expect(await view.send()).toBe(first);
+    view.write("Sorry, Sam.");
+    expect(view.text()).toContain(WARNING);
+    view.write("Sorry.");
+    expect(await view.send()).toBe(first);
+  });
+
+  it("is a new reply when the repeat says that the first email was refused", async () => {
+    const view = await composer(gaveUp, refused, sent);
+    const first = await view.send();
+    expect(await view.send()).toBe(first);
+    view.writeTo("sam.new@example.com");
+    expect(view.text()).not.toContain(WARNING);
     expect(await view.send()).not.toBe(first);
   });
 

@@ -258,7 +258,8 @@ describe("a reply that is sent again", () => {
       holder.release();
     }
     expect(mailService.emails).toEqual([TEXT]);
-    expect(await listed()).toEqual([expect.objectContaining({ id })]);
+    // Without our record of the email, the list cannot say that it went out.
+    expect(await listed()).toEqual([expect.objectContaining({ id, emailUnconfirmed: true })]);
   });
 
   it("withdraws a reply the mail service refuses, and a corrected one is sent", async () => {
@@ -396,7 +397,7 @@ describe("a reply that is sent again", () => {
     expect(mailService.emails).toEqual([TEXT, TEXT]);
     expect(await listed()).toHaveLength(2);
 
-    for (const replyId of ["reply-1", 7, null]) {
+    for (const replyId of ["reply-1", 7, null, [randomUUID()]]) {
       expect((await post(undefined, { replyId })).status).toBe(400);
     }
     expect(mailService.emails).toHaveLength(2);

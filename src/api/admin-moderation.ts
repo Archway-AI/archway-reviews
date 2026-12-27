@@ -621,7 +621,9 @@ export function createAdminModerationHandler(
                 ? { leadOverride: body.leadOverride }
                 : {}),
               // The caller counts on it, so a bad one is refused instead of dropped.
-              ...(body.replyId === undefined ? {} : { replyId: String(body.replyId) }),
+              ...(body.replyId === undefined
+                ? {}
+                : { replyId: typeof body.replyId === "string" ? body.replyId : "" }),
             },
             auth.actor,
           );

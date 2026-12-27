@@ -427,9 +427,8 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
         setOpenReplies(others.filter((open) => open.reviewId !== reviewId));
         return reply;
       } catch (error) {
-        setOpenReplies(
-          isDefiniteWriteRejection(error) ? others : [...others, { id, reviewId, text, to }],
-        );
+        const closed = same ? isAnswerAboutReply(error) : isDefiniteWriteRejection(error);
+        setOpenReplies(closed ? others : [...others, { id, reviewId, text, to }]);
         throw error;
       }
     },
@@ -739,6 +738,13 @@ export type MetadataHold = "refreshing" | "unavailable";
 export interface MetadataFetchGen {
   readonly current: () => number;
   readonly settled: number;
+}
+
+/** Any other refusal of a repeat, such as an expired sign-in, leaves the first try in doubt. */
+function isAnswerAboutReply(error: unknown): boolean {
+  if (!(error instanceof ReviewsAdminApiError)) return false;
+  const reason = (error.detail as { readonly reason?: unknown } | null)?.reason;
+  return reason === "reply_not_delivered" || reason === "reply_id_taken";
 }
 
 function isDefiniteWriteRejection(error: unknown): boolean {
