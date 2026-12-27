@@ -319,6 +319,13 @@ fn compare<'a>(
     }
 }
 
+enum Output {
+    Full,
+    Summary,
+    Triage,
+    Explain { keys: String, batch: bool },
+}
+
 fn run() -> Option<bool> {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut source = vec![PathBuf::from(args.next()?)];
@@ -330,22 +337,27 @@ fn run() -> Option<bool> {
     };
     let mut approval = None;
     let mut pin = None;
-    let mut summary_only = false;
-    let mut subject = None;
-    let mut batch = false;
+    let mut output = Output::Full;
     if args.peek().is_some_and(|arg| arg == "--receipt") {
         args.next();
         let path = PathBuf::from(args.next()?);
         let digest = args.next()?.into_string().ok()?;
         approval = Some(Receipt::read(&path, &digest)?);
         pin = Some(digest);
-        summary_only = args.next_if(|arg| arg == "--summary").is_some();
-        if !summary_only {
-            batch = args.next_if(|arg| arg == "--explain-batch").is_some();
-            if batch || args.next_if(|arg| arg == "--explain").is_some() {
-                subject = Some(args.next()?.into_string().ok()?);
+        output = if args.next_if(|arg| arg == "--summary").is_some() {
+            Output::Summary
+        } else if args.next_if(|arg| arg == "--triage").is_some() {
+            Output::Triage
+        } else if let Some(flag) =
+            args.next_if(|arg| arg == "--explain" || arg == "--explain-batch")
+        {
+            Output::Explain {
+                keys: args.next()?.into_string().ok()?,
+                batch: flag == "--explain-batch",
             }
-        }
+        } else {
+            Output::Full
+        };
     }
     while let Some(flag) = args.next() {
         let path = PathBuf::from(args.next()?);
@@ -356,7 +368,10 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
-    let subjects = explain::Subjects::new(subject.as_deref(), batch)?;
+    let subjects = match &output {
+        Output::Explain { keys, batch } => explain::Subjects::new(Some(keys), *batch)?,
+        _ => explain::Subjects::new(None, false)?,
+    };
     let mut left = Lookup::new(&subjects);
     let mut right = Lookup::new(&subjects);
     let mut expected = Lookup::new(&subjects);
@@ -389,23 +404,32 @@ fn run() -> Option<bool> {
             approval.as_ref().map(Receipt::inventory),
         )?)
     };
-    if subject.is_some() {
-        let report = explain::explain(rows, inventory?, pin?, left, right, expected)?;
-        let first = report.first()?;
-        if batch {
-            write_report(&report)?;
-        } else {
-            write_report(first)?;
+    match output {
+        Output::Explain { batch, .. } => {
+            let report = explain::explain(rows, inventory?, pin?, left, right, expected)?;
+            let first = report.first()?;
+            if batch {
+                write_report(&report)?;
+            } else {
+                write_report(first)?;
+            }
+            Some(first.matched)
         }
-        Some(first.matched)
-    } else if summary_only {
-        let report = summary::summarize(rows, inventory?, pin?);
-        write_report(&report)?;
-        Some(report.matched)
-    } else {
-        let report = compare(&mut rows, inventory, pin);
-        write_report(&report)?;
-        Some(report.matched)
+        Output::Summary => {
+            let report = summary::summarize(rows, inventory?, pin?);
+            write_report(&report)?;
+            Some(report.matched)
+        }
+        Output::Triage => {
+            let report = summary::triage(rows, inventory?, pin?);
+            write_report(&report)?;
+            Some(report.summary.matched)
+        }
+        Output::Full => {
+            let report = compare(&mut rows, inventory, pin);
+            write_report(&report)?;
+            Some(report.matched)
+        }
     }
 }
 
