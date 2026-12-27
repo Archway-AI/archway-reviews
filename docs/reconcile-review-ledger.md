@@ -86,6 +86,12 @@ On a multipart retry, Studio reports only the parts with new results. Check **Ac
 
 For an email-only correction, compare the exact stored reply and its source, product and variant. The importer recognizes older Okendo product IDs such as `shopify-17` for `17`. When newer checks reject the text, an explicit restriction can still withdraw the matching untouched imported reply. The rejected row remains unmapped. Check edited and previously emailed replies separately. Retrying a rejected row cannot undo an earlier email.
 
+### Check a withdrawal received before a vendor ID links
+
+A rejected private correction may leave a restriction before its source ID links to any review. Reconcile the store after the next import, including when the new link arrived on a row with an empty reply. For each linked Okendo reference, both the importer and the offline checker compare the stored product and the numeric suffix of a legacy `shopify-` ID with one to twenty ASCII digits. The checker uses the vendor of each link, even when you are reconciling a different vendor. Other prefixes, longer IDs and links belonging to other vendors retain their original product scope.
+
+Keep the switch paused for any previously visible copy. Run the comparison against the same tenant and generation as the source receipts. Inspect every shared target and multiple-reply case separately. Record whether the reply reached a storefront, integration or email recipient. A flagged discrepancy needs review even if a new import would now keep that text private. The checker never withdraws an existing reply, recalls email or purges cached copies.
+
 ## Read the result
 
 - **Source** counts changes, transitions and unpaired identities. Each final
