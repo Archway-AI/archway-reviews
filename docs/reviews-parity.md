@@ -12,6 +12,8 @@ For M01 the [Spanish CSV templates](csv-headings.md) cover specific column names
 
 The December 26 follow-up adds [catalog checks across disjoint rating exports](rating-files.md) for M02, [cross-upload Yotpo reply restrictions](yotpo-overlap.md#handle-rejected-scores-and-private-replies) for M04, [bounded CSV comparisons](csv-file-check.md) for M01 and [reservation reconciliation](reviews-acceptance.md#reconcile-pending-coupons) for C08 and M10. These checks use generated data. Plan and installed-host evidence remains open.
 
+The December 27 migration tests cover [store markers and conflicting catalog keys](reviews-integration.md#confirm-store-review-markers) for M03 and [email-only annotations](yotpo-overlap.md#separate-email-only-responses) for M04. Both use synthetic exports for the three vendors on both hosts. Check native fields and reconcile permissions across separate files before cutover. For A04, [signed Shopify Flow requests](../test/service/incentives-inactive-tenant.test.ts) exercise reward retries and disconnects using a local provider. Real provider receipts remain open.
+
 Use the [plan and host register](reviews-resumption.md#comparison-register) for task-level evidence. See the [integration evidence and open gates](reviews-integration.md) before scheduling a pilot.
 
 ## Start where a merchant works

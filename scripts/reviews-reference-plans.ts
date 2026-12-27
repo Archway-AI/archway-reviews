@@ -283,6 +283,18 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M03",
+    tasks: ["Verify store markers"],
+    scope:
+      "Explicit store markers, conflicting catalog keys, replay, public store and product reads and ratings on both synthetic hosts. Judge.me uses an Archway annotation. No native export or catalog guarantee.",
+    files: [
+      "apps/admin/test/review-migration.test.tsx",
+      "test/domain/csv-headings.test.ts",
+      "test/domain/vendor-overlap.test.ts",
+      "test/service/vendor-store-markers.test.ts",
+    ],
+  },
+  {
+    id: "M03",
     tasks: ["Map variants"],
     scope:
       "Persists an explicit variant on three synthetic CSV formats. No live catalog resolution.",
@@ -326,6 +338,19 @@ export const localChecks: LocalCheck[] = [
       "test/service/migration-cutover.test.ts",
       "test/service/reconcile-review-ledger.test.ts",
       "test/service/import-reply-permissions.test.ts",
+    ],
+  },
+  {
+    id: "M04",
+    tasks: ["Separate email-only responses"],
+    scope:
+      "Synthetic Archway email-only markers on three CSV formats and both hosts. Reconciles conflict counts and checks restricted replies through retries. No native vendor field, author attribution or historical delivery proof.",
+    files: [
+      "apps/admin/test/review-migration.test.tsx",
+      "test/domain/vendor-overlap.test.ts",
+      "test/service/import-reply-permissions.test.ts",
+      "test/service/large-migration.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
     ],
   },
   {

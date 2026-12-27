@@ -222,7 +222,25 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Preserve public replies")).toContain(
       "test/service/reconcile-review-ledger.test.ts",
     );
-    expect(files("Separate email-only responses")).toEqual([]);
+    expect(files("Verify store markers")).toEqual([
+      "apps/admin/test/review-migration.test.tsx",
+      "test/domain/csv-headings.test.ts",
+      "test/domain/vendor-overlap.test.ts",
+      "test/service/vendor-store-markers.test.ts",
+    ]);
+    expect(rows.find((row) => row.task === "Verify store markers")?.localScope).toContain(
+      "Judge.me uses an Archway annotation",
+    );
+    expect(files("Separate email-only responses")).toEqual([
+      "apps/admin/test/review-migration.test.tsx",
+      "test/domain/vendor-overlap.test.ts",
+      "test/service/import-reply-permissions.test.ts",
+      "test/service/large-migration.test.ts",
+      "test/service/reconcile-review-ledger.test.ts",
+    ]);
+    expect(rows.find((row) => row.task === "Separate email-only responses")?.localScope).toContain(
+      "No native vendor field, author attribution or historical delivery proof",
+    );
     expect(files("Compare independent star counts")).toContain("test/domain/rating-files.test.ts");
     expect(files("Retry partial failures")).toContain("apps/admin/test/w0d-admin-client.test.ts");
     expect(files("Undo a bulk action")).not.toContain("apps/admin/test/w0d-admin-client.test.ts");
