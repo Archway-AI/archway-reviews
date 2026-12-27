@@ -446,9 +446,13 @@ export async function publishedInputHash(db: Db, tenant: string, product: string
 
 export async function decidedReview(db: Db, tenant: string, id: string) {
   const { rows } = await db.query<
-    SummaryReview & { readonly decisionId: string; readonly effectiveReason: string | null }
+    SummaryReview & {
+      readonly decisionId: string;
+      readonly effectiveReason: string | null;
+      readonly language: string | null;
+    }
   >(
-    `select r.id, v.n as revision, v.rating, v.title, v.body,
+    `select r.id, v.n as revision, v.rating, v.title, v.body, r.language,
        effective.id as "decisionId", effective.reason_code::text as "effectiveReason"
      from review r
      join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id

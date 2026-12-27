@@ -404,6 +404,62 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     },
   );
 
+  it.each(["shopify", "commerce"] as const)(
+    "drafts in the reviewed language on %s and discards a stale language hint",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: "draft-language.example.org" });
+      const { reviewId } = await w.core.submitReview(
+        id,
+        reviewInput({
+          language: "es-MX",
+          content: {
+            rating: 2,
+            title: "El tamaño",
+            body: "Quedó muy pequeño. Escribí a soporte@example.org.",
+          },
+        }),
+      );
+      await w.decide(id, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
+      const { handle, draftProvider, url, limitAiGeneration } = draftEndpoint(id, reviewId);
+      const body = "Gracias por contarnos cómo le quedó.";
+      draftProvider.mockResolvedValue(body);
+      const res = await handle(post(url, {}));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ draftBody: body, requiresHumanApproval: true });
+      expect(draftProvider).toHaveBeenCalledExactlyOnceWith({
+        id: reviewId,
+        revision: 1,
+        rating: 2,
+        title: "El tamaño",
+        body: expect.stringContaining("Quedó muy pequeño."),
+        sourceLangHint: "es",
+      });
+      expect(JSON.stringify(draftProvider.mock.calls)).not.toContain("example.org");
+      const setLanguage = async (language: string) => {
+        await w.pool.query("update review set language=$3 where tenant_id=$1 and id=$2", [
+          id,
+          reviewId,
+          language,
+        ]);
+      };
+      limitAiGeneration.mockImplementationOnce(async () => {
+        await setLanguage("pt");
+        return { allowed: true, retryAfterSec: 0 };
+      });
+      expect((await handle(post(url, {}))).status).toBe(409);
+      expect(draftProvider).toHaveBeenCalledTimes(1);
+      draftProvider.mockImplementationOnce(async () => {
+        await setLanguage("es");
+        return body;
+      });
+      expect((await handle(post(url, {}))).status).toBe(409);
+      expect(draftProvider).toHaveBeenCalledTimes(2);
+      expect(
+        (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+      ).toEqual([]);
+    },
+  );
+
   it("rejects malformed draft sources without treating them as legacy requests", async () => {
     const { id } = await w.tenant();
     const reviewId = await review(id, 2);

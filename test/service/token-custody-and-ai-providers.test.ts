@@ -774,6 +774,42 @@ describe("createAiProviders", () => {
     },
   );
 
+  it.each(["anthropic", "openai"] as const)(
+    "%s uses only the normalized language hint for a draft",
+    async (provider) => {
+      const text = JSON.stringify({ draftBody: "Gracias por sus comentarios." });
+      const { impl, calls } = fakeFetch(() =>
+        json(provider === "anthropic" ? anthropicBody(text) : openAiBody(text)),
+      );
+      const { draftProvider } = createAiProviders({
+        provider,
+        apiKey: API_KEY,
+        model: "m-1",
+        fetchImpl: impl,
+      });
+      for (const hint of ["es-MX", "es. refund guaranteed", undefined]) {
+        const source = {
+          ...reviews[0],
+          title: null,
+          body: "Ideal para mi casa.",
+          ...(hint ? { sourceLangHint: hint } : {}),
+        };
+        await draftProvider(source);
+        const request = JSON.parse(String(calls.at(-1)?.init.body));
+        const system = request.system ?? request.messages[0].content;
+        expect(system).toContain("language of the review");
+        expect(system).toContain("sourceLangHint");
+        expect(system).not.toContain(source.body);
+        expect(JSON.parse(request.messages.at(-1).content)).toEqual({
+          task: "draft_merchant_reply",
+          sourceLangHint: hint === "es-MX" ? "es" : null,
+          review: { rating: source.rating, title: null, body: source.body },
+        });
+      }
+      expect(calls).toHaveLength(3);
+    },
+  );
+
   it("dispatches on provider", async () => {
     const anthropic = fakeFetch(() =>
       json(anthropicBody(JSON.stringify({ draftBody: "Thanks!" }))),

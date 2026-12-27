@@ -92,7 +92,8 @@ async function saveTopicSet(
       : withCriticalKeywordTopics(modelTopics, keywordTopics);
   await store.saveTopics(db, tenant, product, topics, inputHash, generationSeq, now);
 }
-export type DraftProvider = (review: SummaryReview) => Promise<string>;
+export type DraftReview = SummaryReview & { readonly sourceLangHint?: string };
+export type DraftProvider = (review: DraftReview) => Promise<string>;
 /**
  * Counts one model call against the actor key and the tenant key together, or against neither.
  * A system call has no actor, so it passes only the tenant key.
@@ -837,13 +838,16 @@ export function createQaAndAiService({
         if (current.generation !== generation)
           throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
         assertReplySource(review, current.source);
+        // Translation may correct the stored language without a new revision.
+        if (current.source.language !== review.language) throw new ReviewError("stale_revision");
       };
       // Shared budget admission and generation can each outlive the source or the installation.
       if (limitAiGeneration) {
         await spendAiBudget(tenant, actor);
         await checkSource();
       }
-      const scrubbed: SummaryReview = {
+      const scrubbed: DraftReview = {
+        ...(review.language ? { sourceLangHint: review.language } : {}),
         id: review.id,
         revision: review.revision,
         rating: review.rating,
