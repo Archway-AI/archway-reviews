@@ -1,6 +1,6 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import {
@@ -358,6 +358,62 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       expect(byId[tenantA!]?.redacted).toBe(true);
       expect(byId[tenantB!]?.uninstalled).toBe(false);
       expect(byId[tenantB!]?.redacted).toBe(false);
+    } finally {
+      await appPool.end();
+      await w.close();
+    }
+  });
+
+  it("requires the same order revision at the signed shell fulfillment trigger", async () => {
+    const w = await createWorld();
+    const appPool = await reviewsAppPool(w.pool);
+    try {
+      const deps = composeReviewsApp(appPool, parseRuntimeConfig(baseEnv), w.clock);
+      const app = createReviewsAppHandler(deps);
+      const shopDomain = "orders-interleaved.myshopify.com";
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      const mug = { id: 11, product_id: 100 };
+      const revised = [mug, { id: 12, product_id: 200 }];
+      async function submit(fulfillment_status: string, line_items: typeof revised) {
+        const response = await app(
+          signedBridgeRequest(
+            "order-event",
+            {
+              shopDomain,
+              shopId: "5005",
+              topic: "orders/fulfilled",
+              body: JSON.stringify({
+                id: 701,
+                order_number: 701,
+                email: "buyer-701@example.com",
+                buyer_accepts_marketing: true,
+                line_items,
+                fulfillment_status,
+              }),
+            },
+            { nowMs: w.clock.now().getTime() },
+          ),
+        );
+        expect(response.status).toBe(200);
+      }
+      const original = deps.requests.handleOrderFulfilled;
+      vi.spyOn(deps.requests, "handleOrderFulfilled").mockImplementationOnce(async (...args) => {
+        await submit("partial", revised);
+        await original(...args);
+      });
+      const state = async () =>
+        (
+          await w.pool.query(
+            `select o.fulfilled_at is not null as fulfilled, jsonb_array_length(o.items) as lines, r.state
+         from review_request_order o left join request r using (tenant_id, order_id)
+         where o.tenant_id=$1 and o.order_id='701'`,
+            [tenantId],
+          )
+        ).rows;
+      await submit("fulfilled", [mug]);
+      expect(await state()).toEqual([{ fulfilled: false, lines: 2, state: null }]);
+      await submit("fulfilled", revised);
+      expect(await state()).toEqual([{ fulfilled: true, lines: 2, state: "scheduled" }]);
     } finally {
       await appPool.end();
       await w.close();

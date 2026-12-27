@@ -188,7 +188,7 @@ export async function upsertRequestOrder(
      */
     readonly identityUpdateMode?: OrderIdentityUpdateMode;
   },
-): Promise<void> {
+): Promise<string | null> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
   const identityMode: OrderIdentityUpdateMode =
     input.identityUpdateMode ?? (input.preserveExistingEmail ? "preserve_and_revoke" : "merge");
@@ -199,7 +199,7 @@ export async function upsertRequestOrder(
       ),
     ),
   ];
-  await db.query(
+  const { rows } = await db.query<{ rowVersion: string }>(
     `insert into review_request_order (
        tenant_id, order_id, customer_id, email_hmac, email_key_id, retained_email_hmacs,
        recipient_email_enc, recipient_email_enc_key_id, author_display_name,
@@ -345,7 +345,8 @@ export async function upsertRequestOrder(
          else review_request_order.items
        end,
        updated_at = excluded.updated_at
-     where review_request_order.revoked_at is null`,
+     where review_request_order.revoked_at is null
+     returning xmin::text as "rowVersion"`,
     [
       input.tenantId,
       input.orderId,
@@ -368,6 +369,7 @@ export async function upsertRequestOrder(
       input.fulfillmentSnapshot ?? false,
     ],
   );
+  return rows[0]?.rowVersion ?? null;
 }
 
 export async function readRequestOrder(

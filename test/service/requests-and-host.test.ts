@@ -610,6 +610,76 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   }
 
   it.each(["shopify", "commerce"] as const)(
+    "starts the %s fallback only for the locked revision of a full snapshot",
+    async (host) => {
+      const shop = host + "-interleaved.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(id);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const mug = { id: 11, product_id: 100 };
+      const original = {
+        id: 601,
+        email: "buyer-601@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [mug],
+      };
+      const revised = { ...original, line_items: [mug, { id: 12, product_id: 200 }] };
+      await deliver("orders/create", original);
+      const interleaved = orderDelivery(host, shop, {
+        ...requests,
+        async handleOrderFulfilled(...args) {
+          await deliver("orders/fulfilled", { ...revised, fulfillment_status: "partial" });
+          await requests.handleOrderFulfilled(...args);
+        },
+      });
+      await interleaved("orders/fulfilled", { ...original, fulfillment_status: "fulfilled" });
+      const locked = await w.pool.query(
+        `select fulfilled_at, jsonb_array_length(items) as lines from review_request_order
+         where tenant_id=$1 and order_id='601'`,
+        [id],
+      );
+      expect(locked.rows).toEqual([{ fulfilled_at: null, lines: 2 }]);
+      w.clock.advance(15 * DAY);
+      await requests.processDueJobs("held");
+      expect(capture.sent).toHaveLength(0);
+      await deliver("orders/fulfilled", { ...revised, fulfillment_status: "fulfilled" });
+      w.clock.advance(14 * DAY);
+      await requests.processDueJobs("complete");
+      expect(capture.sent.map((m) => m.toEmail)).toEqual(["buyer-601@example.com"]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps a duplicate full %s legacy fulfillment idempotent without using it as delivery proof",
+    async (host) => {
+      const shop = host + "-legacy.myshopify.com";
+      const { id } = await w.core.createTenant({ host, shopKey: shop });
+      await enableRequests(id);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const deliver = orderDelivery(host, shop, requests);
+      const order = {
+        id: 602,
+        email: "buyer-602@example.com",
+        buyer_accepts_marketing: true,
+        line_items: [{ product_id: 100, title: "Mug" }],
+      };
+      await deliver("orders/create", order);
+      await deliver("fulfillments/update", { order_id: order.id, shipment_status: "delivered" });
+      for (let i = 0; i < 2; i++)
+        await deliver("orders/fulfilled", { ...order, fulfillment_status: "fulfilled" });
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("early");
+      expect(capture.sent).toHaveLength(0);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("fallback");
+      expect(capture.sent.map((m) => m.toEmail)).toEqual(["buyer-602@example.com"]);
+    },
+  );
+
+  it.each(["shopify", "commerce"] as const)(
     "waits for a complete %s shipment or order fulfillment across partial delivery retries",
     async (host) => {
       const shop = host + "-shipping.myshopify.com";

@@ -359,7 +359,9 @@ export function createShopifyShellBridgeHandler(
           const fulfillment = extractOrderFulfillment(orderBody);
           if (!fulfillment) return respond(200, { status: "ignored", tenantId });
           const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
-          if (snapshot) await deps.requests.recordOrderCreated(tenantId, snapshot);
+          const version = snapshot
+            ? await deps.requests.recordOrderCreated(tenantId, snapshot)
+            : undefined;
           if (cancelled) {
             if (!snapshot)
               await deps.requests.handleOrderCancelled(tenantId, orderId, {
@@ -367,7 +369,7 @@ export function createShopifyShellBridgeHandler(
               });
             await removeReviewAttribution(deps.attribution, tenantId, orderId);
           } else if (fulfilled) {
-            await deps.requests.handleOrderFulfilled(tenantId, orderId);
+            await deps.requests.handleOrderFulfilled(tenantId, orderId, version);
           }
           return respond(200, { status: "accepted", tenantId, orderId });
         }

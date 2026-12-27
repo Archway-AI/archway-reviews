@@ -500,8 +500,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return;
         }
-        if (snapshot) await deps.requests.recordOrderCreated(tenantId, snapshot);
-        if (fulfilled) await deps.requests.handleOrderFulfilled(tenantId, orderId);
+        const version = snapshot
+          ? await deps.requests.recordOrderCreated(tenantId, snapshot)
+          : undefined;
+        if (fulfilled) await deps.requests.handleOrderFulfilled(tenantId, orderId, version);
       },
 
       "orders/cancelled": async (event) => {

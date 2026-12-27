@@ -282,14 +282,19 @@ export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
   readonly sender: RequestSender;
   readonly importOptOuts: ReturnType<typeof createOptOutImporter>;
-  recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
+  /** The PostgreSQL row version is valid only for an immediate fulfillment check. */
+  recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<string | null>;
   /** Omit quantities for a trusted order-wide delivery. A sparse host event passes an empty map. */
   handleFulfillmentDelivered(
     tenantId: string,
     orderId: string,
     quantities?: ReadonlyMap<string, number>,
   ): Promise<void>;
-  handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
+  handleOrderFulfilled(
+    tenantId: string,
+    orderId: string,
+    expectedVersion?: string | null,
+  ): Promise<void>;
   handleOrderCancelled(
     tenantId: string,
     orderId: string,
@@ -486,7 +491,6 @@ function sameShipmentItems(
     return (
       prior !== undefined &&
       lines.delete(item.lineItemId) &&
-      item.quantity !== null &&
       prior.quantity === item.quantity &&
       prior.productId === item.productId &&
       prior.variantId === item.variantId
@@ -597,9 +601,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   async function scheduleOrderRequest(
     tenantId: string,
     orderId: string,
-    basis: "delivered" | "fulfilled",
-    quantities?: ReadonlyMap<string, number>,
+    trigger:
+      | { basis: "delivered"; quantities: ReadonlyMap<string, number> | undefined }
+      | { basis: "fulfilled"; expectedVersion: string | null | undefined },
   ): Promise<void> {
+    const { basis } = trigger;
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
     const delayDays = requestDelay(config, basis);
@@ -617,7 +623,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await lockTenantRedactionGateShared(db, tenantId);
       const order = await readRequestOrder(db, tenantId, orderId, "update");
       if (!order) return null;
-      if (quantities && !shipmentCoversOrder(order.items, quantities)) return null;
+      if (trigger.basis === "delivered") {
+        if (trigger.quantities && !shipmentCoversOrder(order.items, trigger.quantities))
+          return null;
+      } else if (
+        trigger.expectedVersion !== undefined &&
+        trigger.expectedVersion !== order.rowVersion
+      ) {
+        // A newer snapshot arrived after the full one. Only that writer can prove fulfillment now.
+        return null;
+      }
 
       await markOrderTimestamp(
         db,
@@ -1664,7 +1679,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const hasSmsConsent = input.hasSmsConsent === true;
       const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
 
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
         // Level 0:   tenant (FOR SHARE via assertTenantActive)
         // Level 0.5: tenant_redaction_gate (SHARED — 100% concurrent across normal writers;
@@ -1926,7 +1941,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                 ]),
               ]
             : incomingAllKeyedHmacs.map((entry) => entry.hmac);
-        await upsertRequestOrder(db, {
+        const rowVersion = await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
           customerId: input.customerId ?? null,
@@ -2165,14 +2180,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
+        return rowVersion;
       });
     },
 
     handleFulfillmentDelivered: (tenantId, orderId, quantities) =>
-      scheduleOrderRequest(tenantId, orderId, "delivered", quantities),
+      scheduleOrderRequest(tenantId, orderId, { basis: "delivered", quantities }),
 
-    handleOrderFulfilled: (tenantId, orderId) =>
-      scheduleOrderRequest(tenantId, orderId, "fulfilled"),
+    handleOrderFulfilled: (tenantId, orderId, expectedVersion) =>
+      scheduleOrderRequest(tenantId, orderId, { basis: "fulfilled", expectedVersion }),
 
     async handleOrderCancelled(tenantId, orderId, options) {
       const now = clock.now();
