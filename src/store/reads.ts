@@ -124,6 +124,8 @@ export async function queueRows(
   // each prefix stable for smaller limits and the response byte budget.
   // Bound the ranking to two pages and load bodies, flags and media only
   // for the final page. An edit with attachments belongs to text alone.
+  // Finding those candidates still groups all pending uploads. Fall back
+  // to the review date only if none of its pending uploads has a blob date.
   // Use the unique blob key and single-row review lookups. Before ANALYZE
   // a nested loop can otherwise scan the import again for every attachment.
   const { rows } = await db.query<QueueRow>(

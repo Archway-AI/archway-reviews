@@ -28,6 +28,39 @@ function visits(node: PlanNode): number {
   );
 }
 
+function profile(
+  db: Db,
+  fixture: {
+    subjects: number;
+    waiting: number;
+    analyzed: boolean;
+    phase?: string;
+  },
+) {
+  return {
+    async query(sql: string, values: unknown[]) {
+      const plan = await db.query(
+        "explain (analyze, buffers, timing off, format json) " + sql,
+        values,
+      );
+      const result = plan.rows[0]["QUERY PLAN"][0];
+      const work = visits(result.Plan);
+      console.info(
+        JSON.stringify({
+          ...fixture,
+          visits: work,
+          executionMs: result["Execution Time"],
+          sharedBuffers: result.Plan["Shared Hit Blocks"] + result.Plan["Shared Read Blocks"],
+          tempWritten: result.Plan["Temp Written Blocks"],
+        }),
+      );
+      // Leave room for scans and joins, but catch repeated full attachment scans.
+      expect(work).toBeLessThan(Math.max(100000, fixture.subjects * 40));
+      return db.query(sql, values);
+    },
+  } as Pick<Db, "query">;
+}
+
 describe("mixed moderation queue", () => {
   let w: World;
   let app: Awaited<ReturnType<typeof reviewsAppPool>>;
@@ -115,14 +148,28 @@ describe("mixed moderation queue", () => {
 
   it("shows a pending edit with media once, in text order", async () => {
     const id = await seed(0, 2);
-    const edited = (await core.moderationQueue(id))[0]!.review.id;
+    const original = await core.moderationQueue(id);
+    expect(original.map((item) => item.review.productId)).toEqual(["1", "2"]);
+    expect(await core.moderationQueue(id, 1)).toEqual(original.slice(0, 1));
+    const edited = original[1]!.review.id;
     await core.submitRevision(id, edited, { rating: 2, body: "Updated words" });
     const mixed = await core.moderationQueue(id);
-    expect(mixed.filter((item) => item.review.id === edited)).toHaveLength(1);
-    expect(mixed.find((item) => item.review.id === edited)?.review.pending.body).toBe(
-      "Updated words",
+    expect(mixed.map((item) => item.review.id)).toEqual([edited, original[0]!.review.id]);
+    expect(mixed[0]?.review.pending.body).toBe("Updated words");
+    expect(await core.moderationQueue(id, 1)).toEqual(mixed.slice(0, 1));
+  });
+
+  it("falls back to the review date only if every pending attachment lacks a blob", async () => {
+    const id = await seed(0, 2, { history: 1 });
+    await w.pool.query(
+      `insert into review_media (tenant_id,review_id,kind,storage_key,status,requires_media_approval)
+       select tenant_id, id, 'image', 'missing/' || id, 'pending', true
+       from review where tenant_id=$1 and product_id in ('2','3')`,
+      [id],
     );
-    expect(mixed[1]?.review.productId).toBe("2");
+    const page = await core.moderationQueue(id);
+    expect(page.map((item) => item.review.productId)).toEqual(["3", "1", "2"]);
+    expect(page[2]?.review.media).toHaveLength(2);
   });
 
   it("bounds the work before and after updating planner statistics", async () => {
@@ -131,31 +178,7 @@ describe("mixed moderation queue", () => {
       if (analyzed)
         await w.pool.query("analyze review, review_revision, review_media, review_media_blob");
       await withTenantTransaction(app, tenantId, async (db) => {
-        const measured = {
-          async query(sql: string, values: unknown[]) {
-            const plan = await db.query(
-              "explain (analyze, buffers, timing off, format json) " + sql,
-              values,
-            );
-            const result = plan.rows[0]["QUERY PLAN"][0];
-            const work = visits(result.Plan);
-            console.info(
-              JSON.stringify({
-                analyzed,
-                subjects: 10000,
-                waiting: 2000,
-                visits: work,
-                executionMs: result["Execution Time"],
-                sharedBuffers: result.Plan["Shared Hit Blocks"] + result.Plan["Shared Read Blocks"],
-                tempWritten: result.Plan["Temp Written Blocks"],
-              }),
-            );
-            // Leave room for scans and joins across all 10k reviews, but catch
-            // the millions of row visits from repeated full attachment scans.
-            expect(work).toBeLessThan(10000 * 40);
-            return db.query(sql, values);
-          },
-        } as Pick<Db, "query">;
+        const measured = profile(db, { analyzed, subjects: 10000, waiting: 2000 });
         const page = await queueRows(measured, tenantId, 200, true);
         expect(page).toHaveLength(200);
         expect(page.filter((x) => x.state === "pending")).toHaveLength(100);
@@ -163,6 +186,118 @@ describe("mixed moderation queue", () => {
       });
     }
   });
+
+  // Keep the first 401 reviews fixed. Only the history after them changes.
+  // The small fixture exercises exactly the same phases in ordinary CI.
+  it.each(process.env.REVIEWS_MIXED_QUEUE_HISTORY === "1" ? [101, 100001] : [101])(
+    "separates %i historical photos from active uploads and rejected edits",
+    async (history) => {
+      const tenantId = await seed(200, 201, { history });
+      const subjects = history + 401;
+      const params = [tenantId, w.clock.now()];
+      const server = await app.query<{ version: number; role: string }>(
+        "select current_setting('server_version_num')::int as version, current_user as role",
+      );
+      expect(server.rows[0]?.version).toBeGreaterThanOrEqual(180000);
+      expect(server.rows[0]?.role).toBe("reviews_app");
+
+      async function check(phase: string, newUploads = false) {
+        const waiting = 401 + (newUploads ? history : 0);
+        await w.pool.query(
+          "analyze review, review_revision, review_media, review_media_blob, decision",
+        );
+        const firstMedia = newUploads ? 402 : 201;
+        const expected = Array.from({ length: 100 }, (_, i) => [
+          String(200 - i),
+          String(firstMedia + i),
+        ]).flat();
+        await withTenantTransaction(app, tenantId, async (db) => {
+          const rows = await queueRows(
+            profile(db, { phase, subjects, waiting, analyzed: true }),
+            tenantId,
+            200,
+            true,
+          );
+          expect(rows.map((r) => r.productId)).toEqual(expected);
+          expect(rows.every((r) => r.revisionN === 1 && r.body === "Review " + r.productId)).toBe(
+            true,
+          );
+          const photos = rows.filter((row) => row.state === "published");
+          expect(photos).toHaveLength(100);
+          expect(
+            photos.every((row) => row.media.filter((m) => m.status === "pending").length === 1),
+          ).toBe(true);
+          if (newUploads) {
+            expect(
+              photos.filter((row) => row.media.some((m) => m.status === "rejected")),
+            ).toHaveLength(20);
+            expect(
+              photos.filter((row) => row.media.some((m) => m.status === "published")),
+            ).toHaveLength(80);
+          }
+        });
+        const times = [];
+        for (let trial = 0; trial < (history > 101 ? 5 : 1); trial++) {
+          const start = performance.now();
+          const page = await core.moderationQueue(tenantId, 200, true);
+          times.push(performance.now() - start);
+          expect(page.map((item) => item.review.productId)).toEqual(expected);
+          expect(JSON.stringify(page)).not.toMatch(/"rating"|storageKey|sha256|Rejected edit/);
+        }
+        console.info(
+          JSON.stringify({ phase, history, waiting, ...server.rows[0], times, load: loadavg() }),
+        );
+      }
+
+      async function addPhotos(pending: boolean) {
+        const inserted = await w.pool.query(
+          `with media as (
+             insert into review_media (tenant_id, review_id, kind, storage_key, status, requires_media_approval)
+             select tenant_id, id, 'image',
+               (case when $3 then 'fresh/' else 'old/' end) || id,
+               (case when $3 then 'pending' when product_id::int % 5 = 0 then 'rejected' else 'published' end)::media_status,
+               $3
+             from review where tenant_id=$1 and product_id::int > 401
+             returning tenant_id, review_id, id, storage_key
+           )
+           insert into review_media_blob (tenant_id, media_id, storage_key, mime_type, byte_length, sha256, created_at)
+           select m.tenant_id, m.id, m.storage_key, 'image/jpeg', 20480,
+             encode(sha256(convert_to(m.storage_key,'UTF8')), 'hex'),
+             case when $3 then $2::timestamptz - interval '1 second' + r.product_id::int * interval '1 microsecond'
+               else r.submitted_at + interval '1 minute' end
+           from media m join review r on r.tenant_id = m.tenant_id and r.id = m.review_id`,
+          [...params, pending],
+        );
+        expect(inserted.rowCount).toBe(history);
+      }
+
+      await check("reviews");
+      await addPhotos(false);
+      await check("settled");
+      const rejected = await w.pool.query(
+        `with edited as (
+           update review set current_revision = 2, edited_at=submitted_at + interval '2 minutes'
+           where tenant_id=$1 and product_id::int > 401 and product_id::int % 10 = 2
+           returning tenant_id,id,edited_at
+         ), drafts as (
+           insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
+           select tenant_id, id, 2, 'Rejected edit', 'edit', 1, edited_at from edited
+           returning tenant_id,review_id,submitted_at
+         )
+         insert into decision (tenant_id,review_id,revision_n,scope,action,reason_code,evidence,
+           actor_kind,actor_id,actor_role,state_before,state_after,command_id,at)
+         select tenant_id,review_id,2,'revision','reject','unrelated','{"kind":"span","quote":"edit"}',
+           'person','fixture','moderator','published','published','reject/' || review_id,
+           submitted_at + interval '1 minute' from drafts`,
+        [tenantId],
+      );
+      expect(rejected.rowCount).toBe(Math.ceil(history / 10));
+      await check("rejected edits");
+      await addPhotos(true);
+      await check("pending uploads", true);
+    },
+    600_000,
+  );
 
   it.runIf(process.env.REVIEWS_MIXED_QUEUE_BENCHMARK === "1")(
     "times the team queue from authenticated request to parsed response",
