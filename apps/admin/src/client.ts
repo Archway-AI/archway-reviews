@@ -1608,6 +1608,8 @@ const isIssueResult = anyOf(
       loyalty_connector_missing: true,
       free_product_review: true,
       tenant_inactive: true,
+      checks_not_passed: true,
+      order_already_rewarded: true,
     }),
   }),
 );

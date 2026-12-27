@@ -95,7 +95,7 @@ describe("W2-C loyalty points incentive", () => {
       );
     }
 
-    async function review(rating: number) {
+    async function review(rating: number, orderId?: string) {
       const n = randomUUID();
       const { reviewId } = await w.core.submitReview(
         tenantId,
@@ -103,7 +103,7 @@ describe("W2-C loyalty points incentive", () => {
           subject: { kind: "product", productId: `prod-${n}` },
           content: { title: TITLE_TEXT, body: BODY_TEXT, rating },
           author: { customerId: `cust-${n}`, displayName: "Buyer", email: `b-${n}@example.com` },
-          order: { orderId: `ord-${n}`, lineItemId: `li-${n}` },
+          order: { orderId: orderId ?? `ord-${n}`, lineItemId: `li-${n}` },
           verification: { status: "verified_buyer", method: "signed_link" },
         }),
       );
@@ -284,6 +284,19 @@ describe("W2-C loyalty points incentive", () => {
     expect(second.issuance.id).toBe(first.issuance.id);
     expect(await t.deliveries(reviewId)).toHaveLength(1);
     expect(t.notified).toHaveLength(1);
+  });
+
+  it("awards points once for an order with two reviews", async () => {
+    const t = await setup();
+    const orderId = `ord-${randomUUID()}`;
+    const first = await t.review(1, orderId);
+    const second = await t.review(5, orderId);
+    expect(await t.incentives.issueForReview(t.tenantId, first)).toMatchObject({ issued: true });
+    expect(await t.incentives.issueForReview(t.tenantId, second)).toEqual({
+      issued: false,
+      reason: "order_already_rewarded",
+    });
+    expect(await t.deliveries(second)).toEqual([]);
   });
 
   it.each(["none", "disabled", "no_credential"] as const)(

@@ -214,7 +214,7 @@ async function benchmarkPages(
 }
 
 it.each(["shopify", "commerce"] as const)(
-  "reconciles one delivered order through two verified submissions, rewards and withdrawals on %s",
+  "reconciles one delivered order through two verified submissions, one reward and withdrawals on %s",
   async (host) => {
     const db = await createTestDb();
     let role;
@@ -233,6 +233,7 @@ it.each(["shopify", "commerce"] as const)(
         couponProvider,
         core,
         requests,
+        incentives,
         incentiveAutomation,
         handle,
         id,
@@ -367,7 +368,7 @@ it.each(["shopify", "commerce"] as const)(
       expect(couponProvider.issued).toHaveLength(0);
       await reconcile(visible);
       await incentiveAutomation.processDueJobs("due");
-      expect(couponProvider.issued).toHaveLength(2);
+      expect(couponProvider.issued).toHaveLength(1);
       await reconcile(visible);
 
       const bench =
@@ -398,7 +399,7 @@ it.each(["shopify", "commerce"] as const)(
       for (const review of reviews)
         await incentiveAutomation.enqueue(id, review.reviewId, "submitted");
       await incentiveAutomation.processDueJobs("replay");
-      expect(mailProvider.messages).toHaveLength(3);
+      expect(mailProvider.messages).toHaveLength(2);
       expect(couponProvider.revoked).toHaveLength(0);
       const submitted = await withTenantTransaction(role, id, (tx) =>
         tx.query(
@@ -407,17 +408,21 @@ it.each(["shopify", "commerce"] as const)(
         ),
       );
       expect(submitted.rows).toEqual([{ state: "submitted" }]);
-      expect(couponProvider.issued).toHaveLength(2);
+      expect(couponProvider.issued).toHaveLength(1);
       const { rows } = await withTenantTransaction(role, id, (tx) =>
         tx.query<{ review_id: string; coupon_code: string; emailed_at: Date }>(
           "select review_id,coupon_code,emailed_at from incentive_issuance where tenant_id=$1 and state='issued'",
           [id],
         ),
       );
-      expect(rows.map((row) => row.review_id).toSorted()).toEqual(
-        reviews.map((r) => r.reviewId).toSorted(),
-      );
-      expect(new Set(rows.map((row) => row.coupon_code)).size).toBe(2);
+      expect(rows).toHaveLength(1);
+      expect(reviews.map((r) => r.reviewId)).toContain(rows[0]!.review_id);
+      const other = reviews.find((review) => review.reviewId !== rows[0]!.review_id)!;
+      expect(await incentives.issueForReview(id, other.reviewId)).toEqual({
+        issued: false,
+        reason: "order_already_rewarded",
+      });
+      expect(couponProvider.issued).toHaveLength(1);
       for (const row of rows) {
         expect(row.emailed_at).toBeInstanceOf(Date);
         expect(couponProvider.issued).toContainEqual(

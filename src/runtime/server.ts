@@ -1197,8 +1197,14 @@ export function composeReviewsApp(
     }
     return result;
   };
+  // A review the checks held back earns its coupon once it passes: published, or edited clean.
+  const queueLateIncentive = (tenantId: string, reviewId: string) =>
+    incentiveAutomation
+      .enqueueLatePass(tenantId, reviewId)
+      .catch(() => console.error("Incentive issuance enqueue failed"));
   const baseCore = createReviewCore({
     ...common,
+    onDeadlinePublished: queueLateIncentive,
     ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
     onModerationAlertsInTx: async (db, tenantId, alerts) => {
@@ -1267,6 +1273,7 @@ export function composeReviewsApp(
           incentiveDisclosed: event.incentiveDisclosed,
           hasMedia: event.hasMedia,
         });
+        await queueLateIncentive(event.tenantId, event.reviewId);
       }
       if (event.kind === "review.submitted" && event.verifiedBuyer) {
         await incentiveAutomation
@@ -1306,6 +1313,12 @@ export function composeReviewsApp(
       refreshWidgetsIfChanged(tenantId, () => baseCore.applyConfig(tenantId, ...rest)),
     applyProfile: (tenantId, ...rest) =>
       refreshWidgetsIfChanged(tenantId, () => baseCore.applyProfile(tenantId, ...rest)),
+    // A buyer's edit sends no event of its own, and a clean one can be what earns the coupon.
+    async submitRevision(tenantId, reviewId, content, options) {
+      const result = await baseCore.submitRevision(tenantId, reviewId, content, options);
+      await queueLateIncentive(tenantId, reviewId);
+      return result;
+    },
   };
   const services = { ...common, core };
   // Optional sink for canonical events. In shadow mode it sends nothing.

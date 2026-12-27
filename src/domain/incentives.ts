@@ -80,6 +80,8 @@ export type IssuedCouponResult =
         | "program_disabled"
         | "offer_changed"
         | "order_inactive"
+        | "checks_not_passed"
+        | "order_already_rewarded"
         | "media_required"
         | "erased"
         | "loyalty_connector_missing"

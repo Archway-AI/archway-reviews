@@ -284,7 +284,7 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
             id,
             reviewInput({
               subject: { kind: "product", productId: "prod-" + i },
-              order: { orderId: "order", lineItemId: "line-" + i },
+              order: { orderId: "order-" + i, lineItemId: "line-" + i },
               content: { rating: i % 2 ? 5 : 1, body: "A simple everyday mug." },
             }),
           );

@@ -2563,7 +2563,7 @@ describe("R12 P2-05/06/07 strict list issuance, config/profile, and domain enum 
     expect(await failure(run, 200, body)).toMatchObject(invalid);
   });
 
-  it.each(["offer_changed", "order_inactive"])(
+  it.each(["offer_changed", "order_inactive", "checks_not_passed", "order_already_rewarded"])(
     "reports the incentive refusal %s",
     async (reason) => {
       const result = { issued: false, reason };
