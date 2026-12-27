@@ -783,21 +783,30 @@ export function createQaAndAiService({
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
       person(actor);
       checkId(id);
-      // No model call for an uninstalled or redacting tenant.
-      const { effectiveReason, ...review } = await run(tenant, async (db) => {
-        await assertTenantActive(db, tenant);
-        return store.decidedReview(db, tenant, id);
-      });
-      if (effectiveReason === "personal_info") {
-        throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
-      }
+      const readSource = () =>
+        run(tenant, async (db) => {
+          await assertTenantActive(db, tenant);
+          const source = await store.decidedReview(db, tenant, id);
+          if (source.effectiveReason === "personal_info") {
+            throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
+          }
+          return source;
+        });
+      const review = await readSource();
       const scrubbed: SummaryReview = {
-        ...review,
+        id: review.id,
+        revision: review.revision,
+        rating: review.rating,
         title: review.title === null ? null : redactPiiForAi(review.title),
         body: review.body === null ? null : redactPiiForAi(review.body),
       };
       await spendAiBudget(tenant, actor);
-      return validateAiDraftReply(await provider(scrubbed));
+      const draft = validateAiDraftReply(await provider(scrubbed));
+      // The provider runs outside the transaction. A decision may change even on the same revision.
+      const current = await readSource();
+      if (current.revision !== review.revision || current.decisionId !== review.decisionId)
+        throw new ReviewError("stale_revision");
+      return draft;
     },
   };
 }

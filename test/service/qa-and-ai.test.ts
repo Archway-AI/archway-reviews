@@ -330,6 +330,89 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
   });
 
+  it.each(["shopify", "commerce"] as const)(
+    "checks the source again before returning a late AI draft on %s",
+    async (host) => {
+      for (const change of ["pending", "publish", "unpublish", "erase", "uninstall"] as const) {
+        const { id } = await w.core.createTenant({ host, shopKey: `draft-${change}.example.org` });
+        const reviewId = await review(id, 2);
+        const provider = vi.fn(async (source) => {
+          expect(source).toEqual({
+            id: reviewId,
+            revision: 1,
+            rating: 2,
+            title: null,
+            body: "Review at 2 stars",
+          });
+          if (change === "erase") await w.core.eraseReview(id, reviewId);
+          else if (change === "uninstall") {
+            await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+          } else if (change === "unpublish") {
+            await w.decide(
+              id,
+              reviewId,
+              {
+                action: "unpublish",
+                reason: "unrelated",
+                evidence: { kind: "span", quote: "stars" },
+              },
+              lead,
+              "unpublish-" + reviewId,
+            );
+          } else {
+            await w.core.submitRevision(id, reviewId, { body: "Updated review", rating: 5 });
+            if (change === "publish")
+              await w.decide(id, reviewId, { action: "publish" }, lead, "edit-" + reviewId);
+          }
+          return "Thank you for your feedback.";
+        });
+        const result = qa.draftReplyForReview(id, reviewId, provider, lead);
+        if (change === "pending") {
+          await expect(result).resolves.toMatchObject({ requiresHumanApproval: true });
+        } else {
+          const codes = {
+            publish: "stale_revision",
+            unpublish: "stale_revision",
+            erase: "not_found",
+            uninstall: "illegal_transition",
+          };
+          await expect(result).rejects.toMatchObject({ code: codes[change] });
+        }
+        expect(provider).toHaveBeenCalledTimes(1);
+        expect(
+          (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+        ).toEqual([]);
+      }
+    },
+  );
+
+  it.runIf(process.env.REVIEWS_DRAFT_BENCH === "1")(
+    "measures draft round trips with a local provider",
+    async () => {
+      const { id } = await w.tenant();
+      const reviewId = await review(id, 2);
+      const generate = () => qa.draftReplyForReview(id, reviewId, async () => "Thank you.", lead);
+      await generate();
+      const samples = [];
+      const cpu = process.cpuUsage();
+      for (let i = 0; i < 101; i++) {
+        const start = performance.now();
+        const result = await generate();
+        samples.push(performance.now() - start);
+        expect(result.requiresHumanApproval).toBe(true);
+      }
+      const { user, system } = process.cpuUsage(cpu);
+      console.info(
+        JSON.stringify({
+          phase: "draft-local",
+          samples,
+          cpuMs: (user + system) / 1000,
+          rssKiB: process.resourceUsage().maxRSS,
+        }),
+      );
+    },
+  );
+
   it("provides linted, approval-only drafts without posting replies or leaking PII", async () => {
     const { id } = await w.tenant();
     const reviewId = await review(id, 2);
