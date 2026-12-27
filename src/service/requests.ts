@@ -184,6 +184,21 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
   };
 }
 
+function shipmentCoversOrder(
+  items: readonly OrderLineItemMeta[],
+  quantities: ReadonlyMap<string, number>,
+): boolean {
+  // A shipment without lines can only establish delivery of a single unit.
+  if (quantities.size === 0) {
+    return items.length === 1 && (items[0]!.quantity === undefined || items[0]!.quantity === 1);
+  }
+  return (
+    quantities.size === items.length &&
+    new Set(items.map((item) => item.lineItemId)).size === items.length &&
+    items.every(({ lineItemId, quantity = 1 }) => quantities.get(lineItemId) === quantity)
+  );
+}
+
 export interface OrderCreatedInput {
   /** Positive cancellation evidence only. An older active snapshot never reopens the order. */
   readonly cancelled?: true;
@@ -264,7 +279,12 @@ export interface RequestService {
   readonly sender: RequestSender;
   readonly importOptOuts: ReturnType<typeof createOptOutImporter>;
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
-  handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
+  /** Omit quantities for a trusted order-wide delivery. A sparse host event passes an empty map. */
+  handleFulfillmentDelivered(
+    tenantId: string,
+    orderId: string,
+    quantities?: ReadonlyMap<string, number>,
+  ): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
   handleOrderCancelled(
     tenantId: string,
@@ -555,6 +575,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     tenantId: string,
     orderId: string,
     basis: "delivered" | "fulfilled",
+    quantities?: ReadonlyMap<string, number>,
   ): Promise<void> {
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
@@ -573,6 +594,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await lockTenantRedactionGateShared(db, tenantId);
       const order = await readRequestOrder(db, tenantId, orderId, "update");
       if (!order) return null;
+      if (quantities && !shipmentCoversOrder(order.items, quantities)) return null;
 
       await markOrderTimestamp(
         db,
@@ -2104,8 +2126,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       });
     },
 
-    handleFulfillmentDelivered: (tenantId, orderId) =>
-      scheduleOrderRequest(tenantId, orderId, "delivered"),
+    handleFulfillmentDelivered: (tenantId, orderId, quantities) =>
+      scheduleOrderRequest(tenantId, orderId, "delivered", quantities),
 
     handleOrderFulfilled: (tenantId, orderId) =>
       scheduleOrderRequest(tenantId, orderId, "fulfilled"),

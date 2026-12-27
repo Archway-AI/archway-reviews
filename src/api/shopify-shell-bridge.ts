@@ -20,10 +20,10 @@ import type { IncentiveService } from "../service/incentives.ts";
 import type { SamplingService } from "../service/sampling.ts";
 import {
   extractCheckoutAttribution,
-  extractDeliveredOrderId,
+  extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isFulfilledOrderPayload,
+  isActionableFulfillment,
   canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
@@ -356,7 +356,7 @@ export function createShopifyShellBridgeHandler(
         }
 
         if (topic === "orders/fulfilled") {
-          if (!isFulfilledOrderPayload(orderBody)) {
+          if (!isActionableFulfillment(orderBody)) {
             return respond(200, { status: "ignored", tenantId });
           }
           const orderId = String(orderBody.id);
@@ -391,9 +391,10 @@ export function createShopifyShellBridgeHandler(
           return respond(200, { status: "accepted", tenantId, orderId });
         }
 
-        const orderId = extractDeliveredOrderId(topic, orderBody);
-        if (!orderId) return respond(200, { status: "ignored", tenantId });
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
+        const shipment = extractDeliveredShipment(topic, orderBody);
+        if (!shipment) return respond(200, { status: "ignored", tenantId });
+        const { orderId, quantities } = shipment;
+        await deps.requests.handleFulfillmentDelivered(tenantId, orderId, quantities);
         return respond(200, { status: "accepted", tenantId, orderId });
       } catch (error) {
         if (isTenantInactiveError(error)) {

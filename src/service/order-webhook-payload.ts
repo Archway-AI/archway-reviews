@@ -72,6 +72,11 @@ function checkoutTotal(body: Record<string, unknown>, currencyCode: string): num
   return typeof units === "number" && Number.isSafeInteger(units) && units >= 0 ? units : null;
 }
 
+function lineQuantity(value: unknown): number | null {
+  if (value === undefined) return 1;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 export function parseOrderLineItems(order: Record<string, unknown>): OrderLineItemMeta[] {
   if (!Array.isArray(order.line_items)) return [];
   const items: OrderLineItemMeta[] = [];
@@ -91,6 +96,7 @@ export function parseOrderLineItems(order: Record<string, unknown>): OrderLineIt
     items.push({
       ...(isSafeKey(variantId) ? { variantId } : {}),
       lineItemId,
+      ...(raw.quantity === undefined ? {} : { quantity: lineQuantity(raw.quantity) }),
       productId,
       title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",
       imageUrl: typeof raw.image_url === "string" ? raw.image_url : null,
@@ -366,12 +372,10 @@ export function extractReviewAttributionInput(
   };
 }
 
-export function isFulfilledOrderPayload(body: Record<string, unknown>): boolean {
+/** A shipment list alone does not establish full order fulfillment. Cancellation takes priority. */
+export function isActionableFulfillment(body: Record<string, unknown>): boolean {
   return (
-    body.id !== undefined &&
-    body.id !== null &&
-    (body.fulfillment_status === "fulfilled" ||
-      (Array.isArray(body.fulfillments) && body.fulfillments.length > 0))
+    isCancelledOrderPayload(body) || (body.id != null && body.fulfillment_status === "fulfilled")
   );
 }
 
@@ -402,13 +406,28 @@ export function canRememberCancellation(body: Record<string, unknown>): boolean 
   );
 }
 
-export function extractDeliveredOrderId(
+export function extractDeliveredShipment(
   topic: "fulfillments/update" | "fulfillment_events/create",
   body: Record<string, unknown>,
-): string | null {
+): { orderId: string; quantities: ReadonlyMap<string, number> } | null {
   if (topic === "fulfillments/update" && body.shipment_status !== "delivered") return null;
   if (topic === "fulfillment_events/create" && body.status !== "delivered") return null;
+  if (body.fulfillment_status !== undefined && body.fulfillment_status !== "fulfilled") return null;
   if (body.order_id === undefined || body.order_id === null) return null;
   const orderId = String(body.order_id).trim();
-  return orderId.length > 0 ? orderId : null;
+  if (!orderId) return null;
+
+  const quantities = new Map<string, number>();
+  if (body.line_items === undefined) return { orderId, quantities };
+  if (!Array.isArray(body.line_items) || body.line_items.length === 0) return null;
+  for (const line of body.line_items) {
+    if (!isRecord(line)) return null;
+    const id = line.id;
+    if (typeof id !== "string" && !Number.isSafeInteger(id)) return null;
+    const key = String(id);
+    const quantity = lineQuantity(line.quantity);
+    if (!isSafeKey(key) || quantity === null || quantities.has(key)) return null;
+    quantities.set(key, quantity);
+  }
+  return { orderId, quantities };
 }

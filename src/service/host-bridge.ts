@@ -11,6 +11,7 @@ import {
   type ShopLifecycleRefused,
   type TenantKey,
   type TokenCustody,
+  type TopicHandler,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -36,10 +37,10 @@ import type { IncentiveService } from "./incentives.ts";
 import type { SamplingService } from "./sampling.ts";
 import {
   extractCheckoutAttribution,
-  extractDeliveredOrderId,
+  extractDeliveredShipment,
   extractOrderCreatedInput,
   isCancelledOrderPayload,
-  isFulfilledOrderPayload,
+  isActionableFulfillment,
   canRememberCancellation,
   isOrderPayload,
   recordReviewAttribution,
@@ -381,6 +382,20 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     return data.order?.id === id;
   }
 
+  function shipmentHandler(
+    topic: "fulfillments/update" | "fulfillment_events/create",
+  ): TopicHandler {
+    return async (event) => {
+      const body = parseJsonObject(event.rawBody);
+      const shipment = body && extractDeliveredShipment(topic, body);
+      if (!shipment) return;
+      const tenantId = resolveReviewsTenantId(event.claimed.tenant);
+      const { orderId, quantities } = shipment;
+      if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+      await deps.requests.handleFulfillmentDelivered(tenantId, orderId, quantities);
+    };
+  }
+
   const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
@@ -473,7 +488,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "orders/fulfilled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || !isFulfilledOrderPayload(body)) return;
+        if (!body || !isActionableFulfillment(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         if (isCancelledOrderPayload(body)) {
@@ -498,23 +513,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
 
-      "fulfillments/update": async (event) => {
-        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
-        const body = parseJsonObject(event.rawBody);
-        if (!body) return;
-        const orderId = extractDeliveredOrderId("fulfillments/update", body);
-        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
-      },
-
-      "fulfillment_events/create": async (event) => {
-        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
-        const body = parseJsonObject(event.rawBody);
-        if (!body) return;
-        const orderId = extractDeliveredOrderId("fulfillment_events/create", body);
-        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
-        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
-      },
+      "fulfillments/update": shipmentHandler("fulfillments/update"),
+      "fulfillment_events/create": shipmentHandler("fulfillment_events/create"),
 
       "customers_email_marketing_consent/update": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);

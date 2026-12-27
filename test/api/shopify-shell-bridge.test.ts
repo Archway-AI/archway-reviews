@@ -489,6 +489,29 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       expect(transitRes.status).toBe(200);
       expect(await transitRes.json()).toEqual({ status: "ignored", tenantId: tenantA });
 
+      // A delivered shipment for a different line cannot start this order's request.
+      const otherLine = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "fulfillments/update",
+            body: JSON.stringify({
+              order_id: 88001,
+              shipment_status: "delivered",
+              line_items: [{ id: 12, quantity: 1 }],
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(otherLine.status).toBe(200);
+      const premature = await withTenantTransaction(appPool, tenantA!, (db) =>
+        db.query("select 1 from request where tenant_id = $1 and order_id = '88001'", [tenantA!]),
+      );
+      expect(premature.rows).toEqual([]);
+
       // Delivered fulfillments/update schedules a review request for order 88001.
       const deliveredRes = await app(
         signedBridgeRequest(

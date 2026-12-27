@@ -8,6 +8,7 @@ import type { Db } from "./db.ts";
 import { lockTenantRedactionGateShared, lockTenantState } from "./tenants.ts";
 
 export interface OrderLineItemMeta {
+  readonly quantity?: number | null;
   readonly variantId?: string;
   readonly lineItemId: string;
   readonly productId: string;

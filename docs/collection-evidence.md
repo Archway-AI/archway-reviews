@@ -207,6 +207,20 @@ pnpm test --maxWorkers=1 --silent=false test/service/request-early-receipt.test.
   test/service/request-bounce.test.ts test/service/r4-c-request-fencing.test.ts
 ```
 
+## Split shipments and refunds
+
+The [signed webhook tests](../test/service/requests-and-host.test.ts) use synthetic Shopify and Archway Commerce shops, isolated PostgreSQL and an in-memory mail capture. A shipment used to set the delivery timestamp for the entire order. Even an explicit partial fulfillment could start the fallback timer if the order listed a shipment.
+
+The receiver now compares one delivered shipment with every stored order line and quantity under the order lock. The line order can differ. A subset, a short quantity, duplicate IDs or an empty list cannot start a request. A delivery without a line list works only for one line of one unit. An omitted quantity, including in an older stored line, counts as one. An explicit invalid quantity cannot establish delivery. The [Shopify shell test](../test/api/shopify-shell-bridge.test.ts) also checks that the wrong line cannot trigger a request.
+
+The service does not add separate shipment notifications together. It waits for a single matching delivery or an order with `fulfillment_status` set to `fulfilled` on `orders/fulfilled`. An array of shipments alone no longer starts the fallback timer. This can delay or prevent a request if the host omits full status. An explicit cancellation or void still stops collection. In these tests the first matching delivery starts a seven-day timer, and full fulfillment starts a fourteen-day fallback. Replays leave the original schedule intact.
+
+On `orders/create` replays the paid, partially refunded and refunded buyers with consent each receive one captured invitation and one reminder. A refunded buyer without consent exits at the first step with `no_consent`. Varying a synthetic rating field has no effect. The request policy excludes refund and rating signals. These cases do not establish standalone `refunds/create` support, live host payloads, financial reconciliation or external delivery. Verify actual line identifiers, quantity conventions and complete fulfillment events on each installed host before rollout.
+
+```sh
+env -u TEST_DATABASE_URL PG_BIN=/opt/homebrew/opt/postgresql@18/bin repo-run pnpm test --maxWorkers=1 test/service/requests-and-host.test.ts test/api/shopify-shell-bridge.test.ts
+```
+
 ## Remaining evidence
 
 - Profile the 149 calls by workflow step, transaction overhead, lock wait and transport cost on a controlled worker. Test mixed-tenant contention and compare changes against an interleaved baseline.
