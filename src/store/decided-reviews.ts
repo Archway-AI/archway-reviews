@@ -37,6 +37,7 @@ export interface DecidedReviewReply {
   readonly body: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
+  readonly emailStatus?: "unconfirmed" | "queued" | "accepted";
   readonly createdAt: Date;
 }
 
@@ -70,6 +71,7 @@ export interface DecidedReviewListItem {
     readonly actorRole: string | null;
   };
   readonly replyCount: number;
+  readonly unconfirmedEmail?: boolean | undefined;
   /** The start of the newest reply. Absent from an API older than the Studio. */
   readonly latestReply?: Pick<DecidedReviewReply, "body" | "shownOnSite" | "createdAt"> | null;
   /** Where the review came from, as in `review_source`. Absent from an API older than the Studio. */
@@ -390,6 +392,8 @@ export async function decidedReviewPage(
        coalesce((select json_agg(json_build_object('attributeKey',a.attribute_key,'attributeLabel',a.attribute_label,
                                    'valueText',a.value_text,'numericScale',a.numeric_scale) order by a.attribute_key)
           from review_attribute a where a.tenant_id=r.tenant_id and a.review_id=r.id), '[]'::json) as attributes,
+       exists (select 1 from reply_command c
+               where c.tenant_id=r.tenant_id and c.review_id=r.id and c.email_status='unconfirmed') as "unconfirmedEmail",
        (select count(*)::int from reply p
          where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
        (select count(*)::int from review_media m
@@ -431,9 +435,11 @@ export async function decidedReviewPage(
         replyBody,
         replyOnSite,
         replyAt,
+        unconfirmedEmail,
         ...row
       }) => ({
         ...row,
+        ...(unconfirmedEmail ? { unconfirmedEmail } : {}),
         productName: names.get(row.productId ?? "") ?? null,
         decision: {
           id: decisionId,
@@ -459,16 +465,18 @@ export async function decidedReviewPage(
   };
 }
 
-export async function decidedReviewReplyCount(
+export async function decidedReviewReplyStats(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
-): Promise<number> {
-  const { rows } = await db.query<{ total: number }>(
-    `select count(*)::int as total from reply where tenant_id = $1 and review_id = $2`,
+) {
+  const { rows } = await db.query<{ total: number; unconfirmedEmail: boolean }>(
+    `select count(*)::int as total,
+       exists(select 1 from reply_command where tenant_id=$1 and review_id=$2 and email_status='unconfirmed') as "unconfirmedEmail"
+     from reply where tenant_id = $1 and review_id = $2`,
     [tenantId, reviewId],
   );
-  return rows[0]?.total ?? 0;
+  return rows[0]!;
 }
 
 export async function decidedReviewReplyPage(
@@ -477,16 +485,23 @@ export async function decidedReviewReplyPage(
   reviewId: string,
   page: { readonly limit: number; readonly offset: number },
 ): Promise<DecidedReviewReplyPage> {
-  const total = await decidedReviewReplyCount(db, tenantId, reviewId);
-  const { rows } = await db.query<DecidedReviewReply>(
-    `select id, body, shown_on_site as "shownOnSite", emailed, posted_at as "createdAt"
-     from reply where tenant_id = $1 and review_id = $2
-     order by posted_at, id
+  const { total } = await decidedReviewReplyStats(db, tenantId, reviewId);
+  const { rows } = await db.query<
+    Omit<DecidedReviewReply, "emailStatus"> & {
+      emailStatus: NonNullable<DecidedReviewReply["emailStatus"]> | null;
+    }
+  >(
+    `select r.id, r.body, r.shown_on_site as "shownOnSite", r.emailed, r.posted_at as "createdAt",
+       case when c.email_status='refused' then 'unconfirmed' else c.email_status end as "emailStatus"
+     from reply r left join reply_command c on c.tenant_id=r.tenant_id and c.review_id=r.review_id
+       and c.reply_id=r.id and c.email_status is not null
+     where r.tenant_id = $1 and r.review_id = $2
+     order by r.posted_at, r.id
      limit $3 offset $4`,
     [tenantId, reviewId, page.limit, page.offset],
   );
   const items = takeWithinByteBudget(
-    rows,
+    rows.map(({ emailStatus, ...reply }) => (emailStatus ? { ...reply, emailStatus } : reply)),
     MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
     page.limit,
   );

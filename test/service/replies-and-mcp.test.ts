@@ -10,6 +10,7 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { createCampaignsMailProvider } from "../../src/service/mail-providers.ts";
 import { createReplyService, type ReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { escapeReplyHtml } from "../../src/service/replies.ts";
@@ -830,7 +831,371 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     120000,
   );
 
+  it.runIf(process.env.REVIEWS_RECEIPT_BENCH === "1")(
+    "measures accepted replies and history reload under the application role",
+    async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("receipt-bench.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      const core = createReviewCore({ pool, clock: w.clock, keyring });
+      const mailProvider = new HtmlCaptureMailProvider();
+      const { sender } = createRequestService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+        mailProvider,
+      });
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret,
+        sender,
+      });
+      const samples = { post: [] as number[], history: [] as number[], replay: [] as number[] };
+      try {
+        const cpu = process.cpuUsage();
+        for (let i = 0; i < 106; i++) {
+          const input = { ...emailedReply("sam@example.com"), commandId: randomUUID() };
+          const post = () => replies.postReply(tenantId, reviewId, input, moderator);
+          const start = performance.now();
+          const posted = await post();
+          const read = performance.now();
+          const page = await core.listReviewReplies(tenantId, reviewId, { limit: 20, offset: 0 });
+          const replay = performance.now();
+          const outcome = await post().catch((error: unknown) => error);
+          const end = performance.now();
+          expect(outcome).toMatchObject({ code: "command_conflict" });
+          expect(posted.shownOnSite).toBe(false);
+          expect(page.total).toBe(i + 1);
+          expect(page.items.every((reply) => reply.emailStatus === "accepted")).toBe(true);
+          if (i >= 5) {
+            samples.post.push(read - start);
+            samples.history.push(replay - read);
+            samples.replay.push(end - replay);
+          }
+        }
+        expect(mailProvider.htmls).toHaveLength(106);
+        const usage = process.cpuUsage(cpu);
+        console.info(
+          JSON.stringify({
+            phase: "reply-email",
+            samples,
+            accepted: mailProvider.htmls.length,
+            nodeCpuMs: (usage.user + usage.system) / 1000,
+            peakKiB: process.resourceUsage().maxRSS,
+          }),
+        );
+      } finally {
+        await pool.end();
+      }
+    },
+    120000,
+  );
+
   describe("emailed reply hardening", () => {
+    it.each(["unmapped", "suppressed"] as const)(
+      "does not leave a pending receipt for a %s Campaigns request",
+      async (reason) => {
+        const { tenantId, reviewId, keyring } = await replyWorld(reason + "-email.example.com");
+        const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+        const pool = await reviewsAppPool(w.pool);
+        try {
+          const provider = createCampaignsMailProvider({
+            baseUrl: "https://campaigns.example.com",
+            adminKey: randomUUID(),
+            stream: "support",
+            workspaceIdsByTenant:
+              reason === "unmapped" ? new Map() : new Map([[tenantId, randomUUID()]]),
+            fetch: async () => Response.json({ ok: false, status: "suppressed" }),
+          });
+          const { sender } = createRequestService({
+            pool,
+            clock: w.clock,
+            keyring,
+            core: w.core,
+            senderHmacSecret,
+            appBaseUrl: "https://reviews.example.com",
+            transactionalMailProvider: provider,
+          });
+          const replies = createReplyService({
+            pool,
+            clock: w.clock,
+            keyring,
+            senderHmacSecret,
+            sender,
+          });
+          await expect(
+            replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+          ).rejects.toThrow(/Campaigns/);
+          const review = await w.core.decidedReview(tenantId, reviewId);
+          expect(review.replyCount).toBe(0);
+          expect(review).not.toHaveProperty("unconfirmedEmail");
+          expect(
+            (
+              await w.pool.query("select email_status from reply_command where tenant_id=$1", [
+                tenantId,
+              ])
+            ).rows,
+          ).toEqual([{ email_status: "refused" }]);
+        } finally {
+          await pool.end();
+        }
+      },
+    );
+
+    for (const phase of ["before claim", "inside transport"] as const) {
+      it(`keeps the sender ledger erased when removal completes ${phase}`, async () => {
+        const { tenantId, reviewId, keyring } = await replyWorld(randomUUID() + ".example.com");
+        const erase = async () => {
+          await w.core.eraseReview(tenantId, reviewId);
+          const jobs = await w.core.outbox(tenantId, { open: true });
+          await w.core.markOutboxDone(
+            tenantId,
+            jobs.map((job) => job.id),
+          );
+          await w.core.finalizeErasure(tenantId, reviewId);
+        };
+        let calls = 0;
+        const pool = await reviewsAppPool(w.pool);
+        const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+        try {
+          const requests = createRequestService({
+            pool,
+            clock: w.clock,
+            keyring,
+            core: w.core,
+            senderHmacSecret,
+            appBaseUrl: "https://reviews.example.com",
+            transactionalMailProvider: {
+              provider: "capture",
+              async sendRaw() {
+                calls++;
+                if (phase === "inside transport") await erase();
+                return { providerMessageId: "capture" };
+              },
+            },
+          });
+          const replies = createReplyService({
+            pool,
+            clock: w.clock,
+            keyring,
+            senderHmacSecret,
+            sender: {
+              async send(req) {
+                if (phase === "before claim") await erase();
+                return requests.sender.send(req);
+              },
+            },
+          });
+          const post = replies.postReply(
+            tenantId,
+            reviewId,
+            { ...emailedReply("sam@example.com"), shownOnSite: true },
+            moderator,
+          );
+          if (phase === "inside transport") {
+            await expect(post).resolves.toMatchObject({
+              shownOnSite: false,
+              notice: expect.stringMatching(/do not send/i),
+            });
+          } else {
+            await expect(post).rejects.toMatchObject({ code: "not_found" });
+          }
+          expect(calls).toBe(phase === "inside transport" ? 1 : 0);
+          expect(
+            (
+              await w.pool.query(
+                "select 1 from mail_send_idempotency where tenant_id=$1 union all select 1 from reply_command where tenant_id=$1 union all select 1 from reply where tenant_id=$1",
+                [tenantId],
+              )
+            ).rows,
+          ).toEqual([]);
+        } finally {
+          await pool.end();
+        }
+      });
+    }
+
+    it("preserves concurrent Campaigns queue and acceptance outcomes through the shared sender", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("queued.example.com");
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      const pool = await reviewsAppPool(w.pool);
+      try {
+        const provider = createCampaignsMailProvider({
+          baseUrl: "https://campaigns.example.com",
+          adminKey: randomUUID(),
+          stream: "support",
+          workspaceIdsByTenant: new Map([[tenantId, randomUUID()]]),
+          fetch: async (url, options) => {
+            const { text } = (await new Request(url, options).json()) as { text: string };
+            return Response.json({
+              ok: true,
+              status: text === "Processing." ? "queued" : "sent",
+              delivery_id: randomUUID(),
+            });
+          },
+        });
+        const { sender } = createRequestService({
+          pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          senderHmacSecret,
+          appBaseUrl: "https://reviews.example.com",
+          transactionalMailProvider: provider,
+        });
+        const replies = createReplyService({
+          pool,
+          clock: w.clock,
+          keyring,
+          senderHmacSecret,
+          sender,
+        });
+        await Promise.all(
+          ["Processing.", "Complete."].map((body) =>
+            replies.postReply(
+              tenantId,
+              reviewId,
+              { ...emailedReply("sam@example.com"), body },
+              moderator,
+            ),
+          ),
+        );
+        const { items } = await w.core.listReviewReplies(tenantId, reviewId);
+        expect(Object.fromEntries(items.map((r) => [r.body, r.emailStatus]))).toEqual({
+          "Processing.": "queued",
+          "Complete.": "accepted",
+        });
+      } finally {
+        await pool.end();
+      }
+    });
+
+    for (const host of ["shopify", "commerce"] as const) {
+      it(`gates publication on a durable email result for ${host}`, async () => {
+        const { tenantId, reviewId, keyring } = await replyWorld(
+          `receipt-${host}.example.com`,
+          host,
+        );
+        const pool = await reviewsAppPool(w.pool);
+        const core = createReviewCore({ pool, clock: w.clock, keyring });
+        const detail = () => core.decidedReview(tenantId, reviewId);
+        const history = () => core.listReviewReplies(tenantId, reviewId);
+        const current = async () => (await core.listDecidedReviews(tenantId)).items[0];
+        const status = host === "shopify" ? "queued" : "sent";
+        let calls = 0;
+        const replies: ReplyService = createReplyService({
+          pool,
+          clock: w.clock,
+          keyring,
+          senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+          sender: {
+            async send(req) {
+              calls++;
+              const id = req.idempotencyKey.slice("reply:".length);
+              await expect(replies.showReply(tenantId, id, moderator)).rejects.toMatchObject({
+                code: "command_conflict",
+                detail: { reason: "reply_email_unconfirmed" },
+              });
+              expect((await history()).items).toMatchObject([
+                { id, shownOnSite: false, emailStatus: "unconfirmed" },
+              ]);
+              expect(await detail()).toMatchObject({ replyCount: 1, unconfirmedEmail: true });
+              expect(await current()).toMatchObject({ unconfirmedEmail: true });
+              return { ok: true, status, deliveryId: "capture", provider: "capture" } as never;
+            },
+          },
+        });
+        try {
+          const input = {
+            ...emailedReply("sam@example.com"),
+            ...(host === "shopify" ? { commandId: randomUUID() } : {}),
+          };
+          const posted = await replies.postReply(tenantId, reviewId, input, moderator);
+          expect(posted.shownOnSite).toBe(false);
+          expect((await history()).items).toMatchObject([
+            {
+              id: posted.id,
+              shownOnSite: false,
+              emailStatus: status === "sent" ? "accepted" : status,
+            },
+          ]);
+          expect(await detail()).not.toHaveProperty("unconfirmedEmail");
+          expect(await current()).not.toHaveProperty("unconfirmedEmail");
+          await expect(replies.showReply(tenantId, posted.id, moderator)).resolves.toMatchObject({
+            shownOnSite: true,
+          });
+          expect(calls).toBe(1);
+          expect(
+            (
+              await pool.query(
+                "select has_column_privilege('reply_command','command_id','update') as identity, has_column_privilege('reply_command','email_status','update') as receipt",
+              )
+            ).rows,
+          ).toEqual([{ identity: false, receipt: true }]);
+        } finally {
+          await pool.end();
+        }
+      });
+    }
+
+    it("keeps a queued reply private if recording acceptance fails and refuses a replay", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("receipt-fault.example.com");
+      const pool = await reviewsAppPool(w.pool);
+      const input = {
+        ...emailedReply("sam@example.com"),
+        commandId: randomUUID(),
+        shownOnSite: true,
+      };
+      let calls = 0;
+      const replies = createReplyService({
+        pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        sender: {
+          async send() {
+            calls++;
+            return {
+              ok: true,
+              status: "queued",
+              deliveryId: "capture",
+              provider: "capture",
+            } as never;
+          },
+        },
+      });
+      try {
+        await w.pool.query(
+          "alter table reply_command add constraint simulate_receipt_failure check (email_status <> 'queued') not valid",
+        );
+        const posted = await replies.postReply(tenantId, reviewId, input, moderator);
+        expect(posted).toMatchObject({
+          shownOnSite: false,
+          notice: expect.stringMatching(/do not send/i),
+        });
+        expect((await w.core.listReviewReplies(tenantId, reviewId)).items).toMatchObject([
+          { emailStatus: "unconfirmed", shownOnSite: false },
+        ]);
+        await expect(replies.showReply(tenantId, posted.id, lead)).rejects.toMatchObject({
+          detail: { reason: "reply_email_unconfirmed" },
+        });
+        await expect(replies.postReply(tenantId, reviewId, input, moderator)).rejects.toMatchObject(
+          { detail: { reason: "reply_already_attempted" } },
+        );
+        expect(calls).toBe(1);
+      } finally {
+        await w.pool.query(
+          "alter table reply_command drop constraint if exists simulate_receipt_failure",
+        );
+        await pool.end();
+      }
+    });
+
     it("claims one command per store before dispatch and keeps the claim through an ambiguous failure", async () => {
       const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
         "reply-attempt.example.com",
@@ -882,6 +1247,13 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         ).rejects.toMatchObject({ code: "command_conflict" });
         expect(calls).toBe(1);
         expect(await replyCount()).toBe(0);
+        expect(await w.core.decidedReview(tenantId, reviewId)).toMatchObject({
+          replyCount: 0,
+          unconfirmedEmail: true,
+        });
+        expect(await w.core.decidedReview(other.tenantId, other.reviewId)).not.toHaveProperty(
+          "unconfirmedEmail",
+        );
         await expect(
           replies.postReply(
             other.tenantId,
@@ -1171,7 +1543,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         clock: w.clock,
         sender: {
           async send(req) {
-            await replies.showReply(tenantId, req.idempotencyKey.replace("reply:", ""), moderator);
+            // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
+            await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
+              tenantId,
+              req.idempotencyKey.slice("reply:".length),
+            ]);
             outboxWhileShown = await outboxCount();
             return {
               ok: false,
@@ -1202,7 +1578,11 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
         clock: w.clock,
         sender: {
           async send(req) {
-            await replies.showReply(tenantId, req.idempotencyKey.replace("reply:", ""), moderator);
+            // Simulate an old writer during rollout. The new show endpoint refuses the attempt.
+            await w.pool.query("update reply set shown_on_site=true where tenant_id=$1 and id=$2", [
+              tenantId,
+              req.idempotencyKey.slice("reply:".length),
+            ]);
             await importer.query("begin");
             await importer.query("select 1 from review where id = $1 for update", [reviewId]);
             return {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { deriveWorkspaceEmailHmac, type SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
 import { isLead, type Actor } from "../domain/actor.ts";
@@ -13,7 +14,12 @@ import { decidedReview } from "../store/qa-and-ai.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive, lockActiveTenantGeneration } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
-import { archwayContextHeaders } from "./mail-providers.ts";
+import {
+  archwayContextHeaders,
+  CampaignsMailSuppressedError,
+  CampaignsWorkspaceNotMappedError,
+  sendReplyEmail,
+} from "./mail-providers.ts";
 
 export interface ReplyRecord {
   readonly id: string;
@@ -34,7 +40,7 @@ export interface PostedReply extends ReplyRecord {
 
 // MCP callers read this too, and a failed commit can leave the reply either shown or not.
 const EMAILED_NOT_SHOWN =
-  "The email was sent, so do not send it again. The reply may not be on your site. Check it in Reviews: on a published review, Show on site puts it there without an email, unless the store has closed.";
+  "The email service accepted the request, so do not send it again. The reply may not be on your site. Check it in Reviews: on a published review, Show on site puts it there without an email, unless the store has closed.";
 
 export interface PostReplyInput {
   /** Reuse for retries of a single draft. Previously accepted commands fail closed. */
@@ -250,6 +256,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       }
       const now = clock.now();
       const emailing = input.emailed && sender !== undefined;
+      // Older clients have no retry key. They still need a receipt to gate publication.
+      const attemptId = commandId ?? (emailing ? randomUUID() : undefined);
 
       let lifecycleGeneration: string | undefined;
       let productId: string | null = null;
@@ -277,12 +285,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           [tenantId, reviewId, input.shownOnSite && !emailing, input.emailed, body, actor.id, now],
         );
         const inserted = rows[0]!;
-        if (commandId !== undefined) {
+        if (attemptId !== undefined) {
           // A conflict rolls back the tentative reply before any public event or send.
           const claim = await db.query(
-            `insert into reply_command (tenant_id, command_id, review_id, reply_id)
-             values ($1,$2,$3,$4) on conflict do nothing`,
-            [tenantId, commandId, reviewId, inserted.id],
+            `insert into reply_command (tenant_id, command_id, review_id, reply_id, email_status)
+             values ($1,$2,$3,$4,$5) on conflict do nothing`,
+            [tenantId, attemptId, reviewId, inserted.id, emailing ? "unconfirmed" : null],
           );
           if (claim.rowCount !== 1)
             throw new ReviewError("command_conflict", { reason: "reply_already_attempted" });
@@ -302,6 +310,24 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       });
 
       if (!input.emailed || !input.recipientEmail || !sender) return reply;
+
+      // The provider is outside the transaction. Never recreate an erased command or
+      // turn a failed receipt write into a retry of an accepted send.
+      async function recordOutcome(status: "refused" | "queued" | "accepted"): Promise<boolean> {
+        try {
+          const saved = await withTenantTransaction(pool, tenantId, (db) =>
+            db.query(
+              `update reply_command set email_status=$4
+               where tenant_id=$1 and review_id=$2 and reply_id=$3 and email_status='unconfirmed'`,
+              [tenantId, reviewId, reply.id, status],
+            ),
+          );
+          return saved.rowCount === 1;
+        } catch {
+          console.error("Could not record the reply email outcome");
+          return false;
+        }
+      }
 
       const withdraw = (cause: unknown) =>
         withTenantTransaction(pool, tenantId, (db) =>
@@ -333,7 +359,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
 
       let result: Awaited<ReturnType<typeof sender.send>>;
       try {
-        result = await sender.send({
+        result = await sendReplyEmail(sender, {
           idempotencyKey: `reply:${reply.id}`,
           workspaceId: tenantId,
           tenantKey: tenantId,
@@ -357,16 +383,37 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           metadata: { sourceApp: "reviews" },
         });
       } catch (error) {
-        throw await withdraw(error);
+        const failure = await withdraw(error);
+        if (
+          error instanceof CampaignsMailSuppressedError ||
+          error instanceof CampaignsWorkspaceNotMappedError
+        )
+          await recordOutcome("refused");
+        throw failure;
       }
       if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
-        throw await withdraw(
+        const failure = await withdraw(
           new ReviewError("invalid_command", {
             reason: "reply_not_delivered",
             status: result.status,
             ...(result.suppressReason ? { suppressReason: result.suppressReason } : {}),
           }),
         );
+        if (
+          result.status === "rejected" ||
+          result.status === "suppressed" ||
+          result.status === "paused_deliverability"
+        ) {
+          await recordOutcome("refused");
+        }
+        throw failure;
+      }
+      if (!(await recordOutcome(result.status === "queued" ? "queued" : "accepted"))) {
+        return {
+          ...reply,
+          notice:
+            "The email provider accepted the request but we could not confirm the saved status. Do not send it again. Check the latest review before taking further action.",
+        };
       }
       if (!input.shownOnSite) return reply;
       // The email is out. A failed call would be sent again, and the buyer emailed twice.
@@ -382,9 +429,12 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         console.error("An emailed reply could not be shown on the site", code);
-        const notice = expectedSource
-          ? "The email was sent, so do not send it again. Check the latest review and the reply before deciding whether to show it on your site."
-          : EMAILED_NOT_SHOWN;
+        const notice =
+          result.status === "queued"
+            ? "The email was queued, so do not send it again. The reply may not be on your site. Check the latest review before deciding whether to show it."
+            : expectedSource
+              ? "The email service accepted the request, so do not send it again. Check the latest review and the reply before deciding whether to show it on your site."
+              : EMAILED_NOT_SHOWN;
         return { ...reply, notice };
       }
     },
@@ -402,15 +452,21 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           replyId,
           options?.reviewId,
         );
-        const { rows } = await db.query<ReplyRecord>(
+        const { rows } = await db.query<ReplyRecord & { awaitingConfirmation: boolean }>(
           `select
+             exists (select 1 from reply_command c
+                     where c.tenant_id=r.tenant_id and c.review_id=r.review_id and c.reply_id=r.id
+                       and c.email_status in ('unconfirmed','refused')) as "awaitingConfirmation",
              id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
              author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"
-           from reply where tenant_id = $1 and id = $2 for update`,
+           from reply r where tenant_id = $1 and id = $2 for update`,
           [tenantId, replyId],
         );
-        const reply = rows[0];
-        if (!reply) throw new ReviewError("not_found");
+        if (!rows[0]) throw new ReviewError("not_found");
+        const { awaitingConfirmation, ...reply } = rows[0];
+        if (awaitingConfirmation) {
+          throw new ReviewError("command_conflict", { reason: "reply_email_unconfirmed" });
+        }
         // Only an emailed reply: one imported as private stays private.
         if (!reply.emailed) {
           throw new ReviewError("command_conflict", { reason: "reply_not_emailed" });

@@ -1,4 +1,10 @@
-import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type {
+  MailProviderDispatch,
+  MailProviderSendPayload,
+  SendEmailResult,
+  SenderPort,
+} from "@archwayai/sender-port";
 import { createHash, randomUUID } from "node:crypto";
 import { signAwsV4Request } from "../domain/aws-sigv4.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
@@ -173,6 +179,21 @@ export class CampaignsWorkspaceNotMappedError extends Error {
   }
 }
 
+// The shared sender maps any accepted transport to "sent". Preserve an explicit
+// Campaigns queue receipt for this call without changing its retry or storage contract.
+const replyOutcome = new AsyncLocalStorage<{ key: string; queued: boolean }>();
+
+export async function sendReplyEmail(
+  sender: Pick<SenderPort, "send">,
+  request: Parameters<SenderPort["send"]>[0],
+): Promise<SendEmailResult> {
+  const outcome = { key: `${request.workspaceId}:${request.idempotencyKey}`, queued: false };
+  const result = await replyOutcome.run(outcome, () => sender.send(request));
+  return result.ok && result.status === "sent" && outcome.queued
+    ? { ...result, status: "queued" }
+    : result;
+}
+
 export function createCampaignsMailProvider(options: {
   baseUrl: string;
   adminKey: string;
@@ -227,7 +248,17 @@ export function createCampaignsMailProvider(options: {
         if (isRecord(result)) {
           if (result.ok === true && (result.status === "sent" || result.status === "queued")) {
             const id = result.provider_message_id ?? result.delivery_id;
-            if (typeof id === "string" && id.trim()) return { providerMessageId: id };
+            if (typeof id === "string" && id.trim()) {
+              const receipt = replyOutcome.getStore();
+              if (
+                stream === "support" &&
+                result.status === "queued" &&
+                receipt &&
+                receipt.key === payload.idempotencyKey
+              )
+                receipt.queued = true;
+              return { providerMessageId: id };
+            }
           }
           if (result.ok === false && result.status === "suppressed") {
             throw new CampaignsMailSuppressedError(

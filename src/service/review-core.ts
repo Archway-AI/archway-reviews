@@ -95,7 +95,7 @@ import {
   decidedReviewPage,
   decidedRatingSnapshot,
   decidedReviewExport,
-  decidedReviewReplyCount,
+  decidedReviewReplyStats,
   decidedReviewReplyPage,
   MAX_DECIDED_RESPONSE_BYTES,
   type DecidedReviewFilter,
@@ -347,6 +347,7 @@ export interface DecidedReviewView {
   readonly flags: readonly FlagView[];
   /** Reply bodies are paged through `listReviewReplies`, never embedded. */
   readonly replyCount: number;
+  readonly unconfirmedEmail?: boolean;
 }
 
 export interface ReviewReplyListOptions {
@@ -2863,7 +2864,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const revision = await revisionWithRating(db, reviewId, n);
         if (!revision) throw new ReviewError("not_found");
         const flags = await flagsFor(db, reviewId, n);
-        const replyCount = await decidedReviewReplyCount(db, tenantId, reviewId);
+        const { total: replyCount, unconfirmedEmail } = await decidedReviewReplyStats(
+          db,
+          tenantId,
+          reviewId,
+        );
         const names = await storedProductNames(db, tenantId, [review.productId]);
         const view = {
           id: review.id,
@@ -2876,6 +2881,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           },
           decision: shownDecision(effective),
           replyCount,
+          ...(unconfirmedEmail ? { unconfirmedEmail } : {}),
         };
         const shownFlags = flags.map((flag) => ({
           ...flag,
