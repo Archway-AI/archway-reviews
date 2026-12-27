@@ -104,7 +104,7 @@ async function inspect(
   expectedSource: Vendor["expectedSource"],
 ) {
   return withRepeatableReadTenantTransaction(pool, tenant, async (db) => {
-    const { rows } = await db.query(
+    const { rows } = await db.query<{ baseline: Buffer; prefix: Buffer }>(
       `select count(*)::int as linked, count(distinct r.id)::int as identities,
         count(*) filter (where r.source::text=$5
           and r.product_id=case when i=$3 then '99' else (i%7+1)::text end
@@ -118,13 +118,15 @@ async function inspect(
             and r.held_back_as is null and d.action='publish' and d.actor_kind='import'
             and d.revision_n=1 and d.state_after='published' end)::int as matched,
         sha256(convert_to(string_agg(r.id::text||coalesce(d.id::text,''),',' order by i)
+          filter(where i<$6),'UTF8')) as baseline,
+        sha256(convert_to(string_agg(r.id::text||coalesce(d.id::text,''),',' order by i)
           filter(where i<$4),'UTF8')) as prefix
        from generate_series(0,$2::int-1) g(i)
        join review_external_ref f on f.tenant_id=$1 and f.source=$5 and f.source_id='r'||i
        join review r on r.tenant_id=f.tenant_id and r.id=f.review_id
        join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id and v.n=1
        left join decision d on d.tenant_id=r.tenant_id and d.review_id=r.id`,
-      [tenant, count, fault, committed, expectedSource],
+      [tenant, count, fault, committed, expectedSource, baseline],
     );
     expect(rows[0]).toMatchObject({ linked: count, identities: count, matched: count });
     const state = await db.query(
@@ -136,7 +138,8 @@ async function inspect(
          (select count(*)::int from request where tenant_id=$1) as requests,
          (select count(*)::int from mail_send_idempotency where tenant_id=$1) as emails,
          (select count(*)::int from sms_send_idempotency where tenant_id=$1) as sms,
-         (select count(*)::int from reply_command where tenant_id=$1) as replies,
+         (select count(*)::int from reply where tenant_id=$1) as replies,
+         (select count(*)::int from reply_command where tenant_id=$1) as reply_commands,
          count(*)::int as jobs,
          count(*) filter (where j.cause='publish' and j.done_at is null
             and j.kind in ('sync_rating','rewrite_widget_metafield','purge_cdn','revalidate_storefront')
@@ -157,13 +160,16 @@ async function inspect(
         emails: 0,
         sms: 0,
         replies: 0,
+        reply_commands: 0,
         jobs: 4 * published,
         open: 4 * published,
         unique_jobs: 4 * published,
       },
     ]);
-    expect(Buffer.isBuffer(rows[0]!.prefix)).toBe(true);
-    return rows[0]!.prefix as Buffer;
+    const { baseline: baselineHash, prefix } = rows[0]!;
+    expect(Buffer.isBuffer(baselineHash)).toBe(true);
+    expect(Buffer.isBuffer(prefix)).toBe(true);
+    return { baseline: baselineHash, prefix };
   });
 }
 
@@ -207,7 +213,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
       await measure(phase, () =>
         owner.pool.query(
           `analyze review, review_revision, review_external_ref, import_batch, decision, outbox,
-            remoderation_item, request, mail_send_idempotency, sms_send_idempotency, reply_command`,
+            remoderation_item, request, mail_send_idempotency, sms_send_idempotency, reply, reply_command`,
         ),
       );
     }
@@ -257,6 +263,18 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
         publishedOnImport: before.published,
         queuedForModeration: baseline - before.published,
       });
+      const verify = async (count: number, expected: ReturnType<typeof reference>) => {
+        const hashes = await inspect(pool, id, count, expected.published, expectedSource);
+        expect(
+          reconcileRatings(
+            expected.products,
+            await core.exportReviewRatings(id, { state: "published" }),
+          ).differences,
+        ).toEqual([]);
+        return hashes;
+      };
+      await refreshStatistics("analyze-baseline");
+      const originalIds = await measure("check-baseline", () => verify(baseline, before));
       w.clock.advance(DAY);
       await w.pool.query(
         "alter table outbox add constraint switch_fault check (product_id <> '99') not valid",
@@ -273,17 +291,10 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
         { source: expectedSource, status: "failed", counts: null },
         { source: expectedSource, status: "completed" },
       ]);
-      const verify = async (count: number, expected: ReturnType<typeof reference>) => {
-        const prefix = await inspect(pool, id, count, expected.published, expectedSource);
-        expect(
-          reconcileRatings(
-            expected.products,
-            await core.exportReviewRatings(id, { state: "published" }),
-          ).differences,
-        ).toEqual([]);
-        return prefix;
-      };
-      const prefix = await measure("check-committed-prefix", () => verify(committed, partial));
+      const committedIds = await measure("check-committed-prefix", () =>
+        verify(committed, partial),
+      );
+      expect(committedIds.baseline).toEqual(originalIds.baseline);
       await measure("retry-preview", async () => {
         const preview = await svc.previewCsv!(id, source, delta.chunks[0]!);
         expect(preview.rows).toHaveLength(size - start);
@@ -326,7 +337,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
         after.products.map((p) => ({ productId: p.id })),
       );
       const reconcile = async () => {
-        expect(await verify(size, after)).toEqual(prefix);
+        expect(await verify(size, after)).toEqual(committedIds);
         expect((await groups.rollup(id, "1")).histogram).toEqual(after.group);
         expect(await svc.listImports(id)).toMatchObject([
           { source: expectedSource, batchId: done.batchId, status: "completed" },
