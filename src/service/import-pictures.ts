@@ -115,11 +115,14 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   const startFetchesForMs = deps.startFetchesForMs ?? START_FETCHES_FOR_MS;
 
   async function readRows(tenantId: string, input: ImportPicturesInput): Promise<PictureRow[]> {
-    const { normalize } = CSV_IMPORT_FORMATS[input.source];
+    const { normalize, source } = CSV_IMPORT_FORMATS[input.source];
     const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
     const rows: PictureRow[] = [];
     let index = -1;
-    for await (const { record } of streamCsvRecords([input.payload], { strictColumns: true })) {
+    for await (const { record } of streamCsvRecords([input.payload], {
+      strictColumns: true,
+      source,
+    })) {
       index++;
       if (index < input.from) continue;
       const row = normalize(record);

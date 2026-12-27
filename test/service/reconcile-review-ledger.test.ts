@@ -58,15 +58,18 @@ async function fixture(
   host: LedgerScope["host"],
   first: string[],
   last: string[],
-  { bom, replies }: { bom?: boolean; replies?: boolean } = {},
+  {
+    bom,
+    replies,
+    header = headers[vendor],
+  }: { bom?: boolean; replies?: boolean; header?: string } = {},
 ) {
   const store = "private-store-" + ++n;
   const { id } = await core.createTenant({ host, shopKey: store });
   const scope = { vendor, host, store, account: "private-vendor-account" };
   function file(rows: string[], later: boolean) {
     const csv = Buffer.from(
-      (bom ? "\uFEFF" : "") +
-        [headers[vendor] + (replies ? replyHeaders[vendor] : ""), ...rows].join("\n"),
+      (bom ? "\uFEFF" : "") + [header + (replies ? replyHeaders[vendor] : ""), ...rows].join("\n"),
     );
     const info = {
       ...scope,
@@ -98,6 +101,28 @@ async function fixture(
     });
   return { a, b, id, pin, receive };
 }
+
+it("reconciles translated headers without dropping a held review", async () => {
+  const before = [text("a", "Hola")];
+  const after = [...before, text("b", "Otra", "oculta")];
+  const { a, b, pin, receive } = await fixture("okendo", "commerce", before, after, {
+    header:
+      "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Fecha de la reseña,Nombre del autor",
+  });
+  await receive(a);
+  await receive(b);
+  expect(await reconcileReviewLedger(pool, pin, a, b)).toMatchObject({
+    needsReview: true,
+    source: { unchanged: 1, onlyInFinal: 1, unresolvedRows: 1 },
+    snapshot: {
+      identities: 2,
+      linked: 2,
+      sourceHeld: 1,
+      observedHeld: 1,
+      visibilityDifferences: 0,
+    },
+  });
+});
 
 it.each(cases)(
   "compares $vendor outcomes by source identity on $host without undoing holds or erasure",

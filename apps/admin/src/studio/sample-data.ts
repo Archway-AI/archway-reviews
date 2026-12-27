@@ -7568,6 +7568,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
             : normalizeYotpoRecord;
       for await (const { record, rowIndex } of streamCsvRecords([input.payload], {
         strictColumns: true,
+        source: importSource(input.format),
       })) {
         const row = parse(record);
         const conflict = row && importRowConflict(row);

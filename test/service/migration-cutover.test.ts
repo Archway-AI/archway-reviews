@@ -62,6 +62,64 @@ function importFixture(pool: World["pool"], clock: World["clock"]) {
 }
 
 it.each(cases)(
+  "previews, imports and blocks repeat Spanish $source files on $host with private holds",
+  async ({ host, source, product }) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { core, svc } = importFixture(pool, w.clock);
+      const { id } = await core.createTenant({ host, shopKey: "synthetic.example.com" });
+      const header =
+        "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Fecha de la reseña,Estado de la reseña,Respuesta del comercio,Respuesta pública,Reseña incentivada";
+      const rows = [
+        `a,${product},1,"No,\nno",2026-11-29T00:30:00+02:00,published,Gracias,false,no`,
+        `b,${product},5,Bien,2026-11-29,publicada,,,no`,
+        `c,${product},4,Regalo,2026-11-29,published,,,sí`,
+      ];
+      const csv = [header, ...rows].join("\r\n");
+      const ambiguous = [header + ",Estado de la reseña", rows[0] + ",published"].join("\r\n");
+      await expect(svc.previewCsv!(id, source, ambiguous)).rejects.toMatchObject({
+        detail: { reason: "csv_duplicate_columns" },
+      });
+      const preview = await svc.previewCsv!(id, source, csv);
+      expect(preview.rows).toMatchObject([
+        { action: "create", rating: 1, productId: "42", privateReply: true },
+        { action: "hold", reason: "unconfirmed_visibility" },
+        { action: "hold", reason: "disclosure" },
+      ]);
+      expect(await svc.listImports(id)).toEqual([]);
+      const receive = () =>
+        svc.importCsvStream(id, {
+          source,
+          ...csvImportHashes(source, csv),
+          chunks: [csv.slice(0, 10), csv.slice(10)],
+          batchSize: 1,
+        });
+      const batch = await receive();
+      expect(batch.counts).toMatchObject({ created: 3, publishedOnImport: 1 });
+      await expect(receive()).rejects.toMatchObject({
+        code: "command_conflict",
+        detail: { reason: "import_batch_already_completed" },
+      });
+      expect(await svc.listImports(id)).toMatchObject([{ batchId: batch.batchId }]);
+      w.clock.advance(20 * DAY);
+      expect(await core.sweepDeadlines(id)).toEqual([]);
+      expect(await core.exportReviewRatings(id, { state: "published" })).toMatchObject([
+        { id: "42", scope: "product", stars: [1, 0, 0, 0, 0] },
+      ]);
+      const replies = await w.pool.query(
+        "select shown_on_site,emailed from reply where tenant_id=$1",
+        [id],
+      );
+      expect(replies.rows).toEqual([{ shown_on_site: false, emailed: false }]);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+it.each(cases)(
   "withdraws only the restricted $source reply while both reviews stay published on $host",
   async ({ host, source, header, visible, product }) => {
     const w = await createWorld();

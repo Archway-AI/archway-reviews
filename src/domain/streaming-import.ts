@@ -1,5 +1,6 @@
 import { ReviewError } from "./errors.ts";
-import { csvColumn } from "./csv-vendors.ts";
+import { csvColumn, type ImportSource } from "./csv-vendors.ts";
+import { importColumns } from "./csv-headings.ts";
 
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_BYTES = 128 * 1024;
@@ -8,6 +9,7 @@ const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 const DECODE_SLICE_SIZE = 16 * 1024;
 
 export interface StreamingCsvOptions {
+  readonly source?: ImportSource;
   /** Studio can report ambiguous data before import without changing legacy parsing. */
   readonly strictColumns?: boolean;
   readonly maxColumns?: number;
@@ -17,6 +19,7 @@ export interface StreamingCsvOptions {
 }
 
 export interface CsvRecord {
+  /** Normalized source names, before any vendor-specific aliases in record. */
   readonly headers: readonly string[];
   /** Zero-based among nonblank data rows. */
   readonly rowIndex: number;
@@ -106,6 +109,8 @@ export async function* streamCsvRecords(
   );
 
   let headers: readonly string[] | undefined;
+  let columns: readonly string[] = [];
+  let strictRows = false;
   let template: Record<string, string> = {};
   let rowIndex = 0;
   let cells: string[] = [];
@@ -131,18 +136,16 @@ export async function* streamCsvRecords(
     if (!values.some((value) => value !== "")) return;
     if (!headers) {
       headers = Object.freeze(values.map(csvColumn));
-      if (options.strictColumns && new Set(headers).size !== headers.length) {
-        throw invalidCsv("csv_duplicate_columns");
-      }
+      ({ columns, strictRows } = importColumns(headers, options.source, options.strictColumns));
       // Install own data properties once, including names like __proto__.
-      template = Object.fromEntries(headers.map((name) => [name, ""]));
+      template = Object.fromEntries(columns.map((name) => [name, ""]));
       return;
     }
-    if (options.strictColumns && values.length !== headers.length) {
+    if (strictRows && values.length !== headers.length) {
       throw invalidCsv("csv_column_count");
     }
     const record = { ...template };
-    for (let i = 0; i < headers.length; i++) record[headers[i]!] = values[i] ?? "";
+    for (let i = 0; i < columns.length; i++) record[columns[i]!] = values[i] ?? "";
     return { headers, rowIndex: rowIndex++, record };
   }
 

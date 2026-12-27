@@ -235,6 +235,23 @@ describe("pictures of imported reviews", () => {
     expect(await shop.media()).toHaveLength(1);
   });
 
+  it("matches translated Yotpo pictures by ID and checks status before fetching", async () => {
+    const shop = await setup("picture-headings");
+    await shop.importYotpo(yotpoPictureFile(4));
+    const translated = (status: string) =>
+      [
+        "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,URL de imágenes",
+        `x,42,4,Original,${status},${picture(7)}`,
+      ].join("\n");
+    expect(await shop.copy(translated("oculta"), 0, undefined, "yotpo_csv")).toMatchObject({
+      added: 0,
+    });
+    expect(shop.fetched).toEqual([]);
+    expect(await shop.copy(translated("published"), 0, undefined, "yotpo_csv")).toMatchObject({
+      added: 1,
+    });
+  });
+
   it("blocks picture transfers from a rejected Yotpo rating conflict even for an existing public review", async () => {
     const shop = await setup("photo-score");
     await shop.importYotpo(yotpoPictureFile(4));

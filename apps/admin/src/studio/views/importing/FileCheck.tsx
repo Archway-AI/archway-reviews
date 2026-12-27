@@ -44,8 +44,8 @@ export function FileCheck({ source, text }: { source: CheckedSource; text: strin
         <p>Checking this file in your browser…</p>
       ) : !report ? (
         <p role="alert">
-          Could not preview the file. Check for repeated column names, uneven rows, broken quotes or
-          a file over 20 MB before importing.
+          Could not preview the file. Check for repeated or unsupported column names, uneven rows,
+          broken quotes or a file over 20 MB before importing.
         </p>
       ) : !report.total ? (
         <p>No review rows found. Check the header and the selected file.</p>

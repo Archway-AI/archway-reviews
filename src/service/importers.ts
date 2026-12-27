@@ -1638,7 +1638,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         s && /^[a-z0-9_:/.-]{1,160}$/i.test(s) ? s : null;
       let normalizedIndex = offset;
       const id = randomUUID();
-      const records = streamCsvRecords([payload], { strictColumns: true });
+      const records = streamCsvRecords([payload], { strictColumns: true, source: format.source });
       // No writes to reviews, outbox, contacts or import_batch. Matching is a forecast.
       await withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
@@ -1797,9 +1797,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      const { normalize } = format;
+      const { normalize, source } = format;
       async function* normalized(): AsyncGenerator<NormalizedImportRow> {
-        for await (const { record } of streamCsvRecords(input.chunks)) {
+        for await (const { record } of streamCsvRecords(input.chunks, { source })) {
           const row = withRecordLanguage(normalize(record), record);
           if (row) yield row;
         }

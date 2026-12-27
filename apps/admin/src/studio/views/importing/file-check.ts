@@ -82,9 +82,14 @@ export async function checkFile(source: CheckedSource, text: string, signal: Abo
     item.count++;
     if (item.examples.length < 3) item.examples.push(result.total);
   }
-  const rows = streamCsvRecords([text], { strictColumns: true, maxTotalBytes: 20 * 1024 * 1024 });
-  for await (const { headers, record } of rows) {
+  const rows = streamCsvRecords([text], {
+    source: `import_${source}`,
+    strictColumns: true,
+    maxTotalBytes: 20 * 1024 * 1024,
+  });
+  for await (const { record } of rows) {
     if (result.total === 0) {
+      const headers = Object.keys(record);
       result.hasStatus = status.some((field) => headers.includes(field));
       videos = headers.filter((key) => /video.*(url|link)|^videos?$/.test(key));
       variants = headers.filter((key) => /variant|recommend/.test(key));

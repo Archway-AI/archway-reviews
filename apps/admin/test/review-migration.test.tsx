@@ -28,6 +28,44 @@ const yotpo = [
 ].join("\r\n");
 
 describe("Local CSV preview", () => {
+  it.each(["yotpo", "judgeme", "okendo"] as const)(
+    "checks translated %s columns in both previews",
+    async (format) => {
+      const payload = [
+        "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña,Respuesta del comercio,Respuesta pública,Reseña incentivada",
+        "a,42,1,Mala,published,Gracias,true,no",
+        "b,42,5,Buena,publicada,Privado,sí,no",
+        "c,42,4,Otra,published,,,sí",
+      ].join("\n");
+      expect(await checkFile(format, payload, signal)).toMatchObject({
+        total: 3,
+        product: 3,
+        published: 1,
+        held: 2,
+        hasStatus: true,
+        publishedStars: { product: [1, 0, 0, 0, 0] },
+        publicReplies: 1,
+        privateReplies: 1,
+        issues: {
+          visibility: { examples: [2] },
+          disclosure: { examples: [3] },
+          rating: { count: 0 },
+        },
+      });
+      const sample = await createSampleReviewsAdminClient().previewImport({ format, payload });
+      expect(sample.rows).toMatchObject([
+        { action: "create", rating: 1 },
+        { action: "hold", privateReply: true },
+        { action: "hold" },
+      ]);
+      await expect(
+        checkFile(format, "Estado de la reseña," + payload, signal),
+      ).rejects.toMatchObject({
+        detail: { reason: "csv_duplicate_columns" },
+      });
+    },
+  );
+
   it("excludes inconsistent Yotpo scores from the projected public counts", async () => {
     const r = await checkFile(
       "yotpo",
@@ -148,6 +186,20 @@ describe("Local CSV preview", () => {
   });
   it("stops a superseded scan", async () => {
     await expect(checkFile("yotpo", yotpo, AbortSignal.abort())).rejects.toThrow();
+  });
+  it("warns about unsupported translated columns without displaying their contents", async () => {
+    vi.useFakeTimers();
+    const view = mount(
+      <FileCheck source="yotpo" text={"Puntuación de la reseña,Notas internas\n5,Confidencial"} />,
+    );
+    mounted.push(view);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "unsupported column names",
+    );
+    expect(view.container.textContent).not.toMatch(/Confidencial|Notas internas/);
   });
   it("discards stale results as soon as the source changes", async () => {
     vi.useFakeTimers();

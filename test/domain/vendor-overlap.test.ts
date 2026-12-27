@@ -45,6 +45,28 @@ function describeFile(
   };
 }
 
+it("matches translated IDs without concealing a changed source schema in the ledger", async () => {
+  const data = "\na,42,4,Fine,published";
+  const native = [
+    Buffer.from("Review ID,Product ID,Review Score,Review Content,Review Status" + data),
+  ];
+  const translated = [
+    Buffer.from(
+      "ID de la reseña,ID del producto,Puntuación de la reseña,Contenido de la reseña,Estado de la reseña" +
+        data,
+    ),
+  ];
+  const compare = (before: Buffer[]) =>
+    compareReviewExports(
+      describeFile("yotpo", "shopify", false, 1, before),
+      before,
+      describeFile("yotpo", "shopify", true, 1, translated),
+      translated,
+    );
+  expect(await compare(native)).toMatchObject({ changed: 1, unchanged: 0, unresolvedRows: 0 });
+  expect(await compare(translated)).toMatchObject({ changed: 0, unchanged: 1, unresolvedRows: 0 });
+});
+
 for (const { vendor, header } of cases) {
   const row = 'private-id,15,4,"one, two",published,,initial reply,false';
   const before = [

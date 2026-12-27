@@ -26,6 +26,7 @@ import { parseReplySource } from "../domain/reply-source.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
 import {
+  CSV_IMPORT_FORMATS,
   csvImportHashes,
   type CsvImportFormat,
   type ImportPart,
@@ -290,9 +291,12 @@ const CSV_STREAM_FORMATS = {
 
 const CSV_RECORDS_PER_TICK = 500;
 
-async function assertCsvParses(csv: string): Promise<void> {
+async function assertCsvParses(csv: string, format: CsvImportFormat): Promise<void> {
   let records = 0;
-  for await (const _ of streamCsvRecords([csv], { strictColumns: true })) {
+  for await (const _ of streamCsvRecords([csv], {
+    strictColumns: true,
+    source: CSV_IMPORT_FORMATS[format].source,
+  })) {
     void _;
     if (++records % CSV_RECORDS_PER_TICK === 0) await setImmediate();
   }
@@ -307,7 +311,7 @@ export async function runImport(
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
-  await assertCsvParses(payload);
+  await assertCsvParses(payload, source);
   return importer.importCsvStream(tenantId, {
     source,
     chunks: [payload],
@@ -920,7 +924,7 @@ export function createAdminModerationHandler(
               formats: Object.keys(CSV_STREAM_FORMATS),
             });
           }
-          await assertCsvParses(body.payload);
+          await assertCsvParses(body.payload, CSV_STREAM_FORMATS[body.format]);
           return jsonResponse(
             200,
             await deps.importPictures.copyPictures(auth.tenantId, {

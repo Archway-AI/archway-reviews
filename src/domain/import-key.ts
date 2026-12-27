@@ -1,4 +1,5 @@
 import { normalizeLanguageTag } from "./locales.ts";
+import { importColumns } from "./csv-headings.ts";
 import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
@@ -127,13 +128,14 @@ const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
  */
 export function* csvRecords(
   csvText: string,
-  options: { readonly maxTotalBytes?: number } = {},
+  options: { readonly maxTotalBytes?: number; readonly source?: ImportSource } = {},
 ): Generator<Record<string, string>> {
   const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_CSV_TOTAL_BYTES;
   if (Buffer.byteLength(csvText, "utf8") > maxTotalBytes) {
     throw new ReviewError("invalid_content", { reason: "csv_total_too_large" });
   }
-  let headers: string[] | null = null;
+  let headers: readonly string[] | null = null;
+  let strictRows = false;
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
@@ -157,8 +159,11 @@ export function* csvRecords(
       if (cells.length > MAX_CSV_COLUMNS) {
         throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
       }
-      headers = cells.map(csvColumn);
+      ({ columns: headers, strictRows } = importColumns(cells.map(csvColumn), options.source));
       return;
+    }
+    if (strictRows && cells.length !== headers.length) {
+      throw new ReviewError("invalid_content", { reason: "csv_column_count" });
     }
     const rec: Record<string, string> = {};
     for (let c = 0; c < headers.length; c++) {
@@ -181,6 +186,10 @@ export function* csvRecords(
           countRowBytes(1);
           i++;
         } else {
+          const next = csvText[i + 1];
+          if (options.source && next && next !== "," && next !== "\r" && next !== "\n") {
+            throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+          }
           inQuotes = false;
         }
       } else {
@@ -190,6 +199,9 @@ export function* csvRecords(
         throw new ReviewError("invalid_content", { reason: "csv_field_too_large" });
       }
     } else if (ch === '"') {
+      if (options.source && field.length > 0) {
+        throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+      }
       inQuotes = true;
     } else if (ch === ",") {
       if (row.length >= MAX_CSV_COLUMNS) {
@@ -207,6 +219,9 @@ export function* csvRecords(
       }
     }
   }
+  if (options.source && inQuotes) {
+    throw new ReviewError("invalid_content", { reason: "csv_invalid_quotes" });
+  }
   yield* flush();
 }
 
@@ -220,11 +235,15 @@ function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
 }
 
 export function parseJudgemeCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeJudgemeRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_judgeme" })]
+    .map(normalizeJudgemeRecord)
+    .filter(isRow);
 }
 
 export function parseOkendoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeOkendoRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_okendo" })]
+    .map(normalizeOkendoRecord)
+    .filter(isRow);
 }
 
 export function parseTrustpilotCsv(csvText: string): NormalizedImportRow[] {
@@ -236,7 +255,9 @@ export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
 }
 
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText).map(normalizeYotpoRecord).filter(isRow);
+  return [...csvRecords(csvText, { source: "import_yotpo" })]
+    .map(normalizeYotpoRecord)
+    .filter(isRow);
 }
 
 interface XmlElement {

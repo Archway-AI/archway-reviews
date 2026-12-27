@@ -134,19 +134,20 @@ async function* readRows(file: Bytes, expected: Snapshot) {
   let schema = "";
   let unsupportedDeletionFields: string[] = [];
   for await (const { headers, record } of streamCsvRecords(measured(), {
+    source: `import_${vendor}`,
     strictColumns: true,
     maxTotalBytes: maxBytes,
   })) {
     if (!count) {
-      columns = headers.toSorted();
+      columns = Object.keys(record).sort();
       unsupportedDeletionFields = columns.filter((key) =>
         /^(?:is_?)?(?:deleted|removed)(?:_?at)?$/.test(key),
       );
       requireInput(
-        columns.every((name) => name.length <= 128),
+        headers.every((name) => name.length <= 128),
         "Oversized column name",
       );
-      schema = createHash("sha256").update(JSON.stringify(columns)).digest("hex");
+      schema = createHash("sha256").update(JSON.stringify(headers.toSorted())).digest("hex");
       requireInput(
         !columns.includes("") &&
           (columns.includes("body") || (vendor === "yotpo" && columns.includes("review_content"))),

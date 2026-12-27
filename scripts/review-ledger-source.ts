@@ -101,6 +101,7 @@ async function index(
 ) {
   if (!pairs.size) return;
   for await (const { rowIndex, record } of streamCsvRecords([csv], {
+    source: `import_${vendor}`,
     strictColumns: true,
     maxTotalBytes: byteLimit,
   })) {

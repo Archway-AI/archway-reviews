@@ -650,6 +650,37 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     }
   });
 
+  it("rejects ambiguous translated columns before creating a batch", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "commerce",
+      shopKey: "translated-import.example.com",
+    });
+    const send = (column: string) =>
+      app(
+        admin(
+          "POST",
+          "/v1/admin/imports",
+          tenant.id,
+          JSON.stringify({
+            format: "yotpo",
+            payload: `Review ID,Review Score,Review Content,Estado de la reseña,${column}\na,5,Hola,oculta,true`,
+          }),
+        ),
+      );
+    for (const [column, reason] of [
+      ["Review Status", "csv_duplicate_columns"],
+      ["Estado", "csv_unsupported_column"],
+    ] as const) {
+      const response = await send(column);
+      expect(response.status).toBe(422);
+      expect(await response.json()).toEqual({ error: "invalid_content", detail: { reason } });
+    }
+    expect(await deps.importer.listImports(tenant.id)).toEqual([]);
+    const response = await send("Published");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ counts: { created: 1, publishedOnImport: 0 } });
+  });
+
   it("routes POST /v1/admin/imports CSV through importCsvStream and refuses a file already imported whole", async () => {
     const viaRoute = await deps.core.createTenant({
       host: "shopify",

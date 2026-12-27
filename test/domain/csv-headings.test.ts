@@ -1,0 +1,131 @@
+import { expect, it } from "vitest";
+import {
+  parseCsv,
+  parseJudgemeCsv,
+  parseOkendoCsv,
+  parseTrustpilotCsv,
+  parseYotpoCsv,
+} from "../../src/domain/import-key.ts";
+import { streamCsvRecords } from "../../src/domain/streaming-import.ts";
+
+const header = [
+  "ID de la reseña",
+  "ID del producto",
+  "Puntuación de la reseña",
+  "Contenido de la reseña",
+  "Estado de la reseña",
+  "Fecha de la reseña",
+  "Título de la reseña",
+  "ID de la variante",
+  "Nombre del autor",
+  "Correo del autor",
+  "Respuesta del comercio",
+  "Respuesta pública",
+  "Fecha de la respuesta",
+  "URL de imágenes",
+  "Reseña incentivada",
+].join(",");
+const pairs = [
+  {
+    vendor: "Yotpo",
+    parse: parseYotpoCsv,
+    native:
+      "Review ID,Product ID,Review Score,Review Content,Review Status,Review Creation Date,Review Title,Variant ID,Reviewer Display Name,Reviewer Email,Comment Content,Comment Public,Comment Date,Published Image URL,Incentivized",
+  },
+  {
+    vendor: "Judge.me",
+    parse: parseJudgemeCsv,
+    native:
+      "id,product_id,rating,body,status,review_date,title,variant_id,reviewer_name,reviewer_email,reply,reply_is_public,reply_date,picture_urls,incentivized",
+  },
+  {
+    vendor: "Okendo",
+    parse: parseOkendoCsv,
+    native:
+      "reviewId,productId,rating,body,status,dateCreated,title,variant_id,name,email,reply,replyIsPublic,replyDateCreated,imageUrls,incentivized",
+  },
+] as const;
+
+it.each(pairs)(
+  "reads Spanish headings like the native $vendor fields without translating values",
+  ({ parse, native }) => {
+    const data = [
+      'a,42,1,"No,\nno",published,2026-01-02,Mal,8,Ali,a@example.org,Gracias,true,2026-01-03,https://example.org/a.jpg,no',
+      "b,42,5,Bien,publicada,2026-01-03,,,,,Privado,sí,,,",
+      "c,42,2,,published,2026-01-04,,,,,,,,,sí",
+      "d,42,4,Hola,,2026-01-05,,,,,,,,,",
+    ].join("\r\n");
+    const rows = parse("\ufeff" + header.toUpperCase().normalize("NFD") + "\r\n" + data);
+    expect(rows).toEqual(parse(native + "\r\n" + data));
+    expect(rows).toMatchObject([
+      {
+        sourceId: "a",
+        body: "No,\nno",
+        sourceStatus: "published",
+        replyIsPublic: true,
+        variantId: "8",
+      },
+      { sourceStatus: "hidden", visibilityUnconfirmed: true, replyIsPublic: false },
+      { ratingOnly: true, sourceStatus: "hidden" },
+      { sourceStatus: "hidden", visibilityUnconfirmed: true },
+    ]);
+  },
+);
+
+it.each(pairs)(
+  "refuses duplicate or unsupported headings before reading a $vendor row",
+  ({ parse, native }) => {
+    for (const extra of [
+      native.split(",")[0],
+      "Estado de la reseña",
+      "Estado de revisión",
+      "Notas internas",
+    ]) {
+      expect(() => parse(header + "," + extra)).toThrow("invalid_content");
+    }
+    expect(() => parse(header + "\na,42,1,One,published")).toThrow("invalid_content");
+  },
+);
+
+it("keeps ambiguous Yotpo visibility private even with an affirmative Published flag", () => {
+  expect(
+    parseYotpoCsv(
+      "Review ID,Review Score,Review Content,Estado de la reseña,Published\na,1,Late,oculta,true",
+    ),
+  ).toMatchObject([{ sourceStatus: "hidden", visibilityUnconfirmed: true }]);
+});
+
+it("splits UTF-8 accents across chunks and only accepts Publicada in a Yotpo file", async () => {
+  const text = "Puntuación de la reseña,Contenido de la reseña,Publicada\n5,Sí,false";
+  const bytes = new TextEncoder().encode(text);
+  const chunks = Array.from(bytes, (byte) => Uint8Array.of(byte));
+  const rows = [];
+  for await (const row of streamCsvRecords(chunks, { source: "import_yotpo" })) {
+    rows.push(row);
+  }
+  expect(rows).toMatchObject([
+    {
+      headers: ["puntuación_de_la_reseña", "contenido_de_la_reseña", "publicada"],
+      record: { review_score: "5", review_content: "Sí", published: "false" },
+    },
+  ]);
+  expect(parseYotpoCsv(text)).toMatchObject([{ sourceStatus: "hidden" }]);
+  expect(() => parseJudgemeCsv(text)).toThrow("csv_unsupported_column");
+  expect(() => parseOkendoCsv(text)).toThrow("csv_unsupported_column");
+});
+
+it.each(pairs)("does not repair malformed quotes into a public $vendor status", ({ parse }) => {
+  const columns = "Puntuación de la reseña,Contenido de la reseña,Estado de la reseña";
+  for (const value of ['"published', 'pub"lish"ed', '"pub"lished']) {
+    expect(() => parse(columns + "\n4,Hola," + value)).toThrow("csv_invalid_quotes");
+  }
+});
+
+it("does not translate generic CSV, other vendors or ambiguous English field names", () => {
+  const csv = header + "\na,42,5,Great,published,2026-01-01,,,,,,,,,";
+  expect(parseCsv(csv)[0]).toHaveProperty("id_de_la_reseña", "a");
+  expect(parseTrustpilotCsv(csv)).toEqual([]);
+  expect(
+    parseOkendoCsv("review_id,review_score,review_content,status\na,4,Fine,published"),
+  ).toEqual([]);
+});
