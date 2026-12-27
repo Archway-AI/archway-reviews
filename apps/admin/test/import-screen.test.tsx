@@ -384,6 +384,38 @@ describe("the import screen", () => {
     expect(countCsvRows("")).toBe(0);
   });
 
+  it("warns when different source IDs merged into the same review", async () => {
+    const result = report({
+      created: 1,
+      publishedOnImport: 0,
+      queuedForModeration: 1,
+      merged: 1,
+      conflicts: 1,
+    });
+    const { root } = open(async () => ({
+      ...result,
+      conflicts: [{ rowIndex: 1, reason: "shared_source_review" }],
+    }));
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    const panel = root.querySelector("[data-import-result]");
+    expect(panel?.textContent).toContain("1 merged row");
+    expect(panel?.textContent).toContain("different Okendo review IDs");
+    expect(panel?.textContent).toContain("Check the source file");
+    expect(panel?.textContent).toContain("Decide on 1 review");
+    expect(panel?.textContent).not.toMatch(
+      /row repeats|already here|shared_source_review|Good|Fine/,
+    );
+    const rerun = describeImport(
+      withoutPictures({ created: 0, publishedOnImport: 0, merged: 2, conflicts: 2 }),
+      "Okendo",
+      2,
+    );
+    expect(rerun.title).not.toBe("Nothing new to import");
+    expect(rerun.summary).toContain("2 merged rows");
+    expect(rerun.summary).not.toContain("already here");
+  });
+
   it("says what was left out and hides what did not happen", () => {
     const some = describeImport(
       withoutPictures({
@@ -573,6 +605,10 @@ describe("the import screen", () => {
       title: "2 reviews imported from Okendo",
       status: "Done",
     });
+    const shared = report({ created: 1, publishedOnImport: 1, merged: 1, conflicts: 1 });
+    expect(copy("completed", shared.counts).detail).toContain(
+      "1 merged row where different Okendo review IDs",
+    );
     expect(copy("failed")).toMatchObject({ title: "Import from Okendo failed", tone: "err" });
     expect(copy("running")).toMatchObject({ status: "Not finished" });
 

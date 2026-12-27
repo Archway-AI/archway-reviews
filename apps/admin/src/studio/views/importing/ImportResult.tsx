@@ -71,26 +71,34 @@ export function describeImport(
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
   const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
-  const summary =
-    created === 0
-      ? onlyPictures
-        ? "The reviews were already here. New pictures are waiting for approval."
-        : counts.merged > 0
-          ? "These reviews were already here. Nothing was added twice."
-          : "None of the rows could be used. The reasons are below."
-      : waiting === 0
-        ? created === 1
-          ? "It is published."
-          : "All of them are published."
-        : published === 0
-          ? `${created === 1 ? "It waits" : "They wait"} for your decision.`
-          : `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
+  const repeats = counts.merged - counts.conflicts;
+  let summary: string;
+  if (created > 0) {
+    if (waiting === 0) summary = created === 1 ? "It is published." : "All of them are published.";
+    else if (published === 0)
+      summary = `${created === 1 ? "It waits" : "They wait"} for your decision.`;
+    else
+      summary = `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
+  } else if (counts.conflicts > 0) {
+    summary = onlyPictures
+      ? "New pictures are waiting for approval."
+      : "No new reviews were created.";
+  } else if (onlyPictures) {
+    summary = "The reviews were already here. New pictures are waiting for approval.";
+  } else if (counts.merged > 0) {
+    summary = "These reviews were already here. Nothing was added twice.";
+  } else {
+    summary = "None of the rows could be used. The reasons are below.";
+  }
+  if (counts.conflicts > 0) {
+    summary += ` Check the source file for ${count(counts.conflicts, "merged row", "merged rows")} where different ${vendor} review IDs point to the same review.`;
+  }
   const notes = [
     pictures?.added
       ? "Check reuse permission for each new picture before choosing Approve media."
       : null,
-    created > 0 && counts.merged > 0
-      ? `${count(counts.merged, "row repeats", "rows repeat")} a review that is already here, so ${counts.merged === 1 ? "it was" : "they were"} not added again.`
+    (created > 0 || counts.conflicts > 0) && repeats > 0
+      ? `${count(repeats, "row repeats", "rows repeat")} a review that is already here, so ${repeats === 1 ? "it was" : "they were"} not added again.`
       : null,
     ...describePictures(
       onlyPictures && pictures ? { ...pictures, added: 0 } : pictures,
@@ -104,9 +112,6 @@ export function describeImport(
       ? `${count(unread, "row holds", "rows hold")} no review we could read, so ${unread === 1 ? "it was" : "they were"} left out.`
       : null,
     counts.unmapped > 0 ? `${count(counts.unmapped, "row was", "rows were")} left out.` : null,
-    counts.conflicts > 0
-      ? `${count(counts.conflicts, "row conflicts", "rows conflict")} with a review that is already here.`
-      : null,
     counts.remoderationOpened > 0
       ? `${count(counts.remoderationOpened, "review is", "reviews are")} live in one place and not in the other. Yours was kept.`
       : null,
@@ -120,9 +125,11 @@ export function describeImport(
         ? `${count(created, "review", "reviews")} imported from ${vendor}`
         : onlyPictures
           ? `${count(pictures?.added ?? 0, "picture", "pictures")} added from ${vendor}`
-          : counts.merged > 0
-            ? "Nothing new to import"
-            : "No reviews were imported",
+          : counts.conflicts > 0
+            ? "Check merged reviews"
+            : counts.merged > 0
+              ? "Nothing new to import"
+              : "No reviews were imported",
     summary,
     notes,
   };
@@ -190,7 +197,7 @@ export function ImportResult(props: {
   const { counts } = props.report;
   const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
   const hasNewPictures = (props.report.pictures?.added ?? 0) > 0;
-  const worked = counts.created > 0 || hasNewPictures;
+  const worked = (counts.created > 0 || hasNewPictures) && counts.conflicts === 0;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
       <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
