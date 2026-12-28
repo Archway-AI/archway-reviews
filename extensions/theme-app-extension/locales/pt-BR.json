@@ -125,6 +125,8 @@
       "ai_summary": "Resumo das avaliações por IA",
       "show_more": "Ver mais avaliações",
       "search_placeholder": "Pesquisar avaliações",
+      "review_progress": "Avaliações exibidas · {shown} de {total}",
+      "reviews_loaded": "Avaliações carregadas · {shown}",
       "customer_reviews": "Avaliações de clientes",
       "search_hint": "Digite pelo menos 2 caracteres, incluindo uma letra ou um número.",
       "filter_reviews": "Filtrar avaliações",

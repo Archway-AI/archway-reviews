@@ -131,6 +131,8 @@
       "ai_summary": "Podsumowanie opinii wygenerowane przez AI",
       "show_more": "Pokaż więcej opinii",
       "search_placeholder": "Szukaj w opiniach",
+      "review_progress": "Wyświetlone opinie · {shown} z {total}",
+      "reviews_loaded": "Wczytane opinie · {shown}",
       "customer_reviews": "Opinie klientów",
       "search_hint": "Wpisz co najmniej 2 znaki, w tym literę lub cyfrę.",
       "filter_reviews": "Filtruj opinie",

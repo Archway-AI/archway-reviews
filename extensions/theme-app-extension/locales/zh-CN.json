@@ -125,6 +125,8 @@
       "ai_summary": "AI 评价摘要",
       "show_more": "查看更多评价",
       "search_placeholder": "搜索评价",
+      "review_progress": "已显示{shown}条评价，共{total}条",
+      "reviews_loaded": "已加载{shown}条评价",
       "customer_reviews": "顾客评价",
       "search_hint": "请至少输入 2 个字符，其中须包含文字或数字。",
       "filter_reviews": "筛选评价",

@@ -125,6 +125,8 @@
       "ai_summary": "AI-samenvatting van beoordelingen",
       "show_more": "Meer beoordelingen tonen",
       "search_placeholder": "Beoordelingen doorzoeken",
+      "review_progress": "Getoonde beoordelingen · {shown} van {total}",
+      "reviews_loaded": "Geladen beoordelingen · {shown}",
       "customer_reviews": "Klantbeoordelingen",
       "search_hint": "Voer ten minste 2 tekens in, waaronder een letter of cijfer.",
       "filter_reviews": "Beoordelingen filteren",

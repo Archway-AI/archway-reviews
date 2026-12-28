@@ -125,6 +125,8 @@
       "ai_summary": "Tekoälyn tekemä yhteenveto arvosteluista",
       "show_more": "Näytä lisää arvosteluja",
       "search_placeholder": "Hae arvosteluista",
+      "review_progress": "Näytetyt arvostelut · {shown} / {total}",
+      "reviews_loaded": "Ladatut arvostelut · {shown}",
       "customer_reviews": "Asiakasarvostelut",
       "search_hint": "Kirjoita vähintään 2 merkkiä, joista yksi on kirjain tai numero.",
       "filter_reviews": "Suodata arvosteluja",

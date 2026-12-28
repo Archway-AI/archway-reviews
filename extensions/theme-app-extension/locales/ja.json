@@ -125,6 +125,8 @@
       "ai_summary": "AIによるレビューの要約",
       "show_more": "さらにレビューを表示",
       "search_placeholder": "レビューを検索",
+      "review_progress": "レビュー全{total}件のうち{shown}件を表示",
+      "reviews_loaded": "レビューを{shown}件読み込みました",
       "customer_reviews": "カスタマーレビュー",
       "search_hint": "文字または数字を含めて2文字以上入力してください。",
       "filter_reviews": "レビューを絞り込む",

@@ -126,6 +126,7 @@ describe("theme widget strings", () => {
       ["qa_asked", "{name}"],
       ["qa_date", "{date}"],
       ["qa_short", "{min}"],
+      ["reviews_loaded", "{shown}"],
     ] as const) {
       expect((strings[key] as string).match(/\{[^}]+\}/g), key).toEqual([token]);
     }
@@ -134,6 +135,10 @@ describe("theme widget strings", () => {
       .map(([, value]) => value);
     expect(new Set(orders).size).toBe(5);
     expect(strings.sort_with_media).not.toBe(strings.with_media);
+    expect((strings.review_progress as string).match(/\{[^}]+\}/g)?.toSorted()).toEqual([
+      "{shown}",
+      "{total}",
+    ]);
     expect((strings.carousel_position as string).match(/\{[^}]+\}/g)?.toSorted()).toEqual([
       "{index}",
       "{total}",
@@ -155,6 +160,8 @@ describe("theme widget strings", () => {
     const expected: Record<string, unknown> = {
       reviews: strings.reviews,
       customer_reviews: strings.customer_reviews,
+      review_progress: strings.review_progress,
+      reviews_loaded: strings.reviews_loaded,
       with_media: strings.with_media,
       clear_filters: strings.clear_filters,
       no_matches: strings.no_matches,
@@ -259,6 +266,8 @@ describe("theme widget strings", () => {
       ai_topics: "AI-suggested topics:",
       ai_summary: "AI review summary",
       show_more: "Show more reviews",
+      review_progress: "Reviews shown · {shown} of {total}",
+      reviews_loaded: "Reviews loaded · {shown}",
       search_placeholder: "Search reviews",
       customer_reviews: "Customer reviews",
       search_hint: "Enter at least 2 characters, including a letter or number.",

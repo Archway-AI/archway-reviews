@@ -31,6 +31,20 @@ import {
 
 export const ALL_REVIEWS_TAG = "archway-all-reviews";
 
+/** Announce the new batch on the store page or the cumulative count on a product page. */
+export function reviewProgress(shown: number, total: number | null | "batch"): string {
+  if (!shown) return "";
+  if (typeof total === "number")
+    return t("review_progress", `Showing {shown} of ${plural(total, "review", "reviews")}`)
+      .replace("{shown}", String(shown))
+      .replace("{total}", String(total));
+  const count = plural(shown, "review", "reviews");
+  return t("reviews_loaded", total === "batch" ? `${count} loaded.` : `Showing ${count}`).replace(
+    "{shown}",
+    String(shown),
+  );
+}
+
 /** `scope` attribute, else product when `product-id` is set, else all. */
 export function resolveScope(el: Element): Scope {
   const scope = el.getAttribute("scope");
@@ -331,9 +345,7 @@ export class ArchwayAllReviews extends ArchwayElement {
     }
     shell.more.hidden = this.#cursor === null;
     shell.more.disabled = false;
-    shell.status.textContent = cards.length
-      ? `${plural(cards.length, "review", "reviews")} loaded.`
-      : "";
+    shell.status.textContent = reviewProgress(cards.length, "batch");
   }
 
   #build(summary: RatingSummary): void {

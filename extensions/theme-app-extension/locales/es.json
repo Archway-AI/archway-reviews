@@ -125,6 +125,8 @@
       "ai_summary": "Resumen de reseñas con IA",
       "show_more": "Ver más reseñas",
       "search_placeholder": "Buscar reseñas",
+      "review_progress": "Reseñas mostradas · {shown} de {total}",
+      "reviews_loaded": "Reseñas cargadas · {shown}",
       "customer_reviews": "Reseñas de clientes",
       "search_hint": "Escribe al menos 2 caracteres, incluida una letra o un número.",
       "filter_reviews": "Filtrar reseñas",

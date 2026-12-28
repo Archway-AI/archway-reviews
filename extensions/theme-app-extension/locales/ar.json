@@ -137,6 +137,8 @@
       "ai_summary": "ملخص التقييمات بالذكاء الاصطناعي",
       "show_more": "عرض المزيد من التقييمات",
       "search_placeholder": "البحث في التقييمات",
+      "review_progress": "التقييمات المعروضة · {shown} من {total}",
+      "reviews_loaded": "التقييمات المحمّلة · {shown}",
       "customer_reviews": "مراجعات العملاء",
       "search_hint": "أدخل حرفين أو رمزين على الأقل، على أن يتضمّن النص حرفًا أو رقمًا.",
       "filter_reviews": "تصفية التقييمات",

@@ -131,6 +131,8 @@
       "ai_summary": "סיכום ביקורות באמצעות בינה מלאכותית",
       "show_more": "הצגת ביקורות נוספות",
       "search_placeholder": "חיפוש בביקורות",
+      "review_progress": "ביקורות מוצגות · {shown} מתוך {total}",
+      "reviews_loaded": "ביקורות שנטענו · {shown}",
       "customer_reviews": "ביקורות לקוחות",
       "search_hint": "יש להזין לפחות 2 תווים, כולל אות או ספרה.",
       "filter_reviews": "סינון חוות דעת",

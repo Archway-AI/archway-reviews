@@ -125,6 +125,8 @@
       "ai_summary": "KI-Zusammenfassung der Bewertungen",
       "show_more": "Weitere Bewertungen anzeigen",
       "search_placeholder": "Bewertungen durchsuchen",
+      "review_progress": "Angezeigte Bewertungen · {shown} von {total}",
+      "reviews_loaded": "Geladene Bewertungen · {shown}",
       "customer_reviews": "Kundenbewertungen",
       "search_hint": "Gib mindestens 2 Zeichen ein, darunter einen Buchstaben oder eine Zahl.",
       "filter_reviews": "Bewertungen filtern",

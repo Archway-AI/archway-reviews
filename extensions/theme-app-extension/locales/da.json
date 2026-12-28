@@ -125,6 +125,8 @@
       "ai_summary": "AI-resumé af anmeldelser",
       "show_more": "Vis flere anmeldelser",
       "search_placeholder": "Søg i anmeldelser",
+      "review_progress": "Viste anmeldelser · {shown} af {total}",
+      "reviews_loaded": "Indlæste anmeldelser · {shown}",
       "customer_reviews": "Kundeanmeldelser",
       "search_hint": "Indtast mindst 2 tegn, herunder et bogstav eller tal.",
       "filter_reviews": "Filtrer anmeldelser",

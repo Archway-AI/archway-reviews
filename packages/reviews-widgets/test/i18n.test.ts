@@ -85,6 +85,8 @@ const FR = {
   ai_topics: "Sujets suggérés par l'IA :",
   ai_summary: "Résumé des avis par l'IA",
   show_more: "Plus d'avis",
+  review_progress: "Avis affichés · {shown} sur {total}",
+  reviews_loaded: "Avis chargés · {shown}",
   search_placeholder: "Rechercher dans les avis",
   customer_reviews: "Avis clients",
   search_hint: "Saisissez au moins 2 caractères, dont une lettre ou un chiffre.",
@@ -231,6 +233,77 @@ describe("t()", () => {
 });
 
 describe("translated storefront chrome", () => {
+  it("announces cumulative progress against the filtered total in French", async () => {
+    dictionary(JSON.stringify(widgetTrustLabels("fr-FR")));
+    setup([review("one"), review("two", { verifiedBuyer: false }), review("three")]);
+    const root = await hub({ locale: "fr-FR", "page-size": "2", telemetry: "false" });
+    const status = root.querySelector("[aria-live=polite]")!;
+    expect(status.textContent).toBe("Avis affichés · 2 sur 3");
+    root.querySelector<HTMLButtonElement>("[part=load-more]")!.click();
+    await until(() => root.querySelectorAll("[part=review-card]").length === 3);
+    expect(status.textContent).toBe("Avis affichés · 3 sur 3");
+    root.querySelector<HTMLButtonElement>("[data-k=verified]")!.click();
+    await until(() => root.querySelectorAll("[part=review-card]").length === 2);
+    expect(status.textContent).toBe("Avis affichés · 2 sur 2");
+  });
+
+  it.each([
+    ["fr", "Avis chargés · 2", "Avis chargés · 3"],
+    ["en", "Showing 2 reviews", "Showing 3 reviews"],
+  ])(
+    "announces cumulative %s counts when the product response omits the total",
+    async (locale, first, last) => {
+      if (locale === "fr") dictionary(JSON.stringify(FR));
+      setup([review("one"), review("two"), review("three")]);
+      const fetchPage = ArchwayElement.defaults.fetchImpl!;
+      ArchwayElement.defaults = {
+        ...ArchwayElement.defaults,
+        fetchImpl: async (input, init) => {
+          const response = await fetchPage(input, init);
+          if (!String(input).includes("/products/p1/reviews")) return response;
+          const page = (await response.json()) as { filteredCount?: number };
+          delete page.filteredCount;
+          return Response.json(page);
+        },
+      };
+      const root = await hub({ locale, "page-size": "2", telemetry: "false" });
+      const status = root.querySelector("[aria-live=polite]")!;
+      expect(status.textContent).toBe(first);
+      root.querySelector<HTMLButtonElement>("[part=load-more]")!.click();
+      await until(() => root.querySelectorAll("[part=review-card]").length === 3);
+      expect(status.textContent).toBe(last);
+    },
+  );
+
+  it.each([
+    ["fr", "Avis chargés · 2", "Avis chargés · 1"],
+    ["en", "2 reviews loaded.", "1 review loaded."],
+  ])("announces only the newest batch of all reviews in %s", async (locale, first, last) => {
+    if (locale === "fr") dictionary(JSON.stringify(FR));
+    setup([review("one"), review("two"), review("three")]);
+    const element = document.createElement(ALL_REVIEWS_TAG);
+    element.setAttribute("locale", locale);
+    element.setAttribute("page-size", "2");
+    document.body.append(element);
+    const root = element.shadowRoot!;
+    await until(() => root.querySelectorAll("[part=review-card]").length === 2);
+    const status = root.querySelector("[role=status]")!;
+    expect(status.textContent).toBe(first);
+    root.querySelector<HTMLButtonElement>("[part=load-more]")!.click();
+    await until(() => root.querySelectorAll("[part=review-card]").length === 3);
+    expect(status.textContent).toBe(last);
+  });
+
+  it("respects RTL placeholder order and renders the progress label as text", async () => {
+    dictionary(JSON.stringify({ review_progress: "المجموع {total} · المعروض <b>{shown}</b>" }));
+    setup([review("one"), review("two")]);
+    const root = await hub({ locale: "ar-EG", "page-size": "1", telemetry: "false" });
+    const status = root.querySelector("[aria-live=polite]")!;
+    expect(status.closest("[dir]")?.getAttribute("dir")).toBe("rtl");
+    expect(status.textContent).toBe("المجموع 2 · المعروض <b>1</b>");
+    expect(status.childElementCount).toBe(0);
+  });
+
   it.each([REVIEWS_TAG, ALL_REVIEWS_TAG])(
     "%s distinguishes media-first order from a media-only filter in the shopper's language",
     async (tag) => {

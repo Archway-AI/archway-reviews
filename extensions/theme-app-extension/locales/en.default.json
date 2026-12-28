@@ -125,6 +125,8 @@
       "ai_summary": "AI review summary",
       "show_more": "Show more reviews",
       "search_placeholder": "Search reviews",
+      "review_progress": "Reviews shown · {shown} of {total}",
+      "reviews_loaded": "Reviews loaded · {shown}",
       "customer_reviews": "Customer reviews",
       "search_hint": "Enter at least 2 characters, including a letter or number.",
       "filter_reviews": "Filter reviews",

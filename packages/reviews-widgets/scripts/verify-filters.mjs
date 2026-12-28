@@ -105,6 +105,11 @@ try {
     const jsonLd = page.locator("script[data-archway-jsonld]").first();
     const before = await jsonLd.textContent();
     assert.equal(JSON.parse(before).aggregateRating.ratingCount, 2);
+    const progress = page.locator(".ar-hub [aria-live=polite].ar-muted");
+    const shown = (n) =>
+      words.review_progress.replace("{shown}", String(n)).replace("{total}", String(n));
+    await page.locator("#review-review-1").waitFor();
+    assert.equal(await progress.textContent(), shown(2));
     const stars = page.locator(".ar-head .ar-stars");
     assert.equal(
       await stars.getAttribute("aria-label"),
@@ -143,6 +148,9 @@ try {
       assert.equal(await button.evaluate((el) => el.matches(":focus")), true);
     }
     assert.equal(await page.locator(".ar-card").count(), 1);
+    const announcement = await progress.textContent();
+    assert.equal(announcement, shown(1));
+    assert(await progress.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     assert.ok(
       await page
         .locator(".ar-orow .ar-bar")
@@ -266,6 +274,7 @@ try {
         width,
         theme,
         locale,
+        announcement,
         listRequests,
         totalListRequests: afterSearch.length,
         searchCleared: true,

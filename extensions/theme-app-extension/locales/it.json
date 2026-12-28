@@ -125,6 +125,8 @@
       "ai_summary": "Riepilogo delle recensioni generato dall’IA",
       "show_more": "Mostra altre recensioni",
       "search_placeholder": "Cerca nelle recensioni",
+      "review_progress": "Recensioni visualizzate · {shown} su {total}",
+      "reviews_loaded": "Recensioni caricate · {shown}",
       "customer_reviews": "Recensioni dei clienti",
       "search_hint": "Inserisci almeno 2 caratteri, tra cui una lettera o un numero.",
       "filter_reviews": "Filtra recensioni",

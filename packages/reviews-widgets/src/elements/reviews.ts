@@ -21,7 +21,15 @@ import {
 } from "../index.ts";
 import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { appendNew, bar, cardActions, noMatches, ratingHead, reviewSort } from "./all-reviews.ts";
+import {
+  appendNew,
+  bar,
+  cardActions,
+  reviewProgress,
+  noMatches,
+  ratingHead,
+  reviewSort,
+} from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, plural, starLabel } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -640,11 +648,7 @@ export class ArchwayReviews extends ArchwayElement {
     }
     ui.list.replaceChildren(...nodes);
 
-    ui.status.textContent = reviews.length
-      ? total === null
-        ? `Showing ${plural(reviews.length, "review", "reviews")}`
-        : `Showing ${reviews.length} of ${plural(total, "review", "reviews")}`
-      : "";
+    ui.status.textContent = reviewProgress(reviews.length, total);
     ui.more.hidden = nextCursor === null;
     ui.more.disabled = list === "more" || list === "loading";
   }

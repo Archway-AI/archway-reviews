@@ -125,6 +125,8 @@
       "ai_summary": "AI-sammanfattning av recensioner",
       "show_more": "Visa fler recensioner",
       "search_placeholder": "Sök bland recensioner",
+      "review_progress": "Visade recensioner · {shown} av {total}",
+      "reviews_loaded": "Inlästa recensioner · {shown}",
       "customer_reviews": "Kundrecensioner",
       "search_hint": "Ange minst 2 tecken, varav en bokstav eller siffra.",
       "filter_reviews": "Filtrera recensioner",

@@ -125,6 +125,8 @@
       "ai_summary": "Synthèse des avis par IA",
       "show_more": "Voir plus d’avis",
       "search_placeholder": "Rechercher dans les avis",
+      "review_progress": "Avis affichés · {shown} sur {total}",
+      "reviews_loaded": "Avis chargés · {shown}",
       "customer_reviews": "Avis clients",
       "search_hint": "Saisissez au moins 2 caractères, dont une lettre ou un chiffre.",
       "filter_reviews": "Filtrer les avis",

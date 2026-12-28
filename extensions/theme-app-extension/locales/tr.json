@@ -125,6 +125,8 @@
       "ai_summary": "Yapay zekâ yorum özeti",
       "show_more": "Daha fazla yorum göster",
       "search_placeholder": "Yorumlarda ara",
+      "review_progress": "Toplam {total} yorumdan {shown} tanesi gösteriliyor",
+      "reviews_loaded": "Yüklenen yorum sayısı · {shown}",
       "customer_reviews": "Müşteri yorumları",
       "search_hint": "En az biri harf veya rakam olan 2 veya daha fazla karakter girin.",
       "filter_reviews": "Yorumları filtrele",

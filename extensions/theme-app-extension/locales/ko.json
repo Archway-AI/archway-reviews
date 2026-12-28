@@ -125,6 +125,8 @@
       "ai_summary": "AI 리뷰 요약",
       "show_more": "리뷰 더 보기",
       "search_placeholder": "리뷰 검색",
+      "review_progress": "전체 리뷰 {total}개 중 {shown}개 표시",
+      "reviews_loaded": "불러온 리뷰 · {shown}개",
       "customer_reviews": "고객 리뷰",
       "search_hint": "문자나 숫자를 포함해 2자 이상 입력하세요.",
       "filter_reviews": "리뷰 필터링",

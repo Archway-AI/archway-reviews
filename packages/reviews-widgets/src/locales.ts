@@ -135,6 +135,8 @@ export const I18N_KEYS = [
   "ai_summary",
   "show_more",
   "search_placeholder",
+  "review_progress",
+  "reviews_loaded",
   "customer_reviews",
   "search_hint",
   "filter_reviews",
@@ -167,6 +169,8 @@ type RatingLabels = Record<
   | "verified_only"
   | "remove_filter"
   | "filter_reviews"
+  | "review_progress"
+  | "reviews_loaded"
   | "customer_reviews"
   | "with_media"
   | "clear_filters"
@@ -177,6 +181,8 @@ type RatingLabels = Record<
 >;
 export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
   ar: {
+    review_progress: "التقييمات المعروضة · {shown} من {total}",
+    reviews_loaded: "التقييمات المحمّلة · {shown}",
     customer_reviews: "مراجعات العملاء",
     with_media: "مع صور وفيديو",
     clear_filters: "إزالة عوامل التصفية",
@@ -199,6 +205,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 نجوم",
   },
   da: {
+    review_progress: "Viste anmeldelser · {shown} af {total}",
+    reviews_loaded: "Indlæste anmeldelser · {shown}",
     customer_reviews: "Kundeanmeldelser",
     with_media: "Med billeder og video",
     clear_filters: "Ryd filtre",
@@ -221,6 +229,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 stjerner",
   },
   de: {
+    review_progress: "Angezeigte Bewertungen · {shown} von {total}",
+    reviews_loaded: "Geladene Bewertungen · {shown}",
     customer_reviews: "Kundenbewertungen",
     with_media: "Mit Fotos und Videos",
     clear_filters: "Filter löschen",
@@ -243,6 +253,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 Sterne",
   },
   en: {
+    review_progress: "Reviews shown · {shown} of {total}",
+    reviews_loaded: "Reviews loaded · {shown}",
     customer_reviews: "Customer reviews",
     with_media: "With photos & video",
     clear_filters: "Clear filters",
@@ -265,6 +277,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 stars",
   },
   es: {
+    review_progress: "Reseñas mostradas · {shown} de {total}",
+    reviews_loaded: "Reseñas cargadas · {shown}",
     customer_reviews: "Reseñas de clientes",
     with_media: "Con fotos y vídeo",
     clear_filters: "Borrar filtros",
@@ -287,6 +301,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 estrellas",
   },
   fi: {
+    review_progress: "Näytetyt arvostelut · {shown} / {total}",
+    reviews_loaded: "Ladatut arvostelut · {shown}",
     customer_reviews: "Asiakasarvostelut",
     with_media: "Kuvien ja videoiden kanssa",
     clear_filters: "Tyhjennä suodattimet",
@@ -309,6 +325,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 tähteä",
   },
   fr: {
+    review_progress: "Avis affichés · {shown} sur {total}",
+    reviews_loaded: "Avis chargés · {shown}",
     customer_reviews: "Avis clients",
     with_media: "Avec photos et vidéos",
     clear_filters: "Effacer les filtres",
@@ -331,6 +349,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 étoiles",
   },
   he: {
+    review_progress: "ביקורות מוצגות · {shown} מתוך {total}",
+    reviews_loaded: "ביקורות שנטענו · {shown}",
     customer_reviews: "ביקורות לקוחות",
     with_media: "עם תמונות וסרטונים",
     clear_filters: "ניקוי מסננים",
@@ -353,6 +373,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 כוכבים",
   },
   it: {
+    review_progress: "Recensioni visualizzate · {shown} su {total}",
+    reviews_loaded: "Recensioni caricate · {shown}",
     customer_reviews: "Recensioni dei clienti",
     with_media: "Con foto e video",
     clear_filters: "Cancella filtri",
@@ -375,6 +397,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 stelle",
   },
   ja: {
+    review_progress: "レビュー全{total}件のうち{shown}件を表示",
+    reviews_loaded: "レビューを{shown}件読み込みました",
     customer_reviews: "カスタマーレビュー",
     with_media: "写真・動画あり",
     clear_filters: "絞り込みを解除",
@@ -397,6 +421,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5つ星",
   },
   ko: {
+    review_progress: "전체 리뷰 {total}개 중 {shown}개 표시",
+    reviews_loaded: "불러온 리뷰 · {shown}개",
     customer_reviews: "고객 리뷰",
     with_media: "사진 및 동영상 포함",
     clear_filters: "필터 초기화",
@@ -419,6 +445,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "별 5개",
   },
   no: {
+    review_progress: "Viste anmeldelser · {shown} av {total}",
+    reviews_loaded: "Innlastede anmeldelser · {shown}",
     customer_reviews: "Kundeanmeldelser",
     with_media: "Med bilder og video",
     clear_filters: "Fjern filtre",
@@ -441,6 +469,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 stjerner",
   },
   nl: {
+    review_progress: "Getoonde beoordelingen · {shown} van {total}",
+    reviews_loaded: "Geladen beoordelingen · {shown}",
     customer_reviews: "Klantbeoordelingen",
     with_media: "Met foto’s en video",
     clear_filters: "Filters wissen",
@@ -463,6 +493,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 sterren",
   },
   pl: {
+    review_progress: "Wyświetlone opinie · {shown} z {total}",
+    reviews_loaded: "Wczytane opinie · {shown}",
     customer_reviews: "Opinie klientów",
     with_media: "Ze zdjęciami i wideo",
     clear_filters: "Wyczyść filtry",
@@ -485,6 +517,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 gwiazdek",
   },
   pt: {
+    review_progress: "Avaliações exibidas · {shown} de {total}",
+    reviews_loaded: "Avaliações carregadas · {shown}",
     customer_reviews: "Avaliações de clientes",
     with_media: "Com fotos e vídeo",
     clear_filters: "Limpar filtros",
@@ -507,6 +541,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 estrelas",
   },
   sv: {
+    review_progress: "Visade recensioner · {shown} av {total}",
+    reviews_loaded: "Inlästa recensioner · {shown}",
     customer_reviews: "Kundrecensioner",
     with_media: "Med foton och video",
     clear_filters: "Rensa filter",
@@ -529,6 +565,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 stjärnor",
   },
   tr: {
+    review_progress: "Toplam {total} yorumdan {shown} tanesi gösteriliyor",
+    reviews_loaded: "Yüklenen yorum sayısı · {shown}",
     customer_reviews: "Müşteri yorumları",
     with_media: "Fotoğraflı ve videolu",
     clear_filters: "Filtreleri temizle",
@@ -551,6 +589,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 yıldız",
   },
   zh: {
+    review_progress: "已显示{shown}条评价，共{total}条",
+    reviews_loaded: "已加载{shown}条评价",
     customer_reviews: "顾客评价",
     with_media: "含照片和视频",
     clear_filters: "清除筛选条件",
@@ -573,6 +613,8 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
     star_five: "5 星",
   },
   "zh-Hant": {
+    review_progress: "已顯示{shown}則評價，共{total}則",
+    reviews_loaded: "已載入{shown}則評價",
     customer_reviews: "顧客評價",
     with_media: "含照片和影片",
     clear_filters: "清除篩選條件",
