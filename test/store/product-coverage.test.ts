@@ -8,7 +8,9 @@ import { backend } from "../support/pg-backend.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld } from "../support/world.ts";
 
-it.runIf(process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE === "1" && !process.env.TEST_DATABASE_URL)(
+const profile = process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE;
+const aliasesFirst = profile === "aliases";
+it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
   "profiles coverage and the distinct ordinary picker workload over 100,001 known keys",
   async () => {
     const w = await createWorld();
@@ -24,21 +26,22 @@ it.runIf(process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE === "1" && !process.env.TE
       assert.match(db, /^t_[0-9a-f]{12}$/);
       const { id } = await w.tenant();
       // Each ten IDs include a name alone, a zero summary, an old Okendo
-      // key and an unnamed key. Use the same spelling and names on every run.
+      // key and an unnamed key. The aliases workload puts the legacy IDs first
+      // among ties so all 20 rows exercise the plain-name fallback.
       await w.pool.query(
         `insert into product_name (tenant_id, product_id, name, named_at)
-         select $1, lpad(n::text,6,'0'), 'Product ' || lpad(n::text,6,'0'), $2
+         select $1, case when $3 and n % 10 = 0 then 'z' else '' end || lpad(n::text,6,'0'), 'Product ' || lpad(n::text,6,'0'), $2
          from generate_series(1,100001) n where n % 10 <> 3`,
-        [id, w.clock.now()],
+        [id, w.clock.now(), aliasesFirst],
       );
       await w.pool.query(
         `insert into product_rating_summary
            (tenant_id, product_id, published_count, rating_sum, histogram)
-         select $1, case when n % 10 = 2 then 'shopify-' else '' end || lpad(n::text,6,'0'),
+         select $1, case when n % 10 = $2 then 'shopify-' else '' end || lpad(n::text,6,'0'),
            reviews, 5 * reviews, array[0,0,0,0,reviews]
          from generate_series(1,100001) n
          cross join lateral (select n % 10 - 1 as reviews) r where n % 10 <> 0`,
-        [id],
+        [id, aliasesFirst ? 1 : 2],
       );
       await w.pool.query("analyze product_name");
       await w.pool.query("analyze product_rating_summary");
@@ -90,12 +93,13 @@ it.runIf(process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE === "1" && !process.env.TE
             );
             assert.equal(report.items.length, 20);
             for (const [index, item] of report.items.entries()) {
-              const n = coverage
-                ? Math.floor((index + 1) / 2) * 10 + 1 - (index % 2)
-                : index * 10 + 9;
+              const zeroKey = aliasesFirst
+                ? index * 10 + 1
+                : Math.floor((index + 1) / 2) * 10 + 1 - (index % 2);
+              const n = coverage ? zeroKey : index * 10 + 9;
               const productId = String(n).padStart(6, "0");
               assert.deepEqual(item, {
-                productId,
+                productId: coverage && aliasesFirst ? "shopify-" + productId : productId,
                 name: "Product " + productId,
                 reviewCount: coverage ? 0 : 8,
               });
@@ -123,6 +127,7 @@ it.runIf(process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE === "1" && !process.env.TE
           JSON.stringify({
             profile: "product-coverage",
             workload: test.name,
+            aliasesFirst,
             role,
             version,
             workMem: work_mem,
