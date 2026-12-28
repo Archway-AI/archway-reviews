@@ -340,10 +340,8 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     }, 300_000);
 
     it("lists decided reviews on indexes, never a sequential scan of decision or review", async () => {
-      const client = await appPool.connect();
       const runs: number[] = [];
-      try {
-        await client.query("begin");
+      await withRolledBackTransaction(appPool, async (client) => {
         await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
         for (let run = 0; run < 5; run++) {
           let executionMs = 0;
@@ -374,10 +372,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
           expect(seqScans).toEqual([]);
           runs.push(executionMs);
         }
-      } finally {
-        await client.query("rollback");
-        client.release();
-      }
+      });
       expect(median(runs)).toBeLessThan(250);
     });
 
