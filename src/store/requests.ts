@@ -958,16 +958,25 @@ export async function scrubRequestsForRedaction(
   input: { readonly orderIds: readonly string[]; readonly emailHmacs: readonly string[] },
 ): Promise<void> {
   if (input.orderIds.length === 0 && input.emailHmacs.length === 0) return;
+  // The sender hashes recipients separately. After an address change or retention expiry,
+  // the request key can be the only remaining link to its invitation receipt.
   await db.query(
-    `update request
-     set email_hmac = null,
-         email_key_id = null,
-         provider_message_id = null
-     where tenant_id = $1
-       and (
-         order_id = any($2::text[])
-         or email_hmac = any($3::text[])
-       )`,
+    `with scrubbed as (
+       update request
+       set email_hmac = null,
+           email_key_id = null,
+           provider_message_id = null
+       where tenant_id = $1
+         and (
+           order_id = any($2::text[])
+           or email_hmac = any($3::text[])
+         )
+       returning tenant_id, id, step
+     )
+     delete from mail_send_idempotency s using scrubbed r
+     where s.tenant_id = $1
+       and s.tenant_id = r.tenant_id
+       and s.scoped_key = r.tenant_id::text || ':reviews:' || r.id::text || ':' || r.step::text`,
     [tenantId, [...input.orderIds], [...input.emailHmacs]],
   );
 }
