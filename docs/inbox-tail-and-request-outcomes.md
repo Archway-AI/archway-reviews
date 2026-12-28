@@ -148,6 +148,14 @@ Studio shows how many sent orders have a known selection. The invitation CSV rep
 
 The [sender](../src/service/invitation-dispatch.ts) records one to seven distinct product IDs on the existing first-send receipt after the provider accepts the rendered email. Resend, Campaigns and SES can qualify. A queued acceptance does not guarantee delivery. Klaviyo events, SMS links, synthetic sends, reminder selections, unconfirmed attempts and older receipts without product IDs do not establish coverage. A malformed selection is excluded in full. The [reader](../src/store/analytics.ts) checks tenant, request, step, delivery, adapter and provider identity in one snapshot. It never infers a selection from scheduled lines or the current order. A review after an invitation cannot establish which channel or message prompted it.
 
+**First request routes** divides those first sends into three rows. The sent, submitted and published columns each sum to the corresponding order total. A qualifying signed review can come from any product on the order. An order with several reviews still contributes at most once to each column. Studio exports the same three rows with the selected interval and measurement time. Older servers without this breakdown display no route table or route export.
+
+- Email includes accepted Resend, Campaigns and SES receipts. A validated email receipt can identify the route even if it predates product capture.
+- Klaviyo event counts accepted events. The event alone cannot confirm a subsequent send.
+- Unclassified includes missing, erased and inconsistent receipts, unknown adapters and invalid product lists. An event with a product selection is inconsistent.
+
+This breakdown describes the first accepted mail workflow. Reminders do not change the route. SMS can share the signed link, so the report cannot establish first contact or which message led to a review.
+
 No schema migration or historical backfill is needed. Older senders will leave gaps during a rolling update. A retry keeps the original selection even when the policy changes. [Customer erasure](../src/store/requests.ts) removes matching sender receipts in the same transaction that clears request identifiers, including when recipient plaintext has expired. Rolling back the report can hide the additional fields without changing the database. Retain the erasure and dispatch protections on every active worker.
 
 The [service](../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
@@ -184,6 +192,17 @@ The following 100-read runs at `f50c3bc9` used one connection and a warmup. Each
 | Same review distribution plus 40,000 invitations | 55.10 / 58.78 / 65.15 | 18.2    | 5,430                       | 43,888            | 59.2           | 96,656               |
 
 Before this feature, `49be6e77` took 17.12 / 17.79 / 18.39 ms without receipts. The new reader adds work even when coverage is empty. PostgreSQL CPU covers the sample interval at 10 ms resolution. Leader memory is a final snapshot. The read-during-deletion regression checks committed visibility and removal after commit. These warm local measurements do not predict production tails under contention. Keeping the join in PostgreSQL returns at most five product rows per report and avoids transferring per-order receipt data to another process.
+
+### Cost of the first request route breakdown
+
+Repeat the invitation benchmark above with the route report enabled. The same workload on `d572c705` used eight round trips and one receipt scan. The plan built the distinct set of 2,500 published orders once and read it twice, once for the overall count and once for the partition. No temporary blocks were read or written. Warm PostgreSQL 18.7 runs on the Mini gave the following results.
+
+| Workload           | p50 / p95 / p99 in ms | Reads/s | PostgreSQL leader CPU in ms | Leader RSS in KiB | Node CPU in ms | Node peak RSS in KiB |
+| ------------------ | --------------------- | ------- | --------------------------- | ----------------- | -------------- | -------------------- |
+| No receipts        | 19.87 / 21.66 / 22.16 | 49.7    | 1,940                       | 32,288            | 72.5           | 101,376              |
+| 40,000 invitations | 59.71 / 63.39 / 67.28 | 16.6    | 5,960                       | 44,736            | 72.0           | 102,608              |
+
+With recorded invitations the median rose by 4.61 ms against the preceding run. The two runs took place at different times. This comparison includes machine variation. The two known route totals come back alongside the existing product summaries. Computing the remainder from the cohort totals preserves unknown orders without transferring any sender receipt to Studio.
 
 ## Empty pages after a deep offset
 

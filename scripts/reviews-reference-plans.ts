@@ -1085,7 +1085,7 @@ export const localChecks: LocalCheck[] = [
     id: "A01",
     tasks: ["Reconcile sends to publication", "Explain exclusions", "Export the same cohort"],
     scope:
-      "First due and first send, two reminders, distinct reviewed products and first-email invitation counts from accepted receipts. Synthetic Studio and CSV checks include partial coverage and zero responses. No provider completeness or channel attribution.",
+      "First due and first send, two reminders, distinct reviewed products and first-email invitation counts. Partition first accepted requests by email, Klaviyo event and unclassified receipt. Synthetic Studio and CSV checks include partial coverage and zero responses. No provider completeness or channel attribution.",
     files: [
       "test/service/analytics.test.ts",
       "test/store/request-cohort.test.ts",
