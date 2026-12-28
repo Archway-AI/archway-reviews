@@ -289,9 +289,9 @@ try {
     // in the narrowest desktop sidebar, including a mirrored layout.
     await page.setViewportSize({ width: 761, height: 844 });
     await page.evaluate(
-      ({ review, dir }) => {
+      ({ review: item, dir }) => {
         document.documentElement.dir = dir;
-        window.ArchwayReviews.openLightbox([{ review, media: review.media[1] }], 0, {
+        window.ArchwayReviews.openLightbox([{ review: item, media: item.media[1] }], 0, {
           selection:
             dir === "rtl"
               ? "اختيارات المتجر من مراجعات العملاء"
