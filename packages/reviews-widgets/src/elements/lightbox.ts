@@ -7,6 +7,7 @@ import { CARD_CSS, LIGHTBOX_CSS } from "./styles.ts";
 import { ArchwayElement, define } from "./base.ts";
 import { authorName, disclosureBadges, profileLine } from "./card.ts";
 import { activeIn, append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
+import { t } from "./i18n.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
 export const LIGHTBOX_TAG = "archway-media-lightbox";
@@ -152,12 +153,17 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       part: "lightbox-media",
       "aria-label": `Video from ${authorName(review)}'s review`,
     });
-    const nativeHls = hls !== null && video.canPlayType("application/vnd.apple.mpegurl") !== "";
-    if (nativeHls) video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
+    // Processed video can expose the same manifest in both fields. It is not an MP4.
+    const type = "application/vnd.apple.mpegurl";
+    if (hls && video.canPlayType(type)) video.append(h("source", { src: hls, type }));
     if (mp4 && mp4 !== hls) video.append(h("source", { src: mp4, type: "video/mp4" }));
-    if (!nativeHls && !mp4 && hls)
-      video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
-    return video;
+    return video.firstChild
+      ? video
+      : h(
+          "p",
+          { part: "media-unavailable", class: "ar-empty", role: "status" },
+          t("video_unavailable", "This video is unavailable in this browser."),
+        );
   }
 
   /** Builds the dialog once per open. `show` then fills the parts that change per item. */

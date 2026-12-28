@@ -79,6 +79,7 @@ export const I18N_KEYS = [
   "recent_reviews",
   "recent_media",
   "selected_by_store",
+  "video_unavailable",
   "carousel_previous",
   "carousel_next",
   "carousel_label",
@@ -640,9 +641,13 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
 };
 
 /** Headless carousel disclosure and controls. Position templates may put the total first. */
-type CarouselLabels = Record<Extract<I18nKey, `carousel_${string}` | "selected_by_store">, string>;
+type CarouselLabels = Record<
+  Extract<I18nKey, `carousel_${string}` | "selected_by_store" | "video_unavailable">,
+  string
+>;
 export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
   "zh-Hant": {
+    video_unavailable: "這個瀏覽器無法播放這部影片。",
     selected_by_store: "商店挑選的評價",
     carousel_previous: "上一組評價",
     carousel_next: "下一組評價",
@@ -652,6 +657,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "第{index}則，共{total}則",
   },
   en: {
+    video_unavailable: "This video is unavailable in this browser.",
     selected_by_store: "Selected by the store",
     carousel_previous: "Previous reviews",
     carousel_next: "Next reviews",
@@ -661,6 +667,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} of {total}",
   },
   es: {
+    video_unavailable: "Este vídeo no se puede reproducir en este navegador.",
     selected_by_store: "Reseñas seleccionadas por la tienda",
     carousel_previous: "Reseñas anteriores",
     carousel_next: "Reseñas siguientes",
@@ -670,6 +677,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} de {total}",
   },
   fr: {
+    video_unavailable: "Cette vidéo ne peut pas être lue dans ce navigateur.",
     selected_by_store: "Avis sélectionnés par la boutique",
     carousel_previous: "Avis précédents",
     carousel_next: "Avis suivants",
@@ -679,6 +687,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} sur {total}",
   },
   de: {
+    video_unavailable: "Dieses Video kann in diesem Browser nicht abgespielt werden.",
     selected_by_store: "Vom Shop ausgewählte Bewertungen",
     carousel_previous: "Vorherige Bewertungen",
     carousel_next: "Nächste Bewertungen",
@@ -688,6 +697,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} von {total}",
   },
   it: {
+    video_unavailable: "Questo video non può essere riprodotto in questo browser.",
     selected_by_store: "Recensioni selezionate dal negozio",
     carousel_previous: "Recensioni precedenti",
     carousel_next: "Recensioni successive",
@@ -697,6 +707,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} di {total}",
   },
   pt: {
+    video_unavailable: "Não é possível reproduzir este vídeo neste navegador.",
     selected_by_store: "Avaliações selecionadas pela loja",
     carousel_previous: "Avaliações anteriores",
     carousel_next: "Próximas avaliações",
@@ -706,6 +717,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} de {total}",
   },
   nl: {
+    video_unavailable: "Deze video kan niet worden afgespeeld in deze browser.",
     selected_by_store: "Beoordelingen geselecteerd door de winkel",
     carousel_previous: "Vorige beoordelingen",
     carousel_next: "Volgende beoordelingen",
@@ -715,6 +727,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} van {total}",
   },
   sv: {
+    video_unavailable: "Videon kan inte spelas upp i den här webbläsaren.",
     selected_by_store: "Recensioner utvalda av butiken",
     carousel_previous: "Föregående recensioner",
     carousel_next: "Nästa recensioner",
@@ -724,6 +737,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} av {total}",
   },
   da: {
+    video_unavailable: "Denne video kan ikke afspilles i denne browser.",
     selected_by_store: "Anmeldelser udvalgt af butikken",
     carousel_previous: "Forrige anmeldelser",
     carousel_next: "Næste anmeldelser",
@@ -733,6 +747,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} af {total}",
   },
   no: {
+    video_unavailable: "Denne videoen kan ikke spilles av i denne nettleseren.",
     selected_by_store: "Anmeldelser valgt ut av butikken",
     carousel_previous: "Forrige anmeldelser",
     carousel_next: "Neste anmeldelser",
@@ -742,6 +757,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} av {total}",
   },
   fi: {
+    video_unavailable: "Tätä videota ei voi toistaa tässä selaimessa.",
     selected_by_store: "Kaupan valitsemat arvostelut",
     carousel_previous: "Edelliset arvostelut",
     carousel_next: "Seuraavat arvostelut",
@@ -751,6 +767,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} / {total}",
   },
   pl: {
+    video_unavailable: "Nie można odtworzyć tego filmu w tej przeglądarce.",
     selected_by_store: "Opinie wybrane przez sklep",
     carousel_previous: "Poprzednie opinie",
     carousel_next: "Następne opinie",
@@ -760,6 +777,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} z {total}",
   },
   ja: {
+    video_unavailable: "このブラウザではこの動画を再生できません。",
     selected_by_store: "ストアが選んだレビュー",
     carousel_previous: "前のレビュー",
     carousel_next: "次のレビュー",
@@ -769,6 +787,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "全{total}件中{index}件目",
   },
   ko: {
+    video_unavailable: "이 브라우저에서는 이 동영상을 재생할 수 없습니다.",
     selected_by_store: "스토어가 선정한 리뷰",
     carousel_previous: "이전 리뷰",
     carousel_next: "다음 리뷰",
@@ -778,6 +797,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "전체 {total}개 중 {index}번째",
   },
   zh: {
+    video_unavailable: "此浏览器无法播放该视频。",
     selected_by_store: "由商家挑选的评价",
     carousel_previous: "上一组评价",
     carousel_next: "下一组评价",
@@ -787,6 +807,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "第{index}条，共{total}条",
   },
   ar: {
+    video_unavailable: "لا يمكن تشغيل هذا الفيديو في هذا المتصفح.",
     selected_by_store: "مراجعات اختارها المتجر",
     carousel_previous: "المراجعات السابقة",
     carousel_next: "المراجعات التالية",
@@ -796,6 +817,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} من {total}",
   },
   he: {
+    video_unavailable: "לא ניתן להפעיל את הסרטון בדפדפן הזה.",
     selected_by_store: "ביקורות שנבחרו על ידי החנות",
     carousel_previous: "הביקורות הקודמות",
     carousel_next: "הביקורות הבאות",
@@ -805,6 +827,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} מתוך {total}",
   },
   tr: {
+    video_unavailable: "Bu video bu tarayıcıda oynatılamıyor.",
     selected_by_store: "Mağazanın seçtiği yorumlar",
     carousel_previous: "Önceki yorumlar",
     carousel_next: "Sonraki yorumlar",

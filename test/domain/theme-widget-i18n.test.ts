@@ -147,7 +147,11 @@ describe("theme widget strings", () => {
     const headless = widgetTrustLabels(file.split(".")[0]);
     if (file === "zh-TW.json") expect(strings).toMatchObject(headless);
     for (const key of I18N_KEYS) {
-      if (key.startsWith("carousel_") || key === "selected_by_store") {
+      if (
+        key.startsWith("carousel_") ||
+        key === "selected_by_store" ||
+        key === "video_unavailable"
+      ) {
         expect(headless, key).toHaveProperty(key, strings[key]);
       }
     }
@@ -213,6 +217,7 @@ describe("theme widget strings", () => {
       recent_reviews: "Recent reviews only",
       recent_media: "Recent reviews with media only",
       selected_by_store: "Selected by the store",
+      video_unavailable: "This video is unavailable in this browser.",
       carousel_previous: "Previous reviews",
       carousel_next: "Next reviews",
       carousel_label: "Customer reviews",
