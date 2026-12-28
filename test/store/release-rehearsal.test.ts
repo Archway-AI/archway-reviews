@@ -545,6 +545,7 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   const media = await late0();
   await run("old version on the new database, with rows of the new one", OLD, f, true, live);
   expect(await late0()).toBe(media);
+  expect(await state(f.pool)).toBe(s0);
   // The deadline, with a picture that needs its own approval. The new version leaves the picture waiting, the version before shows it.
   const due = async (label: string, tree: string) => {
     const { id } = (
@@ -582,5 +583,4 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
     state: "published",
     picture: "published",
   });
-  expect(await state(f.pool)).toBe(s0);
 });
