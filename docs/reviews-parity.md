@@ -14,6 +14,8 @@ The December 26 follow-up adds [catalog checks across disjoint rating exports](r
 
 The December 27 migration tests cover [store markers and conflicting catalog keys](reviews-integration.md#confirm-store-review-markers) for M03 and [email-only annotations](yotpo-overlap.md#separate-email-only-responses) for M04. Both use synthetic exports for the three vendors on both hosts. Check native fields and reconcile permissions across separate files before cutover. For A04, [signed Shopify Flow requests](../test/service/incentives-inactive-tenant.test.ts) exercise reward retries and disconnects using a local provider. Real provider receipts remain open.
 
+The [partner dispatch tests](../test/service/retail-syndication-delivery.test.ts) capture corrections and removal IDs for Google seller ratings, Walmart and Bazaarvoice on both host fixtures. They also check that PowerReviews retains surviving reviews in a replacement feed. The last PostgreSQL read determines which revisions can ship. Changes after that read require a subsequent delivery. Capture tests do not establish account eligibility, acceptance or takedown by a partner.
+
 Use the [plan and host register](reviews-resumption.md#comparison-register) for task-level evidence. See the [integration evidence and open gates](reviews-integration.md) before scheduling a pilot.
 
 ## Start where a merchant works

@@ -355,6 +355,16 @@ it("keeps current fixture pointers separate from build results and host verifica
       ["Correction", ["test/service/google-snapshot.test.ts"]],
       ["Removal", ["test/api/multi-product-journey.test.ts"]],
     ]);
+    for (const task of ["Google seller ratings", "Walmart", "Bazaarvoice"]) {
+      const entries = rows.filter((row) => row.task === task);
+      expect(entries.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
+        ["Acceptance", []],
+        ["Correction", ["test/service/retail-syndication-delivery.test.ts"]],
+        ["Removal", ["test/service/retail-syndication-delivery.test.ts"]],
+      ]);
+      expect(entries[0]?.localScope).toBeNull();
+      expect(entries[2]?.localScope).toContain("takedown receipt");
+    }
     for (const task of ["Meta", "TikTok"]) {
       const entries = rows.filter((row) => row.id === "S08" && row.task === task);
       expect(entries.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([

@@ -1075,6 +1075,38 @@ export const localChecks: LocalCheck[] = [
     files: ["test/api/multi-product-journey.test.ts"],
   },
   {
+    id: "S07",
+    tasks: ["Google seller ratings"],
+    stage: "Correction",
+    scope:
+      "Captured store JSON on both host fixtures updates the review, count, average and histogram after a correction during the final plan check. No Google receipt.",
+    files: ["test/service/retail-syndication-delivery.test.ts"],
+  },
+  {
+    id: "S07",
+    tasks: ["Google seller ratings"],
+    stage: "Removal",
+    scope:
+      "Local store JSON omits the erased review and a second dispatch names the removal ID. A cancelled or unavailable plan yields no live reviews. No Google takedown receipt.",
+    files: ["test/service/retail-syndication-delivery.test.ts"],
+  },
+  {
+    id: "S08",
+    tasks: ["Walmart", "Bazaarvoice"],
+    stage: "Correction",
+    scope:
+      "Captured Walmart JSON over simulated SFTP and Bazaarvoice XML over simulated HTTPS on both hosts carry the corrected text and one-star rating. No partner receipt.",
+    files: ["test/service/retail-syndication-delivery.test.ts"],
+  },
+  {
+    id: "S08",
+    tasks: ["Walmart", "Bazaarvoice"],
+    stage: "Removal",
+    scope:
+      "On both host fixtures, captured messages omit erased content and identify the withdrawal. Cancelled or failed billing limits the removal to IDs without live reviews. No partner takedown receipt.",
+    files: ["test/service/retail-syndication-delivery.test.ts"],
+  },
+  {
     id: "S08",
     tasks: ["Meta", "TikTok"],
     stage: "Correction",
