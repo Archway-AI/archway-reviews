@@ -2255,6 +2255,7 @@ const TENANT_LOOKUP_FUNCTIONS = [
   "resolve_installed_commerce_tenant(text, uuid)",
   "resolve_installed_shopify_tenant(text)",
   "resolve_shopify_tenant_by_identity(text, text)",
+  "resolve_shopify_tenants_by_identity(text, text)",
 ];
 const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";

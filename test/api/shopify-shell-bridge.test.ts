@@ -65,6 +65,71 @@ function signedBridgeRequest(
   });
 }
 
+/** A shop that Reviews knows by its shop ID, and that then opened Reviews at a new address. */
+async function shopWithTwoRecords() {
+  const w = await createWorld();
+  const appPool = await reviewsAppPool(w.pool);
+  const deps = composeReviewsApp(appPool, parseRuntimeConfig(baseEnv), w.clock);
+  const app = createReviewsAppHandler(deps);
+  const send = async (
+    action: string,
+    shopDomain: string,
+    shopId: string,
+    more: Record<string, unknown> = {},
+  ) => {
+    const response = await app(
+      signedBridgeRequest(
+        action,
+        {
+          shopDomain,
+          shopId,
+          customerId: "gid://shopify/Customer/7001",
+          email: "buyer7001@example.com",
+          ordersToRedact: ["ord-1"],
+          ...more,
+        },
+        { nowMs: w.clock.now().getTime() },
+      ),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  };
+  const open = async (shopDomain: string) =>
+    (await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now()))!;
+  const before = await open("old-name.myshopify.com");
+  await send("data-request", "old-name.myshopify.com", "1001");
+  const after = await open("new-name.myshopify.com");
+  expect(after).not.toBe(before);
+  return {
+    before,
+    after,
+    open,
+    send,
+    review: async (tenantId: string, customerId: string, orderId = "ord-1") =>
+      (
+        await deps.core.submitReview(
+          tenantId,
+          reviewInput({
+            author: { customerId, displayName: "Buyer", email: `buyer${customerId}@example.com` },
+            order: { orderId, lineItemId: "li-1" },
+          }),
+        )
+      ).reviewId,
+    stateOf: (tenantId: string, reviewId: string) =>
+      withTenantTransaction(appPool, tenantId, async (db) => {
+        const { rows } = await db.query<{ state: string }>(
+          "select state from review where tenant_id = $1 and id = $2",
+          [tenantId, reviewId],
+        );
+        return rows[0]?.state;
+      }),
+    close: async () => {
+      await appPool.end();
+      await w.close();
+    },
+  };
+}
+
 describe("Reviews dedicated Shopify shell S2S bridge", () => {
   it("stays unmounted when REVIEWS_SHOPIFY_SHELL_SECRET is unset and rejects weak/multi-worker production config", () => {
     const withoutSecret = { ...baseEnv, REVIEWS_SHOPIFY_SHELL_SECRET: undefined };
@@ -364,6 +429,45 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
     } finally {
       await appPool.end();
       await w.close();
+    }
+  });
+
+  it("redacts a customer in every record of the shop, and in no other shop", async () => {
+    const shop = await shopWithTwoRecords();
+    const { before, after, review, stateOf } = shop;
+    try {
+      // Another shop with the same buyer, whose address the first shop's request names below.
+      const other = await shop.open("other-shop.myshopify.com");
+      await shop.send("data-request", "other-shop.myshopify.com", "2002");
+      const mine = [await review(before, "7001"), await review(after, "7001")] as const;
+      const someoneElse = await review(after, "7002", "ord-2");
+      const elsewhere = await review(other, "7001");
+
+      expect(await shop.send("redact-customer", "new-name.myshopify.com", "1001")).toEqual({
+        status: "redacted",
+        tenantId: before,
+        erasedReviews: 2,
+      });
+      expect(await stateOf(before, mine[0])).toBe("erased");
+      expect(await stateOf(after, mine[1])).toBe("erased");
+      expect(await stateOf(after, someoneElse)).not.toBe("erased");
+
+      await shop.send("redact-customer", "other-shop.myshopify.com", "1001");
+      expect(await stateOf(other, elsewhere)).not.toBe("erased");
+    } finally {
+      await shop.close();
+    }
+  });
+
+  it("redacts a customer in the second record when the first is already erased", async () => {
+    const shop = await shopWithTwoRecords();
+    try {
+      await shop.send("redact-shop", "old-name.myshopify.com", "1001", { confirmedNotLive: true });
+      const late = await shop.review(shop.after, "7001");
+      await shop.send("redact-customer", "new-name.myshopify.com", "1001");
+      expect(await shop.stateOf(shop.after, late)).toBe("erased");
+    } finally {
+      await shop.close();
     }
   });
 

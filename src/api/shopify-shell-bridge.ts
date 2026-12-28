@@ -219,6 +219,19 @@ async function resolveTenantId(
   return rows[0]?.tenant_id ?? undefined;
 }
 
+/** Every tenant of the shop, the one `resolveTenantId` picks first. */
+async function resolveTenantIds(
+  pool: pg.Pool,
+  shopId: string,
+  shopDomain: string,
+): Promise<readonly string[]> {
+  const { rows } = await pool.query<{ tenant_id: string }>(
+    "select tenant_id from public.resolve_shopify_tenants_by_identity($1, $2) as tenant_id",
+    [shopId, shopDomain],
+  );
+  return rows.map((row) => row.tenant_id);
+}
+
 async function bindShopIdIfDefault(
   pool: pg.Pool,
   tenantId: string,
@@ -461,16 +474,22 @@ export function createShopifyShellBridgeHandler(
       if (!customerId || email === null || !ordersToRedact) {
         return respond(400, { error: "invalid_request" });
       }
-      const tenantId = await resolveTenantId(deps.pool, identity.shopId, identity.shopDomain);
+      const tenantIds = await resolveTenantIds(deps.pool, identity.shopId, identity.shopDomain);
+      const [tenantId] = tenantIds;
       if (!tenantId) return respond(200, { status: "skipped_unknown_shop", erasedReviews: 0 });
       await bindShopIdIfDefault(deps.pool, tenantId, identity.shopId, deps.clock.now());
 
-      const { erasedReviews } = await executeCustomerRedaction(deps, {
-        tenantId,
-        customerId,
-        email: email ?? null,
-        ordersToRedact,
-      });
+      // A failure answers 5xx, and the shell's retry runs every tenant again.
+      let erasedReviews = 0;
+      for (const id of tenantIds) {
+        const result = await executeCustomerRedaction(deps, {
+          tenantId: id,
+          customerId,
+          email: email ?? null,
+          ordersToRedact,
+        });
+        erasedReviews += result.erasedReviews;
+      }
       return respond(200, {
         status: "redacted",
         tenantId,

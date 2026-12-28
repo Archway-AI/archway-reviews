@@ -1339,6 +1339,40 @@ CREATE FUNCTION public.resolve_shopify_tenant_by_identity(p_shop_id text, p_shop
   limit 1;
 $_$;
 
+CREATE FUNCTION public.resolve_shopify_tenants_by_identity(p_shop_id text, p_shop_domain text) RETURNS SETOF uuid
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    SET row_security TO 'off'
+    AS $_$
+  select matches.tenant_id
+  from (
+    select i.tenant_id, 0 as priority
+    from public.host_install i
+    join public.tenant t on t.id operator(pg_catalog.=) i.tenant_id
+    where t.host operator(pg_catalog.=) 'shopify'::public.host_kind
+      and i.host operator(pg_catalog.=) 'shopify'::public.host_kind
+      and p_shop_id is not null
+      and p_shop_id operator(pg_catalog.~) '^[1-9][0-9]{0,19}$'::text
+      and i.deployment operator(pg_catalog.=) p_shop_id
+    union all
+    select t.id as tenant_id, 1 as priority
+    from public.tenant t
+    where t.host operator(pg_catalog.=) 'shopify'::public.host_kind
+      and p_shop_domain is not null
+      and pg_catalog.lower(t.shop_key) operator(pg_catalog.=) pg_catalog.lower(p_shop_domain)
+      and not exists (
+        select 1
+        from public.host_install i2
+        where i2.tenant_id operator(pg_catalog.=) t.id
+          and i2.host operator(pg_catalog.=) 'shopify'::public.host_kind
+          and i2.deployment operator(pg_catalog.~) '^[1-9][0-9]{0,19}$'::text
+          and (p_shop_id is null or i2.deployment operator(pg_catalog.<>) p_shop_id)
+      )
+  ) matches
+  group by matches.tenant_id
+  order by pg_catalog.min(matches.priority) asc, matches.tenant_id asc;
+$_$;
+
 CREATE FUNCTION public.resolve_video_asset_tenant(p_provider text, p_external_asset_id text) RETURNS TABLE(tenant_id uuid, media_id uuid, review_id uuid, live boolean)
     LANGUAGE sql STABLE SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'pg_temp'

@@ -21,6 +21,7 @@ const EXPECTED_DEFINERS = [
   "public.resolve_installed_commerce_tenant(p_org_key text, p_org_uuid uuid)",
   "public.resolve_installed_shopify_tenant(p_shop_domain text)",
   "public.resolve_shopify_tenant_by_identity(p_shop_id text, p_shop_domain text)",
+  "public.resolve_shopify_tenants_by_identity(p_shop_id text, p_shop_domain text)",
   "public.resolve_video_asset_tenant(p_provider text, p_external_asset_id text)",
   "public.shared_readable_products()",
 ] as const;
@@ -29,6 +30,7 @@ interface ParsedDefiner {
   readonly file: string;
   readonly name: string;
   readonly header: string;
+  readonly migration: string;
 }
 
 function stripSqlComments(sql: string): string {
@@ -48,7 +50,7 @@ function collectFinalDefinerHeaders(): Map<string, ParsedDefiner> {
       const name = (match[1] ?? "").toLowerCase();
       const header = match[0] ?? "";
       if (/\bsecurity\s+definer\b/i.test(header)) {
-        latest.set(name, { file, name, header });
+        latest.set(name, { file, name, header, migration: cleaned });
       }
     }
   }
@@ -64,6 +66,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         "resolve_installed_commerce_tenant",
         "resolve_installed_shopify_tenant",
         "resolve_shopify_tenant_by_identity",
+        "resolve_shopify_tenants_by_identity",
         "resolve_video_asset_tenant",
         "shared_readable_products",
       ]);
@@ -90,10 +93,12 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
       const migration0032 = stripSqlComments(
         readFileSync(join(MIGRATIONS_DIR, MIGRATION_0032), "utf8"),
       );
-      expect(migration0032).toMatch(/revoke\s+all\s+on\s+function[\s\S]*from\s+public\s*;/i);
-      for (const name of latest.keys()) {
-        expect(migration0032, `${MIGRATION_0032} must mention ${name}`).toContain(
-          `public.${name}(`,
+      for (const { file, name, migration } of latest.values()) {
+        expect(migration, `${file} must revoke ${name} from public`).toMatch(
+          new RegExp(
+            `revoke\\s+all\\s+on\\s+function[^;]*public\\.${name}\\([^;]*from\\s+public\\s*;`,
+            "i",
+          ),
         );
       }
       expect(migration0032).toMatch(/revoke\s+temporary\s+on\s+database\s+%I\s+from\s+public/i);
@@ -265,7 +270,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
       }
     });
 
-    it("executes all 6 SECURITY DEFINER functions cleanly under reviews_app and resists pg_temp table and domain shadowing", async () => {
+    it("executes every SECURITY DEFINER function cleanly under reviews_app and resists pg_temp table and domain shadowing", async () => {
       const tag = randomBytes(4).toString("hex");
       const shopDomain = `hardened-${tag}.myshopify.com`;
       const shopId = `${100_000_000 + Math.floor(Math.random() * 800_000_000)}`;
@@ -355,7 +360,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
       });
       await appGroups.acceptShare(shareTarget.id, share.id);
 
-      const assertAllSix = async (db: pg.Pool | pg.PoolClient) => {
+      const assertLookups = async (db: pg.Pool | pg.PoolClient) => {
         expect(
           (
             await db.query(
@@ -413,10 +418,25 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
             ])
           ).rows,
         ).toEqual([{ id: shopifyFallback.id }]);
+
+        const everyTenant = async (id: string, domain: string) =>
+          (
+            await db.query<{ id: string }>(
+              "select id from public.resolve_shopify_tenants_by_identity($1, $2) as id",
+              [id, domain],
+            )
+          ).rows.map((row) => row.id);
+        expect(await everyTenant(shopId, fallbackDomain.toUpperCase())).toEqual([
+          shopify.id,
+          shopifyFallback.id,
+        ]);
+        expect(await everyTenant(shopId, shopDomain)).toEqual([shopify.id]);
+        // The tenant at this address holds another shop's ID.
+        expect(await everyTenant("77", shopDomain)).toEqual([]);
       };
 
       // Clean execution as reviews_app
-      await assertAllSix(restricted);
+      await assertLookups(restricted);
       const sharedRows = await withTenantTransaction(restricted, shareTarget.id, (db) =>
         db.query("select owner_tenant_id, product_id from public.shared_readable_products()"),
       );
@@ -426,7 +446,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
 
       // Defense-in-depth adversarial check: even if a non-superuser role WERE granted TEMP and
       // planted shadow tables, functions, and exact-type enum/text operators in pg_temp, none of
-      // the 6 SECURITY DEFINER functions invoke any pg_temp object.
+      // the SECURITY DEFINER functions invoke any pg_temp object.
       const attacker = await w.pool.connect();
       try {
         await attacker.query("begin");
@@ -436,7 +456,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         await attacker.query("set local role reviews_app");
 
         // Plant canary pg_temp domains shadowing `text` and `uuid` plus shadow tables for every
-        // relation touched by the 6 SECURITY DEFINER functions.
+        // relation touched by the SECURITY DEFINER functions.
         await attacker.query(`
           create function pg_temp.pwn_domain_hit()
           returns boolean language plpgsql as $$
@@ -491,9 +511,9 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         ).rejects.toThrow(/pg_temp_domain_shadow_hit/);
         await attacker.query("rollback to savepoint canary_uuid_domain");
 
-        // Now invoke all 6 hardened SECURITY DEFINER functions with all pg_temp traps active —
+        // Now invoke every hardened SECURITY DEFINER function with all pg_temp traps active —
         // every one must succeed and return the exact legitimate data without hitting any canary.
-        await assertAllSix(attacker);
+        await assertLookups(attacker);
         await attacker.query("select pg_catalog.set_config('app.tenant_id', $1, true)", [
           shareTarget.id,
         ]);
