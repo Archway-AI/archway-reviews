@@ -24,7 +24,8 @@ function parseFeature(input: unknown): FeatureState {
     typeof version !== "number" ||
     !Number.isInteger(version) ||
     version < 0 ||
-    version >= 2147483647 ||
+    // Reserve the final increment for removing a selection.
+    version >= (featured === true ? 2147483646 : 2147483647) ||
     typeof generation !== "string" ||
     !/^(0|[1-9][0-9]{0,18})$/.test(generation) ||
     BigInt(generation) > 9223372036854775807n ||

@@ -1865,6 +1865,13 @@ export const isAdminReviewFeature = exactOwnShape<AdminReviewFeature>({
   featured: isBoolean,
 });
 
+// The last usable version is reserved for a removal. Reads include terminal states.
+export function isReviewFeatureCommand(input: unknown): input is AdminReviewFeature {
+  return (
+    isAdminReviewFeature(input) && input.version < (input.featured ? 2_147_483_646 : 2_147_483_647)
+  );
+}
+
 const snapshotDate: Shape = (value) =>
   value instanceof Date && Number.isFinite(value.getTime()) && Reflect.ownKeys(value).length === 0;
 const snapshotRow = exactOwnShape<IntegrationDeliverySnapshotRow>({
@@ -2911,7 +2918,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     getReviewFeature: (reviewId) =>
       call("GET", `/v1/admin/reviews/${seg(reviewId)}/feature`, isAdminReviewFeature),
     async setReviewFeature(reviewId, input) {
-      if (!isAdminReviewFeature(input))
+      if (!isReviewFeatureCommand(input))
         throw new ReviewsAdminApiError(400, "invalid_command", "Invalid review selection.");
       const { generation, revision, version, featured } = input;
       const command = { generation, revision, version, featured };

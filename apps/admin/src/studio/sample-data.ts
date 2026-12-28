@@ -215,7 +215,7 @@ import {
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
   INTEGRATION_SNAPSHOT_LIMIT,
-  isAdminReviewFeature,
+  isReviewFeatureCommand,
   ReviewsAdminApiError,
   type UpsertProductGroupInput,
 } from "../client.ts";
@@ -1679,7 +1679,7 @@ function reviewFeature(review: ReviewRecord): AdminReviewFeature {
 
 function clearFeature(review: ReviewRecord) {
   review.featured = false;
-  review.featureVersion++;
+  review.featureVersion = Math.min(review.featureVersion + 1, 2_147_483_647);
 }
 
 function isAwaitingDecision(review: ReviewRecord): review is ReviewRecord & { pending: Revision } {
@@ -7114,7 +7114,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return reviewFeature(requireReview(state, reviewId));
     },
     async setReviewFeature(reviewId, input) {
-      if (!isAdminReviewFeature(input)) fail(400, "invalid_command");
+      if (!isReviewFeatureCommand(input)) fail(400, "invalid_command");
       const review = requireReview(state, reviewId);
       const current = reviewFeature(review);
       if (

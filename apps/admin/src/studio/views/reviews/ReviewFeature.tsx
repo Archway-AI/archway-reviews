@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import {
   type AdminReviewFeature,
   isAdminReviewFeature,
+  isReviewFeatureCommand,
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useStudio } from "../../runtime.tsx";
@@ -65,6 +66,8 @@ export function ReviewFeature({
           result.featured === current.featured)
       ) {
         next = "uncertain";
+      } else if (!isReviewFeatureCommand({ ...result, featured: !result.featured })) {
+        next = "unavailable";
       } else {
         next = { current: result, saving: false };
       }

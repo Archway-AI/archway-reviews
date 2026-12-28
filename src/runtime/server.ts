@@ -434,7 +434,7 @@ async function toRequest(
  */
 const STOREFRONT_KEY = String.raw`(?!admin/|auth/|config/|collect/|feeds/|host/|import/|webhooks/|checkout-blocks/|customer-account/|unsubscribe/|public/|mcp(?:/|$))[^/]+`;
 const STOREFRONT_READ = new RegExp(
-  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
+  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|featured-reviews/?$|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
 );
 /** Review submission, its photo and video uploads, votes, reports and batch ratings. */
 const STOREFRONT_POST = new RegExp(

@@ -1397,7 +1397,8 @@ begin
     new.featured_generation := null;
     new.featured_by := null;
     new.featured_at := null;
-    new.feature_version := old.feature_version + 1;
+    -- Never let an exhausted counter prevent withdrawal, replacement or erasure.
+    new.feature_version := least(old.feature_version::bigint + 1, 2147483647);
   elsif new.featured_revision is distinct from old.featured_revision
      or new.featured_generation is distinct from old.featured_generation then
     if old.state <> 'published' then

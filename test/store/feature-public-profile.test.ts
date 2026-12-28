@@ -60,7 +60,7 @@ it.runIf(process.env.REVIEWS_FEATURE_PUBLIC_PROFILE === "1" && !process.env.TEST
           [tenantId, ids],
         );
         expect(picked.rowCount).toBe(count);
-        return ids.reverse().slice(0, 12);
+        return ids.toReversed().slice(0, 12);
       }
 
       const counter = createQueryCounter(pool);

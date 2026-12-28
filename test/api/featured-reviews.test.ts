@@ -14,6 +14,7 @@ import {
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, installTestShop, lead, reviewInput, type World } from "../support/world.ts";
 
+const secret = () => randomBytes(32).toString("base64");
 const origin = "https://reviews.example.org";
 const url = (key: string) => `https://proxy.example.org/v1/${key}/featured-reviews`;
 
@@ -25,7 +26,6 @@ describe("GET /v1/:publicKey/featured-reviews", () => {
   beforeAll(async () => {
     w = await createWorld();
     pool = await reviewsAppPool(w.pool);
-    const secret = () => randomBytes(32).toString("base64");
     const config = parseRuntimeConfig({
       DATABASE_URL: "postgresql://localhost/reviews",
       APP_BASE_URL: origin,
@@ -182,7 +182,7 @@ describe("GET /v1/:publicKey/featured-reviews", () => {
     const picks = await selection(shop.publicKey);
     expect(picks.reviews.map((r) => r.id)).toEqual([
       latest,
-      ...tied.toSorted().reverse().slice(0, 11),
+      ...tied.toSorted().toReversed().slice(0, 11),
     ]);
   });
 

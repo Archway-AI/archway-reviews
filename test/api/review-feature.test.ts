@@ -260,14 +260,16 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
     const reviewId = await publish(id);
     const call = feature(id, reviewId);
     const initial = await unselected(call());
+    await result(call({ ...initial, featured: true }), 200);
     await world.pool.query(
       "update review set feature_version=2147483646 where tenant_id=$1 and id=$2",
       [id, reviewId],
     );
-    const selected = { ...initial, featured: true, version: 2147483647 };
-    expect(await result(call({ ...selected, version: 2147483646 }), 200)).toEqual(selected);
-    expect(await result(call(), 200)).toEqual(selected);
-    await result(call({ ...selected, featured: false }), 400);
+    await result(call({ ...initial, featured: true, version: 2147483646 }), 400);
+    const terminal = { ...initial, version: 2147483647 };
+    expect(await result(call({ ...initial, version: 2147483646 }), 200)).toEqual(terminal);
+    expect(await result(call(), 200)).toEqual(terminal);
+    await result(call({ ...terminal, featured: true }), 400);
     await world.core.eraseReview(id, reviewId);
     await hidden(call);
     const { rows } = await world.pool.query(
