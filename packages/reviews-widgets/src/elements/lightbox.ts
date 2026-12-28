@@ -251,7 +251,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     append(view.info, [
       h(
         "div",
-        { class: "ar-lb-head" },
+        { class: "ar-card-head" },
         stars(review.rating, { shape: this.#options.shape ?? "star" }),
         h("strong", null, authorName(review)),
       ),

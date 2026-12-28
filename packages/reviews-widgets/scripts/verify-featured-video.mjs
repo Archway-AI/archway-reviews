@@ -137,6 +137,39 @@ try {
 
     const thumb = page.locator("archway-featured-reviews [part=media-thumb]").first();
     const dialog = page.getByRole("dialog");
+    const checkControls = async (solo = false) => {
+      const targets = await dialog
+        .locator(
+          solo ? "button, video, [part=selection]" : "button, video, [part=media-unavailable]",
+        )
+        .evaluateAll((els) =>
+          els.map((el) => {
+            const { left, right, top, bottom } = el.getBoundingClientRect();
+            return {
+              name: el.getAttribute("aria-label") || el.localName,
+              button: el.localName === "button",
+              left,
+              right,
+              top,
+              bottom,
+            };
+          }),
+        );
+      assert.equal(targets.length, solo ? 3 : 4);
+      for (const [index, a] of targets.entries()) {
+        const minimum = a.button ? 40 : 1;
+        assert.ok(a.right - a.left >= minimum && a.bottom - a.top >= minimum, a.name);
+        assert.ok(
+          a.left >= 0 && a.top >= 0 && a.right <= page.viewportSize().width && a.bottom <= 844,
+        );
+        for (const b of targets.slice(index + 1)) {
+          assert.ok(
+            a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
+            a.name + " overlaps " + b.name + " at " + page.viewportSize().width + "px",
+          );
+        }
+      }
+    };
     const unavailable = dialog.locator("[part=media-unavailable][role=status]");
     const checkDisclosure = async () => {
       for (const [selector, text] of [
@@ -153,26 +186,7 @@ try {
     await thumb.focus();
     await page.keyboard.press("Enter");
     await unavailable.waitFor();
-    assert.ok(
-      await unavailable.evaluate((status) => {
-        const box = status.getBoundingClientRect();
-        return (
-          box.left >= 0 &&
-          box.right <= innerWidth &&
-          status.scrollWidth <= status.clientWidth &&
-          [...status.getRootNode().querySelectorAll("button")].every((control) => {
-            const rect = control.getBoundingClientRect();
-            return (
-              rect.right <= box.left ||
-              rect.left >= box.right ||
-              rect.bottom <= box.top ||
-              rect.top >= box.bottom
-            );
-          })
-        );
-      }),
-      "The error message must clear all controls",
-    );
+    assert.ok(await unavailable.evaluate((el) => el.scrollWidth <= el.clientWidth));
     assert.equal(
       await dialog.evaluate((el) => getComputedStyle(el).backgroundColor),
       theme === "dark" ? "rgb(22, 22, 26)" : "rgb(255, 255, 255)",
@@ -180,6 +194,7 @@ try {
     assert.equal(await unavailable.textContent(), "This video is unavailable in this browser.");
     assert.equal(await dialog.locator("video, source").count(), 0);
     await checkDisclosure();
+    await checkControls();
     if (out) await page.screenshot({ path: join(out, store + "-unavailable.png") });
     assert.equal(clipRequests, 0);
     assert.equal(manifestRequests > 0, Boolean(!shopify && hlsSupport));
@@ -209,7 +224,17 @@ try {
       player,
     );
     await checkDisclosure();
+    await checkControls();
     if (out) await page.screenshot({ path: join(out, store + "-video.png") });
+    // Stretch the same clip to exercise a wide source without a second binary fixture.
+    const initialWidth = await player.evaluate((v) => v.clientWidth);
+    await player.evaluate((v) => (v.width = 1280));
+    assert.ok(await player.evaluate((v, w) => v.clientWidth > w, initialWidth));
+    await checkControls();
+    await page.evaluate(() => (document.documentElement.style.fontSize = "32px"));
+    await checkControls();
+    await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    await player.evaluate((v) => v.removeAttribute("width"));
     // Freeze the media clock so that elapsed playback cannot be counted as seeking.
     await page.keyboard.press("Space");
     await page.waitForFunction((v) => v.paused && !v.seeking, player);
@@ -260,6 +285,29 @@ try {
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached" });
     assert.ok(await clipThumb.evaluate((el) => el.getRootNode().activeElement === el));
+    // A single item has no counter above the selection label. Keep it clear of Close
+    // in the narrowest desktop sidebar, including a mirrored layout.
+    await page.setViewportSize({ width: 761, height: 844 });
+    await page.evaluate(
+      ({ review, dir }) => {
+        document.documentElement.dir = dir;
+        window.ArchwayReviews.openLightbox([{ review, media: review.media[1] }], 0, {
+          selection:
+            dir === "rtl"
+              ? "اختيارات المتجر من مراجعات العملاء"
+              : "Reviews selected by the store team",
+        });
+      },
+      {
+        review: { ...review, reviewerAttributes: [], incentiveText: review.incentiveDisclosure },
+        dir: shopify ? "rtl" : "ltr",
+      },
+    );
+    await dialog.locator("video").waitFor();
+    await checkControls(true);
+    if (out) await page.screenshot({ path: join(out, store + "-solo.png") });
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
     assert.equal(reads, 1);
     assert.ok(clipRequests > 0);
     assert.deepEqual(errors, []);
@@ -283,6 +331,8 @@ try {
         keyboard: true,
         pausedOnClose: true,
         errorFocus: true,
+        separateControls: true,
+        soloDirection: shopify ? "rtl" : "ltr",
         focusReturned: true,
       }),
     );
