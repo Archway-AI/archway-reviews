@@ -268,8 +268,16 @@ describe("scheduled inbox arrivals", () => {
 
   it("uses the preceding admission as a lower bound for a refusal without writes", () => {
     const input = capture();
-    const prior = input.scenarios[1]!.blocks[0]!.rows.find((r) => r.index === 49)!;
-    prior.lag = 25.25; // Starts at 637.75 ms, after small-store read 39 finished.
+    const { blocks, summaries } = input.scenarios[1]!;
+    const prior = blocks[0]!.rows.find((r) => r.index === 49)!;
+    const summary = summaries.find((s) => s.side === "baseline" && s.task === prior.task)!;
+    // Only the maximum lag changes across 120 large-store reads. At 637.5 ms
+    // the fourth small-store slot might still be full. At 637.75 ms it cannot be.
+    prior.lag = 25;
+    summary.lag.max = prior.lag;
+    expect(() => arrivalReport([log(input)])).not.toThrow();
+    prior.lag = 25.25;
+    summary.lag.max = prior.lag;
     expect(() => arrivalReport([log(input)])).toThrow();
   });
 
