@@ -156,8 +156,8 @@ describe("product names", () => {
       await w.pool.query(
         `insert into product_rating_summary (tenant_id, product_id, published_count, rating_sum, histogram)
          select $1, key, n, n*5, array[0,0,0,0,n]
-         from (values ('17',1), ('shopify-17',3), ('shopify-18',1), ('unnamed',0)) as facts(key,n)`,
-        [id],
+         from (values ('17',1), ('shopify-17',3), ('shopify-18',1), ('unnamed',0), ($2,0)) as facts(key,n)`,
+        [id, "x\tline\n\u2028\u202e"],
       );
       const app = await reviewsAppPool(w.pool, 1);
       try {
@@ -167,12 +167,13 @@ describe("product names", () => {
         expect(await get("/v1/admin/products?below=4")).toEqual({
           status: 200,
           body: {
-            coverage: { below: 4, known: 8, zero: 5, belowThreshold: 8 },
+            coverage: { below: 4, known: 9, zero: 6, belowThreshold: 9 },
             items: [
               { productId: "A", name: "Z", reviewCount: 0 },
               { productId: "_", name: "B", reviewCount: 0 },
               { productId: "a", name: "A", reviewCount: 0 },
               { productId: "unnamed", name: null, reviewCount: 0 },
+              { productId: "x\tline\n\u2028\u202e", name: null, reviewCount: 0 },
               { productId: "é", name: "C", reviewCount: 0 },
               { productId: "17", name: "Tray", reviewCount: 1 },
               { productId: "shopify-18", name: "Fork", reviewCount: 1 },

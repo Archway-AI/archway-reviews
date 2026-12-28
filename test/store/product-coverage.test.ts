@@ -110,13 +110,13 @@ it.runIf(process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE === "1" && !process.env.TE
       }
       assert.equal((await app.query("select pg_backend_pid() as pid")).rows[0].pid, pid);
       for (const test of cases) {
-        const { rows } = await withTenantTransaction(app, id, (db) =>
-          db.query(
+        const { rows: plans } = await withTenantTransaction(app, id, (connection) =>
+          connection.query(
             "explain (analyze, buffers, timing off, format json) " + test.statement,
             test.args,
           ),
         );
-        const [{ Plan: plan, "Execution Time": executionMs }] = rows[0]["QUERY PLAN"];
+        const [{ Plan: plan, "Execution Time": executionMs }] = plans[0]["QUERY PLAN"];
         const sorted = test.times.toSorted((a, b) => a - b);
         assert.equal(sorted.length, 100);
         console.info(

@@ -9,6 +9,14 @@ import { describeError, type Resource, useStudio } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
 import { Field, inputClass, SectionCard } from "../../ui.tsx";
 
+// Imports can contain controls inside an ID. Keep the original key for sorting
+// and identity. Escape backslashes too so two different keys stay distinguishable.
+function displayProductId(id: string): string {
+  return id.replace(/[\\\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) =>
+    char === "\\" ? "\\\\" : "\\u{" + char.codePointAt(0)!.toString(16) + "}",
+  );
+}
+
 function CoverageResults({ items, coverage }: AdminProductCoverage) {
   const { below, known, zero, belowThreshold } = coverage;
   const summary = [
@@ -33,6 +41,11 @@ function CoverageResults({ items, coverage }: AdminProductCoverage) {
             ? "Every known product meets this threshold."
             : `Showing ${items.length} of ${formatCount(belowThreshold)} with fewer than ${formatCount(below)} published ${below === 1 ? "review" : "reviews"}, fewest first.`}
       </p>
+      {items.some((item) => item.productId !== displayProductId(item.productId)) && (
+        <p className="text-sm text-ds-muted">
+          Product IDs show escaped control characters and doubled backslashes.
+        </p>
+      )}
       {items.length > 0 && (
         <table
           aria-label="Products below threshold"
@@ -58,7 +71,7 @@ function CoverageResults({ items, coverage }: AdminProductCoverage) {
                     </span>
                   )}
                   <code className="block whitespace-pre-wrap text-xs text-ds-muted" dir="ltr">
-                    {productId}
+                    {displayProductId(productId)}
                   </code>
                 </th>
                 <td className="text-right tabular-nums">{formatCount(reviewCount)}</td>

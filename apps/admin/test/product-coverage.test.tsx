@@ -52,7 +52,8 @@ it("checks the requested threshold, complete totals, byte order and exact produc
     ...[
       { productId: "42" },
       { productId: "" },
-      { productId: "x\ny" },
+      { productId: "x\0y" },
+      { name: "x\ny" },
       { productId: "\ud800" },
       { name: "" },
       { name: "a".repeat(201) },
@@ -137,6 +138,32 @@ it("waits for an explicit request and discards older snapshots when a threshold 
     expect(container.textContent).toContain("Every known product meets this threshold.");
     expect(table()).toBeNull();
     expect(runtime.invalidate).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps imported IDs exact and distinguishes controls from literal escape sequences", async () => {
+  const ids = ["x\ty\n\u2028\u202e", "x\\u{9}y", "x\u200by"];
+  const report = {
+    coverage: { below: 5, known: 3, zero: 3, belowThreshold: 3 },
+    items: ids.map((productId) => ({ productId, name: null, reviewCount: 0 })),
+  };
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: async () => Response.json(report),
+  });
+  expect(await client.getProductCoverage(5)).toEqual(report);
+  const view = mount(<ProductCoverageCard />, {
+    client: { ...createSampleReviewsAdminClient(), getProductCoverage: client.getProductCoverage },
+  });
+  try {
+    submit(view.container);
+    await settle();
+    expect(Array.from(view.container.querySelectorAll("code"), (node) => node.textContent)).toEqual(
+      ["x\\u{9}y\\u{a}\\u{2028}\\u{202e}", "x\\\\u{9}y", "x\\u{200b}y"],
+    );
+    expect(view.container.textContent).toContain("escaped control characters");
   } finally {
     view.unmount();
   }

@@ -7099,7 +7099,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           name: productName(productId),
           reviewCount,
         }))
-        .sort(compareCoverageRows);
+        .toSorted(compareCoverageRows);
       return out({
         items: matching.slice(0, PRODUCT_COVERAGE_LIMIT),
         coverage: {

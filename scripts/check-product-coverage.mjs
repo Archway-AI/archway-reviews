@@ -64,7 +64,7 @@ async function check(page, host, width, colorScheme) {
       if (below === 4)
         return route.fulfill({
           json: {
-            items: [{ productId: longId, name: null, reviewCount: 0 }],
+            items: [{ productId: longId + "\txy\u202e", name: null, reviewCount: 0 }],
             coverage: { below, known: 6, belowThreshold: 1, zero: 1 },
           },
         });
@@ -110,8 +110,9 @@ async function check(page, host, width, colorScheme) {
   async function submit(value) {
     await threshold.focus();
     if (value !== 5) {
-      await threshold.press("Home");
-      await threshold.press("Shift+End");
+      await threshold.press("ControlOrMeta+a");
+      await threshold.press("Backspace");
+      assert.equal(await threshold.inputValue(), "");
       await page.keyboard.type(String(value));
       assert.equal(await table.count(), 0);
     }
@@ -162,7 +163,7 @@ async function check(page, host, width, colorScheme) {
   await submit(1);
   await page.getByText("Every known product meets this threshold.", { exact: true }).waitFor();
   await submit(4);
-  await rows([[null, longId, 0]], [6, 1, 1]);
+  await rows([[null, longId + "\\u{9}xy\\u{202e}", 0]], [6, 1, 1]);
   await submit(6);
   await page.getByText("Reviews has no known products yet.", { exact: true }).waitFor();
   await submit(2);

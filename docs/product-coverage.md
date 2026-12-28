@@ -2,7 +2,7 @@
 
 In Studio, open Analytics and find **Product review coverage**. Set **Fewer than** to a whole number from 1 to 1,000. Choose **Find products**. The default of five includes counts from zero to four.
 
-The report shows the number of product IDs known to Reviews, how many have no published reviews and how many fall below the threshold. The last count includes zero. The list shows up to 20 matching IDs, fewest published reviews first. Ties use the byte order of the exact IDs. Changing the threshold clears the previous results. Submit again to refresh the snapshot.
+The report shows the number of product IDs known to Reviews, how many have no published reviews and how many fall below the threshold. The last count includes zero. The list shows up to 20 matching IDs, fewest published reviews first. Ties use the byte order of the exact IDs. When an imported ID contains control or formatting characters, Studio shows them as Unicode escapes such as `\u{9}` for a tab. Literal backslashes are doubled. This affects display only. Changing the threshold clears the previous results. Submit again to refresh the snapshot.
 
 The counts are current across all dates. Changing the period above the card does not narrow this report. The lookup never schedules a request, publishes a review, changes ranking or contacts a provider.
 

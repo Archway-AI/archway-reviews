@@ -1446,15 +1446,17 @@ function validProductCoverage(value: unknown, requested: number): boolean {
 
   const seen = new Set<string>();
   let previous: AdminProduct | undefined;
-  const displayable = (text: string) =>
-    text.trim() !== "" && !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text);
   for (const [i, entry] of value.items.entries()) {
     if (!isProduct(entry) || Object.keys(entry).length !== 3) return false;
     const row = entry as AdminProduct;
     if (
-      !displayable(row.productId) ||
+      row.productId.trim() === "" ||
+      row.productId.includes("\0") ||
+      /\p{Cs}/u.test(row.productId) ||
       (row.name !== null &&
-        (!displayable(row.name) || [...row.name].length > MAX_PRODUCT_NAME_CHARS)) ||
+        (row.name.trim() === "" ||
+          /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(row.name) ||
+          [...row.name].length > MAX_PRODUCT_NAME_CHARS)) ||
       seen.has(row.productId) ||
       row.reviewCount >= below ||
       (row.reviewCount === 0) !== i < zero ||
