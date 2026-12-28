@@ -35,10 +35,10 @@ Both orders on the local Mac mini on 27 December 2026 used the same synthetic da
 | --------------------------- | ------------------------ | ----------------------- |
 | Sparse read, baseline first | 2.939 / 3.663 / 3.904    | 0.302 / 0.325 / 0.367   |
 | Sparse read, index first    | 2.884 / 3.590 / 3.871    | 0.301 / 0.374 / 0.416   |
-| Insert 100, baseline first  | 0.769 / 0.818 / 0.853    | 0.876 / 0.928 / 0.988   |
+| Insert 100, baseline first  | 0.769 / 0.818 / 0.8525   | 0.876 / 0.928 / 0.988   |
 | Insert 100, index first     | 0.707 / 0.752 / 0.771    | 0.865 / 0.902 / 0.929   |
 
-Median insert time increased 14–22%. With 101 samples, p99 is the second slowest observation. Measure against the store's read and write mix under load before choosing a rollout window.
+Median insert time increased 14–22%. When repeated alongside the migration suite, the sparse p99 fell from 5.599 to 0.513 ms and from 5.684 to 1.165 ms. Median insert time increased 7–11% under that load. The insert p99 moved in opposite directions in those two runs. With 101 samples, p99 is the second slowest observation. Measure against the store's read and write mix under load before choosing a rollout window.
 
 ## Reproduced behavior
 
