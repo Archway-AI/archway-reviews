@@ -153,6 +153,9 @@ import type { ImportHistoryEntry, ImportReport } from "../../../../src/service/i
 import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
 import {
   ADMIN_IMPORT_FORMATS,
+  compareCoverageRows,
+  isCoverageThreshold,
+  PRODUCT_COVERAGE_LIMIT,
   type AdminAffiliation,
   type AdminAiReplyDraft,
   type AdminAiSummary,
@@ -6784,18 +6787,22 @@ const INTEGRITY_REDACTED = {
   countsRedacted: true,
 } as const;
 
+function publishedProductCounts(state: State) {
+  const counts = new Map<string, number>();
+  for (const review of decidedReviews(state))
+    if (review.state === "published")
+      counts.set(review.productId, (counts.get(review.productId) ?? 0) + 1);
+  return counts;
+}
+
 function listProducts(
   state: State,
   options: { readonly search?: string; readonly limit?: number },
 ): readonly AdminProduct[] {
   const limit = readLimit(options.limit, 20, 50);
   const search = options.search?.trim().toLowerCase() ?? "";
-  const counts = new Map<string, number>();
-  for (const review of decidedReviews(state))
-    if (review.state === "published")
-      counts.set(review.productId, (counts.get(review.productId) ?? 0) + 1);
   return out(
-    [...counts]
+    [...publishedProductCounts(state)]
       .map(([productId, reviewCount]) => ({
         productId,
         name: productName(productId),
@@ -7080,6 +7087,28 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async listProducts(options = {}) {
       return listProducts(state, options);
+    },
+    async getProductCoverage(below) {
+      if (!isCoverageThreshold(below)) fail(400, "invalid_command");
+      const counts = publishedProductCounts(state);
+      for (const { id } of SAMPLE_PRODUCTS) if (!counts.has(id)) counts.set(id, 0);
+      const matching = [...counts]
+        .filter(([, reviewCount]) => reviewCount < below)
+        .map(([productId, reviewCount]) => ({
+          productId,
+          name: productName(productId),
+          reviewCount,
+        }))
+        .sort(compareCoverageRows);
+      return out({
+        items: matching.slice(0, PRODUCT_COVERAGE_LIMIT),
+        coverage: {
+          below,
+          known: counts.size,
+          zero: matching.filter((row) => row.reviewCount === 0).length,
+          belowThreshold: matching.length,
+        },
+      });
     },
     async listReviewReplies(reviewId, page = {}) {
       const review = requireDecided(state, reviewId);

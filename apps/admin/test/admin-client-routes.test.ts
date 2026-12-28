@@ -568,6 +568,13 @@ const rows: readonly Row[] = [
     result: [{ productId: "849", name: null, reviewCount: 3 }],
   },
   {
+    name: "getProductCoverage",
+    run: (c) => c.getProductCoverage(5),
+    method: "GET",
+    path: "/v1/admin/products?below=5&limit=20",
+    respond: { items: [], coverage: { below: 5, known: 28, zero: 0, belowThreshold: 0 } },
+  },
+  {
     name: "getDecidedReview",
     run: (c) => c.getDecidedReview("r1"),
     method: "GET",
@@ -1518,6 +1525,7 @@ const EVERY_JSON_CALL = {
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
   listProducts: (c) => c.listProducts(),
+  getProductCoverage: (c) => c.getProductCoverage(5),
   listReviewReplies: (c) => c.listReviewReplies("r"),
   getReviewTimeline: (c) => c.getReviewTimeline("r"),
   setReviewAffiliation: (c) =>

@@ -6,7 +6,7 @@ import {
   type ReviewAnalytics,
 } from "../../../../../src/domain/analytics.ts";
 import { ReviewsAdminApiError } from "../../client.ts";
-import { useResource, useStudio } from "../runtime.tsx";
+import { useResource, useStudio, useTenant } from "../runtime.tsx";
 import {
   Empty,
   Kpi,
@@ -18,6 +18,7 @@ import {
   useShellDisplay,
 } from "../ui.tsx";
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
+import { ProductCoverageCard } from "./analytics/ProductCoverageCard.tsx";
 import {
   analyticsKey,
   REQUESTS_HELD_BACK,
@@ -342,6 +343,7 @@ export function AnalyticsCards(props: {
 
 export function AnalyticsView() {
   const { client } = useStudio();
+  const tenant = useTenant();
   const { shadowMode } = useShellDisplay();
   const period = useId();
   const [range, setRange] = useState<AnalyticsRange>("30d");
@@ -386,6 +388,9 @@ export function AnalyticsView() {
             </div>
           )}
         </ResourceView>
+      )}
+      {(tenant.state === "sample" || tenant.state === "verified") && (
+        <ProductCoverageCard key={tenant.state === "verified" ? tenant.tenantId : "sample"} />
       )}
     </Page>
   );

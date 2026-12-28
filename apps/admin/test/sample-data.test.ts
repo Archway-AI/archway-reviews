@@ -1106,6 +1106,7 @@ describe("sample data: every client method", () => {
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
     listProducts: (c) => c.listProducts(),
+    getProductCoverage: (c) => c.getProductCoverage(5),
     listReviewReplies: (c) => c.listReviewReplies("rev-d-201"),
     getReviewTimeline: (c) => c.getReviewTimeline("rev-d-201"),
     setReviewAffiliation: (c) =>

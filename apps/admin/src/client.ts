@@ -12,6 +12,7 @@ import type { CustomQuestionDefinition } from "../../../src/domain/custom-questi
 import type { ReplySource } from "../../../src/domain/reply-source.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import { isSafeKey } from "../../../src/domain/safe-key.ts";
+import { MAX_PRODUCT_NAME_CHARS } from "../../../src/domain/product-name.ts";
 import {
   compareFitCounts,
   FIT_LIMIT,
@@ -594,6 +595,32 @@ export interface AdminProduct {
   readonly name: string | null;
   readonly reviewCount: number;
 }
+export interface AdminProductCoverage {
+  readonly items: readonly AdminProduct[];
+  readonly coverage: {
+    readonly below: number;
+    readonly known: number;
+    readonly zero: number;
+    readonly belowThreshold: number;
+  };
+}
+export const PRODUCT_COVERAGE_LIMIT = 20;
+export function isCoverageThreshold(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 1 && value <= 1000;
+}
+
+// PostgreSQL's UTF-8 "C" order follows Unicode code points. Comparing JS
+// strings directly would place some supplementary characters before BMP IDs.
+export function compareCoverageRows(a: AdminProduct, b: AdminProduct): number {
+  if (a.reviewCount !== b.reviewCount) return a.reviewCount - b.reviewCount;
+  const left = a.productId;
+  const right = b.productId;
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const diff = left.codePointAt(i)! - right.codePointAt(i)!;
+    if (diff) return diff;
+  }
+  return left.length - right.length;
+}
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
@@ -860,6 +887,7 @@ export interface ReviewsAdminClient {
     readonly search?: string;
     readonly limit?: number;
   }): Promise<readonly AdminProduct[]>;
+  getProductCoverage(below: number): Promise<AdminProductCoverage>;
   listReviewReplies(
     reviewId: string,
     page?: { readonly limit?: number; readonly offset?: number },
@@ -1391,6 +1419,53 @@ const isProduct = shape<AdminProduct>({
   name: isNullableString,
   reviewCount: isCount,
 });
+const coverageFields = {
+  below: isCount,
+  known: isCount,
+  zero: isCount,
+  belowThreshold: isCount,
+} satisfies Fields<AdminProductCoverage["coverage"]>;
+function validProductCoverage(value: unknown, requested: number): boolean {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 2 ||
+    !Array.isArray(value.items) ||
+    !hasFields(value.coverage, coverageFields) ||
+    Object.keys(value.coverage).length !== Object.keys(coverageFields).length
+  )
+    return false;
+  const { below, known, zero, belowThreshold } = value.coverage as AdminProductCoverage["coverage"];
+  if (
+    below !== requested ||
+    zero > belowThreshold ||
+    belowThreshold > known ||
+    (below === 1 && zero !== belowThreshold) ||
+    value.items.length !== Math.min(PRODUCT_COVERAGE_LIMIT, belowThreshold)
+  )
+    return false;
+
+  const seen = new Set<string>();
+  let previous: AdminProduct | undefined;
+  const displayable = (text: string) =>
+    text.trim() !== "" && !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text);
+  for (const [i, entry] of value.items.entries()) {
+    if (!isProduct(entry) || Object.keys(entry).length !== 3) return false;
+    const row = entry as AdminProduct;
+    if (
+      !displayable(row.productId) ||
+      (row.name !== null &&
+        (!displayable(row.name) || [...row.name].length > MAX_PRODUCT_NAME_CHARS)) ||
+      seen.has(row.productId) ||
+      row.reviewCount >= below ||
+      (row.reviewCount === 0) !== i < zero ||
+      (previous && compareCoverageRows(previous, row) >= 0)
+    )
+      return false;
+    seen.add(row.productId);
+    previous = row;
+  }
+  return true;
+}
 type DecidedListItem = AdminDecidedReviewPage["items"][number];
 const isDecidedListItem = shape<DecidedListItem>({
   followUp: optional(
@@ -2827,6 +2902,29 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         listOf("items", isProduct),
       );
       return res.items;
+    },
+    async getProductCoverage(below) {
+      if (!isCoverageThreshold(below))
+        throw new ReviewsAdminApiError(
+          400,
+          "invalid_command",
+          "Enter a whole number from 1 to 1,000.",
+        );
+      // Older servers ignore the threshold and return ordinary picker results.
+      const result = await call<AdminProductCoverage | Pick<AdminProductCoverage, "items">>(
+        "GET",
+        `/v1/admin/products${query({ below, limit: PRODUCT_COVERAGE_LIMIT })}`,
+        (value) =>
+          validProductCoverage(value, below) ||
+          (isRecord(value) && Object.keys(value).length === 1 && listOf("items", isProduct)(value)),
+      );
+      if (!("coverage" in result))
+        throw new ReviewsAdminApiError(
+          200,
+          "unsupported_product_coverage",
+          "Product coverage needs a newer Reviews server.",
+        );
+      return result;
     },
     listReviewReplies: (reviewId, page = {}) =>
       call(

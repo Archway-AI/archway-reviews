@@ -283,6 +283,17 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       { scope: "product", id: "mug", stars: [0, 0, 0, 3, 0] },
     ]);
     expect(await same(other.exportReviewRatings(options))).toEqual([]);
+    const coverage = await same(client.getProductCoverage(4));
+    expect(coverage.items).toContainEqual(
+      expect.objectContaining({ productId: "mug", reviewCount: 3 }),
+    );
+    expect(
+      (await same(client.getProductCoverage(3))).items.map((item) => item.productId),
+    ).not.toContain("mug");
+    expect(await same(other.getProductCoverage(4))).toEqual({
+      items: [],
+      coverage: { below: 4, known: 0, zero: 0, belowThreshold: 0 },
+    });
     const index = await same(client.exportReviewRows(options));
     expect(index).toHaveLength(3);
     expect(index.map((row) => row.id)).toEqual(
