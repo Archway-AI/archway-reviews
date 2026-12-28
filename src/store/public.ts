@@ -118,6 +118,45 @@ export async function publishedReviewWithExtras(
   return rows[0];
 }
 
+/**
+ * A stale cached key must not serve a selection. The left join distinguishes a live store
+ * with no picks (one null id) from a missing, rotated or inactive key (no rows).
+ */
+export async function featuredReviews(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  publicKey: string,
+): Promise<PublicRowWithExtras[] | null> {
+  const { rows } = await db.query<PublicRowWithExtras | { id: null }>(
+    `select picked.*
+     from tenant t
+     left join lateral (
+       select r.*, v.rating, v.title, v.body, ${EXTRAS_COLUMNS}
+       from (
+         select r.tenant_id, r.published_revision, ${REVIEW_COLUMNS}
+         from review r
+         where r.tenant_id = t.id and r.state = 'published'
+           and r.featured_revision is not null and r.featured_revision = r.published_revision
+           and r.featured_generation = t.lifecycle_generation
+         order by r.submitted_at desc, r.id desc
+         limit 12
+       ) r
+       ${JOIN_REVISION} and v.tenant_id = r.tenant_id and v.erased_at is null
+       ${LATERAL_EXTRAS}
+     ) picked on true
+     where t.id = $1 and t.public_key = $2
+       and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+       and not exists (
+         select 1 from host_install hi
+         where hi.tenant_id = t.id and (hi.install_state <> 'installed' or hi.uninstalled_at is not null)
+       )
+     order by picked."submittedAt" desc, picked.id desc`,
+    [tenantId, publicKey],
+  );
+  if (rows.length === 0) return null;
+  return rows.filter((row): row is PublicRowWithExtras => row.id !== null);
+}
+
 /** Which published reviews a query reads: one product's, or the tenant's feed. */
 export type ReviewSubject =
   | { readonly kind: "product"; readonly productId: string }

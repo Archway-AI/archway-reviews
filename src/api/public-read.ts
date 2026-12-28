@@ -182,13 +182,24 @@ export function createPublicReadHandler(deps: {
     }
     const publicKey = decode(parts[1]);
     if (publicKey === undefined) return notFound();
-    const tenantId = await reads.tenantForKey(publicKey);
-    if (!tenantId) return notFound();
-
     const originPrefix = basePrefix || url.origin;
     const mediaUrlFor = (mediaId: string) =>
       `${originPrefix}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`;
 
+    if (route === "featured-reviews") {
+      if (url.search) return badRequest();
+      try {
+        const tenantId = await reads.tenantForKey(publicKey);
+        if (!tenantId) return notFound();
+        const selection = await reads.featuredReviews(tenantId, publicKey, mediaUrlFor);
+        return selection ? uncached(200, selection) : notFound();
+      } catch {
+        return uncached(503, { error: "service_unavailable" }, { "retry-after": "1" });
+      }
+    }
+
+    const tenantId = await reads.tenantForKey(publicKey);
+    if (!tenantId) return notFound();
     if (route === "media") {
       const mediaId = decode(parts[3]);
       if (mediaId === undefined || (!deps.getMediaBlob && !deps.getMediaBlobStream)) {
@@ -318,7 +329,7 @@ export function createPublicReadHandler(deps: {
   };
 }
 
-type PublicRoute = "media" | "reviews" | "products" | "feed" | "ratings-batch";
+type PublicRoute = "media" | "reviews" | "products" | "feed" | "featured-reviews" | "ratings-batch";
 
 function routeOf(method: string, parts: readonly string[]): PublicRoute | null {
   if (method === "POST") {
@@ -328,6 +339,7 @@ function routeOf(method: string, parts: readonly string[]): PublicRoute | null {
   }
   if (method !== "GET") return null;
   if (parts.length === 3 && parts[2] === "reviews") return "feed";
+  if (parts.length === 3 && parts[2] === "featured-reviews") return "featured-reviews";
   if (parts.length === 4 && (parts[2] === "media" || parts[2] === "reviews")) return parts[2];
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "reviews") return "products";
   return null;

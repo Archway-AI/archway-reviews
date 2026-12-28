@@ -219,6 +219,7 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
       pool: {} as pg.Pool,
       reads: {
         tenantForKey: async () => randomUUID(),
+        featuredReviews: async () => null,
         review: async () => null,
         productPage: async () => ({
           reviews: [],

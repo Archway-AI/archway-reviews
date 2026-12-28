@@ -13,7 +13,11 @@ import {
 } from "../domain/review-query.ts";
 import { publicTopic, topicPattern, type PublicProductTopic } from "../domain/ai-topics.ts";
 import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
+import {
+  withRepeatableReadTenantTransaction,
+  withTenantTransaction,
+  type Db,
+} from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import {
   attributeSummary,
@@ -26,6 +30,7 @@ import {
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   countPublishedReviews,
+  featuredReviews,
   productPageBundle,
   productRatings,
   productSummary,
@@ -197,6 +202,12 @@ export interface PublicFeed extends FeedPage {
   readonly config: PublicPageConfig;
 }
 
+export interface PublicSelection {
+  readonly selection: "merchant";
+  readonly reviews: readonly PublicReview[];
+  readonly config: PublicPageConfig;
+}
+
 /** A shopper's page request. Absent parts are the defaults: `most_recent`, no filter, 10. */
 export interface PageOptions extends PublicReadLanguageOptions {
   /** A topic slug: only reviews that mention that stored topic. Product pages only. */
@@ -281,6 +292,12 @@ export interface PublicReads {
   productPage(tenantId: string, productId: string, options: PageOptions): Promise<PublicPage>;
   /** The tenant's published reviews across products and the store, or one of the two. No search. */
   feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<PublicFeed>;
+  /** The store's explicit picks only. Display with a store-selection disclosure. */
+  featuredReviews(
+    tenantId: string,
+    publicKey: string,
+    mediaUrlFor: (mediaId: string) => string,
+  ): Promise<PublicSelection | null>;
   /** Each listed product's live rating. A product with no published review counts 0. */
   productRatings(
     tenantId: string,
@@ -787,6 +804,25 @@ export function createPublicReads(
         summary,
         config: pageConfig(widgets),
       };
+    },
+
+    async featuredReviews(tenantId, publicKey, mediaUrlFor) {
+      if (!isUuid(tenantId) || !PUBLIC_KEY_PATTERN.test(publicKey)) return null;
+      return withRepeatableReadTenantTransaction<PublicSelection | null>(
+        pool,
+        tenantId,
+        async (db) => {
+          const rows = await featuredReviews(db, tenantId, publicKey);
+          if (!rows) return null;
+          const widgets =
+            (await activeProfileRevision(db, tenantId))?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+          const { reviews } = shaped(widgets, {
+            reviews: rows.map((row) => formatRow(row, mediaUrlFor, videoProcessorConfigured)),
+            nextCursor: null,
+          });
+          return { selection: "merchant", reviews, config: pageConfig(widgets) };
+        },
+      );
     },
 
     async productRatings(tenantId, productIds) {
