@@ -43,6 +43,10 @@ describe("widgets W1A theme extension: app embed", () => {
     expect(core).toContain(`<script src="{{ 'archway-reviews.js' | asset_url }}" defer></script>`);
   });
 
+  it("hides the featured element until its script supports store picks", () => {
+    expect(core).toContain("archway-featured-reviews:not(:defined) { display: none; }");
+  });
+
   it("writes the page config as JSON through | json with the < and > guard", () => {
     const script =
       /<script type="application\/json" id="archway-reviews-config">([\s\S]*?)<\/script>/.exec(
@@ -224,7 +228,8 @@ describe("widgets W1A theme extension: progressive enhancement of existing block
 });
 
 describe("widgets W1A theme extension: new section blocks", () => {
-  const carousel = read("blocks", "reviews-carousel.liquid");
+  const sections = new Map(NEW_BLOCKS.map((file) => [file, read("blocks", file)] as const));
+  const carousel = sections.get("reviews-carousel.liquid")!;
   const common = /\{%- capture carousel_common -%\}([\s\S]*?)\{%- endcapture -%\}/.exec(
     carousel,
   )?.[1];
@@ -246,7 +251,7 @@ describe("widgets W1A theme extension: new section blocks", () => {
 
   it.each(NEW_BLOCKS)("%s is a section block that mounts its element", (file) => {
     const [tag, attributes] = MOUNTS[file];
-    const liquid = read("blocks", file);
+    const liquid = sections.get(file)!;
     expect(schemaOf(file).target).toBe("section");
     expect(liquid).toContain(`<${tag}`);
     expect(liquid).toContain(`></${tag}>`);
@@ -262,7 +267,7 @@ describe("widgets W1A theme extension: new section blocks", () => {
   });
 
   it.each(NEW_BLOCKS)("%s escapes every setting and every product value", (file) => {
-    const liquid = read("blocks", file);
+    const liquid = sections.get(file)!;
     const expanded =
       file === "reviews-carousel.liquid" && common
         ? liquid.replaceAll("{{ carousel_common }}", common)
@@ -290,14 +295,11 @@ describe("widgets W1A theme extension: new section blocks", () => {
     }
     expect(common).toContain("{% unless request.design_mode %}{{ block.shopify_attributes }}");
     expect(carousel.match(/\{\{ carousel_common \}\}/g)).toHaveLength(2);
-    expect(read("blocks", "reviews-core.liquid")).toContain(
-      "archway-featured-reviews:not(:defined) { display: none; }",
-    );
   });
 
   it("falls back to all reviews where a product-scoped block has no product", () => {
-    for (const file of ["reviews-carousel.liquid", "ugc-gallery.liquid"]) {
-      expect(read("blocks", file)).toMatch(/== 'product' and product == blank/);
+    for (const file of ["reviews-carousel.liquid", "ugc-gallery.liquid"] as const) {
+      expect(sections.get(file)).toMatch(/== 'product' and product == blank/);
     }
   });
 
