@@ -63,7 +63,7 @@ it.each(["renewal", "success", "failure"] as const)(
           w.clock.advance(SYNDICATION_DISPATCH_LEASE_MS / 2);
           locked = true;
         });
-        const pending = stale.dispatchDueDeliveries(id).catch((error: unknown) => ({ error }));
+        const receipt = stale.dispatchDueDeliveries(id).catch((error: unknown) => ({ error }));
         await vi.waitUntil(
           async () => {
             if (!locked) return false;
@@ -76,7 +76,7 @@ it.each(["renewal", "success", "failure"] as const)(
           { timeout: 3000, interval: 10 },
         );
         w.clock.set(new Date(expires.getTime() + 1).toISOString());
-        return { pending };
+        return { pending: receipt };
       });
 
       expect(await pending).toEqual({ claimed: 1, delivered: 0, retried: 0, deadLettered: 0 });
