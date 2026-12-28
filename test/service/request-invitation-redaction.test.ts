@@ -80,7 +80,7 @@ async function keys(tenant: string) {
     "select scoped_key from mail_send_idempotency where tenant_id = $1",
     [tenant],
   );
-  return rows.map((row) => row.scoped_key).sort();
+  return rows.map((row) => row.scoped_key).toSorted();
 }
 
 it("erases only the exact invitation receipts after a recipient change and plaintext expiry", async () => {
@@ -114,8 +114,8 @@ it("erases only the exact invitation receipts after a recipient change and plain
   const result = await requests.handleCustomerRedact(id, "buyer", null);
   expect(result.discoveredEmails).toEqual([]);
   expect(result.scrubbedOrderIds).toEqual(["changed"]);
-  expect(await keys(id)).toEqual([unrelated, wrongStep, wrongNamespace].sort());
-  expect(await keys(other)).toEqual([neighbor, first].sort());
+  expect(await keys(id)).toEqual([unrelated, wrongStep, wrongNamespace].toSorted());
+  expect(await keys(other)).toEqual([neighbor, first].toSorted());
   const { rows } = await world.pool.query(
     `select tenant_id, order_id, email_hmac, email_key_id, provider_message_id from request
      where email_hmac is not null or email_key_id is not null or provider_message_id is not null`,

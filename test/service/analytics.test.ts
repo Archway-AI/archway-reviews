@@ -437,8 +437,8 @@ describe("review analytics through the RLS-bound app role", () => {
        union all select $1, 'valid', 'first', 'sent', $2`,
       [id, w.clock.now(), cases.length],
     );
-    for (const [n, [products, overrides]] of cases.entries())
-      await receipt(id, String(n), products, overrides);
+    for (const [index, [products, overrides]] of cases.entries())
+      await receipt(id, String(index), products, overrides);
     await receipt(id, "claim", ["mug"]);
     await receipt(id, "erased", ["mug"]);
     await w.pool.query(

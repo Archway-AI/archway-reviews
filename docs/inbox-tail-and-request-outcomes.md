@@ -174,7 +174,7 @@ pnpm build:admin
 node scripts/check-invitation-products.mjs
 ```
 
-On the shared Mini running PostgreSQL 18.7, the first receipt lookup in `66d7d8bd` scanned the receipt table 10,000 times. Its 100-read run exceeded two minutes. Joining receipts by tenant and request before checking product lists in `7581e3ee` reduced the diagnostic plan from 3,141,899 to 2,540 shared buffer hits and from 4,063 ms to 58 ms. Both plans processed the same synthetic selections. Neither used temporary storage.
+On the shared Mini running PostgreSQL 18.7, the 100-read run at `7ce225a0` timed out after two minutes. With the same SQL, `66d7d8bd` recorded 10,000 receipt scans. Joining receipts by tenant and request before checking product lists in `7581e3ee` reduced the diagnostic plan from 3,141,899 to 2,540 shared buffer hits and from 4,063 ms to 58 ms. Both plans processed the same synthetic selections. Neither used temporary storage.
 
 The following 100-read runs at `f50c3bc9` used one connection and a warmup. Each read took eight round trips including transaction control and tenant binding. Throughput divides the number of reads by their total measured duration. The two rows measure different workloads.
 
