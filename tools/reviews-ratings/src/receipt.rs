@@ -66,6 +66,7 @@ impl Receipt {
             && (1..=19).contains(&generation.len())
             && !generation.starts_with('0')
             && generation.bytes().all(|c| c.is_ascii_digit())
+            && generation.parse::<i64>().is_ok()
             && r.cutoff_unix_ms.0 > 0)
             .then_some(r)
     }

@@ -129,6 +129,12 @@ fn checks_bound_input_and_counts_changed_subjects_without_identifiers() {
         assert_eq!(report["ratingDelta"], 0);
     }
     receipt["inventory"] = json!([inventory]);
+    for generation in ["9223372036854775808", "9999999999999999999"] {
+        receipt["lifecycleGeneration"] = json!(generation);
+        let invalid_pin = write("receipt", receipt.clone());
+        invalid(&["--receipt", "receipt", &invalid_pin, "--summary"]);
+    }
+    receipt["lifecycleGeneration"] = json!("9223372036854775807");
     let rebound = write("receipt", receipt);
     invalid(&args);
     let result = run("catalog", &["--receipt", "receipt", &rebound, "--summary"]);

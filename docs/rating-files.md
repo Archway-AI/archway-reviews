@@ -71,7 +71,7 @@ The operator who collects the exports records the approved host, tenant, install
 | Field                             | Required value                                                                                           |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `schema`                          | `archway.reviews.rating-files.v1`                                                                        |
-| `tenantId`, `lifecycleGeneration` | Tenant UUID and installation generation as positive decimal text, up to 19 digits without leading zeroes |
+| `tenantId`, `lifecycleGeneration` | Tenant UUID and generation as decimal text from `1` through `9223372036854775807` without leading zeroes |
 | `host`, `vendor`                  | `shopify` or `commerce` and `yotpo`, `judgeme` or `okendo`                                               |
 | `store`, `account`                | Exact shop key and vendor account key using the same characters and length as subject IDs                |
 | `cutoffUnixMs`                    | Shared cutoff in milliseconds since the Unix epoch, a positive safe integer                              |

@@ -24,6 +24,7 @@ function receipt(path: string | undefined, pin: string | undefined) {
     !isUuid(r.tenantId) ||
     typeof r.lifecycleGeneration !== "string" ||
     !/^[1-9]\d{0,18}$/.test(r.lifecycleGeneration) ||
+    BigInt(r.lifecycleGeneration) > 9_223_372_036_854_775_807n ||
     typeof r.account !== "string" ||
     !isSafeKey(r.account) ||
     typeof r.store !== "string" ||

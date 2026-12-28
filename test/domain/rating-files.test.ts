@@ -354,13 +354,27 @@ it("rejects moved scope, reserialized counts, swapped parts and unapproved inven
   }
 });
 
+it("accepts only positive PostgreSQL bigint installation generations in newly pinned receipts", () => {
+  const { manifest, receipt, args } = approvedFiles();
+  for (const lifecycleGeneration of ["1", "9223372036854775807"]) {
+    const pin = writePinned(manifest, JSON.stringify({ ...receipt, lifecycleGeneration }));
+    expect(compare(args.with(6, pin.sha256), 0)).toMatchObject({
+      matched: true,
+      receiptSha256: pin.sha256,
+    });
+  }
+  for (const lifecycleGeneration of ["0", "01", "9223372036854775808", "9999999999999999999"]) {
+    const pin = writePinned(manifest, JSON.stringify({ ...receipt, lifecycleGeneration }));
+    compare(args.with(6, pin.sha256), 2);
+  }
+});
+
 it("requires a bounded complete rating receipt even with a matching approval digest", () => {
   const { manifest, receipt, args } = approvedFiles();
   for (const bad of [
     { vendor: "other" },
     { host: "staging" },
     { tenantId: "missing" },
-    { lifecycleGeneration: "0" },
     { account: "" },
     { store: "invalid store" },
     { schema: "old" },
