@@ -1970,7 +1970,11 @@ export function composeReviewsApp(
         onCatalogError: () => console.error("Feed catalog lookup failed"),
       }
     : {};
-  const feed = createGoogleFeedService({ ...services, getEntitlements, ...feedCatalogOptions });
+  const feed = createGoogleFeedService({
+    ...services,
+    getEntitlementsInTx: billing.entitlementsInTx,
+    ...feedCatalogOptions,
+  });
   // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
   // never reaches a live provider. Without a configured provider, requests use a capture provider.
   const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
@@ -2012,7 +2016,7 @@ export function composeReviewsApp(
   const syndicationFeed = createSyndicationFeedService({
     pool,
     clock,
-    getEntitlements,
+    getEntitlementsInTx: billing.entitlementsInTx,
     ...feedCatalogOptions,
   });
   const analytics = createAnalyticsService({ pool, clock });
@@ -2026,6 +2030,7 @@ export function composeReviewsApp(
     ...common,
     syndicationFeed,
     getEntitlements,
+    getEntitlementsInTx: billing.entitlementsInTx,
     onEntitlementsError: () => console.error("Syndication plan lookup failed"),
     ...(shadowMode
       ? {

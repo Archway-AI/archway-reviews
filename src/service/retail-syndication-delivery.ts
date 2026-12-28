@@ -14,6 +14,7 @@ import {
   allowsSyndicationChannel,
   requireSyndicationChannel,
   type GetEntitlements,
+  type TenantEntitlements,
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -52,7 +53,12 @@ import {
   enqueueEraseRemoval,
   enqueueShopRedactionRemovals,
 } from "../store/retail-syndication.ts";
-import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  lockActiveTenantGeneration,
+  lockTenantLifecycle,
+  lockTenantStateWithGeneration,
+} from "../store/tenants.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import {
   SftpTransportError,
@@ -446,7 +452,7 @@ export interface RetailSyndicationDeliveryDeps {
   readonly pool: pg.Pool;
   readonly keyring: Keyring;
   readonly clock: Clock;
-  readonly syndicationFeed: Pick<SyndicationFeedService, "streamPublishedReviews">;
+  readonly syndicationFeed: Pick<SyndicationFeedService, "readDeliverySnapshot">;
   /** Test seam for the HTTP leg; the SSRF and DNS checks still run before it is called. */
   readonly transportImpl?: SyndicationHttpTransport;
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
@@ -458,6 +464,7 @@ export interface RetailSyndicationDeliveryDeps {
   readonly maxTickMs?: number;
   readonly removalPageSize?: number;
   readonly getEntitlements?: GetEntitlements;
+  readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
   /** Told when the plan lookup fails; that tick still sends removals and holds every snapshot. */
   readonly onEntitlementsError?: (error: unknown) => void;
 }
@@ -503,6 +510,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     tenantId: string,
     target: TargetRow,
     removedReviewIds: RemovedReviewIds,
+    generation: string,
   ): Promise<PartnerPayload | null> {
     const now = clock.now();
     const { active, ctx, storeRows } = await run(tenantId, async (db) => ({
@@ -520,7 +528,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     }));
     if (!active && removedReviewIds === null) return null;
     const live =
-      active || (target.partner === "powerreviews" && (removedReviewIds?.length ?? 0) > 0);
+      target.partner === "powerreviews" && removedReviewIds !== null
+        ? removedReviewIds.length > 0
+        : active;
     const reviews: SyndicationReviewRecord[] = [];
     if (live && target.partner === "google_seller_ratings") {
       for (const r of storeRows) {
@@ -543,9 +553,14 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         });
       }
     } else if (live) {
-      for await (const r of syndicationFeed.streamPublishedReviews(tenantId, target.channel)) {
-        reviews.push(r);
-      }
+      // This payload replaces the partner's previous snapshot. Read the complete
+      // set after the last catalog wait, never a prefix from an interrupted cursor.
+      const snapshot = await syndicationFeed.readDeliverySnapshot(tenantId, target.channel, {
+        kind: removedReviewIds === null ? "snapshot" : "removal",
+        generation,
+      });
+      if (!snapshot) return null;
+      for (const review of snapshot) reviews.push(review);
     }
     return renderPartnerSyndicationPayload({
       partner: target.partner,
@@ -583,7 +598,13 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     );
   }
 
-  function holdLease(tenantId: string, row: ClaimedDelivery, claimedUntil: Date, token: string) {
+  function holdLease(
+    tenantId: string,
+    row: ClaimedDelivery,
+    claimedUntil: Date,
+    token: string,
+    generation: string,
+  ) {
     let current = claimedUntil;
     let lost = false;
     let chain: Promise<boolean> = Promise.resolve(true);
@@ -621,9 +642,30 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         return current;
       },
       renew,
-      async claimForSend(): Promise<number | null> {
+      async claimForSend(channel: SyndicationChannel): Promise<number | "deferred" | null> {
+        // Rendering and DNS may outlive the installation or the plan. Deferral releases
+        // this batch without consuming its retry budget or treating it as an empty feed.
+        const snapshot = row.deliveryKind === "snapshot";
+        if (
+          snapshot &&
+          !deps.getEntitlementsInTx &&
+          !(await entitledChannelsFor(tenantId)).includes(channel)
+        ) {
+          return "deferred";
+        }
         clearInterval(heartbeat);
         if (!(await renew())) return null;
+        const allowed = await run(tenantId, async (db) => {
+          const tenant = await lockTenantStateWithGeneration(db, tenantId);
+          if (tenant?.lifecycleGeneration !== generation) return false;
+          if (!snapshot) return true;
+          if (tenant.state !== "active") return false;
+          return (
+            !deps.getEntitlementsInTx ||
+            allowsSyndicationChannel(await deps.getEntitlementsInTx(db, tenantId), channel)
+          );
+        });
+        if (!allowed) return "deferred";
         const remaining = current.getTime() - clock.now().getTime();
         return remaining < Math.min(timeoutMs, 1000) ? null : Math.min(timeoutMs, remaining);
       },
@@ -640,7 +682,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     target: TargetRow,
     batchKey: string,
     payload: PartnerPayload,
-    claimForSend: () => Promise<number | null>,
+    claimForSend: () => Promise<number | "deferred" | null>,
   ): Promise<DeliveryOutcome> {
     const { payloadSha256, payloadBytes } = digest(payload);
     const { sftpHost, sftpPort, sftpUsername, sftpRemotePath, sftpHostPublicKey } = target;
@@ -696,7 +738,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       contentType: payload.contentType,
     });
     const sendTimeoutMs = await claimForSend();
-    if (sendTimeoutMs === null) return null;
+    if (typeof sendTimeoutMs !== "number") return sendTimeoutMs;
     try {
       await sftpTransport({
         hostAlias: host.value,
@@ -728,7 +770,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     target: TargetRow,
     batchKey: string,
     payload: PartnerPayload,
-    claimForSend: () => Promise<number | null>,
+    claimForSend: () => Promise<number | "deferred" | null>,
   ): Promise<DeliveryOutcome> {
     const { payloadSha256, payloadBytes } = digest(payload);
     if (target.transport === "sftp_direct") {
@@ -795,7 +837,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       headers["x-archway-signature"] = signSyndicationPayload(credential, timestampSec, body);
     }
     const sendTimeoutMs = await claimForSend();
-    if (sendTimeoutMs === null) return null;
+    if (typeof sendTimeoutMs !== "number") return sendTimeoutMs;
     try {
       const { status } = await transport({
         url: checked.url,
@@ -1078,19 +1120,27 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       ) {
         throw new ReviewError("invalid_command", { reason: "invalid_batch_key" });
       }
-      const target = await run(tenantId, (db) => readTarget(db, tenantId, targetId));
+      const { target, generation } = await run(tenantId, async (db) => ({
+        target: await readTarget(db, tenantId, targetId),
+        generation: await lockActiveTenantGeneration(db, tenantId),
+      }));
       if (!target) throw new ReviewError("not_found");
       if (!target.enabled) {
         throw new ReviewError("invalid_command", { reason: "target_disabled" });
       }
       requireSyndicationChannel(await deps.getEntitlements?.(tenantId), target.channel);
-      const payload = await renderFor(tenantId, target, null);
+      const payload = await renderFor(tenantId, target, null, generation);
       if (!payload) throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
       const { payloadSha256, payloadBytes } = digest(payload);
       const now = clock.now();
       return run(tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
-        await assertTenantActive(db, tenantId);
+        if ((await lockActiveTenantGeneration(db, tenantId)) !== generation) {
+          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+        }
+        if (deps.getEntitlementsInTx) {
+          requireSyndicationChannel(await deps.getEntitlementsInTx(db, tenantId), target.channel);
+        }
         const inserted = await db.query<{ id: string }>(
           `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind,
              batch_key, status, review_count, payload_sha256, payload_bytes, attempts,
@@ -1237,9 +1287,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const leaseUntil = new Date(claimedAt.getTime() + SYNDICATION_DISPATCH_LEASE_MS);
       const token = randomUUID();
       const entitledChannels = await entitledChannelsFor(tenantId);
-      const claimed = await run(tenantId, async (db) => {
-        const lifecycle = await lockTenantLifecycle(db, tenantId);
-        if (!lifecycle) throw new ReviewError("not_found");
+      const { claimed, generation } = await run(tenantId, async (db) => {
+        const tenant = await lockTenantStateWithGeneration(db, tenantId);
+        if (!tenant) throw new ReviewError("not_found");
         const { rows } = await db.query<ClaimedDelivery>(
           `with due as (
              select d.target_id, min(d.next_attempt_at) as first_due
@@ -1283,17 +1333,17 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             claimedAt,
             limit,
             leaseUntil,
-            lifecycle === "active" ? entitledChannels : [],
+            tenant.state === "active" ? entitledChannels : [],
             token,
           ],
         );
-        return rows;
+        return { claimed: rows, generation: tenant.lifecycleGeneration };
       });
 
       async function deliver(
         row: ClaimedDelivery,
       ): Promise<"delivered" | "retried" | "deadLettered" | undefined> {
-        const hold = holdLease(tenantId, row, leaseUntil, token);
+        const hold = holdLease(tenantId, row, leaseUntil, token, generation);
         let outcome: DeliveryOutcome;
         try {
           if (!(await hold.renew())) return undefined;
@@ -1304,7 +1354,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             } else if (target.partner !== "powerreviews" && row.removedReviewIds?.length === 0) {
               outcome = fail("empty_removal_payload");
             } else {
-              const payload = await renderFor(tenantId, target, row.removedReviewIds);
+              const payload = await renderFor(tenantId, target, row.removedReviewIds, generation);
               outcome = payload
                 ? await attempt(
                     tenantId,
@@ -1313,7 +1363,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                       ? REMOVAL_WIRE_PREFIX + row.batchKey
                       : row.batchKey,
                     payload,
-                    hold.claimForSend,
+                    () => hold.claimForSend(target.channel),
                   )
                 : "deferred";
             }

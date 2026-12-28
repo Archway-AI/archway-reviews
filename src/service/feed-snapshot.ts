@@ -1,5 +1,9 @@
 import type pg from "pg";
-import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
+import {
+  allowsSyndicationChannel,
+  type GetEntitlements,
+  type TenantEntitlements,
+} from "../domain/billing.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { feedTransition } from "../domain/feed.ts";
@@ -24,6 +28,8 @@ export interface FeedSnapshotDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly getEntitlements?: GetEntitlements;
+  /** When available, authorize on the transaction's own connection through commit. */
+  readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
   /** Real product title, handle URL, SKU, GTIN, MPN and brand. Without it feeds use the product ID. */
   readonly catalog?: Pick<CatalogResolver, "resolveProducts">;
   /** How long a feed or page waits for the catalog. Default 5 s. */
@@ -67,7 +73,13 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   return { storefrontBase, publisherName };
 }
 
+export interface DeliveryRead {
+  readonly kind: "snapshot" | "removal";
+  readonly generation: string;
+}
+
 type FeedRequest =
+  | DeliveryRead
   | { kind: "pull"; tokenHash: string; recordExport: boolean }
   | { kind: "stream"; generation: string | undefined; afterReviewId: string | null; limit: number };
 
@@ -110,7 +122,7 @@ async function productIds(db: Db, request: FeedRequest, selection: Selection) {
   // Avoid sending repeated product IDs over the wire on a full export. On a stream,
   // select the exact page first and let the resolver deduplicate its bounded rows.
   const group =
-    request.kind === "pull"
+    request.kind !== "stream"
       ? "group by r.product_id order by min(r.submitted_at), r.product_id"
       : order;
   const { rows } = await db.query<{ productId: string }>(
@@ -120,7 +132,11 @@ async function productIds(db: Db, request: FeedRequest, selection: Selection) {
   return rows.map((r) => r.productId);
 }
 
-async function loadReviewRows(db: Db, { params, where, order }: Selection): Promise<ReviewRow[]> {
+async function loadReviewRows(
+  db: Db,
+  { params, where, order }: Selection,
+  withReplies: boolean,
+): Promise<ReviewRow[]> {
   const { rows } = await db.query<ReviewRow>(
     `select
        r.id as "reviewId",
@@ -136,14 +152,17 @@ async function loadReviewRows(db: Db, { params, where, order }: Selection): Prom
        r.affiliation::text as affiliation,
        r.submitted_at as "submittedAt",
        f.state::text as "feedState",
-       rp.body as "replyBody",
-       rp.posted_at as "replyAt"
+       ${withReplies ? 'rp.body as "replyBody", rp.posted_at as "replyAt"' : 'null as "replyBody", null as "replyAt"'}
      ${PRODUCT_REVIEW_SOURCE}
-     left join lateral (
+     ${
+       withReplies
+         ? `left join lateral (
        select body, posted_at from reply
        where reply.tenant_id = r.tenant_id and reply.review_id = r.id and reply.shown_on_site
        order by posted_at desc limit 1
-     ) rp on true
+     ) rp on true`
+         : ""
+     }
      ${where}
      ${order}`,
     params,
@@ -192,14 +211,20 @@ export async function readFeedSnapshot(
 ) {
   const { pool, clock } = deps;
   const selection = eligibleReviews(tenantId, channel, request);
-  let generation = request.kind === "stream" ? request.generation : undefined;
+  const removal = request.kind === "removal";
+  let generation = request.kind === "pull" ? undefined : request.generation;
 
   async function authorized(db: Db) {
     const tenant = await lockTenantStateWithGeneration(db, tenantId);
-    if (tenant?.state !== "active") return false;
+    if (!tenant || (!removal && tenant.state !== "active")) return false;
     generation ??= tenant.lifecycleGeneration;
     if (tenant.lifecycleGeneration !== generation) return false;
-    if (request.kind === "stream") return true;
+    if (removal) return true;
+    if (deps.getEntitlementsInTx) {
+      const plan = await deps.getEntitlementsInTx(db, tenantId);
+      if (!allowsSyndicationChannel(plan, channel)) return false;
+    }
+    if (request.kind !== "pull") return true;
     const token = await db.query(
       `select 1 from feed_token
        where tenant_id = $1 and channel = $2 and token_hash = $3
@@ -209,14 +234,17 @@ export async function readFeedSnapshot(
     return token.rowCount === 1;
   }
 
-  async function entitled() {
-    if (!deps.getEntitlements) return true;
-    return allowsSyndicationChannel(await deps.getEntitlements(tenantId), channel);
+  // Standalone adapters may use the pool themselves. Pin the installation before
+  // calling them, and never run one while holding a connection. Runtime uses the
+  // transactional plan check above. Privacy removals must survive a cancelled plan.
+  const lookup = removal || deps.getEntitlementsInTx ? undefined : deps.getEntitlements;
+  if (lookup) {
+    if (generation === undefined && !(await withTenantTransaction(pool, tenantId, authorized)))
+      return null;
+    if (!allowsSyndicationChannel(await lookup(tenantId), channel)) return null;
   }
-
-  if (!(await entitled())) return null;
   let catalog: ReadonlyMap<string, CatalogProductMeta> = new Map();
-  if (deps.catalog) {
+  if (deps.catalog && !removal) {
     // Never hold a pooled connection or public content across the catalog wait.
     const ids = await withTenantTransaction(pool, tenantId, async (db) => {
       if (!(await authorized(db))) return null;
@@ -228,7 +256,7 @@ export async function readFeedSnapshot(
         ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
         ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
       });
-      if (!(await entitled())) return null;
+      if (lookup && !allowsSyndicationChannel(await lookup(tenantId), channel)) return null;
     }
   }
 
@@ -237,7 +265,8 @@ export async function readFeedSnapshot(
   const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
     if (!(await authorized(db))) return null;
     const ctx = await feedContext(db, tenantId);
-    const rows = await loadReviewRows(db, selection);
+    const withReplies = request.kind !== "pull" || request.recordExport;
+    const rows = await loadReviewRows(db, selection, withReplies);
     if (request.kind === "pull") {
       const now = clock.now();
       if (channel === "google_v2_4") await markGoogleRows(db, tenantId, rows, now);

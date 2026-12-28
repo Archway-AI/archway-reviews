@@ -10,7 +10,12 @@ import {
 } from "../domain/syndication-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
-import { PRODUCT_REVIEW_SOURCE, readFeedSnapshot, type FeedSnapshotDeps } from "./feed-snapshot.ts";
+import {
+  PRODUCT_REVIEW_SOURCE,
+  readFeedSnapshot,
+  type DeliveryRead,
+  type FeedSnapshotDeps,
+} from "./feed-snapshot.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
@@ -37,6 +42,12 @@ export interface SyndicationFeedService {
   listChannelStatus(
     tenantId: string,
   ): Promise<Record<SyndicationChannel, SyndicationChannelStatus>>;
+  /** Internal dispatcher only. A refused snapshot must never look like an empty replacement. */
+  readDeliverySnapshot(
+    tenantId: string,
+    channel: SyndicationChannel,
+    request: DeliveryRead,
+  ): Promise<readonly SyndicationReviewRecord[] | null>;
   /** Keyset-paged cursor over the channel's reviews, catalog lookups run outside the page transaction. */
   streamPublishedReviews(
     tenantId: string,
@@ -168,6 +179,12 @@ export function createSyndicationFeedService(
       });
     },
 
+    async readDeliverySnapshot(tenantId, channel, request) {
+      requireChannel(channel);
+      const snapshot = await readFeedSnapshot(deps, tenantId, channel, request);
+      return snapshot?.reviews ?? null;
+    },
+
     async *streamPublishedReviews(tenantId, channel, pageSize = DEFAULT_PAGE_SIZE) {
       requireChannel(channel);
       const limit = Math.max(1, Math.floor(pageSize));
@@ -180,7 +197,7 @@ export function createSyndicationFeedService(
           afterReviewId,
           limit,
         });
-        if (!page) return;
+        if (!page) throw new ReviewError("illegal_transition", { reason: "feed_interrupted" });
         generation = page.generation;
         yield* page.reviews;
         const last = page.reviews.at(-1);

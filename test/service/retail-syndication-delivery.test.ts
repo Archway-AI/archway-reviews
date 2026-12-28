@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import {
   REMOVAL_WIRE_PREFIX,
@@ -80,9 +81,9 @@ function deliveryService(
     keyring: options.keyring ?? keyringK1,
     clock: w.clock,
     syndicationFeed: {
-      async *streamPublishedReviews(tenantId, channel) {
+      async readDeliverySnapshot(tenantId, channel, request) {
         await options.onRender?.();
-        yield* feed.streamPublishedReviews(tenantId, channel);
+        return feed.readDeliverySnapshot(tenantId, channel, request);
       },
     },
     resolveHostIps: async (host) => {
@@ -824,6 +825,125 @@ function pushTarget(
 function removedIds(body: string) {
   return [...body.matchAll(/<Review id="([^"]+)" removed="true" \/>/g)].map((match) => match[1]);
 }
+
+function deliveryWithPlan(
+  rec: Recorder,
+  status: () => "active" | "cancelled",
+  onLookup: (stage: "catalog" | "dns") => Promise<void>,
+) {
+  const shared = {
+    pool: w.pool,
+    clock: w.clock,
+    getEntitlements: async () => resolveEntitlements({ planTier: "scale", status: status() }),
+  };
+  const catalogErrors: unknown[] = [];
+  const syndicationFeed = createSyndicationFeedService({
+    ...shared,
+    catalog: {
+      async resolveProducts() {
+        await onLookup("catalog");
+        return new Map();
+      },
+    },
+    onCatalogError: (error) => catalogErrors.push(error),
+  });
+  const service = createRetailSyndicationDeliveryService({
+    ...shared,
+    syndicationFeed,
+    keyring: keyringK1,
+    async resolveHostIps() {
+      await onLookup("dns");
+      return [PUBLIC_IP];
+    },
+    async transportImpl(request) {
+      rec.requests.push(request);
+      return { status: rec.status };
+    },
+  });
+  return { service, catalogErrors };
+}
+
+describe("retail delivery authorization across lookups", () => {
+  it.each([
+    ["reinstall", "catalog"],
+    ["reinstall", "dns"],
+    ["cancellation", "catalog"],
+    ["cancellation", "dns"],
+  ] as const)("defers a claimed snapshot on %s during %s lookup", async (change, stage) => {
+    const { id } = await w.tenant(`hold-${change}-${stage}.myshopify.com`);
+    await publishedProductReview(id, "prod-hold", 1, "hold");
+    const rec = recorder();
+    const setup = deliveryService(rec);
+    const target = await pushTarget(setup, id, "powerreviews");
+    const queued = await setup.enqueueDelivery(id, target.id, { batchKey: "hold" });
+    expect(queued.reviewCount).toBe(1);
+    let changed = false;
+    let status: "active" | "cancelled" = "active";
+    const { service, catalogErrors } = deliveryWithPlan(
+      rec,
+      () => status,
+      async (lookup) => {
+        if (lookup !== stage || changed) return;
+        if (change === "reinstall") {
+          await uninstall(id);
+          await w.pool.query("update tenant set uninstalled_at = null where id = $1", [id]);
+        } else {
+          status = "cancelled";
+        }
+        changed = true;
+      },
+    );
+
+    expect(await service.dispatchDueDeliveries(id)).toEqual({
+      claimed: 1,
+      delivered: 0,
+      retried: 0,
+      deadLettered: 0,
+    });
+    expect(changed).toBe(true);
+    expect(catalogErrors).toEqual([]);
+    expect(rec.requests).toEqual([]);
+    expect(await deliveryRow(queued.deliveryId)).toMatchObject({
+      status: "pending",
+      attempts: 0,
+      nextAttemptAt: w.clock.now(),
+      lastError: null,
+      reviewCount: 1,
+      payloadSha256: queued.payloadSha256,
+    });
+    expect(await leasedTargets(id)).toBe(0);
+  });
+
+  it("retains other PowerReviews rows on a targeted removal after cancellation without a catalog lookup", async () => {
+    const { id } = await w.tenant("pr-cancelled.myshopify.com");
+    const removed = await publishedProductReview(id, "prod-cancel", 5, "cancel-gone");
+    const kept = await publishedProductReview(id, "prod-cancel", 1, "cancel-kept");
+    const rec = recorder();
+    const setup = deliveryService(rec);
+    const target = await pushTarget(setup, id, "powerreviews");
+    const queued = await setup.enqueueDelivery(id, target.id, { batchKey: "before-cancel" });
+    await w.core.eraseReview(id, removed);
+    const lookups: string[] = [];
+    const { service, catalogErrors } = deliveryWithPlan(
+      rec,
+      () => "cancelled",
+      async (stage) => {
+        lookups.push(stage);
+      },
+    );
+
+    expect(await service.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(await service.dispatchDueDeliveries(id)).toMatchObject({ claimed: 0 });
+    expect(catalogErrors).toEqual([]);
+    expect(lookups).toEqual(["dns"]);
+    expect(rec.requests.map(batchKeyOf)).toEqual([`removal#erase:${removed}`]);
+    expect(rec.requests[0]?.body).toContain(`<review id="${kept}">`);
+    expect(rec.requests[0]?.body).not.toContain(removed);
+    expect(rec.requests[0]?.body).not.toContain("cancel-gone");
+    expect(await deliveryRow(queued.deliveryId)).toMatchObject({ status: "pending", attempts: 0 });
+    expect(await leasedTargets(id)).toBe(0);
+  });
+});
 
 describe("retail syndication erasure propagation", () => {
   it('queues erase:<reviewId> for every enabled target and sends removed="true" without the review\'s content', async () => {
