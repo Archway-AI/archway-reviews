@@ -5,6 +5,7 @@ import {
   type InvitedProduct,
   isAnalyticsRange,
   type RequestProduct,
+  type RequestRouteCounts,
   type ReviewAnalytics,
 } from "../../../../../src/domain/analytics.ts";
 import { ReviewsAdminApiError } from "../../client.ts";
@@ -40,7 +41,7 @@ function RequestDownload({
   rows,
 }: {
   data: ReviewAnalytics;
-  anchor: "outcomes" | "schedule" | "products" | "invitations";
+  anchor: "outcomes" | "schedule" | "products" | "invitations" | "routes";
   columns: readonly string[];
   rows: readonly (readonly (string | number)[])[];
 }) {
@@ -109,7 +110,7 @@ function RequestTable({
   );
 }
 
-function ProductCount({
+function RequestCount({
   label,
   count,
   denominator,
@@ -136,15 +137,19 @@ function ProductCount({
   );
 }
 
-function RequestProductTable({
+function RequestCountsTable({
   title,
-  products,
+  rows,
 }: {
   title: string;
-  products: readonly (RequestProduct | InvitedProduct)[];
+  rows:
+    | readonly (RequestProduct | InvitedProduct)[]
+    | readonly (RequestRouteCounts & { label: string })[];
 }) {
-  const invitations = products[0] && "invited" in products[0];
-  const width = invitations ? "sm:w-24 lg:w-32" : "sm:w-32";
+  const first = rows[0];
+  const routes = first && "sent" in first;
+  const extraColumn = routes ? "Sent" : first && "invited" in first ? "Invited" : null;
+  const width = extraColumn ? "sm:w-24 lg:w-32" : "sm:w-32";
   return (
     <table
       aria-label={title}
@@ -153,11 +158,11 @@ function RequestProductTable({
       <thead className="text-xs text-ds-muted max-sm:sr-only">
         <tr>
           <th scope="col" className="pb-2 text-left font-medium">
-            Product ID
+            {routes ? "Route" : "Product ID"}
           </th>
-          {invitations && (
+          {extraColumn && (
             <th scope="col" className={`w-20 pb-2 font-medium ${width}`}>
-              Invited
+              {extraColumn}
             </th>
           )}
           <th scope="col" className={`w-20 pb-2 font-medium ${width}`}>
@@ -169,31 +174,68 @@ function RequestProductTable({
         </tr>
       </thead>
       <tbody className="max-sm:block">
-        {products.map((row) => {
+        {rows.map((row) => {
+          const label = "productId" in row ? row.productId : row.label;
           const invited = "invited" in row ? row.invited : undefined;
           return (
             <tr
-              key={row.productId}
-              className={`border-t border-ds-line max-sm:grid max-sm:text-left ${invitations ? "max-sm:grid-cols-3" : "max-sm:grid-cols-2"}`}
+              key={label}
+              className={`border-t border-ds-line max-sm:grid max-sm:text-left ${extraColumn ? "max-sm:grid-cols-3" : "max-sm:grid-cols-2"}`}
             >
               <th
                 scope="row"
                 className="col-span-full py-2 text-left font-normal [overflow-wrap:anywhere]"
               >
-                {row.productId}
+                {label}
               </th>
-              {invited !== undefined && <ProductCount label="Invited" count={invited} />}
-              <ProductCount label="Submitted" count={row.submitted} denominator={invited} />
-              <ProductCount
+              {"sent" in row && <RequestCount label="Sent" count={row.sent} />}
+              {invited !== undefined && <RequestCount label="Invited" count={invited} />}
+              <RequestCount
+                label="Submitted"
+                count={"submitted" in row ? row.submitted : row.reviewed}
+                denominator={invited}
+              />
+              <RequestCount
                 label="Published"
                 count={row.published}
-                denominator={invited ?? row.submitted}
+                denominator={"submitted" in row ? (invited ?? row.submitted) : undefined}
               />
             </tr>
           );
         })}
       </tbody>
     </table>
+  );
+}
+
+function RequestRoutesCard({ data }: { data: ReviewAnalytics }) {
+  const routes = data.requestCohort?.routes;
+  if (!routes || !data.requests.sent) return null;
+  const title = "First request routes";
+  const rows = [
+    { key: "email", label: "Email", ...routes.email },
+    { key: "klaviyo_event", label: "Klaviyo event", ...routes.klaviyoEvent },
+    { key: "unclassified", label: "Unclassified", ...routes.unclassified },
+  ];
+  return (
+    <SectionCard
+      title={title}
+      description="Orders whose first request was accepted in this period. Each order appears in one row. Unclassified means the receipt could not confirm the route."
+      actions={
+        <RequestDownload
+          data={data}
+          anchor="routes"
+          columns={["route", "sent", "submitted", "published"]}
+          rows={rows.map(({ key, sent, reviewed, published }) => [key, sent, reviewed, published])}
+        />
+      }
+    >
+      <RequestCountsTable title={title} rows={rows} />
+      <p className="text-xs text-ds-muted">
+        A Klaviyo event does not confirm an email was sent. SMS can share the same review link.
+        These counts cannot show which message reached the buyer first or prompted a review.
+      </p>
+    </SectionCard>
   );
 }
 
@@ -247,7 +289,7 @@ function RequestInvitationsCard({ data }: { data: ReviewAnalytics }) {
         Top 5 products by orders that included them in the first accepted request email during this
         period. An order can include several products. Reminders do not add invitations.
       </p>
-      <RequestProductTable title={title} products={products} />
+      <RequestCountsTable title={title} rows={products} />
       <p className="text-xs text-ds-muted">
         Both percentages use invited orders for that product. Submitted counts orders with a review
         through a request link. Published counts those with a public review now. These numbers
@@ -278,7 +320,7 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
         />
       }
     >
-      <RequestProductTable title={title} products={products} />
+      <RequestCountsTable title={title} rows={products} />
       <p className="text-xs text-ds-muted">
         Each order counts once per product and can appear in several rows. Published shows how many
         of those orders have a public review now. These counts cannot tell which products appeared
@@ -327,6 +369,7 @@ function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
       />
       <RequestProducts data={data} />
       <RequestInvitationsCard data={data} />
+      <RequestRoutesCard data={data} />
     </>
   );
 }

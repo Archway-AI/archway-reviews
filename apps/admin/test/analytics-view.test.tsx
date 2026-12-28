@@ -113,6 +113,8 @@ describe("Analytics", () => {
     expect(html).not.toContain("Download request products");
     expect(html).not.toContain("Products in first requests");
     expect(html).not.toContain("Download request invitations");
+    expect(html).not.toContain("First request routes");
+    expect(html).not.toContain("Download request routes");
     expect(html).toContain(">Orders<");
     expect(html).toContain("30%");
     expect(decodeURIComponent(html.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!)).toContain(
@@ -255,6 +257,38 @@ describe("Analytics", () => {
     );
   });
 
+  it("exports each first request route once, including known zeros, after product downloads", async () => {
+    const sample = await createSampleReviewsAdminClient({
+      now: () => new Date("2026-12-24T08:45:00.000Z"),
+    }).getAnalytics("30d");
+    const html = render(sample);
+    const downloads = [...html.matchAll(/download="request-(\w+)-30d\.csv"/g)].map((m) => m[1]);
+    expect(downloads).toEqual(["schedule", "outcomes", "products", "invitations", "routes"]);
+    expect(html).toContain("A Klaviyo event does not confirm an email was sent");
+    expect(html).toContain("SMS can share the same review link");
+    expect(html).toContain(
+      "cannot show which message reached the buyer first or prompted a review",
+    );
+    const table = html.match(/<table aria-label="First request routes"[^>]*>(.*?)<\/table>/)![1]!;
+    expect(
+      [...table.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].map(([, row]) => row!.replace(/<[^>]*>/g, "")),
+    ).toEqual([
+      "RouteSentSubmittedPublished",
+      "EmailSent72Submitted16Published14",
+      "Klaviyo eventSent4Submitted1Published0",
+      "UnclassifiedSent2Submitted0Published0",
+    ]);
+    const link = html.match(/<a [^>]*download="request-routes-30d\.csv"[^>]*>/)![0];
+    const csv = decodeURIComponent(link.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!);
+    const interval = "30d,2026-11-25T00:00:00.000Z,2026-12-24T08:45:00.000Z";
+    expect(csv).toBe(
+      "period,first_send_from_utc,through_utc,route,sent,submitted,published\r\n" +
+        `${interval},email,72,16,14\r\n` +
+        `${interval},klaviyo_event,4,1,0\r\n` +
+        `${interval},unclassified,2,0,0\r\n`,
+    );
+  });
+
   it("accepts a legacy response and rejects impossible or wrong-period downloads", async () => {
     let response = data;
     const client = createReviewsAdminClient({
@@ -286,6 +320,7 @@ describe("Analytics", () => {
     expect(unsent).toContain("Download request schedule");
     expect(unsent).not.toContain("Download request outcomes");
     expect(unsent).not.toContain("Download request products");
+    expect(unsent).not.toContain("Download request routes");
     for (const change of [
       { clicked: -1 },
       { opened: 79 },

@@ -6,6 +6,7 @@ import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const DAY_MS = 86_400_000;
+const noOrders = { sent: 0, reviewed: 0, published: 0 };
 const sum = (data: ReviewAnalytics) => data.timeline.reduce((all, slot) => all + slot.count, 0);
 
 describe("review analytics through the RLS-bound app role", () => {
@@ -277,6 +278,11 @@ describe("review analytics through the RLS-bound app role", () => {
       clicked: 2,
       bounced: 1,
       published: 1,
+      routes: {
+        email: noOrders,
+        klaviyoEvent: noOrders,
+        unclassified: { sent: 4, reviewed: 2, published: 1 },
+      },
       products: [
         { productId: "p1", submitted: 1, published: 1 },
         { productId: "p2", submitted: 1, published: 1 },
@@ -335,6 +341,11 @@ describe("review analytics through the RLS-bound app role", () => {
       const recent = await read("30d", id);
       expect(recent.requests).toEqual({ sent: 2, reviewed: 2, previousSent: 1 });
       expect(recent.requestCohort?.published).toBe(1);
+      expect(recent.requestCohort?.routes).toEqual({
+        email: { sent: 2, reviewed: 2, published: 1 },
+        klaviyoEvent: noOrders,
+        unclassified: noOrders,
+      });
       expect(recent.requestCohort?.products).toEqual([
         { productId: "500", submitted: 2, published: 1 },
         { productId: "shopify-500", submitted: 1, published: 1 },
@@ -367,6 +378,63 @@ describe("review analytics through the RLS-bound app role", () => {
     },
   );
 
+  it.each(["shopify", "commerce"] as const)(
+    "partitions orders by first mail route, independent of reminders and SMS on %s",
+    async (host) => {
+      const shopKey = host === "shopify" ? "routes.myshopify.com" : "routes.example.com";
+      const { id } = await w.core.createTenant({ host, shopKey });
+      const now = w.clock.now();
+      const since = new Date(now);
+      since.setUTCHours(0, 0, 0, 0);
+      since.setUTCDate(since.getUTCDate() - 29);
+      await w.pool.query(
+        `insert into request (tenant_id, order_id, step, state, sent_at, submitted_at) values
+          ($1,'legacy','first','sent',$2,null), ($1,'legacy','reminder','submitted',$3,$3),
+          ($1,'queued','first','sent',$3,null),
+          ($1,'event','first','submitted',$3,$3), ($1,'event','reminder','submitted',$3,$3),
+          ($1,'ambiguous','first','submitted',$3,$3), ($1,'sms','first','scheduled',$2,null),
+          ($1,'before','first','sent',$4,null), ($1,'future','first','sent',$5,null)`,
+        [id, since, now, new Date(+since - 1), new Date(+now + 1)],
+      );
+      const event = { invitationAdapter: "klaviyo_event" };
+      await receipt(id, "legacy", undefined);
+      await receipt(id, "legacy", undefined, { step: "reminder", result: event });
+      await receipt(id, "queued", ["mug"], {
+        result: { status: "queued", invitationAdapter: "campaigns", providerMessageId: undefined },
+      });
+      await receipt(id, "event", undefined, { result: event });
+      await receipt(id, "event", ["mug"], { step: "reminder" });
+      await receipt(id, "ambiguous", undefined, { result: { invitationAdapter: undefined } });
+      await receipt(id, "before", undefined);
+      await receipt(id, "future", undefined, { result: event });
+      await w.pool.query(
+        `insert into sms_send_idempotency
+           (tenant_id, idempotency_key, phone_hmac, state, provider, provider_message_id, created_at)
+         select $1, 'sms:' || k || ':first', repeat('0',64), 'sent', 'twilio', k, $2
+         from unnest(array['legacy','event','sms']) as orders(k)`,
+        [id, since],
+      );
+      await requestReview(id, "legacy", "mug", { publish: false });
+      await requestReview(id, "event", "mug");
+      await requestReview(id, "event", "cup");
+      await requestReview(id, "ambiguous", "mug");
+      const recent = await read("30d", id);
+      expect(recent.requests).toMatchObject({ sent: 4, reviewed: 3 });
+      expect(recent.requestCohort?.published).toBe(2);
+      expect(recent.requestCohort?.routes).toEqual({
+        email: { sent: 2, reviewed: 1, published: 0 },
+        klaviyoEvent: { sent: 1, reviewed: 1, published: 1 },
+        unclassified: { sent: 1, reviewed: 1, published: 1 },
+      });
+      expect(recent.requestCohort?.invitations?.coveredOrders).toBe(1);
+      expect((await read("all", id)).requestCohort?.routes).toEqual({
+        email: { sent: 3, reviewed: 1, published: 0 },
+        klaviyoEvent: { sent: 1, reviewed: 1, published: 1 },
+        unclassified: { sent: 1, reviewed: 1, published: 1 },
+      });
+    },
+  );
+
   it("shows committed coverage during a concurrent receipt deletion and drops it after commit", async () => {
     const { id } = await w.tenant();
     await w.pool.query(
@@ -382,7 +450,9 @@ describe("review analytics through the RLS-bound app role", () => {
         id,
       ]);
       expect(result.rowCount).toBe(1);
-      expect((await read("30d", id)).requestCohort?.invitations).toEqual({
+      const during = (await read("30d", id)).requestCohort;
+      expect(during?.routes?.email.sent).toBe(1);
+      expect(during?.invitations).toEqual({
         coveredOrders: 1,
         products: [{ productId: "mug", invited: 1, submitted: 0, published: 0 }],
       });
@@ -393,7 +463,9 @@ describe("review analytics through the RLS-bound app role", () => {
     } finally {
       writer.release();
     }
-    expect((await read("30d", id)).requestCohort?.invitations).toEqual({
+    const after = (await read("30d", id)).requestCohort;
+    expect(after?.routes?.unclassified.sent).toBe(1);
+    expect(after?.invitations).toEqual({
       coveredOrders: 0,
       products: [],
     });
@@ -427,6 +499,14 @@ describe("review analytics through the RLS-bound app role", () => {
       [["mug"], { result: { invitationAdapter: "ses_tenant" } }],
       [["mug"], { result: { invitationAdapter: null } }],
       [["mug"], { result: { invitationAdapter: "capture" } }],
+      [undefined, { result: { invitationAdapter: "klaviyo_event", providerMessageId: null } }],
+      [
+        undefined,
+        {
+          record: { provider: "ses_tenant" },
+          result: { provider: "ses_tenant", invitationAdapter: "klaviyo_event" },
+        },
+      ],
     ];
     await w.pool.query(
       `insert into request (tenant_id, order_id, step, state, sent_at)
@@ -448,6 +528,12 @@ describe("review analytics through the RLS-bound app role", () => {
     await receipt(id, "valid", ["shopify-1", "a", "A", "B", "1", "Z", "0"]);
     const report = await read("30d", id);
     expect(report.requests.sent).toBe(cases.length + 2);
+    // Only the legacy receipt with no selection property and the valid array qualify.
+    expect(report.requestCohort?.routes).toEqual({
+      email: { sent: 2, reviewed: 0, published: 0 },
+      klaviyoEvent: noOrders,
+      unclassified: { sent: cases.length, reviewed: 0, published: 0 },
+    });
     expect(report.requestCohort?.invitations).toEqual({
       coveredOrders: 1,
       products: ["0", "1", "A", "B", "Z"].map((productId) => ({
@@ -546,7 +632,11 @@ describe("review analytics through the RLS-bound app role", () => {
         published: { count: 0, average: null, verified: 0, stars: [0, 0, 0, 0, 0] },
         overall: { count: 0, average: null },
         requests: { sent: 0, reviewed: 0 },
-        requestCohort: { published: 0, products: [] },
+        requestCohort: {
+          published: 0,
+          products: [],
+          routes: { email: noOrders, klaviyoEvent: noOrders, unclassified: noOrders },
+        },
         undated: 0,
         sources: [],
         topProducts: [],

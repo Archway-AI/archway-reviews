@@ -38,6 +38,11 @@ const reports = {
     start: "2026-03-01T00:00:00.000Z",
     sent: 78,
     covered: 70,
+    routes: [
+      ["Email", "email", 72, 16, 14],
+      ["Klaviyo event", "klaviyo_event", 4, 1, 0],
+      ["Unclassified", "unclassified", 2, 0, 0],
+    ],
     rows: [
       ["sku-pour-over-kettle", 39, 6, 5],
       ["sku-ceramic-mug-12oz", 31, 5, 4],
@@ -49,6 +54,11 @@ const reports = {
     start: "",
     sent: 1340,
     covered: 1206,
+    routes: [
+      ["Email", "email", 1220, 294, 249],
+      ["Klaviyo event", "klaviyo_event", 80, 19, 16],
+      ["Unclassified", "unclassified", 40, 9, 8],
+    ],
     rows: [
       ["sku-pour-over-kettle", 670, 128, 109],
       ["sku-ceramic-mug-12oz", 536, 96, 81],
@@ -86,7 +96,10 @@ async function check(page, host, width, colorScheme) {
       const report = await sample.getAnalytics(range);
       // Two independent server states must clear the previous selection and download.
       if (range === "90d") report.requestCohort.invitations = { coveredOrders: 0, products: [] };
-      if (range === "12m") delete report.requestCohort.invitations;
+      if (range === "12m") {
+        delete report.requestCohort.invitations;
+        delete report.requestCohort.routes;
+      }
       return route.fulfill({ json: report });
     }
     if (url.pathname.startsWith("/api/")) {
@@ -105,6 +118,8 @@ async function check(page, host, width, colorScheme) {
   const link = page.getByRole("link", { name: "Download request invitations", exact: true });
   const table = page.getByRole("table", { name: title, exact: true });
   const broader = page.getByRole("link", { name: "Download request products", exact: true });
+  const routesLink = page.getByRole("link", { name: "Download request routes", exact: true });
+  const routesTable = page.getByRole("table", { name: "First request routes", exact: true });
   await link.waitFor();
   const html = page.locator("html");
   if (colorScheme === "dark" && (await html.getAttribute("data-ds-mode")) !== "dark") {
@@ -150,8 +165,15 @@ async function check(page, host, width, colorScheme) {
         width < 640 ? columns : [],
       );
     }
+    const lines = rows.map(([key, ...counts]) =>
+      [range, start, through, sent, covered, unknown, "product:" + key, ...counts].join(","),
+    );
+    return download(range, "invitations", table, broader, link, [header, ...lines]);
+  }
+
+  async function download(range, kind, grid, previous, action, expected) {
     assert(
-      await table.evaluate(
+      await grid.evaluate(
         (node) =>
           document.documentElement.scrollWidth <= innerWidth + 1 &&
           [...node.querySelectorAll("tbody th, tbody td")].every(
@@ -159,42 +181,74 @@ async function check(page, host, width, colorScheme) {
           ),
       ),
     );
-    await broader.focus();
+    await previous.focus();
     await page.keyboard.press("Tab");
-    assert(await link.evaluate((el) => el.matches(":focus-visible")));
-    const box = await link.boundingBox();
+    assert(await action.evaluate((el) => el.matches(":focus-visible")));
+    const box = await action.boundingBox();
     assert(box && box.x >= 0 && box.x + box.width <= width + 1);
     if (screenshots && range === "30d") {
-      await table.evaluate((el) => el.scrollIntoView({ block: "center" }));
-      await page.screenshot({ path: join(screenshots, `${host}-${width}-${colorScheme}.png`) });
+      await grid.evaluate((el) => el.scrollIntoView({ block: "center" }));
+      await page.screenshot({
+        path: join(screenshots, `${kind}-${host}-${width}-${colorScheme}.png`),
+      });
     }
     const begin = performance.now();
     const [csv] = await Promise.all([page.waitForEvent("download"), page.keyboard.press("Enter")]);
     const content = await text(await csv.createReadStream());
     const elapsed = performance.now() - begin;
-    assert.equal(csv.suggestedFilename(), `request-invitations-${range}.csv`);
-    const lines = rows.map(([key, ...counts]) =>
-      [range, start, through, sent, covered, unknown, "product:" + key, ...counts].join(","),
-    );
-    assert.equal(content, [header, ...lines, ""].join("\r\n"));
+    assert.equal(csv.suggestedFilename(), `request-${kind}-${range}.csv`);
+    assert.equal(content, [...expected, ""].join("\r\n"));
     return elapsed;
   }
 
+  async function routesFor(range) {
+    const { routes, start } = reports[range];
+    const labels = ["Sent", "Submitted", "Published"];
+    await routesTable.waitFor();
+    assert.deepEqual(await routesTable.getByRole("columnheader").allTextContents(), [
+      "Route",
+      ...labels,
+    ]);
+    const rows = routesTable.locator("tbody tr");
+    assert.equal(await rows.count(), routes.length);
+    const expected = ["period,first_send_from_utc,through_utc,route,sent,submitted,published"];
+    for (const [i, [label, key, ...counts]] of routes.entries()) {
+      const row = rows.nth(i);
+      assert.equal(await row.getByRole("rowheader").innerText(), label);
+      assert.deepEqual(
+        await row.locator("td > span:last-child").allTextContents(),
+        counts.map((n) => n.toLocaleString("en-US")),
+      );
+      assert.deepEqual(
+        await row.locator("td > span[aria-hidden=true]:visible").allTextContents(),
+        width < 640 ? labels : [],
+      );
+      expected.push([range, start, through, key, ...counts].join(","));
+    }
+    return download(range, "routes", routesTable, link, routesLink, expected);
+  }
+
   const downloadMs = await reportFor("30d");
+  const routesMs = await routesFor("30d");
   await period("Last 90 days", "90d");
   await page
     .getByText("Selection known for 0 of 214 sent orders. 214 excluded.", { exact: true })
     .waitFor();
   assert.equal(await table.count(), 0);
   assert.equal(await link.count(), 0);
+  await routesTable.waitFor();
+  assert.equal(await routesLink.getAttribute("download"), "request-routes-90d.csv");
   await period("Last 12 months", "12m");
   assert.equal(await page.getByText(title, { exact: true }).count(), 0);
   assert.equal(await table.count(), 0);
   assert.equal(await link.count(), 0);
-  assert.equal(downloads, 1);
+  assert.equal(await routesTable.count(), 0);
+  assert.equal(await routesLink.count(), 0);
+  assert.equal(downloads, 2);
   await period("All time", "all");
   const allDownloadMs = await reportFor("all");
-  assert.equal(downloads, 2);
+  const allRoutesMs = await routesFor("all");
+  assert.equal(downloads, 4);
   assert.deepEqual(reads, ["30d", "90d", "12m", "all"]);
   assert(setupReads > 0);
   assert.equal(upstream, 0);
@@ -208,6 +262,8 @@ async function check(page, host, width, colorScheme) {
       downloads,
       downloadMs,
       allDownloadMs,
+      routesMs,
+      allRoutesMs,
       ranges: reads,
       coveredOrders: reports["30d"].covered,
       unavailable: true,

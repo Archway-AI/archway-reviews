@@ -6694,6 +6694,13 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
   const products = [...new Set(current.map((review) => review.productId))];
   const requests = SAMPLE_REQUESTS[range];
   const publishedOrders = Math.floor(requests.reviewed * 0.85);
+  const routeShare = (share: number) => ({
+    sent: Math.floor(requests.sent * share),
+    reviewed: Math.floor(requests.reviewed * share),
+    published: Math.floor(publishedOrders * share),
+  });
+  const klaviyoEvent = routeShare(0.06);
+  const unclassified = routeShare(0.03);
   return {
     range,
     sinceAt: since,
@@ -6725,6 +6732,15 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
       clicked: Math.floor(requests.sent * 0.4),
       bounced: Math.floor(requests.sent * 0.03),
       published: publishedOrders,
+      routes: {
+        email: {
+          sent: requests.sent - klaviyoEvent.sent - unclassified.sent,
+          reviewed: requests.reviewed - klaviyoEvent.reviewed - unclassified.reviewed,
+          published: publishedOrders - klaviyoEvent.published - unclassified.published,
+        },
+        klaviyoEvent,
+        unclassified,
+      },
       invitations: {
         coveredOrders: requests.sent - Math.ceil(requests.sent * 0.1),
         products: [

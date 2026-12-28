@@ -21,6 +21,13 @@ export interface RequestInvitations {
   readonly products: readonly InvitedProduct[];
 }
 
+/** Orders by first accepted mail route. A response can follow a reminder or a shared SMS link. */
+export interface RequestRouteCounts {
+  readonly sent: number;
+  readonly reviewed: number;
+  readonly published: number;
+}
+
 export interface RatingCount {
   readonly count: number;
   readonly average: number | null;
@@ -58,6 +65,12 @@ export interface ReviewAnalytics {
     readonly products?: readonly RequestProduct[];
     /** Absent from older reports. A missing selection never implies zero invitations. */
     readonly invitations?: RequestInvitations;
+    /** Each sent order belongs to one route. Older servers omit this breakdown. */
+    readonly routes?: {
+      readonly email: RequestRouteCounts;
+      readonly klaviyoEvent: RequestRouteCounts;
+      readonly unclassified: RequestRouteCounts;
+    };
     /** Separate denominator of dated first requests due within this window. */
     readonly schedule?: {
       readonly due: number;

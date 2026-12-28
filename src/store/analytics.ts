@@ -3,6 +3,7 @@ import {
   type AnalyticsRange,
   type AnalyticsUnit,
   type RatingCount,
+  type RequestRouteCounts,
   type ReviewAnalytics,
 } from "../domain/analytics.ts";
 import type { Db } from "./db.ts";
@@ -111,7 +112,10 @@ export async function readAnalytics(
   // first dispatch by its receipt and reject a malformed selection as a whole.
   // Never reconstruct the selection from the current order or scheduled lines.
   type Outcomes = NonNullable<ReviewAnalytics["requestCohort"]>;
-  type Requests = ReviewAnalytics["requests"] & Omit<Outcomes, "measuredAt">;
+  type Requests = ReviewAnalytics["requests"] &
+    Omit<Outcomes, "measuredAt" | "routes"> & {
+      knownRoutes: Partial<Record<"email" | "klaviyoEvent", RequestRouteCounts>> | null;
+    };
   const { rows: requestRows } = await db.query<Requests>(
     `with scheduled as (
        select state, exit_reason, scheduled_at, sent_at,
@@ -135,6 +139,8 @@ export async function readAnalytics(
        where o.selected and o.reviewed and v.state <> 'erased'
          and v.verification_method = 'signed_link' and v.source = 'request_email'
          and v.product_id is not null and v.submitted_at between o.sent_at and $5
+     ), published_orders as (
+       select distinct order_id from reviewed_products where published
      ), leading_products as (
        select product_id as "productId", count(*) as submitted,
          count(*) filter (where published) as published
@@ -144,30 +150,35 @@ export async function readAnalytics(
      ), receipts as materialized (
        -- Join on the tenant and unique dispatch key before expanding products.
        -- Keep JSON selectivity estimates out of the join plan.
-       select o.order_id, case
+       select o.order_id, o.reviewed, receipt->'invitationProductIds' as ids, case
          when s.record @> '{"state":"completed","result":{"ok":true}}'
          and s.record->>'workspaceId' = o.tenant_id::text
          and receipt->>'status' in ('sent','queued')
          and s.record->>'provider' = receipt->>'provider'
-         and (receipt->>'provider', receipt->>'invitationAdapter') in
-           (('resend','resend'), ('resend','campaigns'), ('ses_tenant','ses_tenant'))
          and jsonb_typeof(receipt->'deliveryId') = 'string' and receipt->>'deliveryId' <> ''
          and s.record->'deliveryId' = receipt->'deliveryId'
          and coalesce(receipt->'providerMessageId', receipt->'deliveryId') = to_jsonb(o.provider_message_id)
-         then receipt->'invitationProductIds'
-       end as ids
+         then case
+           when (receipt->>'provider', receipt->>'invitationAdapter') in
+             (('resend','resend'), ('resend','campaigns'), ('ses_tenant','ses_tenant')) then 'email'
+           when receipt->>'provider' = 'resend' and receipt->>'invitationAdapter' = 'klaviyo_event'
+             then 'klaviyoEvent'
+         end
+       end as route
        from orders o join mail_send_idempotency s
          on s.tenant_id = o.tenant_id
            and s.scoped_key = o.tenant_id::text || ':reviews:' || o.request_id::text || ':first'
        cross join lateral (select s.record->'result' as receipt) r
        where s.tenant_id = $1 and o.selected and o.identified and o.provider_message_id <> ''
      ), selections as (
-       select order_id, valid.products
+       -- A missing selection can predate product capture. An explicit null,
+       -- malformed selection or product list on an event invalidates the route.
+       select order_id, reviewed, route, valid.products
        from receipts
-       cross join lateral (
+       left join lateral (
          select array_agg(product_id) as products
          from jsonb_array_elements(
-           case when jsonb_typeof(ids) = 'array' then
+           case when route = 'email' and jsonb_typeof(ids) = 'array' then
              case when jsonb_array_length(ids) between 1 and 7 then ids end
            end
          ) as items(item)
@@ -175,8 +186,17 @@ export async function readAnalytics(
          having count(distinct product_id) = count(*)
            and bool_and(jsonb_typeof(item) = 'string'
              and octet_length(product_id) between 1 and 128 and product_id !~ '[^A-Za-z0-9_:./-]')
-       ) valid
-       where ids is not null
+       ) valid on true
+       where route is not null and (ids is null or valid.products is not null)
+     ), route_counts as (
+       -- Test membership in the same published set once per order. Avoid
+       -- a nested loop over a CTE estimated at just one published row.
+       select route, json_build_object(
+         'sent', count(*), 'reviewed', count(*) filter (where reviewed),
+         'published', count(*) filter (where order_id in (select order_id from published_orders))
+       ) as counts
+       from selections
+       group by route
      ), leading_invitations as (
        select p.product_id collate "C" as "productId", count(*) as invited,
          count(v.order_id) as submitted, count(*) filter (where v.published) as published
@@ -191,11 +211,12 @@ export async function readAnalytics(
        count(*) filter (where selected and opened)::int as opened,
        count(*) filter (where selected and clicked)::int as clicked,
        count(*) filter (where selected and bounced)::int as bounced,
-       (select count(distinct order_id)::int from reviewed_products where published) as published,
+       (select count(*)::int from published_orders) as published,
+       (select json_object_agg(route, counts) from route_counts) as "knownRoutes",
        (select coalesce(json_agg(p order by submitted desc, "productId"), '[]')
         from leading_products p) as products,
        json_build_object(
-         'coveredOrders', (select count(*) from selections),
+         'coveredOrders', (select count(products) from selections),
          'products', (select coalesce(json_agg(p order by invited desc, "productId"), '[]')
                       from leading_invitations p)
        ) as invitations,
@@ -210,7 +231,15 @@ export async function readAnalytics(
      from orders`,
     [tenantId, ...times],
   );
-  const { sent, reviewed, previousSent, ...outcomes } = requestRows[0]!;
+  const { sent, reviewed, previousSent, knownRoutes, ...outcomes } = requestRows[0]!;
+  const email = knownRoutes?.email ?? { sent: 0, reviewed: 0, published: 0 };
+  const klaviyoEvent = knownRoutes?.klaviyoEvent ?? { sent: 0, reviewed: 0, published: 0 };
+  // Unknown and erased receipts remain in the denominator without rejoining every order.
+  const unclassified = {
+    sent: sent - email.sent - klaviyoEvent.sent,
+    reviewed: reviewed - email.reviewed - klaviyoEvent.reviewed,
+    published: outcomes.published - email.published - klaviyoEvent.published,
+  };
 
   const { rows: topProducts } = await db.query<ReviewAnalytics["topProducts"][number]>(
     // Older Okendo reviews hold `shopify-<digits>`. The name is kept under the digits alone.
@@ -242,7 +271,7 @@ export async function readAnalytics(
     },
     overall: ratingOf(ratings),
     requests: { sent, reviewed, previousSent: window ? previousSent : null },
-    requestCohort: { measuredAt: now, ...outcomes },
+    requestCohort: { measuredAt: now, ...outcomes, routes: { email, klaviyoEvent, unclassified } },
     timeline,
     undated: received.undated,
     sources: [...new Set(current.map((row) => row.source))]

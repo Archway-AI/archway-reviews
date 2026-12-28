@@ -117,6 +117,7 @@ import {
   type InvitedProduct,
   type RequestInvitations,
   type RequestProduct,
+  type RequestRouteCounts,
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
@@ -2066,6 +2067,7 @@ const isConfigPlan = shape<AdminConfigDiffPlan>({
 const nullableNumber = nullable(isNumber);
 const nullableCount = nullable(isCount);
 const REQUEST_PRODUCT_LIMIT = 5;
+type RequestCohort = NonNullable<ReviewAnalytics["requestCohort"]>;
 function exactShape<T>(fields: Fields<T>): Shape {
   const size = Object.keys(fields).length;
   return (value) => hasFields(value, fields) && Object.keys(value).length === size;
@@ -2081,6 +2083,16 @@ const isRequestInvitations = exactShape<RequestInvitations>({
   coveredOrders: isCount,
   products: (value) =>
     Array.isArray(value) && value.length <= REQUEST_PRODUCT_LIMIT && value.every(isInvitedProduct),
+});
+const isRequestRoute = exactShape<RequestRouteCounts>({
+  sent: isCount,
+  reviewed: isCount,
+  published: isCount,
+});
+const isRequestRoutes = exactShape<NonNullable<RequestCohort["routes"]>>({
+  email: isRequestRoute,
+  klaviyoEvent: isRequestRoute,
+  unclassified: isRequestRoute,
 });
 const isAnalytics = shape<ReviewAnalytics>({
   range: oneOf(...ANALYTICS_RANGES),
@@ -2101,7 +2113,7 @@ const isAnalytics = shape<ReviewAnalytics>({
     previousSent: nullableCount,
   }),
   requestCohort: optional(
-    shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
+    shape<RequestCohort>({
       measuredAt: isDate,
       products: optional(
         (value) =>
@@ -2110,8 +2122,9 @@ const isAnalytics = shape<ReviewAnalytics>({
           value.every(isRequestProduct),
       ),
       invitations: optional(isRequestInvitations),
+      routes: optional(isRequestRoutes),
       schedule: optional(
-        shape<NonNullable<NonNullable<ReviewAnalytics["requestCohort"]>["schedule"]>>({
+        shape<NonNullable<RequestCohort["schedule"]>>({
           due: isCount,
           sent: isCount,
           late: isCount,
@@ -2212,11 +2225,29 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   if (!cohort) return true;
   if (cohort.products && !validRequestProducts(cohort.products, reviewed, cohort.published))
     return false;
+  if (cohort.routes) {
+    const { email, klaviyoEvent, unclassified } = cohort.routes;
+    if (
+      Object.values(cohort.routes).some(
+        (route) => route.published > route.reviewed || route.reviewed > route.sent,
+      ) ||
+      email.sent + klaviyoEvent.sent + unclassified.sent !== sent ||
+      email.reviewed + klaviyoEvent.reviewed + unclassified.reviewed !== reviewed ||
+      email.published + klaviyoEvent.published + unclassified.published !== cohort.published
+    )
+      return false;
+  }
   if (cohort.invitations) {
     const { coveredOrders, products } = cohort.invitations;
+    const email = cohort.routes?.email;
     if (
-      coveredOrders > sent ||
-      !validRequestProducts(products, reviewed, cohort.published, coveredOrders)
+      coveredOrders > (email?.sent ?? sent) ||
+      !validRequestProducts(
+        products,
+        email?.reviewed ?? reviewed,
+        email?.published ?? cohort.published,
+        coveredOrders,
+      )
     )
       return false;
     const reviewedProducts = cohort.products;

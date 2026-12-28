@@ -74,6 +74,8 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
       return { pid, ...backend(pid) };
     }
     let before: Awaited<ReturnType<typeof sampleBackend>> | undefined;
+    const allOrders = { sent: 10000, reviewed: 6667, published: 2500 };
+    const noOrders = { sent: 0, reviewed: 0, published: 0 };
     const statements: { sql: string; values: unknown[] }[] = [];
     for (let i = 0; i < runs; i++) {
       if (i === 1 && trackBackend) before = await sampleBackend();
@@ -108,6 +110,11 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
         clicked: 0,
         bounced: 0,
         published: 2500,
+        routes: {
+          email: invitations ? allOrders : noOrders,
+          klaviyoEvent: noOrders,
+          unclassified: invitations ? noOrders : allOrders,
+        },
         products: varied
           ? [
               { productId: "mug", submitted: 1250, published: 1250 },

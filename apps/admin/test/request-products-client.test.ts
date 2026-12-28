@@ -67,6 +67,82 @@ it("accepts the invitation samples for every period and keeps older reports read
   }
 });
 
+it("requires an exact order partition before displaying or exporting first request routes", async () => {
+  const sample = await createSampleReviewsAdminClient().getAnalytics("30d");
+  const cohort = sample.requestCohort!;
+  const email = { sent: 70, reviewed: 14, published: 12 };
+  const event = { sent: 5, reviewed: 2, published: 1 };
+  const unknown = { sent: 3, reviewed: 1, published: 1 };
+  const valid = { email, klaviyoEvent: event, unclassified: unknown };
+  let routes: unknown;
+  let invitations = cohort.invitations;
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: async () =>
+      Response.json({
+        ...sample,
+        requestCohort: { ...cohort, routes, invitations, products: undefined },
+      }),
+  });
+  for (routes of [undefined, valid]) {
+    const report = (await client.getAnalytics("30d")).requestCohort!;
+    expect(report.routes).toEqual(routes);
+    expect(report.invitations).toEqual(invitations);
+  }
+  for (routes of [
+    null,
+    [],
+    { ...valid, sms: unknown },
+    { ...valid, unclassified: undefined },
+    { ...valid, klaviyoEvent: null },
+    ...[
+      { customerId: "private" },
+      { sent: 71 },
+      { sent: Number.MAX_SAFE_INTEGER + 1 },
+      { reviewed: 13 },
+      { published: 11 },
+      { published: "12" },
+    ].map((change) => ({ ...valid, email: { ...email, ...change } })),
+    // The following partitions still add up, but violate individual bounds.
+    { ...valid, email: { ...email, sent: 69 }, unclassified: { ...unknown, sent: 4 } },
+    { ...valid, klaviyoEvent: { ...event, sent: 1 }, unclassified: { ...unknown, sent: 7 } },
+    { ...valid, klaviyoEvent: { ...event, sent: 5.5 }, unclassified: { ...unknown, sent: 2.5 } },
+    {
+      ...valid,
+      klaviyoEvent: { ...event, published: 0 },
+      unclassified: { ...unknown, published: 2 },
+    },
+    {
+      ...valid,
+      klaviyoEvent: { ...event, published: -1 },
+      unclassified: { sent: 3, reviewed: 3, published: 3 },
+      email: { ...email, reviewed: 12 },
+    },
+  ]) {
+    await expect(client.getAnalytics("30d")).rejects.toMatchObject({ code: "invalid_response" });
+  }
+  routes = valid;
+  // Every invited product belongs to the email route.
+  for (const [submitted, published] of [
+    [15, 12],
+    [14, 13],
+  ] as const) {
+    invitations = {
+      coveredOrders: 70,
+      products: [{ productId: "1", invited: 70, submitted, published }],
+    };
+    await expect(client.getAnalytics("30d")).rejects.toMatchObject({ code: "invalid_response" });
+  }
+  invitations = undefined;
+  const zero = { sent: 0, reviewed: 0, published: 0 };
+  routes = {
+    email: zero,
+    klaviyoEvent: zero,
+    unclassified: { sent: 78, reviewed: 17, published: 14 },
+  };
+  expect((await client.getAnalytics("30d")).requestCohort?.routes).toEqual(routes);
+});
+
 it("checks invitation order, coverage and counts before accepting any product result", async () => {
   const data = await createSampleReviewsAdminClient().getAnalytics("30d");
   const cohort = data.requestCohort!;

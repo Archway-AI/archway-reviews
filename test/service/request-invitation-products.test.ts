@@ -175,9 +175,9 @@ it.each([
     expect(both[0].result).toEqual(first.result);
     expect(both[1].result).not.toHaveProperty("invitationProductIds");
     const analytics = createAnalyticsService({ pool: app, clock: world.clock });
-    const invitations = async () =>
-      (await analytics.analytics(id, "30d")).requestCohort?.invitations;
-    expect(await invitations()).toEqual({
+    const before = (await analytics.analytics(id, "30d")).requestCohort;
+    expect(before?.routes?.email).toEqual({ sent: 1, reviewed: 0, published: 0 });
+    expect(before?.invitations).toEqual({
       coveredOrders: 1,
       products: [
         { productId: "gid://example/42", invited: 1, submitted: 0, published: 0 },
@@ -188,27 +188,36 @@ it.each([
     expect(
       (await world.pool.query("select 1 from mail_send_idempotency where tenant_id=$1", [id])).rows,
     ).toEqual([]);
-    expect(await invitations()).toEqual({ coveredOrders: 0, products: [] });
+    const after = (await analytics.analytics(id, "30d")).requestCohort;
+    expect(after?.routes?.unclassified).toEqual({ sent: 1, reviewed: 0, published: 0 });
+    expect(after?.invitations).toEqual({ coveredOrders: 0, products: [] });
   },
 );
 
 it.each([
-  ["event only", "resend", "klaviyo_event"],
-  ["capture", "capture", "capture"],
-  ["adapter mismatch", "ses_tenant", "campaigns"],
-  ["bypass", "resend", "resend"],
-  ["one unsafe key", "resend", "resend"],
-] as const)("omits the entire product selection for %s", async (reason, provider, adapter) => {
-  const { requests, receipts } = await prepare("shopify", provider, adapter, {
-    bypass: reason === "bypass",
-    unsafe: reason === "one unsafe key",
-  });
-  await requests.processDueJobs("first");
-  const rows = await receipts();
-  expect(rows).toHaveLength(1);
-  expect(rows[0].result.ok).toBe(true);
-  expect(rows[0].result).not.toHaveProperty("invitationProductIds");
-});
+  ["event only", "resend", "klaviyo_event", "klaviyoEvent"],
+  ["capture", "capture", "capture", "unclassified"],
+  ["adapter mismatch", "ses_tenant", "campaigns", "unclassified"],
+  ["bypass", "resend", "resend", "unclassified"],
+  ["one unsafe key", "resend", "resend", "email"],
+] as const)(
+  "omits the entire product selection for %s",
+  async (reason, provider, adapter, route) => {
+    const { id, requests, receipts } = await prepare("shopify", provider, adapter, {
+      bypass: reason === "bypass",
+      unsafe: reason === "one unsafe key",
+    });
+    await requests.processDueJobs("first");
+    const rows = await receipts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].result.ok).toBe(true);
+    expect(rows[0].result).not.toHaveProperty("invitationProductIds");
+    const analytics = createAnalyticsService({ pool: app, clock: world.clock });
+    const { requestCohort } = await analytics.analytics(id, "30d");
+    expect(requestCohort?.routes?.[route]).toEqual({ sent: 1, reviewed: 0, published: 0 });
+    expect(requestCohort?.invitations).toEqual({ coveredOrders: 0, products: [] });
+  },
+);
 
 it("keeps a post-claim cancellation out of the product evidence", async () => {
   const { id, requests, store, receipts, messages } = await prepare("commerce", "resend", "resend");
