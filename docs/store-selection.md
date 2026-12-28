@@ -17,7 +17,7 @@ Validate the marker, shape and review disclosures before display. Hide the selec
 ## Rollout and recovery
 
 1. Verify PostgreSQL 18, the deployed migration history through 0069, rollback readiness and lock, disk and replication headroom. Retain the existing gates. The normal migrator runs pending files consecutively. Its five-second lock timeout limits each lock wait, not the time spent holding a lock.
-2. For a busy table, first stage a reviewed migration directory containing exactly the original 0001 through 0070 files. Apply it with the repository migrator using its directory argument in the authorized migration job. Confirm 0070 committed before starting the scan. Keep feature traffic off. A regular index build during 0071 can block writes throughout the build.
+2. For a busy table, first stage a reviewed migration directory containing exactly the original 0001 through 0070 files. In the authorized migration job, import `migrate` from `src/store/migrate.ts` and call `await migrate(pool, stagedDir)` with that directory. Do not use `pnpm migrate` for this step. Its CLI ignores directory arguments and would also run 0071. Confirm 0070 committed before starting the scan. Keep feature traffic off. A regular index build during 0071 can block writes throughout the build.
 3. Have the authorized database operator build the index outside a transaction on busy installations.
 
 ```sql

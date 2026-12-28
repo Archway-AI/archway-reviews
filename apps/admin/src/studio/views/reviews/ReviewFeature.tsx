@@ -66,8 +66,6 @@ export function ReviewFeature({
           result.featured === current.featured)
       ) {
         next = "uncertain";
-      } else if (!isReviewFeatureCommand({ ...result, featured: !result.featured })) {
-        next = "unavailable";
       } else {
         next = { current: result, saving: false };
       }
@@ -84,6 +82,8 @@ export function ReviewFeature({
   }
 
   const ready = typeof state === "object" ? state : null;
+  const canChange =
+    ready && isReviewFeatureCommand({ ...ready.current, featured: !ready.current.featured });
   const busy = state === "checking" || ready?.saving === true;
   return (
     <section aria-label="Store selection" data-review-feature="">
@@ -130,15 +130,19 @@ export function ReviewFeature({
               {item.title && <p className="font-semibold">{item.title}</p>}
               <p className="whitespace-pre-wrap">{item.body}</p>
             </div>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              aria-disabled={busy}
-              onClick={() => void checkOrChange(ready.current)}
-            >
-              {ready.current.featured ? "Remove from selection" : "Feature this review"}
-            </Button>
+            {canChange ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                aria-disabled={busy}
+                onClick={() => void checkOrChange(ready.current)}
+              >
+                {ready.current.featured ? "Remove from selection" : "Feature this review"}
+              </Button>
+            ) : (
+              <p className="text-sm">This selection has reached its change limit.</p>
+            )}
           </>
         )}
       </SectionCard>

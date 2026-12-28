@@ -89,6 +89,29 @@ describe("store selection in the decided drawer", () => {
     expect(getReviewFeature).toHaveBeenCalledOnce();
   });
 
+  it("confirms a final removal and offers only a fresh read after the change limit", async () => {
+    const { item, getReviewFeature, setReviewFeature } = await openDrawer();
+    const last = { ...selected, version: 2_147_483_646 };
+    const removed = { ...initial, version: 2_147_483_647 };
+    getReviewFeature.mockResolvedValueOnce(last).mockResolvedValueOnce(removed);
+    setReviewFeature.mockResolvedValueOnce(removed);
+    press("Check selection");
+    await settle();
+    press("Remove from selection");
+    await settle();
+    expect(setReviewFeature).toHaveBeenCalledExactlyOnceWith(item.id, { ...last, featured: false });
+    for (const reread of [false, true]) {
+      if (reread) {
+        press("Check selection");
+        await settle();
+      }
+      expect(status()).toBe("Not selected by the store.");
+      expect(panel()?.textContent).toContain("reached its change limit");
+      expect(panel()?.querySelectorAll("button")).toHaveLength(1);
+      expect(panel()?.querySelector('[role="alert"]')).toBeNull();
+    }
+  });
+
   it("hides the panel outside a verified, current, published drawer and during shadow mode", async () => {
     const { item, getReviewFeature, draw, rerender } = await openDrawer();
     for (const node of [

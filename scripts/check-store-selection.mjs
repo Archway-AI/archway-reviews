@@ -45,10 +45,18 @@ async function verify(width, colorScheme) {
     return route.continue();
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
+  let tabs = 0;
   async function enter(locator) {
-    await locator.focus();
-    assert(await locator.evaluate((node) => node.matches(":focus")));
-    await page.keyboard.press("Enter");
+    await locator.waitFor();
+    for (let i = 0; i < 100; i++) {
+      if (await locator.evaluate((node) => node.matches(":focus"))) {
+        await page.keyboard.press("Enter");
+        return;
+      }
+      await page.keyboard.press("Tab");
+      tabs++;
+    }
+    assert.fail("Tab did not reach " + locator);
   }
   try {
     await page.goto(origin + "/reviews");
@@ -87,7 +95,7 @@ async function verify(width, colorScheme) {
     assert.deepEqual(calls, ["GET", "POST", "POST"]);
     assert.deepEqual(errors, []);
     console.log(
-      JSON.stringify({ host, width, colorScheme, keyboard: true, readMs, saveMs, calls }),
+      JSON.stringify({ host, width, colorScheme, keyboard: true, tabs, readMs, saveMs, calls }),
     );
   } catch (error) {
     console.error({
