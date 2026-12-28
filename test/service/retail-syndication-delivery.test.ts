@@ -817,7 +817,7 @@ async function removalRows(tenantId: string) {
 function pushTarget(
   svc: ReturnType<typeof deliveryService>,
   tenantId: string,
-  partner: "walmart" | "powerreviews" | "google_seller_ratings",
+  partner: "walmart" | "powerreviews" | "google_seller_ratings" | "bazaarvoice",
 ) {
   return svc.upsertTarget(tenantId, {
     partner,
@@ -893,7 +893,7 @@ describe.each(["shopify", "commerce"] as const)("final dispatch on %s", (host) =
     await pool.end();
   });
 
-  it.each(["powerreviews", "google_seller_ratings", "walmart"] as const)(
+  it.each(["powerreviews", "google_seller_ratings", "walmart", "bazaarvoice"] as const)(
     "sends a correction and excludes an erasure committed during the final %s plan check",
     async (partner) => {
       const { id } = await w.core.createTenant({
@@ -964,7 +964,18 @@ describe.each(["shopify", "commerce"] as const)("final dispatch on %s", (host) =
       expect(body).toContain(kept);
       expect(body).toContain(correction);
       if (partner === "powerreviews") expect(body).toContain('<rating min="1" max="5">1</rating>');
-      else expect(JSON.parse(body)).toMatchObject({ reviews: [{ reviewId: kept, rating: 1 }] });
+      else if (partner === "bazaarvoice") {
+        expect(body).toContain(`<Review id="${kept}" removed="false">`);
+        expect(body).toContain("<Rating>1</Rating>");
+      } else {
+        expect(JSON.parse(body)).toMatchObject({ reviews: [{ reviewId: kept, rating: 1 }] });
+        if (partner === "google_seller_ratings")
+          expect(JSON.parse(body).summary).toEqual({
+            reviewCount: 1,
+            averageRating: 1,
+            ratingHistogram: { 1: 1, 2: 0, 3: 0, 4: 0, 5: 0 },
+          });
+      }
       expect(body).not.toContain("body claim-kept");
       expect(body).not.toContain(gone);
       expect(body).not.toContain("claim-gone");
@@ -978,6 +989,91 @@ describe.each(["shopify", "commerce"] as const)("final dispatch on %s", (host) =
         { batchKey: "claim", status: "delivered" },
         { batchKey: `erase:${gone}`, status: "pending" },
       ]);
+      expect(await dispatcher.dispatchDueDeliveries(id)).toMatchObject({
+        claimed: 1,
+        delivered: 1,
+      });
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.held).toBe(0);
+      const removal = sent[1]!.body;
+      expect(removal).toContain(correction);
+      expect(removal).not.toContain("claim-gone");
+      if (partner === "powerreviews") expect(removal).not.toContain(gone);
+      else if (partner === "bazaarvoice") expect(removedIds(removal)).toEqual([gone]);
+      else expect(JSON.parse(removal).removedReviewIds).toEqual([gone]);
+      expect(await dispatcher.dispatchDueDeliveries(id)).toMatchObject({ claimed: 0 });
+    },
+  );
+
+  it.each(["cancelled", "dns", "transaction", "unavailable"] as const)(
+    "limits ID-based removals to markers when the plan changes at %s",
+    async (stage) => {
+      const { id } = await w.core.createTenant({
+        host,
+        shopKey: `markers-${host}-${stage}.example.org`,
+      });
+      const erasedStore = await publishedStoreReview(id, 1, "erased-store");
+      const erasedProduct = await publishedProductReview(id, "111", 1, "erased-product");
+      const setup = deliveryService(recorder());
+      const partners = ["google_seller_ratings", "bazaarvoice", "walmart"] as const;
+      for (const partner of partners) await pushTarget(setup, id, partner);
+      await w.core.eraseReview(id, erasedProduct);
+      await w.core.eraseReview(id, erasedStore);
+      const store = await publishedStoreReview(id, 5, "later-store");
+      const product = await publishedProductReview(id, "111", 5, "later-product");
+      const active = resolveEntitlements({ planTier: "scale", status: "active" });
+      const cancelled = resolveEntitlements({ planTier: "scale", status: "cancelled" });
+      const sent: SyndicationHttpRequest[] = [];
+      const errors: unknown[] = [];
+      let resolved = false;
+      const dispatcher = createRetailSyndicationDeliveryService({
+        pool,
+        clock: w.clock,
+        keyring: keyringK1,
+        syndicationFeed: createSyndicationFeedService({ pool, clock: w.clock }),
+        getEntitlements: async () =>
+          stage === "cancelled" || (stage === "dns" && resolved) ? cancelled : active,
+        ...(stage === "transaction" || stage === "unavailable"
+          ? {
+              async getEntitlementsInTx(db: pg.PoolClient) {
+                if (stage === "unavailable") await db.query("select 1/0");
+                return cancelled;
+              },
+            }
+          : {}),
+        onEntitlementsError: (error) => errors.push(error),
+        async resolveHostIps() {
+          resolved = true;
+          return [PUBLIC_IP];
+        },
+        async transportImpl(request) {
+          sent.push(request);
+          return { status: 200 };
+        },
+      });
+      expect(await dispatcher.dispatchDueDeliveries(id)).toEqual({
+        claimed: 3,
+        delivered: 3,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(sent).toHaveLength(3);
+      for (const partner of partners) {
+        const req = sent.find(
+          (r) => r.url.hostname === partner.replaceAll("_", "-") + ".example.com",
+        )!;
+        const gone = partner === "google_seller_ratings" ? erasedStore : erasedProduct;
+        expect(batchKeyOf(req)).toBe(`removal#erase:${gone}`);
+        for (const excluded of [store, product, "erased-", "later-"])
+          expect(req.body).not.toContain(excluded);
+        if (partner === "bazaarvoice") {
+          expect(removedIds(req.body)).toEqual([gone]);
+          expect(req.body).not.toContain('removed="false"');
+        } else
+          expect(JSON.parse(req.body)).toMatchObject({ removedReviewIds: [gone], reviews: [] });
+      }
+      expect(errors).toHaveLength(stage === "unavailable" ? 3 : 0);
+      expect(await leasedTargets(id)).toBe(0);
     },
   );
 
