@@ -57,20 +57,22 @@ interface ReviewRow {
 }
 
 interface FeedContext {
-  readonly storefrontBase: string;
   readonly publisherName: string;
+  readonly storefrontBase: string;
+  readonly merchantDomain: string | null;
 }
 
-async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
+export async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   const prof = await activeProfileRevision(db, tenantId);
+  const host = prof?.profile.host;
   const storefrontBase =
-    trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
-    (prof?.profile.host.shopDomain
-      ? `https://${prof.profile.host.shopDomain}`
-      : "https://store.example.com");
-  const publisherName =
-    prof?.profile.requestPolicy.senderName ?? prof?.profile.host.shopDomain ?? "Merchant";
-  return { storefrontBase, publisherName };
+    trimTrailingSlashes(host?.storefrontBaseUrl) ||
+    (host?.shopDomain ? `https://${host.shopDomain}` : "https://store.example.com");
+  const merchantDomain =
+    host?.shopDomain ??
+    (host?.storefrontBaseUrl ? (URL.parse(host.storefrontBaseUrl)?.hostname ?? null) : null);
+  const publisherName = prof?.profile.requestPolicy.senderName ?? host?.shopDomain ?? "Merchant";
+  return { publisherName, storefrontBase, merchantDomain };
 }
 
 export type DeliveryRead =
@@ -223,6 +225,24 @@ export async function readFeedSnapshot(
   channel: SyndicationChannel,
   request: FeedRequest,
 ) {
+  const read = await prepareFeedSnapshot(deps, tenantId, channel, request);
+  if (!read) return null;
+  const loaded = await withTenantTransaction(deps.pool, tenantId, read);
+  if (!loaded) return null;
+  return {
+    generation: loaded.generation,
+    publisherName: loaded.ctx.publisherName,
+    reviews: loaded.reviews(),
+  };
+}
+
+/** Resolve the catalog before borrowing the connection for the last eligibility and content read. */
+export async function prepareFeedSnapshot(
+  deps: FeedSnapshotDeps,
+  tenantId: string,
+  channel: SyndicationChannel,
+  request: FeedRequest,
+) {
   const { pool, clock } = deps;
   const selection = eligibleReviews(tenantId, channel, request);
   const removal = request.kind === "removal";
@@ -278,7 +298,7 @@ export async function readFeedSnapshot(
 
   // New products discovered here use the existing product-ID fallback. Do not wait
   // for a second lookup after reading the approved text, replies and withdrawals.
-  const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
+  return async (db: Db) => {
     if (!(await authorized(db))) return null;
     const ctx = await feedContext(db, tenantId);
     const withReplies = request.kind !== "pull" || request.recordExport;
@@ -294,12 +314,11 @@ export async function readFeedSnapshot(
         );
       }
     }
-    return { ctx, rows };
-  });
-  if (!loaded) return null;
-  return {
-    generation,
-    publisherName: loaded.ctx.publisherName,
-    reviews: loaded.rows.map((r) => toRecord(r, loaded.ctx, catalog.get(r.productId))),
+    return {
+      generation,
+      ctx,
+      // Build the export after commit, outside the pool and the tenant locks.
+      reviews: () => rows.map((r) => toRecord(r, ctx, catalog.get(r.productId))),
+    };
   };
 }

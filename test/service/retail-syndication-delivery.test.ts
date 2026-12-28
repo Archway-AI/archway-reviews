@@ -71,7 +71,7 @@ function deliveryService(
     readonly ips?: Readonly<Record<string, readonly string[]>>;
     readonly onRender?: () => Promise<void>;
     readonly onResolve?: () => Promise<void>;
-    readonly onRendered?: () => void;
+    readonly onPrepared?: () => void;
     readonly onSend?: () => void | Promise<void>;
     readonly maxTickMs?: number;
     readonly removalPageSize?: number;
@@ -84,11 +84,11 @@ function deliveryService(
     keyring: options.keyring ?? keyringK1,
     clock: w.clock,
     syndicationFeed: {
-      async readDeliverySnapshot(tenantId, channel, request) {
+      async prepareDeliverySnapshot(tenantId, channel, request) {
         await options.onRender?.();
-        const rows = await feed.readDeliverySnapshot(tenantId, channel, request);
-        options.onRendered?.();
-        return rows;
+        const read = await feed.prepareDeliverySnapshot(tenantId, channel, request);
+        options.onPrepared?.();
+        return read;
       },
     },
     resolveHostIps: async (host) => {
@@ -2087,8 +2087,8 @@ describe("retail syndication erasure propagation", () => {
     const { deliveryId } = await setup.enqueueDelivery(tenantId, target.id, { batchKey: "sr" });
     let renewing = false;
     const dispatcher = deliveryService(rec, {
-      // Delay acquisition for the final lease renewal, after the snapshot read.
-      onRendered: () => {
+      // Delay acquisition for the final lease renewal, before reading approved text.
+      onPrepared: () => {
         renewing = true;
       },
       pool: hookedPool(async () => {

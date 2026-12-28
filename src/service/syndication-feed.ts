@@ -12,6 +12,7 @@ import { withTenantTransaction } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import {
   PRODUCT_REVIEW_SOURCE,
+  prepareFeedSnapshot,
   readFeedSnapshot,
   type DeliveryRead,
   type FeedSnapshotDeps,
@@ -43,11 +44,11 @@ export interface SyndicationFeedService {
     tenantId: string,
   ): Promise<Record<SyndicationChannel, SyndicationChannelStatus>>;
   /** Internal dispatcher only. A refused snapshot must never look like an empty replacement. */
-  readDeliverySnapshot(
+  prepareDeliverySnapshot(
     tenantId: string,
     channel: SyndicationChannel,
     request: DeliveryRead,
-  ): Promise<readonly SyndicationReviewRecord[] | null>;
+  ): ReturnType<typeof prepareFeedSnapshot>;
   /** Keyset-paged cursor over the channel's reviews, catalog lookups run outside the page transaction. */
   streamPublishedReviews(
     tenantId: string,
@@ -179,10 +180,9 @@ export function createSyndicationFeedService(
       });
     },
 
-    async readDeliverySnapshot(tenantId, channel, request) {
+    async prepareDeliverySnapshot(tenantId, channel, request) {
       requireChannel(channel);
-      const snapshot = await readFeedSnapshot(deps, tenantId, channel, request);
-      return snapshot?.reviews ?? null;
+      return prepareFeedSnapshot(deps, tenantId, channel, request);
     },
 
     async *streamPublishedReviews(tenantId, channel, pageSize = DEFAULT_PAGE_SIZE) {
