@@ -9,3 +9,5 @@ Studio ignores duplicate or invalid targets. If the linked review is unavailable
 ## Local checks
 
 Run `pnpm test:admin --maxWorkers=1 test/review-case-links.test.tsx test/follow-up.test.tsx test/w2c-integrations-panel.test.tsx` with frozen dependencies. The tests use synthetic reviews and store bindings. Provider delivery and installed-host acceptance remain open.
+
+After building Studio, run `node scripts/check-review-case-link.mjs` with Playwright Core and Chromium available. Supply a new directory as the first argument to retain screenshots. The verifier uses synthetic GET responses to check a ticket link, explicit follow-up, return to the list and invalid links. The reported times include browser automation on the test machine.

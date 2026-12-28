@@ -75,7 +75,15 @@ try {
       await verify(studioUrl, width, colorScheme, "valid");
     }
   }
-  for (const scenario of ["malformed", "duplicate", "mismatch", "missing", "forbidden"]) {
+  for (const scenario of [
+    "malformed",
+    "duplicate",
+    "bad-store",
+    "duplicate-store",
+    "mismatch",
+    "missing",
+    "forbidden",
+  ]) {
     await verify(studioUrl, 320, "light", scenario);
   }
 } finally {
@@ -147,6 +155,11 @@ async function verify(link, width, colorScheme, scenario) {
   const url = new URL(link);
   if (scenario === "malformed") url.searchParams.set("review", "bad-key");
   if (scenario === "duplicate") url.searchParams.append("review", other);
+  if (scenario === "bad-store") url.searchParams.set("store_id", "bad");
+  if (scenario === "duplicate-store") {
+    url.searchParams.append("store_id", other);
+    url.searchParams.append("store_id", id);
+  }
   const started = performance.now();
   let lookupMs;
   await page.goto(url.href);
@@ -154,7 +167,7 @@ async function verify(link, width, colorScheme, scenario) {
   const open = region.getByRole("button", { name: "Open team follow-up" });
   const back = region.getByRole("button", { name: "Back to all reviews" });
   const list = page.getByText("No reviews match", { exact: true });
-  if (scenario === "malformed" || scenario === "duplicate") {
+  if (["malformed", "duplicate", "bad-store", "duplicate-store"].includes(scenario)) {
     await list.waitFor();
     await page.getByRole("button", { name: "Unassigned escalations" }).waitFor();
     assert.equal(await region.count(), 0);

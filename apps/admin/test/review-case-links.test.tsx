@@ -221,18 +221,21 @@ async function fixture() {
   return { client, runtime, review };
 }
 
-function screen(runtime: StudioRuntime) {
-  const render = (next: StudioRuntime) => (
-    <StudioProvider runtime={next}>
+function reviewScreen(runtime: StudioRuntime) {
+  return (
+    <StudioProvider runtime={runtime}>
       <ReviewsView />
     </StudioProvider>
   );
-  const view = mount(render(runtime));
+}
+
+function screen(runtime: StudioRuntime) {
+  const view = mount(reviewScreen(runtime));
   mounted.push(view);
   return {
     root: view.container,
     change: (next: StudioRuntime) => {
-      view.rerender(render(next));
+      view.rerender(reviewScreen(next));
     },
   };
 }
