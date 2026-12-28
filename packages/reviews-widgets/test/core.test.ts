@@ -793,6 +793,40 @@ describe("<archway-media-lightbox>", () => {
     expect(document.activeElement).toBe(opener);
   });
 
+  it.each([
+    [false, false, []],
+    [false, true, ["video/mp4"]],
+    [true, false, ["application/vnd.apple.mpegurl"]],
+    [true, true, ["application/vnd.apple.mpegurl", "video/mp4"]],
+  ] as const)(
+    "uses only offered video sources (native HLS %s, distinct MP4 %s)",
+    async (native, fallback, expected) => {
+      const playbackUrl = "https://cdn.example/stream.m3u8";
+      const url = fallback ? "https://cdn.example/movie.mp4" : playbackUrl;
+      const review = await parsedReview({
+        media: [{ id: "v1", kind: "video", url, playbackUrl, width: 640, height: 360 }],
+      });
+      const support = vi
+        .spyOn(HTMLMediaElement.prototype, "canPlayType")
+        .mockReturnValue(native ? "maybe" : "");
+      try {
+        const box = openLightbox(mediaItems([review]), 0, { selection: "Store picks" });
+        const root = box.shadowRoot!;
+        const sources = Array.from(root.querySelectorAll("source"));
+        expect(sources.map((source) => source.type)).toEqual(expected);
+        expect(sources.map((source) => source.src)).toEqual(
+          expected.map((type) => (type === "video/mp4" ? url : playbackUrl)),
+        );
+        expect(root.querySelector("[part=selection]")?.textContent).toBe("Store picks");
+        expect(!!root.querySelector("video")).toBe(expected.length > 0);
+        expect(!!root.querySelector("[part=media-unavailable]")).toBe(!expected.length);
+        box.close();
+      } finally {
+        support.mockRestore();
+      }
+    },
+  );
+
   it("leaves the arrow keys to a focused video so keyboard users can seek", async () => {
     const review = await parsedReview({
       media: [
