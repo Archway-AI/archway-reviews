@@ -50,20 +50,23 @@ it("includes refused connector requests in the tail and deadline denominator", (
 });
 
 // One independent observation per batch. A sample can miss short waits and reads.
-async function activity(world: World) {
+async function activity(world: World, appPids: number[]) {
   const { rows } = await world.pool.query<{
     transactions: number;
     readers: number;
     writers: number;
     locks: number;
     lwlocks: number;
-  }>(`select count(*) filter (where xact_start is not null)::int as transactions,
+  }>(
+    `select count(*) filter (where xact_start is not null)::int as transactions,
       count(*) filter (where state='active' and query like '%from integration_delivery%')::int as readers,
       count(*) filter (where state='active' and query like 'insert into integration_delivery%')::int as writers,
       count(*) filter (where wait_event_type='Lock')::int as locks,
       count(*) filter (where wait_event_type='LWLock')::int as lwlocks
     from pg_stat_activity
-    where datname=current_database() and pid <> pg_backend_pid() and backend_type='client backend'`);
+    where datname=current_database() and pid = any($1::int[])`,
+    [appPids],
+  );
   return rows[0]!;
 }
 
@@ -100,12 +103,26 @@ async function concurrentProfile(
     [large, expected(429)],
     [small, expected(503)],
   ]);
+  // Capture only the application pool. A concurrent observer's own SQL
+  // mentions the delivery table, so a query-text match alone is ambiguous.
+  const appPids: number[] = [];
+  const clients = [];
+  try {
+    for (let i = 0; i < 3; i++) {
+      const client = await counter.pool.connect();
+      clients.push(client);
+      const result = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
+      appPids.push(result.rows[0]!.pid);
+    }
+  } finally {
+    for (const client of clients) client.release();
+  }
+  expect(new Set(appPids).size).toBe(3);
   const rounds = intervalMs ? 300 : 101;
   const warmups = 4;
   const maxBursts = intervalMs ? 3 : 1;
   const bursts: {
     round: number;
-    lag: number;
     write: number;
     reads: number[];
     probe: Awaited<ReturnType<typeof activity>>;
@@ -119,8 +136,7 @@ async function concurrentProfile(
     let inserting!: () => void;
     const observation = new Promise<void>((resolve) => {
       inserting = resolve;
-    }).then(() => activity(world));
-    const lag = performance.now() - due;
+    }).then(() => activity(world, appPids));
     const write = withTenantTransaction(counter.pool, large, (db) => {
       const pending = db.query(appendBatch, [large, now, 100002 + round * 100]);
       inserting();
@@ -134,7 +150,7 @@ async function concurrentProfile(
     expect(batch.rowCount).toBe(100);
     for (const [i, result] of results.entries()) expect(result.body).toBe(bodies.get(tenants[i]!));
     if (round >= warmups)
-      bursts.push({ round, lag, write: batch.ms, reads: results.map((r) => r.ms), probe });
+      bursts.push({ round, write: batch.ms, reads: results.map((r) => r.ms), probe });
   }
 
   for (let i = 0; i < warmups; i++) await burst(i, performance.now());
@@ -144,6 +160,7 @@ async function concurrentProfile(
   const started = performance.now();
   const pending = new Set<Promise<void>>();
   const errors: unknown[] = [];
+  const lagMs: number[] = [];
   for (let i = 0; i < rounds; i++) {
     if (errors.length) break;
     const round = i + warmups;
@@ -153,6 +170,8 @@ async function concurrentProfile(
     }
     const due = started + intervalMs * i;
     while (performance.now() < due) await delay(Math.max(1, due - performance.now()));
+    if (errors.length) break;
+    lagMs.push(performance.now() - due);
     if (pending.size >= maxBursts) {
       refused.push(round);
       continue;
@@ -173,6 +192,8 @@ async function concurrentProfile(
   expect(bursts.length + refused.length).toBe(rounds);
   expect(statements).toBe(bursts.length * 16);
   expect(checkoutMs).toHaveLength(bursts.length * 4);
+  // The final tenant checks also check out connections. Freeze the measured sample first.
+  const poolCheckoutMs = percentiles([...checkoutMs]);
   expect(
     counter.statements.filter((sql) => sql.includes("from integration_delivery")),
   ).toHaveLength(bursts.length * 3);
@@ -226,8 +247,8 @@ async function concurrentProfile(
       largeSparse: offeredLatency(largeReads, rounds * 2),
       insert100: offeredLatency(inserts, rounds),
     },
-    lagMs: percentiles(bursts.map((b) => b.lag)),
-    poolCheckoutMs: percentiles([...checkoutMs]),
+    lagMs: intervalMs ? percentiles(lagMs) : null,
+    poolCheckoutMs,
     finalLargeRows: 100001 + appended,
     statements,
     elapsedMs,
