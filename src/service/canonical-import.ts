@@ -423,8 +423,9 @@ export function createCanonicalImportService(
         !dryRun,
       );
 
-      // Erasures take precedence over conflicts. Check identity before using any
-      // names, purchase evidence or moderation marks from a disputed record.
+      // Erasures take precedence over conflicts. Exclude disputed records before
+      // collecting product names or checking purchases.
+      const heldBackOnly = new Map<string, HeldBackAs>();
       let skippedStale = 0;
       const eligible = validated.filter((item) => {
         const keyed = byImportKey.get(item.importKey);
@@ -441,12 +442,28 @@ export function createCanonicalImportService(
         const existing = keyed ?? linked;
         const split = keyed && linked && keyed.id !== linked.id;
         if (!existing || (!split && !shared.has(existing.id))) return true;
+        const restriction = item.isDeleted ? "hidden" : item.heldBackAs;
         if (
+          restriction === null &&
           !split &&
           !shouldApplyCanonicalUpdate(existing, item.sourceUpdatedAt?.epochMicros ?? null)
         ) {
           skippedStale++;
           return false;
+        }
+        // A historical or undated withdrawal still needs review. Pause automatic
+        // publication on every offline candidate without assigning the edit to one.
+        if (!dryRun && restriction !== null) {
+          for (const candidate of [keyed, linked]) {
+            if (
+              candidate &&
+              candidate.state !== "published" &&
+              candidate.heldBackAs === null &&
+              !heldBackOnly.has(candidate.id)
+            ) {
+              heldBackOnly.set(candidate.id, restriction);
+            }
+          }
         }
         pushError({
           index: item.index,
@@ -585,7 +602,6 @@ export function createCanonicalImportService(
 
       const createdReviews = new Map<string, CreatedReviewRow>();
       const updatedReviews = new Map<string, UpdatedReviewRow>();
-      const heldBackOnly = new Map<string, HeldBackAs>();
       const revisions: RevisionInsertRow[] = [];
       const externalRefs: ExternalRefInsertRow[] = [];
       const externalRefSeen = new Set<string>();
