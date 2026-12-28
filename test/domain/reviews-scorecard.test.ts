@@ -398,6 +398,10 @@ it("keeps current fixture pointers separate from build results and host verifica
     );
     expect(files("Change templates")).toEqual(["test/service/request-sequence.test.ts"]);
     expect(files("Change a reminder")).toContain("test/service/request-sequence.test.ts");
+    expect(files("Preserve headline ratings")).toEqual([
+      "test/api/review-feature.test.ts",
+      "test/api/featured-reviews.test.ts",
+    ]);
     expect(files("Stop on completion")).toContain("test/service/request-early-receipt.test.ts");
     expect(files("Pin and reorder")).toContain("scripts/check-studio-inbox.mjs");
     expect(files("Set a default")).toContain("apps/admin/test/review-migration.test.tsx");

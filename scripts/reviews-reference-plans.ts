@@ -918,6 +918,13 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "S02",
+    tasks: ["Preserve headline ratings"],
+    scope:
+      "Local API checks keep one- and five-star reviews in the public list and headline rating when a lead changes the store selection. No installed storefront or search engine verification.",
+    files: ["test/api/review-feature.test.ts", "test/api/featured-reviews.test.ts"],
+  },
+  {
+    id: "S02",
     tasks: ["Explain trust indicators"],
     scope:
       "Synthetic theme and headless reviews explain linked purchases, brand relationships and incentives. These checks do not establish certification or test curation.",
