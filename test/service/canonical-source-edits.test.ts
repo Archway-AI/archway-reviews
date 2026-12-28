@@ -10,7 +10,7 @@ import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld, DAY } from "../support/world.ts";
+import { createWorld, DAY, type World } from "../support/world.ts";
 
 const csv = [
   "reviewId,productId,rating,body,status,dateCreated,name",
@@ -52,45 +52,100 @@ const ambiguous = {
   body: "Private correction.",
 };
 
-it.each(["shopify", "commerce"] as const)(
+const softDelete = {
+  ...ambiguous,
+  is_deleted: true,
+  status: "deleted",
+  body: null,
+  title: null,
+  rating: null,
+};
+
+const hosts = ["shopify", "commerce"] as const;
+
+async function fixture(w: World, pool: World["pool"], host: (typeof hosts)[number]) {
+  const deps = {
+    pool,
+    clock: w.clock,
+    keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+  };
+  const core = createReviewCore(deps);
+  const { id } = await core.createTenant({ host, shopKey: "edits.example.org" });
+  const importer = createImportService({
+    ...deps,
+    core,
+    resolveProductId: ({ productId }) => productId,
+  });
+  const canonical = createCanonicalImportService(deps);
+  const page = () => createPublicReads(pool).productPage(id, "17", {});
+  const snapshot = () =>
+    withTenantTransaction(pool, id, async (db) => {
+      const { rows } = await db.query<{
+        id: string;
+        source_id: string | null;
+        n: number | null;
+      }>(
+        `select r.id, f.source, f.source_id, r.import_key, r.product_id, r.author_display_name,
+                r.author_email_hmac, r.held_back_as, r.source_deleted_at::text,
+                r.state, r.current_revision, r.published_revision, r.published_rating,
+                r.updated_at::text, r.source_updated_at::text, v.n, v.title, v.body, v.rating,
+                d.id as decision_id, d.action, d.actor_kind
+         from review r
+         left join review_external_ref f on f.tenant_id=r.tenant_id and f.review_id=r.id
+         left join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id
+         left join decision d
+           on d.tenant_id=r.tenant_id and d.review_id=r.id and d.revision_n=v.n
+         where r.tenant_id=$1 order by f.source_id, v.n, d.seq`,
+        [id],
+      );
+      const names = await db.query("select name from product_name where tenant_id=$1", [id]);
+      return { rows, names: names.rows };
+    });
+  const state = async () => ({
+    history: await snapshot(),
+    visible: await page(),
+    jobs: await core.outbox(id),
+  });
+  async function expectNoChange(value: CanonicalReviewRecord, outcome: "conflict" | "stale") {
+    const before = await state();
+    const conflict = outcome === "conflict";
+    for (const dryRun of [true, false]) {
+      const result = await canonical.importCanonicalItems(id, {
+        items: [{ index: 3, line: 6, ok: true, value }],
+        dryRun,
+      });
+      expect(result).toEqual({
+        accepted: conflict ? 0 : 1,
+        created: 0,
+        updated: 0,
+        skippedStale: conflict ? 0 : 1,
+        skippedDecided: 0,
+        rejected: conflict ? 1 : 0,
+        errors: conflict
+          ? [
+              {
+                index: 3,
+                line: 6,
+                code: "shared_source_review",
+                field: "external_id",
+                message: "Reconcile conflicting source identities before applying this record.",
+              },
+            ]
+          : [],
+      });
+      expect(await state()).toEqual(before);
+    }
+  }
+  return { id, core, importer, canonical, page, snapshot, expectNoChange };
+}
+
+it.each(hosts)(
   "applies an Okendo correction once and rejects an edit to a shared source review on %s",
   async (host) => {
     const w = await createWorld();
     const pool = await reviewsAppPool(w.pool);
     try {
-      const deps = {
-        pool,
-        clock: w.clock,
-        keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
-      };
-      const core = createReviewCore(deps);
-      const { id } = await core.createTenant({ host, shopKey: "edits.example.org" });
-      const importer = createImportService({
-        ...deps,
-        core,
-        resolveProductId: ({ productId }) => productId,
-      });
-      const canonical = createCanonicalImportService(deps);
-      const page = () => createPublicReads(pool).productPage(id, "17", {});
-      const snapshot = () =>
-        withTenantTransaction(pool, id, async (db) => {
-          const { rows } = await db.query<{ id: string; source_id: string; n: number }>(
-            `select r.id, f.source_id, r.product_id, r.author_display_name, r.author_email_hmac,
-                    r.state, r.current_revision, r.published_revision, r.published_rating,
-                    r.updated_at::text, r.source_updated_at::text, v.n, v.title, v.body, v.rating,
-                    d.id as decision_id, d.action, d.actor_kind
-             from review r
-             left join review_external_ref f on f.tenant_id=r.tenant_id and f.review_id=r.id
-             left join review_revision v on v.tenant_id=r.tenant_id and v.review_id=r.id
-             left join decision d
-               on d.tenant_id=r.tenant_id and d.review_id=r.id and d.revision_n=v.n
-             where r.tenant_id=$1 order by f.source_id, v.n`,
-            [id],
-          );
-          const names = await db.query("select name from product_name where tenant_id=$1", [id]);
-          return { rows, names: names.rows };
-        });
-
+      const { id, core, importer, canonical, page, snapshot } = await fixture(w, pool, host);
       const first = await importer.importCsvStream(id, {
         source: "okendo_csv",
         ...csvImportHashes("okendo_csv", csv),
@@ -206,9 +261,137 @@ it.each(["shopify", "commerce"] as const)(
           },
         ],
       });
+      // A single batch naming both aliases cannot choose a winner by input order.
+      const both = await canonical.importCanonicalItems(id, {
+        items: [
+          { index: 0, ok: true, value: ambiguous },
+          { index: 1, ok: true, value: { ...softDelete, external_id: "alias-a" } },
+        ],
+      });
+      expect(both).toEqual({
+        ...preview,
+        accepted: 0,
+        updated: 0,
+        rejected: 2,
+        errors: [0, 1].map((index) => ({ ...replay.errors[0], index })),
+      });
       expect(await snapshot()).toEqual(after);
       expect(await page()).toEqual(visible);
       expect(await core.outbox(id)).toEqual(jobs);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+const links = hosts.flatMap((host) => [
+  { host, first: "yotpo_csv", second: "okendo_csv" } as const,
+  { host, first: "okendo_csv", second: "judgeme_csv" } as const,
+]);
+
+it.each(links)(
+  "protects a review linked from $first and $second against Okendo edits and deletes on $host",
+  async ({ host, first, second }) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { id, importer, snapshot, expectNoChange } = await fixture(w, pool, host);
+      const headers = {
+        yotpo_csv:
+          "Review ID,Product ID,Review Score,Review Content,Review Status,Review Creation Date,Reviewer Display Name",
+        okendo_csv: "reviewId,productId,rating,body,status,dateCreated,name",
+        judgeme_csv: "id,product_id,rating,body,curated,review_date,reviewer_name",
+      };
+      for (const source of [first, second]) {
+        const ref = source === "okendo_csv" ? ambiguous.external_id : "other-ref";
+        const row = `${ref},17,1,Thin handle.,published,2026-01-01T12:00:00Z,Anonymous`;
+        const body = `${headers[source]}\n${row}`;
+        const result = await importer.importCsvStream(id, {
+          source,
+          ...csvImportHashes(source, body),
+          chunks: [body],
+        });
+        expect(result.counts).toMatchObject(
+          source === first ? { created: 1, merged: 0 } : { created: 0, merged: 1 },
+        );
+      }
+      const { rows } = await snapshot();
+      expect(rows.map((r) => r.source_id)).toEqual(["alias-b", "other-ref"]);
+      expect(rows[0]!.id).toBe(rows[1]!.id);
+      const equal = { ...ambiguous, source_updated_at: w.clock.now().toISOString() };
+      w.clock.advance(2 * DAY);
+      await expectNoChange(equal, "stale");
+      await expectNoChange(ambiguous, "conflict");
+      await expectNoChange(softDelete, "conflict");
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
+it.each(hosts)(
+  "refuses split Okendo identities and honors erasure before and after the scrub on %s",
+  async (host) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { id, core, importer, canonical, snapshot, expectNoChange } = await fixture(
+        w,
+        pool,
+        host,
+      );
+      const original = {
+        ...correction,
+        external_id: ambiguous.external_id,
+        source_updated_at: "2026-11-01T00:00:00Z",
+      };
+      const first = await canonical.importCanonicalItems(id, {
+        items: [{ index: 0, ok: true, value: original }],
+      });
+      expect(first).toMatchObject({ created: 1, rejected: 0 });
+      const second = await importer.importOkendoCsv(
+        id,
+        "productId,rating,body,status,dateCreated,name\n17,1,Thin handle.,published,2026-01-01,Anonymous",
+      );
+      expect(second.counts).toMatchObject({ created: 1, merged: 0 });
+      const { rows } = await snapshot();
+      expect(rows.map((r) => r.source_id)).toEqual(["alias-b", null]);
+      const keyed = rows[0]!.id;
+      const linked = rows[1]!.id;
+      expect(keyed).not.toBe(linked);
+      // Model a historical split. Each review alone looks unambiguous. The canonical
+      // import key still names the first review but the only reference names the second.
+      const moved = await w.pool.query(
+        `update review_external_ref set review_id=$3
+         where tenant_id=$1 and review_id=$2 and source='import_okendo' and source_id=$4`,
+        [id, keyed, linked, ambiguous.external_id],
+      );
+      expect(moved.rowCount).toBe(1);
+      expect((await snapshot()).rows).toMatchObject([
+        { id: linked, source_id: "alias-b" },
+        { id: keyed, source_id: null, import_key: "okendo:alias-b" },
+      ]);
+      w.clock.advance(2 * DAY);
+      await expectNoChange(ambiguous, "conflict");
+      await expectNoChange(softDelete, "conflict");
+
+      const refs = [{ source: "import_okendo", sourceId: ambiguous.external_id }];
+      await core.eraseReview(id, linked);
+      expect((await core.tombstoneHits(id, { refs })).refs).toEqual([]);
+      const later = { ...ambiguous, source_updated_at: "2026-12-04T00:00:00Z" };
+      w.clock.advance(DAY);
+      await expectNoChange(later, "stale");
+      const jobs = await core.outbox(id);
+      await core.markOutboxDone(
+        id,
+        jobs.map((job) => job.id),
+      );
+      await core.finalizeErasure(id, linked);
+      expect((await core.tombstoneHits(id, { refs })).refs).toEqual(refs);
+      expect((await snapshot()).rows.every((r) => r.source_id === null)).toBe(true);
+      await expectNoChange(later, "stale");
     } finally {
       await pool.end();
       await w.close();
