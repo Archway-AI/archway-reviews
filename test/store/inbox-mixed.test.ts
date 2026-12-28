@@ -50,8 +50,32 @@ if (process.env.REVIEWS_INBOX_RATING_SCALE === "1") {
 function distribution(values: number[]) {
   const sorted = values.toSorted((a, b) => a - b);
   const at = (p: number) => Math.round(sorted[Math.ceil(sorted.length * p) - 1]! * 100) / 100;
-  return { min: sorted[0], p50: at(0.5), p95: at(0.95), p99: at(0.99), max: at(1) };
+  return {
+    min: sorted[0],
+    p50: at(0.5),
+    p95: sorted.length >= 20 ? at(0.95) : null,
+    p99: sorted.length >= 100 ? at(0.99) : null,
+    max: at(1),
+  };
 }
+
+it.each([
+  [5, null, null],
+  [19, null, null],
+  [20, 19, null],
+  [99, 95, null],
+  [100, 95, 99],
+  [125, 119, 124],
+] as const)("reports mixed inbox tails supported by %i samples", (size, p95, p99) => {
+  const measurements = Array.from({ length: size }, (_, i) => size - i);
+  expect(distribution(measurements)).toEqual({
+    min: 1,
+    p50: Math.ceil(size / 2),
+    p95,
+    p99,
+    max: size,
+  });
+});
 
 it.runIf(!!checkout)(
   "compares two stores sharing two readers during a concurrent team edit",
@@ -112,7 +136,8 @@ it.runIf(!!checkout)(
       let lockWaits = 0;
       let polls = 0;
       let writes = 0;
-      const rounds = process.env.REVIEWS_INBOX_MIXED_QUICK === "1" ? 5 : 125;
+      const quick = process.env.REVIEWS_INBOX_MIXED_QUICK === "1";
+      const rounds = quick ? 5 : 125;
       const cpu = process.cpuUsage();
       const start = performance.now();
       for (let round = -3; round < rounds; round++) {
@@ -165,6 +190,7 @@ it.runIf(!!checkout)(
       const { user, system } = process.cpuUsage(cpu);
       console.info(
         JSON.stringify({
+          quick,
           rounds,
           writes,
           lockWaits,

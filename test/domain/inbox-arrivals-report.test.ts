@@ -137,6 +137,64 @@ function log({ config, scenarios } = capture()) {
 }
 
 describe("scheduled inbox arrivals", () => {
+  it("pairs deadlines by store and scheduled slot even when completions and refusals differ", () => {
+    const report = arrivalReport([log(), log(capture(false))]);
+    const busy = report.combined.scenarios[1]!;
+    expect(busy.paired100Ms.small).toEqual({
+      offered: 480,
+      both: 158,
+      baselineOnly: 2,
+      candidateOnly: 314,
+      neither: 6,
+    });
+    // The large store includes reads at exactly 100 ms. They all met the deadline.
+    expect(busy.paired100Ms.large).toEqual({
+      offered: 240,
+      both: 240,
+      baselineOnly: 0,
+      candidateOnly: 0,
+      neither: 0,
+    });
+    const pairs = report.runs[0]!.scenarios[1]!.pairedRounds;
+    expect(pairs).toHaveLength(4);
+    expect(pairs.map((pair) => pair.firstReader)).toEqual([
+      "baseline",
+      "candidate",
+      "baseline",
+      "candidate",
+    ]);
+    // Six slots missed on both sides, including two simultaneous refusals.
+    expect(pairs[0]).toEqual({
+      round: 0,
+      firstReader: "baseline",
+      small: { offered: 60, both: 18, baselineOnly: 2, candidateOnly: 34, neither: 6 },
+      large: { offered: 30, both: 30, baselineOnly: 0, candidateOnly: 0, neither: 0 },
+    });
+    expect(pairs[1]!.small).toEqual({
+      offered: 60,
+      both: 20,
+      baselineOnly: 0,
+      candidateOnly: 40,
+      neither: 0,
+    });
+    expect(report.runs[1]!.scenarios[1]!.pairedRounds[0]!.small).toEqual(pairs[1]!.small);
+    expect(report.runs[0]!.scenarios[0]!.paired100Ms.small.both).toBe(240);
+    expect(busy.candidate.groups.small).toMatchObject({
+      runsBelow99PctCompletion: 1,
+      worstRound100Ms: { met: 52, offered: 60 },
+    });
+    expect(busy.candidate.groups.large).toMatchObject({
+      runsBelow99PctCompletion: 0,
+      worstRound100Ms: { met: 30, offered: 30 },
+    });
+    expect(busy.baseline.groups.small.runsBelow99PctCompletion).toBe(2);
+    // A pooled offered p99 may exist even when a constituent run missed the completion threshold.
+    expect(busy.candidate.groups.all).toMatchObject({
+      offeredP99Ms: 150,
+      runsBelow99PctCompletion: 1,
+    });
+  });
+
   it("keeps a missed run visible and pools individual observations, including refusals", () => {
     const report = arrivalReport([log(), log(capture(false))]);
     expect(report).toMatchObject({
@@ -263,6 +321,18 @@ describe("scheduled inbox arrivals", () => {
       block.rows.find((row) => row.index === 78)!.index = 84;
       block.rows.find((row) => row.index === 3)!.index = 78;
       block.refused.find((row) => row.index === 84)!.index = 3;
+    },
+    "refusal after the previous reads have all finished": ({ blocks }) => {
+      const block = blocks[1]!;
+      // Preserve task totals and ranks, but place a refusal at 225 ms.
+      // The last preceding small-store read finishes at 222.5 ms.
+      block.rows.find((row) => row.index === 78)!.index = 84;
+      block.rows.find((row) => row.index === 18)!.index = 78;
+      block.refused.find((row) => row.index === 84)!.index = 18;
+      const finish = (row: Read) => (1000 * row.index) / block.perSecond + row.total;
+      block.rows.sort((a, b) => finish(a) - finish(b));
+      block.elapsedMs = finish(block.rows.at(-1)!) + 1;
+      block.completedPerSecond = (block.rows.length * 1000) / block.elapsedMs;
     },
     "five simultaneous reads by one tenant": ({ blocks }) => {
       const block = blocks[1]!;

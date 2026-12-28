@@ -34,6 +34,11 @@ const capPerStore = 4;
 function storeFor(task: Task) {
   return task === "large" ? "large" : "small";
 }
+
+function scheduledTask(index: number, round: number) {
+  return tasks[(index + round) % tasks.length]!;
+}
+
 const offers = perTask * tasks.length;
 // One core log plus up to seven repeats. The full suite normally writes under 1 MiB.
 const fileLimit = 8 * 1024 * 1024;
@@ -119,7 +124,7 @@ function readBlock(
   const seen = new Set<number>();
   function identify(row: Record<string, unknown>) {
     const index = count(row.index, offers - 1);
-    const task = tasks[(index + round) % tasks.length]!;
+    const task = scheduledTask(index, round);
     requireEvidence(row.task === task && !seen.has(index));
     seen.add(index);
     return { index, task };
@@ -143,10 +148,15 @@ function readBlock(
   for (const row of refused) {
     requireEvidence(isRecord(row));
     const { index, task } = identify(row);
-    const prior = completed.filter(
-      (read) => read.index < index && storeFor(read.task) === storeFor(task),
+    // No release timestamps are logged. Require measured reads to support a
+    // full store at the earliest possible refusal, allowing for clock precision.
+    const overlapping = completed.filter(
+      (read) =>
+        read.index < index &&
+        storeFor(read.task) === storeFor(task) &&
+        read.total + 0.001 >= (1000 * (index - read.index)) / perSecond,
     );
-    requireEvidence(prior.length >= capPerStore);
+    requireEvidence(overlapping.length >= capPerStore);
   }
   const peak = count(record.peak, capPerStore * 2);
   requireEvidence(peak >= (refused.length ? capPerStore : 1));
@@ -184,6 +194,41 @@ function checkSummary(summary: Record<string, unknown>, blocks: Block[], task: T
       isDeepStrictEqual(summary.lag, latency(rows.map((row) => row.lag))) &&
       isDeepStrictEqual(summary.pool, latency(rows.map((row) => row.pool))),
   );
+}
+
+function emptyPairs() {
+  return { offered: 0, both: 0, baselineOnly: 0, candidateOnly: 0, neither: 0 };
+}
+
+function slotsWithin100Ms(block: Block) {
+  return new Set(block.rows.filter((row) => row.total <= 100).map((row) => row.index));
+}
+
+// Every index is accounted for by readBlock, including slots refused on both sides.
+function pairRound(baselineBlock: Block, candidateBlock: Block, round: number) {
+  const stores = { small: emptyPairs(), large: emptyPairs() };
+  const six = slotsWithin100Ms(baselineBlock);
+  const three = slotsWithin100Ms(candidateBlock);
+  for (let index = 0; index < offers; index++) {
+    const task = scheduledTask(index, round);
+    const store = stores[storeFor(task)];
+    store.offered++;
+    if (six.has(index) && three.has(index)) store.both++;
+    else if (six.has(index)) store.baselineOnly++;
+    else if (three.has(index)) store.candidateOnly++;
+    else store.neither++;
+  }
+  return { round, firstReader: sides[round % 2]!, ...stores };
+}
+
+function pairedTotals(pairs: ReturnType<typeof pairRound>[], store: "small" | "large") {
+  return {
+    offered: sum(pairs.map((pair) => pair[store].offered)),
+    both: sum(pairs.map((pair) => pair[store].both)),
+    baselineOnly: sum(pairs.map((pair) => pair[store].baselineOnly)),
+    candidateOnly: sum(pairs.map((pair) => pair[store].candidateOnly)),
+    neither: sum(pairs.map((pair) => pair[store].neither)),
+  };
 }
 
 function readRun(input: string) {
@@ -231,20 +276,33 @@ function readRun(input: string) {
     for (const side of sides) {
       for (const task of tasks) checkSummary(next("summary", workload, side), blocks[side], task);
     }
-    return blocks;
+    const pairedRounds = blocks.baseline.map((block, round) =>
+      pairRound(block, blocks.candidate[round]!, round),
+    );
+    return { ...blocks, pairedRounds };
   });
   return { candidate: config.candidate, node: config.node, scenarios };
 }
 
-function summarize(blocks: Block[]) {
-  const rows = blocks.flatMap((b) => b.rows);
+function summarize(byRun: Block[][]) {
+  const blocks = byRun.flat();
   function group(...names: Task[]) {
-    const selected = rows.filter((row) => names.includes(row.task));
-    const offered = blocks.length * perTask * names.length;
+    const perRound = perTask * names.length;
+    const offered = blocks.length * perRound;
+    const grouped = byRun.map((run) =>
+      run.map((block) => block.rows.filter((row) => names.includes(row.task))),
+    );
+    const selected = grouped.flat(2);
+    const runsBelow99PctCompletion = grouped.filter(
+      (run) => sum(run.map((rows) => rows.length)) * 100 < rounds * perRound * 99,
+    ).length;
+    const met = grouped.flat().map((rows) => rows.filter((row) => row.total <= 100).length);
     const { p99Ms, ...deadlines } = service(selected, offered);
     return {
       ...deadlines,
       refused: offered - selected.length,
+      runsBelow99PctCompletion,
+      worstRound100Ms: { met: Math.min(...met), offered: perRound },
       offeredP99Ms: p99Ms,
       completedMs: latency(selected.map((row) => row.total)),
       lagMs: latency(selected.map((row) => row.lag)),
@@ -262,7 +320,7 @@ function summarize(blocks: Block[]) {
       deep: group("deep"),
     },
     elapsedMs,
-    completedPerSecond: (rows.length * 1000) / elapsedMs,
+    completedPerSecond: (sum(blocks.map((b) => b.rows.length)) * 1000) / elapsedMs,
     peak: Math.max(...blocks.map((b) => b.peak)),
     peakQueue: Math.max(...blocks.map((b) => b.peakQueue)),
     polls: sum(blocks.map((b) => b.polls)),
@@ -279,11 +337,16 @@ function summarize(blocks: Block[]) {
 
 function aggregate(runs: ReturnType<typeof readRun>[]) {
   return {
-    scenarios: workloads.map((workload, i) => ({
-      ...workload,
-      baseline: summarize(runs.flatMap((run) => run.scenarios[i]!.baseline)),
-      candidate: summarize(runs.flatMap((run) => run.scenarios[i]!.candidate)),
-    })),
+    scenarios: workloads.map((workload, i) => {
+      const scenarios = runs.map((run) => run.scenarios[i]!);
+      const pairs = scenarios.flatMap((scenario) => scenario.pairedRounds);
+      return {
+        ...workload,
+        baseline: summarize(scenarios.map((scenario) => scenario.baseline)),
+        candidate: summarize(scenarios.map((scenario) => scenario.candidate)),
+        paired100Ms: { small: pairedTotals(pairs, "small"), large: pairedTotals(pairs, "large") },
+      };
+    }),
   };
 }
 
@@ -304,7 +367,12 @@ export function arrivalReport(inputs: readonly string[]) {
     baseline,
     candidate,
     node,
-    runs: runs.map((run) => aggregate([run])),
+    runs: runs.map((run) => ({
+      scenarios: aggregate([run]).scenarios.map((scenario, i) => ({
+        ...scenario,
+        pairedRounds: run.scenarios[i]!.pairedRounds,
+      })),
+    })),
     combined: aggregate(runs),
   };
 }
