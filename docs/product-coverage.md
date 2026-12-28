@@ -25,3 +25,30 @@ node scripts/check-product-coverage.mjs
 ```
 
 The local browser check exercises the built Studio against intercepted fixtures for Shopify and Commerce. It tests keyboard input, the strict boundary, a long ID without a name, two empty states and an older API at four widths in two themes. It cannot verify an installed store.
+
+## Cost on 100,001 known product IDs
+
+Use PostgreSQL 18 and a disposable local database. The short diagnostic records a legacy lookup plan without reporting percentiles. The timed runs use the normal fixture and a variant in which all 20 visible IDs need the historical name lookup.
+
+```sh
+unset TEST_DATABASE_URL
+for workload in aliases-plan 1 aliases
+do
+  REVIEWS_PRODUCT_COVERAGE_PROFILE="$workload" pnpm test --maxWorkers=1 --silent=false test/store/product-coverage.test.ts
+done
+```
+
+The fixture has 90,001 summaries and 90,001 names. Of 100,001 known keys, 20,001 have zero published reviews and 60,001 have fewer than five. Each request through the service uses four database calls with transaction control and tenant binding. The role is `reviews_app`. The benchmark interleaves ten batches of ten reads with the original picker after two warmups each. The picker returns different data and serves as a load reference only. Plans run separately. A five-second statement timeout bounds each query in the current benchmark.
+
+On the shared Mac mini with PostgreSQL 18.7, this report took the following time through JSON serialization. Each line covers 100 measured requests on one connection.
+
+| First page and build                 | p50 / p95 / p99 in ms    | Reads/s | PostgreSQL CPU in ms | Node CPU in ms | Backend RSS in KiB |
+| ------------------------------------ | ------------------------ | ------- | -------------------- | -------------- | ------------------ |
+| Exact keys, initial `947a3e7f`       | 293.20 / 336.76 / 343.87 | 3.37    | 29,280               | 73.50          | 69,872             |
+| Exact keys, revised `c0744472`       | 68.29 / 76.57 / 79.95    | 14.61   | 6,690                | 37.67          | 62,080             |
+| Legacy keys, intermediate `1aaf4dc3` | 158.32 / 174.13 / 183.29 | 6.30    | 15,740               | 65.35          | 64,112             |
+| Legacy keys, revised `c0744472`      | 64.27 / 71.96 / 80.81    | 15.59   | 6,170                | 43.07          | 64,688             |
+
+The initial query scanned all names again for each visible row. Separate equality lookups improved exact keys but the legacy lookup still scanned the table 20 times. Computing the plain ID on the limited page gave 20 primary-key probes on either fixture. Total cached block hits fell from 20,456 to 3,696. The full join still reads the tenant's keys and the plan read and wrote 291 temporary blocks with 4 MB of work memory. A separate attempt to retain only unmatched names exceeded five seconds on the legacy workload. We kept the full join.
+
+The PostgreSQL CPU samples cover the single backend in 10 ms increments. RSS is its last observation. Node peak RSS covers the entire test process including both workloads and diagnostics. Runs occurred at different times with other tests on the machine. These figures do not establish production capacity, remote latency or concurrency limits. The query keeps tenant data in PostgreSQL and returns only totals and the page. The separate offline Rust tool operates on reconciled files.
