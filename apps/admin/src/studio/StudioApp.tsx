@@ -993,6 +993,7 @@ function StudioWorkspace(props: StudioAppProps) {
       if (typeof window === "undefined" || props.initialLocation) return;
       const href = studioHref(next.route, {
         tab: next.tab,
+        reviewId: next.reviewId,
         focus: next.focus,
         embedded,
         basePath,
@@ -1019,7 +1020,7 @@ function StudioWorkspace(props: StudioAppProps) {
           focus: options.focus ?? false,
           embedded: location.embedded,
         }),
-      setTab: (tab) => go({ ...location, tab }, true),
+      setTab: (tab) => go({ ...location, tab, reviewId: undefined }, true),
       setFocus: (focus) => go({ ...location, focus }),
       notify,
       confirmedSteps,

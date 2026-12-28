@@ -27,7 +27,10 @@ import {
   type IntegrationDeliveryStatus,
   type IntegrationKind,
 } from "../../../integrations.ts";
-import { useAction, useResource, useStudio } from "../../runtime.tsx";
+import { storeIdParam } from "../../auth.ts";
+import { studioHref } from "../../routes.ts";
+import { useAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
+import { isShopifyHostParam, isShopifyShopDomain } from "../../session.ts";
 import {
   CopyField,
   Field,
@@ -1136,6 +1139,46 @@ const INTEGRATION_ACTION_LABEL = {
   "loyalty.award": "Loyalty points",
 } as const satisfies Readonly<Record<IntegrationAction, string>>;
 
+function DeliveryReviewLink({ reviewId }: { reviewId: string }) {
+  const { session } = useStudio();
+  const tenant = useTenant();
+  if (session.mode === "live" && tenant.state !== "verified") return null;
+  const search = typeof window === "undefined" ? "" : window.location.search;
+  const params = new URLSearchParams(search);
+  const storeId = storeIdParam(search);
+  if (params.has("store_id") && !storeId) return null;
+  let href = studioHref("reviews", {
+    basePath: session.basePath ?? "",
+    tab: "published",
+    reviewId,
+    embedded: session.embedded,
+    storeId,
+  });
+  // A full navigation needs the original Shopify frame. Never forward sign-in parameters.
+  if (session.shopifyEmbedded) {
+    const shop = params.get("shop");
+    const host = params.get("host");
+    if (
+      params.getAll("shop").length !== 1 ||
+      params.getAll("host").length !== 1 ||
+      !isShopifyShopDomain(shop) ||
+      !isShopifyHostParam(host) ||
+      shop !== session.storeDomain ||
+      shop !== tenant.store.domain
+    )
+      return null;
+    href += "&" + new URLSearchParams({ shop, host });
+  }
+  return (
+    <>
+      {" · "}
+      <a className="underline" href={href}>
+        Open review
+      </a>
+    </>
+  );
+}
+
 export function IntegrationDeliveryLog(props: {
   readonly deliveries: readonly AdminIntegrationDelivery[];
 }) {
@@ -1177,17 +1220,7 @@ export function IntegrationDeliveryLog(props: {
                 {CONNECTOR_NAMES[delivery.connectorKind]}
                 <span className="block text-xs text-ds-muted">
                   {INTEGRATION_ACTION_LABEL[delivery.action]}
-                  {delivery.reviewId ? (
-                    <>
-                      {" · "}
-                      <a
-                        className="underline"
-                        href={`${base}/reviews?tab=published&review=${encodeURIComponent(delivery.reviewId)}`}
-                      >
-                        Open review
-                      </a>
-                    </>
-                  ) : null}
+                  {delivery.reviewId ? <DeliveryReviewLink reviewId={delivery.reviewId} /> : null}
                   {delivery.questionId ? (
                     <>
                       {" · "}

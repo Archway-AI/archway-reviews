@@ -1,3 +1,6 @@
+import { canonicalUuid, isUuid } from "../../../../src/domain/uuid.ts";
+import { storeIdParam } from "./auth.ts";
+
 export interface StudioTab {
   readonly id: string;
   readonly label: string;
@@ -144,6 +147,8 @@ export interface StudioLocation {
   readonly route: StudioRouteId;
   /** A tab id valid for `route`, or null for the route's first tab. */
   readonly tab: string | null;
+  /** A support link targets a decided review only on the All reviews tab. */
+  readonly reviewId?: string | undefined;
   readonly focus: boolean;
   readonly embedded: boolean;
 }
@@ -196,6 +201,24 @@ export function resolveStudioLocation(
         : undefined;
     if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
     const requested = params.get("tab");
+    const reviews = params.getAll("review");
+    if (
+      canonical === "reviews" &&
+      requested === "published" &&
+      params.getAll("tab").length === 1 &&
+      (!params.has("store_id") || storeIdParam(search) !== null) &&
+      !params.has("question") &&
+      reviews.length === 1 &&
+      isUuid(reviews[0]!)
+    ) {
+      return {
+        route: canonical,
+        tab: requested,
+        reviewId: canonicalUuid(reviews[0]!),
+        focus,
+        embedded,
+      };
+    }
     const moved = MOVED_TABS[canonical];
     const target = requested && moved && Object.hasOwn(moved, requested) ? moved[requested] : null;
     if (target) return { route: target.route, tab: target.tab, focus, embedded };
@@ -220,12 +243,15 @@ export function studioHref(
     readonly embedded?: boolean;
     readonly basePath?: string;
     readonly storeId?: string | null;
+    readonly reviewId?: string | undefined;
   } = {},
 ): string {
   const params = new URLSearchParams();
   if (options.storeId) params.set("store_id", options.storeId);
   const tab = validTab(route, options.tab);
   if (tab) params.set("tab", tab);
+  if (route === "reviews" && tab === "published" && options.reviewId && isUuid(options.reviewId))
+    params.set("review", canonicalUuid(options.reviewId));
   if (options.focus) params.set("focus", "1");
   if (options.embedded) params.set("embedded", "1");
   const query = params.toString();

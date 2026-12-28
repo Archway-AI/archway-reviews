@@ -7,9 +7,10 @@ import {
   type AdminDecidedState,
   ReviewsAdminApiError,
 } from "../../../client.ts";
-import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
+import { canonicalId, isUuid, sameId } from "../../../../../../src/domain/uuid.ts";
 import {
   canMutate,
+  tenantBlock,
   useTenant,
   useMetaWrites,
   useResource,
@@ -38,6 +39,7 @@ import {
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
 import { BulkFollowUp } from "./BulkFollowUp.tsx";
+import { FollowUpPanel } from "./FollowUpPanel.tsx";
 import { RatingsExport } from "./RatingsExport.tsx";
 import { SavedViews } from "./SavedViews.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
@@ -444,8 +446,93 @@ function TagFilter({ tag, onApply }: { tag: string; onApply: (value: string) => 
 
 export function DecidedTab() {
   const tenant = useTenant();
-  return <StoreDecidedTab key={tenant.state === "verified" ? tenant.tenantId : tenant.state} />;
+  const { location, revision } = useStudio();
+  const store = tenant.state === "verified" ? tenant.tenantId : tenant.state;
+  const id = location.reviewId;
+  if (location.route === "reviews" && location.tab === "published" && id && isUuid(id)) {
+    const blocked = tenantBlock(tenant);
+    if (blocked) return <Empty {...blocked} />;
+    return <LinkedReview key={`${store}:${id}:${revision}`} reviewId={id} />;
+  }
+  return <StoreDecidedTab key={store} />;
 }
+
+/** Fetch one decided revision, independent of saved filters, pagination and cached list rows. */
+function LinkedReview({ reviewId }: { reviewId: string }) {
+  const { client, setTab, invalidate } = useStudio();
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{
+    client: typeof client;
+    attempt: number;
+    review: StillDecided | null;
+  }>();
+  useEffect(() => {
+    let live = true;
+    async function load() {
+      // Let a discarded Strict Mode mount clean up before sending a request.
+      await Promise.resolve();
+      if (!live) return;
+      let review: StillDecided | null = null;
+      try {
+        const item = await client.getDecidedReview(reviewId);
+        if (
+          isStillDecided(item) &&
+          sameId(item.id, reviewId) &&
+          sameId(item.decision.reviewId, reviewId)
+        )
+          review = item;
+      } catch {
+        // Keep private response details and the reason a target is unavailable out of the page.
+      }
+      if (live) setResult({ client, attempt, review });
+    }
+    void load();
+    return () => {
+      live = false;
+    };
+  }, [client, reviewId, attempt]);
+  const review =
+    result?.client === client && result.attempt === attempt ? result.review : undefined;
+  return (
+    <section aria-label="Linked review" data-linked-review="" className="min-w-0 space-y-4">
+      <SectionCard
+        title="Linked review"
+        description={review?.productName}
+        actions={
+          <Button size="sm" variant="secondary" onClick={() => setTab("published")}>
+            Back to all reviews
+          </Button>
+        }
+      >
+        {review === undefined ? (
+          <p role="status">Loading review…</p>
+        ) : review === null ? (
+          <div className="space-y-2">
+            <p role="alert">This review is unavailable.</p>
+            <Button size="sm" variant="secondary" onClick={() => setAttempt((n) => n + 1)}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={REVIEW_STATE_TONES[review.state]}>
+                {REVIEW_STATE_LABELS[review.state]}
+              </Badge>
+              <RatingStars rating={review.revision.rating} />
+            </div>
+            {review.revision.title && <h3 className="font-semibold">{review.revision.title}</h3>}
+            <p className="whitespace-pre-wrap">{review.revision.body}</p>
+          </>
+        )}
+      </SectionCard>
+      {review && typeof client.getReviewFollowUp === "function" && (
+        <FollowUpPanel reviewId={reviewId} reloadList={invalidate} />
+      )}
+    </section>
+  );
+}
+
 function StoreDecidedTab() {
   const verified = canMutate(useTenant());
   const { client, notify } = useStudio();
