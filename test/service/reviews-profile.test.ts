@@ -264,13 +264,13 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
       await client.query("begin");
       await client.query("set local role reviews_rls_tester");
 
-      // Without app.tenant_id set, zero rows are visible and inserts fail closed.
+      // Without app.workspace_id set, zero rows are visible and inserts fail closed.
       const noneVisible = await client.query("select tenant_id from tenant_profile_revision");
       expect(noneVisible.rows).toEqual([]);
       expect((await client.query("select tenant_id from request_policy")).rows).toEqual([]);
 
-      // With app.tenant_id = t1.id, only t1 rows are visible.
-      await client.query("select set_config('app.tenant_id', $1, true)", [t1.id]);
+      // With app.workspace_id = t1.id, only t1 rows are visible.
+      await client.query("select set_config('app.workspace_id', $1, true)", [t1.id]);
       const onlyT1 = await client.query<{ tenant_id: string }>(
         "select tenant_id from tenant_profile_revision",
       );

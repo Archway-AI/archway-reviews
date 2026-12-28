@@ -4,10 +4,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
 import { databaseRoleProblems } from "../../src/runtime/server.ts";
-import { withTenantTransaction } from "../../src/store/db.ts";
-import { createTestDb, reviewsAppPool, TestPool, type TestDb } from "../support/db.ts";
-import { createWorld, reviewInput, type World } from "../support/world.ts";
+import { withRepeatableReadTenantTransaction, withTenantTransaction } from "../../src/store/db.ts";
+import {
+  createTestDb,
+  reviewsAppPool,
+  TestPool,
+  withRolledBackTransaction,
+  type TestDb,
+} from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
+import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const COMMITTED_SCHEMA_SQL = readFileSync(
   new URL("../../migrations/schema.sql", import.meta.url),
@@ -141,7 +151,13 @@ async function poolState(db: pg.Pool | pg.PoolClient) {
   return rows[0]!;
 }
 
-describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", () => {
+const CANONICAL_BIND = "select set_config('app.workspace_id', $1, true)";
+
+function tenantBinds(statements: readonly string[]) {
+  return statements.filter((sql) => /set_config\('app\.(?:workspace_id|tenant_id)'/.test(sql));
+}
+
+describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () => {
   let w: World;
   let appPool: pg.Pool;
   let singleAppPool: pg.Pool;
@@ -223,48 +239,113 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     expect(triggerAccess.rows).toEqual([{ app_execute: false }]);
   });
 
-  it("enforces two-tenant isolation under reviews_app via dual-write, canonical-only, and legacy-only scopes", async () => {
-    const roleCheck = await appPool.query<{
-      role: string;
-      rolsuper: boolean;
-      rolbypassrls: boolean;
-    }>(
+  it("binds only transaction-local app.workspace_id in both production wrappers", async () => {
+    const baseline = await withRolledBackTransaction(singleAppPool, poolState);
+    expect(baseline).toMatchObject({
+      role: "reviews_app",
+      workspace: null,
+      tenant: null,
+      resolved: null,
+      products: [],
+    });
+    const counter = createQueryCounter(singleAppPool);
+    for (const [run, tenantId, product, isolation, readOnly] of [
+      [withTenantTransaction, tenantA, "prod-a", "read committed", "off"],
+      [withRepeatableReadTenantTransaction, tenantB, "prod-b", "repeatable read", "on"],
+    ] as const) {
+      counter.reset();
+      await run(counter.pool, tenantId, async (db) => {
+        expect(await poolState(db)).toEqual({
+          ...baseline,
+          workspace: tenantId,
+          resolved: tenantId,
+          products: [product],
+        });
+        const mode = await db.query(
+          `select current_setting('transaction_isolation') as isolation,
+                  current_setting('transaction_read_only') as read_only`,
+        );
+        expect(mode.rows).toEqual([{ isolation, read_only: readOnly }]);
+      });
+      expect(counter.statements[1]).toBe(CANONICAL_BIND);
+      expect(tenantBinds(counter.statements)).toEqual([CANONICAL_BIND]);
+      expect(await withRolledBackTransaction(singleAppPool, poolState)).toEqual(baseline);
+    }
+  });
+
+  it("binds only transaction-local app.workspace_id in all three review-core writers", async () => {
+    const client = await singleAppPool.connect();
+    const baseline = await poolState(client).finally(() => client.release());
+    expect(baseline).toMatchObject({ workspace: null, tenant: null, resolved: null, products: [] });
+    const counter = createQueryCounter(singleAppPool);
+    const beforeCommit = vi.fn(() => poolState(client));
+    const core = createReviewCore({
+      pool: counter.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+      beforeCommit: async () => {
+        await beforeCommit();
+      },
+    });
+    const checkScope = async (tenantId: string, bindCount: number, products: string[]) => {
+      expect(tenantBinds(counter.statements)).toEqual(Array(bindCount).fill(CANONICAL_BIND));
+      expect(beforeCommit).toHaveBeenCalledTimes(1);
+      expect(await beforeCommit.mock.results[0]?.value).toEqual({
+        ...baseline,
+        workspace: tenantId,
+        resolved: tenantId,
+        products,
+      });
+      expect(await withRolledBackTransaction(singleAppPool, poolState)).toEqual(baseline);
+      beforeCommit.mockClear();
+      counter.reset();
+    };
+
+    const tenant = await core.createTenant({ host: "shopify", shopKey: "gate-core.myshopify.com" });
+    await checkScope(tenant.id, 1, []);
+    const policy = { ...DEFAULT_PUBLISH_POLICY, decision_sla_hours: 24 };
+    await expect(core.publishPolicy(tenant.id, policy, lead)).resolves.toEqual({ version: 2 });
+    await checkScope(tenant.id, 2, []);
+
+    const { reviewId } = await w.core.submitReview(tenant.id, reviewInput());
+    await core.decide(
+      tenant.id,
+      reviewId,
+      { action: "publish", revision: 1 },
+      lead,
+      "gate-publish",
+    );
+    await checkScope(tenant.id, 2, ["prod-1"]);
+    const summary = await withTenantTransaction(singleAppPool, tenant.id, (db) =>
+      db.query("select published_count from store_rating_summary"),
+    );
+    expect(summary.rows).toEqual([{ published_count: 1 }]);
+  });
+
+  it("resolves the explicit Step 5 compatibility matrix under reviews_app", async () => {
+    const roleCheck = await appPool.query(
       "select current_user as role, rolsuper, rolbypassrls from pg_roles where rolname = current_user",
     );
     expect(roleCheck.rows).toEqual([{ role: "reviews_app", rolsuper: false, rolbypassrls: false }]);
 
-    // Dual-write runtime scoper sets both GUCs identically.
-    const dualA = await withTenantTransaction(appPool, tenantA, async (db) => {
-      const gucs = await db.query<{ ws: string; tn: string; resolved: string }>(
-        `select current_setting('app.workspace_id', true) as ws,
-                current_setting('app.tenant_id', true) as tn,
-                public.archway_tenant_id()::text as resolved`,
-      );
-      const reviews = await db.query<{ tenant_id: string; product_id: string }>(
-        "select tenant_id::text, product_id from review",
-      );
-      return { gucs: gucs.rows[0], reviews: reviews.rows };
-    });
-    expect(dualA.gucs).toEqual({ ws: tenantA, tn: tenantA, resolved: tenantA });
-    expect(dualA.reviews).toEqual([{ tenant_id: tenantA, product_id: "prod-a" }]);
-
-    // Canonical app.workspace_id alone and legacy app.tenant_id alone both isolate cleanly.
-    for (const [guc, tenantId, productId] of [
-      ["app.workspace_id", tenantA, "prod-a"],
-      ["app.tenant_id", tenantB, "prod-b"],
+    for (const [workspace, legacy, resolved, products] of [
+      [tenantA, "", tenantA, ["prod-a"]],
+      ["", tenantB, tenantB, ["prod-b"]],
+      [tenantA, tenantA.toUpperCase(), tenantA, ["prod-a"]],
+      ["", "", null, []],
     ] as const) {
-      const client = await appPool.connect();
-      try {
-        await client.query("begin");
-        await client.query("select set_config($1, $2, true)", [guc, tenantId]);
-        const { rows } = await client.query<{ tenant_id: string; product_id: string }>(
-          "select tenant_id::text, product_id from review",
+      await withRolledBackTransaction(singleAppPool, async (db) => {
+        await db.query(
+          "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
+          [workspace, legacy],
         );
-        expect(rows, guc).toEqual([{ tenant_id: tenantId, product_id: productId }]);
-      } finally {
-        await client.query("rollback");
-        client.release();
-      }
+        expect(await poolState(db)).toMatchObject({
+          workspace: workspace || null,
+          tenant: legacy || null,
+          resolved,
+          products,
+        });
+      });
     }
   });
 
@@ -316,6 +397,42 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     }
   });
 
+  it("blocks unscoped writes and cross-tenant reads, writes, and tenant moves", async () => {
+    await w.pool.query(
+      "insert into shop_app_sync_lease (tenant_id, product_id) values ($1, 'prod-a'), ($2, 'prod-b')",
+      [tenantA, tenantB],
+    );
+    await withRolledBackTransaction(singleAppPool, async (db) => {
+      expect((await db.query("update shop_app_sync_lease set leased_until = null")).rowCount).toBe(
+        0,
+      );
+      expect((await db.query("delete from shop_app_sync_lease")).rowCount).toBe(0);
+    });
+    await withRolledBackTransaction(singleAppPool, async (db) => {
+      await db.query(CANONICAL_BIND, [tenantA]);
+      expect((await db.query("select product_id from shop_app_sync_lease")).rows).toEqual([
+        { product_id: "prod-a" },
+      ]);
+      expect(
+        (
+          await db.query(
+            "update shop_app_sync_lease set leased_until = null where tenant_id = $1",
+            [tenantB],
+          )
+        ).rowCount,
+      ).toBe(0);
+      expect(
+        (await db.query("delete from shop_app_sync_lease where tenant_id = $1", [tenantB]))
+          .rowCount,
+      ).toBe(0);
+      await expect(
+        db.query("update shop_app_sync_lease set tenant_id = $1 where product_id = 'prod-a'", [
+          tenantB,
+        ]),
+      ).rejects.toMatchObject({ code: "42501" });
+    });
+  });
+
   it("resets the same pooled backend after ordinary errors, timeouts, savepoints, and a committed write", async () => {
     const baseline = await poolState(singleAppPool);
     expect(baseline).toMatchObject({
@@ -328,12 +445,11 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     const scoped = (tenant: string, product: string) => ({
       ...baseline,
       workspace: tenant,
-      tenant,
       resolved: tenant,
       products: [product],
     });
     const checkReuse = async (committedWrite = false) => {
-      expect(await poolState(singleAppPool)).toEqual(baseline);
+      expect(await withRolledBackTransaction(singleAppPool, poolState)).toEqual(baseline);
       await withTenantTransaction(singleAppPool, tenantB, async (db) => {
         expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
         if (committedWrite) {
@@ -365,16 +481,13 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     await withTenantTransaction(singleAppPool, tenantA, async (db) => {
       expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
       await db.query("savepoint conflicting_scope");
-      await db.query("select set_config('app.workspace_id', $1, true)", [tenantB]);
+      await db.query("select set_config('app.tenant_id', $1, true)", [tenantB]);
       await expect(db.query("select 1 from review")).rejects.toMatchObject({ code: "22023" });
       await db.query("rollback to savepoint conflicting_scope");
       expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
 
       await db.query("savepoint inner_scope");
-      await db.query(
-        "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $1, true)",
-        [tenantB],
-      );
+      await db.query(CANONICAL_BIND, [tenantB]);
       expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
       await db.query("release savepoint inner_scope");
       expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
@@ -432,7 +545,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
         pid: replacement.pid,
         role: "reviews_app",
         workspace: tenantB,
-        tenant: tenantB,
+        tenant: null,
         resolved: tenantB,
         products: ["prod-b"],
       });

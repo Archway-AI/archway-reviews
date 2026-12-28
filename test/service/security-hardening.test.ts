@@ -295,7 +295,7 @@ describe("PR #16 security audit hardening suite", () => {
       ];
       for (const tbl of tables) {
         const res = await admin.query(`select count(*)::int as n from public.${tbl}`);
-        expect(res.rows[0]?.n, `table ${tbl} must isolate when app.tenant_id is unset`).toBe(0);
+        expect(res.rows[0]?.n, `table ${tbl} must isolate when app.workspace_id is unset`).toBe(0);
       }
       await admin.query("rollback");
     } finally {

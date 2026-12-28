@@ -288,7 +288,7 @@ describe("custom question service", () => {
       const client = await app.connect();
       try {
         await client.query("begin");
-        await client.query("select set_config('app.tenant_id', $1, true)", [b]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [b]);
         const seen = await client.query(
           "select count(*)::int as n from custom_question_definition where tenant_id = $1",
           [a],

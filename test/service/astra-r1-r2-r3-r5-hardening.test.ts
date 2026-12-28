@@ -47,7 +47,7 @@ import { createSamplingService, type SamplingService } from "../../src/service/s
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
-import { withTenantTransaction } from "../../src/store/db.ts";
+import { withTenantTransaction, withTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { clearExpiredRecipientEmails } from "../../src/store/requests.ts";
 import { lockTenantRedactionGateExclusive, lockTenantState } from "../../src/store/tenants.ts";
@@ -12071,7 +12071,9 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         ];
 
         const seededIds: { label: string; id: string; expected: string | null }[] = [];
-        await withTenantTransaction(tempPool, tenantId, async (db) => {
+        await withTransaction(tempPool, async (db) => {
+          // The pre-0041 policies read the legacy setting.
+          await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
           for (const entry of cases) {
             const { rows } = await db.query<{ id: string }>(
               `insert into review (

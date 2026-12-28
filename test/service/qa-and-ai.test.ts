@@ -928,7 +928,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       await db.query(`grant select,insert on ${tables.join(",")} to ${role}`);
       await db.query(`set local role ${role}`);
       for (const tenantId of [id, "", other.id]) {
-        await db.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
+        await db.query("select set_config('app.workspace_id',$1,true)", [tenantId]);
         for (const table of tables) {
           expect((await db.query(`select tenant_id from ${table}`)).rows).toEqual(
             tenantId === id ? [{ tenant_id: id }] : [],

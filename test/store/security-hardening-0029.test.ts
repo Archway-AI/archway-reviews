@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
@@ -138,12 +139,17 @@ describe("migration 0029 security hardening", () => {
     try {
       await migrate(upgrade, before0029);
       const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
-      const owner = createReviewCore({ pool: upgrade, clock: w.clock, keyring });
-      const { id: tenantId } = await owner.createTenant({
-        host: "shopify",
-        shopKey: "legacy-name.myshopify.com",
-      });
-      // Plain SQL: today's code writes columns that a database before 0029 does not have.
+      const tenant = await upgrade.query<{ id: string }>(
+        `with t as (
+           insert into tenant (host, shop_key, public_key, created_at)
+           values ('shopify', 'legacy-name.myshopify.com', 'pk_legacy_name', $1) returning id
+         )
+         insert into publish_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at)
+         select id, 1, $2, 'system', 'default', $1 from t
+         returning tenant_id as id`,
+        [w.clock.now(), DEFAULT_PUBLISH_POLICY],
+      );
+      const tenantId = tenant.rows[0]!.id;
       const legacy = await upgrade.query<{ id: string }>(
         `with legacy as (
            insert into review (tenant_id, subject_kind, product_id, author_display_name, source,
@@ -160,9 +166,9 @@ describe("migration 0029 security hardening", () => {
       );
       const reviewId = legacy.rows[0]!.id;
 
+      await upgrade.query(readFileSync(join(MIGRATIONS_DIR, MIGRATION_0029), "utf8"));
       expect((await migrate(upgrade)).applied[0]).toBe(MIGRATION_0029);
       expect((await migrate(upgrade)).applied).toEqual([]);
-      await upgrade.query(readFileSync(join(MIGRATIONS_DIR, MIGRATION_0029), "utf8"));
       const stored = await upgrade.query<{ name: string }>(
         "select author_display_name as name from review where id = $1",
         [reviewId],
@@ -254,7 +260,7 @@ describe("migration 0029 security hardening", () => {
     try {
       await client.query("begin");
       await client.query("set local role reviews_app");
-      await client.query("select set_config('app.tenant_id', $1, true)", [mine]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [mine]);
       expect((await client.query("select 1 from shop_app_sync_lease")).rowCount).toBe(0);
       expect(
         (await client.query("update shop_app_sync_lease set leased_until = null")).rowCount,
@@ -309,7 +315,7 @@ describe("migration 0029 security hardening", () => {
         await client.query("begin");
         try {
           await client.query(`set local role ${role}`);
-          await client.query("select set_config('app.tenant_id', $1, true)", [target]);
+          await client.query("select set_config('app.workspace_id', $1, true)", [target]);
           const g = await client.query("select 1 from product_review_group");
           const m = await client.query("select 1 from product_review_group_member");
           return [g.rowCount, m.rowCount];

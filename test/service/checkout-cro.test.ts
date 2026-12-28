@@ -220,7 +220,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     const db = await w.pool.connect();
     try {
       await db.query("begin");
-      await db.query("select set_config('app.tenant_id',$1,true)", [id]);
+      await db.query("select set_config('app.workspace_id',$1,true)", [id]);
       await refreshStoreRatingSummary(db, id, w.clock.now());
       const lock = await w.pool.query(
         "select pg_try_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0)) as acquired",
@@ -958,7 +958,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       );
       await client.query("begin");
       await client.query("set local role reviews_cro_rls_tester");
-      await client.query("select set_config('app.tenant_id', $1, true)", [otherTenant.id]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [otherTenant.id]);
 
       const leakedExposures = await client.query("select * from checkout_cro_exposure");
       const leakedOrders = await client.query("select * from checkout_cro_order_attribution");

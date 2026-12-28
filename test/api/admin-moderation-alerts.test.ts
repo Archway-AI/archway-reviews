@@ -607,7 +607,7 @@ describe("MCP reviews_moderation_alerts", () => {
       const db = await appPool.connect();
       try {
         await db.query("begin");
-        await db.query("select set_config('app.tenant_id', $1, true)", [otherTenantId]);
+        await db.query("select set_config('app.workspace_id', $1, true)", [otherTenantId]);
         const seen = await db.query("select 1 from moderation_alert where tenant_id = $1", [
           tenantId,
         ]);

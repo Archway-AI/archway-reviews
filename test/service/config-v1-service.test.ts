@@ -621,7 +621,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
       code: "55000",
     });
 
-    // NOBYPASSRLS role sees zero rows without app.tenant_id and only its own tenant with app.tenant_id
+    // NOBYPASSRLS role sees zero rows without app.workspace_id and only its own tenant with app.workspace_id
     const client = await w.pool.connect();
     try {
       await client.query(`
@@ -637,7 +637,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
       await client.query("begin");
       await client.query("set local role reviews_cfg_rls_tester");
       expect((await client.query("select tenant_id from config_apply_receipt")).rows).toEqual([]);
-      await client.query("select set_config('app.tenant_id', $1, true)", [tenantA.id]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [tenantA.id]);
       const rowsA = await client.query<{ tenant_id: string }>(
         "select tenant_id from config_apply_receipt",
       );

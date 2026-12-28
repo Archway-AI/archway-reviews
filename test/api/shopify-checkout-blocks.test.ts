@@ -486,7 +486,7 @@ describe("Shopify checkout render bridge", () => {
       const writer = await w.pool.connect();
       try {
         await writer.query("begin");
-        await writer.query("select set_config('app.tenant_id', $1, true)", [id]);
+        await writer.query("select set_config('app.workspace_id', $1, true)", [id]);
         await writer.query(
           "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
           [id],
@@ -557,7 +557,7 @@ describe("Shopify checkout render bridge", () => {
     const activating = await w.pool.connect();
     try {
       await activating.query("begin");
-      await activating.query("select set_config('app.tenant_id', $1, true)", [id]);
+      await activating.query("select set_config('app.workspace_id', $1, true)", [id]);
       await activating.query(
         "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
         [id],

@@ -72,7 +72,6 @@ export function createQueryCounter(pool: pg.Pool): {
           sql !== "begin isolation level repeatable read" &&
           sql !== "commit" &&
           sql !== "rollback" &&
-          !sql.startsWith("select set_config('app.tenant_id'") &&
           !sql.startsWith("select set_config('app.workspace_id'"),
       ).length;
     },

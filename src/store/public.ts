@@ -361,8 +361,8 @@ function summaryFromHistogram(histogram: readonly number[] | undefined): RatingS
 }
 
 /**
- * One statement. `public.fetch_product_page_bundle` sets `app.tenant_id` for itself, so this runs
- * on a pool without a transaction, or inside a transaction already scoped to `tenantId`.
+ * `public.fetch_product_page_bundle` sets `app.workspace_id` locally when unscoped.
+ * Call it on a pool or inside a transaction already scoped to the same tenant.
  */
 export async function productPageBundle(
   db: Pick<Db, "query">,

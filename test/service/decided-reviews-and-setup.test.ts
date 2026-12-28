@@ -329,7 +329,7 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
     const db = await appPool.connect();
     try {
       await db.query("begin");
-      await db.query("select set_config('app.tenant_id', $1, true)", [b.id]);
+      await db.query("select set_config('app.workspace_id', $1, true)", [b.id]);
       for (const table of ["review", "review_revision", "decision", "reply", "review_attribute"]) {
         const seen = await db.query(`select 1 from ${table} where tenant_id = $1`, [a.id]);
         expect(seen.rowCount, table).toBe(0);

@@ -63,7 +63,7 @@ async function refusals(
   const client = await pool.connect();
   try {
     await client.query("begin");
-    await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
     for (const [statement, code] of cases) {
       await client.query("savepoint s");
       const arity = Math.max(0, ...[...statement.matchAll(/\$(\d+)/g)].map((m) => Number(m[1])));
@@ -169,7 +169,7 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
       await owner.query("begin");
       await owner.query("grant update, delete on public.erasure_tombstone to reviews_app");
       await owner.query("set local role reviews_app");
-      await owner.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await owner.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       expect((await owner.query("select 1 from erasure_tombstone")).rowCount).toBe(1);
       expect(
         (await owner.query("update erasure_tombstone set import_key = 'rewritten'")).rowCount,
@@ -545,7 +545,7 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
         "do $$ begin execute format('grant temporary on database %I to reviews_app', current_database()); end $$;",
       );
       await shadowClient.query("set local role reviews_app");
-      await shadowClient.query("select set_config('app.tenant_id', $1, true)", [stranger]);
+      await shadowClient.query("select set_config('app.workspace_id', $1, true)", [stranger]);
       await shadowClient.query(
         `create temp table product_review_group_share
            (owner_tenant_id uuid, group_id uuid, target_tenant_id uuid, status text)

@@ -340,7 +340,7 @@ describe("retail syndication targets", () => {
     ).rejects.toMatchObject({ code: "stale_revision" });
   });
 
-  it("is FORCE RLS on both tables and invisible to NOBYPASSRLS reviews_app without app.tenant_id", async () => {
+  it("is FORCE RLS on both tables and invisible to NOBYPASSRLS reviews_app without app.workspace_id", async () => {
     const { id: tenantA } = await w.tenant("rls-a.myshopify.com");
     const { id: tenantB } = await w.tenant("rls-b.myshopify.com");
     const rec = recorder();
@@ -413,7 +413,7 @@ describe("retail syndication targets", () => {
       const client = await restricted.connect();
       try {
         await client.query("begin");
-        await client.query("select set_config('app.tenant_id', $1, true)", [tenantA]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
         const { rows: targets } = await client.query(
           "select tenant_id from public.retail_syndication_target",
         );

@@ -466,7 +466,7 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
       await w.core.eraseReview(t1.id, r3.reviewId);
 
       const batch = await withTransaction(w.pool, async (db) => {
-        await db.query("select set_config('app.tenant_id', $1, true)", [t1.id]);
+        await db.query("select set_config('app.workspace_id', $1, true)", [t1.id]);
         return findReviewsByOrderAndProducts(db, t1.id, "ord-batch", ["p-1", "p-2", "p-3", "p-4"]);
       });
       expect(batch.get("p-1")?.state).toBe("published");

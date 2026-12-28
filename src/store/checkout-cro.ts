@@ -221,8 +221,8 @@ function bundleFromRow(row: CheckoutCroBundleRow): CheckoutCroBundle {
  * active profile, the store summary, the cart's sticky variants and the top quotes. Null when the
  * tenant does not exist, is uninstalled, asked for redaction or is redacted. That check and the
  * values share one snapshot.
- * `public.read_checkout_cro_bundle` sets `app.tenant_id` for itself, so this runs on a pool
- * without a transaction, or inside a transaction already scoped to `tenantId`.
+ * `public.read_checkout_cro_bundle` sets `app.workspace_id` locally when unscoped.
+ * Call it on a pool or inside a transaction already scoped to the same tenant.
  */
 export async function readCheckoutCroBundle(
   db: Pick<Db, "query">,
@@ -318,7 +318,7 @@ export async function readStoreRatingSummary(
 }
 
 /**
- * Finds the top published quote for `quote_card` under the caller's `app.tenant_id`. Reads
+ * Finds the top published quote for `quote_card` under the caller's `app.workspace_id`. Reads
  * `published_rating`, which is set only from `published_revision`, so a pending or rejected edit
  * never shows. The cart's products are tried first and the store is the fallback.
  */
@@ -460,8 +460,8 @@ export async function readCheckoutAssignments(
  * read its quotes again. A null revision only requires a published review. `quotesCurrent` is
  * also false when `installationActive` is.
  *
- * `public.assign_checkout_cro_variant` sets `app.tenant_id` for itself, so this runs on a pool
- * without a transaction, or inside a transaction already scoped to `tenantId`.
+ * `public.assign_checkout_cro_variant` sets `app.workspace_id` locally when unscoped.
+ * Call it on a pool or inside a transaction already scoped to the same tenant.
  */
 export async function assignCheckoutVariant(
   db: Pick<Db, "query">,

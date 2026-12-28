@@ -241,8 +241,8 @@ export async function revokeProductGroupShare(
  * One statement: direct reviews, same-tenant siblings and shared cross-store reviews, summed from
  * each source product's `product_rating_summary` row. A product reached through overlapping
  * groups counts once. All published ratings count, 1 to 5; nothing filters low stars.
- * `public.fetch_product_group_rollup` sets `app.tenant_id` for itself, so this runs on a pool
- * without a transaction, or inside a transaction already scoped to `tenantId`.
+ * `public.fetch_product_group_rollup` sets `app.workspace_id` locally when unscoped.
+ * Call it on a pool or inside a transaction already scoped to the same tenant.
  */
 export async function queryProductGroupRollup(
   db: Query,

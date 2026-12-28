@@ -339,7 +339,7 @@ describe("R6 service: PowerReviews/Yotpo importers, streaming seam, and syndicat
       );
       await client.query("begin");
       await client.query("set local role reviews_syndication_rls_tester");
-      await client.query("select set_config('app.tenant_id', $1, true)", [otherTenantId]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [otherTenantId]);
       expect((await client.query("select * from syndication_export_log")).rows).toEqual([]);
       expect((await client.query("select * from feed_token")).rows).toEqual([]);
       await expect(
@@ -353,7 +353,7 @@ describe("R6 service: PowerReviews/Yotpo importers, streaming seam, and syndicat
 
       await client.query("begin");
       await client.query("set local role reviews_syndication_rls_tester");
-      await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       const own = await client.query<{ n: number }>(
         "select count(*)::int as n from syndication_export_log",
       );

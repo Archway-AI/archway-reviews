@@ -8,6 +8,7 @@ import {
   type HostAdapter,
 } from "@archwayai/host-kit";
 import { createHmac, randomUUID } from "node:crypto";
+import type { Db } from "../../src/store/db.ts";
 import { createHostOAuthHandler } from "../../src/api/host-oauth.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
@@ -244,14 +245,22 @@ async function rlsIsolationSweep(
     }
   });
 
-  const settings = await Promise.all(
-    Array.from({ length: environment.poolMax * 2 }, () =>
-      environment.appPool.query<{ tenant: string | null }>(
-        "select nullif(current_setting('app.tenant_id', true), '') as tenant",
-      ),
-    ),
-  );
-  const leakedSettings = settings.filter((result) => result.rows[0]?.tenant !== null).length;
+  const clients: Db[] = [];
+  let leakedSettings = 0;
+  try {
+    for (let i = 0; i < environment.config.databasePoolMax; i++) {
+      clients.push(await environment.appPool.connect());
+    }
+    for (const client of clients) {
+      const { rows } = await client.query<{ clear: boolean }>(`
+        select nullif(current_setting('app.workspace_id', true), '') is null
+           and nullif(current_setting('app.tenant_id', true), '') is null as clear
+      `);
+      if (!rows[0]?.clear) leakedSettings++;
+    }
+  } finally {
+    for (const client of clients) client.release();
+  }
 
   checks.equal("RLS isolation: zero cross-tenant records returned", tally.leaks, []);
   checks.equal(
@@ -270,7 +279,7 @@ async function rlsIsolationSweep(
     tally.crossTenantProbes,
   );
   checks.equal(
-    "RLS isolation: no pooled connection keeps app.tenant_id after release",
+    "RLS isolation: no pooled connection keeps app.workspace_id or app.tenant_id after release",
     leakedSettings,
     0,
   );

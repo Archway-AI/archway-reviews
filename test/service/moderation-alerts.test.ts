@@ -2604,7 +2604,7 @@ describe("moderation alerts", () => {
       const db = await app.connect();
       try {
         await db.query("begin");
-        if (tenantId) await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+        if (tenantId) await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
         return await run(db);
       } finally {
         await db.query("rollback");

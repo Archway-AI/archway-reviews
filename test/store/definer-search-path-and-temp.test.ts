@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
@@ -140,6 +141,11 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
     it("revokes TEMP from PUBLIC and reviews_app directly via migration 0032 on a freshly migrated database and stays idempotent", async () => {
       const adminUrl = inject("pgAdminUrl");
       const dbName = `definer_0032_${process.pid}_${randomBytes(4).toString("hex")}`;
+      const through0032 = mkdtempSync(join(tmpdir(), "migrations-through-0032-"));
+      cpSync(MIGRATIONS_DIR, through0032, {
+        recursive: true,
+        filter: (source) => !source.endsWith(".sql") || basename(source) <= MIGRATION_0032,
+      });
       const admin = new pg.Client({ connectionString: adminUrl });
       await admin.connect();
       await admin.query(`create database ${dbName}`);
@@ -164,9 +170,8 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
           "do $$ begin execute format('grant temporary on database %I to public, reviews_app', current_database()); end $$;",
         );
 
-        const first = await migrate(freshPool, MIGRATIONS_DIR);
-        expect(first.applied).toContain(MIGRATION_0032);
-        expect((await migrate(freshPool, MIGRATIONS_DIR)).applied).toEqual([]);
+        const first = await migrate(freshPool, through0032);
+        expect(first.applied.at(-1)).toBe(MIGRATION_0032);
 
         const checkPrivileges = async () =>
           (
@@ -188,6 +193,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         await freshPool.query(readFileSync(join(MIGRATIONS_DIR, MIGRATION_0032), "utf8"));
         expect(await checkPrivileges()).toEqual({ publicTemp: false, appTemp: false });
 
+        expect((await migrate(freshPool)).applied[0]).toMatch(/^0033_/);
         await freshPool.query(
           "do $$ begin execute format('grant temporary on database %I to public, reviews_app', current_database()); end $$;",
         );
@@ -199,6 +205,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         await freshPool.end();
         await admin.query(`drop database if exists ${dbName} with (force)`);
         await admin.end();
+        rmSync(through0032, { recursive: true, force: true });
       }
     });
 
@@ -494,7 +501,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         // Now invoke all 6 hardened SECURITY DEFINER functions with all pg_temp traps active —
         // every one must succeed and return the exact legitimate data without hitting any canary.
         await assertAllSix(attacker);
-        await attacker.query("select pg_catalog.set_config('app.tenant_id', $1, true)", [
+        await attacker.query("select pg_catalog.set_config('app.workspace_id', $1, true)", [
           shareTarget.id,
         ]);
         expect(

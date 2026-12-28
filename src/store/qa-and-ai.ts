@@ -158,9 +158,10 @@ async function buyerAnswerCount(db: Db, tenant: string, id: string, author: stri
 }
 
 /**
- * One statement. `public.fetch_published_questions` sets `app.tenant_id` for itself, so this runs
- * on a pool without a transaction. It returns nothing for a tenant that is uninstalled or being
- * redacted (migration 0044), even to a caller that resolved the tenant's key before the change.
+ * `public.fetch_published_questions` sets `app.workspace_id` locally when unscoped.
+ * Call it on a pool or inside a transaction already scoped to the same tenant.
+ * It returns nothing for an uninstalled or redacting tenant, even if the caller resolved the
+ * tenant's key before its state changed.
  */
 export async function publishedQa(
   db: Pick<Db, "query">,
