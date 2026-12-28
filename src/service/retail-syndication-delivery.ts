@@ -700,10 +700,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     tenantId: string,
     target: TargetRow,
     batchKey: string,
-    payload: PartnerPayload,
+    render: () => Promise<PartnerPayload | null>,
     claimForSend: () => Promise<number | "deferred" | null>,
   ): Promise<DeliveryOutcome> {
-    const { payloadSha256, payloadBytes } = digest(payload);
     const { sftpHost, sftpPort, sftpUsername, sftpRemotePath, sftpHostPublicKey } = target;
     if (
       sftpHost === null ||
@@ -728,6 +727,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     }
     const pinnedIp = selectPinnedIp(ips);
     if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+
+    const payload = await render();
+    if (!payload) return "deferred";
+    const { payloadSha256, payloadBytes } = digest(payload);
 
     let privateKey: string;
     if (
@@ -788,12 +791,11 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     tenantId: string,
     target: TargetRow,
     batchKey: string,
-    payload: PartnerPayload,
+    render: () => Promise<PartnerPayload | null>,
     claimForSend: () => Promise<number | "deferred" | null>,
   ): Promise<DeliveryOutcome> {
-    const { payloadSha256, payloadBytes } = digest(payload);
     if (target.transport === "sftp_direct") {
-      return attemptSftp(tenantId, target, batchKey, payload, claimForSend);
+      return attemptSftp(tenantId, target, batchKey, render, claimForSend);
     }
     const checked = validateHttpsMediaUrl(target.endpointUrl);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
@@ -806,6 +808,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     }
     const pinnedIp = selectPinnedIp(ips);
     if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+
+    const payload = await render();
+    if (!payload) return "deferred";
+    const { payloadSha256, payloadBytes } = digest(payload);
 
     let credential: string | null = null;
     if (
@@ -1157,6 +1163,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         if ((await lockActiveTenantGeneration(db, tenantId)) !== generation) {
           throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
         }
+        const current = await readTarget(db, tenantId, targetId);
+        if (!current?.enabled || current.updatedAt.getTime() !== target.updatedAt.getTime()) {
+          throw new ReviewError("stale_revision");
+        }
         if (deps.getEntitlementsInTx) {
           requireSyndicationChannel(await deps.getEntitlementsInTx(db, tenantId), target.channel);
         }
@@ -1373,24 +1383,22 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             } else if (target.partner !== "powerreviews" && row.removedReviewIds?.length === 0) {
               outcome = fail("empty_removal_payload");
             } else {
-              const payload = await renderFor(
+              // Resolve the destination before reading public text. No approved
+              // content may sit in memory waiting for a DNS or catalog response.
+              outcome = await attempt(
                 tenantId,
                 target,
-                row.removedReviewIds,
-                generation,
-                entitledChannels.includes(target.channel),
-              );
-              outcome = payload
-                ? await attempt(
+                row.deliveryKind === "removal" ? REMOVAL_WIRE_PREFIX + row.batchKey : row.batchKey,
+                () =>
+                  renderFor(
                     tenantId,
                     target,
-                    row.deliveryKind === "removal"
-                      ? REMOVAL_WIRE_PREFIX + row.batchKey
-                      : row.batchKey,
-                    payload,
-                    () => hold.claimForSend(target),
-                  )
-                : "deferred";
+                    row.removedReviewIds,
+                    generation,
+                    entitledChannels.includes(target.channel),
+                  ),
+                () => hold.claimForSend(target),
+              );
             }
           } catch (error) {
             if (error instanceof FeedPlanUnavailable) {

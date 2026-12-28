@@ -827,6 +827,19 @@ function removedIds(body: string) {
   return [...body.matchAll(/<Review id="([^"]+)" removed="true" \/>/g)].map((match) => match[1]);
 }
 
+const catalogMug = (productId: string, handle: string, gtin: string): CatalogProductMeta => ({
+  productId,
+  title: `Mug ${handle}`,
+  handle,
+  productUrl: `https://store.example.com/products/${handle}`,
+  sku: `SKU-${handle}`,
+  gtin,
+  brand: null,
+  mpn: null,
+});
+
+const powerReviewsRows = (xml: string) => xml.match(/<review id="[^"]+">[\s\S]*?<\/review>/g) ?? [];
+
 function deliveryWithPlan(
   rec: Recorder,
   status: () => "active" | "cancelled",
@@ -868,6 +881,45 @@ function deliveryWithPlan(
 }
 
 describe("retail delivery authorization across lookups", () => {
+  it("does not queue a payload if the target changes during catalog resolution", async () => {
+    const { id } = await w.tenant();
+    await publishedProductReview(id, "prod-queued", 1, "queued");
+    const rec = recorder();
+    const setup = deliveryService(rec);
+    const target = await pushTarget(setup, id, "powerreviews");
+    const { service, catalogErrors } = deliveryWithPlan(
+      rec,
+      () => "active",
+      async (stage) => {
+        if (stage === "catalog")
+          await setup.disableTarget(id, target.id, { expectedUpdatedAt: target.updatedAt });
+      },
+    );
+    await expect(
+      service.enqueueDelivery(id, target.id, { batchKey: "stale" }),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(catalogErrors).toEqual([]);
+    expect(await service.listDeliveries(id)).toEqual([]);
+    expect(rec.requests).toEqual([]);
+  });
+
+  it("reads the corrected review after the target host resolves", async () => {
+    const { id } = await w.tenant();
+    const review = await publishedProductReview(id, "prod-dns", 5, "original-text");
+    const rec = recorder();
+    const svc = deliveryService(rec, {
+      onResolve: async () => {
+        await w.core.submitRevision(id, review, { body: "The handle chipped.", rating: 1 });
+        await w.decide(id, review, { action: "publish" }, lead, "new-text");
+      },
+    });
+    const target = await pushTarget(svc, id, "powerreviews");
+    await svc.enqueueDelivery(id, target.id, { batchKey: "dns-correction" });
+    expect(await svc.dispatchDueDeliveries(id)).toMatchObject({ delivered: 1 });
+    expect(rec.requests[0]?.body).toContain("The handle chipped.");
+    expect(rec.requests[0]?.body).not.toContain("Review body original-text");
+  });
+
   it.each(["disabled", "edited", "plan at render", "plan at send"])(
     "leaves the snapshot pending and unsent if the target or plan changes (%s)",
     async (change) => {
@@ -886,15 +938,20 @@ describe("retail delivery authorization across lookups", () => {
         clock: w.clock,
         getEntitlements: async () => plan,
         getEntitlementsInTx: async () => {
-          if (change === "plan at render" || (change === "plan at send" && resolved))
-            throw unavailable;
+          if (change === "plan at send") throw unavailable;
           return plan;
         },
       };
       const service = createRetailSyndicationDeliveryService({
         ...shared,
         keyring: keyringK1,
-        syndicationFeed: createSyndicationFeedService(shared),
+        syndicationFeed: createSyndicationFeedService({
+          ...shared,
+          getEntitlementsInTx: async () => {
+            if (change === "plan at render") throw unavailable;
+            return plan;
+          },
+        }),
         onEntitlementsError: (error) => errors.push(error),
         async resolveHostIps() {
           if (change === "disabled")
@@ -922,7 +979,7 @@ describe("retail delivery authorization across lookups", () => {
         deadLettered: 0,
       });
       expect(errors).toEqual(change.startsWith("plan") ? [unavailable] : []);
-      expect(resolved).toBe(change !== "plan at render");
+      expect(resolved).toBe(true);
       expect(rec.requests).toEqual([]);
       expect(await deliveryRow(queued.deliveryId)).toMatchObject({
         status: "pending",
@@ -988,16 +1045,6 @@ describe("retail delivery authorization across lookups", () => {
     const { id } = await w.tenant("pr-retained.myshopify.com");
     const removed = await publishedProductReview(id, "111", 5, "catalog-gone");
     const kept = await publishedProductReview(id, "222", 1, "catalog-kept");
-    const mug = (productId: string, handle: string, gtin: string): CatalogProductMeta => ({
-      productId,
-      title: `Mug ${handle}`,
-      handle,
-      productUrl: `https://store.example.com/products/${handle}`,
-      sku: `SKU-${handle}`,
-      gtin,
-      brand: null,
-      mpn: null,
-    });
     const rec = recorder();
     const lookups: string[][] = [];
     const { service, catalogErrors } = deliveryWithPlan(
@@ -1006,13 +1053,12 @@ describe("retail delivery authorization across lookups", () => {
       async (_stage, ids) => {
         if (ids) lookups.push([...ids]);
       },
-      [mug("111", "silver", "5901234123457"), mug("222", "blue", "4006381333931")],
+      [catalogMug("111", "silver", "5901234123457"), catalogMug("222", "blue", "4006381333931")],
     );
     const target = await pushTarget(service, id, "powerreviews");
     await service.enqueueDelivery(id, target.id, { batchKey: "with-catalog" });
     expect(await service.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
-    const reviews = (xml: string) => xml.match(/<review id="[^"]+">[\s\S]*?<\/review>/g) ?? [];
-    const before = reviews(rec.requests[0]!.body);
+    const before = powerReviewsRows(rec.requests[0]!.body);
     expect(before).toHaveLength(2);
     expect(rec.requests[0]!.body).toContain(`<review id="${removed}">`);
     const retained = before.find((row) => row.startsWith(`<review id="${kept}">`));
@@ -1027,7 +1073,7 @@ describe("retail delivery authorization across lookups", () => {
     expect(catalogErrors).toEqual([]);
     expect(lookups.slice(priorLookups)).toEqual([["222"]]);
     const after = rec.requests[1]!.body;
-    expect(reviews(after)).toEqual([retained]);
+    expect(powerReviewsRows(after)).toEqual([retained]);
     expect(after).not.toContain(removed);
     expect(after).not.toContain("catalog-gone");
     expect(after).not.toContain("SKU-silver");

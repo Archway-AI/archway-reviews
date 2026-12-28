@@ -33,6 +33,7 @@ afterAll(async () => {
 function setup(
   options: {
     readonly ips?: readonly string[];
+    readonly onResolve?: () => Promise<void>;
     readonly sftp?: (request: SftpUploadRequest) => Promise<void>;
   } = {},
 ) {
@@ -43,7 +44,10 @@ function setup(
     keyring,
     clock: w.clock,
     syndicationFeed: createSyndicationFeedService({ pool: w.pool, clock: w.clock }),
-    resolveHostIps: async () => options.ips ?? [PUBLIC_IP],
+    resolveHostIps: async () => {
+      await options.onResolve?.();
+      return options.ips ?? [PUBLIC_IP];
+    },
     transportImpl: async (request) => {
       httpRequests.push(request);
       return { status: 200 };
@@ -187,6 +191,24 @@ describe("sftp_direct targets", () => {
 });
 
 describe("sftp_direct delivery", () => {
+  it("excludes a review erased while the destination is resolving", async () => {
+    const { id } = await w.tenant();
+    const gone = await publishedReview(id, "withdrawn");
+    const kept = await publishedReview(id, "retained");
+    const { svc, sftpRequests } = setup({
+      onResolve: async () => {
+        await w.core.eraseReview(id, gone);
+      },
+    });
+    const target = await svc.upsertTarget(id, sftpTargetInput());
+    await svc.enqueueDelivery(id, target.id, { batchKey: "dns-withdrawal" });
+    expect(await svc.dispatchDueDeliveries(id)).toMatchObject({ delivered: 1 });
+    expect(sftpRequests).toHaveLength(1);
+    expect(sftpRequests[0]!.body).toContain(kept);
+    expect(sftpRequests[0]!.body).not.toContain(gone);
+    expect(sftpRequests[0]!.body).not.toContain("Review body withdrawn");
+  });
+
   it("uploads through the adapter on the pinned IP with the opened key and records no HTTP status", async () => {
     const { id: tenantId } = await w.tenant();
     const reviewId = await publishedReview(tenantId, "ok");
