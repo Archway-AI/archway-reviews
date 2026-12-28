@@ -84,6 +84,19 @@ try {
       serviceWorkers: "block",
     });
     page.setDefaultTimeout(6000);
+    // Exercise the unsupported branch on one fixture. The other uses the real browser
+    // capability and, if advertised, a controlled 404. Never patch the MP4 decoder.
+    const hlsSupport = await page.evaluate(() =>
+      document.createElement("video").canPlayType("application/vnd.apple.mpegurl"),
+    );
+    if (shopify)
+      await page.addInitScript(() => {
+        const native = HTMLMediaElement.prototype.canPlayType;
+        HTMLMediaElement.prototype.canPlayType = function (mime) {
+          return mime === "application/vnd.apple.mpegurl" ? "" : native.call(this, mime);
+        };
+      });
+    let manifestRequests = 0;
     let reads = 0;
     let clipRequests = 0;
     const errors = [];
@@ -107,6 +120,10 @@ try {
             contentType: "image/svg+xml",
             body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80"><rect width="80" height="80" fill="#455940"/></svg>',
           });
+        if (url === manifest) {
+          manifestRequests++;
+          return route.fulfill({ status: 404 });
+        }
         if (url === mp4) {
           clipRequests++;
           return serveClip(route);
@@ -117,13 +134,7 @@ try {
     });
 
     await page.goto(origin);
-    assert.equal(
-      await page.evaluate(() =>
-        document.createElement("video").canPlayType("application/vnd.apple.mpegurl"),
-      ),
-      "",
-      "This verifier requires Chromium without native HLS",
-    );
+
     const thumb = page.locator("archway-featured-reviews [part=media-thumb]").first();
     const dialog = page.getByRole("dialog");
     const unavailable = dialog.locator("[part=media-unavailable][role=status]");
@@ -151,6 +162,7 @@ try {
     await checkDisclosure();
     if (out) await page.screenshot({ path: join(out, store + "-unavailable.png") });
     assert.equal(clipRequests, 0);
+    assert.equal(manifestRequests > 0, Boolean(!shopify && hlsSupport));
     assert.deepEqual(errors, []);
 
     await page.keyboard.press("ArrowRight");
@@ -208,6 +220,9 @@ try {
         browser: browser.version(),
         reads,
         clipRequests,
+        manifestRequests,
+        hlsSupport,
+        simulateNoHls: shopify,
         frames: Number(frames),
         progress: Number(latest) - Number(first),
         seekSeconds: Number(seeked) - before,
