@@ -221,9 +221,9 @@ it.runIf(enabled)(
         let probes = 0;
         let observedLocks = 0;
         let planLocks = 0;
-        let stop = false;
+        const sampling = new AbortController();
         async function monitor() {
-          while (!stop) {
+          while (!sampling.signal.aborted) {
             const { rows } = await w.pool.query(
               `select query like '%tenant_billing_subscription%' as billing
              from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()
@@ -232,7 +232,7 @@ it.runIf(enabled)(
             probes++;
             observedLocks += rows.length;
             planLocks += rows.filter((r) => r.billing).length;
-            if (!stop) await new Promise((resolve) => setTimeout(resolve, 5));
+            if (!sampling.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 5));
           }
         }
         const observing = monitor();
@@ -241,7 +241,7 @@ it.runIf(enabled)(
         try {
           for (let i = 0; i < samples; i++) await round(true);
         } finally {
-          stop = true;
+          sampling.abort();
           await observing;
         }
         const wallMs = performance.now() - start;
