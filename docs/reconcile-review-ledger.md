@@ -105,11 +105,12 @@ source or a disagreement between the canonical key and the external link.
 A disputed update leaves the text, rating and product name unchanged.
 A disputed restriction or upstream soft deletion requires review even
 when its timestamp is missing or older than the local import. Preview
-writes nothing. Applying the file puts any matching offline review on
-hold for a person and preserves existing holds. **Pause cutover and
-escalate a disputed withdrawal immediately.** The conflict does not hide
-an existing publication. Use the established moderation or erasure procedure once the
-store identifies the affected review. Never treat a rejected record as a
+writes nothing. Applying the file preserves existing holds. It also holds
+matching offline reviews and pending text edits for a person to decide.
+**Pause cutover and escalate a disputed withdrawal immediately.** The
+conflict does not hide an existing publication. Use the established
+moderation or erasure procedure once the store identifies the affected
+review. Never treat a rejected record as a
 completed takedown.
 
 Valid records in the same batch can still apply. Compare `rejected` with

@@ -4,6 +4,7 @@ import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import type { FlagCheck, FlagStatus, ScreeningState } from "../domain/screening.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
+import { TEXT_AWAITING } from "./reads.ts";
 
 export interface ReviewRow {
   readonly id: string;
@@ -117,6 +118,7 @@ export async function holdBackMany(
   db: Db,
   tenantId: string,
   marks: readonly { readonly reviewId: string; readonly as: HeldBackAs }[],
+  options?: { readonly includeWaitingEdits: boolean },
 ): Promise<void> {
   if (marks.length === 0) return;
   const byId = new Map<string, HeldBackAs>();
@@ -129,7 +131,8 @@ export async function holdBackMany(
      set held_back_as = u.mark
      from unnest($2::uuid[], $3::text[]) as u(id, mark)
      where r.tenant_id = $1 and r.id = u.id and r.held_back_as is null
-       and r.state in ('pending', 'rejected', 'unpublished')`,
+       and (r.state in ('pending', 'rejected', 'unpublished')
+            ${options?.includeWaitingEdits ? `or ${TEXT_AWAITING}` : ""})`,
     [tenantId, sorted.map(([id]) => id), sorted.map(([, mark]) => mark)],
   );
 }

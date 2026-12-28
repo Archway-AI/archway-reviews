@@ -452,12 +452,12 @@ export function createCanonicalImportService(
           return false;
         }
         // A historical or undated withdrawal still needs review. Pause automatic
-        // publication on every offline candidate without assigning the edit to one.
+        // publication on every waiting text, including edits beside a live revision.
         if (!dryRun && restriction !== null) {
           for (const candidate of [keyed, linked]) {
             if (
               candidate &&
-              candidate.state !== "published" &&
+              (candidate.state !== "published" || candidate.awaiting) &&
               candidate.heldBackAs === null &&
               !heldBackOnly.has(candidate.id)
             ) {
@@ -1228,6 +1228,7 @@ export function createCanonicalImportService(
             db,
             tenantId,
             [...heldBackOnly.entries()].map(([reviewId, as]) => ({ reviewId, as })),
+            { includeWaitingEdits: true },
           );
         }
 
