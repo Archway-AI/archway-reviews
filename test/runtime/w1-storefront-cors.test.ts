@@ -37,12 +37,12 @@ describe("storefront CORS for review submission and uploads", () => {
     await w?.close();
   });
 
-  const preflight = async (path: string) => {
+  const preflight = async (path: string, method = "POST") => {
     const res = await fetch(base + path, {
       method: "OPTIONS",
       headers: {
         origin: "https://shop.example",
-        "access-control-request-method": "POST",
+        "access-control-request-method": method,
         "access-control-request-headers": "content-type, x-upload-token",
       },
     });
@@ -75,6 +75,31 @@ describe("storefront CORS for review submission and uploads", () => {
       status: 204,
       methods: "GET, OPTIONS",
     });
+  });
+
+  it("allows only the public selection read across storefront origins", async () => {
+    const path = `/v1/${key}/featured-reviews`;
+    const headers = { origin: "https://shop.example" };
+    for (const suffix of ["", "/"]) {
+      const read = await fetch(base + path + suffix, { headers });
+      expect(read.status).toBe(200);
+      expect(read.headers.get("cache-control")).toBe("no-store");
+      expect(read.headers.get("access-control-allow-origin")).toBe("*");
+      expect(await read.json()).toMatchObject({ selection: "merchant", reviews: [] });
+      expect(await preflight(path + suffix, "GET")).toMatchObject({
+        status: 204,
+        origin: "*",
+        methods: "GET, OPTIONS",
+      });
+    }
+    const post = await fetch(base + path, { headers, method: "POST" });
+    expect(post.headers.get("access-control-allow-origin")).toBeNull();
+    for (const other of [
+      path + "/extra",
+      "/v1/admin/featured-reviews",
+      `/v1/admin/reviews/${reviewId}/feature`,
+    ])
+      expect((await preflight(other, "GET")).origin).toBeNull();
   });
 
   it("answers a cross-origin review POST with Access-Control-Allow-Origin: *", async () => {

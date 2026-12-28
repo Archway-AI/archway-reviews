@@ -255,6 +255,30 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
     await hidden(call);
   });
 
+  it("never blocks erasure when a selection counter is exhausted", async () => {
+    const { id } = await tenant("max-version");
+    const reviewId = await publish(id);
+    const call = feature(id, reviewId);
+    const initial = await unselected(call());
+    await world.pool.query(
+      "update review set feature_version=2147483646 where tenant_id=$1 and id=$2",
+      [id, reviewId],
+    );
+    const selected = { ...initial, featured: true, version: 2147483647 };
+    expect(await result(call({ ...selected, version: 2147483646 }), 200)).toEqual(selected);
+    expect(await result(call(), 200)).toEqual(selected);
+    await result(call({ ...selected, featured: false }), 400);
+    await world.core.eraseReview(id, reviewId);
+    await hidden(call);
+    const { rows } = await world.pool.query(
+      "select featured_revision, featured_by, featured_at, featured_generation from review where tenant_id=$1 and id=$2",
+      [id, reviewId],
+    );
+    expect(rows).toEqual([
+      { featured_revision: null, featured_by: null, featured_at: null, featured_generation: null },
+    ]);
+  });
+
   it("hides both operations when only the host install is disabled", async () => {
     const { id } = await tenant("disabled-host");
     const reviewId = await publish(id);

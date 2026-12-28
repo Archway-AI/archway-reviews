@@ -1095,6 +1095,9 @@ describe("sample store selection", () => {
     const selected = await client.setReviewFeature(id, select);
     expect(selected).toEqual({ ...select, version: 1 });
     expect(await client.setReviewFeature(id, selected)).toEqual(selected);
+    await expect(
+      client.setReviewFeature(id, { ...selected, version: 2_147_483_647 }),
+    ).rejects.toMatchObject({ status: 400 });
     expect(await client.getDecidedReview(id)).toEqual(before);
     expect(await client.getModerationItem(id)).toEqual(queue);
     for (const stale of [select, { ...selected, revision: 2 }, { ...selected, generation: "2" }]) {

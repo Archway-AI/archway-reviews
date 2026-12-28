@@ -1260,6 +1260,14 @@ describe("published review selection", () => {
     ]);
     const initial = { generation: "0", revision: 1, version: 0, featured: false };
     expect(await harness(200, initial).client.getReviewFeature(ID)).toEqual(initial);
+    const max = { ...initial, version: 2_147_483_647 };
+    const limit = harness(200, max);
+    expect(await limit.client.getReviewFeature(ID)).toEqual(max);
+    await expect(limit.client.setReviewFeature(ID, max)).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_command",
+    });
+    expect(limit.calls).toHaveLength(1);
   });
 
   it("rejects malformed receipts and never sends malformed commands", async () => {
