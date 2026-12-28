@@ -9,7 +9,8 @@ import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld } from "../support/world.ts";
 
 const profile = process.env.REVIEWS_PRODUCT_COVERAGE_PROFILE;
-const aliasesFirst = profile === "aliases";
+const diagnostic = profile === "aliases-plan";
+const aliasesFirst = profile === "aliases" || diagnostic;
 it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
   "profiles coverage and the distinct ordinary picker workload over 100,001 known keys",
   async () => {
@@ -24,6 +25,8 @@ it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
       assert.equal(role, "reviews_app");
       assert.equal(Math.floor(version / 10000), 18);
       assert.match(db, /^t_[0-9a-f]{12}$/);
+      // A pathological plan should stop after one read, before the timed batches.
+      await app.query("set statement_timeout = '5s'");
       const { id } = await w.tenant();
       // Each ten IDs include a name alone, a zero summary, an old Okendo
       // key and an unnamed key. The aliases workload puts the legacy IDs first
@@ -64,7 +67,7 @@ it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
         bytes: 0,
         statements: 0,
       }));
-      for (let batch = 0; batch <= 10; batch++) {
+      for (let batch = 0; batch <= (diagnostic ? 0 : 10); batch++) {
         for (const test of batch % 2 ? cases.toReversed() : cases) {
           const before = process.platform === "darwin" && batch > 0 ? backend(pid) : null;
           for (let i = 0; i < (batch === 0 ? 2 : 10); i++) {
@@ -122,10 +125,10 @@ it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
         );
         const [{ Plan: plan, "Execution Time": executionMs }] = plans[0]["QUERY PLAN"];
         const sorted = test.times.toSorted((a, b) => a - b);
-        assert.equal(sorted.length, 100);
+        assert.equal(sorted.length, diagnostic ? 0 : 100);
         console.info(
           JSON.stringify({
-            profile: "product-coverage",
+            profile: diagnostic ? "product-coverage-plan" : "product-coverage",
             workload: test.name,
             aliasesFirst,
             role,
@@ -140,7 +143,9 @@ it.runIf((profile === "1" || aliasesFirst) && !process.env.TEST_DATABASE_URL)(
             p95: sorted[94],
             p99: sorted[98],
             times: test.times,
-            readsPerSecond: (sorted.length * 1000) / sorted.reduce((sum, t) => sum + t, 0),
+            readsPerSecond: diagnostic
+              ? null
+              : (sorted.length * 1000) / sorted.reduce((sum, t) => sum + t, 0),
             statements: test.statements,
             responseBytes: test.bytes,
             clientCpuMs: test.clientCpuMs,
