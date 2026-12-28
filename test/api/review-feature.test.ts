@@ -141,7 +141,7 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
     const pick = { ...initial, featured: true };
     const selected = { ...pick, version: initial.version + 1 };
     const responses = await Promise.all([call(pick), call(pick)]);
-    expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(responses.map((r) => r.status).toSorted()).toEqual([200, 409]);
     expect(await responses.find((r) => r.ok)!.json()).toEqual(selected);
     expect(await result(call(selected), 200)).toEqual(selected);
     await result(call(pick), 409);
@@ -253,6 +253,32 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
     expect(await result(call(pick), 200)).toEqual({ ...pick, version: pick.version + 1 });
     await world.core.eraseReview(id, reviewId);
     await hidden(call);
+  });
+
+  it("hides both operations when only the host install is disabled", async () => {
+    const { id } = await tenant("disabled-host");
+    const reviewId = await publish(id);
+    const call = feature(id, reviewId);
+    const initial = await unselected(call());
+    await world.pool.query(
+      `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+         select id, host, shop_key, now(), now() from tenant where id = $1`,
+      [id],
+    );
+    await world.pool.query(
+      "update host_install set install_state = 'uninstalled', uninstalled_at = now() where tenant_id = $1",
+      [id],
+    );
+    const tenantState = await world.pool.query(
+      "select lifecycle_generation, uninstalled_at from tenant where id = $1",
+      [id],
+    );
+    const { lifecycle_generation, uninstalled_at } = tenantState.rows[0]!;
+    expect(uninstalled_at).toBeNull();
+    expect(lifecycle_generation).not.toBe(initial.generation);
+    const write = await call({ ...initial, generation: lifecycle_generation, featured: true });
+    const read = await call();
+    expect([write.status, read.status]).toEqual([404, 404]);
   });
 
   it("refuses an inactive store and never restores a previous installation's selection", async () => {
