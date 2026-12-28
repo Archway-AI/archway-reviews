@@ -167,9 +167,6 @@ async function filled(total: number) {
     ndjson: [rec(1, "approved"), rec(2, "spam")].map((x) => JSON.stringify(x)).join("\n"),
   } as never);
   const q = (sql: string, v: unknown[] = [a.id]) => pool.query(sql, v);
-  await q(
-    `insert into publish_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at) select $1, coalesce(max(version), 0) + 1, '{"auto_publish_clean": false}', 'p', 'lead', now() from publish_policy where tenant_id = $1`,
-  );
   await q(`insert into custom_question_definition (tenant_id, attribute_key, kind, label, options, display_on_review_card, scope, product_ids, created_at, updated_at) values
     ($1, 'age', 'profile_attribute', 'Age', '{Under 30,Over 30}', false, 'store', '{}', now(), now()), ($1, 'skin', 'profile_attribute', 'Skin', '{Dry,Oily}', true, 'store', '{}', now(), now()), ($1, 'use', 'profile_attribute', 'Use', '{Home,Work}', false, 'products', '{101,102}', now(), now())`);
   await q(`insert into review_attribute (tenant_id, review_id, attribute_key, attribute_label, value_text, created_at) select r.tenant_id, r.id, k.key, k.label, case when row_number() over (order by r.id) % 2 = 0 then k.one else k.two end, now()
@@ -300,14 +297,16 @@ const app = (tree: string, name: string, worker: boolean) => {
 };
 const ids = (body: string) => [...body.matchAll(/"id":"([^"]+)"/g)].map((m) => m[1]).toSorted();
 const PAGES = (k: string) => [
-  `/v1/${k}/products/101/reviews`,
+  `/v1/${k}/products/100/reviews`,
   `/v1/${k}/products/106/reviews`,
   `/v1/${k}/reviews`,
-  `/v1/${k}/products/101/summary`,
-  `/v1/public/${k}/products/101/questions`,
-  `/v1/public/${k}/products/105/questions`,
-  `/v1/${k}/products/101/reviews?rating=2`,
-  `/v1/${k}/products/101/reviews?sort=most_helpful`,
+  `/v1/${k}/store-reviews`,
+  `/v1/public/${k}/products/101/qa`,
+  `/v1/public/${k}/products/105/qa`,
+  `/v1/public/${k}/products/106/attributes`,
+  `/v1/public/${k}/products/106/topics`,
+  `/v1/${k}/products/106/reviews?rating=2`,
+  `/v1/${k}/products/106/reviews?sort=most_helpful`,
 ];
 const counts = async (pool: pg.Pool) => {
   const t = (

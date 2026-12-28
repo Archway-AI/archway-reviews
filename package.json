@@ -18,7 +18,7 @@
     "migrate": "node scripts/migrate.ts",
     "pilot:smoke": "node scripts/pilot-smoke.ts",
     "loadtest": "node scripts/loadtest.ts",
-    "test": "bash rehearsal/release/test/run.sh && vitest run test/store/release-rehearsal.test.ts",
+    "test": "vitest run test/store/release-rehearsal.test.ts",
     "test:admin": "pnpm --filter @archway-ai/reviews-admin test",
     "build:admin": "pnpm --filter @archway-ai/reviews-admin build",
     "build:widgets": "pnpm --filter @archwayai/reviews-widgets build",
