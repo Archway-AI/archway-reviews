@@ -333,7 +333,7 @@ function renderForm(view: {
   </form>
   <section hidden id="receipt" tabindex="-1" role="status">
     <h1>Thank you for your review</h1>
-    <p>We received your review.</p>
+    <p>We received your review for <bdi>${escapeHtml(view.productId)}</bdi>.</p>
   </section>
   <script>${FORM_SCRIPT}</script>
 </body>

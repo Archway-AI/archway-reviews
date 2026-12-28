@@ -14,6 +14,7 @@ import {
   DialogTrigger,
 } from "@archwayai/ui";
 import { useRef, useState } from "react";
+import { ReviewsAdminApiError } from "../../../client.ts";
 import type {
   AdminConfigApplyReceipt,
   AdminConfigDiffPlan,
@@ -314,6 +315,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   const { client, location, setFocus, invalidate } = useStudio();
   const [edited, setEdited] = useState<string | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [checkError, setCheckError] = useState<SourceBound<unknown> | null>(null);
   const [validation, setValidation] = useState<SourceBound<AdminConfigValidation> | null>(null);
   const [diff, setDiff] = useState<DiffState | null>(null);
   const [dryRun, setDryRun] = useState<SourceBound<AdminConfigApplyReceipt> | null>(null);
@@ -336,6 +338,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   const discardResults = () => {
     requestRef.current += 1;
     setParseError(null);
+    setCheckError(null);
     setValidation(null);
     setDiff(null);
     setDryRun(null);
@@ -353,6 +356,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   const validate = useReadAction(
     async (doc: unknown, source: string) => {
       const isCurrent = begin(source);
+      setCheckError(null);
       const result = await client.validateConfigV1(doc);
       if (isCurrent()) setValidation({ text: source, value: result });
       return result;
@@ -362,14 +366,18 @@ function ConfigEditor(props: { readonly initial: string }) {
   const diffAction = useReadAction(
     async (doc: unknown, source: string) => {
       const isCurrent = begin(source);
-      const plan = await client.diffConfigV1(doc);
+      setCheckError(null);
+      const plan = await client.diffConfigV1(doc).catch((error: unknown) => {
+        if (isCurrent()) setCheckError({ text: source, value: error });
+        throw error;
+      });
       if (isCurrent()) {
         setDiff({ plan, text: source });
         setDryRun(null);
       }
       return plan;
     },
-    { invalidate: false },
+    { invalidate: false, errorShownInline: () => true },
   );
   const dryRunAction = useReadAction(
     async (doc: unknown, source: string) => {
@@ -416,6 +424,22 @@ function ConfigEditor(props: { readonly initial: string }) {
   );
 
   const rejected = isConflict(apply.error) ? failedPlan : null;
+  const checkFailure = boundTo(checkError, text);
+  const invalidConfig =
+    checkFailure instanceof ReviewsAdminApiError && checkFailure.code === "CONFIG_INVALID";
+  const details = invalidConfig ? checkFailure.detail : null;
+  const issues =
+    details && typeof details === "object" && "issues" in details && Array.isArray(details.issues)
+      ? details.issues.filter(
+          (i: unknown): i is { message: string; path: string } =>
+            !!i &&
+            typeof i === "object" &&
+            "message" in i &&
+            typeof i.message === "string" &&
+            "path" in i &&
+            typeof i.path === "string",
+        )
+      : [];
   const shownValidation = boundTo(validation, text);
   const shownDiff = diff && diff.text === text ? diff : null;
   const shownDryRun = boundTo(dryRun, text);
@@ -464,7 +488,7 @@ function ConfigEditor(props: { readonly initial: string }) {
               value={text}
               applying={apply.pending}
               focus={focus}
-              invalid={parseError !== null}
+              invalid={parseError !== null || invalidConfig || shownValidation?.valid === false}
               onChange={change}
             />
           )}
@@ -482,7 +506,24 @@ function ConfigEditor(props: { readonly initial: string }) {
             Validate
           </Button>
         </div>
-      </Disclosure>{" "}
+      </Disclosure>
+      {checkFailure != null && (
+        <div
+          role="alert"
+          data-check-error=""
+          className="text-[13px] text-ds-danger [overflow-wrap:anywhere]"
+        >
+          <p>
+            {describeError(checkFailure).title}. {describeError(checkFailure).description}
+          </p>
+          {issues.map((issue, index) => (
+            <p key={index}>
+              {issue.message} <Mono>{issue.path}</Mono>
+            </p>
+          ))}
+        </div>
+      )}
+      {shownValidation ? <ValidationView result={shownValidation} /> : null}
     </SectionCard>
   );
 
@@ -500,10 +541,9 @@ function ConfigEditor(props: { readonly initial: string }) {
         }
       >
         {" "}
-        {shownValidation ? <ValidationView result={shownValidation} /> : null}
         {shownDiff ? <ConfigDiffView plan={shownDiff.plan} /> : null}
         {shownDryRun ? <DryRunResult receipt={shownDryRun} /> : null}
-        {!shownValidation && !shownDiff && !shownDryRun ? (
+        {checkFailure == null && !shownValidation && !shownDiff && !shownDryRun ? (
           <p className="text-sm text-ds-muted">Nothing checked yet.</p>
         ) : null}
         <p className="text-[0.8125rem] leading-[1.125rem] text-ds-dim">

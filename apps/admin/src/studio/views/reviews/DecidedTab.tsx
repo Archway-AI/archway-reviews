@@ -4,7 +4,7 @@ import { inputClass } from "../../ui.tsx";
 import { Search, Star, TriangleAlert } from "lucide-react";
 import { ReviewAccessGate } from "./ReviewAccessGate.tsx";
 import { useLeaveDraft } from "../../DraftGuard.tsx";
-import { ReviewFilters, ReviewTools } from "./ReviewFilters.tsx";
+import { ReviewFilters } from "./ReviewFilters.tsx";
 import { EmptyState, Button, SelectField, ListControls, Disclosure } from "@archwayai/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -489,13 +489,6 @@ function StoreDecidedTab({
       summary={<span className="text-sm">Filters and saved views</span>}
       className="summary-card"
     >
-      {verified &&
-        listPage &&
-        listPage.total > 0 &&
-        typeof client.exportReviewRatings === "function" && (
-          <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
-        )}
-      <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
       <SavedViews
         alertTarget={viewsAlert}
         client={client}
@@ -514,6 +507,74 @@ function StoreDecidedTab({
         }}
       />
       <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
+        <div role="group" aria-label="Layout" className="flex gap-1.5">
+          {(
+            [
+              { value: "cards", label: "Cards" },
+              { value: "table", label: "Compact table" },
+            ] as const
+          ).map((option) => (
+            <Button
+              key={option.value}
+              size="sm"
+              variant={view === option.value ? "secondary" : "ghost"}
+              aria-pressed={view === option.value}
+              data-view-toggle={option.value}
+              onClick={() => setView(option.value)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+        <Field label="Rating">
+          {(id) => (
+            <SelectField
+              id={id}
+              options={RATING_OPTIONS}
+              value={String(filters.rating)}
+              onValueChange={(value) =>
+                change({
+                  rating: value === "all" ? "all" : (Number(value) as 1 | 2 | 3 | 4 | 5),
+                })
+              }
+            />
+          )}
+        </Field>
+        <Field label="Status">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.state}
+              options={[
+                { value: "all", label: "All" },
+                { value: "published", label: "Published" },
+                { value: "rejected", label: "Rejected" },
+                { value: "unpublished", label: "Hidden" },
+              ]}
+              onValueChange={(state) => change({ state: state as DecidedFilters["state"] })}
+            />
+          )}
+        </Field>
+        <Field label="About">
+          {(id) => (
+            <SelectField
+              id={id}
+              options={SUBJECT_OPTIONS}
+              value={filters.subject}
+              onValueChange={(value) => change({ subject: value as DecidedFilters["subject"] })}
+            />
+          )}
+        </Field>
+        <Field label="Reply">
+          {(id) => (
+            <SelectField
+              id={id}
+              options={REPLY_OPTIONS}
+              value={filters.reply}
+              onValueChange={(value) => change({ reply: value as DecidedFilters["reply"] })}
+            />
+          )}
+        </Field>
         <Field label="Assignment">
           {(id) => (
             <SelectField
@@ -707,6 +768,13 @@ function StoreDecidedTab({
           )}
         </div>
       )}
+      {verified &&
+        listPage &&
+        listPage.total > 0 &&
+        typeof client.exportReviewRatings === "function" && (
+          <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
+        )}
+      <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
     </Disclosure>
   );
   return (
@@ -725,7 +793,7 @@ function StoreDecidedTab({
       >
         {header}
         <div ref={setViewsAlert} className="empty:hidden" />
-        <ReviewTools>
+        <div className="min-w-0">
           <ListControls
             key={session}
             query={searchDraft}
@@ -735,80 +803,6 @@ function StoreDecidedTab({
             filters={
               <div className="min-w-0 space-y-4">
                 {shopifyEmbedded ? savedViews : null}
-                <div role="group" aria-label="Layout" className="flex gap-1.5">
-                  {(
-                    [
-                      { value: "cards", label: "Cards" },
-                      { value: "table", label: "Compact table" },
-                    ] as const
-                  ).map((option) => (
-                    <Button
-                      key={option.value}
-                      size="sm"
-                      variant={view === option.value ? "secondary" : "ghost"}
-                      aria-pressed={view === option.value}
-                      data-view-toggle={option.value}
-                      onClick={() => setView(option.value)}
-                    >
-                      {option.label}
-                    </Button>
-                  ))}
-                </div>
-                <Field label="Rating">
-                  {(id) => (
-                    <SelectField
-                      id={id}
-                      options={RATING_OPTIONS}
-                      value={String(filters.rating)}
-                      onValueChange={(value) =>
-                        change({
-                          rating: value === "all" ? "all" : (Number(value) as 1 | 2 | 3 | 4 | 5),
-                        })
-                      }
-                    />
-                  )}
-                </Field>
-                {shopifyEmbedded ? (
-                  <Field label="Status">
-                    {(id) => (
-                      <SelectField
-                        id={id}
-                        value={filters.state}
-                        options={[
-                          { value: "all", label: "All" },
-                          { value: "published", label: "Published" },
-                          { value: "rejected", label: "Rejected" },
-                          { value: "unpublished", label: "Hidden" },
-                        ]}
-                        onValueChange={(state) =>
-                          change({ state: state as DecidedFilters["state"] })
-                        }
-                      />
-                    )}
-                  </Field>
-                ) : null}
-                <Field label="About">
-                  {(id) => (
-                    <SelectField
-                      id={id}
-                      options={SUBJECT_OPTIONS}
-                      value={filters.subject}
-                      onValueChange={(value) =>
-                        change({ subject: value as DecidedFilters["subject"] })
-                      }
-                    />
-                  )}
-                </Field>
-                <Field label="Reply">
-                  {(id) => (
-                    <SelectField
-                      id={id}
-                      options={REPLY_OPTIONS}
-                      value={filters.reply}
-                      onValueChange={(value) => change({ reply: value as DecidedFilters["reply"] })}
-                    />
-                  )}
-                </Field>
                 <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
                   <Field label="Product">
                     {(id) => (
@@ -856,7 +850,7 @@ function StoreDecidedTab({
             <ReviewFilters value={filters.state} onChange={(state) => change({ state })} />
           </ListControls>
           {!shopifyEmbedded ? savedViews : null}
-        </ReviewTools>
+        </div>
         {filters.reply === "private" ? (
           <span className="text-sm text-ds-muted">
             No replies are marked for site display. Check email delivery separately.
@@ -932,7 +926,11 @@ function StoreDecidedTab({
                           <tr>
                             {["Rating", "Review", "Customer", "Product", "Status", "Date"].map(
                               (label) => (
-                                <th scope="col" className="px-3 py-2 font-medium" key={label}>
+                                <th
+                                  scope="col"
+                                  className="whitespace-nowrap px-3 py-2 font-medium"
+                                  key={label}
+                                >
                                   {label}
                                 </th>
                               ),
@@ -1008,7 +1006,13 @@ function StoreDecidedTab({
         ) : null}
         <ReviewDrawer
           reloadList={resource.reload}
-          listUnavailable={listUnavailable || resource.refreshing}
+          listHold={
+            resource.refreshing || resource.status === "loading"
+              ? "checking"
+              : listUnavailable
+                ? "unavailable"
+                : undefined
+          }
           onReloadItem={() => {
             if (selected) {
               setForceRead(selected.session);

@@ -899,31 +899,7 @@ function ImportersTab() {
             </p>
           ) : null}
 
-          {!otherApp && payload.trim() && canCheck(format) ? (
-            <>
-              <FileCheck source={format} text={payload} />
-              {ready && <ServerPreview client={client} format={format} payload={payload} />}
-            </>
-          ) : (
-            <p className="text-xs text-ds-muted">
-              Check ratings, dates and publication status in the source file before importing.
-            </p>
-          )}
-          <p className="text-xs text-ds-muted">
-            Star ratings and dates stay as they are in the file. Reviews that were not live in the
-            other app wait for your decision.
-          </p>
-
           <ButtonRow>
-            <Button
-              variant="primary"
-              disabled={!ready || run.disabled}
-              onClick={() => {
-                if (format) void run.run(format, payload);
-              }}
-            >
-              Run import
-            </Button>
             <Button
               type="button"
               size="sm"
@@ -960,12 +936,87 @@ function ImportersTab() {
             </p>
           </SectionCard>
         )}
+        <div className="min-w-0 space-y-2">
+          <ResourceView resource={history} label="import history">
+            {(rows) =>
+              rows.length ? (
+                <DataTable
+                  label="Import history"
+                  rows={rows}
+                  rowId={(r) => r.batchId}
+                  columns={[
+                    {
+                      id: "source",
+                      label: "Source",
+                      phone: "primary",
+                      cell: (r) => IMPORT_VENDORS[r.source],
+                    },
+                    {
+                      id: "started",
+                      label: "Started",
+                      phone: "secondary",
+                      cell: (r) => time(r.startedAt),
+                    },
+                    {
+                      id: "status",
+                      label: "Status",
+                      phone: "value",
+                      cell: (r) => (
+                        <Badge tone={r.status === "failed" ? "err" : "neutral"}>
+                          {r.status === "completed"
+                            ? "Completed"
+                            : r.status === "failed"
+                              ? "Failed"
+                              : "Running"}
+                        </Badge>
+                      ),
+                    },
+                  ]}
+                />
+              ) : (
+                <p className="text-sm text-ds-muted">No imports yet.</p>
+              )
+            }
+          </ResourceView>
+          <Button variant="secondary" onClick={() => navigate("activity")}>
+            Import history in Activity
+          </Button>
+        </div>
+      </div>
+      <div className="min-w-0 space-y-3 lg:col-span-2">
+        {" "}
+        {!otherApp && payload.trim() && canCheck(format) ? (
+          <>
+            <FileCheck source={format} text={payload} />
+            {ready && <ServerPreview client={client} format={format} payload={payload} />}
+          </>
+        ) : (
+          <p className="text-xs text-ds-muted">
+            Check ratings, dates and publication status in the source file before importing.
+          </p>
+        )}
+        <p className="text-xs text-ds-muted">
+          Star ratings and dates stay as they are in the file. Reviews that were not live in the
+          other app wait for your decision.
+        </p>
+        <Button
+          variant="secondary"
+          disabled={!ready || run.disabled}
+          onClick={() => {
+            if (format) void run.run(format, payload);
+          }}
+        >
+          Run import
+        </Button>
       </div>
       {job.status === "finished" &&
       job.report.pictures?.ended !== "unsupported" &&
       (job.report.pictures || job.pictureSource) ? (
         <div className="lg:col-span-2">
-          <SectionCard title="Copy pictures">
+          <SectionCard
+            title="Copy pictures"
+            description="This action covers the whole import batch."
+          >
             {job.report.pictures ? (
               <dl className="divide-y divide-ds-line text-sm">
                 {[
@@ -989,52 +1040,6 @@ function ImportersTab() {
           </SectionCard>
         </div>
       ) : null}
-      <div className="lg:col-span-2">
-        <ResourceView resource={history} label="import history">
-          {(rows) =>
-            rows.length ? (
-              <DataTable
-                label="Import history"
-                rows={rows}
-                rowId={(r) => r.batchId}
-                columns={[
-                  {
-                    id: "source",
-                    label: "Source",
-                    phone: "primary",
-                    cell: (r) => IMPORT_VENDORS[r.source],
-                  },
-                  {
-                    id: "started",
-                    label: "Started",
-                    phone: "secondary",
-                    cell: (r) => time(r.startedAt),
-                  },
-                  {
-                    id: "status",
-                    label: "Status",
-                    phone: "value",
-                    cell: (r) => (
-                      <Badge tone={r.status === "failed" ? "err" : "neutral"}>
-                        {r.status === "completed"
-                          ? "Completed"
-                          : r.status === "failed"
-                            ? "Failed"
-                            : "Running"}
-                      </Badge>
-                    ),
-                  },
-                ]}
-              />
-            ) : (
-              <p className="text-sm text-ds-muted">No imports yet.</p>
-            )
-          }
-        </ResourceView>
-        <Button variant="secondary" onClick={() => navigate("activity")}>
-          Import history in Activity
-        </Button>
-      </div>
     </div>
   );
 }
@@ -2644,8 +2649,8 @@ export function DeliveriesTable(props: {
       />
     );
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
+    <div className="min-w-0">
+      <table className="w-full text-left text-sm tabular-nums max-sm:block max-sm:[&_tbody]:block max-sm:[&_thead]:sr-only max-sm:[&_tbody_tr]:grid max-sm:[&_tbody_tr]:grid-cols-2 max-sm:[&_tbody_tr]:gap-2 max-sm:[&_tbody_tr]:py-3">
         <thead className="text-xs text-ds-muted">
           <tr>
             <th className="py-1 pr-3 font-medium">Queued</th>
@@ -2665,8 +2670,11 @@ export function DeliveriesTable(props: {
                 <td className="py-2 pr-3">
                   {target ? partnerLabel(target.partner) : "Removed target"}
                 </td>
-                <td className="py-2 pr-3">{delivery.reviewCount}</td>
-                <td className="py-2 pr-3 whitespace-nowrap">
+                <td className="py-2 pr-3">
+                  <span className="sm:hidden">Reviews · </span>
+                  {delivery.reviewCount}
+                </td>
+                <td className="max-sm:col-span-2 sm:py-2 sm:pr-3">
                   <Badge className="whitespace-nowrap" tone={badge.tone}>
                     {badge.label}
                   </Badge>
@@ -2676,7 +2684,10 @@ export function DeliveriesTable(props: {
                     </p>
                   ) : null}
                 </td>
-                <td>{delivery.attempts}</td>
+                <td className="max-sm:col-start-2 max-sm:row-start-2 py-2">
+                  <span className="sm:hidden">Tries · </span>
+                  {delivery.attempts}
+                </td>
               </tr>
             );
           })}
@@ -2905,11 +2916,35 @@ function RetailTargets({ rating }: { rating: ReactNode }) {
           </p>
         </SectionCard>
         <div className="min-w-0 space-y-2 pt-4">
-          <p className="font-medium">Recent deliveries</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">Recent deliveries</p>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={deliveries.refreshing}
+              onClick={deliveries.reload}
+            >
+              Check deliveries
+            </Button>
+          </div>
           <ResourceView resource={deliveries} label="deliveries">
             {(rows) => (
               <ResourceView resource={targets} label="delivery targets">
-                {(list) => <DeliveriesTable deliveries={rows} targets={list} />}
+                {(list) => {
+                  const retrying = rows.filter((row) => row.status === "failed").length;
+                  return (
+                    <>
+                      {retrying > 0 && (
+                        <Badge tone="warn">
+                          {retrying === 1
+                            ? "One delivery will try again"
+                            : retrying + " deliveries will try again"}
+                        </Badge>
+                      )}
+                      <DeliveriesTable deliveries={rows} targets={list} />
+                    </>
+                  );
+                }}
               </ResourceView>
             )}
           </ResourceView>

@@ -261,7 +261,14 @@ export class ArchwayReviews extends ArchwayElement {
     const state = (body: HTMLElement) =>
       content.replaceChildren(
         h("slot"),
-        h("section", { class: "ar-box" }, heading, body, status, write),
+        h(
+          "section",
+          { class: "ar-box" },
+          heading,
+          body,
+          status,
+          write && h("div", { class: "ar-write" }, write),
+        ),
       );
     state(
       h(
@@ -531,22 +538,23 @@ export class ArchwayReviews extends ArchwayElement {
             empty ? null : write,
           ),
           empty
-            ? [list, status, write]
+            ? [list, status, write && h("div", { class: "ar-write" }, write)]
             : h(
                 "div",
                 { class: "ar-tools", part: "toolbar" },
                 h(
                   "div",
                   { class: "ar-row" },
+                  search,
                   sort,
                   variants.length ? variant : null,
                   chips,
-                  search,
                 ),
                 hint,
                 this.#s.topics.length ? topics : null,
               ),
         ),
+        !empty && this.#on("show-attributes") ? attrs : null,
         this.#strip(),
         empty
           ? null
@@ -554,13 +562,7 @@ export class ArchwayReviews extends ArchwayElement {
               "div",
               { class: "ar-cols" },
               reviewsPanel,
-              h(
-                "aside",
-                { class: "ar-tools" },
-                ratings,
-                this.#aiCard(),
-                this.#on("show-attributes") ? attrs : null,
-              ),
+              h("aside", { class: "ar-tools" }, this.#aiCard(), ratings),
             ),
         qaPanel,
       ),

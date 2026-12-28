@@ -131,6 +131,7 @@ export function BarTable(props: {
   readonly compact?: boolean;
   readonly names: string;
   readonly countLabel?: string;
+  readonly barLabel?: string;
   readonly values: string;
   readonly rows: readonly {
     readonly name: string;
@@ -152,7 +153,9 @@ export function BarTable(props: {
           <th scope="col" className="w-[38%] pb-2 text-left font-normal">
             {props.names}
           </th>
-          <td />
+          <th scope="col" className="pb-2 text-left font-normal">
+            {props.barLabel}
+          </th>
           <th scope="col" className="w-16 pb-2 text-right font-normal">
             {props.countLabel ?? "Reviews"}
           </th>

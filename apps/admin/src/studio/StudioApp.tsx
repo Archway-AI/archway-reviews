@@ -239,6 +239,13 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
         run: () => navigate("reviews", { tab: "queue" }),
       },
       {
+        id: "act:request",
+        icon: <Star size={16} />,
+        label: "Request reviews",
+        group: "Actions",
+        run: () => navigate("collect"),
+      },
+      {
         id: "act:reply",
         icon: <Reply size={16} />,
         label: "Reply to a published review",
@@ -724,14 +731,16 @@ function StudioFrame(props: {
         if (signal.aborted) return [];
         if (failed && !rows.length && !matches.length) throw Error("Search failed");
         matches.push(...rows);
-        return matches.map((c) => ({
+        if (rows.length)
+          matches.push(...commands.filter((c) => c.group === "Actions" && !matches.includes(c)));
+        return matches.map((c, index) => ({
           id: c.id,
           label: c.label,
           group: c.group === "Actions" ? "Do" : c.group,
           icon: c.icon ?? <Search size={16} />,
           detail: c.detail,
           onSelect: c.run,
-          ...(failed
+          ...(failed && index === 0
             ? {
                 detail: [c.detail, "Some records could not be loaded."].filter(Boolean).join(" · "),
               }
@@ -1047,6 +1056,7 @@ export function SignInScreen(props: {
         <Button
           variant={centered && !props.expired && reason !== "expired" ? "secondary" : "primary"}
           data-sign-in=""
+          className={props.expired || reason === "expired" ? "min-h-10" : undefined}
           onClick={() => {
             setPending(true);
             setStorageBlocked(false);

@@ -12,7 +12,6 @@ export function ReviewsHeader() {
           <Button
             size="sm"
             variant="secondary"
-            className="hidden sm:inline-flex"
             onClick={() => navigate("catalog", { tab: "importers" })}
           >
             Import

@@ -1,3 +1,4 @@
+import { percent } from "../src/studio/views/analytics/words.ts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
@@ -154,7 +155,7 @@ describe("Analytics", () => {
       ),
     );
     expect(rows).toEqual([
-      ["Product ID", "Submitted", "Published"],
+      ["Product", "Submitted", "Published"],
       [key, "Submitted3", "Published2 (67%)"],
       [numeric, "Submitted2", "Published0 (0%)"],
     ]);
@@ -256,4 +257,10 @@ describe("Analytics", () => {
       }
     }
   });
+});
+
+it("distinguishes small nonzero shares from zero", () => {
+  expect(percent(0, 1204)).toBe("0%");
+  expect(percent(1, 1204)).toBe("<1%");
+  expect(percent(11, 1204)).toBe("<1%");
 });

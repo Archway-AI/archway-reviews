@@ -37,3 +37,22 @@ it("confirms the checked settings file and refuses to reapply a stale comparison
     view.unmount();
   }
 });
+
+it("keeps a failed request delay check next to the editor until the text changes", async () => {
+  const view = mount(<ConfigPanel />, { client: createSampleReviewsAdminClient() });
+  try {
+    await settle();
+    const area = view.container.querySelector("textarea")!;
+    const doc = JSON.parse(area.value);
+    doc.resources.request_policy.delay_days = 400;
+    setValue(area, JSON.stringify(doc));
+    click(byText(view.container, "button", "Check"));
+    await settle();
+    expect(view.container.querySelector("[data-check-error]")?.textContent).toContain("365");
+    expect(view.runtime.notify).not.toHaveBeenCalled();
+    setValue(area, JSON.stringify({ ...doc, resources: {} }));
+    expect(view.container.querySelector("[data-check-error]")).toBeNull();
+  } finally {
+    view.unmount();
+  }
+});

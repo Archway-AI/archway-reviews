@@ -14,7 +14,7 @@ import {
 } from "@archwayai/ui";
 import { SelectField } from "@archwayai/ui";
 import { Badge, Button, Switch } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   type CustomQuestion,
   type CustomQuestionInput,
@@ -416,7 +416,7 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
     body = <p className="text-xs text-ds-muted">Add options to see them here.</p>;
   } else if (draft.kind === "multi_choice") {
     body = (
-      <ul className="min-w-0 space-y-1.5">
+      <ul className="flex min-w-0 flex-wrap gap-x-4 gap-y-2">
         {options.map((option) => (
           <li key={option}>
             <label className="flex items-center gap-2 text-sm">
@@ -457,7 +457,7 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
       >
         {draft.kind === "single_choice" ? "What shoppers see" : "Preview"}
       </p>
-      <fieldset className="min-w-0 space-y-2">
+      <fieldset className="min-w-0 space-y-2 [&_.aui-radio-group]:flex [&_.aui-radio-group]:flex-wrap [&_.aui-radio-group]:gap-3">
         <legend className="text-sm font-medium text-ds-foreground">
           {prompt}
           {draft.required ? (
@@ -475,7 +475,13 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
           answer.
         </p>
       ) : null}
-      <p className="text-xs text-ds-dim">Shoppers can answer on any review they write.</p>
+      <p className="text-xs text-ds-dim">
+        {draft.scope === "variants"
+          ? "Only orders for a selected variant can include this question."
+          : draft.scope === "products"
+            ? "Only reviews of selected products include this question."
+            : "Shoppers can answer on any review they write."}
+      </p>
     </div>
   );
 }
@@ -503,6 +509,7 @@ function OptionsEditor(props: {
           id={id}
           rows={2}
           className={inputClass}
+          aria-invalid={!!props.error}
           value={text}
           onChange={(event) => {
             setText(event.target.value);
@@ -568,6 +575,7 @@ function QuestionProducts(props: {
               id={id}
               rows={2}
               className={inputClass}
+              aria-invalid={!!props.error}
               value={props.value}
               onChange={(event) => props.onChange(event.target.value)}
             />
@@ -613,6 +621,8 @@ export function QuestionEditor(props: {
 }) {
   const { client } = useStudio();
   const formId = useId();
+  const form = useRef<HTMLFormElement>(null);
+  const catalog = useCatalogProducts();
   const leave = useLeaveDraft();
   const { editing } = props;
   const [confirming, setConfirming] = useState(false);
@@ -633,6 +643,10 @@ export function QuestionEditor(props: {
     { success: editing ? "Question saved" : "Question added", onSuccess: props.onDone },
   );
   const failure = questionFailure(save.error);
+  useEffect(() => {
+    if (save.error)
+      form.current?.querySelector<HTMLElement>('[aria-invalid="true"]:not([disabled])')?.focus();
+  }, [save.error]);
   const scaleField = (
     field: "lowLabel" | "midLabel" | "highLabel",
     label: string,
@@ -644,6 +658,7 @@ export function QuestionEditor(props: {
           id={id}
           maxLength={36}
           className={inputClass}
+          aria-invalid={!!fieldError(failure, field)}
           value={draft[field]}
           onChange={(event) => set({ [field]: event.target.value })}
         />
@@ -714,6 +729,7 @@ export function QuestionEditor(props: {
         discard={props.onDone}
       />
       <form
+        ref={form}
         id={formId}
         className="grid min-w-0 gap-3"
         noValidate
@@ -747,6 +763,7 @@ export function QuestionEditor(props: {
                 id={id}
                 maxLength={200}
                 className={inputClass}
+                aria-invalid={!!fieldError(failure, "helpText")}
                 value={draft.helpText}
                 onChange={(event) => set({ helpText: event.target.value })}
               />
@@ -762,6 +779,7 @@ export function QuestionEditor(props: {
                 id={id}
                 maxLength={60}
                 className={inputClass}
+                aria-invalid={!!fieldError(failure, "label")}
                 value={draft.label}
                 onChange={(event) =>
                   set({
@@ -786,6 +804,7 @@ export function QuestionEditor(props: {
                 id={id}
                 maxLength={49}
                 className={`${inputClass} font-mono text-xs`}
+                aria-invalid={!!fieldError(failure, "attributeKey")}
                 value={draft.attributeKey}
                 disabled={editing !== null}
                 onChange={(event) => {
@@ -841,6 +860,7 @@ export function QuestionEditor(props: {
                   min={1}
                   max={MAX_SELECTIONS}
                   className={`${inputClass} tabular-nums`}
+                  aria-invalid={!!fieldError(failure, "maxSelections")}
                   value={draft.maxSelections}
                   onChange={(event) => set({ maxSelections: event.target.value })}
                 />
@@ -875,6 +895,24 @@ export function QuestionEditor(props: {
           </Field>
           {draft.scope === "variants" ? (
             <>
+              <Field label="Product">
+                {(id) => (
+                  <ProductPicker
+                    id={id}
+                    placeholder="Choose a product"
+                    value={
+                      draft.variantProductId
+                        ? {
+                            id: draft.variantProductId,
+                            name: catalogName(catalog, draft.variantProductId) ?? null,
+                          }
+                        : null
+                    }
+                    pageReviews={[]}
+                    onChange={(product) => set({ variantProductId: product?.id ?? "" })}
+                  />
+                )}
+              </Field>
               <Field
                 label="Product ID"
                 hint="Use the product ID from your store."
@@ -884,6 +922,8 @@ export function QuestionEditor(props: {
                   <input
                     id={id}
                     className={`${inputClass} font-mono text-xs`}
+                    aria-required="true"
+                    aria-invalid={!!fieldError(failure, "variantProductId")}
                     value={draft.variantProductId}
                     onChange={(event) => set({ variantProductId: event.target.value })}
                   />
@@ -899,6 +939,8 @@ export function QuestionEditor(props: {
                     id={id}
                     rows={4}
                     className={`${inputClass} font-mono text-xs`}
+                    aria-required="true"
+                    aria-invalid={!!fieldError(failure, "variantIds")}
                     value={draft.variantIds}
                     onChange={(event) => set({ variantIds: event.target.value })}
                   />

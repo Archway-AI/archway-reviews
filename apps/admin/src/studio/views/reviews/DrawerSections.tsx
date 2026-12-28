@@ -798,8 +798,8 @@ export function ReplyComposer(props: {
       errorShownInline: (error) => !(error instanceof ReviewsAdminApiError) || error.status >= 500,
       success: ({ fresh }) =>
         fresh()
-          ? "AI draft added. Review it before sending."
-          : "AI draft discarded because the review or reply changed.",
+          ? "Assistant draft added. Review it before sending."
+          : "Assistant draft discarded because the review or reply changed.",
       onSuccess: ({ draftBody, source, fresh }) => {
         if (!fresh()) return;
         setBody(draftBody);
@@ -811,32 +811,47 @@ export function ReplyComposer(props: {
 
   // The action clears its last error as soon as a retry starts. Delivery is still uncertain.
   const checkDelivery = historyCheck > 0;
+  const emailInDoubt =
+    props.item.unconfirmedEmail ||
+    (checkDelivery && openHere.some((attempt) => attempt.to !== null));
   const submit = (
-    <Button
-      size="sm"
-      variant={canSend && !draft.pending ? "primary" : "secondary"}
-      disabled={!canSend || send.disabled || draft.pending}
-      onClick={() => void send.run()}
-    >
-      {send.pending
-        ? "Sending…"
-        : shownOnSite && emailed
-          ? "Post and email"
-          : emailed
-            ? "Send email"
-            : "Post reply"}
-    </Button>
+    <>
+      <Button
+        size="sm"
+        variant={canSend && !draft.pending && !emailInDoubt ? "primary" : "secondary"}
+        disabled={!canSend || send.disabled || draft.pending}
+        onClick={() => void send.run()}
+      >
+        {send.pending
+          ? "Sending…"
+          : shownOnSite && emailed
+            ? "Post and email"
+            : emailed
+              ? "Send email"
+              : "Post reply"}
+      </Button>
+      {aiReview !== "manual" && (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={send.pending || draft.pending}
+          onClick={clearDraft}
+        >
+          Discard draft
+        </Button>
+      )}
+    </>
   );
   return (
     <ReviewSection
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
-      {props.item.unconfirmedEmail && (
+      {emailInDoubt && (
         <div className="space-y-2">
           <p role="status" className="text-sm text-ds-warning">
-            An earlier email for this review may have gone through. Check delivery before sending
-            another reply.
+            <strong>Delivery unconfirmed.</strong> An earlier email for this review may have gone
+            through. Check delivery before sending another reply.
           </p>
           <Button size="sm" variant="secondary" onClick={() => invalidate()}>
             Refresh email status
@@ -872,8 +887,9 @@ export function ReplyComposer(props: {
       />
       {privateDraft && (
         <p role="status" className="text-sm">
-          Private email only. {aiReview === "manual" ? "Clear the draft" : "Discard the AI draft"}{" "}
-          to change destinations.
+          Private email only.{" "}
+          {aiReview === "manual" ? "Clear the draft" : "Discard the Assistant draft"} to change
+          destinations.
         </p>
       )}
       <DraftGuard dirty={body !== "" || recipientEmail !== ""} discard={clearDraft} />
@@ -923,18 +939,19 @@ export function ReplyComposer(props: {
       ) : null}
       {sourceUnavailable && (
         <p role="status" className="text-sm">
-          AI replies are paused until the latest review is available.
+          Assistant replies are paused until the latest review is available.
         </p>
       )}
       {aiReview !== "manual" ? (
         <div className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
-          <Badge tone="agent">AI draft, review before sending</Badge>
+          <Badge tone="agent">Assistant draft, review before sending</Badge>
           <p>
             Check refunds, replacements and delivery promises against your records. Remove anything
             you can’t confirm.
           </p>
           {!stale && !sourceUnavailable && (
             <div className="flex flex-wrap gap-2 empty:hidden">
+              <span className="text-[13px] text-ds-muted">Find words in this draft</span>
               {DRAFT_TERMS.map(([label, pattern]) => {
                 if (!pattern.test(body)) return null;
                 return (
@@ -996,14 +1013,6 @@ export function ReplyComposer(props: {
             />
             <span>I checked this reply against the review and our records.</span>
           </label>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={send.pending || draft.pending}
-            onClick={clearDraft}
-          >
-            Discard AI draft
-          </Button>
         </div>
       ) : null}
       <div
@@ -1039,7 +1048,7 @@ export function ReplyComposer(props: {
               type="email"
               autoComplete="off"
               aria-invalid={showEmailError}
-              className={`${inputClass} aria-invalid:border-ds-danger aria-invalid:focus-visible:outline-ds-danger`}
+              className={`${inputClass} scroll-my-32 aria-invalid:border-ds-danger aria-invalid:focus-visible:outline-ds-danger`}
               readOnly={send.pending}
               value={recipientEmail}
               onChange={(event) => setRecipientEmail(event.target.value)}
@@ -1060,7 +1069,7 @@ export function ReplyComposer(props: {
               <strong className="font-semibold text-ds-foreground">
                 Check the reply before sending
               </strong>{" "}
-              A lead can review the warning and send.
+              Only a lead can override a false alarm. Do not send an offer to change a review.
             </p>
             {lint.hits.map((hit) => (
               <p key={hit.rule} className="text-ds-warning">
@@ -1114,7 +1123,21 @@ export function ReplyComposer(props: {
         </p>
       ) : null}
       {props.history}
-      {props.footer ? createPortal(submit, props.footer) : submit}
+      {props.footer
+        ? createPortal(
+            <>
+              {emailInDoubt && emailed && (
+                <p className="basis-full text-[13px] leading-[18px] text-ds-warning">
+                  {same
+                    ? "Check delivery first. Trying again unchanged retries the same reply."
+                    : "Check delivery first. A new email may reach the buyer twice."}
+                </p>
+              )}
+              {submit}
+            </>,
+            props.footer,
+          )
+        : submit}
     </ReviewSection>
   );
 }
@@ -1202,18 +1225,28 @@ export function TranslateReview(props: {
               </select>
             )}
           </Field>
-          {outcome?.kind === "failure" ? (
-            <p
-              role="alert"
-              data-translate-status=""
-              className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[0.8125rem] text-ds-muted"
-            >
-              <TriangleAlert aria-hidden className="inline size-4 text-ds-danger" />{" "}
-              <strong className="text-sm font-medium text-ds-foreground">
-                {outcome.message.split(". ")[0]}.
-              </strong>{" "}
-              {outcome.message.split(". ").slice(1).join(". ")}
+          {translate.pending ? (
+            <p role="status" className="text-[13px] text-ds-muted">
+              Translating…
             </p>
+          ) : null}
+          {outcome?.kind === "failure" ? (
+            <div className="space-y-2">
+              <p dir="auto" className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
+                {props.item.body}
+              </p>
+              <p
+                role="alert"
+                data-translate-status=""
+                className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[0.8125rem] text-ds-muted"
+              >
+                <TriangleAlert aria-hidden className="inline size-4 text-ds-danger" />{" "}
+                <strong className="text-sm font-medium text-ds-foreground">
+                  {outcome.message.split(". ")[0]}.
+                </strong>{" "}
+                {outcome.message.split(". ").slice(1).join(". ")}
+              </p>
+            </div>
           ) : null}
         </>
       )}
@@ -1230,7 +1263,7 @@ export function TranslateReview(props: {
             disabled={translate.disabled}
             onClick={() => void translate.run(targetLang)}
           >
-            {translate.pending ? "Translating…" : "Translate"}
+            Translate
           </Button>
         </div>
       ) : null}

@@ -13,7 +13,7 @@ function flagReason(flag: FlagView) {
   return FLAG_CHECK_LABELS[flag.check];
 }
 import { ReviewAccessGate } from "./ReviewAccessGate.tsx";
-import { ReviewTools, ReviewFilters } from "./ReviewFilters.tsx";
+import { ReviewFilters } from "./ReviewFilters.tsx";
 import { ListControls, Switch } from "@archwayai/ui";
 import {
   Badge,
@@ -1333,7 +1333,7 @@ function StoreQueue({
   return (
     <>
       {header}
-      <ReviewTools>
+      <div className="min-w-0">
         <ListControls
           label="Search loaded reviews"
           placeholder="Search reviews, titles or authors"
@@ -1360,7 +1360,7 @@ function StoreQueue({
             onChange={(state) => (onFilter ? onFilter(state) : setTab("published"))}
           />
         </ListControls>
-      </ReviewTools>
+      </div>
       <p className="text-[13px] leading-[18px] text-ds-dim">
         <span className="hidden sm:inline">Star ratings stay hidden until you decide.</span>
         <span className="sm:hidden">Stars stay hidden in Waiting to keep decisions fair.</span>

@@ -1,7 +1,7 @@
 import { analyticsKey } from "./analytics/words.ts";
 import { RequestPreview } from "./RequestPreview.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@archwayai/ui/ui";
-import { RadioGroup, Disclosure } from "@archwayai/ui";
+import { Badge, RadioGroup, Disclosure } from "@archwayai/ui";
 import { fromHundredths, toHundredths } from "../../hundredths.ts";
 import { rewardLabel } from "./reward.ts";
 export { rewardLabel } from "./reward.ts";
@@ -289,8 +289,30 @@ export function RequestPolicyForm(props: {
   const set = <K extends keyof RequestPolicyConfig>(key: K, value: RequestPolicyConfig[K]) =>
     onChange({ ...draft, [key]: value });
   return (
-    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
       <div className="min-w-0 space-y-4">
+        <SectionCard title="Who we ask">
+          <div>
+            <PolicySelect
+              label="Customers"
+              value={draft.consentMode}
+              options={[
+                { value: "subscribed_only", label: "Everyone who gets marketing email" },
+                {
+                  value: "existing_customer_optout",
+                  label: "Existing customers unless they opt out",
+                },
+              ]}
+              onChange={(value) => set("consentMode", value)}
+            />
+          </div>
+          <ExcludedProductsField
+            setText={setText}
+            products={props.products}
+            value={draft.excludedProductIds}
+            onChange={(value) => set("excludedProductIds", value)}
+          />
+        </SectionCard>
         <SectionCard
           title="When to ask"
           actions={
@@ -361,31 +383,45 @@ export function RequestPolicyForm(props: {
             onChange={(value) => set("reminders", value)}
           />
         </SectionCard>
-        <SectionCard title="Who we ask">
-          <div>
-            <PolicySelect
-              label="Customers"
-              value={draft.consentMode}
-              options={[
-                { value: "subscribed_only", label: "Everyone who gets marketing email" },
-                {
-                  value: "existing_customer_optout",
-                  label: "Existing customers unless they opt out",
-                },
-              ]}
-              onChange={(value) => set("consentMode", value)}
-            />
-          </div>
-          <ExcludedProductsField
-            setText={setText}
-            products={props.products}
-            value={draft.excludedProductIds}
-            onChange={(value) => set("excludedProductIds", value)}
-          />
-        </SectionCard>
+        <RequestPreview policy={draft} />
       </div>
       <div className="min-w-0 space-y-4">
-        <SectionCard title="Email">
+        <SectionCard title="Sending settings">
+          <PolicySelect
+            label="Sending method"
+            value={draft.senderAdapter}
+            options={SENDER_OPTIONS}
+            onChange={(value) => set("senderAdapter", value)}
+          />
+          <PolicySelect
+            label="Count the delay from"
+            value={draft.delayBasis}
+            options={[
+              { value: "delivered", label: "Delivery" },
+              { value: "fulfilled", label: "Fulfilment" },
+            ]}
+            onChange={(value) => set("delayBasis", value)}
+          />
+          <Field
+            label="Sender domain"
+            hint="Use a verified sender domain for your own address."
+            error={errors.senderDomain ?? null}
+          >
+            {(id) => (
+              <input
+                id={id}
+                className={inputClass}
+                autoComplete="off"
+                value={draft.senderDomain ?? ""}
+                onChange={(event) =>
+                  set(
+                    "senderDomain",
+                    event.currentTarget.value === "" ? null : event.currentTarget.value,
+                  )
+                }
+              />
+            )}
+          </Field>
           <Field label="From" error={errors.senderName ?? null}>
             {(id) => (
               <input
@@ -441,55 +477,8 @@ export function RequestPolicyForm(props: {
               See the email
             </Button>
           ) : null}
-          <Disclosure
-            open={
-              !!(
-                !draft.senderDomain ||
-                errors.senderDomain ||
-                errors.excludedProductIds ||
-                errors.senderAdapter
-              )
-            }
-            openOnError
-            summary="More"
-          >
+          <Disclosure open={!!errors.excludedProductIds} openOnError summary="For developers">
             <div className="space-y-3 pt-3">
-              {" "}
-              <PolicySelect
-                label="Sending method"
-                value={draft.senderAdapter}
-                options={SENDER_OPTIONS}
-                onChange={(value) => set("senderAdapter", value)}
-              />
-              <PolicySelect
-                label="Count the delay from"
-                value={draft.delayBasis}
-                options={[
-                  { value: "delivered", label: "Delivery" },
-                  { value: "fulfilled", label: "Fulfilment" },
-                ]}
-                onChange={(value) => set("delayBasis", value)}
-              />
-              <Field
-                label="Sender domain"
-                hint="Use a verified sender domain for your own address."
-                error={errors.senderDomain ?? null}
-              >
-                {(id) => (
-                  <input
-                    id={id}
-                    className={inputClass}
-                    autoComplete="off"
-                    value={draft.senderDomain ?? ""}
-                    onChange={(event) =>
-                      set(
-                        "senderDomain",
-                        event.currentTarget.value === "" ? null : event.currentTarget.value,
-                      )
-                    }
-                  />
-                )}
-              </Field>
               <label className="block text-sm">
                 Product IDs to leave out, one per line
                 {errors.excludedProductIds ? (
@@ -500,7 +489,7 @@ export function RequestPolicyForm(props: {
                 <textarea
                   aria-label="Product IDs, one per line"
                   rows={3}
-                  className={`${inputClass} font-mono text-xs`}
+                  className={`${inputClass} text-sm`}
                   value={text}
                   onChange={(event) => {
                     setText(event.currentTarget.value);
@@ -514,11 +503,10 @@ export function RequestPolicyForm(props: {
                   }}
                 />
               </label>
-              <RequestPreview policy={draft} />
-              {props.details}
             </div>
           </Disclosure>
         </SectionCard>
+        {props.details}
         {props.reward}
       </div>
     </div>
@@ -706,7 +694,8 @@ export function SmsPolicyForm(props: {
             <textarea
               id={id}
               rows={3}
-              className={inputClass}
+              className={`${inputClass} aria-invalid:border-ds-danger aria-invalid:focus-visible:outline-ds-danger`}
+              aria-invalid={!!errors.messageTemplate}
               value={sms.messageTemplate}
               onChange={(event) => set("messageTemplate", event.currentTarget.value)}
             />
@@ -1039,31 +1028,6 @@ function EmailPreview(props: {
         </div>
       }
     >
-      <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
-        <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
-          <span className="text-ds-muted">Subject: </span>
-          <span
-            data-email-subject=""
-            dir="auto"
-            lang={props.override ?? props.storeLocale}
-            className="font-medium text-ds-foreground"
-          >
-            {props.subject}
-          </span>
-        </p>
-        <div className="overflow-x-auto sm:p-3">
-          <iframe
-            title="Email preview"
-            sandbox=""
-            srcDoc={props.html.replace(
-              "</head>",
-              "<style>body>table>tbody>tr>td>table{max-width:440px!important}td{text-align:center}table{margin-inline:auto}</style></head>",
-            )}
-            data-preview-device={device}
-            className={`mx-auto block h-[720px] shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
-          />
-        </div>
-      </div>
       <Field
         label="Preview language"
         hint="Applies to this preview and test email only. Customer emails use the store language."
@@ -1087,7 +1051,32 @@ function EmailPreview(props: {
             ))}
           </select>
         )}
-      </Field>{" "}
+      </Field>
+      <div className="min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-subtle">
+        <p className="border-b border-ds-line bg-ds-card px-3 py-2 text-sm">
+          <span className="text-ds-muted">Subject: </span>
+          <span
+            data-email-subject=""
+            dir="auto"
+            lang={props.override ?? props.storeLocale}
+            className="font-medium text-ds-foreground"
+          >
+            {props.subject}
+          </span>
+        </p>
+        <div className="overflow-x-auto sm:p-3">
+          <iframe
+            title="Email preview"
+            sandbox=""
+            srcDoc={props.html.replace(
+              "</head>",
+              "<style>body>table>tbody>tr>td>table{max-width:440px!important}td{text-align:center}table{margin-inline:auto}</style></head>",
+            )}
+            data-preview-device={device}
+            className={`mx-auto block h-[920px] sm:h-[820px] shrink-0 rounded-ds-sm border-0 bg-white ${FRAME_WIDTH[device]}`}
+          />
+        </div>
+      </div>
     </SectionCard>
   );
 }
@@ -1323,6 +1312,14 @@ function EmailTemplateEditor(props: {
             }
           />
         </SectionCard>
+        <TestSendCard
+          onStep={setStep}
+          eventOnly={policy.senderAdapter === "klaviyo_event"}
+          locale={locale}
+          draft={draft}
+          step={step}
+          invalid={invalid}
+        />
       </div>
       <div className="min-w-0 space-y-4 lg:self-start">
         <EmailPreview
@@ -1333,14 +1330,6 @@ function EmailTemplateEditor(props: {
           html={email.html}
           step={step}
           onStep={setStep}
-        />
-        <TestSendCard
-          onStep={setStep}
-          eventOnly={policy.senderAdapter === "klaviyo_event"}
-          locale={locale}
-          draft={draft}
-          step={step}
-          invalid={invalid}
         />
       </div>
     </div>
@@ -1610,7 +1599,11 @@ export function IncentiveForm(props: {
           Reviewers must attach media to earn the reward, whatever their rating.
         </p>
       ) : null}
-      <Field label="Shown beside the review" error={errors.disclosureText ?? null}>
+      <Field
+        label="Shown beside the review"
+        hint="Disclose the reward. Never require a positive review."
+        error={errors.disclosureText ?? null}
+      >
         {(id) => (
           <textarea
             id={id}
@@ -1846,7 +1839,11 @@ export function IssuancesTable(props: { readonly rows: readonly AdminIncentiveIs
                   Review <code className="whitespace-normal break-all">{row.reviewId}</code>
                 </Disclosure>
               </td>
-              <td className="px-2 py-2">{STATE_LABELS[row.state]}</td>
+              <td className="px-2 py-2">
+                <Badge tone={row.state === "issued" ? "ok" : "idle"}>
+                  {STATE_LABELS[row.state]}
+                </Badge>
+              </td>
               <td className="px-2 py-2">{formatTime(row.expiresAt)}</td>
             </tr>
           ))}

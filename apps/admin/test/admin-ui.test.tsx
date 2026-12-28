@@ -226,7 +226,7 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
         }}
       />,
     );
-    expect(croHtml).toContain("Orders per 100 shoppers");
+    expect(croHtml).toContain("Orders per 100 sessions");
     expect(croHtml).toContain("Rating plus trust grid");
     expect(croHtml).toContain("rating_plus_trust_grid");
     expect(croHtml).toContain("+20.0%");

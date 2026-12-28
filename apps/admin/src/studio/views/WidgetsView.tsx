@@ -997,7 +997,7 @@ export function ThemeEditorCard(props: {
       description="Opens your theme editor with each block ready to add."
     >
       {props.status.host.shopDomain ? (
-        <ul className="min-w-0 space-y-3">
+        <ul className="min-w-0 divide-y divide-ds-line [&>li]:py-4">
           {items.map((item, index) => (
             <li
               key={item.label}
@@ -1007,7 +1007,7 @@ export function ThemeEditorCard(props: {
                 <p className="text-sm font-medium">
                   {index + 1}. {item.label}
                 </p>
-                <span className="min-w-0 text-sm text-ds-muted">{item.hint}</span>
+                <span className="min-w-0 text-[13px] text-ds-muted">{item.hint}</span>
               </div>
               {item.href ? (
                 <div className="flex items-center gap-2">
@@ -1406,7 +1406,7 @@ function DisplayTab(props: {
           subject="Widget settings"
         />
       </aside>
-      <div className="min-w-0 space-y-3 order-first lg:sticky lg:top-4 lg:self-start">
+      <div className="min-w-0 space-y-3 lg:order-first lg:sticky lg:top-4 lg:self-start">
         {display ? (
           <>
             {controls}

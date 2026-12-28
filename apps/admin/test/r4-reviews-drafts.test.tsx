@@ -91,6 +91,10 @@ describe("P2-2 Draft reply follows the tenant gate", () => {
     click(container.querySelector('[aria-label="Show publicly on site"]')!);
     setValue(draft, "An updated private response.");
     expect(container.textContent).toContain("Check delivery");
+    expect(container.textContent).toContain("Refresh email status");
+    expect(byText<HTMLButtonElement>(container, "button", "Send email").dataset.variant).toBe(
+      "secondary",
+    );
     send();
     await settle();
     expect(postReply.mock.calls.map(([, input]) => [input.shownOnSite, input.emailed])).toEqual([
@@ -344,7 +348,7 @@ describe("Checking AI replies against the buyer's review", () => {
       expect(check().hasAttribute("disabled")).toBe(true);
       click(check());
       expect(send.disabled).toBe(true);
-      click(byText(container, "button", "Discard AI draft"));
+      click(byText(container, "button", "Discard draft"));
       setValue(textareaByLabel(container, "Reply"), "Manual reply.");
       click(send);
       await settle();
@@ -558,7 +562,7 @@ describe("Checking AI replies against the buyer's review", () => {
     await settle();
     expect(runtime.invalidate).toHaveBeenCalledOnce();
     expect(textareaByLabel(container, "Reply").value).toBe("A manual reply.");
-    expect(container.textContent).not.toContain("Discard AI draft");
+    expect(container.textContent).not.toContain("Discard draft");
     expect(byText<HTMLButtonElement>(container, "button", "Post reply").disabled).toBe(false);
   });
 
@@ -570,7 +574,7 @@ describe("Checking AI replies against the buyer's review", () => {
     setValue(field, message);
     expect(send.disabled).toBe(true);
     expect(check().getAttribute("aria-checked")).toBe("false");
-    click(byText(container, "button", "Discard AI draft"));
+    click(byText(container, "button", "Discard draft"));
     expect(postReply).not.toHaveBeenCalled();
     const manual = textareaByLabel(container, "Reply");
     expect(manual.value).toBe("");
@@ -742,7 +746,7 @@ describe("P2-9 late replies never erase a newer draft", () => {
     gate.resolve({ ...(await sample.draftAiReply(item.id)), draftBody: "Machine wording." });
     await settle();
     expect(textareaByLabel(container, "Reply").value).toBe("Machine wording.");
-    expect(container.textContent).toContain("AI draft, review before sending");
+    expect(container.textContent).toContain("Assistant draft, review before sending");
   });
 
   it("keeps an answer edited while it is posting", async () => {
@@ -881,6 +885,22 @@ describe("Team templates", () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
+  it("explains an entirely withheld library without inviting a moderator to choose", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
+      version: 4,
+      templates: [previous[0]!],
+      canManage: false,
+    });
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    click(byText(container, "button", "Open reply templates"));
+    await settle();
+    expect(container.textContent).toContain("Ask a store lead");
+    expect(container.textContent).not.toContain("Choose a draft");
+    expect(container.textContent).not.toContain("Use draft");
+    expect(container.textContent).not.toContain(previous[0]!.body);
+  });
+
   it("keeps only safe drafts available to a moderator reading an older library", async () => {
     const client = createSampleReviewsAdminClient();
     vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
@@ -891,12 +911,31 @@ describe("Team templates", () => {
     const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
     click(byText(container, "button", "Open reply templates"));
     await settle();
+    expect(container.textContent).toContain("Ask a store lead");
+    expect(container.textContent).toContain("Choose a draft");
     expect(container.textContent).not.toContain(previous[0]!.body);
     expect(container.textContent).not.toContain(previous[2]!.body);
     expect(container.textContent).not.toContain("Revise");
     click(byText(container, "button", "Use draft"));
     expect(textareaByLabel(container, "Reply").value).toBe("Gracias.");
   });
+  it("explains the draft lock before the first disabled template", async () => {
+    const client = createSampleReviewsAdminClient();
+    vi.spyOn(client, "getReplyTemplates").mockResolvedValue({
+      version: 1,
+      canManage: false,
+      templates: [{ name: "Thanks", channel: "public", body: "Thank you." }],
+    });
+    const { container } = show(<ReplyComposer item={await publishedItem()} />, { client });
+    setValue(textareaByLabel(container, "Reply"), "Unfinished");
+    click(byText(container, "button", "Open reply templates"));
+    await settle();
+    expect(byText<HTMLButtonElement>(container, "button", "Use draft").disabled).toBe(true);
+    expect(container.textContent).toMatch(
+      /Clear your draft before inserting a template\.[\s\S]*Use draft/,
+    );
+  });
+
   it("creates a private draft, requires a new recipient, and only sends on explicit action", async () => {
     const client = createSampleReviewsAdminClient();
     const postReply = vi.spyOn(client, "postReply");

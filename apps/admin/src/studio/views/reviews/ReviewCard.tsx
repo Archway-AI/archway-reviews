@@ -95,9 +95,6 @@ export function ReviewCard(props: {
           <Badge tone="warn">{item.affiliation === "employee" ? "Employee" : "Affiliated"}</Badge>
         ) : null}
         {item.incentiveDisclosed ? <Badge tone="neutral">Incentive disclosed</Badge> : null}
-        <span className="ml-auto text-xs whitespace-nowrap text-ds-muted tabular-nums">
-          {props.formatTime(item.submittedAt)}
-        </span>
       </div>
 
       <div className="min-w-0 space-y-1">
@@ -106,6 +103,40 @@ export function ReviewCard(props: {
             {title}
           </h3>
         ) : null}
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
+          <span className="font-medium text-ds-foreground [overflow-wrap:anywhere]">{author}</span>
+          <span aria-hidden="true">·</span>
+          <span
+            data-review-product=""
+            title={item.productId ?? undefined}
+            className="max-w-full min-w-0 truncate"
+          >
+            {product}
+          </span>
+          <span aria-hidden="true">·</span>{" "}
+          <span className="text-xs whitespace-nowrap text-ds-muted tabular-nums">
+            {props.formatTime(item.submittedAt)}
+          </span>
+          {sourceLabel ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{sourceLabel}</span>
+            </>
+          ) : null}
+          {item.attributes.map((attribute) => (
+            <Badge key={attribute.attributeKey} tone="neutral" className="max-w-full">
+              <span className="truncate">
+                {attribute.attributeLabel}: {attribute.valueText}
+              </span>
+            </Badge>
+          ))}
+          {item.mediaCount > 0 ? (
+            <Badge tone="neutral" className="tabular-nums">
+              {plural(item.mediaCount, "photo or video", "photos or videos")}
+            </Badge>
+          ) : null}
+        </div>
+
         <p
           data-review-body=""
           className="max-w-[72ch] text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]"
@@ -145,36 +176,6 @@ export function ReviewCard(props: {
           </div>
         </div>
       ) : null}
-
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
-        <span className="font-medium text-ds-foreground [overflow-wrap:anywhere]">{author}</span>
-        <span aria-hidden="true">·</span>
-        <span
-          data-review-product=""
-          title={item.productId ?? undefined}
-          className="max-w-full min-w-0 truncate"
-        >
-          {product}
-        </span>
-        {sourceLabel ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span>{sourceLabel}</span>
-          </>
-        ) : null}
-        {item.attributes.map((attribute) => (
-          <Badge key={attribute.attributeKey} tone="neutral" className="max-w-full">
-            <span className="truncate">
-              {attribute.attributeLabel}: {attribute.valueText}
-            </span>
-          </Badge>
-        ))}
-        {item.mediaCount > 0 ? (
-          <Badge tone="neutral" className="tabular-nums">
-            {plural(item.mediaCount, "photo or video", "photos or videos")}
-          </Badge>
-        ) : null}
-      </div>
 
       {interactive || item.replyCount > 0 ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-ds-line pt-3">

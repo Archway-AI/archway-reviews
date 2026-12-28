@@ -54,6 +54,7 @@ export function TextField(props: {
 }
 
 export function NumberField(props: {
+  readonly unit?: string;
   readonly label: string;
   readonly value: number;
   readonly onChange: (value: number) => void;
@@ -67,17 +68,20 @@ export function NumberField(props: {
       {...(props.hint ? { hint: props.hint } : {})}
     >
       {(id) => (
-        <input
-          id={id}
-          type="number"
-          inputMode="numeric"
-          className={`${inputClass} tabular-nums sm:max-w-32`}
-          value={Number.isFinite(props.value) ? props.value : ""}
-          onChange={(event) => {
-            const raw = event.currentTarget.value;
-            props.onChange(raw === "" ? Number.NaN : Number(raw));
-          }}
-        />
+        <span className="flex items-center gap-2">
+          <input
+            id={id}
+            type="number"
+            inputMode="numeric"
+            className={`${inputClass} tabular-nums sm:max-w-32`}
+            value={Number.isFinite(props.value) ? props.value : ""}
+            onChange={(event) => {
+              const raw = event.currentTarget.value;
+              props.onChange(raw === "" ? Number.NaN : Number(raw));
+            }}
+          />
+          {props.unit}
+        </span>
       )}
     </Field>
   );
@@ -171,7 +175,7 @@ function RatingBannerFields(props: {
         error={errors.labelTemplate}
         onChange={(labelTemplate) => onChange({ ...block, labelTemplate })}
       />
-      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+      <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(145px,100%),1fr))] gap-3">
         <SelectField
           label="Stars"
           value={block.starStyle}
@@ -280,7 +284,7 @@ function TrustItemFields(props: {
         }
       />
       {custom ? (
-        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <div className="grid min-w-0 gap-3">
           <TextField
             label="Image address"
             mono
@@ -415,12 +419,18 @@ function QuoteCardFields(props: {
         error={errors.maxBodyChars}
         onChange={(maxBodyChars) => onChange({ ...block, maxBodyChars })}
       />
-      <ToggleField
-        label="Verified buyers only"
-        description="Quote only reviews from customers who bought."
-        checked={block.verifiedOnly}
-        onChange={(verifiedOnly) => onChange({ ...block, verifiedOnly })}
-      />
+      <label className="flex items-start gap-2 text-sm">
+        <Checkbox
+          checked={block.verifiedOnly}
+          onCheckedChange={(checked) => onChange({ ...block, verifiedOnly: checked === true })}
+        />
+        <span>
+          Verified buyers only
+          <span className="block text-[13px] text-ds-muted">
+            Quote only reviews from customers who bought.
+          </span>
+        </span>
+      </label>
     </>
   );
 }
@@ -469,7 +479,10 @@ export function BlockFields(props: {
 }) {
   const { block, errors, onChange } = props;
   return (
-    <div data-block-editor={block.type} className="min-w-0 space-y-4">
+    <div
+      data-block-editor={block.type}
+      className="min-w-0 space-y-4 pb-5 [scroll-margin-bottom:5rem] [&_button]:scroll-mb-24"
+    >
       {block.type === "rating_banner" ? (
         <RatingBannerFields block={block} errors={errors} onChange={onChange} />
       ) : block.type === "trust_grid" ? (

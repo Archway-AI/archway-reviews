@@ -65,3 +65,5 @@ Questions opens on Waiting. When the queue is empty, See all questions clears th
 Drag a checkout block within its placement or focus the handle and use the up and down arrow keys. Edit opens the panel. Move up and Move down sit beside Show at checkout.
 
 A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes, Send reply emails privately, and Post and email does both.
+
+For questions limited to purchased variants, Product ID and Variant IDs stay visible with their validation errors. The reward card explains a pending or failed review check beside Issue reward. Team reply templates explain an existing draft before the first template. The checkout setup warning shows how to allow another origin.

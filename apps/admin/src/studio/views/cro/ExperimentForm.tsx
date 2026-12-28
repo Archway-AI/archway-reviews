@@ -77,6 +77,7 @@ function VariantFields(props: {
         />
         <NumberField
           label="Share of shoppers"
+          unit="%"
           hint="Share of shoppers, in percent."
           value={variant.weight}
           error={errors[`variants.${index}.weight`]}

@@ -20,12 +20,13 @@ const WRITER_CSS = `
 .ar-ov{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,24px);background:var(--_overlay)}
 dialog.ar-ov{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;color:inherit}
 dialog.ar-ov::backdrop{background:none}
-.ar-dlg{font-size:14px;line-height:20px;position:relative;display:grid;gap:1rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
+.ar-dlg{font-size:14px;line-height:20px;position:relative;display:grid;gap:.75rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .ar-dlg .ar-btn{min-height:32px;padding:6px 12px;font-size:13px;line-height:18px;font-weight:500}
 .ar-dlg .ar-empty{font-size:13px;line-height:18px}
 .ar-dlg .ar-empty strong{font-weight:600;color:var(--_text)}
 .ar-dlg .ar-act{padding:1rem 1.25rem;margin:0 -1.25rem -1.25rem;background:var(--_surface);border-top:1px solid var(--_border)}
 .ar-dlg .ar-empty::before{content:"⚠";color:var(--ar-error,#df3939);margin-inline-end:.5rem}
+.ar-dlg>p{margin:0}
 .ar-dlg h2{margin:0;font-size:18px;line-height:24px;font-weight:600;padding-right:2.5rem}
 .ar-x{position:absolute;top:.6rem;right:.6rem}
 .ar-pick{display:flex;gap:.15rem}
@@ -237,7 +238,12 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
           null,
           img,
           h("span", null, file.name),
-          h("span", { class: "ar-muted", style: "margin-left:auto" }, "Ready"),
+          h(
+            "span",
+            { class: "ar-muted", style: "margin-inline-start:auto" },
+            h("span", { "aria-hidden": "true" }, "● "),
+            "Ready",
+          ),
           h(
             "button",
             {

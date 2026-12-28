@@ -196,6 +196,25 @@ describe("Custom questions panel: templates and the editor", () => {
     expect(container.querySelector("form")).toBeNull();
   });
 
+  it("focuses the first invalid question field before missing variant targets", async () => {
+    const { client } = spied();
+    const { container } = await show(client);
+    click(labelled(container, "Use the Apparel fit template"));
+    chooseOption(
+      control<HTMLButtonElement>(container, "Where it shows"),
+      "Only these purchased variants",
+    );
+    await settle();
+    const label = control<HTMLInputElement>(container, "Label");
+    setValue(label, "");
+    await submit(container);
+    expect(label.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(label);
+    setValue(label, "Fit");
+    await submit(container);
+    expect(document.activeElement).toBe(control(container, "Product ID"));
+  });
+
   it("limits a question to purchased variants, preserves edits and removes the target on a scope switch", async () => {
     const { client } = spied();
     const { container, rerender, runtime } = await show(client);
@@ -206,8 +225,21 @@ describe("Custom questions panel: templates and the editor", () => {
       control<HTMLButtonElement>(container, "Where it shows"),
       "Only these purchased variants",
     );
-    setValue(control<HTMLInputElement>(container, "Product ID"), "boots");
+    const product = control<HTMLInputElement>(container, "Product ID");
     const variants = control<HTMLTextAreaElement>(container, "Variant IDs");
+    expect(variants.closest("details:not([open])")).toBeNull();
+    await submit(container);
+    expect(product.getAttribute("aria-invalid")).toBe("true");
+    setValue(product, "boots");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      product.focus();
+      await submit(container);
+      expect(document.activeElement).toBe(variants);
+      expect(variants.getAttribute("aria-invalid")).toBe("true");
+      const error = variants.parentElement!.querySelector('[role="alert"]');
+      expect(error?.textContent).toBe("This is required.");
+      expect(error?.closest("details:not([open]), [hidden]")).toBeNull();
+    }
     setValue(variants, "small, small");
     await submit(container);
     expect(container.textContent).toContain("A variant is listed more than once.");

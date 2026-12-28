@@ -54,11 +54,12 @@ function RequestDownload({
       .join("\r\n") + "\r\n";
   return (
     <a
-      className="rounded-ds-sm text-sm font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
+      aria-label={`Download request ${anchor} CSV`}
+      className="inline-flex min-h-8 items-center rounded-ds-sm border border-ds-line px-3 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
       href={`data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`}
       download={`request-${anchor}-${data.range}.csv`}
     >
-      Download request {anchor}
+      Download CSV
     </a>
   );
 }
@@ -93,8 +94,9 @@ function RequestTable({
       }
     >
       <BarTable
-        names="Event"
-        countLabel="Orders"
+        names="Step"
+        barLabel="Orders"
+        countLabel="Count"
         values="Share"
         rows={rows.map((row) => ({ ...row, value: percent(row.count, total) }))}
       />
@@ -134,7 +136,7 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
         <thead className="text-xs text-ds-muted max-sm:sr-only">
           <tr>
             <th scope="col" className="pb-2 text-left font-medium">
-              Product ID
+              Product
             </th>
             <th scope="col" className="w-20 pb-2 font-medium sm:w-32">
               Submitted
@@ -154,7 +156,9 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
                 scope="row"
                 className="col-span-2 py-2 text-left font-normal [overflow-wrap:anywhere]"
               >
-                {productId}
+                {data.topProducts
+                  .find((product) => product.productId === productId)
+                  ?.productName?.trim() || productId}
               </th>
               <td className="pb-2 sm:pt-2 [overflow-wrap:anywhere]">
                 <span aria-hidden="true" className="block text-xs text-ds-muted sm:hidden">
@@ -250,7 +254,7 @@ export function AnalyticsCards(props: {
               published.average === null
                 ? `Nothing published${inPeriod}`
                 : stars(published.average),
-            caption: averageText(data),
+            caption: range === "all" ? "Published only" : "Published only · " + averageText(data),
           },
           {
             label: "Requests sent",
@@ -416,6 +420,14 @@ export function AnalyticsView() {
                 <SectionCard
                   key={title}
                   title={title}
+                  actions={
+                    title === "Most reviewed products" ? (
+                      <div className="flex gap-6 text-xs text-ds-dim">
+                        <span>Reviews</span>
+                        <span>Average</span>
+                      </div>
+                    ) : undefined
+                  }
                   description={
                     title === "Ratings"
                       ? "Published reviews"
@@ -433,12 +445,7 @@ export function AnalyticsView() {
                         </div>
                       ))}
                     </dl>
-                  ) : title === "Most reviewed products" ? (
-                    <div className="flex justify-end gap-6 text-xs text-ds-dim">
-                      <span>Reviews</span>
-                      <span>Average</span>
-                    </div>
-                  ) : (
+                  ) : title === "Most reviewed products" ? null : (
                     <p className="text-[13px] leading-[18px] text-ds-muted">
                       {title === "Reviews received" ? "Chart unavailable" : "Ratings unavailable"}
                     </p>

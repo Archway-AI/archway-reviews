@@ -426,7 +426,10 @@ export function ActivityLog(props: {
       {visible.length > 0 ? (
         <>
           <DataTable
-            label={visible.length === 1 ? "Event" : "Events"}
+            label={
+              (visible.length === 1 ? "Event" : "Events") +
+              (errors.length ? " from available sources" : "")
+            }
             rows={visible.slice(0, limit)}
             total={visible.length}
             onShowMore={() => setLimit(limit + 25)}

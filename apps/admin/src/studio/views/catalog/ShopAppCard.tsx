@@ -138,7 +138,6 @@ function ProductSync({ store }: { store: string }) {
   }
   return (
     <div className="space-y-3 border-t border-ds-line pt-4 text-sm">
-      <h3 className="font-semibold">Manual product sync</h3>
       <p>
         Live sync writes a review summary and up to 100 recent published reviews, including author
         names, to a Shopify product metafield. It cannot confirm display in Shop.
@@ -273,17 +272,21 @@ export function ShopAppCard() {
       );
   }
   return (
-    <SectionCard
+    <div
+      className="min-w-0 space-y-4"
       key={`${tenant.state === "verified" ? tenant.tenantId : "sample"}:${domain}`}
-      title="Shop app"
-      description={`Check Shop review history for ${domain}.`}
     >
-      {shadowMode ? (
-        <p className="text-sm">Manual product sync is unavailable in shadow mode.</p>
-      ) : (
-        <ProductSync store={domain} />
-      )}
-      <ShopBatches />
-    </SectionCard>
+      <SectionCard title="Shop app" description={`Check Shop review history for ${domain}.`}>
+        <ShopBatches />
+      </SectionCard>
+      <SectionCard title="Manual product sync">
+        {" "}
+        {shadowMode ? (
+          <p className="text-sm">Manual product sync is unavailable in shadow mode.</p>
+        ) : (
+          <ProductSync store={domain} />
+        )}
+      </SectionCard>
+    </div>
   );
 }

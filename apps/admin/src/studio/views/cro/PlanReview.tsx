@@ -76,7 +76,7 @@ export function CroPlanResult(props: {
   readonly onWinnerChange?: (key: string) => void;
   readonly concludingId?: string | undefined;
 }) {
-  const { client, invalidate } = useStudio();
+  const { client, invalidate, session } = useStudio();
   const { exported, planner } = props;
   const applyAction = useAction(
     (entry: PlannedProfile) =>
@@ -192,8 +192,9 @@ export function CroPlanResult(props: {
               : {})}
             summary={
               <p>
-                Apply the {props.subject.toLowerCase()} changes above to this store. They go live
-                right away.
+                {session.mode === "sample"
+                  ? `Apply the ${props.subject.toLowerCase()} changes to the sample store.`
+                  : `Apply the ${props.subject.toLowerCase()} changes above to this store. They go live right away.`}
               </p>
             }
             pending={applyAction.pending}

@@ -297,7 +297,8 @@ describe("request policy validation", () => {
     ])
       expect(html).toContain(">" + label + "<");
     expect(html.split("<details")[0]).toContain("Postal address");
-    expect(html).toContain("Sending method");
+    for (const label of ["Sending method", "Sender domain", "Count the delay from"])
+      expect(html.split("<details")[0]).toContain(label);
     expect(formatValue("campaigns")).toBe("Archway Campaigns");
   });
 });

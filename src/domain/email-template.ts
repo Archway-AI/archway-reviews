@@ -406,12 +406,12 @@ function starsHtml(
   collectUrl: string,
   productId: string,
 ): string {
-  const gap = dir === "rtl" ? "0 0 0 4px" : "0 4px 0 0";
+  const gap = dir === "rtl" ? "0 0 0 2px" : "0 2px 0 0";
   const stars = QUICK_RATINGS.map((rating) => {
     const label = escapeHtml(formatMessage(s.starTitle, { rating }));
-    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9734;</a>`;
+    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:22px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9734;</a>`;
   }).join("");
-  return `<div style="margin:6px 0 0;">${stars}</div>`;
+  return `<div style="margin:6px 0 0;white-space:nowrap;">${stars}</div>`;
 }
 
 function itemRow(
@@ -423,14 +423,14 @@ function itemRow(
 ): string {
   const image = t.showProductThumbnails ? safeHttpsUrl(item.imageUrl) : null;
   const thumb = image
-    ? `<td width="64" valign="top" style="padding:${edgePadding(dir, 14, 14, 0)};width:64px;"><img src="${escapeHtml(image)}" alt="" width="64" height="64" style="display:block;width:64px;height:64px;border-radius:8px;border:0;object-fit:cover;"></td>`
+    ? `<td width="44" valign="top" style="padding:${edgePadding(dir, 10, 12, 0)};width:44px;"><img src="${escapeHtml(image)}" alt="" width="44" height="44" style="display:block;width:44px;height:44px;border-radius:8px;border:0;object-fit:cover;"></td>`
     : "";
   const action = t.showQuickStarLinks
     ? starsHtml(t, s, dir, collectUrl, item.productId)
     : `<p style="margin:6px 0 0;font-size:14px;line-height:20px;"><a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, item.productId)))}" style="color:${t.accentColor};font-weight:600;">${escapeHtml(s.reviewItem)}</a></p>`;
-  return `<tr><td style="padding:0 32px 12px;">
+  return `<tr><td style="padding:0 20px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid ${LINE};border-radius:10px;border-collapse:separate;">
-<tr>${thumb}<td valign="top" style="padding:14px 16px;font-family:${FONT};">
+<tr>${thumb}<td valign="top" style="padding:10px 12px;font-family:${FONT};">
 <p style="margin:0;font-size:15px;line-height:20px;font-weight:600;color:${INK};">${escapeHtml(item.title)}</p>${action}
 </td></tr></table>
 </td></tr>`;

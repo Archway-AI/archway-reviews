@@ -36,8 +36,19 @@ async function openForm() {
   get("rating-4").click();
   win.document.querySelector("textarea")!.value = "Good glaze";
   get("submit-btn").click();
-  await vi.waitFor(() => expect(get("retry-btn").hidden).toBe(false));
+  await vi.waitFor(() => expect(get("check-btn").hasAttribute("disabled")).toBe(false));
   return { win, get, fetch, html };
+}
+
+async function checkMissing({
+  win,
+  get,
+  fetch,
+}: Pick<Awaited<ReturnType<typeof openForm>>, "win" | "get" | "fetch">) {
+  const headers = fetch.mock.calls[0]![1]!.headers;
+  fetch.mockResolvedValueOnce(new win.Response('{"confirmed":false}', { headers }));
+  get("check-btn").click();
+  await vi.waitFor(() => expect(get("retry-btn").hidden).toBe(false));
 }
 
 it.each([true, false])(
@@ -45,6 +56,7 @@ it.each([true, false])(
   async (confirmed) => {
     const { win, get, fetch } = await openForm();
     try {
+      await checkMissing({ win, get, fetch });
       const headers = fetch.mock.calls[0]![1]!.headers;
       fetch
         .mockResolvedValueOnce(
@@ -52,8 +64,8 @@ it.each([true, false])(
         )
         .mockResolvedValueOnce(new win.Response(JSON.stringify({ confirmed }), { headers }));
       get("retry-btn").click();
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
-      expect(fetch.mock.calls[2]).toEqual([
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
+      expect(fetch.mock.calls[3]).toEqual([
         expect.stringMatching(/\/receipt\?productId=p1$/),
         expect.objectContaining({ method: "GET", headers }),
       ]);
@@ -73,6 +85,7 @@ it.each([true, false])(
 it("retries the same submission once and only offers a receipt check after reload", async () => {
   const { win, get, fetch, html } = await openForm();
   try {
+    await checkMissing({ win, get, fetch });
     const first = fetch.mock.calls[0]![1]!;
     expect(first.method).toBe("POST");
     expect(first.headers).toMatchObject({ "idempotency-key": expect.stringMatching(/.+/) });
@@ -84,9 +97,10 @@ it("retries the same submission once and only offers a receipt check after reloa
     get("retry-btn").click();
     expect(get("retry-btn").hidden).toBe(true);
     get("retry-btn").click();
-    await vi.waitFor(() => expect(get("retry-btn").hidden).toBe(false));
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls[1]![1]).toMatchObject({
+    await vi.waitFor(() => expect(get("check-btn").hasAttribute("disabled")).toBe(false));
+    expect(get("retry-btn").hidden).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls[2]![1]).toMatchObject({
       method: "POST",
       headers: first.headers,
       body: first.body,
@@ -99,7 +113,7 @@ it("retries the same submission once and only offers a receipt check after reloa
     expect(get("check-btn").hidden).toBe(false);
     get("retry-btn").click();
     get("submit-btn").click();
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
   } finally {
     await win.happyDOM.close();
   }
@@ -116,6 +130,24 @@ it("shows the draft warning above retry and keeps the manual check below", async
     expect(get("status").nextElementSibling).toBe(get("retry-btn"));
     expect(get("retry-btn").nextElementSibling).toBe(get("check-btn"));
     expect(get("check-btn").hidden).toBe(false);
+  } finally {
+    await win.happyDOM.close();
+  }
+});
+
+it("keeps a second submission unavailable until a receipt check answers", async () => {
+  const { win, get, fetch } = await openForm();
+  try {
+    expect(get("check-btn").hidden).toBe(false);
+    expect(get("retry-btn").hidden).toBe(true);
+    get("retry-btn").click();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    get("check-btn").click();
+    await vi.waitFor(() =>
+      expect(get("status").textContent).toBe(FORM_STRINGS.en.client.pendingReceipt),
+    );
+    expect(get("retry-btn").hidden).toBe(true);
+    expect(fetch.mock.calls[1]?.[1]?.method).toBe("GET");
   } finally {
     await win.happyDOM.close();
   }

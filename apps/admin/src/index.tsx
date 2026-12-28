@@ -436,7 +436,7 @@ export function RequestHealthCard(props: {
               value: recent?.reviewed.toLocaleString("en-US") ?? "—",
               caption: recent?.sent
                 ? ((100 * recent.reviewed) / recent.sent).toFixed(1) + "%"
-                : undefined,
+                : "—",
             };
           }
           return {
@@ -497,7 +497,9 @@ export function CheckoutCroLiftDashboard(props: {
                 ? ` Amounts in ${currencyCode}.`
                 : currencyCode === null
                   ? " Revenue is hidden because the order amounts cannot be compared in a single currency."
-                  : " Revenue needs orders with a confirmed currency."}
+                  : props.report.variants.every((v) => v.orders === 0)
+                    ? " No orders yet. Waiting for the first order."
+                    : " Revenue needs orders with a confirmed currency."}
             </CardDescription>
           </div>
           {props.onRefreshRollups ? (
@@ -515,15 +517,15 @@ export function CheckoutCroLiftDashboard(props: {
       </div>
       <div className="overflow-x-auto">
         <table className="w-full whitespace-nowrap text-left text-sm tabular-nums [overflow-wrap:normal]">
-          <thead>
+          <thead className="text-xs text-ds-dim [&_th]:font-normal">
             <tr className="border-b">
               <th className="px-2 py-2">Variant</th>
               <th className="px-2 py-2" title="Checkout sessions">
-                Shoppers
+                Sessions
               </th>
               <th className="px-2 py-2">Orders</th>
-              <th className="px-2 py-2">Orders per 100 shoppers</th>
-              <th className="px-2 py-2">Revenue per shopper</th>
+              <th className="px-2 py-2">Orders per 100 sessions</th>
+              <th className="px-2 py-2">Revenue per session</th>
               <th className="px-2 py-2">Average order</th>
               <th className="px-2 py-2">Lift vs Control</th>
               <th className="px-2 py-2">Significance</th>
@@ -546,7 +548,7 @@ export function CheckoutCroLiftDashboard(props: {
                     : v.sessions && control?.sessions && v.liftVsControl
                       ? `${fmtPct(v.liftVsControl.completionRateRelative)} order rate` +
                         (currencyCode
-                          ? ` · ${fmtPct(v.liftVsControl.rpsRelative)} revenue per shopper`
+                          ? ` · ${fmtPct(v.liftVsControl.rpsRelative)} revenue per session`
                           : "")
                       : "—"}
                 </td>

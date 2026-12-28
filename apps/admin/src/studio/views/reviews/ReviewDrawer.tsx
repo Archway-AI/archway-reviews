@@ -3,7 +3,7 @@ import { FitPanel } from "./FitPanel.tsx";
 import { useTenant, canMutate } from "../../runtime.tsx";
 import { TriangleAlert } from "lucide-react";
 import { rewardLabel } from "../reward.ts";
-import { ReviewsAdminApiError } from "../../../client.ts";
+import { type AdminIncentiveIssueResult, ReviewsAdminApiError } from "../../../client.ts";
 import { createPortal } from "react-dom";
 import {
   Badge,
@@ -128,7 +128,7 @@ export function ReviewDrawer(props: {
   /** Focus the reply box when the drawer opens, for the feed's Reply button. */
   readonly startInReply?: boolean;
   readonly reloadList: () => void;
-  readonly listUnavailable?: boolean | undefined;
+  readonly listHold?: "checking" | "unavailable" | undefined;
   readonly onReloadItem?: (() => void) | undefined;
   readonly onClose: () => void;
 }) {
@@ -154,7 +154,7 @@ export function ReviewDrawer(props: {
       <div data-review-drawer="">
         <DrawerBody
           reloadList={props.reloadList}
-          listUnavailable={props.listUnavailable}
+          listHold={props.listHold}
           onReloadItem={props.onReloadItem}
           footer={footer}
           key={item.id}
@@ -182,7 +182,7 @@ export function DrawerBody(props: {
   readonly onMetaWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
   readonly startInReply?: boolean;
   readonly reloadList: () => void;
-  readonly listUnavailable?: boolean | undefined;
+  readonly listHold?: "checking" | "unavailable" | undefined;
   readonly onReloadItem?: (() => void) | undefined;
   readonly onClose: () => void;
 }) {
@@ -208,7 +208,8 @@ export function DrawerBody(props: {
     setDecision(null);
   };
   const [pendingSessions, setPendingSessions] = useState<ReadonlySet<number>>(new Set());
-  const [coupon, setCoupon] = useState<string | null>(null);
+  const [coupon, setCoupon] = useState<AdminIncentiveIssueResult | null>(null);
+  const rewardHeading = useRef<HTMLHeadingElement>(null);
   const originalReview = useRef<HTMLParagraphElement>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [replyReady, setReplyReady] = useState(false);
@@ -320,29 +321,27 @@ export function DrawerBody(props: {
   const program = useResource("getIncentiveProgram", () => client.getIncentiveProgram());
   const issue = useAction(() => client.issueIncentive(item.id), {
     errorShownInline: () => true,
-    onSuccess: (result) =>
-      setCoupon(
-        result.issued
-          ? [
-              rewardLabel(result.issuance),
-              result.issuance.state === "pending"
-                ? "Issuance pending"
-                : result.issuance.state === "revoked"
-                  ? "Revoked"
-                  : result.issuance.state === "erased"
-                    ? "Erased"
-                    : result.issuance.revocationPending
-                      ? "Revocation pending"
-                      : result.alreadyIssued
-                        ? "Issued earlier"
-                        : "Issued",
-              result.issuance.couponCode,
-            ]
-              .filter(Boolean)
-              .join(" · ")
-          : COUPON_REFUSALS[result.reason],
-      ),
+    onSuccess: setCoupon,
   });
+  const issuance = coupon?.issued ? coupon.issuance : null;
+  const confirmed = issuance?.state === "issued" && !issuance.revocationPending;
+  const rewardHold = drawerHold
+    ? drawerHold.kind === "checking"
+      ? { message: "Checking this review’s latest status…" }
+      : {
+          message: "Rewards are paused because this review’s latest status could not be checked.",
+          retry: { label: "Recheck review", run: drawerHold.onRetry },
+        }
+    : props.listHold === "checking"
+      ? { message: "Checking the latest review list…" }
+      : props.listHold === "unavailable"
+        ? {
+            message: "Rewards are paused because the review list could not be refreshed.",
+            retry: { label: "Refresh review list", run: props.reloadList },
+          }
+        : null;
+  const rewardRetry = rewardHold?.retry;
+  const sourceUnavailable = drawerHold !== null || props.listHold !== undefined;
 
   const hide = ELIGIBLE_STATES.unpublish.includes(item.state) ? (
     <Button
@@ -359,6 +358,7 @@ export function DrawerBody(props: {
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <RatingStars rating={item.rating} />
         <Badge tone={REVIEW_STATE_TONES[item.state]}>{REVIEW_STATE_LABELS[item.state]}</Badge>
+        <span className="ml-auto text-[13px] text-ds-muted">{formatTime(item.submittedAt)}</span>
         {item.verifiedBuyer ? <Badge tone="ok">Verified buyer</Badge> : null}
         {item.affiliation !== "none" ? (
           <Badge tone="warn">{item.affiliation === "employee" ? "Employee" : "Affiliated"}</Badge>
@@ -368,9 +368,8 @@ export function DrawerBody(props: {
       {visibleTitle(item.title, item.rating) ? (
         <h3 className="text-lg leading-6 font-semibold">{visibleTitle(item.title, item.rating)}</h3>
       ) : null}
-      <p className="text-sm text-ds-muted">
-        {item.authorDisplayName ?? "Anonymous"}, {productLabel(item.productId, item.productName)},{" "}
-        {formatTime(item.submittedAt)}
+      <p className="text-[13px] leading-[18px] text-ds-dim">
+        {item.authorDisplayName ?? "Anonymous"}, {productLabel(item.productId, item.productName)}
       </p>
       <p
         data-original-review=""
@@ -381,17 +380,122 @@ export function DrawerBody(props: {
         {item.body}
       </p>
       {hideRefused ? (
-        <div role="alert" className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
+        <div
+          role="alert"
+          className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[13px] leading-[18px] text-ds-muted"
+        >
           <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
-          <strong>You do not have permission to hide this review.</strong> A store admin can check
-          your Reviews access.
+          <strong className="text-sm font-medium text-ds-foreground">
+            You do not have permission to hide this review.
+          </strong>{" "}
+          A store admin can check your Reviews access.
         </div>
       ) : null}
+      <div className="space-y-3 rounded-ds-md border border-ds-line p-4 text-[13px] leading-[18px]">
+        <h3
+          ref={rewardHeading}
+          tabIndex={-1}
+          className="-mx-4 border-b border-ds-line px-4 pb-3 text-sm font-medium"
+        >
+          Thank-you reward
+        </h3>
+        <ResourceView resource={program} label="reward settings">
+          {(p) => (
+            <dl className="grid grid-cols-[auto_1fr] gap-2 [&_dd]:text-right [&_dt]:text-ds-muted">
+              <dt>Reward</dt>
+              <dd>{p.enabled ? rewardLabel(p) : "Turned off"}</dd>
+              <dt>Eligibility</dt>
+              <dd>
+                Same for every rating.{" "}
+                {item.state !== "published" ? "Requires a published review. " : null}
+                {p.requireMedia ? "Requires a photo or video" : "No photo or video required"}.
+              </dd>
+            </dl>
+          )}
+        </ResourceView>
+        {coupon ? (
+          <p data-coupon-result="" role="status" className="text-ds-muted [overflow-wrap:anywhere]">
+            {issuance ? (
+              <>
+                <Badge tone={confirmed ? "ok" : "warn"}>
+                  {issuance.state === "pending"
+                    ? "Issuance pending"
+                    : issuance.state === "revoked"
+                      ? "Revoked"
+                      : issuance.state === "erased"
+                        ? "Erased"
+                        : issuance.revocationPending
+                          ? "Revocation pending"
+                          : coupon.issued && coupon.alreadyIssued
+                            ? "Issued earlier"
+                            : "Issued"}
+                </Badge>{" "}
+                {confirmed && issuance.issuedAt ? formatTime(issuance.issuedAt) : null}{" "}
+                {rewardLabel(issuance)} {issuance.couponCode}
+                {confirmed && (
+                  <span className="mt-2 block">
+                    {issuance.couponCode
+                      ? "This review already earned a code."
+                      : "This review already earned a reward."}
+                  </span>
+                )}
+              </>
+            ) : !coupon.issued ? (
+              COUPON_REFUSALS[coupon.reason]
+            ) : null}
+          </p>
+        ) : null}
+        {issue.error ? (
+          <p role="alert" className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
+            <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
+            <strong>Delivery could not be confirmed.</strong> Check the result before trying again.
+            The same coupon is reused.{" "}
+            {issue.error instanceof ReviewsAdminApiError && issue.error.status < 500
+              ? describeError(issue.error).description
+              : null}
+          </p>
+        ) : null}
+        {rewardHold ? (
+          <div className="space-y-2">
+            <p role="status" className="text-ds-muted">
+              {rewardHold.message}
+            </p>
+            {rewardRetry && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="w-full"
+                onClick={() => {
+                  rewardHeading.current?.focus({ preventScroll: true });
+                  rewardRetry.run();
+                }}
+              >
+                {rewardRetry.label}
+              </Button>
+            )}
+          </div>
+        ) : !confirmed ? (
+          <p className="text-ds-muted">Eligibility is checked when you issue the reward.</p>
+        ) : null}
+        <Button
+          size="sm"
+          className="w-full"
+          variant={
+            confirmed || sourceUnavailable || issue.error || historyOpen || replyReady
+              ? "secondary"
+              : "primary"
+          }
+          disabled={issue.disabled || confirmed || sourceUnavailable}
+          onClick={() => void issue.run()}
+        >
+          {issue.pending ? "Issuing…" : "Issue reward"}
+        </Button>
+      </div>
       <ReplyComposer
         footer={props.footer}
         onReadyChange={setReplyReady}
         onPosted={onClose}
-        sourceUnavailable={drawerHold !== null || props.listUnavailable === true}
+        sourceUnavailable={sourceUnavailable}
         item={item}
         autoFocus={startInReply}
         history={
@@ -471,7 +575,7 @@ export function DrawerBody(props: {
           client={client}
           productId={item.productId}
           openReviewId={item.id}
-          disabled={drawerHold !== null || props.listUnavailable === true}
+          disabled={sourceUnavailable}
           onClaim={
             canMutate(tenant) &&
             typeof client.getReviewFollowUp === "function" &&
@@ -506,47 +610,6 @@ export function DrawerBody(props: {
         : null}
       {props.footer ? createPortal(hide, props.footer) : hide}
       {hold && decision === null ? <HoldNotice hold={hold} /> : null}{" "}
-      <div className="space-y-2 border-t border-ds-line pt-3">
-        <h3 className="text-sm font-medium">Thank-you reward</h3>
-        <ResourceView resource={program} label="reward settings">
-          {(p) => (
-            <dl className="grid grid-cols-[auto_1fr] gap-2 text-sm [&_dd]:text-right [&_dt]:text-ds-muted">
-              <dt>Reward</dt>
-              <dd>{p.enabled ? rewardLabel(p) : "Turned off"}</dd>
-              <dt>Eligibility</dt>
-              <dd>
-                Same for every rating.{" "}
-                {item.state !== "published" ? "Requires a published review. " : null}
-                {p.requireMedia ? "Requires a photo or video" : "No photo or video required"}.
-                Eligibility is checked when you issue the reward.
-              </dd>
-            </dl>
-          )}
-        </ResourceView>
-        {coupon ? (
-          <p data-coupon-result="" role="status" className="text-sm">
-            {coupon}
-          </p>
-        ) : null}
-        {issue.error ? (
-          <p role="alert" className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
-            <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
-            <strong>Delivery could not be confirmed.</strong> Check the result before trying again.
-            The same coupon is reused.{" "}
-            {issue.error instanceof ReviewsAdminApiError && issue.error.status < 500
-              ? describeError(issue.error).description
-              : null}
-          </p>
-        ) : null}
-        <Button
-          size="sm"
-          variant={issue.error || historyOpen || replyReady ? "secondary" : "primary"}
-          disabled={issue.disabled}
-          onClick={() => void issue.run()}
-        >
-          {issue.pending ? "Issuing…" : "Issue reward"}
-        </Button>
-      </div>
       <Dialog
         open={decision?.kind === "revert"}
         onOpenChange={(open) => {

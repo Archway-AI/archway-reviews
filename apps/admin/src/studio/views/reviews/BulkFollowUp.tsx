@@ -219,14 +219,19 @@ function Selection({ options, page }: Props) {
             )}
             {plan && plan.matched === total && (
               <>
-                <span role="status">
+                <span role="status" className="basis-full text-[13px] text-ds-muted">
                   {plan.changes} to change · {total - exclude.length - plan.changes} already match ·{" "}
                   {exclude.length} excluded
                 </span>
                 {plan.changes > 0 && (
-                  <Button size="sm" onClick={() => void run(plan.selection)}>
-                    Apply to {plan.changes} {plan.changes === 1 ? "review" : "reviews"}
-                  </Button>
+                  <>
+                    <p className="basis-full text-[13px] text-ds-muted">
+                      This does not publish reviews or contact shoppers.
+                    </p>
+                    <Button size="sm" onClick={() => void run(plan.selection)}>
+                      Apply to {plan.changes} {plan.changes === 1 ? "review" : "reviews"}
+                    </Button>
+                  </>
                 )}
               </>
             )}

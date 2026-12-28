@@ -26,7 +26,7 @@ export function HostSummaryCard(props: {
   const { setup } = useStudio();
   const { host, metafieldSync } = props.status;
   return (
-    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+    <div className="grid min-w-0 max-w-4xl items-start gap-5">
       <div className="min-w-0 space-y-4">
         <SectionCard
           title="Connected store"

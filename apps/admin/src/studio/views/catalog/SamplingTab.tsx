@@ -251,6 +251,7 @@ function recipientLabel(person: AdminSamplingRecipient, index: number) {
 }
 function RosterPanel(props: {
   readonly children: React.ReactNode;
+  readonly cancel: React.ReactNode;
   readonly products: ReturnType<typeof useCatalogProducts>;
   readonly campaign: AdminSamplingCampaign;
   readonly onChange: () => void;
@@ -314,7 +315,7 @@ function RosterPanel(props: {
     });
   return (
     <SectionCard
-      title={campaign.name + ", people"}
+      title={campaign.name}
       badge={
         <Badge tone={STATUS_TONE[campaign.status]}>
           {campaign.status.charAt(0).toUpperCase() + campaign.status.slice(1)}
@@ -334,7 +335,10 @@ function RosterPanel(props: {
         ) : null
       }
     >
-      <p className="text-xs text-ds-muted">{campaign.disclosureText}</p>
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        {campaign.disclosureText}
+        <span className="block">No particular rating is required.</span>
+      </p>
       {adding ? (
         <SidePanel
           title="Add people"
@@ -414,19 +418,6 @@ function RosterPanel(props: {
             <Empty title="No recipients yet." />
           ) : (
             <div className="min-w-0 space-y-2">
-              {campaign.status === "active" && selected.size > 0 ? (
-                <ButtonRow>
-                  <ConfirmAction
-                    label={`Mark ${selected.size} shipped`}
-                    title={`Mark ${selected.size} ${selected.size === 1 ? "recipient" : "recipients"} shipped?`}
-                    description={`The ${campaign.inviteDelayDays}-day wait for an invitation starts now.`}
-                    confirmLabel="Mark shipped"
-                    confirmVariant="primary"
-                    disabled={selected.size === 0 || ship.disabled}
-                    onConfirm={() => void ship.run(campaign.id, { recipientIds: [...selected] })}
-                  />
-                </ButtonRow>
-              ) : null}
               <DataTable
                 label="Recipients"
                 rows={list}
@@ -458,18 +449,18 @@ function RosterPanel(props: {
                       </span>
                     ),
                     detail: (r) =>
-                      [
-                        r.orderReference,
-                        catalogName(props.products, r.productId) ?? "Product",
-                        time(r.enrolledAt),
-                      ]
-                        .filter(Boolean)
-                        .join(" · "),
+                      [r.orderReference, time(r.enrolledAt)].filter(Boolean).join(" · "),
+                  },
+                  {
+                    id: "product",
+                    label: "Product",
+                    phone: "secondary",
+                    cell: (r) => catalogName(props.products, r.productId) ?? r.productId,
                   },
                   {
                     id: "status",
                     label: "Status",
-                    phone: "secondary",
+                    phone: "state",
                     cell: (r) => <Badge tone="neutral">{RECIPIENT_LABEL[r.status]}</Badge>,
                   },
                   {
@@ -513,18 +504,26 @@ function RosterPanel(props: {
                   },
                 ]}
               />
+              {campaign.status === "active" && selected.size > 0 ? (
+                <ButtonRow>
+                  <ConfirmAction
+                    label={`Mark ${selected.size} shipped`}
+                    title={`Mark ${selected.size} ${selected.size === 1 ? "recipient" : "recipients"} shipped?`}
+                    description={`The ${campaign.inviteDelayDays}-day wait for an invitation starts now.`}
+                    confirmLabel="Mark shipped"
+                    confirmVariant="primary"
+                    disabled={selected.size === 0 || ship.disabled}
+                    onConfirm={() => void ship.run(campaign.id, { recipientIds: [...selected] })}
+                  />
+                </ButtonRow>
+              ) : null}
             </div>
           )
         }
       </ResourceView>
       <InlineError error={ship.error ?? optOut.error} />
-      {props.children}
-      <Disclosure summary="More">
-        <p>Completion · {percent(campaign.metrics.completionRate)}</p>
-        <p>
-          Average rating (display only) ·{" "}
-          {campaign.metrics.averageRating?.toFixed(1) ?? "Not known"}
-        </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {props.children}
         {campaign.status === "active" &&
         roster.status === "ready" &&
         roster.data.some((r) => r.status === "enrolled") ? (
@@ -536,10 +535,21 @@ function RosterPanel(props: {
               setSelected(new Set());
             }}
           >
-            {selecting ? "Cancel selection" : "Select people"}
+            {selecting ? "Clear selection" : "Select people"}
           </Button>
         ) : null}
+      </div>
+      <p className="text-[13px] text-ds-muted">
+        {campaign.metrics.submitted} of {campaign.metrics.enrolled} reviewed
+      </p>
+      <Disclosure summary="More">
+        <p>Completion · {percent(campaign.metrics.completionRate)}</p>
+        <p>
+          Average rating (display only) ·{" "}
+          {campaign.metrics.averageRating?.toFixed(1) ?? "Not known"}
+        </p>
       </Disclosure>
+      {props.cancel}
     </SectionCard>
   );
 }
@@ -557,24 +567,30 @@ function CampaignCard(props: {
     onSuccess: props.onChange,
   });
   return (
-    <RosterPanel products={props.products} campaign={campaign} onChange={props.onChange}>
+    <RosterPanel
+      cancel={
+        ACTIONS_BY_STATUS[campaign.status].some(([a]) => a === "cancel") ? (
+          <ConfirmAction
+            label="Cancel campaign"
+            triggerVariant="ghost"
+            title="Cancel campaign?"
+            cancelLabel="Keep campaign"
+            confirmVariant="primary"
+            description={`${campaign.name} · Future invitations stop. People already invited keep their emails. Invitations already sent cannot be recalled.`}
+            facts={{ Recipients: campaign.metrics.enrolled, Invited: campaign.metrics.invited }}
+            disabled={transition.disabled}
+            onConfirm={() => void transition.run(campaign.id, "cancel")}
+          />
+        ) : null
+      }
+      products={props.products}
+      campaign={campaign}
+      onChange={props.onChange}
+    >
       {" "}
       <ButtonRow>
         {ACTIONS_BY_STATUS[campaign.status].map(([action, label]) =>
-          action === "cancel" ? (
-            <ConfirmAction
-              key={action}
-              label="Cancel campaign"
-              triggerVariant="ghost"
-              title="Cancel campaign?"
-              cancelLabel="Keep campaign"
-              confirmVariant="primary"
-              description={`${campaign.name} · Future invitations stop. People already invited keep their emails. Invitations already sent cannot be recalled.`}
-              facts={{ Recipients: campaign.metrics.enrolled, Invited: campaign.metrics.invited }}
-              disabled={transition.disabled}
-              onConfirm={() => void transition.run(campaign.id, action)}
-            />
-          ) : (
+          action === "cancel" ? null : (
             <Button
               key={action}
               variant="secondary"

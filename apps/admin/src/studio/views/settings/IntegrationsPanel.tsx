@@ -6,7 +6,7 @@ import { DraftGuard, useLeaveDraft } from "../../DraftGuard.tsx";
 import { DataTable, SidePanel, Tabs, TabsList, TabsTrigger } from "@archwayai/ui";
 import { SelectField } from "@archwayai/ui";
 import { Badge, Button, Switch } from "@archwayai/ui";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ReviewsAdminApiError } from "../../../client.ts";
 import type {
   AdminFlowActionRun,
@@ -119,6 +119,7 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
       client.createOutboundWebhook(input),
     {
       success: "Webhook endpoint added",
+      errorShownInline: () => true,
       onSuccess: (result) => {
         props.onCreated(result.endpoint.url, result.signingSecret);
         setUrl("");
@@ -186,6 +187,11 @@ function AddEndpointForm(props: { readonly onCreated: (url: string, secret: stri
           Send events right away
         </label>
       </div>
+      {create.error != null ? (
+        <p role="alert" className="text-[13px] text-ds-danger">
+          {describeError(create.error).title}. {describeError(create.error).description}
+        </p>
+      ) : null}
       <Button type="submit" variant="primary" size="sm" disabled={create.disabled}>
         {create.pending ? "Adding…" : "Add address"}
       </Button>
@@ -327,7 +333,16 @@ function WebhooksCard() {
         <AddEndpointForm onCreated={(url, secret) => setRevealed({ url, secret })} />
       </SectionCard>
       <div className="min-w-0 space-y-4">
-        {" "}
+        <SectionCard title="Event identifiers">
+          <dl className="space-y-2 text-xs">
+            {WEBHOOK_TOPICS.map((topic) => (
+              <div key={topic} className="flex flex-wrap justify-between gap-x-2">
+                <dt className="text-[13px] text-ds-muted">{TOPIC_LABELS[topic]}</dt>
+                <dd className="font-mono break-all">{topic}</dd>
+              </div>
+            ))}
+          </dl>
+        </SectionCard>
         <Card className="min-w-0 px-4">
           <h2 className="sr-only">Addresses</h2>
           {revealed ? (
@@ -619,12 +634,22 @@ function useConnectorActions(kind: IntegrationKind) {
 
 function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }) {
   const { result } = props;
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    notice.current?.scrollIntoView?.({ block: "center" });
+  }, [result]);
   return (
     <div
       role="status"
+      ref={notice}
       data-integration-test=""
       className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
     >
+      {result.shadow ? (
+        <p className="text-ds-muted">
+          Shadow mode is on, so this check did not send anything to the service.
+        </p>
+      ) : null}
       <p className="font-medium text-ds-foreground">
         {result.ok ? (
           <span aria-hidden className="mr-2 inline-block size-1.5 rounded-full bg-emerald-700" />
@@ -634,15 +659,12 @@ function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }
         {result.ok
           ? "Connection test passed."
           : "Connection test failed. Check the saved address and credential."}
-        {result.statusCode !== null ? ` The service answered ${result.statusCode}.` : ""}
+        {result.statusCode !== null
+          ? ` ${result.shadow ? "Simulated response" : "The service answered"} ${result.statusCode}.`
+          : ""}
       </p>
       <p className="text-xs text-ds-muted">The test uses the saved settings.</p>
       {result.error ? <ServiceDetail raw reason={result.error} /> : null}
-      {result.shadow ? (
-        <p className="text-ds-muted">
-          Shadow mode is on, so this check did not send anything to the service.
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -992,7 +1014,14 @@ function HelpdeskForm(props: {
       />
       <Field
         label="Make a ticket for"
-        hint="Tickets are created only after a review is published. They never hold, delay or change the review."
+        {...(values.triggerOn === "low_rating_published"
+          ? {}
+          : {
+              hint:
+                values.triggerOn === "all_published"
+                  ? "Tickets are created only after a review is published. They never hold, delay or change the review."
+                  : "New questions open tickets. Review publication is unaffected.",
+            })}
         error={errors.triggerOn ?? null}
       >
         {(id) => (
@@ -1009,9 +1038,8 @@ function HelpdeskForm(props: {
       </Field>
       {values.triggerOn === "low_rating_published" ? (
         <p className="text-sm text-ds-muted">
-          A review opens a ticket only after publication. This applies to ratings of{" "}
-          {LOW_RATING_MAX} stars or lower. Publication never waits for the ticket, and the ticket
-          never changes the review.
+          Tickets are created only after a review is published with {LOW_RATING_MAX} stars or lower.
+          Publication never waits for the ticket. Tickets never hold, delay or change the review.
         </p>
       ) : null}
       <div
@@ -1678,7 +1706,7 @@ export function IntegrationsPanel() {
           </div>
         ) : null}
         {deliveries.status !== "error" ? (
-          <details ref={log} tabIndex={-1}>
+          <details ref={log} tabIndex={-1} open>
             <summary className="cursor-pointer text-sm text-ds-muted">Delivery history</summary>
             <IntegrationDeliveriesCard
               status={status}
@@ -1721,17 +1749,7 @@ export function IntegrationsPanel() {
         <WebhooksCard />
       </div>
       <div hidden={tab !== "tools"} className="space-y-4">
-        <McpCard />{" "}
-        <SectionCard title="Event identifiers">
-          <dl className="space-y-2 text-xs">
-            {WEBHOOK_TOPICS.map((topic) => (
-              <div key={topic}>
-                <dt className="text-sm">{TOPIC_LABELS[topic]}</dt>
-                <dd className="font-mono break-all">{topic}</dd>
-              </div>
-            ))}
-          </dl>
-        </SectionCard>
+        <McpCard />
       </div>
     </>
   );

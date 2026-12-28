@@ -162,7 +162,8 @@ legend,.label{display:block;margin:0 0 8px;padding:0;font-size:13px;font-weight:
 .products{display:grid;gap:8px}
 .product:not(:has(input:checked)){display:none}
 .pbox{display:flex;align-items:center;gap:12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px}
-.products select{width:100%;height:36px;padding:0 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
+.products select{width:100%;height:auto;padding:0 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
+.products option{padding:6px 0}
 .products label{margin-top:12px;font-size:13px;font-weight:500}
 .thumb{flex:none;width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--canvas)}
 .thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px;font-weight:600}
@@ -206,11 +207,13 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .err{margin:8px 0 0;color:var(--danger);font-size:14px}
 .media-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin:12px 0 0;padding:0;list-style:none}
 .media-list:empty{display:none}
-.media-list li{position:relative;aspect-ratio:1;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
-.media-list img,.media-list video{display:block;width:100%;height:100%;object-fit:cover}
+.media-list li{position:relative;min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
+.media-list img,.media-list video{display:block;width:100%;aspect-ratio:1;object-fit:cover}
+.media-list li span{display:block;padding:4px;font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.media-list li span::before{content:"✓";color:var(--ok);margin-inline-end:4px}
 .rm{position:absolute;inset-block-start:4px;inset-inline-end:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
 .rm:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
-.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:14px}
+.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:13px}
 .reward strong{display:block;font-weight:500;color:var(--ink)}
 .reward p{margin:4px 0 0}
 .submit{display:block;width:100%;padding:10px 16px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
@@ -223,23 +226,28 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .status{min-height:1.5em;margin:12px 0 0;font-size:15px}
 [data-tone="error"]:not(.banner){color:var(--danger)}
 [data-tone="ok"]{color:var(--ok)}
-.done-view{text-align:center;margin:12vh auto 0;max-width:420px}
+.done-view{text-align:center;margin:8vh auto 0;max-width:420px}
+.done-view .lede{margin-bottom:8px}
 .done-view:focus{outline:none}
 #all-done::before{content:"";display:inline-block;width:8px;height:8px;margin-inline-end:8px;border-radius:50%;background:var(--ok)}
 #uploads .failed{padding:12px;border:1px solid var(--line);background:var(--subtle);border-radius:8px}
 .failed [data-tone=error]{color:var(--body);order:-1}
 .failed [data-tone=error]::before{content:"⚠";color:var(--danger);margin-inline-end:8px;font-weight:700}
-.uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
-.uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.uploads{margin:10px 0;padding:0;list-style:none;text-align:start}
+.uploads li{display:grid;gap:4px;padding:6px 0;border-top:1px solid var(--line);font-size:13px;line-height:18px;overflow-wrap:anywhere}
 .uploads progress+span:not([data-tone]){color:var(--muted)}
 .uploads progress{width:100%;height:8px;accent-color:var(--selection)}
-.note{margin:12px 0 0;color:var(--body);font-size:14px}
-.done-view .submit{margin:20px auto 0;width:auto;max-width:100%}
+.note{margin:8px 0 0;color:var(--body);font-size:14px}
+.done-view .submit{margin:12px auto 0;width:auto;max-width:100%}
 @media (min-width:600px){.wrap{padding-top:48px}}
 #review-form[data-preview="1"] .submit:disabled{border:1px solid var(--line);background:var(--surface);color:var(--ink);opacity:.55}
 .phone-pick{display:none}
 .products select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 @media (max-width:640px){
+  .field,fieldset{margin-bottom:12px}
+  .field textarea{height:88px}
+  .products option{padding:6px 0}
+.products label{margin-top:0}
   input,.field input[type=text],.field textarea,.products select{font-size:16px}
   button,.pick,.scale label,.products select{min-height:44px}
   .rm{width:44px}
@@ -452,6 +460,9 @@ const FORM_SCRIPT = `(function () {
         fileInput.focus();
       });
       li.appendChild(preview);
+      var caption = document.createElement("span");
+      caption.textContent = m.file.name;
+      li.appendChild(caption);
       li.appendChild(remove);
       mediaList.appendChild(li);
     });
@@ -708,7 +719,7 @@ const FORM_SCRIPT = `(function () {
     var later = filesOnly.checked;
     byId("attachment-choice").hidden = !eligible;
     filesOnly.disabled = busy || !eligible;
-    byId("review-content").hidden = byId("author-field").hidden = later;
+    byId("review-content").hidden = byId("author-field").hidden = byId("review-questions").hidden = later;
     byId("media-optional").hidden = later;
     if (rewardBanner) rewardBanner.hidden = !currentProduct || currentProduct.dataset.reward !== "1";
     attachBtn.hidden = !later;
@@ -743,7 +754,8 @@ const FORM_SCRIPT = `(function () {
     showIdea(writingIdea);
     checkBtn.hidden = !unconfirmed.has(currentProduct);
     checkBtn.disabled = busy;
-    retryBtn.hidden = busy || !unconfirmed.get(currentProduct)?.payload;
+    var attempt = unconfirmed.get(currentProduct);
+    retryBtn.hidden = busy || !attempt?.payload || !attempt.checked;
     retryBtn.disabled = retryBtn.hidden;
     updateMode();
     if (cfg.preview === "1") byId("submit-btn").disabled = true;
@@ -806,7 +818,8 @@ const FORM_SCRIPT = `(function () {
 
   retryBtn.addEventListener("click", function () {
     var attempt = unconfirmed.get(currentProduct);
-    if (busy || cfg.preview === "1" || !attempt?.payload) return;
+    if (busy || cfg.preview === "1" || !attempt?.payload || !attempt.checked) return;
+    attempt.checked = false;
     sendReview(currentProduct, attempt.id, attempt.payload, true);
   });
 
@@ -857,11 +870,16 @@ const FORM_SCRIPT = `(function () {
 
   async function checkReceipt(product, id, automatic) {
     say(msg.waiting);
+    var attempt = unconfirmed.get(product);
+    if (attempt) attempt.checked = false;
     try {
       var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
       if (!automatic && [401, 404, 410].includes(res.status)) {
         say(SUBMIT_ERRORS[res.status], "error");
         return status.focus();
+      }
+      if (res.status === 200 && res.data?.confirmed === false && attempt?.id === id) {
+        attempt.checked = true;
       }
       if (res.status === 200 && res.data && res.data.confirmed === true) {
         clearAttempt(product);
@@ -1150,7 +1168,7 @@ ${productCards}
 ${
   items.length > 1
     ? `<label for="other-items">${escapeHtml(s.chooseItem)}</label>
-<select id="other-items">${items.map((item) => `<option value="${escapeHtml(item.productId)}"${item.productId === selected ? " selected" : ""}>${escapeHtml(item.title)}${item.alreadyReviewed ? ` ✓ ${escapeHtml(s.reviewed)}` : ""}</option>`).join("")}</select>`
+<select id="other-items" size="${Math.min(items.length, 4)}">${items.map((item) => `<option value="${escapeHtml(item.productId)}"${item.productId === selected ? " selected" : ""}>${escapeHtml(item.title)}${item.alreadyReviewed ? ` ✓ ${escapeHtml(s.reviewed)}` : ""}</option>`).join("")}</select>`
     : ""
 }
 </fieldset>
@@ -1176,7 +1194,6 @@ ${
 </div>
 <div role="status" aria-atomic="true"><p id="writing-prompt" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p></div>
 </div>
-${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 </div>
 <div class="field">
 <span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt" id="media-optional">${escapeHtml(s.optional)}</span></span>
@@ -1194,6 +1211,7 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="off">
 <p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
+<div id="review-questions">${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}</div>
 ${rewardBanner}
 <button class="submit" type="button" id="attach-btn" hidden disabled>${escapeHtml(s.attachFiles)}</button>
 <ul class="uploads" id="later-uploads" aria-label="${escapeHtml(s.uploadsLabel)}" tabindex="-1" aria-live="polite" hidden></ul>
@@ -1233,7 +1251,7 @@ ${rewardNotes}
   return { html, csp };
 }
 
-const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:14px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:24px;font-weight:600;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{padding:10px 18px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-size:13px;font-weight:500;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
+const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:14px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:24px;font-weight:600;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:12px}button{padding:6px 14px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-size:13px;font-weight:500;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
 
 const UNSUBSCRIBE_CSP = [
   "default-src 'none'",

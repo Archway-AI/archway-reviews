@@ -114,10 +114,10 @@ describe("review request email locale", () => {
     };
     const ltr = renderReviewRequestEmail(input(withThumb)).html;
     const rtl = renderReviewRequestEmail(input({ ...withThumb, locale: "ar" })).html;
-    expect(ltr).toContain("padding:14px 0 14px 14px");
-    expect(ltr).toContain("padding:0 4px 0 0");
-    expect(rtl).toContain("padding:14px 14px 14px 0");
-    expect(rtl).toContain("padding:0 0 0 4px");
+    expect(ltr).toContain("padding:10px 0 10px 12px");
+    expect(ltr).toContain("padding:0 2px 0 0");
+    expect(rtl).toContain("padding:10px 12px 10px 0");
+    expect(rtl).toContain("padding:0 0 0 2px");
   });
 
   it("escapes translated text and the store name in the footer", () => {

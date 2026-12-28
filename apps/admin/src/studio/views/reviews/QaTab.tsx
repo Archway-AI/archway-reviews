@@ -192,6 +192,7 @@ export function QuestionList(props: {
           <p className="max-w-[70ch] text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
             {question.body}
           </p>
+          {props.renderAnswers?.(question, hide(question))}
           <div className="flex flex-wrap gap-2">
             {question.state !== "published" ? (
               <p className="w-full text-[13px] leading-[18px] text-ds-dim">
@@ -210,7 +211,6 @@ export function QuestionList(props: {
             ) : null}
             {question.state !== "published" || !props.renderAnswers ? hide(question) : null}
           </div>
-          {props.renderAnswers?.(question, hide(question))}
         </li>
       ))}
     </ul>
@@ -504,9 +504,11 @@ export function QaTab() {
       </ListControls>
       {missing ? (
         <p role="status" className="rounded-ds-md border border-ds-line p-3 text-sm">
-          <TriangleAlert className="inline size-4" />{" "}
-          <strong>This question is no longer in the results.</strong> Try another search or refresh
-          the list.
+          <TriangleAlert aria-hidden className="inline size-4 text-ds-danger" />{" "}
+          <strong className="font-medium">This question is no longer in the results.</strong>{" "}
+          <span className="text-[13px] leading-[18px] text-ds-muted">
+            Try another search or refresh the list.
+          </span>
         </p>
       ) : null}
       <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">

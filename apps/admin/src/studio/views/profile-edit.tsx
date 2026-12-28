@@ -373,7 +373,7 @@ export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
   readonly dirty: boolean;
   readonly subject: string;
 }) {
-  const { client, invalidate } = useStudio();
+  const { client, invalidate, session } = useStudio();
   const planner = useProfilePlanner(props.exported.version, JSON.stringify(props.draft));
   const [refused, setRefused] = useState<PlannedProfile | null>(null);
   const applyAction = useAction(
@@ -470,8 +470,9 @@ export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
               }
               summary={
                 <p>
-                  Apply the {props.subject.toLowerCase()} changes above to this store. They go live
-                  right away.
+                  {session.mode === "sample"
+                    ? `Apply the ${props.subject.toLowerCase()} changes to the sample store.`
+                    : `Apply the ${props.subject.toLowerCase()} changes above to this store. They go live right away.`}
                 </p>
               }
               pending={applyAction.pending}
@@ -517,7 +518,9 @@ export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
         review
       )}
       {props.invalid ? (
-        <p className="text-xs text-ds-muted">Fix the highlighted fields to review your changes.</p>
+        <p className="text-[13px] leading-[18px] text-ds-muted">
+          Fix the highlighted fields to review your changes.
+        </p>
       ) : null}
     </div>
   );

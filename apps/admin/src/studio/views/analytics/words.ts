@@ -45,7 +45,11 @@ export function averageText({ range, published }: ReviewAnalytics): string {
 export const stars = (average: number | null): string => average?.toFixed(1) ?? "-";
 
 export const percent = (part: number, whole: number): string =>
-  whole === 0 ? "-" : `${Math.round((part / whole) * 100)}%`;
+  whole === 0
+    ? "-"
+    : part > 0 && part * 100 < whole
+      ? "<1%"
+      : `${Math.round((part / whole) * 100)}%`;
 
 const date = (options: Intl.DateTimeFormatOptions) =>
   new Intl.DateTimeFormat("en-US", { ...options, timeZone: "UTC" });

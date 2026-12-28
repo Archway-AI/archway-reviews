@@ -49,7 +49,9 @@ export function openReport(wrap: HTMLElement, report: (reason: string) => Promis
     send.disabled = cancel.disabled = true;
     try {
       await report(select.value);
-      wrap.replaceChildren(h("span", { role: "status" }, t("report_sent", "Report received")));
+      wrap.replaceChildren(
+        h("span", { role: "status", class: "ar-reported" }, t("report_sent", "Report received")),
+      );
     } catch {
       send.disabled = cancel.disabled = false;
       wrap.replaceChildren(

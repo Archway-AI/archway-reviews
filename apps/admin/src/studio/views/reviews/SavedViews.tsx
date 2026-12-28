@@ -113,22 +113,21 @@ function StoreViews({
     };
   }, [client, reload, onDefault]);
   if (state?.client !== client) return null;
-  if (state.error) {
-    const alert = (
-      <div role="alert">
-        {state.error}{" "}
-        <Button size="sm" variant="ghost" onClick={() => setReload((x) => x + 1)}>
-          Reload views
-        </Button>
-      </div>
-    );
-    return alertTarget ? createPortal(alert, alertTarget) : alert;
-  }
+  const warning = state.error && (
+    <div role="alert">
+      {state.error}{" "}
+      <Button size="sm" variant="ghost" onClick={() => setReload((x) => x + 1)}>
+        Reload views
+      </Button>
+    </div>
+  );
+  if (warning && (!edit || !state.workspace))
+    return alertTarget ? createPortal(warning, alertTarget) : warning;
   const workspace = state.workspace;
   if (!workspace) return <span className="text-xs text-ds-muted">Loading views…</span>;
   const { views, version, shared } = workspace;
   const save = (next: SavedReviewView[], moved?: { name: string; position: number }) => {
-    if (state.busy) return;
+    if (state.busy || state.error) return;
     const token = ++epoch.current;
     setState({ client, workspace, busy: true });
     void client.setReviewViews({ version, views: next }).then(
@@ -142,6 +141,7 @@ function StoreViews({
         if (epoch.current === token)
           setState({
             client,
+            workspace,
             error: "Could not confirm the change. Reload to see the latest views.",
           });
       },
@@ -278,7 +278,7 @@ function StoreViews({
           className="basis-full space-y-2 text-sm"
           onSubmit={(e) => {
             e.preventDefault();
-            if (invalid) return;
+            if (invalid || state.error) return;
             const {
               state: status,
               rating,
@@ -364,7 +364,8 @@ function StoreViews({
                 Use current filters and layout
               </label>
             )}
-            <Button size="sm" type="submit" disabled={invalid || state.busy}>
+            {warning}
+            <Button size="sm" type="submit" disabled={invalid || state.busy || !!state.error}>
               Save changes
             </Button>
             <Button size="sm" type="button" variant="ghost" onClick={() => setEdit(null)}>

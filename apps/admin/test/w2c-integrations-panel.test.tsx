@@ -78,7 +78,7 @@ describe("W2-C Integrations panel", () => {
     const { root } = await open();
     expect(root.querySelector('[data-row-id="gorgias"]')?.textContent).toContain("Set up");
     expect(byText(root, "h2,h3", "Recent connector deliveries").closest("details")?.open).toBe(
-      false,
+      true,
     );
     expect(root.querySelector('[role="alert"]')?.textContent).toContain("Trying again");
     expect(root.querySelector('[role="alert"]')?.textContent).toContain(
@@ -205,6 +205,10 @@ describe("W2-C Integrations panel", () => {
     expect(spies.test).toHaveBeenCalledWith("klaviyo");
     expect(klaviyo.textContent).toContain("Connection test passed.");
     expect(klaviyo.textContent).toContain("Shadow mode is on");
+    expect(klaviyo.textContent).not.toContain("The service answered");
+    expect(
+      klaviyo.querySelector("[data-integration-test]")?.firstElementChild?.textContent,
+    ).toContain("did not send anything");
   });
 
   it("asks before removing a connector", async () => {

@@ -323,7 +323,7 @@ function FairnessWarning({ denied = false }: { denied?: boolean }) {
       />
       <div>
         <p className="font-medium">{denied ? "Access needed" : "Too few decisions to compare"}</p>
-        <p className="text-ds-muted">
+        <p className="mt-1 text-[13px] leading-[18px] text-ds-muted">
           {denied ? "Ask a store admin about access" : "Choose a longer period."}
         </p>
       </div>

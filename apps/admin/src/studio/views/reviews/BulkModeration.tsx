@@ -328,7 +328,7 @@ export function BulkOutcomeNotice(props: {
                   failure.code !== "pending_media" &&
                   !props.offPage.has(failure.reviewId)
                     ? "sr-only"
-                    : "min-w-0"
+                    : "min-w-0 space-y-2 border-b border-ds-line py-2 [&_button]:block"
                 }
               >
                 <span className="font-medium text-ds-foreground">{failure.label}</span> ·{" "}
@@ -393,6 +393,12 @@ export function BulkOutcomeNotice(props: {
               <li key={row.reviewId} className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0">
                   {row.label} · <Mono>{row.reviewId}</Mono>
+                  {!row.returned && (
+                    <span className="block text-[13px] text-ds-muted">
+                      {intent.action === "reject" ? "Rejected" : "Published"} · Version{" "}
+                      {row.expectedRevision}
+                    </span>
+                  )}
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button

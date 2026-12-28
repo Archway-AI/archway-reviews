@@ -104,9 +104,9 @@ export function CheckoutEditorGuide(props: {
           Add the <span className="font-mono text-xs break-all">{CHECKOUT_EXTENSION}</span> app
           block to a slot above.
         </li>
-        <li>Paste the API base URL into the block settings and save.</li>
+        <li>Paste the Reviews address into the API base URL field and save.</li>
       </ol>
-      {api.value ? <CopyField label="API base URL" value={api.value} /> : null}
+      {api.value ? <CopyField label="Reviews address" value={api.value} mono={false} /> : null}
       {!api.value || (checked && !checked.ok) ? (
         <div
           role="alert"
@@ -128,6 +128,8 @@ export function CheckoutEditorGuide(props: {
                 origin is configured for this block.{" "}
               </>
             )}
+          </p>
+          <p className="mt-2 text-[13px] leading-[18px] text-ds-muted">
             Add a custom origin to <span className="font-mono">allowedOrigins</span> in the
             extension build to use it.
           </p>
@@ -247,6 +249,15 @@ function BlockRow(props: {
           }
         >
           <div className="mb-4 flex flex-wrap items-center gap-1 text-sm">
+            <label className="mr-2 flex items-center gap-2">
+              Show at checkout
+              <Switch
+                checked={entry.enabled}
+                onCheckedChange={(enabled) =>
+                  dispatch({ type: "toggleBlock", id: entry.id, enabled })
+                }
+              />
+            </label>
             <Button
               size="sm"
               variant="secondary"
@@ -320,9 +331,9 @@ function BlockRow(props: {
                   ))}
                 </div>
               ) : (
-                <p role="status" className="rounded-ds-md border border-ds-line p-3">
-                  <TriangleAlert className="inline size-4" /> There is no eligible quote. The quote
-                  is hidden when no review meets these settings.
+                <p role="status" className="rounded-ds-md border border-ds-warning p-3 text-left">
+                  <TriangleAlert className="inline size-4 text-ds-warning" /> There is no eligible
+                  quote. The quote is hidden when no review meets these settings.
                 </p>
               )}
             </section>
@@ -481,23 +492,7 @@ function ExperimentLift(props: {
       ) : null}
       <ResourceView resource={report} label="experiment results">
         {(data) => (
-          <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]">
-            <div className="space-y-3">
-              <ExperimentSummary
-                experiment={props.experiment}
-                applied
-                report={data}
-                controls={props.controls}
-              />
-              <details>
-                <summary>More</summary>
-                <CheckoutCroLiftDashboard
-                  name={props.name}
-                  report={data}
-                  {...(refresh.blocked ? {} : { onRefreshRollups: () => void refresh.run() })}
-                />
-              </details>
-            </div>
+          <div className="grid min-w-0 grid-cols-1 gap-4">
             <SectionCard title="Result">
               {data.variants
                 .filter((v) => v.variantKey !== data.controlVariantKey)
@@ -537,6 +532,17 @@ function ExperimentLift(props: {
               </p>
               {props.end}
             </SectionCard>
+            <ExperimentSummary
+              experiment={props.experiment}
+              applied
+              report={data}
+              controls={props.controls}
+            />
+            <CheckoutCroLiftDashboard
+              name={props.name}
+              report={data}
+              {...(refresh.blocked ? {} : { onRefreshRollups: () => void refresh.run() })}
+            />
           </div>
         )}
       </ResourceView>
@@ -572,7 +578,7 @@ export function ExperimentSwitcher(props: {
           label: "Status",
           phone: "state",
           cell: (row) => (
-            <Badge tone={row.status === "running" ? "ok" : "neutral"}>
+            <Badge tone={row.status === "running" ? "ok" : "idle"}>
               {STATUS_LABELS[row.status]}
             </Badge>
           ),
@@ -610,55 +616,61 @@ function ExperimentSummary(props: {
     <div data-experiment-summary="" className="min-w-0 space-y-2">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span className="font-medium text-ds-foreground">{experiment.name}</span>
-        <Badge tone={experiment.status === "running" ? "ok" : "neutral"}>
+        <Badge tone={experiment.status === "running" ? "ok" : "idle"}>
           {STATUS_LABELS[experiment.status]}
         </Badge>
         {props.applied ? null : <Badge tone="warn">Not applied yet</Badge>}
         <div className="ml-auto">{props.controls}</div>
       </div>
-      <table className="w-full text-left text-sm">
-        <thead className="text-xs text-ds-muted">
-          <tr>
-            <th>Variant</th>
-            <th className="text-right">Share</th>
-            <th className="text-right">Shoppers</th>
-            <th className="text-right">Orders</th>
-            <th className="text-right">Order rate</th>
-          </tr>
-        </thead>
-        <tbody>
-          {experiment.variants.map((variant) => (
-            <tr
-              key={variant.variantKey}
-              data-variant-row={variant.variantKey}
-              className="border-t border-ds-line"
-            >
-              <td className="py-2">
-                <span>{variantName(variant.variantKey)}</span>{" "}
-                {experiment.winnerVariantKey === variant.variantKey ? (
-                  <Badge tone="ok">Winner</Badge>
-                ) : null}
-                {variantShows(variant) !== variantName(variant.variantKey) ? (
-                  <div className="text-[0.8125rem] text-ds-muted">{variantShows(variant)}</div>
-                ) : null}
-              </td>
-              <td className="text-right tabular-nums">{variant.weight}%</td>
-              <td className="text-right">—</td>
-              {(() => {
-                const row = props.report?.variants.find((v) => v.variantKey === variant.variantKey);
-                return (
-                  <>
-                    <td className="text-right">{row?.orders ?? "—"}</td>
-                    <td className="text-right">
-                      {row?.sessions ? (100 * row.completionRate).toFixed(1) + "%" : "—"}
-                    </td>
-                  </>
-                );
-              })()}
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm [&_td:not(:first-child)]:whitespace-nowrap [&_td:not(:first-child)]:pl-2 [&_th]:whitespace-nowrap [&_th]:pl-2">
+          <thead className="text-xs text-ds-dim [&_th]:font-normal">
+            <tr>
+              <th>Variant</th>
+              <th className="text-right">Share</th>
+              <th className="text-right">Sessions</th>
+              <th className="text-right">Orders</th>
+              <th className="text-right">Order rate</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {experiment.variants.map((variant) => (
+              <tr
+                key={variant.variantKey}
+                data-variant-row={variant.variantKey}
+                className="border-t border-ds-line"
+              >
+                <td className="py-2">
+                  <span>{variantName(variant.variantKey)}</span>{" "}
+                  {experiment.winnerVariantKey === variant.variantKey ? (
+                    <Badge tone="ok">Winner</Badge>
+                  ) : null}
+                  {variantShows(variant) !== variantName(variant.variantKey) ? (
+                    <div className="text-[0.8125rem] text-ds-muted">{variantShows(variant)}</div>
+                  ) : null}
+                </td>
+                <td className="text-right tabular-nums">{variant.weight}%</td>
+                {(() => {
+                  const row = props.report?.variants.find(
+                    (v) => v.variantKey === variant.variantKey,
+                  );
+                  return (
+                    <>
+                      <td className="text-right">
+                        {row?.sessions?.toLocaleString("en-US") ?? "—"}
+                      </td>
+                      <td className="text-right">{row?.orders ?? "—"}</td>
+                      <td className="text-right">
+                        {row?.sessions ? (100 * row.completionRate).toFixed(1) + "%" : "—"}
+                      </td>
+                    </>
+                  );
+                })()}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

@@ -86,6 +86,9 @@ export const CARD_CSS = `
 .ar-card-head,.ar-card-foot,.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
 .ar-card-head,.ar-card-foot,.ar-link{color:var(--_muted);font-size:13px;line-height:18px}
 .ar-card-head .ar-badge-verified{font:inherit}
+.ar-card-head .ar-badge-incentive{font-size:13px;font-weight:400;color:var(--_muted)}
+.ar-card-foot>span:has(.ar-reported){flex-basis:100%}
+.ar-reported:before{content:"●";margin-inline-end:.4em;color:var(--_accent)}
 .ar-card-date:before,.ar-badge-verified:before{content:"· "}
 .ar-card-profile,.ar-card-product,.ar-card-tl{font-size:.8rem;color:var(--_muted)}
 .ar-card-profile,.ar-card-tl{margin:0}
@@ -162,6 +165,10 @@ export const REVIEWS_CSS = `
 .ar-box>h2,.ar-box>.ar-row:first-child,.ar-qa>.ar-row{border-bottom:1px solid var(--_border);padding-bottom:.8rem}
 .ar-row h2:first-child,.ar-row strong{margin-inline-end:auto}
 .ar-qa>:empty,.ar-box p:empty,.ar-tools>:empty{display:none}
+.ar-write{border-top:1px solid var(--_border);padding-top:.75rem}
+.ar-box .ar-skeleton{height:.75rem;margin-top:.6rem}
+.ar-box .ar-skeleton:last-child{width:72%}
+.ar-attrs:empty{display:none}
 .ar-box>.ar-btn,[part=load-more]{justify-self:start}
 .ar-empty:before{content:"⚠";color:#ba790a;margin-inline-end:.5rem}
 .ar-empty[role=alert]:before{color:#df3939}

@@ -364,15 +364,24 @@ export function CopyField(props: {
       >
         {props.label}
       </label>
-      <div className={props.action ? "flex min-w-0 flex-wrap gap-2" : "flex min-w-0 gap-2"}>
+      <div
+        className={
+          props.action ? "flex min-w-0 flex-wrap gap-2" : "flex min-w-0 flex-col gap-2 sm:flex-row"
+        }
+      >
+        {props.action && (
+          <p className="w-full text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]">
+            {props.value}
+          </p>
+        )}
         <input
           id={id}
           readOnly
           value={props.value}
           className={
             props.action
-              ? "w-full text-xs text-ds-muted"
-              : `${inputClass} flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`
+              ? "sr-only focus:not-sr-only focus:w-full"
+              : `${inputClass} sm:flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`
           }
           onFocus={(event) => event.currentTarget.select()}
         />
@@ -630,7 +639,7 @@ export function Field(props: {
       </label>
       {props.children(id)}
       {props.error ? (
-        <p role="alert" className="text-xs text-ds-danger">
+        <p role="alert" className="text-[13px] leading-[18px] text-ds-danger">
           {props.error}
         </p>
       ) : props.hint ? (

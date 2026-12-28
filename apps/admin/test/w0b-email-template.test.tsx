@@ -335,6 +335,8 @@ describe("Email template tab", () => {
     await settle();
     const changes = document.body.querySelector("[data-plan-changes]")?.textContent ?? "";
     expect(changes).toContain("Email template");
+    expect(document.body.textContent).toContain("Your live store will not change");
+    expect(document.body.textContent).not.toContain("They go live");
     click(button(document.body, "Apply changes"));
     await settle();
     const after = await client.exportProfile();

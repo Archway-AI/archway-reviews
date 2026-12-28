@@ -80,13 +80,13 @@ describe("P2-14 a delayed decision closes only its own drawer session", () => {
 
     click(view.container.querySelector(`[data-decided-row="${b.id}"]`) as HTMLElement);
     await settle();
-    setValue(textareaByLabel(document.body, "Reply"), "Thanks for writing in.");
+    setValue(textareaByLabel(drawer()!, "Reply"), "Thanks for writing in.");
 
     gate.resolve({} as Decided);
     await settle();
 
     expect(dialog()?.textContent).toContain(b.title);
-    expect(textareaByLabel(document.body, "Reply").value).toBe("Thanks for writing in.");
+    expect(textareaByLabel(drawer()!, "Reply").value).toBe("Thanks for writing in.");
     expect(errors.mock.calls.flat().join(" ")).not.toContain("children with the same key");
   });
 });
@@ -638,14 +638,26 @@ describe("AI reply approval needs the current review", () => {
         expect(draftAiReply).toHaveBeenCalledOnce();
         expect(postReply).not.toHaveBeenCalled();
       };
+      const reward = () => button("Issue reward");
       blocked();
+      expect(reward().disabled).toBe(true);
+      expect(reward().previousElementSibling?.textContent).toContain("Checking");
       (read === "list" ? list : single).reject(new Error("offline"));
       await settle();
       blocked();
-      if (read === "list") view.refresh();
-      else click(button("Try again"));
+      expect(reward().disabled).toBe(true);
+      expect(reward().previousElementSibling?.querySelector('[role="status"]')?.textContent).toBe(
+        read === "list"
+          ? "Rewards are paused because the review list could not be refreshed."
+          : "Rewards are paused because this review’s latest status could not be checked.",
+      );
+      const retry = button(read === "list" ? "Refresh review list" : "Recheck review");
+      expect(reward().previousElementSibling?.contains(retry)).toBe(true);
+      click(retry);
       await settle();
+      expect(document.activeElement?.textContent).toBe("Thank-you reward");
       expect(button("Draft reply").disabled).toBe(false);
+      expect(reward().disabled).toBe(false);
       expect(textareaByLabel(drawer()!, "Reply").value).toBe(draft);
       expect(check().getAttribute("aria-checked")).toBe("false");
       expect(button("Post reply").disabled).toBe(true);
@@ -886,4 +898,30 @@ it("keeps a refused hide visible on the review and disables another attempt", as
   expect(drawer()?.querySelector("textarea")).toBe(draft);
   expect(drawer()?.textContent).toContain("You do not have permission to hide this review");
   expect(byText<HTMLButtonElement>(drawer()!, "button", "Hide").disabled).toBe(true);
+});
+
+it.each([true, false])("locks a confirmed reward (issued earlier = %s)", async (alreadyIssued) => {
+  const { page, item } = await decidedSample("published");
+  const [issuance] = await sample.listIncentiveIssuances();
+  if (!issuance) throw new Error("Missing sample reward");
+  const issueIncentive = vi.fn<ReviewsAdminClient["issueIncentive"]>().mockResolvedValue({
+    issued: true,
+    alreadyIssued,
+    issuance: { ...issuance, reviewId: item.id, couponCode: "THANKS" },
+  });
+  const view = mountRefreshable(<DecidedTab />, {
+    ...sample,
+    listDecidedReviews: async () => ({ ...page, items: [item], total: 1 }),
+    issueIncentive,
+  });
+  await settle();
+  openDrawer(view, item.id);
+  await settle();
+  const issue = () => byText<HTMLButtonElement>(drawer()!, "button", "Issue reward");
+  click(issue());
+  await settle();
+  expect(drawer()?.textContent).toContain("THANKS");
+  expect(issue().disabled).toBe(true);
+  expect(drawer()?.textContent).toContain("This review already earned a code.");
+  expect(issueIncentive).toHaveBeenCalledOnce();
 });

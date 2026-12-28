@@ -244,6 +244,9 @@ async function verify(width, scheme) {
         window.attempts = [];
         window.fetch = async (url, options) => {
           window.retryDuringSend = !document.querySelector("#retry-btn").hidden;
+          if (options.method === "GET") {
+            return new Response('{"confirmed":false}', { headers: options.headers });
+          }
           attempts.push([options.headers["idempotency-key"], options.body]);
           if (attempts.length === 1) return new Response('{"error":"invalid_content"}', {status:400});
           if (attempts.length === 2) throw new TypeError("offline");
@@ -261,6 +264,9 @@ async function verify(width, scheme) {
       await browser("click", "#submit-btn");
       await browser("wait", "#status[data-tone=error]");
       assert.equal(await inspect("window.retryDuringSend"), false);
+      assert.equal(await inspect("document.querySelector('#retry-btn').hidden"), true);
+      await browser("click", "#check-btn");
+      await browser("wait", "#retry-btn:not([hidden])");
       assert.equal(
         await inspect("document.querySelector('#retry-btn:not([hidden])')?.textContent"),
         "Try again",

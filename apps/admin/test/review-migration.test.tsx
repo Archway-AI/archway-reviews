@@ -605,3 +605,29 @@ it.each([
     });
   },
 );
+
+it("keeps a conflicted view name visible and blocks a second save until reload", async () => {
+  const client = createSampleReviewsAdminClient();
+  const write = vi.spyOn(client, "setReviewViews").mockRejectedValue(new Error("conflict"));
+  const view = mount(
+    <SavedViews
+      client={client}
+      layout="table"
+      draft=""
+      initial={INITIAL_DECIDED_FILTERS}
+      filters={INITIAL_DECIDED_FILTERS}
+      apply={() => {}}
+    />,
+  );
+  mounted.push(view);
+  await settle();
+  const root = view.container;
+  click(byText(root, "button", "Save view"));
+  setValue(root.querySelector("input[maxlength]")!, "Unanswered mugs");
+  click(byText(root, "button", "Save changes"));
+  await settle();
+  expect(root.querySelector<HTMLInputElement>("input[maxlength]")?.value).toBe("Unanswered mugs");
+  expect(byText<HTMLButtonElement>(root, "button", "Save changes").disabled).toBe(true);
+  expect(root.querySelector("form [role=alert]")?.textContent).toContain("Reload views");
+  expect(write).toHaveBeenCalledOnce();
+});
