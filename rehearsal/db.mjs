@@ -38,7 +38,7 @@ const BUILT = `select 'column ' || c.relname || '.' || a.attname || ' ' || forma
   union all select 'view ' || c.relname || ' ' || md5(pg_get_viewdef(c.oid)) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('v', 'm')`;
 
 async function main() {
-  if (!["look", "step", "built"].includes(mode)) stop("look or step");
+  if (!["look", "step", "built", "after"].includes(mode)) stop("look, step or after");
   if (!url) stop("the settings file has neither DATABASE_URL nor MIGRATION_DATABASE_URL");
   if (
     before.length !== 47 ||
