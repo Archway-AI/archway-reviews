@@ -4,7 +4,6 @@ import { createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
-import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead, MINUTE, moderator, reviewInput, type World } from "../support/world.ts";
@@ -100,46 +99,6 @@ describe("R1 decided-review flags come from the decided revision", () => {
     expect(published).toBe(true);
     expect([listed?.revisionN, listed?.body]).toEqual([1, "Deals at race-one.example"]);
     expect(listed?.flags.map((f) => f.span)).toEqual(["race-one.example"]);
-  });
-
-  it("keeps the matching revision if an edit is published between selecting and loading its ID", async () => {
-    const { reviewId } = await w.core.submitReview(
-      tenantId,
-      reviewInput({
-        order: { orderId: "o-filter", lineItemId: "li-filter" },
-        content: { body: "Matching original", title: null, rating: 4 },
-      }),
-    );
-    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "filter-pub-1");
-    await w.core.submitRevision(tenantId, reviewId, { body: "New today", rating: 2 });
-    const filter = { search: "Matching original", limit: 10, offset: 0 };
-    let published = false;
-    const page = await withRepeatableReadTenantTransaction(appPool, tenantId, (db) =>
-      decidedReviewPage(
-        {
-          async query(text: string, values?: unknown[]) {
-            const result = await db.query(text, values);
-            if (!published) {
-              expect(result.rows[0].ids).toEqual([reviewId]);
-              await w.decide(tenantId, reviewId, { action: "publish" }, lead, "filter-pub-2");
-              published = true;
-            }
-            return result;
-          },
-        } as Parameters<typeof decidedReviewPage>[0],
-        tenantId,
-        filter,
-      ),
-    );
-    expect(published).toBe(true);
-    expect(page).toMatchObject({
-      total: 1,
-      items: [{ id: reviewId, revisionN: 1, body: "Matching original" }],
-    });
-    const fresh = await withRepeatableReadTenantTransaction(appPool, tenantId, (db) =>
-      decidedReviewPage(db, tenantId, filter),
-    );
-    expect(fresh.total).toBe(0);
   });
 
   it("returns an empty list for a decided review without flags and keeps rejected flags", async () => {

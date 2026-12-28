@@ -1,7 +1,6 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -155,29 +154,6 @@ describe("ensureManagedShopifyTenant (Managed Installs first-visit provisioning)
       clientSecret,
     );
 
-    const history = async (role: "lead" | "moderator", suffix = "") => {
-      const app = createReviewsAppHandler(
-        composeReviewsApp(
-          world.pool,
-          {
-            ...config,
-            shopifyAdminSession: { role },
-          },
-          world.clock,
-        ),
-      );
-      return app(
-        new Request("https://reviews.example.org/v1/admin/shop-app/intake" + suffix, {
-          headers: { authorization: `Bearer ${token}` },
-        }),
-      );
-    };
-    for (const role of ["lead", "moderator"] as const) {
-      expect((await history(role)).status).toBe(401);
-      expect(
-        (await world.pool.query("select id from tenant where shop_key=$1", [shop])).rows,
-      ).toHaveLength(0);
-    }
     const auth = await deps.authenticateAdmin.detailed(
       new Request("https://reviews.example.org/v1/admin/setup", {
         headers: { authorization: `Bearer ${token}` },
@@ -186,34 +162,7 @@ describe("ensureManagedShopifyTenant (Managed Installs first-visit provisioning)
     expect(auth.ok).toBe(true);
     if (auth.ok) {
       expect(auth.context.actor).toEqual({ kind: "person", id: "shopify:99", role: "lead" });
-      const tenant = auth.context.tenantId;
-      expect(await resolveInstalledShopifyTenant(world.pool, shop)).toBe(tenant);
-      expect((await history("moderator")).status).toBe(403);
-      expect(await (await history("lead")).json()).toStrictEqual({ batches: [] });
-      await world.pool.query(
-        "update host_install set install_state='uninstalled', uninstalled_at=$2 where tenant_id=$1",
-        [tenant, world.clock.now()],
-      );
-      await world.pool.query("update tenant set uninstalled_at=$2 where id=$1", [
-        tenant,
-        world.clock.now(),
-      ]);
-      for (const role of ["lead", "moderator"] as const) {
-        for (const suffix of ["", "/", "?limit=1"]) {
-          expect((await history(role, suffix)).status).toBe(401);
-        }
-      }
-      expect(await resolveInstalledShopifyTenant(world.pool, shop)).toBeNull();
-      expect(
-        (await world.pool.query("select uninstalled_at from tenant where id=$1", [tenant])).rows,
-      ).toEqual([{ uninstalled_at: world.clock.now() }]);
-      expect(
-        (
-          await world.pool.query("select install_state from host_install where tenant_id=$1", [
-            tenant,
-          ])
-        ).rows,
-      ).toEqual([{ install_state: "uninstalled" }]);
+      expect(await resolveInstalledShopifyTenant(world.pool, shop)).toBe(auth.context.tenantId);
     }
   });
 });

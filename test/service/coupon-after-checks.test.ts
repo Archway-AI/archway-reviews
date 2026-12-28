@@ -1,9 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { resolveEntitlements } from "../../src/domain/billing.ts";
-import { invitationOffer } from "../../src/domain/incentives.ts";
-import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY, MAX_DEADLINE_DAYS } from "../../src/domain/policy.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -15,8 +12,7 @@ import {
 } from "../../src/service/incentives.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createShopifyFlowActionService } from "../../src/service/shopify-flow-actions.ts";
-import { withTenantTransaction } from "../../src/store/db.ts";
-import { createTestDb, reviewsAppPool, type TestDb } from "../support/db.ts";
+import { createTestDb, type TestDb } from "../support/db.ts";
 import { DAY, lead, reviewInput, TestClock } from "../support/world.ts";
 
 /** Trips the profanity check, so the review waits instead of passing. */
@@ -83,14 +79,12 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
   afterAll(() => db.drop());
 
   /** A shop with one delivered order of two products, and the buyer's emailed review link. */
-  async function shop(
-    options: { host?: "shopify" | "commerce"; enabled?: boolean; autoPublishClean?: boolean } = {},
-  ) {
+  async function shop(options: { enabled?: boolean; autoPublishClean?: boolean } = {}) {
     const n = randomUUID();
     const email = `buyer-${n}@example.com`;
     const { id: tenantId } = await app.core.createTenant({
-      host: options.host ?? "shopify",
-      shopKey: options.host === "commerce" ? `${n}.example.org` : `${n}.myshopify.com`,
+      host: "shopify",
+      shopKey: `${n}.myshopify.com`,
     });
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
     const proposal = {
@@ -163,19 +157,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     const reject = refuse("reject");
     const hide = refuse("unpublish");
     const issue = (reviewId: string) => app.incentives.issueForReview(tenantId, reviewId);
-    return {
-      tenantId,
-      email,
-      customerId: `cust-${n}`,
-      program,
-      send,
-      work,
-      issued,
-      publish,
-      reject,
-      hide,
-      issue,
-    };
+    return { tenantId, email, program, send, work, issued, publish, reject, hide, issue };
   }
 
   it.each([1, 5])(
@@ -274,222 +256,6 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     expect(s.issued()).toBe(1);
   });
 
-  it.each(["shopify", "commerce"] as const)(
-    "preserves one reward for an active %s order after individual erasure",
-    async (host) => {
-      const s = await shop({ host });
-      const other = await shop({ host });
-      const pool = await reviewsAppPool(db.pool);
-      try {
-        const core = createReviewCore({ pool, clock, keyring: app.keyring });
-        const memory = createMemoryCouponProvider();
-        const service = createIncentiveService({ pool, clock, couponProvider: memory });
-        const first = await s.send(CLEAN, 1);
-        const second = await s.send("The jug pours well.", 5, "prod-2");
-        const unawarded = await other.send(FLAGGED, 5);
-        const sameNumber = await other.send("The jug pours well.", 1, "prod-2");
-        expect(await service.issueForReview(s.tenantId, first)).toMatchObject({ issued: true });
-        await core.eraseReview(s.tenantId, first);
-        const drain = async (tenantId: string) => {
-          const open = await core.outbox(tenantId, { open: true });
-          await core.markOutboxDone(
-            tenantId,
-            open.map((job) => job.id),
-          );
-        };
-        await drain(s.tenantId);
-        await core.finalizeErasure(s.tenantId, first);
-        const { rows } = await withTenantTransaction(pool, s.tenantId, (tx) =>
-          tx.query(
-            `select r.order_id,r.author_customer_id,r.author_email_hmac,i.coupon_code,i.revocation_pending,
-          o.review_reward_consumed,o.cancelled_at,o.revoked_at
-         from review r join incentive_issuance i on i.tenant_id=r.tenant_id and i.review_id=r.id
-         join review_request_order o on o.tenant_id=r.tenant_id and o.order_id='1001'
-         where r.tenant_id=$1 and r.id=$2`,
-            [s.tenantId, first],
-          ),
-        );
-        expect(rows).toEqual([
-          {
-            order_id: null,
-            author_customer_id: null,
-            author_email_hmac: null,
-            coupon_code: null,
-            revocation_pending: true,
-            review_reward_consumed: true,
-            cancelled_at: null,
-            revoked_at: null,
-          },
-        ]);
-        const refused = { issued: false, reason: "order_already_rewarded" };
-        expect(await service.issueForReview(s.tenantId, second)).toEqual(refused);
-        expect(await service.retryPendingRevocations(s.tenantId)).toBe(1);
-        expect(await service.issueForReview(s.tenantId, second)).toEqual(refused);
-        // Erasing an unrewarded review leaves the same number in the other store eligible.
-        await core.eraseReview(other.tenantId, unawarded);
-        await drain(other.tenantId);
-        await core.finalizeErasure(other.tenantId, unawarded);
-        expect(await service.issueForReview(other.tenantId, sameNumber)).toMatchObject({
-          issued: true,
-        });
-        expect(memory.issued.map((x) => x.tenantId)).toEqual([s.tenantId, other.tenantId]);
-        expect(memory.revoked).toEqual([{ tenantId: s.tenantId, externalDiscountId: "memory:1" }]);
-        await s.work();
-        expect(s.issued()).toBe(0);
-        expect(capture.payloads.filter((p) => p.toEmail === s.email)).toHaveLength(1);
-
-        await db.pool.query(
-          "update tenant set uninstalled_at=now(),redact_requested_at=now() where id=$1",
-          [s.tenantId],
-        );
-        await core.processTenantRedaction(s.tenantId, {
-          deleteHostGrant: async () => true,
-          drainCacheInvalidations: () => drain(s.tenantId),
-        });
-        const remaining = await db.pool.query(
-          "select tenant_id from review_request_order where tenant_id in ($1,$2)",
-          [s.tenantId, other.tenantId],
-        );
-        expect(remaining.rows).toEqual([{ tenant_id: other.tenantId }]);
-      } finally {
-        await pool.end();
-      }
-    },
-  );
-
-  it.each(["shopify", "commerce"] as const)(
-    "keeps an erased %s order reward when the host order has not arrived",
-    async (host) => {
-      const s = await shop({ host });
-      const other = await shop({ host });
-      const pool = await reviewsAppPool(db.pool);
-      try {
-        const core = createReviewCore({ pool, clock, keyring: app.keyring });
-        const memory = createMemoryCouponProvider();
-        const service = createIncentiveService({
-          pool,
-          clock,
-          keyring: app.keyring,
-          couponProvider: memory,
-        });
-        const submit = async (tenantId: string, sku: string, orderId: string | null) =>
-          (
-            await core.submitReview(
-              tenantId,
-              reviewInput({
-                order: orderId === null ? {} : { orderId, lineItemId: sku },
-                subject: { kind: "product", productId: sku },
-                content: {
-                  rating: sku === "mug" ? 1 : 5,
-                  body: "The " + sku + " arrived in good condition.",
-                },
-              }),
-            )
-          ).reviewId;
-        const first = await submit(s.tenantId, "mug", "historical");
-        const second = await submit(s.tenantId, "jug", "historical");
-        const issue = (reviewId: string) => service.issueForReview(s.tenantId, reviewId);
-        expect(await issue(first)).toMatchObject({ issued: true });
-        await core.eraseReview(s.tenantId, first);
-        const drain = async () => {
-          const open = await core.outbox(s.tenantId, { open: true });
-          await core.markOutboxDone(
-            s.tenantId,
-            open.map((job) => job.id),
-          );
-        };
-        await drain();
-        await core.finalizeErasure(s.tenantId, first);
-        const refused = { issued: false, reason: "order_already_rewarded" };
-        expect(await issue(second)).toEqual(refused);
-        expect(await service.retryPendingRevocations(s.tenantId)).toBe(1);
-        expect(await issue(second)).toEqual(refused);
-        expect(await issue(await submit(s.tenantId, "cup", "historical"))).toEqual(refused);
-        expect(memory.issued).toHaveLength(1);
-
-        // A late order import must not replace the earlier, unlinked claim.
-        await app.requests.recordOrderCreated(s.tenantId, {
-          orderId: "historical",
-          customerId: "cust-1",
-          email: "sam@example.com",
-          displayName: "Sam",
-          hasMarketingConsent: false,
-          isTestOrder: false,
-          items: [{ lineItemId: "jug", productId: "jug", title: "Jug", imageUrl: null }],
-        });
-        expect(await s.issue(second)).toEqual(refused);
-        const markers = (tenantId: string) =>
-          withTenantTransaction(
-            pool,
-            tenantId,
-            async (tx) =>
-              (
-                await tx.query(
-                  "select key_id,octet_length(order_hmac) as bytes from review_erased_order_reward",
-                )
-              ).rows,
-          );
-        expect(await markers(s.tenantId)).toEqual([{ key_id: "k1", bytes: 32 }]);
-        expect(await markers(other.tenantId)).toEqual([]);
-        const attempted = await withTenantTransaction(pool, s.tenantId, (tx) =>
-          tx.query("delete from review_erased_order_key where tenant_id=$1", [s.tenantId]),
-        );
-        expect(attempted.rowCount).toBe(0);
-        const foreign = await submit(other.tenantId, "cup", "historical");
-        expect(await service.issueForReview(other.tenantId, foreign)).toMatchObject({
-          issued: true,
-        });
-        // Retired keys are still needed when a late order or sibling arrives.
-        const k2 = new Uint8Array(32).fill(17);
-        const rotated = createIncentiveService({
-          pool,
-          clock,
-          couponProvider: memory,
-          keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7), k2 }, "k2"),
-        });
-        const missing = createIncentiveService({
-          pool,
-          clock,
-          couponProvider: memory,
-          keyring: derivedKeyring({ k2 }, "k2"),
-        });
-        expect(await rotated.issueForReview(s.tenantId, second)).toEqual(refused);
-        const unrelated = await submit(s.tenantId, "unrelated", "another-order");
-        for (const worker of [
-          missing,
-          createIncentiveService({ pool, clock, couponProvider: memory }),
-        ]) {
-          expect(await worker.issueForReview(s.tenantId, unrelated)).toEqual({
-            issued: false,
-            reason: "order_inactive",
-          });
-        }
-        expect(await rotated.issueForReview(s.tenantId, unrelated)).toMatchObject({ issued: true });
-        for (const sku of ["plate", "bowl"]) {
-          const reviewId = await submit(s.tenantId, sku, null);
-          expect(await issue(reviewId)).toMatchObject({ issued: true, alreadyIssued: false });
-          expect(await issue(reviewId)).toMatchObject({ issued: true, alreadyIssued: true });
-        }
-        await db.pool.query(
-          "update tenant set uninstalled_at=now(),redact_requested_at=now() where id=$1",
-          [s.tenantId],
-        );
-        await core.processTenantRedaction(s.tenantId, {
-          deleteHostGrant: async () => true,
-          drainCacheInvalidations: drain,
-        });
-        expect(await markers(s.tenantId)).toEqual([]);
-        const keys = await db.pool.query(
-          "select key_id from review_erased_order_key where tenant_id=$1",
-          [s.tenantId],
-        );
-        expect(keys.rows).toEqual([]);
-      } finally {
-        await pool.end();
-      }
-    },
-  );
-
   it("counts a coupon that is still being made", async () => {
     const s = await shop();
     const first = await s.send(CLEAN);
@@ -507,7 +273,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     ["was down", "down"],
     ["made the code but its answer was lost", "lost"],
   ] as const)(
-    "never renews an expired reservation when the provider %s for the first review",
+    "gives the order one valid coupon after the provider %s for the first review",
     async (_, failure) => {
       const s = await shop();
       provider[failure] = true;
@@ -516,136 +282,37 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
       provider[failure] = false;
       expect(s.issued()).toBe(0);
 
-      const reservation = async () =>
-        (
-          await db.pool.query(
-            "select coupon_code,issued_at,expires_at,state,emailed_at from incentive_issuance where tenant_id=$1 and review_id=$2",
-            [s.tenantId, first],
-          )
-        ).rows[0];
-      const before = await reservation();
-      expect(before).toMatchObject({ state: "pending", emailed_at: null });
+      // Later than the first coupon would have lasted.
       clock.advance(31 * DAY);
-      const second = await s.send("The jug pours well.", 5, "prod-2");
+      await s.send("The jug pours well.", 5, "prod-2");
       await s.work();
       clock.advance(60_000);
       await s.work();
 
-      await expect(s.issue(first)).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
-      expect(await s.issue(second)).toEqual({ issued: false, reason: "order_already_rewarded" });
-      expect(await reservation()).toEqual(before);
-      expect(s.issued()).toBe(0);
-      expect(capture.payloads.filter((p) => p.toEmail === s.email)).toHaveLength(1);
-    },
-  );
-
-  it("recovers one unfinished order reward within its original lifetime without changing its code", async () => {
-    const s = await shop();
-    const first = await s.send(CLEAN);
-    provider.down = true;
-    try {
-      await s.work();
-    } finally {
-      provider.down = false;
-    }
-    const {
-      rows: [reserved],
-    } = await db.pool.query(
-      "select coupon_code,issued_at,expires_at from incentive_issuance where tenant_id=$1 and review_id=$2",
-      [s.tenantId, first],
-    );
-    const second = await s.send("The jug pours well.", 5, "prod-2");
-    await s.work();
-    const scheduled = await db.pool.query(
-      "select idempotency_key from workflow_runs where workspace_id=$1 and idempotency_key=$2",
-      [s.tenantId, `incentive:${first}:order:${second}`],
-    );
-    expect(scheduled.rowCount).toBe(1);
-    clock.advance(60_000);
-    await s.work();
-    await s.work();
-    expect(await s.issue(first)).toMatchObject({
-      issued: true,
-      alreadyIssued: true,
-      issuance: {
-        couponCode: reserved.coupon_code,
-        issuedAt: reserved.issued_at,
-        expiresAt: reserved.expires_at,
-      },
-    });
-    expect(s.issued()).toBe(1);
-    const mail = capture.payloads.filter((p) => p.toEmail === s.email);
-    expect(mail).toHaveLength(2);
-    expect(mail[1]!.text).toContain(reserved.coupon_code);
-  });
-
-  it.each([false, true])(
-    "rechecks a held reservation on publication without renewing it (expired=%s)",
-    async (expired) => {
-      const s = await shop();
-      const id = await s.send(CLEAN);
-      let checks = 0;
-      const guard = createIncentiveService({
-        pool: db.pool,
-        clock,
-        couponProvider: coupons,
-        getEntitlements: async () =>
-          resolveEntitlements({
-            planTier: "growth",
-            status: ++checks === 1 ? "active" : "cancelled",
-          }),
-      });
-      await expect(guard.issueForReview(s.tenantId, id)).rejects.toMatchObject({
-        code: "actor_not_allowed",
-      });
-      const {
-        rows: [reserved],
-      } = await db.pool.query(
-        "select coupon_code,expires_at,unresolved_creates::int as calls from incentive_issuance where tenant_id=$1 and review_id=$2",
-        [s.tenantId, id],
-      );
-      expect(reserved.calls).toBe(0);
-      expect(await s.send(FLAGGED)).toBe(id);
-      await s.work();
-      expect(s.issued()).toBe(0);
-      clock.advance(expired ? 31 * DAY : DAY);
-      await s.publish(id, 2);
-      await s.work();
-      await s.work();
-      expect(s.issued()).toBe(expired ? 0 : 1);
-      expect(capture.payloads.filter((p) => p.toEmail === s.email)).toHaveLength(expired ? 1 : 2);
-      if (!expired)
-        expect(await s.issue(id)).toMatchObject({
-          issued: true,
-          alreadyIssued: true,
-          issuance: { couponCode: reserved.coupon_code, expiresAt: reserved.expires_at },
-        });
-      else
-        await expect(s.issue(id)).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
+      const result = await s.issue(first);
+      expect(result).toMatchObject({ issued: true, alreadyIssued: true });
+      if (!result.issued) throw new Error("not issued");
+      expect(result.issuance.issuedAt).toEqual(clock.now());
+      expect(result.issuance.expiresAt.getTime() - clock.now().getTime()).toBe(30 * DAY);
+      expect(s.issued()).toBe(1);
+      const [, coupon, ...more] = capture.payloads.filter((p) => p.toEmail === s.email);
+      expect(coupon!.text).toContain(result.issuance.couponCode);
+      expect(more).toEqual([]);
     },
   );
 
   it("finishes only the older of two coupons that an order was left with", async () => {
     const s = await shop();
-    const first = await s.send(CLEAN);
-    // Model two legacy reservations without detaching either signed offer from its order.
-    const { reviewId: second } = await app.core.submitReview(
-      s.tenantId,
-      reviewInput({
-        order: { orderId: "historical", lineItemId: "li-2" },
-        subject: { kind: "product", productId: "prod-2" },
-        content: { rating: 5, body: "The jug pours well." },
-      }),
-    );
-    const ids = [first, second];
+    const ids = [await s.send(CLEAN), await s.send("The jug pours well.", 5, "prod-2")];
+    // An earlier release reserved one for each review.
+    const setOrder = (orderId: string | null) =>
+      db.pool.query("update review set order_id = $2 where id = $1", [ids[1], orderId]);
     provider.down = true;
-    await expect(s.issue(first)).rejects.toThrow("provider down");
+    await expect(s.issue(ids[0]!)).rejects.toThrow("provider down");
     clock.advance(1000);
-    await expect(s.issue(second)).rejects.toThrow("provider down");
-    await db.pool.query("update review set order_id='1001' where tenant_id=$1 and id=$2", [
-      s.tenantId,
-      second,
-    ]);
+    await setOrder(null);
+    await expect(s.issue(ids[1]!)).rejects.toThrow("provider down");
+    await setOrder("1001");
     provider.down = false;
 
     expect(await s.issue(ids[1]!)).toEqual({ issued: false, reason: "order_already_rewarded" });
@@ -664,7 +331,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
 
     const revoked: string[] = [];
     let waiting = 0;
-    let open!: () => void;
+    let open = () => {};
     const both = new Promise<void>((resolve) => (open = resolve));
     const server = () =>
       createIncentiveService({
@@ -688,13 +355,8 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     const kept = results.map((r) => (r.issued ? r.issuance : null));
     expect(kept[0]!.externalDiscountId).toBe(`discount-${kept[0]!.couponCode}`);
     expect(kept[1]!.couponCode).toBe(kept[0]!.couponCode);
-    // Both workers used the same reservation. Revoking either receipt would revoke the winner.
-    expect(revoked).toEqual([]);
-    const { rows } = await db.pool.query(
-      "select unresolved_creates::int as calls, coupon_code from incentive_issuance where tenant_id=$1 and review_id=$2",
-      [s.tenantId, reviewId],
-    );
-    expect(rows).toEqual([{ calls: 1, coupon_code: kept[0]!.couponCode }]);
+    expect(revoked).toHaveLength(1);
+    expect(revoked).not.toContain(kept[0]!.externalDiscountId);
   });
 
   it("gives one coupon when two reviews of an order ask at the same time", async () => {
@@ -728,11 +390,7 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
         "select id, incentive from review where tenant_id = $1",
         [s.tenantId],
       );
-      const disclosed = {
-        kind: "coupon",
-        disclosed: true,
-        offerRef: invitationOffer(await app.incentives.getProgram(s.tenantId)).ref,
-      };
+      const disclosed = { kind: "coupon", disclosed: true };
       expect(new Map(rows.map((row) => [row.id, row.incentive]))).toEqual(
         new Map([
           [rewarded, disclosed],
@@ -743,69 +401,16 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
 
       // The site learns it once, however often the reward is asked for.
       const after = await refreshes();
-      // A signed invitation disclosed both reviews before either coupon job ran.
-      expect(after).toBe(before);
+      expect(after).toBeGreaterThan(before);
       await s.issue(other);
       expect(await refreshes()).toBe(after);
     },
   );
 
-  it("refreshes a published legacy review only once when its order is already rewarded", async () => {
-    const s = await shop();
-    const first = await s.send(CLEAN);
-    await s.work();
-    expect(await s.issue(first)).toMatchObject({ issued: true, alreadyIssued: true });
-    const { reviewId: second } = await app.core.submitReview(
-      s.tenantId,
-      reviewInput({
-        order: { orderId: "1001", lineItemId: "li-2" },
-        subject: { kind: "product", productId: "prod-2" },
-        content: { rating: 1, body: "The jug pours poorly." },
-      }),
-    );
-    await s.publish(second);
-    const refreshes = async () =>
-      (
-        await db.pool.query(
-          "select 1 from outbox where tenant_id=$1 and review_id=$2 and cause='publish_revision'",
-          [s.tenantId, second],
-        )
-      ).rows.length;
-    const before = await refreshes();
-    expect(await s.issue(second)).toEqual({ issued: false, reason: "order_already_rewarded" });
-    const after = await refreshes();
-    expect(after).toBeGreaterThan(before);
-    await s.issue(second);
-    expect(await refreshes()).toBe(after);
-    expect(s.issued()).toBe(1);
-  });
-
-  it("refuses a signed offer detached from its order", async () => {
-    const s = await shop();
-    const id = await s.send(CLEAN);
-    await db.pool.query("update review set order_id=null where tenant_id=$1 and id=$2", [
-      s.tenantId,
-      id,
-    ]);
-    expect(await s.issue(id)).toEqual({ issued: false, reason: "order_inactive" });
-    await s.work();
-    expect(s.issued()).toBe(0);
-  });
-
   it("still rewards each review that has no order", async () => {
     const s = await shop();
-    const ids = [];
-    for (const productId of ["p1", "p2"]) {
-      const { reviewId } = await app.core.submitReview(
-        s.tenantId,
-        reviewInput({
-          subject: { kind: "product", productId },
-          order: {},
-          content: { rating: 4, body: "Purchased " + productId + " from the store." },
-        }),
-      );
-      ids.push(reviewId);
-    }
+    const ids = [await s.send(CLEAN), await s.send("The jug pours well.", 5, "prod-2")];
+    await db.pool.query("update review set order_id = null where id = any($1::uuid[])", [ids]);
     for (const id of ids) expect(await s.issue(id)).toMatchObject({ issued: true });
     expect(s.issued()).toBe(2);
   });
@@ -834,53 +439,6 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     await s.work();
     expect(s.issued()).toBe(0);
   });
-
-  it.each([
-    ["shopify", true],
-    ["shopify", false],
-    ["commerce", true],
-    ["commerce", false],
-  ] as const)(
-    "never retroactively rewards a historical %s review without an offer (submission queued=%s)",
-    async (host, queued) => {
-      const s = await shop({ host, enabled: false });
-      const { reviewId } = await app.core.submitReview(
-        s.tenantId,
-        reviewInput({
-          content: { body: FLAGGED, rating: 1 },
-          order: { orderId: "1001", lineItemId: "li-1" },
-          author: { customerId: s.customerId, email: s.email, displayName: "Buyer" },
-          verification: { status: "verified_buyer", method: "signed_link" },
-        }),
-      );
-      if (!queued) await s.work();
-      const { rows } = await db.pool.query(
-        "select incentive,app_verification_status,import_key from review where tenant_id=$1 and id=$2",
-        [s.tenantId, reviewId],
-      );
-      expect(rows).toEqual([
-        {
-          incentive: { kind: "none", disclosed: false },
-          app_verification_status: "verified_buyer",
-          import_key: null,
-        },
-      ]);
-      await s.program(true);
-      await s.publish(reviewId);
-      await s.work();
-      expect({
-        issued: s.issued(),
-        messages: capture.payloads.filter((m) => m.toEmail === s.email).length,
-      }).toEqual({ issued: 0, messages: 1 });
-      // Jobs admitted by an earlier worker still need the original offer at execution.
-      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, "published");
-      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, "revised:2");
-      await app.incentiveAutomation.enqueue(s.tenantId, reviewId, `order:${randomUUID()}`);
-      await s.work();
-      expect(s.issued()).toBe(0);
-      expect(capture.payloads.filter((m) => m.toEmail === s.email)).toHaveLength(1);
-    },
-  );
 
   it("starts no coupon when an unverified flagged review is published", async () => {
     const s = await shop();

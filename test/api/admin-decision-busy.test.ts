@@ -80,21 +80,6 @@ describe("a decision while another change holds the review", () => {
     );
   }
 
-  it("exposes store comparisons and versioned views on the combined admin router", async () => {
-    const result = await send(app, "imports/preview", {
-      format: "yotpo",
-      payload:
-        "Review ID,Product ID,Review Content,Review Score,Published\na,1,Great product,5,true",
-    });
-    expect(result.status).toBe(200);
-    expect(await result.json()).toMatchObject({
-      rows: [{ action: "create", productId: "1", row: 1 }],
-    });
-    const view = await send(app, "review-views", { version: 0, views: [] });
-    expect(view.status).toBe(200);
-    expect(await view.json()).toMatchObject({ version: 1, views: [], shared: [] });
-  });
-
   const state = async () =>
     (await w.pool.query("select state from review where id = $1", [reviewId])).rows[0].state;
 

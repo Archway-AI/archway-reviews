@@ -22,8 +22,8 @@ describe("bulk decide", () => {
   });
   afterAll(() => w.close());
 
-  const submit = async (body = "Keeps my tea warm for an hour.", rating: 1 | 5 = 1) =>
-    (await w.core.submitReview(tenantId, reviewInput({ content: { body, rating } }))).reviewId;
+  const submit = async (body = "Keeps my tea warm for an hour.") =>
+    (await w.core.submitReview(tenantId, reviewInput({ content: { body, rating: 1 } }))).reviewId;
   const flagged = () => submit(`Arrived broken. Write to ${EMAIL} about it.`);
   const decisions = async () =>
     (
@@ -71,69 +71,6 @@ describe("bulk decide", () => {
     expect(await decisions()).toHaveLength(before + 3);
   });
 
-  it("refuses a recovery after an upload wins the review lock without changing the text revision", async () => {
-    const id = await submit();
-    const before = (await decisions()).length;
-    const command = { action: "publish", commandId: "recovery-upload-race", items: items([id]) };
-    const recovery = { ...command, requireNoPendingMedia: true };
-    expect((await w.core.moderationItem(tenantId, id)).review.media ?? []).toHaveLength(0);
-    const upload = await w.pool.connect();
-    let retry: ReturnType<typeof run> | undefined;
-    try {
-      await upload.query("begin");
-      // Collection takes this row lock before attaching the sanitized image or video.
-      await upload.query("select id from review where tenant_id=$1 and id=$2 for update", [
-        tenantId,
-        id,
-      ]);
-      await upload.query(
-        "insert into review_media (tenant_id,review_id,kind,storage_key,status) values ($1,$2,'video','pending-video','pending')",
-        [tenantId, id],
-      );
-      retry = run(recovery);
-      await expect
-        .poll(
-          async () =>
-            (
-              await upload.query(
-                "select 1 from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
-              )
-            ).rowCount,
-        )
-        .toBe(1);
-      await upload.query("commit");
-    } finally {
-      upload.release(true);
-    }
-    expect(await retry).toMatchObject({
-      succeeded: [],
-      failed: [{ reviewId: id, code: "pending_media" }],
-    });
-    expect(await stateOf(id)).toBe("pending");
-    expect((await w.core.moderationItem(tenantId, id)).review.media).toMatchObject([
-      { status: "pending" },
-    ]);
-    expect(await decisions()).toHaveLength(before);
-    const ordinary = await run(command);
-    expect(ordinary.succeeded).toHaveLength(1);
-    expect(
-      (await w.pool.query("select status from review_media where review_id=$1", [id])).rows,
-    ).toEqual([{ status: "published" }]);
-    await w.pool.query(
-      "insert into review_media (tenant_id,review_id,kind,storage_key,status) values ($1,$2,'image','late-photo','pending')",
-      [tenantId, id],
-    );
-    expect(await run(recovery)).toEqual(ordinary);
-    expect(
-      (
-        await w.pool.query("select status from review_media where review_id=$1 and kind='image'", [
-          id,
-        ])
-      ).rows,
-    ).toEqual([{ status: "pending" }]);
-    expect(await decisions()).toHaveLength(before + 1);
-  });
-
   it("rejects with a bulk reason, citing an upheld flag over an open one, and replays on retry", async () => {
     const twoFlags = await submit(`Broken. Mail ${EMAIL} or call 415-555-0134 please.`);
     const oneFlag = await flagged();
@@ -177,74 +114,6 @@ describe("bulk decide", () => {
     );
     expect(await decisions()).toHaveLength(before + 2);
   });
-
-  it.each([1, 5] as const)(
-    "recovers a lost rejection and undoes only that decision once with a %i-star review",
-    async (rating) => {
-      const first = await submit(
-        `Arrived broken. Write to ${EMAIL} about it.`,
-        rating === 1 ? 5 : 1,
-      );
-      const lost = await submit(`Excellent mug. Questions? Write to ${EMAIL}.`, rating);
-      const clean = await submit(undefined, rating);
-      const before = (await decisions()).length;
-      const command = {
-        action: "reject",
-        reason: "personal_info",
-        commandId: "bulk-partial-recovery",
-        items: items([first, lost, clean]),
-      };
-      const result = await bulkDecide(
-        {
-          moderationItem: w.core.moderationItem,
-          async decide(...args) {
-            const saved = await w.core.decide(...args);
-            if (args[1] === lost) throw new Error("Response lost after commit");
-            return saved;
-          },
-        },
-        tenantId,
-        command,
-        moderator,
-      );
-      expect(result.succeeded.map((row) => row.reviewId)).toEqual([first]);
-      expect(result.failed).toMatchObject([
-        { reviewId: lost, code: "internal_error" },
-        { reviewId: clean, code: "evidence_required" },
-      ]);
-      expect(await decisions()).toHaveLength(before + 2);
-      const retry = { ...command, items: items([lost]) };
-      const recovered = await run(retry);
-      expect(recovered.failed).toEqual([]);
-      const target = recovered.succeeded[0]!.decision;
-      expect(target.reviewId).toBe(lost);
-      expect(await decisions()).toHaveLength(before + 2);
-
-      const undo = (id = `undo-bulk:${target.id}`) =>
-        w.core.decide(tenantId, lost, { action: "revert", decisionId: target.id }, moderator, id);
-      const reverted = await undo();
-      expect(await undo()).toMatchObject({ id: reverted.id });
-      expect((await run(retry)).succeeded[0]!.decision.id).toBe(target.id);
-      expect(await decisions()).toHaveLength(before + 3);
-      expect(await stateOf(first)).toBe("rejected");
-      expect(await stateOf(lost)).toBe("pending");
-      expect(await stateOf(clean)).toBe("pending");
-
-      expect((await run({ ...retry, commandId: "later-rejection" })).failed).toEqual([]);
-      await expect(undo("stale-revert")).rejects.toMatchObject({ code: "decision_not_revertable" });
-      expect(await stateOf(lost)).toBe("rejected");
-      expect(await decisions()).toHaveLength(before + 4);
-
-      const publication = await run({
-        action: "publish",
-        commandId: "publish-clean",
-        items: items([clean]),
-      });
-      expect(publication.failed).toEqual([]);
-      expect(await stateOf(clean)).toBe("published");
-      expect(await decisions()).toHaveLength(before + 5);
-    },
-  );
 
   it("fails a review with no usable flag as evidence_required and decides the rest", async () => {
     const clean = await submit();

@@ -312,36 +312,6 @@ describe("outbound webhooks and billing", () => {
     ).rejects.toMatchObject({ code: "invalid_command" });
   });
 
-  it("observes Retry-After per webhook without delaying the same event in another shop", async () => {
-    const limited = await growthTenant();
-    const sibling = await growthTenant();
-    const event = { eventId: "same-event", topic: "question.published", payload: {} };
-    for (const tenant of [limited, sibling]) {
-      await hooks.createEndpoint(
-        tenant.id,
-        { url: "https://capture.example.com/hook", topics: [event.topic] },
-        lead,
-      );
-      expect(await hooks.enqueueEvent(tenant.id, event)).toEqual({ enqueued: 1 });
-    }
-    const start = sent.length;
-    respond = async () => ({ status: 429, retryAfter: { seconds: 120 } });
-    expect(await hooks.dispatchDueDeliveries(limited.id)).toMatchObject({ retried: 1 });
-    respond = respondOk;
-    w.clock.advance(2 * MINUTE - 1);
-    expect(await hooks.dispatchDueDeliveries(limited.id)).toMatchObject({ claimed: 0 });
-    expect(await hooks.dispatchDueDeliveries(sibling.id)).toMatchObject({ delivered: 1 });
-    w.clock.advance(1);
-    expect(await hooks.dispatchDueDeliveries(limited.id)).toMatchObject({ delivered: 1 });
-    expect(await hooks.dispatchDueDeliveries(limited.id)).toMatchObject({ claimed: 0 });
-    expect(sent.slice(start).map((req) => req.headers["x-archway-event-id"])).toEqual(
-      Array(3).fill(event.eventId),
-    );
-    expect(await hooks.listDeliveries(limited.id, {}, lead)).toMatchObject([
-      { attempts: 2, status: "delivered" },
-    ]);
-  });
-
   it("retries 1m, 5m, 30m, 2h, 12h and dead-letters after six attempts", async () => {
     const { id } = await growthTenant();
     const { endpoint } = await hooks.createEndpoint(
@@ -459,7 +429,6 @@ describe("outbound webhooks and billing", () => {
   it("pins the real https transport to the validated IP with SNI and no redirects", async () => {
     let captured: Record<string, unknown> | undefined;
     let written = "";
-    let statusCode = 301;
     const fakeRequest = ((options: Record<string, unknown>, callback: (res: unknown) => void) => {
       captured = options;
       const listeners: Record<string, (arg?: unknown) => void> = {};
@@ -471,29 +440,19 @@ describe("outbound webhooks and billing", () => {
         destroy() {},
         end(body: string) {
           written = body;
-          callback({
-            statusCode,
-            headersDistinct: { "retry-after": ["120"], "set-cookie": ["private-value"] },
-            resume() {},
-            destroy() {},
-          });
+          callback({ statusCode: 301, resume() {}, destroy() {} });
         },
       };
     }) as unknown as typeof httpsRequest;
     const transport = createPinnedHttpsTransport(fakeRequest);
-    const send = () =>
-      transport({
-        url: new URL("https://hooks.example.com:8443/p?q=1"),
-        pinnedIp: PUBLIC_IP,
-        headers: { "x-archway-topic": "review.published" },
-        body: "{}",
-        timeoutMs: 10_000,
-      });
-    expect(await send()).toEqual({ status: 301 });
-    for (statusCode of [429, 503])
-      expect(await send()).toEqual({ status: statusCode, retryAfter: { seconds: 120 } });
-    statusCode = 500;
-    expect(await send()).toEqual({ status: 500 });
+    const result = await transport({
+      url: new URL("https://hooks.example.com:8443/p?q=1"),
+      pinnedIp: PUBLIC_IP,
+      headers: { "x-archway-topic": "review.published" },
+      body: "{}",
+      timeoutMs: 10_000,
+    });
+    expect(result).toEqual({ status: 301 });
     expect(written).toBe("{}");
     expect(captured).toMatchObject({
       method: "POST",

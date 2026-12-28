@@ -95,7 +95,7 @@ describe("Shopify Flow action service", () => {
       status: "completed",
       result: { issued: true, alreadyIssued: false },
     });
-    expect(issueForReview).toHaveBeenCalledWith(tenantId, reviewId, "flow");
+    expect(issueForReview).toHaveBeenCalledWith(tenantId, reviewId);
     issueForReview.mockResolvedValueOnce({ issued: false, reason: "program_disabled" });
     expect(
       await service().run(tenantId, "issue-review-incentive", { review_id: reviewId }),

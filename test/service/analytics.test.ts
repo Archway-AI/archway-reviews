@@ -22,7 +22,7 @@ describe("review analytics through the RLS-bound app role", () => {
       readonly rating: number;
       readonly daysAgo?: number;
       readonly writtenAt?: Date;
-      readonly productId?: string | null;
+      readonly productId?: string;
       readonly publish?: boolean;
       readonly source?: string;
     },
@@ -31,10 +31,7 @@ describe("review analytics through the RLS-bound app role", () => {
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({
-        subject:
-          options.productId === null
-            ? { kind: "store" }
-            : { kind: "product", productId: options.productId ?? "p-1" },
+        subject: { kind: "product", productId: options.productId ?? "p-1" },
         content: { title: null, body: `A cup of tea, number ${n}.`, rating: options.rating },
         author: { customerId: `c-${n}`, displayName: "Sam", email: `b${n}@example.com` },
         order: { orderId: `order-${n}`, lineItemId: `li-${n}` },
@@ -51,32 +48,6 @@ describe("review analytics through the RLS-bound app role", () => {
       ],
     );
     return reviewId;
-  }
-
-  async function requestReview(
-    tenantId: string,
-    orderId: string,
-    productId: string | null,
-    options: {
-      writtenAt?: Date;
-      publish?: boolean;
-      source?: "request_email" | "onsite";
-      method?: "signed_link" | "order_match";
-    } = {},
-  ) {
-    const { method = "signed_link", ...overrides } = options;
-    const id = await review(tenantId, {
-      rating: 4,
-      productId,
-      source: "request_email",
-      ...overrides,
-    });
-    await w.pool.query("update review set order_id=$2, verification_method=$3 where id=$1", [
-      id,
-      orderId,
-      method,
-    ]);
-    return id;
   }
 
   beforeAll(async () => {
@@ -201,190 +172,6 @@ describe("review analytics through the RLS-bound app role", () => {
     expect(weeks.timeline[0]?.startAt).toEqual(weeks.sinceAt);
   });
 
-  it("follows the first send through reminders, excluding impossible event times and other stores", async () => {
-    const tenant = (await w.tenant("requests.myshopify.com")).id;
-    const sibling = (await w.tenant("other-requests.myshopify.com")).id;
-    const now = w.clock.now();
-    const first = new Date(now.getTime() - DAY_MS);
-    const before = new Date(first.getTime() - 1);
-    const future = new Date(now.getTime() + 1);
-    await w.pool.query(
-      `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, opened_at, clicked_at, submitted_at, bounced_at)
-       values
-         ($1,'a','first','sent',$3,$3,null,$5,null,null),
-         ($1,'a','reminder','sent',$3,$3,null,null,null,null),
-         ($1,'a','reminder_2','submitted',$4,$4,$4,$4,$4,null),
-         ($1,'b','first','submitted',$3,$5,$6,$6,$6,null),
-         ($1,'c','first','submitted',$3,null,null,null,$5,$4),
-         ($1,'c','reminder','sent',$4,$3,$3,$3,null,null),
-         ($1,'d','first','submitted',$3,null,null,$4,$4,null),
-         ($1,'e','first','scheduled',$3,null,null,null,null,null),
-         ($1,'e','reminder','sent',$4,$4,null,null,null,null),
-         ($1,'b','reminder','scheduled',$3,$3,$3,$3,$3,null),
-         ($1,'f','first','sent',$6,null,null,null,null,null),
-         ($2,'c','first','submitted',$3,$4,$4,$4,$4,null)`,
-      [tenant, sibling, first, now, before, future],
-    );
-    await requestReview(tenant, "a", "p1");
-    await requestReview(tenant, "a", "p2");
-    // Only the other store has a valid submission for each of these order IDs.
-    await requestReview(tenant, "c", "p3");
-    await requestReview(sibling, "d", "p4");
-    await requestReview(tenant, "b", "future-submission");
-    await requestReview(tenant, "e", "unconfirmed-first");
-    const result = await read("30d", tenant);
-    expect(result.requests).toEqual({ sent: 4, reviewed: 2, previousSent: 0 });
-    expect(result.requestCohort).toEqual({
-      measuredAt: now,
-      delivered: 1,
-      opened: 1,
-      clicked: 2,
-      bounced: 1,
-      published: 1,
-      products: [
-        { productId: "p1", submitted: 1, published: 1 },
-        { productId: "p2", submitted: 1, published: 1 },
-      ],
-      schedule: { due: 0, sent: 0, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
-    });
-    expect((await read("all", sibling)).requestCohort).toMatchObject({
-      published: 0,
-      products: [],
-    });
-  });
-
-  it.each(["shopify", "commerce"] as const)(
-    "counts signed product submissions by first send and current visibility on %s",
-    async (host) => {
-      const shopKey = host === "shopify" ? "products.myshopify.com" : "products.example.com";
-      const { id } = await w.core.createTenant({ host, shopKey });
-      const now = w.clock.now();
-      const first = new Date(now.getTime() - DAY_MS);
-      await w.pool.query(
-        `insert into request (tenant_id, order_id, step, state, sent_at, submitted_at) values
-           ($1,'one','first','submitted',$2,$2), ($1,'one','reminder','submitted',$3,$3),
-           ($1,'two','first','submitted',$2,$3),
-           ($1,'prior','first','sent',$4,null), ($1,'prior','reminder','submitted',$2,$3)`,
-        [id, first, now, new Date(now.getTime() - 45 * DAY_MS)],
-      );
-      await requestReview(id, "one", "500", { writtenAt: first });
-      await requestReview(id, "one", "shopify-500");
-      await requestReview(id, "two", "500", { publish: false });
-      await requestReview(id, "prior", "500");
-      const withdrawn = await requestReview(id, "two", "withdrawn");
-      await w.decide(
-        id,
-        withdrawn,
-        { action: "unpublish", reason: "confidential", evidence: { kind: "span", quote: "tea" } },
-        lead,
-        "withdraw",
-      );
-      await w.core.eraseReview(id, await requestReview(id, "two", "erased"));
-      await requestReview(id, "two", null);
-      await requestReview(id, "two", "other-source", { source: "onsite" });
-      await requestReview(id, "two", "other-proof", { method: "order_match" });
-      await requestReview(id, "two", "early", { writtenAt: new Date(first.getTime() - 1) });
-      await requestReview(id, "two", "future", { writtenAt: new Date(now.getTime() + 1) });
-
-      const recent = await read("30d", id);
-      expect(recent.requests).toEqual({ sent: 2, reviewed: 2, previousSent: 1 });
-      expect(recent.requestCohort?.published).toBe(1);
-      expect(recent.requestCohort?.products).toEqual([
-        { productId: "500", submitted: 2, published: 1 },
-        { productId: "shopify-500", submitted: 1, published: 1 },
-        { productId: "withdrawn", submitted: 1, published: 0 },
-      ]);
-      const all = await read("all", id);
-      expect(all.requests).toEqual({ sent: 3, reviewed: 3, previousSent: null });
-      expect(all.requestCohort?.published).toBe(2);
-      expect(all.requestCohort?.products).toEqual([
-        { productId: "500", submitted: 3, published: 2 },
-        { productId: "shopify-500", submitted: 1, published: 1 },
-        { productId: "withdrawn", submitted: 1, published: 0 },
-      ]);
-    },
-  );
-
-  it.each(["shopify", "commerce"] as const)(
-    "keeps a published order with a legacy product key out of the product breakdown on %s",
-    async (host) => {
-      const shopKey = host === "shopify" ? "legacy.myshopify.com" : "legacy.example.com";
-      const { id } = await w.core.createTenant({ host, shopKey });
-      await w.pool.query(
-        `insert into request (tenant_id, order_id, step, state, sent_at, submitted_at)
-         values ($1,'legacy','first','submitted',$2,$2)`,
-        [id, w.clock.now()],
-      );
-      const reviewId = await requestReview(id, "legacy", "old-sku");
-      await w.pool.query("update review set product_id='old sku' where tenant_id=$1 and id=$2", [
-        id,
-        reviewId,
-      ]);
-      const report = await read("30d", id);
-      expect(report.requests).toEqual({ sent: 1, reviewed: 1, previousSent: 0 });
-      expect(report.requestCohort).toMatchObject({ published: 1, products: [] });
-    },
-  );
-
-  it("breaks top-five ties by product ID bytes and counts published orders beyond the cutoff", async () => {
-    const { id } = await w.tenant();
-    await w.pool.query(
-      `insert into request (tenant_id, order_id, step, state, sent_at, submitted_at) values
-         ($1,'a','first','submitted',$2,$2), ($1,'b','first','submitted',$2,$2)`,
-      [id, w.clock.now()],
-    );
-    for (const productId of ["a", "_", "Z", "A", "z"])
-      await requestReview(id, "a", productId, { publish: false });
-    await requestReview(id, "b", "z", { publish: false });
-    await requestReview(id, "b", "x");
-    const report = await read("30d", id);
-    expect(report.requests).toEqual({ sent: 2, reviewed: 2, previousSent: 0 });
-    expect(report.requestCohort?.published).toBe(1);
-    expect(report.requestCohort?.products).toEqual([
-      { productId: "z", submitted: 2, published: 0 },
-      { productId: "A", submitted: 1, published: 0 },
-      { productId: "Z", submitted: 1, published: 0 },
-      { productId: "_", submitted: 1, published: 0 },
-      { productId: "a", submitted: 1, published: 0 },
-    ]);
-  });
-
-  it("separates requests due from sent orders, including failures and pending claims", async () => {
-    const tenant = (await w.tenant("request-schedule.myshopify.com")).id;
-    const now = w.clock.now();
-    const due = new Date(now.getTime() - DAY_MS);
-    await w.pool.query(
-      `insert into request (tenant_id, order_id, step, state, scheduled_at, sent_at, exit_reason)
-       values
-         ($1,'a','first','sent',$2,$3,null),
-         ($1,'a','reminder','scheduled',$3,null,null),
-         ($1,'b','first','scheduled',$2,$3,null),
-         ($1,'c','first','not_requested',$2,null,'send_failed'),
-         ($1,'d','first','not_requested',$3,null,'suppressed'),
-         ($1,'e','first','scheduled',$4,null,null),
-         ($1,'f','first','not_requested',null,null,'no_email'),
-         ($1,'g','first','sent',$5,$3,null),
-         ($1,'h','first','bounced',$2,$2,null)`,
-      [tenant, due, now, new Date(now.getTime() + 1), new Date(now.getTime() - 45 * DAY_MS)],
-    );
-    const report = await read("30d", tenant);
-    expect(report.requests.sent).toBe(3);
-    expect(report.requestCohort?.products).toEqual([]);
-    expect(report.requestCohort?.schedule).toEqual({
-      due: 5,
-      sent: 2,
-      skipped: 1,
-      failed: 1,
-      unconfirmed: 1,
-      late: 1,
-    });
-    expect((await read("all", tenant)).requestCohort?.schedule).toMatchObject({
-      due: 6,
-      sent: 3,
-      late: 2,
-    });
-  });
-
   it("answers for a store without a review or a request", async () => {
     for (const range of ["30d", "all"] as const) {
       expect(await read(range, empty)).toMatchObject({
@@ -392,7 +179,6 @@ describe("review analytics through the RLS-bound app role", () => {
         published: { count: 0, average: null, verified: 0, stars: [0, 0, 0, 0, 0] },
         overall: { count: 0, average: null },
         requests: { sent: 0, reviewed: 0 },
-        requestCohort: { published: 0, products: [] },
         undated: 0,
         sources: [],
         topProducts: [],

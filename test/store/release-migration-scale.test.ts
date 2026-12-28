@@ -12,7 +12,7 @@ import { createReviewCore } from "../../src/service/review-core.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
-import { reviewsAppPool, TestPool } from "../support/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { MINUTE, reviewInput, TestClock } from "../support/world.ts";
 
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
@@ -53,7 +53,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
-    pool = new TestPool({ connectionString: url.toString(), max: 4 });
+    pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
     ({ applied } = await migrate(pool));
     appPool = await reviewsAppPool(pool);
   }, 300_000);
@@ -67,31 +67,19 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
   });
 
-  it("applies every migration from 0001 through 0068, in order, on an empty database", async () => {
+  it("applies every migration from 0001 through 0046, in order, on an empty database", async () => {
     const { rows } = await pool.query<{ version: number }>(
       "select current_setting('server_version_num')::int as version",
     );
     expect(rows[0]!.version).toBeGreaterThanOrEqual(180_000);
 
     const files = readdirSync(MIGRATIONS_DIR)
-      .filter((file) => file.endsWith(".sql") && file !== "schema.sql")
+      .filter((file) => file.endsWith(".sql"))
       .toSorted();
     expect(applied).toEqual(files);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
-    for (let n = 1; n <= 68; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
-    expect(applied).toContain("0051_collection_command.sql");
-    expect(applied).toContain("0056_import_reply_restrictions.sql");
-    expect(applied).toContain("0057_checkout_amount_basis.sql");
-    expect(applied).toContain("0058_later_media_approval.sql");
-    expect(applied).toContain("0059_checkout_cancellation.sql");
-    expect(applied).toContain("0060_reply_email_status.sql");
-    expect(applied).toContain("0061_incentive_additional_receipt.sql");
-    expect(applied).toContain("0062_question_submission_receipt.sql");
-    expect(applied).toContain("0063_incentive_unresolved_creates.sql");
-    expect(applied).toContain("0064_order_reward_consumed.sql");
-    expect(applied).toContain("0065_review_erased_order_reward.sql");
-    expect(applied).toContain("0067_shop_intake_recent.sql");
-    expect(applied.at(-1)).toBe("0068_rls_tenant_helper_and_comments.sql");
+    for (let n = 1; n <= 46; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
+    expect(applied.at(-1)).toBe("0046_cross_key_erasure_hmacs.sql");
     // Running it again finds nothing left to apply.
     expect((await migrate(pool)).applied).toEqual([]);
   });

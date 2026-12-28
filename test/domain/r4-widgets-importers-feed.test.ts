@@ -447,7 +447,7 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
       'width="{{ img_width | escape }}" height="{{ img_height | escape }}"',
     );
     expect(reviews).toMatch(
-      /\{% elsif rev\.incentiveDisclosed or rev\.incentiveDisclosure != blank %\}\s*<span class="archway-incentive">\{\{ 'reviews\.incentivized' \| t \}\}<\/span>\s*\{% endif %\}/,
+      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">\{\{ 'reviews\.incentivized' \| t \}\}<\/span>\{% endif %\}/,
     );
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");

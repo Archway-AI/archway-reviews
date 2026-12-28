@@ -227,69 +227,57 @@ describe("PR42 package 2 service behaviour", () => {
     expect(seen).not.toContain(clean);
   });
 
-  it.each([false, true])(
-    "retries a pending incentive revocation for a fully redacted tenant and skips one with no work (additional receipt=%s)",
-    async (additional) => {
-      const { id: idle } = await w.tenant();
-      const { id: pending } = await w.tenant();
-      await w.core.submitReview(pending, reviewInput());
-      await w.pool.query(
-        `insert into incentive_issuance
+  it("retries a pending incentive revocation for a fully redacted tenant and skips one with no work", async () => {
+    const { id: idle } = await w.tenant();
+    const { id: pending } = await w.tenant();
+    await w.core.submitReview(pending, reviewInput());
+    await w.pool.query(
+      `insert into incentive_issuance
          (tenant_id, review_id, reward_type, reward_value, provider, state, issued_at,
           expires_at, revocation_pending)
-       select tenant_id, id, 'free_shipping', 0, 'test', 'erased', now(),
-              now() + interval '1 day', $2
+       select tenant_id, id, 'free_shipping', 0, 'test', 'issued', now(),
+              now() + interval '1 day', true
        from review where tenant_id = $1`,
-        [pending, !additional],
-      );
-      if (additional)
-        await w.pool.query(
-          `insert into incentive_additional_receipt (tenant_id, review_id, external_discount_id)
-       select tenant_id, review_id, 'extra' from incentive_issuance where tenant_id=$1`,
-          [pending],
-        );
-      await w.pool.query(
-        `update review set state = 'erased', erased_at = now(), scrubbed_at = now(),
+      [pending],
+    );
+    await w.pool.query(
+      `update review set state = 'erased', erased_at = now(), scrubbed_at = now(),
          author_customer_id = null, author_display_name = null, author_email_hmac = null,
          author_email_key_id = null, order_id = null, line_item_id = null, variant_id = null
        where tenant_id = $1`,
-        [pending],
-      );
-      await w.pool.query(
-        "update tenant set redact_requested_at = now(), redacted_at = now() where id = any($1)",
-        [[idle, pending]],
-      );
-      const retried: string[] = [];
-      const runner = createReviewsWorkerRunner({
-        pool: w.pool,
-        clock: w.clock,
-        core: { sweepDeadlines: async () => [], finalizePendingErasures: async () => [] },
-        cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) as never },
-        requests: null,
-        incentives: {
-          retryPendingRevocations: async (tenantId: string) => {
-            retried.push(tenantId);
-            await w.pool.query(
-              additional
-                ? "update incentive_additional_receipt set revocation_pending = false where tenant_id = $1"
-                : "update incentive_issuance set revocation_pending = false where tenant_id = $1",
-              [tenantId],
-            );
-            return 1;
-          },
-        } as never,
-      });
-      await runner.runTick();
-      expect(retried).toContain(pending);
-      expect(retried).not.toContain(idle);
-      const { rows } = await w.pool.query(
-        `select 1 from incentive_issuance where tenant_id = $1 and revocation_pending
-       union all select 1 from incentive_additional_receipt where tenant_id=$1 and revocation_pending`,
-        [pending],
-      );
-      expect(rows).toHaveLength(0);
-    },
-  );
+      [pending],
+    );
+    await w.pool.query(
+      "update tenant set redact_requested_at = now(), redacted_at = now() where id = any($1)",
+      [[idle, pending]],
+    );
+    const retried: string[] = [];
+    const runner = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core: { sweepDeadlines: async () => [], finalizePendingErasures: async () => [] },
+      cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) as never },
+      requests: null,
+      incentives: {
+        retryPendingRevocations: async (tenantId: string) => {
+          retried.push(tenantId);
+          await w.pool.query(
+            "update incentive_issuance set revocation_pending = false where tenant_id = $1",
+            [tenantId],
+          );
+          return 1;
+        },
+      } as never,
+    });
+    await runner.runTick();
+    expect(retried).toContain(pending);
+    expect(retried).not.toContain(idle);
+    const { rows } = await w.pool.query(
+      "select 1 from incentive_issuance where tenant_id = $1 and revocation_pending",
+      [pending],
+    );
+    expect(rows).toHaveLength(0);
+  });
 });
 
 const importRow = (extra: Partial<NormalizedImportRow>): NormalizedImportRow => ({

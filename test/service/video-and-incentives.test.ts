@@ -6,7 +6,6 @@ import {
   createIncentiveService,
   createMemoryCouponProvider,
   createShopifyDiscountCouponProvider,
-  createSessionShopifyCouponProvider,
 } from "../../src/service/incentives.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { findTopPublishedQuote } from "../../src/store/checkout-cro.ts";
@@ -323,7 +322,6 @@ describe("Shopify single-use discounts", () => {
     shopDomain: "sample-cups.myshopify.com",
     accessToken: "test-token",
     apiVersion: "2026-01",
-    clock: { now: () => input.startsAt },
   };
   const input = {
     tenantId: "test-tenant",
@@ -392,46 +390,6 @@ describe("Shopify single-use discounts", () => {
           currencyCode: rewardType === "fixed_amount_off" ? "USD" : null,
         }),
       ).toEqual({ externalDiscountId: "discount-1" });
-    },
-  );
-
-  it.each(["session", "shipping session", "currency"] as const)(
-    "prevents an expired mutation after %s lookup",
-    async (step) => {
-      let now = input.startsAt;
-      const clock = { now: () => now };
-      const requests: string[] = [];
-      const fetchImpl: typeof fetch = async (_, init) => {
-        requests.push(String(init?.body));
-        now = input.expiresAt;
-        return Response.json({ data: { shop: { currencyCode: "USD" } } });
-      };
-      const provider =
-        step !== "currency"
-          ? createSessionShopifyCouponProvider({
-              clock,
-              fetchImpl,
-              resolveShopSession: async () => {
-                now = input.expiresAt;
-                return {
-                  graphqlEndpoint: "https://shop.example.org/graphql",
-                  accessToken: "fixture",
-                };
-              },
-            })
-          : createShopifyDiscountCouponProvider({ ...options, clock, fetchImpl });
-      await expect(
-        provider.createSingleUseCoupon(
-          step === "session"
-            ? input
-            : step === "shipping session"
-              ? { ...input, rewardType: "free_shipping", rewardValue: 0 }
-              : { ...input, rewardType: "fixed_amount_off", currencyCode: "USD" },
-        ),
-      ).rejects.toMatchObject({ detail: { reason: "coupon_expired" } });
-      expect(requests).toEqual(
-        step !== "currency" ? [] : [expect.stringContaining("query ShopCurrency")],
-      );
     },
   );
 

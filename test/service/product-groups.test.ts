@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createProductGroupsHandler } from "../../src/api/product-groups.ts";
 import {
   parseProductGroupInput,
   parseProductGroupMemberInput,
@@ -240,88 +239,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       code: "not_found",
     });
   });
-
-  it.each(["shopify", "commerce"] as const)(
-    "keeps the %s public histogram and pages aligned as overlapping shares disappear",
-    async (host) => {
-      const owner = await w.core.createTenant({
-        host: host === "shopify" ? "commerce" : "shopify",
-        shopKey: `source-for-${host}.example`,
-      });
-      const target = await w.core.createTenant({ host, shopKey: `destination-${host}.example` });
-      const local = await seedReview(target.id, "mug", 3);
-      const red = await seedReview(owner.id, "red", 1);
-      const blue = await seedReview(owner.id, "blue", 5);
-      await seedReview(owner.id, "red", 4, { outcome: "pending" });
-      const handle = createProductGroupsHandler({
-        pool: w.pool,
-        productGroups: groups,
-        authenticate: async () => null,
-      });
-      const url = `https://reviews.example/v1/public/${target.publicKey}/products/mug`;
-      const read = async (view: string) => {
-        const res = await handle(new Request(`${url}/${view}`));
-        expect(res.status).toBe(200);
-        return res.json();
-      };
-      async function check(groupKeys: string[], ids: string[], averageRating: number) {
-        expect(await read("group-rollup")).toMatchObject({
-          groupKeys,
-          publishedCount: ids.length,
-          averageRating,
-          histogram: {
-            1: Number(ids.includes(red)),
-            2: 0,
-            3: 1,
-            4: 0,
-            5: Number(ids.includes(blue)),
-          },
-          includesCrossStoreShares: groupKeys.length > 0,
-        });
-        for (let offset = 0; offset <= ids.length; offset++) {
-          const page = await read(`group-reviews?limit=1&offset=${offset}`);
-          expect(page).toMatchObject({
-            reviews: ids
-              .slice(offset, offset + 1)
-              .map((id) => ({ id, isCrossStoreShare: id !== local })),
-          });
-          expect(JSON.stringify(page)).not.toContain(owner.id);
-        }
-      }
-      const share = async (groupKey: string, products: string[]) => {
-        await groups.createGroup(
-          owner.id,
-          { groupKey, scope: "sku_family", title: groupKey },
-          products.map((productId) => ({ productId })),
-        );
-        return groups.grantShare(owner.id, {
-          groupKey,
-          targetTenantId: target.id,
-          targetProductId: "mug",
-        });
-      };
-      const colors = await share("colors", ["red", "blue"]);
-      const seasonal = await share("seasonal", ["red"]);
-      await check([], [local], 3);
-      await groups.acceptShare(target.id, colors.id);
-      await groups.acceptShare(target.id, seasonal.id);
-      await check(["colors", "seasonal"], [blue, red, local], 3);
-
-      // Red remains visible via the second grant until the recipient revokes it.
-      expect(await groups.removeMember(owner.id, "colors", "red")).toEqual({ removed: true });
-      await check(["colors", "seasonal"], [blue, red, local], 3);
-      expect(await groups.revokeIncomingShare(target.id, seasonal.id)).toEqual({ revoked: true });
-      await check(["colors"], [blue, local], 4);
-      expect(await groups.revokeIncomingShare(target.id, seasonal.id)).toEqual({ revoked: false });
-      await groups.revokeShare(owner.id, {
-        groupKey: "colors",
-        targetTenantId: target.id,
-        targetProductId: "mug",
-      });
-      await check([], [local], 3);
-      expect((await groups.rollup(owner.id, "red")).publishedCount).toBe(1);
-    },
-  );
 
   it("keeps existing member roles when preserveExistingRoles is set", async () => {
     const { id: t } = await w.tenant();

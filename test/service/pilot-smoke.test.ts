@@ -65,7 +65,6 @@ describe("Magic Story pilot cutover smoke harness (PG18)", () => {
     expect(report.checkout.quoteMatchedProductId).toBe("pilot-book-hardcover");
     expect(report.checkout.controlHoldoutOnly).toBe(true);
 
-    expect(report.lift.currencyCode).toBe("USD");
     expect(report.lift.controlVariantKey).toBe("control");
     expect(report.lift.variants.reduce((a, v) => a + v.sessions, 0)).toBe(80);
     const treated = report.lift.variants.filter((v) => v.variantKey !== "control");

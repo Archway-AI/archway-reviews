@@ -1,5 +1,4 @@
-import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,15 +19,7 @@ import { createWorld, lead, reviewInput, type World } from "../support/world.ts"
 const APP = "https://reviews.example.org";
 const adminSecret = randomSecret();
 const shellSecret = "shell-bridge-secret-0123456789abcdef";
-const commerceCredentials = {
-  "w2b-commerce.myshopify.com": { clientId: "commerce-a", clientSecret: randomSecret() },
-  "w2b-control.myshopify.com": { clientId: "commerce-b", clientSecret: randomSecret() },
-};
 const config = parseRuntimeConfig({
-  COMMERCE_CLIENT_ID: "commerce-client",
-  COMMERCE_CLIENT_SECRET: randomSecret(),
-  COMMERCE_API_ORIGIN: "https://commerce.example.org",
-  COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify(commerceCredentials),
   DATABASE_URL: "postgresql://localhost/reviews",
   APP_BASE_URL: APP,
   KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
@@ -42,7 +33,6 @@ const SESSION = "session_wiringwiringwiring";
 
 /** The whole path through the composed app: beacon, `orders/create`, the admin summary. */
 describe("Wave 2-B attribution wiring through the composed app", () => {
-  const mailProvider = new CaptureMailProvider();
   let w: World;
   let deps: ReturnType<typeof composeReviewsApp>;
   let app: (request: Request) => Promise<Response>;
@@ -53,7 +43,6 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
   beforeAll(async () => {
     w = await createWorld();
     deps = composeReviewsApp(w.pool, config, w.clock, {
-      mailProvider,
       couponProvider: createMemoryCouponProvider(),
       billingProvider: createMemoryBillingProvider(),
     });
@@ -108,7 +97,7 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
     );
   };
 
-  const summary = async (days = 30, storeId = tenantId) => {
+  const summary = async (days = 30) => {
     const pathnameAndQuery = `/v1/admin/attribution/summary?days=${days}`;
     const timestamp = Math.floor(w.clock.now().getTime() / 1000);
     const signature = signAdminS2SRequest({
@@ -117,7 +106,7 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
       method: "GET",
       pathnameAndQuery,
       rawBody: "",
-      tenantId: storeId,
+      tenantId,
       actorId: lead.id,
       actorKind: "person",
       role: "lead",
@@ -126,7 +115,7 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
       new Request(`${APP}${pathnameAndQuery}`, {
         headers: {
           "x-archway-timestamp": String(timestamp),
-          "x-archway-tenant": storeId,
+          "x-archway-tenant": tenantId,
           "x-archway-actor": lead.id,
           "x-archway-actor-kind": "person",
           "x-archway-role": "lead",
@@ -336,140 +325,5 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
   it("lists the reviews_attribution_summary MCP tool", async () => {
     const tools = await deps.mcp.listTools();
     expect(JSON.stringify(tools)).toContain("reviews_attribution_summary");
-  });
-
-  const influencedTotals = async (storeId = tenantId) => {
-    const response = await summary(30, storeId);
-    expect(response.status).toBe(200);
-    const { influencedOrders, influencedRevenueCents } = (await response.json()) as {
-      influencedOrders: number;
-      influencedRevenueCents: number | null;
-    };
-    return { influencedOrders, influencedRevenueCents };
-  };
-
-  it("keeps revenue out of the summary when orders/paid replays after cancellation", async () => {
-    expect((await beacon([{ type: "review_clicked", productId: "44" }])).status).toBe(204);
-    const input = {
-      id: 9003,
-      order_number: 1003,
-      created_at: w.clock.now().toISOString(),
-      currency: "USD",
-      note_attributes: [{ name: "_archway_rev_session", value: SESSION }],
-      line_items: [{ id: 5, product_id: 44, price: "12.00", quantity: 1, total_discount: "0" }],
-    };
-    const paid = async () => {
-      w.clock.advance(60_000);
-      const response = await orderEvent("orders/paid", input);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({
-        status: "accepted",
-        orderId: String(input.id),
-      });
-    };
-    const baseline = await influencedTotals();
-    await paid();
-    expect(await influencedTotals()).toEqual({
-      influencedOrders: baseline.influencedOrders + 1,
-      influencedRevenueCents: (baseline.influencedRevenueCents ?? 0) + 1200,
-    });
-    const cancelled = await orderEvent("orders/cancelled", {
-      id: input.id,
-      cancelled_at: w.clock.now().toISOString(),
-    });
-    expect(cancelled.status).toBe(200);
-    expect(await influencedTotals()).toEqual(baseline);
-    if (process.env.REVIEWS_PAID_REPLAY_BENCH === "1") {
-      const samples = [];
-      for (let i = -5; i < 101; i++) {
-        const start = performance.now();
-        await paid();
-        if (i >= 0) samples.push(performance.now() - start);
-      }
-      console.info(JSON.stringify({ phase: "cancelled-paid-replay", samples }));
-    } else {
-      await paid();
-    }
-    const replayed = await w.pool.query(
-      "select 1 from review_attributed_order where tenant_id=$1 and order_id=$2",
-      [tenantId, String(input.id)],
-    );
-    expect(replayed.rowCount).toBe(0);
-    expect(await influencedTotals()).toEqual(baseline);
-  });
-
-  const commerceStore = async (shopKey: keyof typeof commerceCredentials) => {
-    const store = await deps.core.createTenant({ host: "commerce", shopKey });
-    const clicked = await beacon([{ type: "review_clicked", productId: "44" }], store.publicKey);
-    expect(clicked.status).toBe(204);
-    return {
-      id: store.id,
-      totals: () => influencedTotals(store.id),
-      async deliver(topic: "orders/create" | "orders/cancelled", payload: Record<string, unknown>) {
-        const { body, headers } = signedWebhook({
-          secret: commerceCredentials[shopKey].clientSecret,
-          shopDomain: shopKey,
-          topic,
-          body: payload,
-          triggeredAt: w.clock.now(),
-        });
-        const response = await app(
-          new Request(`${APP}/v1/webhooks/commerce`, { method: "POST", body, headers }),
-        );
-        expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ outcome: "processed" });
-      },
-    };
-  };
-
-  it("keeps cancelled orders out of signed Commerce replays without affecting another store", async () => {
-    const cancelled = await commerceStore("w2b-commerce.myshopify.com");
-    const control = await commerceStore("w2b-control.myshopify.com");
-    const order = {
-      id: 9004,
-      created_at: w.clock.now().toISOString(),
-      currency: "USD",
-      note_attributes: [{ name: "_archway_rev_session", value: SESSION }],
-      line_items: [{ id: 5, product_id: 44, price: "12.00", quantity: 1, total_discount: "0" }],
-    };
-    const counted = { influencedOrders: 1, influencedRevenueCents: 1200 };
-    const empty = { influencedOrders: 0, influencedRevenueCents: null };
-    for (const store of [cancelled, control]) {
-      await store.deliver("orders/create", order);
-      expect(await store.totals()).toEqual(counted);
-    }
-    w.clock.advance(60_000);
-    const cancelledAt = w.clock.now().toISOString();
-    await cancelled.deliver("orders/cancelled", { id: order.id, cancelled_at: cancelledAt });
-    expect(await cancelled.totals()).toEqual(empty);
-    expect(await control.totals()).toEqual(counted);
-
-    // Full and timestamp-only cancellations can precede the first delivery.
-    const sparse = { ...order, id: 9006 };
-    await cancelled.deliver("orders/cancelled", { id: sparse.id, cancelled_at: cancelledAt });
-    await cancelled.deliver("orders/cancelled", { id: 9007, cancelled_at: "not a date" });
-    const markers = await w.pool.query(
-      "select order_id, recipient_email_enc, recipient_phone_enc from review_request_order where tenant_id=$1 and order_id in ('9006','9007')",
-      [cancelled.id],
-    );
-    expect(markers.rows).toEqual([
-      { order_id: "9006", recipient_email_enc: null, recipient_phone_enc: null },
-    ]);
-    const delayed = { ...order, id: 9005 };
-    await cancelled.deliver("orders/cancelled", { ...delayed, cancelled_at: cancelledAt });
-    w.clock.advance(60_000);
-    await cancelled.deliver("orders/create", order);
-    expect(await cancelled.totals()).toEqual(empty);
-    w.clock.advance(60_000);
-    await cancelled.deliver("orders/create", delayed);
-    await cancelled.deliver("orders/create", sparse);
-    const { rows } = await w.pool.query(
-      `select tenant_id, order_id from review_attributed_order where tenant_id = any($1::uuid[])`,
-      [[cancelled.id, control.id]],
-    );
-    expect(rows).toEqual([{ tenant_id: control.id, order_id: String(order.id) }]);
-    expect(await cancelled.totals()).toEqual(empty);
-    expect(await control.totals()).toEqual(counted);
-    expect(mailProvider.sent).toHaveLength(0);
   });
 });

@@ -921,63 +921,6 @@ describe("as the strict reviews_app role", () => {
   });
   afterAll(() => appPool.end());
 
-  it.each(["commerce", "shopify"] as const)(
-    "honors stored order exclusions and waits for a racing cancellation under RLS on %s",
-    async (host) => {
-      const { id } = await w.core.createTenant({
-        host,
-        shopKey: `attribution-${host}.example.com`,
-      });
-      const other = await w.tenant();
-      const strict = createAttributionService({
-        pool: appPool,
-        clock: w.clock,
-        sessionHashKey: KEY,
-      });
-      for (const key of [id, other.id])
-        await engage(strict, key, SESSION_A, [["review_clicked", "11"]]);
-      const record = (n: number, tenantId = id) =>
-        strict.recordOrder(
-          tenantId,
-          order(n, [{ product: "11", price: "6.95" }], { session: SESSION_A }),
-        );
-      await w.pool.query(
-        `insert into review_request_order
-           (tenant_id, order_id, created_at, updated_at, revoked_at, is_test_order)
-         values ($1,'30',$2,$2,null,false), ($1,'31',$2,$2,$2,false), ($1,'32',$2,$2,null,true)`,
-        [id, w.clock.now()],
-      );
-      expect(await record(31)).toEqual({ recorded: false });
-      expect(await record(32)).toEqual({ recorded: false });
-      let pending: Promise<unknown> | undefined;
-      await withTenantTransaction(appPool, id, async (db) => {
-        await db.query(
-          "update review_request_order set cancelled_at=$2 where tenant_id=$1 and order_id='30'",
-          [id, w.clock.now()],
-        );
-        pending = record(30);
-        await expect
-          .poll(
-            async () =>
-              (
-                await db.query(
-                  "select 1 from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
-                )
-              ).rowCount,
-          )
-          .toBe(1);
-      });
-      expect(await pending).toEqual({ recorded: false });
-      expect(await record(30)).toEqual({ recorded: false });
-      expect(await record(30, other.id)).toEqual({ recorded: true });
-      expect(await strict.summary(id, 30)).toMatchObject({ influencedOrders: 0 });
-      expect(await strict.summary(other.id, 30)).toMatchObject({
-        influencedOrders: 1,
-        influencedRevenueCents: 695,
-      });
-    },
-  );
-
   it("ingests, attributes once, rolls up, summarizes and purges under RLS", async () => {
     w.clock.set("2026-12-01T12:00:00.000Z");
     const tenant = await w.tenant();

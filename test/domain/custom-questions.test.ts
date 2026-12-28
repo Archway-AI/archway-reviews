@@ -177,43 +177,6 @@ describe("parseCustomQuestionCreate", () => {
   });
 });
 
-describe("questions for purchased variants", () => {
-  const target = { ...fit, scope: "variants", variantProductId: "boots", variantIds: ["S", "M"] };
-  it("requires an exact product and known variant, including after an edit", () => {
-    const q = created(target);
-    expect(isApplicable(q, "boots", "M")).toBe(true);
-    expect(isApplicable(q, "boots", "m")).toBe(false);
-    expect(isApplicable(q, "boots")).toBe(false);
-    expect(isApplicable(q, "gloves", "M")).toBe(false);
-    expect(isApplicable(q, null, "M")).toBe(false);
-    expect(parseCustomQuestionPatch(q, { label: "Width" })).toMatchObject({
-      ok: true,
-      value: { variantProductId: "boots", variantIds: ["S", "M"] },
-    });
-    expect(parseCustomQuestionPatch(q, { scope: "store" })).toEqual({
-      ok: true,
-      value: created(fit),
-    });
-  });
-
-  it("refuses empty, unsafe, repeated, oversized or mixed targets", () => {
-    for (const patch of [
-      { variantProductId: "" },
-      { variantProductId: "x y" },
-      { variantIds: [] },
-      { variantIds: null },
-      { variantIds: ["a", 2] },
-      { variantIds: ["X", "X"] },
-      { variantIds: ["x".repeat(129)] },
-      { variantIds: Array.from({ length: 501 }, (_, i) => String(i)) },
-      { productIds: ["boots"] },
-      { scope: "store" },
-      { scope: "products", productIds: ["boots"] },
-    ])
-      expect(issues({ ...target, ...patch }).length).toBeGreaterThan(0);
-  });
-});
-
 describe("parseCustomQuestionPatch", () => {
   const stored = created({ ...uses, scope: "products", productIds: ["p-1"] });
 

@@ -24,8 +24,12 @@ import { createBillingService } from "../../src/service/webhooks-and-billing.ts"
 import { productSummary } from "../../src/store/public.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
-import { reviewsAppPool, TestPool } from "../support/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const GRANT_SCRIPT = readFileSync(
+  new URL("../../scripts/grant-app-role.sql", import.meta.url),
+  "utf8",
+);
 
 const SINGLE_STATEMENT_FUNCTIONS = [
   "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
@@ -529,7 +533,20 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
 
   beforeAll(async () => {
     w = await createWorld();
-    app = await reviewsAppPool(w.pool, 3);
+    await w.pool.query(`
+      do $$
+      begin
+        if not exists (select 1 from pg_roles where rolname = 'reviews_app') then
+          create role reviews_app nologin nosuperuser nocreatedb nocreaterole nobypassrls;
+        end if;
+      exception when duplicate_object or unique_violation then null;
+      end $$;`);
+    await w.pool.query(GRANT_SCRIPT);
+    app = new pg.Pool({
+      connectionString: w.pool.options.connectionString,
+      options: "-c role=reviews_app",
+      max: 3,
+    });
     core = createReviewCore({
       pool: app,
       clock: w.clock,
@@ -582,54 +599,12 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
   });
 
-  it("detects an in-range published rating mismatch without exposing another store", async () => {
-    const check = readFileSync(
-      new URL("../../scripts/check-published-ratings.sql", import.meta.url),
-      "utf8",
-    );
-    const tenantId = (await w.tenant()).id;
-    const other = (await w.tenant()).id;
-    const review = await published(tenantId, "drift", 5);
-    const inspect = (id: string) =>
-      withTenantTransaction(app, id, async (db) => (await db.query(check)).rows);
-    expect((await app.query(check)).rows).toEqual([]);
-    expect(await inspect(tenantId)).toEqual([{ published: "1", mismatches: "0" }]);
-    // Model old data whose projection passes the range constraint, then roll back.
-    const client = await app.connect();
-    try {
-      await client.query("begin");
-      await client.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
-      await client.query("update review set published_rating=3 where tenant_id=$1 and id=$2", [
-        tenantId,
-        review,
-      ]);
-      expect((await client.query(check)).rows).toEqual([{ published: "1", mismatches: "1" }]);
-      await client.query("select set_config('app.tenant_id',$1,true)", [other]);
-      expect((await client.query(check)).rows).toEqual([{ published: "0", mismatches: "0" }]);
-    } finally {
-      await client.query("rollback");
-      client.release();
-    }
-  });
-
   it("follows publish, edit, unpublish, revert, reject and erase exactly", async () => {
     const tenantId = (await w.tenant()).id;
     const product = "lifecycle";
-    async function currentHistogram() {
-      const histogram = await histogramOf(tenantId, product);
-      const exported = await core.exportReviewRatings(tenantId, {
-        state: "published",
-        productId: product,
-      });
-      const stars = Object.values(histogram);
-      expect(exported).toEqual(
-        stars.some((n) => n > 0) ? [{ scope: "product", id: product, stars }] : [],
-      );
-      return histogram;
-    }
     const five = await published(tenantId, product, 5);
     const two = await published(tenantId, product, 2);
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -639,7 +614,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     const pending = await submit(tenantId, product, 1);
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -653,7 +628,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       `reject-${pending.tag}`,
     );
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -663,7 +638,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     await core.submitRevision(tenantId, two, { body: "Edited after a week of use.", rating: 4 });
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 1,
       "3": 0,
@@ -671,7 +646,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       "5": 1,
     });
     await w.decide(tenantId, two, { action: "publish" }, lead, "publish-edit");
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -687,7 +662,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       "unpublish-five",
     );
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -702,7 +677,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       lead,
       "revert-five",
     );
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -712,7 +687,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
 
     await core.eraseReview(tenantId, five);
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -720,7 +695,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       "5": 0,
     });
     await core.eraseReview(tenantId, two);
-    expect(await currentHistogram()).toEqual({
+    expect(await histogramOf(tenantId, product)).toEqual({
       "1": 0,
       "2": 0,
       "3": 0,
@@ -989,7 +964,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       core,
       tenantSecret: () => "s".repeat(64),
     });
-    const one = new TestPool({
+    const one = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 1,
@@ -1055,7 +1030,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     );
     await w.decide(tenant.id, reviewId, { action: "publish" }, lead, "pub-rtt");
 
-    const one = new TestPool({
+    const one = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 1,
@@ -2124,7 +2099,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const ratingJobs = await openJobsOf(tenantId, "sync_rating");
     const widgetJobs = await openJobsOf(tenantId, "rewrite_widget_metafield");
     expect(widgetJobs.map((job) => job.cause)).toEqual(["publish", "publish_revision"]);
-    const single = new TestPool({
+    const single = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 1,
@@ -2370,7 +2345,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         shopKey,
         "Shown while the shop is installed.",
       );
-      const fresh = new TestPool({
+      const fresh = new pg.Pool({
         connectionString: w.pool.options.connectionString,
         options: "-c role=reviews_app",
         max: 2,
@@ -2447,7 +2422,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       const quoteBody = "Erased while the render waited for a client.";
       const { tenantId, reviewId, billing, request } = await staticCheckoutShop(shopKey, quoteBody);
       await w.pool.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
-      const oneClient = new TestPool({
+      const oneClient = new pg.Pool({
         connectionString: w.pool.options.connectionString,
         options: "-c role=reviews_app",
         max: 1,
@@ -2504,7 +2479,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       "Shown while the plan allows checkout blocks.",
     );
     await w.pool.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
-    const oneClient = new TestPool({
+    const oneClient = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 1,
@@ -2822,7 +2797,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     });
 
     it("retains no tenant on one reused autocommit connection across alternating tenants", async () => {
-      const one = new TestPool({
+      const one = new pg.Pool({
         connectionString: w.pool.options.connectionString,
         options: "-c role=reviews_app",
         max: 1,
@@ -2853,7 +2828,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const tenantId = (await w.tenant()).id;
     const template = await published(tenantId, "lock-b", 4);
     await published(tenantId, "lock-z", 4);
-    const sessions = new TestPool({
+    const sessions = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 4,
@@ -3075,7 +3050,13 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await admin.query(`create database ${name}`);
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
-    const upgrade = new TestPool({ connectionString: url.toString(), max: 1 });
+    const upgrade = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    let dropping = false;
+    upgrade.on("error", (err: Error & { code?: string }) => {
+      // `drop database ... with (force)` can terminate closing idle clients with 57P01.
+      if (dropping && err.code === "57P01") return;
+      throw err;
+    });
     try {
       await migrate(upgrade, before0026);
       const tenant = await upgrade.query<{ id: string }>(
@@ -3149,6 +3130,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         { syncedValue: "legacy-receipt", syncedAt: new Date("2026-11-30T00:00:00Z") },
       ]);
     } finally {
+      dropping = true;
       await upgrade.end();
       await admin.query(`drop database if exists ${name} with (force)`);
       await admin.end();

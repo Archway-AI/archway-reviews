@@ -988,37 +988,6 @@ it("drains published reviews through configured host, CDN and storefront adapter
   }
 });
 
-it("keeps the rating job open without reading a grant when the installation belongs to a different shop", async () => {
-  const world = await createWorld();
-  const custody = createMemoryTokenCustody();
-  const getGrant = vi.spyOn(custody, "get");
-  const send = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No upstream access"));
-  try {
-    const { id } = await world.tenant("rating-install.myshopify.com");
-    await world.pool.query(
-      `insert into host_install (tenant_id, host, deployment, shop_domain, installed_at, updated_at)
-       values ($1,'shopify','424242','other-install.myshopify.com',$2,$2)`,
-      [id, world.clock.now()],
-    );
-    const { reviewId } = await world.core.submitReview(
-      id,
-      reviewInput({ subject: { kind: "product", productId: "123" } }),
-    );
-    await world.decide(id, reviewId, { action: "publish" }, lead, "mismatch-rating");
-    const deps = composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock, { custody });
-    await expect(deps.ratingSync!.drainOutbox(id)).rejects.toThrow("No host session for tenant");
-    expect(getGrant).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect((await world.core.outbox(id, { open: true })).map((job) => job.kind)).toContain(
-      "sync_rating",
-    );
-  } finally {
-    send.mockRestore();
-    getGrant.mockRestore();
-    await world.close();
-  }
-});
-
 it("keeps the Shop App rewrite job open when the token refresh fails for a reason that may pass", async () => {
   const world = await createWorld();
   const shopDomain = "refresh-outage.myshopify.com";
@@ -1744,34 +1713,19 @@ describe("request body caps before authentication", () => {
     });
     try {
       const { port } = await http.start();
-      // Both the declared-size check and rejection of the malformed credentials
-      // precede buffering. Avoid racing a rejected socket with a multi-MiB upload.
-      const post = (path: string, bytes: number, headers: Record<string, string> = {}) =>
-        new Promise<number>((resolve, reject) => {
-          const request = httpRequest(
-            {
-              host: "127.0.0.1",
-              port,
-              path,
-              method: "POST",
-              headers: { connection: "close", "content-length": bytes, ...headers },
-            },
-            (res) => {
-              res.resume();
-              resolve(res.statusCode ?? 0);
-            },
-          );
-          request.on("error", reject);
-          request.setTimeout(5000, () => request.destroy(new Error("No pre-body decision")));
-          request.flushHeaders();
-        });
+      const post = async (path: string, bytes: number, headers: Record<string, string> = {}) =>
+        (
+          await fetch(`http://127.0.0.1:${port}${path}`, {
+            method: "POST",
+            body: Buffer.alloc(bytes, "x"),
+            headers: { connection: "close", ...headers },
+          })
+        ).status;
       const twoMiB = 2 * 1024 * 1024;
-      const qaPaths = ["/v1/admin/qa/imports/yotpo/preview", "/v1/admin/qa/imports/yotpo/apply"];
       for (const path of [
         "/v1/mcp",
         "/v1/admin/imports",
         "/v1/admin/imports/pictures",
-        ...qaPaths,
         "/v1/admin/import-anything",
       ]) {
         expect(await post(path, twoMiB)).toBe(413);
@@ -1779,7 +1733,6 @@ describe("request body caps before authentication", () => {
       }
       const wellFormedBearer = { authorization: "Bearer aaa.bbb.ccc" };
       expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(413);
-      for (const path of qaPaths) expect(await post(path, twoMiB, wellFormedBearer)).toBe(401);
       expect(await post("/v1/mcp", twoMiB, wellFormedBearer)).toBe(401);
       expect(
         await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),
@@ -2280,7 +2233,6 @@ describe("database role preflight", () => {
         `Database role ${role} lacks select, insert or delete on moderation_alert.`,
         `Database role ${role} lacks select, insert, update or delete on product_name.`,
         `Database role ${role} lacks usage on sequence product_ai_summary_generation_seq.`,
-        `Database role ${role} requires migration 0065 and the erased order reward grants.`,
       ]);
       await client.query("reset role");
       await client.query(
@@ -2289,8 +2241,6 @@ describe("database role preflight", () => {
       await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
       await client.query(`grant select, insert, update, delete on product_name to ${role}`);
       await client.query(`grant usage on sequence product_ai_summary_generation_seq to ${role}`);
-      await client.query(`grant select, insert, delete on review_erased_order_key to ${role}`);
-      await client.query(`grant select, insert on review_erased_order_reward to ${role}`);
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),

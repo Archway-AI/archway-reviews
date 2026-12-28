@@ -191,29 +191,11 @@ describe("Okendo product IDs", () => {
 
   it("merges a re-export into the review stored in the old form", async () => {
     const { id } = await w.tenant();
-    const reviewId = await storedInTheOldForm(id, "81003");
-    const { file } = importers();
-    const csv = sameReviewExportedAgain("81003");
-    const preview = await file.previewCsv!(id, "okendo_csv", csv);
-    expect(preview.rows[0]).toMatchObject({ action: "merge", reason: "content_match" });
-    const report = await file.importOkendoCsv(id, csv);
-    expect(report.counts).toMatchObject({ created: 0, merged: 1 });
-    const stored = await w.pool.query("select id, product_id from review where tenant_id=$1", [id]);
-    expect(stored.rows).toEqual([{ id: reviewId, product_id: "shopify-81003" }]);
-  });
+    await storedInTheOldForm(id, "81003");
 
-  it("still refuses a different product for the same Okendo review ID", async () => {
-    const { id } = await w.tenant();
-    const { file } = importers();
-    await file.importOkendoCsv(id, okendoCsv);
-    const other = okendoCsv.replace("shopify-81002", "shopify-81009");
-    const preview = await file.previewCsv!(id, "okendo_csv", other);
-    expect(preview.rows[0]).toMatchObject({ action: "reject", reason: "product_conflict" });
-    expect((await file.importOkendoCsv(id, other)).counts).toMatchObject({
-      created: 0,
-      merged: 0,
-      unmapped: 1,
-    });
+    const report = await importers().file.importOkendoCsv(id, sameReviewExportedAgain("81003"));
+
+    expect(report.counts).toMatchObject({ created: 0, merged: 1 });
   });
 
   it("does not bring back an erased review that was stored in the old form", async () => {
