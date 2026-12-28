@@ -163,9 +163,10 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       t("video_unavailable", "This video is unavailable in this browser."),
     );
     const last = video.lastChild;
-    if (!(last instanceof HTMLElement)) return message;
+    if (!last) return message;
     // A failed earlier source still has a fallback. Ignore errors from a detached slide.
-    video.onerror = last.onerror = () => video.replaceWith(message);
+    for (const target of [video, last])
+      target.addEventListener("error", () => video.replaceWith(message));
     return video;
   }
 

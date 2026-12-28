@@ -190,6 +190,9 @@ try {
     );
     await checkDisclosure();
     if (out) await page.screenshot({ path: join(out, store + "-video.png") });
+    // Freeze the media clock so that elapsed playback cannot be counted as seeking.
+    await page.keyboard.press("Space");
+    await page.waitForFunction((v) => v.paused && !v.seeking, player);
     const before = await player.evaluate((v) => {
       v.addEventListener("seeked", () => (v.dataset.seeked = String(v.currentTime)), {
         once: true,
@@ -207,9 +210,16 @@ try {
         frames,
         before,
         seeked,
-        duration: await player.evaluate((v) => v.duration),
+        timing: await player.evaluate((v) => [
+          v.duration,
+          v.currentTime,
+          v.seekable.length && v.seekable.end(0),
+          v.buffered.length && v.buffered.end(0),
+        ]),
       }),
     );
+    await page.keyboard.press("Space");
+    await page.waitForFunction((v) => !v.paused, player);
     assert.ok(
       await player.evaluate(
         (v) => v.isConnected && !v.paused && v.getRootNode().activeElement === v,
