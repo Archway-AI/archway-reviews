@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 
+/** Installation generations are positive PostgreSQL bigint values in canonical decimal text. */
+export function isInstallationGeneration(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[1-9]\d{0,18}$/.test(value) &&
+    BigInt(value) <= 9_223_372_036_854_775_807n
+  );
+}
+
 export function readBounded(path: string, limit: number, expected?: string) {
   if (!statSync(path).isFile()) throw new Error("Invalid file");
   const fd = openSync(path, "r");

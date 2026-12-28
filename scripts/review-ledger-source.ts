@@ -12,6 +12,7 @@ import { validFollowUpTags } from "../src/domain/review-follow-up.ts";
 import { streamCsvRecords } from "../src/domain/streaming-import.ts";
 import { isUuid } from "../src/domain/uuid.ts";
 import { compareReviewExports, parseExportReceipt } from "./compare-review-exports.ts";
+import { isInstallationGeneration } from "./migration-files.ts";
 
 const normalizers = {
   yotpo: normalizeYotpoRecord,
@@ -178,8 +179,7 @@ export async function checkedLedger(scope: LedgerScope, baseline: ExportFile, fi
   check(
     typeof scope.tenantId === "string" &&
       isUuid(scope.tenantId) &&
-      typeof scope.lifecycleGeneration === "string" &&
-      /^[1-9]\d{0,18}$/.test(scope.lifecycleGeneration) &&
+      isInstallationGeneration(scope.lifecycleGeneration) &&
       (scope.delivery === "studio" || scope.delivery === "whole"),
   );
   const first = read(baseline, scope.baselineReceiptSha256, scope);

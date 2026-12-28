@@ -21,12 +21,15 @@ tenant-scoped, read-only, repeatable-read transaction.
    described in the [comparison guide](yotpo-overlap.md#account-for-every-source-record).
    Keep the final newline. Require a reviewed decision for changed or missing
    records before drawing conclusions. A digest cannot grant approval.
-2. Obtain the expected `tenantId`, `lifecycleGeneration` as decimal text,
+2. Obtain the expected `tenantId`, `lifecycleGeneration` as decimal text
+   from `1` through `9223372036854775807` without leading zeros,
    `host`, `store` (exact shop key), `account` and `vendor` from the approved
    migration record. Keep the two receipt SHA-256 digests and the SHA-256
    digest of the full comparison output with that record. Pass those values
    independently of the files under verification. Recomputing an approval
-   from candidate files defeats the check.
+   from candidate files defeats the check. The verifier rejects an invalid
+   generation before reading either export. A valid number must still match
+   the active installation in the snapshot.
 3. Set `delivery` to `whole` for complete CSV streams or `studio` for Studio's
    default uploads, including small files sent as one request. The same
    choice applies to both files. Studio reads files with `File.text()`,

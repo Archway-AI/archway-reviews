@@ -1,5 +1,10 @@
 import { readFileSync } from "node:fs";
-import { fieldCount, readBounded, writeReport } from "./migration-files.ts";
+import {
+  fieldCount,
+  isInstallationGeneration,
+  readBounded,
+  writeReport,
+} from "./migration-files.ts";
 import { isSafeKey } from "../src/domain/safe-key.ts";
 import { isUuid } from "../src/domain/uuid.ts";
 import { isRecord } from "../src/domain/policy.ts";
@@ -22,9 +27,7 @@ function receipt(path: string | undefined, pin: string | undefined) {
     (r.vendor !== "yotpo" && r.vendor !== "judgeme" && r.vendor !== "okendo") ||
     typeof r.tenantId !== "string" ||
     !isUuid(r.tenantId) ||
-    typeof r.lifecycleGeneration !== "string" ||
-    !/^[1-9]\d{0,18}$/.test(r.lifecycleGeneration) ||
-    BigInt(r.lifecycleGeneration) > 9_223_372_036_854_775_807n ||
+    !isInstallationGeneration(r.lifecycleGeneration) ||
     typeof r.account !== "string" ||
     !isSafeKey(r.account) ||
     typeof r.store !== "string" ||

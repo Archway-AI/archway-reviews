@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
 import { compareReviewExports } from "../../scripts/compare-review-exports.ts";
 import { reconcileReviewLedger } from "../../scripts/reconcile-review-ledger.ts";
-import type { LedgerScope } from "../../scripts/review-ledger-source.ts";
+import { checkedLedger, type LedgerScope } from "../../scripts/review-ledger-source.ts";
 import { parseOkendoCsv } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService, csvImportHashes } from "../../src/service/importers.ts";
@@ -866,6 +866,42 @@ it("keeps local, duplicate, removed, and emailed replies separate from intact im
     },
   });
 });
+
+it.each(cases)(
+  "checks the installation generation before reading $vendor exports on $host",
+  async ({ vendor, host }) => {
+    const { a, b, pin } = await fixture(vendor, host, [text("first")], [text("second")]);
+    const reads = new Set<string>();
+    const observe = (name: string, file: typeof a) => ({
+      get receipt() {
+        reads.add(name);
+        return file.receipt;
+      },
+      get csv() {
+        reads.add(name);
+        return file.csv;
+      },
+    });
+    const baseline = observe("baseline", a);
+    const final = observe("final", b);
+    for (const lifecycleGeneration of [
+      "0",
+      "01",
+      "+1",
+      "9223372036854775808",
+      "9999999999999999999",
+    ]) {
+      await expect(
+        reconcileReviewLedger(pool, { ...pin, lifecycleGeneration }, baseline, final),
+      ).rejects.toThrow("Unable to reconcile");
+      expect(reads.size).toBe(0);
+    }
+    const approved = { ...pin, lifecycleGeneration: "9223372036854775807" };
+    const ledger = await checkedLedger(approved, baseline, final);
+    expect(ledger.rows.size).toBe(2);
+    expect(reads).toEqual(new Set(["baseline", "final"]));
+  },
+);
 
 it("requires independently pinned files, comparison, tenant, account, host, lifecycle and application role", async () => {
   const rows = [text("private-source"), text("another")];
