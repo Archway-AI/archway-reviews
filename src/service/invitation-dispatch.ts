@@ -87,16 +87,15 @@ export function invitationDispatch(
     const rendered =
       (result.provider === "resend" && (adapter === "resend" || adapter === "campaigns")) ||
       (result.provider === "ses_tenant" && adapter === "ses_tenant");
-    if (
-      invitation.step === "first" &&
-      rendered &&
-      result.provider === provider.provider &&
-      productIds.length > 0 &&
-      productIds.length <= 7 &&
-      productIds.every((id) => typeof id === "string" && isSafeKey(id)) &&
-      new Set(productIds).size === productIds.length
-    ) {
-      return { ...planned, invitationAdapter: adapter, invitationProductIds: productIds };
+    if (invitation.step === "first" && rendered && result.provider === provider.provider) {
+      // The adapter is known even when the selected IDs cannot be retained.
+      const routed = { ...planned, invitationAdapter: adapter };
+      const safeSelection =
+        productIds.length > 0 &&
+        productIds.length <= 7 &&
+        productIds.every((id) => typeof id === "string" && isSafeKey(id)) &&
+        new Set(productIds).size === productIds.length;
+      return safeSelection ? { ...routed, invitationProductIds: productIds } : routed;
     }
     // Preserve adapter evidence for bounce attribution, including reminders.
     return result.status === "sent" && result.provider === "resend"

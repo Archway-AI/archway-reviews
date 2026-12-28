@@ -150,7 +150,7 @@ The [sender](../src/service/invitation-dispatch.ts) records one to seven distinc
 
 **First request routes** divides those first sends into three rows. The sent, submitted and published columns each sum to the corresponding order total. A qualifying signed review can come from any product on the order. An order with several reviews still contributes at most once to each column. Studio exports the same three rows with the selected interval and measurement time. Older servers without this breakdown display no route table or route export.
 
-- Email includes accepted Resend, Campaigns and SES receipts. A validated email receipt can identify the route even if it predates product capture.
+- Email includes accepted Resend, Campaigns and SES receipts. A validated email receipt can identify the route even if it predates product capture. New first email receipts retain the confirmed adapter even if a product ID prevents saving the selection. Older SES receipts without an adapter remain unclassified. No product coverage is inferred.
 - Klaviyo event counts accepted events. The event alone cannot confirm a subsequent send.
 - Unclassified includes missing, erased and inconsistent receipts, unknown adapters and invalid product lists. An event with a product selection is inconsistent.
 
