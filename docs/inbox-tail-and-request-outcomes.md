@@ -72,7 +72,7 @@ Save the complete standard output of each successful mode 1 run in a separate pr
 node scripts/inbox-arrivals.ts run-1.log run-2.log run-3.log
 ```
 
-Each file must contain one configuration, all 24 alternating blocks and all 18 task summaries. Use one to eight files of at most 8 MiB each for the same baseline, candidate and Node version. The report verifies task rotation, the six and three statement counts, time budgets, offer slots, queue limits and the original task summaries. It checks admitted intervals against the recorded peak. Four earlier reads from the same store must extend to the scheduled refusal time, within 0.001 ms of clock precision. A log without that evidence cannot support a refusal comparison. The harness does not record slot release times or the actual refusal timestamp, so the report cannot reconstruct every admission decision. It rejects repeated observations even when resource metadata differs and never prints the raw observations.
+Each file must contain one configuration, all 24 alternating blocks and all 18 task summaries. Use one to eight files of at most 8 MiB each for the same baseline, candidate and Node version. The report verifies task rotation, the six and three statement counts, time budgets, offer slots, queue limits and the original task summaries. It checks admitted intervals against the recorded peak. Four earlier reads from the same store must extend to the earliest possible refusal, within 0.001 ms of clock precision. This cannot precede the scheduled arrival, the last recorded read admission or the most recent write offer at or before this slot. A log without that evidence cannot support a refusal comparison. The harness does not record slot release times or the actual refusal timestamp, so the report cannot reconstruct every admission decision. It rejects repeated observations even when resource metadata differs and never prints the raw observations.
 
 Compare each member of `runs` with `combined`. The combined percentiles rank individual observations. `completedMs` includes admitted requests only, measured from scheduled arrival. `offeredP99Ms` treats each refusal as missing every deadline. A null value means the rank was unreachable or there were fewer than 100 offers. Read the refusal and deadline counts beside it. `small` combines first and deep reads for the 10,000-review store. `large` covers the 40,000-review store. Their offer counts differ. Compare fractions and time distributions before judging fairness.
 
@@ -83,6 +83,26 @@ Within each reader and group, divide `worstRound100Ms.met` by `worstRound100Ms.o
 Throughput divides completions by summed block time. Peak RSS covers the Node process. CPU, pool waits, observed lock samples, temporary bytes and block-end load help distinguish changes in the query from pressure on the shared machine. Polling can miss transient waits. Statement times include any injected delay. The admission caps belong to the benchmark harness.
 
 On December 27 the Mini ran `e16c408f` against `402ddd3b`. At 80 arrivals per second, the three-statement candidate refused 47, one and zero offers out of 360 across three runs. The first run shared a two-worker suite. The other two ran with one worker. Pooled completed p50, p95 and p99 were 35.38, 103.87 and 250.21 ms. The smaller store saw 39 refusals among 720 offers and missed 64 deadlines at 100 ms, including refusals. The larger store saw nine refusals and 42 missed deadlines among 360 offers. The candidate completed 974 of 1,080 within 100 ms versus 185 for the baseline. Neither reached the pooled offered p99. The results do not establish sustained production throughput.
+
+### Compare scheduled reads during private note edits
+
+Use the same clean, trusted six-statement checkout at `402ddd3b66b5e27dd889b0a5afa505b0116fe569` and a clean three-statement candidate. Run against disposable PostgreSQL 18 with matching frozen dependencies. Save each successful run in its own private log. Check the exit status and signed revisions before combining runs.
+
+```sh
+log=$(mktemp "${TMPDIR:-/tmp}/reviews-writes.XXXXXXXX") &&
+env -u TEST_DATABASE_URL REVIEWS_INBOX_BASELINE=/path/to/trusted/402ddd3 \
+  REVIEWS_INBOX_ARRIVALS=writes pnpm test --maxWorkers=1 --silent=false --no-color \
+  test/store/inbox-arrivals.test.ts > "$log" &&
+node scripts/inbox-arrivals.ts "$log"
+```
+
+The `writes` mode seeds one team follow-up on the large store's first page. A separate tenant-scoped application connection updates its synthetic private note and version. Each commit must match the expected version and content. The harness reads the committed value back after each block. Both readers must return identical pages with unchanged assignment and tag flags. A failed check stops the comparison. Logs omit the note and review identifier.
+
+Each block offers an edit at read indices 0, 10, …, 80, even when the associated read is refused. This adds 2, 8 and 4 edits per second respectively to the three workloads. The artificial 2 ms delay applies only to page statements. The writer handles one edit at a time and skips offers while busy. The four shared reader connections and two per-store admission limits stay unchanged. Each reader receives 36 write offers per workload, or 216 offers total across both readers and all workloads.
+
+The report checks write timing, cadence and version continuity in execution order. It accepts up to eight distinct runs with matching writer mode, revisions and Node version. Keep mode 1 results separate. Check `pairedRounds[].writerBusy` for unequal write pressure before comparing readers. In each reader's `writes` section, `committed` plus `busy` equals `offered`. Busy offers miss every write deadline. Write latency starts at the scheduled instant. The report suppresses write p95 below 20 samples and p99 below 100. `drainMs` measures time spent finishing writes after reads complete. Writer throughput includes that time. Reader throughput ends at the reader drain. CPU and lock sampling cover both workloads.
+
+This comparison measures contention from edits to one row. It leaves API overhead, concurrent operators, full workflow history and production traffic unmeasured.
 
 ### Recheck the six-to-three statement change
 

@@ -1,9 +1,10 @@
-/** Compare complete local runs of test/store/inbox-arrivals.test.ts, mode 1. */
+/** Compare complete local runs of test/store/inbox-arrivals.test.ts, mode 1 or writes. */
 import { readFileSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../src/domain/policy.ts";
 
 const baseline = "402ddd3b66b5e27dd889b0a5afa505b0116fe569";
+const writer = "large-note-every-10";
 const workloads = [
   { perSecond: 20, delayMs: 0 },
   { perSecond: 80, delayMs: 0 },
@@ -17,6 +18,7 @@ type Workload = (typeof workloads)[number];
 type Read = { index: number; task: Task; total: number; lag: number; pool: number; sql: number };
 type Block = {
   rows: Read[];
+  writes: ReturnType<typeof readWrites> | null;
   peak: number;
   peakQueue: number;
   polls: number;
@@ -63,19 +65,19 @@ function sum(values: number[]) {
   return values.reduce((a, b) => a + b, 0);
 }
 
-function latency(samples: number[]) {
+function latency(samples: number[], minimumForP95 = 1) {
   if (!samples.length) return null;
   const sorted = samples.toSorted((a, b) => a - b);
   const rank = (percent: number) => sorted[Math.ceil((percent * sorted.length) / 100) - 1]!;
   return {
     p50: rank(50),
-    p95: rank(95),
+    p95: samples.length >= minimumForP95 ? rank(95) : null,
     p99: samples.length >= 100 ? rank(99) : null,
     max: sorted.at(-1)!,
   };
 }
 
-function service(rows: Read[], offered: number) {
+function service(rows: { total: number }[], offered: number) {
   const completed = rows.map((row) => row.total).toSorted((a, b) => a - b);
   const within = (ms: number) => completed.filter((x) => x <= ms).length;
   // A refusal ranks after every completion. Never report an admitted-only tail as an offered one.
@@ -108,11 +110,70 @@ function checkConcurrency(rows: Read[], perSecond: number, peak: number) {
   }
 }
 
+function readWrites(
+  raw: unknown,
+  version: number,
+  perSecond: number,
+  elapsedMs: number,
+  reads: Read[],
+) {
+  requireEvidence(
+    isRecord(raw) &&
+      Object.keys(raw).length === 2 &&
+      Array.isArray(raw.slots) &&
+      raw.slots.length === 9,
+  );
+  const drainedAtMs = duration(raw.drainedAtMs);
+  requireEvidence(drainedAtMs >= elapsedMs);
+  const completed: { total: number }[] = [];
+  const lags: number[] = [];
+  let end = 0;
+  let previous = 0;
+  for (const [position, slot] of raw.slots.entries()) {
+    const index = position * 10;
+    requireEvidence(isRecord(slot) && slot.index === index);
+    const lag = duration(slot.lag);
+    const target = (1000 * index) / perSecond;
+    const start = target + lag;
+    // The same loop offers the write before considering reader admission.
+    // A skipped read still has to precede the next admitted one.
+    const next = reads.find((row) => row.index >= index);
+    const prior = reads.findLast((row) => row.index < index);
+    requireEvidence(start >= previous - 0.001 && start <= elapsedMs + 0.001);
+    if (prior) requireEvidence(start + 0.001 >= (1000 * prior.index) / perSecond + prior.lag);
+    if (next) requireEvidence(start <= (1000 * next.index) / perSecond + next.lag + 0.001);
+    lags.push(lag);
+    previous = start;
+    if (slot.busy === true) {
+      requireEvidence(
+        Object.keys(slot).length === 3 && completed.length > 0 && start <= end + 0.001,
+      );
+      continue;
+    }
+    requireEvidence(
+      Object.keys(slot).length === 4 &&
+        slot.version === version + completed.length + 1 &&
+        start + 0.001 >= end,
+    );
+    const total = duration(slot.total);
+    end = target + total;
+    requireEvidence(total >= lag && end <= drainedAtMs + 0.001);
+    completed.push({ total });
+  }
+  return {
+    completed,
+    lags,
+    busy: lags.length - completed.length,
+    drainMs: Math.max(0, end - elapsedMs),
+  };
+}
+
 function readBlock(
   record: Record<string, unknown>,
   round: number,
   side: Side,
   perSecond: number,
+  version: number | null,
 ): Block {
   const { rows, refused } = record;
   requireEvidence(
@@ -145,22 +206,32 @@ function readBlock(
     requireEvidence((1000 * index) / perSecond + total <= elapsedMs + 0.001);
     return { index, task, total, lag, pool, sql };
   });
+  completed.sort((a, b) => a.index - b.index);
+  requireEvidence(Object.hasOwn(record, "writes") === (version !== null));
+  const writes =
+    version === null ? null : readWrites(record.writes, version, perSecond, elapsedMs, completed);
   for (const row of refused) {
     requireEvidence(isRecord(row));
     const { index, task } = identify(row);
-    // No release timestamps are logged. Require measured reads to support a
-    // full store at the earliest possible refusal, allowing for clock precision.
+    // Offers run in order. A refusal cannot precede either the last admission
+    // or the most recent write offer, including one at this same slot.
+    const prior = completed.findLast((read) => read.index < index);
+    const write = Math.floor(index / 10);
+    const earliest = Math.max(
+      (1000 * index) / perSecond,
+      prior ? (1000 * prior.index) / perSecond + prior.lag : 0,
+      writes ? (1000 * write * 10) / perSecond + writes.lags[write]! : 0,
+    );
     const overlapping = completed.filter(
       (read) =>
         read.index < index &&
         storeFor(read.task) === storeFor(task) &&
-        read.total + 0.001 >= (1000 * (index - read.index)) / perSecond,
+        (1000 * read.index) / perSecond + read.total + 0.001 >= earliest,
     );
     requireEvidence(overlapping.length >= capPerStore);
   }
   const peak = count(record.peak, capPerStore * 2);
   requireEvidence(peak >= (refused.length ? capPerStore : 1));
-  completed.sort((a, b) => a.index - b.index);
   checkConcurrency(completed, perSecond, peak);
   const polls = count(record.polls);
   requireEvidence(
@@ -170,6 +241,7 @@ function readBlock(
   requireEvidence(Array.isArray(record.load) && record.load.length === 3);
   return {
     rows: completed,
+    writes,
     elapsedMs,
     polls,
     peak,
@@ -218,7 +290,19 @@ function pairRound(baselineBlock: Block, candidateBlock: Block, round: number) {
     else if (three.has(index)) store.candidateOnly++;
     else store.neither++;
   }
-  return { round, firstReader: sides[round % 2]!, ...stores };
+  return {
+    round,
+    firstReader: sides[round % 2]!,
+    ...stores,
+    ...(baselineBlock.writes && candidateBlock.writes
+      ? {
+          writerBusy: {
+            baseline: baselineBlock.writes.busy,
+            candidate: candidateBlock.writes.busy,
+          },
+        }
+      : {}),
+  };
 }
 
 function pairedTotals(pairs: ReturnType<typeof pairRound>[], store: "small" | "large") {
@@ -255,6 +339,9 @@ function readRun(input: string) {
     return record;
   }
   const config = next("config");
+  requireEvidence(!Object.hasOwn(config, "writer") || config.writer === writer);
+  // The same synthetic note starts at version one and persists across alternating blocks.
+  let version: number | null = config.writer === writer ? 1 : null;
   requireEvidence(
     config.baseline === baseline &&
       config.baselineStatements === 6 &&
@@ -268,9 +355,15 @@ function readRun(input: string) {
     const blocks: Record<Side, Block[]> = { baseline: [], candidate: [] };
     for (let round = 0; round < rounds; round++) {
       for (const side of round % 2 ? sides.toReversed() : sides) {
-        blocks[side].push(
-          readBlock(next("block", workload, side), round, side, workload.perSecond),
+        const block = readBlock(
+          next("block", workload, side),
+          round,
+          side,
+          workload.perSecond,
+          version,
         );
+        blocks[side].push(block);
+        if (version !== null) version += block.writes!.completed.length;
       }
     }
     for (const side of sides) {
@@ -281,7 +374,28 @@ function readRun(input: string) {
     );
     return { ...blocks, pairedRounds };
   });
-  return { candidate: config.candidate, node: config.node, scenarios };
+  return { candidate: config.candidate, node: config.node, mixed: version !== null, scenarios };
+}
+
+function summarizeWrites(blocks: Block[], elapsedMs: number) {
+  const writes = blocks.map((block) => block.writes!);
+  const completed = writes.flatMap((block) => block.completed);
+  const lags = writes.flatMap((block) => block.lags);
+  const drainMs = sum(writes.map((block) => block.drainMs));
+  const { p99Ms, ...deadlines } = service(completed, lags.length);
+  return {
+    ...deadlines,
+    committed: completed.length,
+    busy: lags.length - completed.length,
+    drainMs,
+    committedPerSecond: (completed.length * 1000) / (elapsedMs + drainMs),
+    offeredP99Ms: p99Ms,
+    completedMs: latency(
+      completed.map((row) => row.total),
+      20,
+    ),
+    lagMs: latency(lags, 20),
+  };
 }
 
 function summarize(byRun: Block[][]) {
@@ -312,6 +426,7 @@ function summarize(byRun: Block[][]) {
   }
   const elapsedMs = sum(blocks.map((b) => b.elapsedMs));
   return {
+    ...(blocks[0]!.writes ? { writes: summarizeWrites(blocks, elapsedMs) } : {}),
     groups: {
       all: group(...tasks),
       small: group("first", "deep"),
@@ -353,12 +468,12 @@ function aggregate(runs: ReturnType<typeof readRun>[]) {
 export function arrivalReport(inputs: readonly string[]) {
   requireEvidence(inputs.length > 0 && inputs.length <= runLimit);
   const runs = inputs.map(readRun);
-  const { candidate, node } = runs[0]!;
+  const { candidate, node, mixed } = runs[0]!;
   const observations = runs.map((run) =>
     run.scenarios.flatMap((pair) => sides.flatMap((side) => pair[side].map((block) => block.rows))),
   );
   for (const [index, run] of runs.entries()) {
-    requireEvidence(run.candidate === candidate && run.node === node);
+    requireEvidence(run.candidate === candidate && run.node === node && run.mixed === mixed);
     requireEvidence(
       !observations.slice(0, index).some((prior) => isDeepStrictEqual(observations[index], prior)),
     );
@@ -367,6 +482,7 @@ export function arrivalReport(inputs: readonly string[]) {
     baseline,
     candidate,
     node,
+    ...(mixed ? { writer } : {}),
     runs: runs.map((run) => ({
       scenarios: aggregate([run]).scenarios.map((scenario, i) => ({
         ...scenario,
@@ -389,7 +505,7 @@ if (import.meta.main) {
     console.log(JSON.stringify(arrivalReport(logs), null, 2));
   } catch {
     console.error(
-      "Expected one to eight complete, distinct scheduled inbox logs for the same build and Node version.",
+      "Expected one to eight complete, distinct scheduled inbox logs for the same workload, build and Node version.",
     );
     process.exitCode = 1;
   }

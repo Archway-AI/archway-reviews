@@ -4,17 +4,19 @@ import { loadavg } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { it, expect } from "vitest";
 import type pg from "pg";
-import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
+import { withRepeatableReadTenantTransaction, withTenantTransaction } from "../../src/store/db.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { readTenantStateWithGeneration } from "../../src/store/tenants.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
+import { seedDecidedReviews, seedTable } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
 const checkout = process.env.REVIEWS_INBOX_BASELINE;
 const mode = process.env.REVIEWS_INBOX_ARRIVALS;
+const sixStatements = "402ddd3b66b5e27dd889b0a5afa505b0116fe569";
 const expectedBaseline = new Map([
-  ["1", "402ddd3b66b5e27dd889b0a5afa505b0116fe569"],
+  ["1", sixStatements],
+  ["writes", sixStatements],
   ["count", "a68244a4b035ca4f0c3f3591bb019c7ae5df8358"],
   ["sets", "277b583dfc04facd988da9e4c0b65701eeca2bed"],
 ]).get(mode ?? "");
@@ -40,6 +42,120 @@ type Observation = {
 };
 
 const now = () => performance.now();
+const note = (version: number) => `Synthetic private note ${version}`;
+
+// Only the private note and its version change. Both readers must keep returning
+// the identical page, including the public team flags on this first-page row.
+async function prepareWriter(pool: pg.Pool, tenantId: string) {
+  const seeded = await pool.query<{ id: string }>(
+    `insert into review_follow_up (tenant_id,review_id,version,owner_id,tags,escalated,note,history)
+       select $1,id,1,'operator','{fit}',false,$2,'[]' from ${seedTable(tenantId)} where g=20
+       returning review_id as id`,
+    [tenantId, note(1)],
+  );
+  assert.equal(seeded.rowCount, 1);
+  const id = seeded.rows[0]!.id;
+  const writer = await reviewsAppPool(pool, 1);
+  let version = 1;
+  return {
+    id,
+    async commit() {
+      const next = version + 1;
+      await withTenantTransaction(writer, tenantId, async (db) => {
+        const result = await db.query<{ version: number; matches: boolean }>(
+          `update review_follow_up set note=$3,version=version+1
+             where tenant_id=$1 and review_id=$2 and version=$4
+             returning version,note=$3 as matches`,
+          [tenantId, id, note(next), version],
+        );
+        assert(
+          result.rowCount === 1 && result.rows[0]!.version === next && result.rows[0]!.matches,
+        );
+      });
+      version = next;
+      return version;
+    },
+    async verify() {
+      await withTenantTransaction(writer, tenantId, async (db) => {
+        const result = await db.query(
+          `select 1 from review_follow_up
+             where tenant_id=$1 and review_id=$2 and version=$3 and note=$4`,
+          [tenantId, id, version, note(version)],
+        );
+        assert.equal(result.rowCount, 1);
+      });
+    },
+    close: () => writer.end(),
+  };
+}
+
+type WriteSlot = { index: number; lag: number } & (
+  { busy: true } | { version: number; total: number }
+);
+type WriteBlock = { slots: WriteSlot[]; drainedAtMs: number };
+
+// One writer with no backlog. Never wait for a write before offering a read.
+function scheduleWrites(commit: () => Promise<number>) {
+  const slots: WriteSlot[] = [];
+  let active: Promise<void> | undefined;
+  let failed = false;
+  return {
+    offer(index: number, target: number) {
+      if (index % 10 !== 0 || failed) return;
+      const lag = now() - target;
+      const position = slots.push({ index, lag, busy: true }) - 1;
+      if (active) return;
+      active = commit().then(
+        (version) => {
+          slots[position] = { index, lag, version, total: now() - target };
+          active = undefined;
+        },
+        () => {
+          failed = true;
+          active = undefined;
+        },
+      );
+    },
+    async drain(origin: number) {
+      await active;
+      const drainedAtMs = now() - origin;
+      if (failed) throw new Error("Private note write failed verification");
+      assert.equal(slots.length, 9);
+      return { slots, drainedAtMs };
+    },
+  };
+}
+
+it("skips write offers while the sole writer is busy instead of building a queue", async () => {
+  let calls = 0;
+  const schedule = scheduleWrites(async () => {
+    calls++;
+    return 2;
+  });
+  const origin = now();
+  // All offers arrive in one tick, before the first write can settle.
+  for (let index = 0; index < 90; index++) schedule.offer(index, origin);
+  const { slots } = await schedule.drain(origin);
+  expect(calls).toBe(1);
+  expect(slots[0]).toMatchObject({ index: 0, version: 2 });
+  expect(slots.slice(1)).toMatchObject(
+    [10, 20, 30, 40, 50, 60, 70, 80].map((index) => ({ index, busy: true })),
+  );
+});
+
+it("aborts failed note traffic without logging private content or retrying", async () => {
+  let calls = 0;
+  const schedule = scheduleWrites(async () => {
+    calls++;
+    throw new Error("private marker");
+  });
+  const origin = now();
+  schedule.offer(0, origin);
+  await Promise.resolve();
+  schedule.offer(10, origin);
+  await expect(schedule.drain(origin)).rejects.toThrow(/^Private note write failed verification$/);
+  expect(calls).toBe(1);
+});
 
 function cleanRevision(cwd: string) {
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -98,7 +214,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
   "compares scheduled arrivals under bounded tenant and pool admission",
   async () => {
     const baseline = cleanRevision(checkout!);
-    const compareCount = mode !== "1";
+    const compareCount = mode === "count" || mode === "sets";
     assert.equal(baseline, expectedBaseline);
     console.info(
       JSON.stringify({
@@ -107,6 +223,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
         baselineStatements: compareCount ? 3 : 6,
         candidate: cleanRevision(process.cwd()),
         node: process.version,
+        ...(mode === "writes" ? { writer: "large-note-every-10" } : {}),
       }),
     );
     const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/paired");
@@ -118,6 +235,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
     const capPerStore = 4;
     const rounds = 4;
     const perTask = 30;
+    let writer: Awaited<ReturnType<typeof prepareWriter>> | undefined;
 
     async function read(side: Side, task: Task, target: number, index: number, delayMs: number) {
       const tenant = tenants[task.tenant]!;
@@ -148,6 +266,10 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
       assert.equal(phases.length, side === "baseline" && !compareCount ? 6 : 3);
       assert.equal(page.total, task.tenant === 0 ? 8500 : 34000);
       assert.equal(page.items.length, 25);
+      if (writer && task.name === "large") {
+        const flags = page.items.find((item) => item.id === writer!.id)?.followUp;
+        assert(flags?.assigned && flags.tags.includes("fit") && !("note" in flags));
+      }
       if (!pages.has(task.name)) pages.set(task.name, page);
       else assert.deepEqual(page, pages.get(task.name));
       return {
@@ -175,9 +297,11 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
         tenants.push(id);
         await seedDecidedReviews(fixture.pool, id, fixture.clock.now(), size);
       }
+      if (mode === "writes") writer = await prepareWriter(fixture.pool, tenants[1]!);
       await fixture.pool.query("analyze");
       const order: Side[] = ["baseline", "candidate"];
       for (const side of order) for (const task of tasks) await read(side, task, now(), -1, 0);
+      if (writer) await writer.verify();
 
       for (const { perSecond, delayMs } of scenarios) {
         const observations: Record<Side, Observation[]> = { baseline: [], candidate: [] };
@@ -187,6 +311,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
             const inFlight: [number, number] = [0, 0];
             const refused: { task: string; index: number }[] = [];
             const rows: Observation[] = [];
+            const schedule = writer && scheduleWrites(writer.commit);
             const failures: unknown[] = [];
             const initial = await sample();
             let peak = 0,
@@ -211,11 +336,14 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
             }, 40);
             const cpu = process.cpuUsage();
             const origin = now() + 5;
+            let readElapsedMs: number | undefined;
+            let writes: WriteBlock | undefined;
             try {
               for (let index = 0; index < perTask * tasks.length; index++) {
                 const task = tasks[(index + round) % tasks.length]!;
                 const target = origin + (1000 * index) / perSecond;
                 while (now() < target) await delay(Math.max(1, target - now()));
+                schedule?.offer(index, target);
                 if (inFlight[task.tenant] >= capPerStore) {
                   refused.push({ task: task.name, index });
                   continue;
@@ -237,14 +365,19 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
                 peakQueue = Math.max(peakQueue, app.waitingCount);
               }
               await Promise.all(pending);
+              if (schedule) {
+                readElapsedMs = now() - origin;
+                writes = await schedule.drain(origin);
+              }
             } finally {
               clearInterval(monitor);
               await monitoring;
             }
-            const elapsedMs = now() - origin;
+            const elapsedMs = readElapsedMs ?? now() - origin;
             const { user, system } = process.cpuUsage(cpu);
             if (failures.length) throw failures[0];
             const final = await sample();
+            if (writer) await writer.verify();
             assert.equal(rows.length + refused.length, perTask * tasks.length);
             assert(peak <= 2 * capPerStore);
             observations[side].push(...rows);
@@ -257,6 +390,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
                 side,
                 rows,
                 refused,
+                ...(writes ? { writes } : {}),
                 peak,
                 peakQueue,
                 polls,
@@ -295,6 +429,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
           }
       }
     } finally {
+      if (writer) await writer.close();
       await app.end();
       await fixture.close();
     }

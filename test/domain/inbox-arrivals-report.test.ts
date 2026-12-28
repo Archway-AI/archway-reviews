@@ -123,6 +123,32 @@ function capture(burst = true) {
   return { config: { ...header }, scenarios };
 }
 
+type Write = { index: number; lag: number; busy?: true; total?: number; version?: number };
+
+function captureWrites(burst = true) {
+  const { config, scenarios } = capture(burst);
+  let version = 1;
+  return {
+    config: { ...config, writer: "large-note-every-10" },
+    scenarios: scenarios.map(({ blocks, summaries }) => ({
+      summaries,
+      blocks: blocks.map((block) => {
+        const slow =
+          burst && block.perSecond === 80 && block.round === 0 && block.side === "candidate";
+        // The first write holds the writer past slot 10 at 125 ms. The last
+        // finishes at 1,225 ms, after the reader's 1,201 ms block.
+        const slots = Array.from({ length: 9 }, (_, position): Write => {
+          const index = position * 10;
+          if (slow && index === 10) return { index, lag: 0.25, busy: true };
+          const total = slow && index === 0 ? 145 : slow && index === 80 ? 225 : 5;
+          return { index, lag: 0.25, total, version: ++version };
+        });
+        return { ...block, writes: { slots, drainedAtMs: slow ? 1225 : block.elapsedMs } };
+      }),
+    })),
+  };
+}
+
 function log({ config, scenarios } = capture()) {
   const records = [
     config,
@@ -137,6 +163,116 @@ function log({ config, scenarios } = capture()) {
 }
 
 describe("scheduled inbox arrivals", () => {
+  it("keeps busy writes and their drain time separate from read admission and deadlines", () => {
+    const input = captureWrites();
+    const report = arrivalReport([log(input), log(captureWrites(false))]);
+    const pure = arrivalReport([log()]);
+    const run = report.runs[0]!.scenarios[1]!;
+    expect(pure).not.toHaveProperty("writer");
+    expect(pure.runs[0]!.scenarios[1]!.candidate).not.toHaveProperty("writes");
+    expect(report.writer).toBe("large-note-every-10");
+    expect(run.candidate.groups).toEqual(pure.runs[0]!.scenarios[1]!.candidate.groups);
+    expect(run.candidate.groups.all.refused).toBe(4);
+    expect(run.candidate.completedPerSecond).toBeCloseTo(356000 / run.candidate.elapsedMs);
+    expect(run.pairedRounds[0]!.writerBusy).toEqual({ baseline: 0, candidate: 1 });
+    expect(run.baseline.writes).toMatchObject({ offered: 36, committed: 36, busy: 0 });
+    expect(run.candidate.writes).toMatchObject({
+      offered: 36,
+      committed: 35,
+      busy: 1,
+      within50Ms: 33,
+      within100Ms: 33,
+      within250Ms: 35,
+      drainMs: 24,
+      offeredP99Ms: null,
+      completedMs: { p50: 5, p95: 145, p99: null, max: 225 },
+    });
+    expect(run.candidate.writes!.committedPerSecond).toBeCloseTo(
+      35000 / (run.candidate.elapsedMs + 24),
+    );
+    expect(report.combined.scenarios[1]!.candidate.writes).toMatchObject({
+      offered: 72,
+      committed: 71,
+      busy: 1,
+      drainMs: 24,
+      completedMs: { p50: 5, p95: 5, p99: null, max: 225 },
+    });
+  });
+
+  it("suppresses the write tail when most offers meet a busy writer", () => {
+    const input = captureWrites(false);
+    let version = 1;
+    for (const { blocks } of input.scenarios) {
+      for (const block of blocks) {
+        for (const slot of block.writes.slots) {
+          if (block.perSecond === 20 && slot.index > 0) {
+            delete slot.total;
+            delete slot.version;
+            slot.busy = true;
+          } else {
+            slot.version = ++version;
+            if (block.perSecond === 20) slot.total = 4200;
+          }
+        }
+      }
+    }
+    expect(arrivalReport([log(input)]).combined.scenarios[0]!.candidate.writes).toMatchObject({
+      offered: 36,
+      committed: 4,
+      busy: 32,
+      within250Ms: 0,
+      completedMs: { p50: 4200, p95: null, p99: null, max: 4200 },
+    });
+  });
+
+  it("rejects mixed and pure pooling and omits raw writer fields from errors", () => {
+    const mixed = captureWrites();
+    expect(() => arrivalReport([log(mixed), log(capture(false))])).toThrow();
+    Object.assign(mixed.scenarios[0]!.blocks[0]!.writes.slots[0]!, { note: "private marker" });
+    const check = () => arrivalReport([log(mixed)]);
+    expect(check).toThrow();
+    expect(check).not.toThrow(/private marker/);
+  });
+
+  const invalidWrites: Record<string, (data: ReturnType<typeof captureWrites>) => void> = {
+    "missing writer mode": ({ config }) => Object.assign(config, { writer: undefined }),
+    "unrecognized writer": ({ config }) => (config.writer = "other"),
+    "missing write block": ({ scenarios }) =>
+      Object.assign(scenarios[0]!.blocks[0]!, { writes: undefined }),
+    "incomplete offers": ({ scenarios }) => scenarios[0]!.blocks[0]!.writes.slots.pop(),
+    "wrong cadence": ({ scenarios }) => (scenarios[0]!.blocks[0]!.writes.slots[2]!.index = 21),
+    "offer after its read": ({ scenarios }) => (scenarios[0]!.blocks[0]!.writes.slots[0]!.lag = 1),
+    "refusal after a same-store slot had already cleared": ({ scenarios }) => {
+      // Slot 50 is refused at or after its write offer. Read 39 ends at 637.5 ms,
+      // before the delayed offer at 637.75 ms, so only three slots are supported.
+      const offer = scenarios[1]!.blocks[0]!.writes.slots[5]!;
+      offer.lag = 12.75;
+      offer.total = 14;
+    },
+    "commit before offer": ({ scenarios }) => (scenarios[0]!.blocks[0]!.writes.slots[0]!.total = 0),
+    "busy while idle": ({ scenarios }) => (scenarios[1]!.blocks[1]!.writes.slots[0]!.total = 100),
+    "overlapping commits": ({ scenarios }) =>
+      (scenarios[0]!.blocks[0]!.writes.slots[0]!.total = 600),
+    "skipped version": ({ scenarios }) => (scenarios[0]!.blocks[0]!.writes.slots[0]!.version = 3),
+    "version reset at reader switch": ({ scenarios }) =>
+      (scenarios[0]!.blocks[1]!.writes.slots[0]!.version = 2),
+    "commit after drain": ({ scenarios }) => (scenarios[1]!.blocks[1]!.writes.drainedAtMs = 1210),
+    "drain before reads finish": ({ scenarios }) =>
+      (scenarios[0]!.blocks[0]!.writes.drainedAtMs = 4100),
+  };
+  it.each(Object.entries(invalidWrites))("rejects invalid write evidence for %s", (_, corrupt) => {
+    const input = captureWrites();
+    corrupt(input);
+    expect(() => arrivalReport([log(input)])).toThrow();
+  });
+
+  it("uses the preceding admission as a lower bound for a refusal without writes", () => {
+    const input = capture();
+    const prior = input.scenarios[1]!.blocks[0]!.rows.find((r) => r.index === 49)!;
+    prior.lag = 25.25; // Starts at 637.75 ms, after small-store read 39 finished.
+    expect(() => arrivalReport([log(input)])).toThrow();
+  });
+
   it("pairs deadlines by store and scheduled slot even when completions and refusals differ", () => {
     const report = arrivalReport([log(), log(capture(false))]);
     const busy = report.combined.scenarios[1]!;
