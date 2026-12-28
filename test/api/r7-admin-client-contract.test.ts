@@ -239,6 +239,21 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     );
   });
 
+  it("round-trips the approved revision and selection version through the signed client", async () => {
+    const before = await same(client.getReviewFeature(ids.published));
+    expect(before).toMatchObject({ revision: 1, version: 0, featured: false });
+    const selected = await same(
+      client.setReviewFeature(ids.published, { ...before, featured: true }),
+    );
+    expect(selected).toEqual({ ...before, featured: true, version: 1 });
+    expect(await same(client.getReviewFeature(ids.published))).toEqual(selected);
+    const removed = await same(
+      client.setReviewFeature(ids.published, { ...selected, featured: false }),
+    );
+    expect(removed).toEqual({ ...before, version: 2 });
+    expect(await same(client.getReviewFeature(ids.published))).toEqual(removed);
+  });
+
   it("R10 P2-01 decodes a committed decision whose span quote is over 4,000 chars", async () => {
     const body = "The mug is fine but arrived late. ".repeat(150);
     const reviewId = await submit("cup", body);
