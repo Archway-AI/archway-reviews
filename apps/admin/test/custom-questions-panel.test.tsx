@@ -7,13 +7,24 @@ import {
   ReviewsAdminApiError,
 } from "../src/client.ts";
 import { resolveStudioLocation, STUDIO_ROUTES } from "../src/studio/routes.ts";
+import { StudioProvider, TenantContext } from "../src/studio/runtime.tsx";
+import { ShellDisplayContext } from "../src/studio/ui.tsx";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import {
   CustomQuestionsPanel,
   QUESTION_TEMPLATES,
   questionFailure,
 } from "../src/studio/views/settings/CustomQuestionsPanel.tsx";
-import { byText, click, mount, selectValue, setValue, settle } from "./dom-harness.tsx";
+import {
+  byText,
+  click,
+  deferred,
+  mount,
+  runtimeFor,
+  selectValue,
+  setValue,
+  settle,
+} from "./dom-harness.tsx";
 
 const NOW = new Date("2026-12-01T12:00:00Z");
 
@@ -166,6 +177,223 @@ describe("Custom questions panel: the list", () => {
     expect(container.textContent).toContain("Turn one off to add or turn on another.");
     expect(labelled(container, "Turn Q25 on").hasAttribute("disabled")).toBe(true);
     expect(labelled(container, "Turn Q0 on").hasAttribute("disabled")).toBe(false);
+  });
+});
+
+describe("Copying a product group into a question", () => {
+  function products(root: ParentNode) {
+    click(labelled(root, "Use the Apparel fit template"));
+    selectValue(control<HTMLSelectElement>(root, "Where it shows"), "products");
+    return control<HTMLTextAreaElement>(root, "Product IDs");
+  }
+
+  async function choose(root: ParentNode) {
+    click(byText(root, "button", "Choose product group"));
+    await settle();
+    selectValue(control<HTMLSelectElement>(root, "Product group"), "grp-brew-set");
+    return byText<HTMLButtonElement>(root, "button", "Add products to draft");
+  }
+
+  it("appends missing IDs once and saves only the reviewed product list, even if the group changes", async () => {
+    const { client } = spied();
+    const listProductGroups = vi.fn(client.listProductGroups);
+    const { container } = await show({ ...client, listProductGroups });
+    const ids = products(container);
+    setValue(ids, "manual, sku-ceramic-mug-12oz");
+    expect(listProductGroups).not.toHaveBeenCalled();
+    const add = await choose(container);
+    expect(listProductGroups).toHaveBeenCalledTimes(1);
+    expect(ids.value).toBe("manual, sku-ceramic-mug-12oz");
+    click(add);
+    expect(ids.value).toBe("manual, sku-ceramic-mug-12oz\nsku-pour-over-kettle");
+    expect(add.disabled).toBe(true);
+    expect(client.createCustomQuestion).not.toHaveBeenCalled();
+    await client.removeProductGroupMember("brew-set", "sku-pour-over-kettle");
+    await submit(container);
+    const [input] = client.createCustomQuestion.mock.calls[0]!;
+    expect(input).toMatchObject({
+      scope: "products",
+      productIds: ["manual", "sku-ceramic-mug-12oz", "sku-pour-over-kettle"],
+    });
+    expect(input).not.toHaveProperty("groupId");
+    expect(input).not.toHaveProperty("groupKey");
+    expect(input).not.toHaveProperty("variantIds");
+  });
+
+  it("keeps duplicate input visible and refuses overflow without truncating the group", async () => {
+    const { client } = spied();
+    const { container } = await show(client);
+    const ids = products(container);
+    setValue(ids, "existing, existing");
+    const add = await choose(container);
+    expect(add.disabled).toBe(true);
+    expect(ids.value).toBe("existing, existing");
+    const manual = Array.from({ length: 499 }, (_, i) => "id-" + i);
+    setValue(ids, manual.join("\n"));
+    expect(add.disabled).toBe(true);
+    expect(container.textContent).toContain("501");
+    expect(ids.value).toBe(manual.join("\n"));
+    setValue(ids, manual.slice(1).join("\n"));
+    expect(add.disabled).toBe(false);
+    click(add);
+    expect(ids.value.split("\n")).toHaveLength(500);
+    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "variants");
+    setValue(control<HTMLInputElement>(container, "Product ID"), "manual");
+    setValue(control<HTMLTextAreaElement>(container, "Variant IDs"), "small");
+    await submit(container);
+    expect(client.createCustomQuestion).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: "variants", productIds: [], variantIds: ["small"] }),
+    );
+  });
+
+  it.each([{ members: [] }, { members: ["two,ids"] }, { members: ["same", "same"] }])(
+    "refuses an empty or ambiguous group (%#)",
+    async ({ members }) => {
+      const { client } = spied();
+      const [group] = await client.listProductGroups();
+      const { container } = await show({
+        ...client,
+        listProductGroups: async () => [{ ...group!, productIds: members }],
+      });
+      const ids = products(container);
+      const add = await choose(container);
+      expect(add.disabled).toBe(true);
+      expect(ids.value).toBe("");
+    },
+  );
+
+  it("withdraws a previous selection during refresh and after a refused read", async () => {
+    const { client } = spied();
+    const next = deferred<Awaited<ReturnType<typeof client.listProductGroups>>>();
+    const listProductGroups = vi.fn(client.listProductGroups);
+    const { container } = await show({ ...client, listProductGroups });
+    const ids = products(container);
+    await choose(container);
+    listProductGroups.mockReturnValueOnce(next.promise);
+    click(byText(container, "button", "Refresh groups"));
+    expect(container.textContent).not.toContain("Brew set");
+    next.reject(refused({}, 403));
+    await settle();
+    expect(container.textContent).not.toContain("Brew set");
+    expect(container.textContent).not.toContain("Add products to draft");
+    expect(ids.value).toBe("");
+    expect(client.createCustomQuestion).not.toHaveBeenCalled();
+  });
+
+  it.each(["store", "client"])(
+    "drops manual drafts and late group results on a %s switch",
+    async (change) => {
+      const { client } = spied();
+      const pendingGroups = deferred<Awaited<ReturnType<typeof client.listProductGroups>>>();
+      const pendingQuestions = deferred<Awaited<ReturnType<typeof client.listCustomQuestions>>>();
+      const listCustomQuestions = vi.fn(client.listCustomQuestions);
+      const listProductGroups = vi
+        .fn(client.listProductGroups)
+        .mockReturnValueOnce(pendingGroups.promise);
+      const first = { ...client, listCustomQuestions, listProductGroups };
+      const second = change === "client" ? { ...first } : first;
+      const store = { name: "Example", domain: "shop.example", timezone: "UTC" };
+      const panel = (active: typeof first, tenantId: string) => (
+        <StudioProvider runtime={runtimeFor(active)}>
+          <TenantContext value={{ state: "verified", store, tenantId }}>
+            <CustomQuestionsPanel />
+          </TenantContext>
+        </StudioProvider>
+      );
+      const view = mount(panel(first, "one"));
+      mounted.push(view);
+      const { container, rerender } = view;
+      await settle();
+      expect(rowLabels(container)).toContain("Fit");
+      if (change === "store") {
+        click(byText(container.querySelector("[data-question-id='cq-1']")!, "button", "Edit"));
+        selectValue(control<HTMLSelectElement>(container, "Where it shows"), "products");
+      } else products(container);
+      setValue(control<HTMLTextAreaElement>(container, "Product IDs"), "first-store-only");
+      click(byText(container, "button", "Choose product group"));
+      expect(listProductGroups).toHaveBeenCalledTimes(1);
+      listCustomQuestions.mockReturnValueOnce(pendingQuestions.promise);
+      rerender(panel(second, change === "store" ? "two" : "one"));
+      expect(rowLabels(container)).toEqual([]);
+      expect(container.querySelector("form")).toBeNull();
+      await act(async () => pendingGroups.resolve(await client.listProductGroups()));
+      expect(container.textContent).not.toContain("Brew set");
+      expect(listProductGroups).toHaveBeenCalledTimes(1);
+      await act(async () => pendingQuestions.resolve([]));
+      expect(rowLabels(container)).toEqual([]);
+      expect(container.querySelector("form")).toBeNull();
+      expect(products(container).value).toBe("");
+      expect(client.createCustomQuestion).not.toHaveBeenCalled();
+      expect(client.updateCustomQuestion).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an edit private during same-store verification and requires a fresh group selection", async () => {
+    const { client } = spied();
+    const store = { name: "Example", domain: "shop.example", timezone: "UTC" };
+    const panel = (verified: boolean) => (
+      <TenantContext
+        value={
+          verified ? { state: "verified", store, tenantId: "one" } : { state: "verifying", store }
+        }
+      >
+        <CustomQuestionsPanel />
+      </TenantContext>
+    );
+    const view = mount(panel(true), { client });
+    mounted.push(view);
+    const { container, rerender } = view;
+    await settle();
+    click(byText(container.querySelector("[data-question-id='cq-1']")!, "button", "Edit"));
+    selectValue(control<HTMLSelectElement>(container, "Where it shows"), "products");
+    setValue(control<HTMLTextAreaElement>(container, "Product IDs"), "first-store-only");
+    await choose(container);
+    rerender(panel(false));
+    await settle();
+    expect(container.querySelector("form")).toBeNull();
+    expect(rowLabels(container)).toEqual([]);
+    expect(container.textContent).not.toContain("Brew set");
+    rerender(panel(true));
+    await settle();
+    expect(control<HTMLTextAreaElement>(container, "Product IDs").value).toBe("first-store-only");
+    expect(control<HTMLSelectElement>(container, "Product group").value).toBe("");
+    expect(client.updateCustomQuestion).not.toHaveBeenCalled();
+  });
+
+  it("blocks unverified and shadow stores and fences copied IDs when the store changes", async () => {
+    const { client } = spied();
+    const store = { name: "Example", domain: "shop.example", timezone: "UTC" };
+    const panel = (tenantId: string, shadowMode = false) => (
+      <TenantContext value={{ state: "verified", store, tenantId }}>
+        <ShellDisplayContext value={{ storeName: store.name, shadowMode }}>
+          <CustomQuestionsPanel />
+        </ShellDisplayContext>
+      </TenantContext>
+    );
+    const view = mount(
+      <TenantContext value={{ state: "verifying", store }}>
+        <CustomQuestionsPanel />
+      </TenantContext>,
+      { client },
+    );
+    mounted.push(view);
+    const { container, rerender } = view;
+    await settle();
+    expect(container.querySelector("form")).toBeNull();
+    expect(rowLabels(container)).toEqual([]);
+    expect(container.textContent).not.toContain("Choose product group");
+    rerender(panel("one", true));
+    await settle();
+    const ids = products(container);
+    expect(container.textContent).not.toContain("Choose product group");
+    rerender(panel("one"));
+    const add = await choose(container);
+    click(add);
+    expect(ids.value).toContain("sku-pour-over-kettle");
+    rerender(panel("two"));
+    expect(container.querySelector("form")).toBeNull();
+    expect(container.textContent).not.toContain("sku-pour-over-kettle");
+    expect(client.createCustomQuestion).not.toHaveBeenCalled();
   });
 });
 

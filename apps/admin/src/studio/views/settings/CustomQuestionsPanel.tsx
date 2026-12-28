@@ -1,14 +1,25 @@
 import { Badge, Button, Switch } from "@archwayai/ui";
 import { useId, useState } from "react";
+import { CUSTOM_QUESTION_LIMITS } from "../../../../../../src/domain/custom-questions.ts";
+import { isSafeKey } from "../../../../../../src/domain/safe-key.ts";
 import {
   type CustomQuestion,
   type CustomQuestionInput,
   type CustomQuestionKind,
   type CustomQuestionPatch,
   ReviewsAdminApiError,
+  type ReviewsAdminClient,
 } from "../../../client.ts";
-import { useAction, useResource, useStudio } from "../../runtime.tsx";
-import { Empty, Field, inputClass, Mono, ResourceView, SectionCard } from "../../ui.tsx";
+import { tenantBlock, useAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
+import {
+  Empty,
+  Field,
+  inputClass,
+  Mono,
+  ResourceView,
+  SectionCard,
+  useShellDisplay,
+} from "../../ui.tsx";
 
 export const QUESTIONS_KEY = "listCustomQuestions";
 /** The API refuses a 26th enabled question. */
@@ -547,14 +558,124 @@ function SwitchRow(props: {
   );
 }
 
+function groupAddition(text: string, members: readonly string[]) {
+  const { maxProductId, maxProductIds } = CUSTOM_QUESTION_LIMITS;
+  if (!members.length) return { message: "This group has no products." };
+  if (members.length > maxProductIds)
+    return { message: `This group exceeds the ${maxProductIds} product limit.` };
+  if (members.some((id) => !isSafeKey(id)) || new Set(members).size !== members.length)
+    return { message: "Check this group for invalid or duplicate product IDs." };
+  const typed = parseProductIds(text);
+  const current = new Set(typed);
+  if (
+    current.size !== typed.length ||
+    typed.some((id) => id.length > maxProductId || /\p{Cc}/u.test(id))
+  )
+    return { message: "Correct invalid or duplicate product IDs in the draft first." };
+  const extra = members.filter((id) => !current.has(id));
+  if (!extra.length) return { message: "All products in this group are already in the draft." };
+  const total = current.size + extra.length;
+  if (total > maxProductIds)
+    return { message: `That would target ${total} products. The limit is ${maxProductIds}.` };
+  return {
+    message: `${extra.length} to add, ${total} in total.`,
+    text: (text && !text.endsWith("\n") ? text + "\n" : text) + extra.join("\n"),
+  };
+}
+
+function GroupProducts(props: {
+  readonly store: string;
+  readonly text: string;
+  readonly onCopy: (text: string) => void;
+}) {
+  const { client } = useStudio();
+  const groups = useResource(`listProductGroups:questions:${props.store}`, async () => ({
+    client,
+    items: await client.listProductGroups(),
+  }));
+  const [choice, setChoice] = useState<{ id: string; fetch: number }>();
+  if (groups.refreshing || groups.status === "loading")
+    return <p role="status">Loading product groups…</p>;
+  const reload = (
+    <Button type="button" size="sm" variant="ghost" onClick={groups.reload}>
+      Refresh groups
+    </Button>
+  );
+  if (groups.status === "error" || groups.stale || groups.data.client !== client)
+    return (
+      <div>
+        <p role="alert">Could not load current groups for this store.</p>
+        {reload}
+      </div>
+    );
+  if (!groups.settledFetchId) return <p role="status">Loading product groups…</p>;
+  const items = groups.data.items;
+  if (!items.length) return <div>No product groups in this store. {reload}</div>;
+  const selected =
+    choice?.fetch === groups.settledFetchId
+      ? items.find((group) => group.id === choice.id)
+      : undefined;
+  const addition = selected && groupAddition(props.text, selected.productIds);
+  return (
+    <div className="min-w-0 space-y-2 rounded-ds-md border border-ds-line p-3">
+      <Field
+        label="Product group"
+        hint="Copy the current IDs into this draft. Later changes to the group won’t change the question."
+      >
+        {(id) => (
+          <select
+            id={id}
+            className={inputClass}
+            value={selected?.id ?? ""}
+            onChange={(event) =>
+              setChoice({ id: event.target.value, fetch: groups.settledFetchId })
+            }
+          >
+            <option value="">Select a group</option>
+            {items.map((group) => (
+              <option key={group.id} value={group.id}>
+                {group.title} ({group.groupKey}) · {group.productIds.length}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <p className="text-xs text-ds-muted" role="status">
+        {addition?.message}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={!addition?.text}
+          onClick={() => addition?.text && props.onCopy(addition.text)}
+        >
+          Add products to draft
+        </Button>
+        {reload}
+      </div>
+    </div>
+  );
+}
+
 export function QuestionEditor(props: {
   readonly initial: QuestionDraft;
+  readonly suspended: boolean;
   /** The question being edited, or null when this adds a new one. */
   readonly editing: CustomQuestion | null;
   readonly nextSortOrder: number;
   readonly onDone: () => void;
 }) {
   const { client } = useStudio();
+  const tenant = useTenant();
+  const { shadowMode } = useShellDisplay();
+  const store =
+    tenant.state === "verified" ? tenant.tenantId : tenant.state === "sample" ? "sample" : null;
+  type GroupOwner = { client: ReviewsAdminClient; store: string };
+  const [pickerFor, setPickerFor] = useState<GroupOwner>();
+  const [copiedFor, setCopiedFor] = useState<GroupOwner>();
+  const showGroups = pickerFor?.client === client && pickerFor.store === store;
   const { editing } = props;
   const [draft, setDraft] = useState(props.initial);
   const [keyTouched, setKeyTouched] = useState(
@@ -569,6 +690,16 @@ export function QuestionEditor(props: {
     { success: editing ? "Question saved" : "Question added", onSuccess: props.onDone },
   );
   const failure = questionFailure(save.error);
+  if (props.suspended) return null;
+  if (copiedFor && (copiedFor.client !== client || copiedFor.store !== store || shadowMode))
+    return (
+      <SectionCard title="Question draft unavailable">
+        <p role="alert">Return to the original store to use the copied product IDs.</p>
+        <Button type="button" variant="ghost" size="sm" onClick={props.onDone}>
+          Discard draft
+        </Button>
+      </SectionCard>
+    );
   const scaleField = (
     field: "lowLabel" | "midLabel" | "highLabel",
     label: string,
@@ -749,7 +880,10 @@ export function QuestionEditor(props: {
                 id={id}
                 className={inputClass}
                 value={draft.scope}
-                onChange={(event) => set({ scope: event.target.value as QuestionDraft["scope"] })}
+                onChange={(event) => {
+                  setPickerFor(undefined);
+                  set({ scope: event.target.value as QuestionDraft["scope"] });
+                }}
               >
                 <option value="store">Every product</option>
                 <option value="products">Only these products</option>
@@ -806,6 +940,30 @@ export function QuestionEditor(props: {
                 />
               )}
             </Field>
+          ) : null}
+          {draft.scope === "products" && store && !shadowMode && !save.disabled ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                aria-expanded={showGroups}
+                onClick={() => setPickerFor(showGroups ? undefined : { client, store })}
+              >
+                Choose product group
+              </Button>
+              {showGroups ? (
+                <GroupProducts
+                  key={store}
+                  store={store}
+                  text={draft.productIds}
+                  onCopy={(productIds) => {
+                    setCopiedFor({ client, store });
+                    set({ productIds });
+                  }}
+                />
+              ) : null}
+            </>
           ) : null}
           <SwitchRow
             label="Required"
@@ -961,9 +1119,15 @@ type EditorState =
   | { readonly mode: "new"; readonly id: number; readonly draft: QuestionDraft }
   | { readonly mode: "edit"; readonly id: number; readonly question: CustomQuestion };
 
-function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion[] }) {
+function QuestionsWorkspace({ store }: { readonly store: string | null }) {
   const { client, invalidate } = useStudio();
-  const questions = props.questions.toSorted(byOrder);
+  const blocked = tenantBlock(useTenant());
+  const resource = useResource(`${QUESTIONS_KEY}:${store}`, async () =>
+    store ? client.listCustomQuestions() : [],
+  );
+  const ready =
+    !blocked && resource.status === "ready" && !resource.stale && resource.settledFetchId > 0;
+  const questions = ready ? resource.data.toSorted(byOrder) : [];
   const [editor, setEditor] = useState<EditorState | null>(null);
   const enabledCount = questions.filter((question) => question.enabled).length;
   const atLimit = enabledCount >= MAX_ENABLED_QUESTIONS;
@@ -997,6 +1161,36 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
       ...template.draft,
       attributeKey: freeKey(template.draft.attributeKey ?? "", questions),
     });
+  const form = editor && (
+    <QuestionEditor
+      key={editor.id}
+      suspended={!ready}
+      initial={editor.mode === "edit" ? draftFromQuestion(editor.question) : editor.draft}
+      editing={editor.mode === "edit" ? editor.question : null}
+      nextSortOrder={nextSortOrder}
+      onDone={() => setEditor(null)}
+    />
+  );
+  if (!ready)
+    return (
+      <>
+        {blocked ? (
+          <Empty {...blocked} />
+        ) : (
+          <ResourceView
+            resource={
+              resource.stale
+                ? { status: "error", error: resource.refreshError, reload: resource.reload }
+                : resource
+            }
+            label="custom questions"
+          >
+            {() => <p role="status">Loading custom questions…</p>}
+          </ResourceView>
+        )}
+        {form}
+      </>
+    );
 
   return (
     <>
@@ -1036,15 +1230,7 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
           </p>
         ) : null}
       </SectionCard>
-      {editor ? (
-        <QuestionEditor
-          key={editor.id}
-          initial={editor.mode === "edit" ? draftFromQuestion(editor.question) : editor.draft}
-          editing={editor.mode === "edit" ? editor.question : null}
-          nextSortOrder={nextSortOrder}
-          onDone={() => setEditor(null)}
-        />
-      ) : (
+      {form ?? (
         <SectionCard
           title="Add a question"
           description="Start from a template and change anything, or begin with a blank question."
@@ -1083,10 +1269,14 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
 
 export function CustomQuestionsPanel() {
   const { client } = useStudio();
-  const resource = useResource(QUESTIONS_KEY, () => client.listCustomQuestions());
-  return (
-    <ResourceView resource={resource} label="custom questions">
-      {(questions) => <QuestionsWorkspace questions={questions} />}
-    </ResourceView>
-  );
+  const tenant = useTenant();
+  const store =
+    tenant.state === "verified" ? tenant.tenantId : tenant.state === "sample" ? "sample" : null;
+  // A setup refresh may temporarily hide the same store. A new identity must start clean.
+  const [owner, setOwner] = useState({ client, store, generation: 0 });
+  if (owner.client !== client || (store !== null && owner.store !== store)) {
+    setOwner({ client, store, generation: owner.generation + 1 });
+    return null;
+  }
+  return <QuestionsWorkspace key={owner.generation} store={store} />;
 }
