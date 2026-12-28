@@ -34,6 +34,28 @@ export class TestPool extends pg.Pool {
   }
 }
 
+export async function withRolledBackTransaction<T>(
+  pool: pg.Pool,
+  run: (client: pg.PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let result: T;
+  let rollbackError: Error | undefined;
+  try {
+    await client.query("begin");
+    result = await run(client);
+  } finally {
+    try {
+      await client.query("rollback");
+    } catch (error) {
+      rollbackError = error instanceof Error ? error : new Error("rollback_failed");
+    }
+    client.release(rollbackError);
+  }
+  if (rollbackError) throw rollbackError;
+  return result;
+}
+
 /** A fresh database cloned from the migrated template. Call `drop` in `afterAll`. */
 export async function createTestDb(): Promise<TestDb> {
   const adminUrl = inject("pgAdminUrl");

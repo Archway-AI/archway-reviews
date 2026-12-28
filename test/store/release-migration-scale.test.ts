@@ -14,7 +14,7 @@ import { createReviewCore } from "../../src/service/review-core.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
-import { reviewsAppPool, TestPool } from "../support/db.ts";
+import { reviewsAppPool, TestPool, withRolledBackTransaction } from "../support/db.ts";
 import { MINUTE, reviewInput, TestClock } from "../support/world.ts";
 
 const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
@@ -210,24 +210,11 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
         [tenant!.id],
       );
       upgradeApp = await reviewsAppPool(upgrade, 1);
-      const visibleRuns = async (guc: "app.workspace_id" | "app.tenant_id") => {
-        const client = await upgradeApp!.connect();
-        try {
-          await client.query("begin");
+      const visibleRuns = (guc: "app.workspace_id" | "app.tenant_id") =>
+        withRolledBackTransaction(upgradeApp!, async (client) => {
           await client.query("select set_config($1, $2, true)", [guc, tenant!.id]);
           return (await client.query("select idempotency_key from workflow_runs")).rows;
-        } finally {
-          let rollbackError: Error | undefined;
-          try {
-            await client.query("rollback");
-          } catch (error) {
-            rollbackError = error instanceof Error ? error : new Error("rollback_failed");
-            throw error;
-          } finally {
-            client.release(rollbackError);
-          }
-        }
-      };
+        });
       const existingRun = [{ idempotency_key: "existing-run" }];
       expect(await visibleRuns("app.tenant_id")).toEqual(existingRun);
       expect(await visibleRuns("app.workspace_id")).toEqual([]);

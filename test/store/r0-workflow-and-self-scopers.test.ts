@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { smsIdempotencyKey, WORKFLOW_SEND_SMS_REQUEST } from "../../src/service/sms-requests.ts";
-import { reviewsAppPool } from "../support/db.ts";
+import { reviewsAppPool, withRolledBackTransaction } from "../support/db.ts";
 import { createWorld, installTestShop, lead, reviewInput, type World } from "../support/world.ts";
 
 const TENANT_SCOPES = [
@@ -10,24 +10,6 @@ const TENANT_SCOPES = [
   { name: "dual", keys: ["app.workspace_id", "app.tenant_id"] },
 ] as const;
 const NO_SCOPE = { workspace: null, legacy: null, resolved: null };
-
-async function inTransaction(pool: pg.Pool, run: (db: pg.PoolClient) => Promise<void>) {
-  const db = await pool.connect();
-  try {
-    await db.query("begin");
-    await run(db);
-  } finally {
-    let rollbackError: Error | undefined;
-    try {
-      await db.query("rollback");
-    } catch (error) {
-      rollbackError = error instanceof Error ? error : new Error("rollback_failed");
-      throw error;
-    } finally {
-      db.release(rollbackError);
-    }
-  }
-}
 
 async function scopeOf(db: pg.PoolClient, normalize = false) {
   const { rows } = await db.query<{
@@ -239,7 +221,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   it.each([...TENANT_SCOPES, { name: "unscoped", keys: [] }])(
     "returns tenant data and preserves the $name caller scope for all nine self-scopers",
     async ({ keys }) => {
-      await inTransaction(app, async (db) => {
+      await withRolledBackTransaction(app, async (db) => {
         // Uppercase UUIDs let the test detect resetting an existing matching GUC to canonical text.
         await setTenantScope(db, keys, a.id.toUpperCase());
         const before = await scopeOf(db, keys.length === 0);
@@ -270,7 +252,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   it.each(TENANT_SCOPES)(
     "rejects every cross-tenant self-scoper call under $name scope",
     async ({ keys }) => {
-      await inTransaction(app, async (db) => {
+      await withRolledBackTransaction(app, async (db) => {
         await setTenantScope(db, keys, a.id);
         const before = await scopeOf(db);
         for (const scoper of SCOPERS) {
@@ -287,7 +269,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   );
 
   it("preserves no scope on unresolved shops and explicit null tenant arguments", async () => {
-    await inTransaction(app, async (db) => {
+    await withRolledBackTransaction(app, async (db) => {
       for (const scoper of SCOPERS) {
         if (scoper.arg === "shop") {
           expect((await db.query(scoper.sql, ["missing-r0-shop.myshopify.com"])).rows).toEqual([]);
@@ -305,7 +287,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   });
 
   it("restores no scope after an exception inside each self-scoper's work", async () => {
-    await inTransaction(w.pool, async (db) => {
+    await withRolledBackTransaction(w.pool, async (db) => {
       await db.query("select set_config('r0.expected_workspace', $1, true)", [a.id]);
       await db.query(`create function public.r0_fail_in_scope() returns boolean
         language plpgsql as $$
@@ -337,7 +319,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   it.each([...TENANT_SCOPES, { name: "workflow worker", keys: [] }])(
     "runs SMS lookup and both deletion predicates with $name access",
     async ({ keys }) => {
-      await inTransaction(app, async (db) => {
+      await withRolledBackTransaction(app, async (db) => {
         const worker = keys.length === 0;
         if (worker) {
           await db.query("select set_config('app.workflow_worker', 'true', true)");
@@ -384,7 +366,7 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   );
 
   it("denies unscoped workflow access without worker opt-in", async () => {
-    await inTransaction(app, async (db) => {
+    await withRolledBackTransaction(app, async (db) => {
       expect(await scopeOf(db, true)).toEqual(NO_SCOPE);
       await expectWorkflowRows(db, []);
       await expectPgError(

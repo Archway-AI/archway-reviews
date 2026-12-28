@@ -1,6 +1,5 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { it } from "vitest";
 import { decidedReviewPage, type DecidedReviewFilter } from "../../src/store/decided-reviews.ts";
 import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
@@ -26,30 +25,38 @@ const emptyWindows: readonly DecidedReviewFilter[] = [
 ];
 
 // The isolated server is local to this test. Sample only its one query process.
-function backend(pid: number, linuxUnits?: { ticksPerSecond: number; pageBytes: number }) {
+function backend(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 1);
-  if (linuxUnits) {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // The process name can contain spaces. Fields after it start at field 3.
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
-    const cpuTicks = Number(fields[11]) + Number(fields[12]);
-    const rssPages = Number(fields[21]);
-    assert(Number.isSafeInteger(cpuTicks) && cpuTicks >= 0);
-    assert(Number.isSafeInteger(rssPages) && rssPages > 0);
-    return {
-      cpuMs: (cpuTicks * 1000) / linuxUnits.ticksPerSecond,
-      rssKiB: (rssPages * linuxUnits.pageBytes) / 1024,
-    };
+  let time: string | undefined;
+  let rss: string | undefined;
+  if (process.platform === "linux") {
+    const output = execFileSync(
+      "top",
+      ["-b", "-n", "1", "-p", String(pid), "-w", "160", "-e", "k"],
+      { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+    );
+    const lines = output.trimEnd().split("\n");
+    const header = lines.findIndex((line) => /^\s*PID\s/.test(line));
+    assert(header >= 0);
+    const columns = lines[header]!.trim().split(/\s+/);
+    const processRow = lines[header + 1]?.trim().split(/\s+/);
+    assert.equal(processRow?.[0], String(pid));
+    time = processRow?.[columns.indexOf("TIME+")];
+    rss = processRow?.[columns.indexOf("RES")];
+  } else {
+    // macOS ps reports cumulative CPU to hundredths of a second and RSS in KiB.
+    const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", "time=", "-o", "rss="], {
+      encoding: "utf8",
+    });
+    [time, rss] = output.trim().split(/\s+/);
   }
-  // macOS ps reports cumulative CPU to hundredths of a second and RSS in KiB.
-  const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", "time=", "-o", "rss="], {
-    encoding: "utf8",
-  }).trim();
-  const match = /^(\d+):(\d+\.\d+)\s+(\d+)$/.exec(output);
+  const match = /^(\d+):(\d+\.\d+)$/.exec(time ?? "");
   assert(match);
+  const rssKiB = Number(rss);
+  assert(Number.isSafeInteger(rssKiB) && rssKiB > 0);
   return {
     cpuMs: Math.round((Number(match[1]) * 60 + Number(match[2])) * 1000),
-    rssKiB: Number(match[3]),
+    rssKiB,
   };
 }
 
@@ -86,17 +93,6 @@ it.runIf(
     } else {
       if (!sets) assert.equal(baseline, "a68244a4b035ca4f0c3f3591bb019c7ae5df8358");
       console.info(JSON.stringify({ profileBaseline: baseline }));
-    }
-    const linuxUnits =
-      process.platform === "linux"
-        ? {
-            ticksPerSecond: Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" })),
-            pageBytes: Number(execFileSync("getconf", ["PAGESIZE"], { encoding: "utf8" })),
-          }
-        : undefined;
-    if (linuxUnits) {
-      assert(Number.isSafeInteger(linuxUnits.ticksPerSecond) && linuxUnits.ticksPerSecond > 0);
-      assert(Number.isSafeInteger(linuxUnits.pageBytes) && linuxUnits.pageBytes > 0);
     }
     const checkStatements = empty || r0;
     const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/profile");
@@ -180,7 +176,7 @@ it.runIf(
           const reads = empty ? 10 : 30;
           for (let round = 0; round < rounds; round++) {
             for (const side of round % 2 ? order.toReversed() : order) {
-              const before = backend(pid, linuxUnits);
+              const before = backend(pid);
               const cpu = process.cpuUsage();
               const start = performance.now();
               for (let i = 0; i < reads; i++) {
@@ -190,7 +186,7 @@ it.runIf(
               }
               const elapsedMs = performance.now() - start;
               const { user, system } = process.cpuUsage(cpu);
-              const after = backend(pid, linuxUnits);
+              const after = backend(pid);
               console.info(
                 JSON.stringify({
                   backend: true,
