@@ -217,8 +217,15 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
           await client.query("select set_config($1, $2, true)", [guc, tenant!.id]);
           return (await client.query("select idempotency_key from workflow_runs")).rows;
         } finally {
-          await client.query("rollback");
-          client.release();
+          let rollbackError: Error | undefined;
+          try {
+            await client.query("rollback");
+          } catch (error) {
+            rollbackError = error instanceof Error ? error : new Error("rollback_failed");
+            throw error;
+          } finally {
+            client.release(rollbackError);
+          }
         }
       };
       const existingRun = [{ idempotency_key: "existing-run" }];

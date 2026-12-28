@@ -17,8 +17,15 @@ async function inTransaction(pool: pg.Pool, run: (db: pg.PoolClient) => Promise<
     await db.query("begin");
     await run(db);
   } finally {
-    await db.query("rollback");
-    db.release();
+    let rollbackError: Error | undefined;
+    try {
+      await db.query("rollback");
+    } catch (error) {
+      rollbackError = error instanceof Error ? error : new Error("rollback_failed");
+      throw error;
+    } finally {
+      db.release(rollbackError);
+    }
   }
 }
 

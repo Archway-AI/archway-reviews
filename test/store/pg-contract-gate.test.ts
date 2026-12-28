@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { databaseRoleProblems } from "../../src/runtime/server.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createTestDb, reviewsAppPool, TestPool, type TestDb } from "../support/db.ts";
@@ -121,6 +121,26 @@ function dumpNormalizedSchema(connectionString: string): string {
   return normalizePg18SchemaDump(raw);
 }
 
+async function poolState(db: pg.Pool | pg.PoolClient) {
+  const { rows } = await db.query<{
+    pid: number;
+    role: string;
+    timeout: string;
+    workspace: string | null;
+    tenant: string | null;
+    resolved: string | null;
+    products: string[];
+  }>(`
+    select pg_backend_pid() as pid, current_user as role,
+           current_setting('statement_timeout') as timeout,
+           nullif(current_setting('app.workspace_id', true), '') as workspace,
+           nullif(current_setting('app.tenant_id', true), '') as tenant,
+           public.archway_tenant_id()::text as resolved,
+           array(select product_id from review order by product_id) as products
+  `);
+  return rows[0]!;
+}
+
 describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", () => {
   let w: World;
   let appPool: pg.Pool;
@@ -147,6 +167,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       connectionString: w.pool.options.connectionString,
       options: "-c role=reviews_app",
       max: 1,
+      connectionTimeoutMillis: 5_000,
     });
   });
 
@@ -295,44 +316,128 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     }
   });
 
-  it("prevents cross-tenant GUC leakage across single-backend pool reuse, errors, and savepoint rollback", async () => {
-    const pidA = await withTenantTransaction(singleAppPool, tenantA, async (db) => {
-      const res = await db.query<{ pid: number; count: string }>(
-        "select pg_backend_pid() as pid, count(*)::text as count from review",
-      );
-      expect(res.rows[0]!.count).toBe("1");
-      return res.rows[0]!.pid;
+  it("resets the same pooled backend after ordinary errors, timeouts, savepoints, and a committed write", async () => {
+    const baseline = await poolState(singleAppPool);
+    expect(baseline).toMatchObject({
+      role: "reviews_app",
+      workspace: null,
+      tenant: null,
+      resolved: null,
+      products: [],
     });
+    const scoped = (tenant: string, product: string) => ({
+      ...baseline,
+      workspace: tenant,
+      tenant,
+      resolved: tenant,
+      products: [product],
+    });
+    const checkReuse = async (committedWrite = false) => {
+      expect(await poolState(singleAppPool)).toEqual(baseline);
+      await withTenantTransaction(singleAppPool, tenantB, async (db) => {
+        expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
+        if (committedWrite) {
+          expect((await db.query("select author_display_name from review")).rows).toEqual([
+            { author_display_name: "Committed in tenant B" },
+          ]);
+        }
+      });
+      expect(await poolState(singleAppPool)).toEqual(baseline);
+    };
 
-    // Unscoped query on the exact same physical backend sees NULL helper and 0 rows.
-    const unscoped = await singleAppPool.query<{
-      pid: number;
-      resolved: string | null;
-      count: string;
-    }>(
-      "select pg_backend_pid() as pid, public.archway_tenant_id()::text as resolved, count(*)::text as count from review",
-    );
-    expect(unscoped.rows[0]).toEqual({ pid: pidA, resolved: null, count: "0" });
-
-    // Error rollback + subsequent transaction on the same backend.
     await expect(
       withTenantTransaction(singleAppPool, tenantA, async (db) => {
-        await db.query("select 1 from review");
+        expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
         await db.query("select 1 from public.nonexistent_contract_table");
       }),
     ).rejects.toMatchObject({ code: "42P01" });
+    await checkReuse();
 
-    // ROLLBACK TO SAVEPOINT restores prior tenant scope cleanly.
-    const afterSavepoint = await withTenantTransaction(singleAppPool, tenantB, async (db) => {
-      const pid = (await db.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!.pid;
-      await db.query("savepoint sp_conflict");
-      await db.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+    await expect(
+      withTenantTransaction(singleAppPool, tenantA, async (db) => {
+        expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
+        await db.query("set local statement_timeout = '50ms'");
+        await db.query("select pg_sleep(5)");
+      }),
+    ).rejects.toMatchObject({ code: "57014" });
+    await checkReuse();
+
+    await withTenantTransaction(singleAppPool, tenantA, async (db) => {
+      expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
+      await db.query("savepoint conflicting_scope");
+      await db.query("select set_config('app.workspace_id', $1, true)", [tenantB]);
       await expect(db.query("select 1 from review")).rejects.toMatchObject({ code: "22023" });
-      await db.query("rollback to savepoint sp_conflict");
-      const rows = await db.query<{ tenant_id: string }>("select tenant_id::text from review");
-      return { pid, tenants: rows.rows.map((r) => r.tenant_id) };
+      await db.query("rollback to savepoint conflicting_scope");
+      expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
+
+      await db.query("savepoint inner_scope");
+      await db.query(
+        "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $1, true)",
+        [tenantB],
+      );
+      expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
+      await db.query("release savepoint inner_scope");
+      expect(await poolState(db)).toEqual(scoped(tenantB, "prod-b"));
+      const write = await db.query(
+        "update review set author_display_name = 'Committed in tenant B'",
+      );
+      expect(write.rowCount).toBe(1);
+
+      await db.query("set local role none");
+      expect((await db.query("select current_user <> 'reviews_app' as switched")).rows).toEqual([
+        { switched: true },
+      ]);
     });
-    expect(afterSavepoint).toEqual({ pid: pidA, tenants: [tenantB] });
+    await checkReuse(true);
+  });
+
+  it("discards a client when the application wrapper cannot roll back", async () => {
+    const baseline = await poolState(singleAppPool);
+    const releases = vi.fn();
+    const disconnects = vi.fn();
+    singleAppPool.on("release", releases);
+    const original = new Error("transaction interrupted");
+    try {
+      await expect(
+        withTenantTransaction(singleAppPool, tenantA, async (db) => {
+          expect(await poolState(db)).toMatchObject({
+            pid: baseline.pid,
+            role: "reviews_app",
+            products: ["prod-a"],
+          });
+          db.on("error", disconnects);
+          const ended = new Promise<void>((resolve) => db.once("end", resolve));
+          const terminated = await w.pool.query(
+            "select pg_terminate_backend($1, 5000) as terminated",
+            [baseline.pid],
+          );
+          expect(terminated.rows).toEqual([{ terminated: true }]);
+          await ended;
+          throw original;
+        }),
+      ).rejects.toBe(original);
+    } finally {
+      singleAppPool.off("release", releases);
+    }
+    expect(disconnects).toHaveBeenCalledWith(expect.objectContaining({ code: "57P01" }));
+    expect(releases).toHaveBeenCalledExactlyOnceWith(expect.any(Error), expect.any(pg.Client));
+    expect(releases.mock.calls[0]?.[0]).not.toBe(original);
+    expect(singleAppPool.totalCount).toBe(0);
+
+    const replacement = await poolState(singleAppPool);
+    expect(replacement.pid).not.toBe(baseline.pid);
+    expect(replacement).toEqual({ ...baseline, pid: replacement.pid });
+    await withTenantTransaction(singleAppPool, tenantB, async (db) => {
+      expect(await poolState(db)).toMatchObject({
+        pid: replacement.pid,
+        role: "reviews_app",
+        workspace: tenantB,
+        tenant: tenantB,
+        resolved: tenantB,
+        products: ["prod-b"],
+      });
+    });
+    expect(await poolState(singleAppPool)).toEqual(replacement);
   });
 
   it("covers all public tables with comments and preserves specialized authorization predicates", async () => {

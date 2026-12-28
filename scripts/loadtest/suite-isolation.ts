@@ -1,10 +1,13 @@
 import {
   SHOPIFY_DEPLOYMENT,
-  parseDeployment,
+  Secret,
+  createFetchRouter,
+  parseShopDomain,
   parseTenantKey,
+  shopifyHost,
   type HostAdapter,
 } from "@archwayai/host-kit";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { createHostOAuthHandler } from "../../src/api/host-oauth.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
@@ -13,14 +16,21 @@ import {
   SYNDICATION_DISPATCH_LEASE_MS,
 } from "../../src/service/retail-syndication-delivery.ts";
 import { createPostgresTokenCustody } from "../../src/store/token-custody.ts";
-import type { Environment } from "./bootstrap.ts";
-import { createFixtureTenant, fixedOffsetClock, LEAD, publishReview } from "./fixtures.ts";
+import type { Environment, LoadtestSecrets } from "./bootstrap.ts";
+import {
+  createFixtureTenant,
+  fixedOffsetClock,
+  LEAD,
+  publishReview,
+  WEBHOOK_STORM_FIXTURE,
+} from "./fixtures.ts";
 import { CHECKOUT_SLOT, type Dataset, type SeededTenant } from "./seed.ts";
 import {
   adminCall,
   Checks,
   createHttpClient,
   field,
+  nowSeconds,
   parseJson,
   runConcurrently,
   shopifyRenderCall,
@@ -312,6 +322,7 @@ async function raceRedactVersusSubmit(
       tenantId: tenant.id,
       requestId: randomUUID(),
       orderId,
+      boundIdentity: { customerId, emailHmac: null },
     });
     const webhookId = randomUUID();
     const redact = () =>
@@ -372,17 +383,32 @@ async function raceRedactVersusSubmit(
   return { trials, leaked, outcomes };
 }
 
-function fakeShopifyOAuthHost(shop: string, shopId: string, appOrigin: string): HostAdapter {
-  const deployment = parseDeployment("shopify", "shopify");
+function fakeShopifyOAuthHost(
+  shop: string,
+  shopId: string,
+  appOrigin: string,
+  secrets: LoadtestSecrets,
+): HostAdapter {
+  const domain = parseShopDomain(shop);
   const tenantKey = parseTenantKey({
     host: "shopify",
     deployment: SHOPIFY_DEPLOYMENT,
     kind: "shop",
     shopId,
   });
-  if (!deployment.ok || !tenantKey.ok) throw new Error("Invalid OAuth race fixture");
+  if (!domain.ok || !tenantKey.ok) throw new Error("Invalid OAuth race fixture");
+  const host = shopifyHost({
+    appOrigin,
+    clientId: secrets.shopifyClientId,
+    clientSecret: new Secret(secrets.shopifyClientSecret),
+    scopes: ["read_orders"],
+    router: createFetchRouter(),
+  });
+  const library = host.api(domain.value);
+  if (!library) throw new Error("Shopify API unavailable for OAuth race fixture");
   const expires = new Date(Date.now() + 3_600_000);
   const api = {
+    utils: library.utils,
     auth: {
       begin: async ({ callbackPath }: { callbackPath: string }) => {
         const headers = new Headers({
@@ -414,15 +440,9 @@ function fakeShopifyOAuthHost(shop: string, shopId: string, appOrigin: string): 
     },
   } as unknown as NonNullable<ReturnType<HostAdapter["api"]>>;
   return {
-    id: "shopify",
-    deployment: deployment.value,
-    tokenMode: "expiring",
-    shopProof: "header_only",
-    scopes: ["read_orders"],
-    appOrigin,
+    ...host,
     api: () => api,
     withRoute: (fn) => fn(),
-    browserUrl: (libraryUrl) => libraryUrl,
     tenantKey: () => tenantKey,
   };
 }
@@ -461,7 +481,9 @@ async function raceShopRedactVersusReinstall(
       custody,
       clock: environment.deps.clock,
       appBaseUrl: appOrigin,
-      hosts: { shopify: fakeShopifyOAuthHost(tenant.shopKey, shopId, appOrigin) },
+      hosts: {
+        shopify: fakeShopifyOAuthHost(tenant.shopKey, shopId, appOrigin, environment.secrets),
+      },
     });
     const begun = await oauth(
       new Request(`${appOrigin}/v1/auth/shopify/install?shop=${tenant.shopKey}`),
@@ -485,12 +507,18 @@ async function raceShopRedactVersusReinstall(
       });
     const reinstall = async () => {
       await sleep(trial * 15);
-      return oauth(
-        new Request(
-          `${appOrigin}/v1/auth/shopify/callback?state=initial&shop=${tenant.shopKey}&code=race-code`,
-          { headers: { cookie } },
-        ),
+      const callback = new URL("/v1/auth/shopify/callback", appOrigin);
+      callback.searchParams.set("code", "race-code");
+      callback.searchParams.set("shop", tenant.shopKey);
+      callback.searchParams.set("state", "initial");
+      callback.searchParams.set("timestamp", String(nowSeconds()));
+      callback.searchParams.set(
+        "hmac",
+        createHmac("sha256", environment.secrets.shopifyClientSecret)
+          .update(callback.searchParams.toString())
+          .digest("hex"),
       );
+      return oauth(new Request(callback, { headers: { cookie } }));
     };
     const [redacted, reinstalled] = await Promise.all([http.send(redact()), reinstall()]);
     const reinstallBody: unknown = await reinstalled.json().catch(() => null);
@@ -666,7 +694,7 @@ const settledStatus = (settled: PromiseSettledResult<HttpResult>) =>
 const acknowledge = async () => {};
 
 async function raceWebhookStorm(environment: Environment, http: HttpClient, checks: Checks) {
-  const tenant = await createFixtureTenant(environment, "race-webhooks", "scale");
+  const tenant = await createFixtureTenant(environment, WEBHOOK_STORM_FIXTURE.tenantLabel, "scale");
   const { owner } = environment.database;
   const before = await owner.query<{ n: number }>(
     "select count(*)::int as n from host_webhook_delivery",
@@ -679,7 +707,7 @@ async function raceWebhookStorm(environment: Environment, http: HttpClient, chec
       shopDomain: tenant.shopKey,
       webhookId,
       body: {
-        id: 770_001,
+        id: WEBHOOK_STORM_FIXTURE.orderId,
         email: "storm-buyer@example.com",
         buyer_accepts_marketing: true,
         line_items: [{ id: 1, product_id: 2, title: "Storm item" }],

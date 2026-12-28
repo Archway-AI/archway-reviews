@@ -230,6 +230,7 @@ function verifiedBuyerWrite(): Operation {
     tenantId: pilot.id,
     requestId: randomUUID(),
     orderId: `lt-order-${order}`,
+    boundIdentity: { customerId: `lt-buyer-${order}`, emailHmac: null },
   });
   return {
     group: "collect.verified_buyer_write",
@@ -285,8 +286,9 @@ function questionWrite(): Operation {
   };
 }
 
-function adminRead(group: string, path: string): Operation {
+function adminRead(group: string, path: string, clientIp: string): Operation {
   const tenant = random() < 0.5 ? pilot : pick(others, partner);
+  const role = random() < 0.5 ? "lead" : "moderator";
   return {
     group,
     call: adminCall({
@@ -294,13 +296,14 @@ function adminRead(group: string, path: string): Operation {
       method: "GET",
       path,
       tenantId: tenant.id,
-      role: random() < 0.5 ? "lead" : "moderator",
+      role: group === "admin.integrity_report" ? "lead" : role,
+      headers: { "x-forwarded-for": clientIp },
     }),
     expected: [200],
   };
 }
 
-const OPERATIONS: readonly (readonly [number, () => Operation])[] = [
+const OPERATIONS: readonly (readonly [number, (clientIp: string) => Operation])[] = [
   [18, pdpWarm],
   [13.5, pdpCold],
   [4.5, pdpSharedGroup],
@@ -312,9 +315,9 @@ const OPERATIONS: readonly (readonly [number, () => Operation])[] = [
   [2, verifiedBuyerWrite],
   [1, onsiteWrite],
   [1, questionWrite],
-  [3.4, () => adminRead("admin.moderation_queue", "/v1/admin/moderation/queue")],
-  [3.3, () => adminRead("admin.integrity_report", "/v1/admin/integrity")],
-  [3.3, () => adminRead("admin.config_export", "/v1/config/export")],
+  [3.4, (ip) => adminRead("admin.moderation_queue", "/v1/admin/moderation/queue", ip)],
+  [3.3, (ip) => adminRead("admin.integrity_report", "/v1/admin/integrity", ip)],
+  [3.3, (ip) => adminRead("admin.config_export", "/v1/config/export", ip)],
 ];
 
 const groupIndex = new Map<string, number>();
@@ -357,9 +360,10 @@ function record(group: string, status: number, ms: number, at: number): void {
   count += 1;
 }
 
-async function virtualClient(deadline: number): Promise<void> {
+async function virtualClient(deadline: number, clientIndex: number): Promise<void> {
+  const adminIp = `10.120.${input.workerIndex}.${clientIndex + 1}`;
   while (Date.now() < deadline) {
-    const operation = weighted(OPERATIONS, pdpWarm)();
+    const operation = weighted(OPERATIONS, pdpWarm)(adminIp);
     const at = Date.now() - input.startAtEpochMs;
     const result = await http.send(operation.call);
     record(operation.group, result.status, result.ms, at);
@@ -377,7 +381,9 @@ async function virtualClient(deadline: number): Promise<void> {
 
 await sleep(Math.max(0, input.startAtEpochMs - Date.now()));
 const deadline = input.startAtEpochMs + input.durationMs;
-await Promise.all(Array.from({ length: input.clients }, () => virtualClient(deadline)));
+await Promise.all(
+  Array.from({ length: input.clients }, (_, clientIndex) => virtualClient(deadline, clientIndex)),
+);
 http.close();
 
 const output: SoakWorkerOutput = {
