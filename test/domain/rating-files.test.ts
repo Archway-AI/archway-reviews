@@ -229,7 +229,7 @@ function approvedFiles() {
 }
 
 it("checks every part count before opening any data file", () => {
-  const { args, candidate, manifest } = approvedFiles();
+  const { args, candidate, manifest, receipt } = approvedFiles();
   // Observe actual file opens in a separate CLI process. Keep tracing off its output streams.
   const observer = join(dir, "open-trace.cjs");
   writeFileSync(
@@ -254,9 +254,9 @@ it("checks every part count before opening any data file", () => {
     expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(status);
     if (status === 2) expect(result.stdout).toBe("");
-    return result.output[3]!.split("\0").filter(Boolean).sort();
+    return result.output[3]!.split("\0").filter(Boolean).toSorted();
   }
-  expect(opened(args, 0)).toEqual([manifest, a, b, candidate, catalog].sort());
+  expect(opened(args, 0)).toEqual([manifest, a, b, candidate, catalog].toSorted());
   for (const incomplete of [
     args.slice(0, -2),
     [...args, "--candidate-part", b],
@@ -264,6 +264,25 @@ it("checks every part count before opening any data file", () => {
   ]) {
     expect(opened(incomplete, 2)).toEqual([manifest]);
     compare(incomplete, 2);
+  }
+  // A second page can be missing from the command while its receipt is complete.
+  const first = pinnedFile("catalog-first", [list[0]]);
+  const last = pinnedFile("catalog-last", [list[1]]);
+  const paged = pinnedFile("approved-paged", {
+    ...receipt,
+    schema: "archway.reviews.rating-files.v2",
+    inventory: [first.sha256, last.sha256],
+    source: receipt.candidate,
+    candidate: [aHash, bHash],
+  });
+  const prefix = [candidate, a, "--inventory", first.path, "--receipt", paged.path, paged.sha256];
+  const ratings = ["--candidate-part", b];
+  const inventory = ["--inventory-part", last.path];
+  compare([...prefix, ...ratings, ...inventory], 0);
+  for (const included of [ratings, inventory]) {
+    const missing = [...prefix, ...included];
+    expect(opened(missing, 2)).toEqual([paged.path]);
+    compare(missing, 2);
   }
   const excess = [a, candidate, "--inventory", catalog];
   for (let i = 0; i < 64; i++) excess.push("--candidate-part", b);
