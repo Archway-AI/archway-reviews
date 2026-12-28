@@ -180,20 +180,20 @@ describe("Custom questions panel: the list", () => {
   });
 });
 
+function products(root: ParentNode) {
+  click(labelled(root, "Use the Apparel fit template"));
+  selectValue(control<HTMLSelectElement>(root, "Where it shows"), "products");
+  return control<HTMLTextAreaElement>(root, "Product IDs");
+}
+
+async function choose(root: ParentNode) {
+  click(byText(root, "button", "Choose product group"));
+  await settle();
+  selectValue(control<HTMLSelectElement>(root, "Product group"), "grp-brew-set");
+  return byText<HTMLButtonElement>(root, "button", "Add products to draft");
+}
+
 describe("Copying a product group into a question", () => {
-  function products(root: ParentNode) {
-    click(labelled(root, "Use the Apparel fit template"));
-    selectValue(control<HTMLSelectElement>(root, "Where it shows"), "products");
-    return control<HTMLTextAreaElement>(root, "Product IDs");
-  }
-
-  async function choose(root: ParentNode) {
-    click(byText(root, "button", "Choose product group"));
-    await settle();
-    selectValue(control<HTMLSelectElement>(root, "Product group"), "grp-brew-set");
-    return byText<HTMLButtonElement>(root, "button", "Add products to draft");
-  }
-
   it("appends missing IDs once and saves only the reviewed product list, even if the group changes", async () => {
     const { client } = spied();
     const listProductGroups = vi.fn(client.listProductGroups);

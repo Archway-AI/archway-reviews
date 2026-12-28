@@ -69,6 +69,10 @@ try {
       assert(box && box.x >= 0 && box.x + box.width <= width + 1);
       await page.getByRole("button", { name: "Save question", exact: true }).press("Enter");
       await row.getByText(/2 purchased variants/).waitFor();
+      const saved = page.getByText("Question saved", { exact: true });
+      await saved.waitFor();
+      await page.getByRole("button", { name: "Dismiss", exact: true }).press("Enter");
+      await saved.waitFor({ state: "hidden" });
       await edit.press("Enter");
       assert.equal(await product.inputValue(), "boots");
       assert.equal(await variants.inputValue(), "small\nmedium");

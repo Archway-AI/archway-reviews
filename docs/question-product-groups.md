@@ -19,3 +19,7 @@ The picker uses the current store’s own product groups. It excludes incoming s
 Studio hides the question list and draft while it checks your store. When the same store is verified again, your edits return. Select the group again before copying. Switching stores or changing sessions starts a fresh workspace, so save any edits before switching.
 
 The saved target uses the existing product list on Shopify Plus and Archway Commerce. Group names, membership rules and category data are absent from the question. A question for **Only these purchased variants** still requires a qualifying order.
+
+## Local checks
+
+Run `pnpm test:admin --maxWorkers=1 test/custom-questions-panel.test.tsx test/fit-variants.test.tsx` with frozen dependencies. After building Studio, run `node scripts/check-question-targets.mjs` with Playwright Core and Chromium available. Supply a new directory as the first argument to retain screenshots. The verifier uses the in-memory sample store to check keyboard navigation, cancel, save and reopen. The reported times include browser automation on the test machine.
