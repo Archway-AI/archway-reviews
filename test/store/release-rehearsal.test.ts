@@ -175,7 +175,7 @@ async function filled(total: number) {
   await q(`insert into review_attribute (tenant_id, review_id, attribute_key, attribute_label, value_text, created_at) select r.tenant_id, r.id, k.key, k.label, case when row_number() over (order by r.id) % 2 = 0 then k.one else k.two end, now()
     from review r cross join (values ('age','Age','Under 30','Over 30'), ('skin','Skin','Dry','Oily'), ('gone','Gone','x','y')) k(key, label, one, two) where r.tenant_id = $1`);
   await q(
-    `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height) select tenant_id, id, 'photo', 'k/' || id, case when state = 'published' then 'published' else 'pending' end::media_status, 10, 10 from review where tenant_id = $1 order by id limit 300`,
+    `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height) select tenant_id, id, 'image', 'k/' || id, case when state = 'published' then 'published' else 'pending' end::media_status, 10, 10 from review where tenant_id = $1 order by id limit 300`,
   ).catch(async (e) => {
     say("media:", (e as Error).message);
     say(
