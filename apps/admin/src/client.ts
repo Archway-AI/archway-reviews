@@ -114,6 +114,8 @@ import {
   ANALYTICS_RANGES,
   analyticsWindow,
   type AnalyticsRange,
+  type InvitedProduct,
+  type RequestInvitations,
   type RequestProduct,
   type ReviewAnalytics,
 } from "../../../src/domain/analytics.ts";
@@ -2063,14 +2065,23 @@ const isConfigPlan = shape<AdminConfigDiffPlan>({
 });
 const nullableNumber = nullable(isNumber);
 const nullableCount = nullable(isCount);
+const REQUEST_PRODUCT_LIMIT = 5;
+function exactShape<T>(fields: Fields<T>): Shape {
+  const size = Object.keys(fields).length;
+  return (value) => hasFields(value, fields) && Object.keys(value).length === size;
+}
 const requestProductFields = {
   productId: (value) => isString(value) && isSafeKey(value),
   submitted: isCount,
   published: isCount,
 } satisfies Fields<RequestProduct>;
-const isRequestProduct = (value: unknown) =>
-  hasFields(value, requestProductFields) &&
-  Object.keys(value).length === Object.keys(requestProductFields).length;
+const isRequestProduct = exactShape<RequestProduct>(requestProductFields);
+const isInvitedProduct = exactShape<InvitedProduct>({ ...requestProductFields, invited: isCount });
+const isRequestInvitations = exactShape<RequestInvitations>({
+  coveredOrders: isCount,
+  products: (value) =>
+    Array.isArray(value) && value.length <= REQUEST_PRODUCT_LIMIT && value.every(isInvitedProduct),
+});
 const isAnalytics = shape<ReviewAnalytics>({
   range: oneOf(...ANALYTICS_RANGES),
   sinceAt: nullable(isDate),
@@ -2093,8 +2104,12 @@ const isAnalytics = shape<ReviewAnalytics>({
     shape<NonNullable<ReviewAnalytics["requestCohort"]>>({
       measuredAt: isDate,
       products: optional(
-        (value) => Array.isArray(value) && value.length <= 5 && value.every(isRequestProduct),
+        (value) =>
+          Array.isArray(value) &&
+          value.length <= REQUEST_PRODUCT_LIMIT &&
+          value.every(isRequestProduct),
       ),
+      invitations: optional(isRequestInvitations),
       schedule: optional(
         shape<NonNullable<NonNullable<ReviewAnalytics["requestCohort"]>["schedule"]>>({
           due: isCount,
@@ -2134,24 +2149,56 @@ const isAnalytics = shape<ReviewAnalytics>({
 });
 // Validate per-product counts against distinct order totals. Products can overlap.
 function validRequestProducts(
-  rows: readonly RequestProduct[],
+  rows: readonly (RequestProduct | InvitedProduct)[],
   reviewed: number,
   published: number,
+  coveredOrders?: number,
 ) {
   const ids = new Set<string>();
-  for (const [index, row] of rows.entries()) {
-    if (ids.has(row.productId) || row.submitted === 0 || row.submitted > reviewed) return false;
+  let previous: { count: number; productId: string } | undefined;
+  let remaining = coveredOrders ?? 0;
+  for (const row of rows) {
+    const count = "invited" in row ? row.invited : row.submitted;
+    if (ids.has(row.productId) || count === 0 || row.submitted > reviewed) return false;
     if (row.published > row.submitted || row.published > published) return false;
-    const prior = rows[index - 1];
+    if (coveredOrders !== undefined) {
+      if (count > coveredOrders || row.submitted > count) return false;
+      remaining = Math.max(0, remaining - count);
+    }
     if (
-      prior &&
-      (prior.submitted < row.submitted ||
-        (prior.submitted === row.submitted && prior.productId > row.productId))
+      previous &&
+      (previous.count < count || (previous.count === count && previous.productId > row.productId))
     )
       return false;
+    previous = { count, productId: row.productId };
     ids.add(row.productId);
   }
-  return true;
+  // Fewer than five products is the complete list. Every covered order picked at least one.
+  return rows.length === REQUEST_PRODUCT_LIMIT || remaining === 0;
+}
+
+function fitsReviewedProducts(
+  row: InvitedProduct,
+  products: readonly RequestProduct[],
+  sent: number,
+) {
+  const all = products.find((product) => product.productId === row.productId);
+  if (all) {
+    // Any other submission for this product needs an order outside its invited set.
+    return (
+      all.submitted - row.submitted <= sent - row.invited &&
+      row.published <= all.published &&
+      row.submitted - row.published <= all.submitted - all.published
+    );
+  }
+  // A product with submissions can be absent only below the reviewed list's cutoff.
+  if (!row.submitted) return true;
+  const last = products[REQUEST_PRODUCT_LIMIT - 1];
+  return (
+    last !== undefined &&
+    (row.submitted < last.submitted ||
+      (row.submitted === last.submitted && row.productId > last.productId))
+  );
 }
 
 function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
@@ -2165,6 +2212,20 @@ function validAnalytics(value: unknown, range: AnalyticsRange): boolean {
   if (!cohort) return true;
   if (cohort.products && !validRequestProducts(cohort.products, reviewed, cohort.published))
     return false;
+  if (cohort.invitations) {
+    const { coveredOrders, products } = cohort.invitations;
+    if (
+      coveredOrders > sent ||
+      !validRequestProducts(products, reviewed, cohort.published, coveredOrders)
+    )
+      return false;
+    const reviewedProducts = cohort.products;
+    if (
+      reviewedProducts &&
+      !products.every((row) => fitsReviewedProducts(row, reviewedProducts, sent))
+    )
+      return false;
+  }
   const schedule = cohort.schedule;
   if (
     schedule &&

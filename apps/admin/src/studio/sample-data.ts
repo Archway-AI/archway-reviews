@@ -6725,6 +6725,25 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
       clicked: Math.floor(requests.sent * 0.4),
       bounced: Math.floor(requests.sent * 0.03),
       published: publishedOrders,
+      invitations: {
+        coveredOrders: requests.sent - Math.ceil(requests.sent * 0.1),
+        products: [
+          { productId: KETTLE, invitedShare: 0.5, reviewShare: 0.4 },
+          { productId: MUG, invitedShare: 0.4, reviewShare: 0.3 },
+          { productId: TRAY, invitedShare: 0.25, reviewShare: 0.2 },
+          {
+            productId:
+              "fieldwork-goods/home/kitchen-and-dining/barware/espresso-cups/stoneware/sea-foam/hand-glazed-ceramic-espresso-cup-and-saucer-set",
+            invitedShare: 0.2,
+            reviewShare: 0,
+          },
+        ].map(({ productId, invitedShare, reviewShare }) => ({
+          productId,
+          invited: Math.floor(requests.sent * invitedShare),
+          submitted: Math.floor(requests.reviewed * reviewShare),
+          published: Math.floor(publishedOrders * reviewShare),
+        })),
+      },
       // A single order can include several reviewed products.
       products: [
         { productId: KETTLE, share: 0.5 },

@@ -2,7 +2,9 @@ import { SelectField } from "@archwayai/ui";
 import { useId, useState } from "react";
 import {
   type AnalyticsRange,
+  type InvitedProduct,
   isAnalyticsRange,
+  type RequestProduct,
   type ReviewAnalytics,
 } from "../../../../../src/domain/analytics.ts";
 import { ReviewsAdminApiError } from "../../client.ts";
@@ -38,7 +40,7 @@ function RequestDownload({
   rows,
 }: {
   data: ReviewAnalytics;
-  anchor: "outcomes" | "schedule" | "products";
+  anchor: "outcomes" | "schedule" | "products" | "invitations";
   columns: readonly string[];
   rows: readonly (readonly (string | number)[])[];
 }) {
@@ -107,6 +109,154 @@ function RequestTable({
   );
 }
 
+function ProductCount({
+  label,
+  count,
+  denominator,
+}: {
+  label: string;
+  count: number;
+  denominator?: number | undefined;
+}) {
+  return (
+    <td className="pb-2 sm:pt-2 [overflow-wrap:anywhere]">
+      <span aria-hidden="true" className="block text-xs text-ds-muted sm:hidden">
+        {label}
+      </span>
+      <span>
+        {count.toLocaleString("en-US")}
+        {denominator !== undefined && (
+          <>
+            {" "}
+            <span className="text-xs text-ds-muted">({percent(count, denominator)})</span>
+          </>
+        )}
+      </span>
+    </td>
+  );
+}
+
+function RequestProductTable({
+  title,
+  products,
+}: {
+  title: string;
+  products: readonly (RequestProduct | InvitedProduct)[];
+}) {
+  const invitations = products[0] && "invited" in products[0];
+  const width = invitations ? "sm:w-24 lg:w-32" : "sm:w-32";
+  return (
+    <table
+      aria-label={title}
+      className="w-full table-fixed text-right text-sm tabular-nums max-sm:block"
+    >
+      <thead className="text-xs text-ds-muted max-sm:sr-only">
+        <tr>
+          <th scope="col" className="pb-2 text-left font-medium">
+            Product ID
+          </th>
+          {invitations && (
+            <th scope="col" className={`w-20 pb-2 font-medium ${width}`}>
+              Invited
+            </th>
+          )}
+          <th scope="col" className={`w-20 pb-2 font-medium ${width}`}>
+            Submitted
+          </th>
+          <th scope="col" className={`w-20 pb-2 font-medium ${width}`}>
+            Published
+          </th>
+        </tr>
+      </thead>
+      <tbody className="max-sm:block">
+        {products.map((row) => {
+          const invited = "invited" in row ? row.invited : undefined;
+          return (
+            <tr
+              key={row.productId}
+              className={`border-t border-ds-line max-sm:grid max-sm:text-left ${invitations ? "max-sm:grid-cols-3" : "max-sm:grid-cols-2"}`}
+            >
+              <th
+                scope="row"
+                className="col-span-full py-2 text-left font-normal [overflow-wrap:anywhere]"
+              >
+                {row.productId}
+              </th>
+              {invited !== undefined && <ProductCount label="Invited" count={invited} />}
+              <ProductCount label="Submitted" count={row.submitted} denominator={invited} />
+              <ProductCount
+                label="Published"
+                count={row.published}
+                denominator={invited ?? row.submitted}
+              />
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+function RequestInvitationsCard({ data }: { data: ReviewAnalytics }) {
+  const invitations = data.requestCohort?.invitations;
+  const { sent } = data.requests;
+  if (!invitations || !sent) return null;
+  const { products, coveredOrders } = invitations;
+  const title = "Products in first requests";
+  const unknown = sent - coveredOrders;
+  const coverage = `Selection known for ${coveredOrders.toLocaleString("en-US")} of ${sent.toLocaleString("en-US")} sent ${sent === 1 ? "order" : "orders"}. ${unknown.toLocaleString("en-US")} excluded.`;
+  if (!coveredOrders) {
+    return (
+      <SectionCard title={title} description={coverage}>
+        <p className="text-sm text-ds-muted">
+          No first email has a recorded product selection. Try a different period.
+        </p>
+      </SectionCard>
+    );
+  }
+  return (
+    <SectionCard
+      title={title}
+      description={coverage}
+      actions={
+        <RequestDownload
+          data={data}
+          anchor="invitations"
+          columns={[
+            "sent",
+            "covered_orders",
+            "unknown_orders",
+            "product_key",
+            "invited",
+            "submitted",
+            "published",
+          ]}
+          rows={products.map(({ productId, invited, submitted, published }) => [
+            sent,
+            coveredOrders,
+            unknown,
+            `product:${productId}`,
+            invited,
+            submitted,
+            published,
+          ])}
+        />
+      }
+    >
+      <p className="text-sm text-ds-muted">
+        Top 5 products by orders that included them in the first accepted request email during this
+        period. An order can include several products. Reminders do not add invitations.
+      </p>
+      <RequestProductTable title={title} products={products} />
+      <p className="text-xs text-ds-muted">
+        Both percentages use invited orders for that product. Submitted counts orders with a review
+        through a request link. Published counts those with a public review now. These numbers
+        cannot show whether the email prompted a review.
+      </p>
+    </SectionCard>
+  );
+}
+
 function RequestProducts({ data }: { data: ReviewAnalytics }) {
   const products = data.requestCohort?.products;
   if (!products?.length || !data.requests.reviewed) return null;
@@ -128,54 +278,7 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
         />
       }
     >
-      <table
-        aria-label={title}
-        className="w-full table-fixed text-right text-sm tabular-nums max-sm:block"
-      >
-        <thead className="text-xs text-ds-muted max-sm:sr-only">
-          <tr>
-            <th scope="col" className="pb-2 text-left font-medium">
-              Product ID
-            </th>
-            <th scope="col" className="w-20 pb-2 font-medium sm:w-32">
-              Submitted
-            </th>
-            <th scope="col" className="w-20 pb-2 font-medium sm:w-32">
-              Published
-            </th>
-          </tr>
-        </thead>
-        <tbody className="max-sm:block">
-          {products.map(({ productId, submitted, published }) => (
-            <tr
-              key={productId}
-              className="border-t border-ds-line max-sm:grid max-sm:grid-cols-2 max-sm:text-left"
-            >
-              <th
-                scope="row"
-                className="col-span-2 py-2 text-left font-normal [overflow-wrap:anywhere]"
-              >
-                {productId}
-              </th>
-              <td className="pb-2 sm:pt-2 [overflow-wrap:anywhere]">
-                <span aria-hidden="true" className="block text-xs text-ds-muted sm:hidden">
-                  Submitted
-                </span>
-                <span>{submitted.toLocaleString("en-US")}</span>
-              </td>
-              <td className="pb-2 sm:pt-2 [overflow-wrap:anywhere]">
-                <span aria-hidden="true" className="block text-xs text-ds-muted sm:hidden">
-                  Published
-                </span>
-                <span>
-                  {published.toLocaleString("en-US")}{" "}
-                  <span className="text-xs text-ds-muted">({percent(published, submitted)})</span>
-                </span>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <RequestProductTable title={title} products={products} />
       <p className="text-xs text-ds-muted">
         Each order counts once per product and can appear in several rows. Published shows how many
         of those orders have a public review now. These counts cannot tell which products appeared
@@ -223,6 +326,7 @@ function RequestOutcomes({ data }: { data: ReviewAnalytics }) {
         note="Delivery, open, click and bounce reports can be missing. An order can have both a bounce and a delivery. Published counts submitted orders with a public product review from a request link."
       />
       <RequestProducts data={data} />
+      <RequestInvitationsCard data={data} />
     </>
   );
 }

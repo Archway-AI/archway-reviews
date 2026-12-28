@@ -111,6 +111,8 @@ describe("Analytics", () => {
     });
     expect(html).toContain("Request outcomes");
     expect(html).not.toContain("Download request products");
+    expect(html).not.toContain("Products in first requests");
+    expect(html).not.toContain("Download request invitations");
     expect(html).toContain(">Orders<");
     expect(html).toContain("30%");
     expect(decodeURIComponent(html.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!)).toContain(
@@ -169,6 +171,88 @@ describe("Analytics", () => {
     expect(html).toContain("Download request outcomes");
     expect(html).not.toContain("Products reviewed after a request");
     expect(html).not.toContain("Download request products");
+  });
+
+  it("shows invitation denominators and excludes unknown orders from every product rate and export", () => {
+    const key = "-" + "7".repeat(127);
+    const numeric = "0001234567890123456789";
+    const html = render({
+      sinceAt: new Date("2026-11-25T00:00:00Z"),
+      requests: { sent: 10, reviewed: 3, previousSent: null },
+      requestCohort: {
+        measuredAt: new Date("2026-12-24T00:00:00Z"),
+        delivered: 8,
+        opened: 4,
+        clicked: 3,
+        bounced: 1,
+        published: 2,
+        invitations: {
+          coveredOrders: 8,
+          products: [
+            { productId: key, invited: 6, submitted: 3, published: 2 },
+            { productId: numeric, invited: 4, submitted: 0, published: 0 },
+          ],
+        },
+      },
+    });
+    expect(html).toContain("Selection known for 8 of 10 sent orders. 2 excluded.");
+    expect(html).toContain("first accepted request email");
+    expect(html).toContain("Both percentages use invited orders for that product");
+    expect(html).toContain("cannot show whether the email prompted a review");
+    const table = html.match(
+      /<table aria-label="Products in first requests"[^>]*>(.*?)<\/table>/,
+    )![1]!;
+    const rows = [...table.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].map(([, row]) =>
+      [...row!.matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/g)].map(([, cell]) =>
+        cell!.replace(/<[^>]*>/g, ""),
+      ),
+    );
+    expect(rows).toEqual([
+      ["Product ID", "Invited", "Submitted", "Published"],
+      [key, "Invited6", "Submitted3 (50%)", "Published2 (33%)"],
+      [numeric, "Invited4", "Submitted0 (0%)", "Published0 (0%)"],
+    ]);
+    const link = html.match(/<a [^>]*download="request-invitations-30d\.csv"[^>]*>/)![0];
+    const csv = decodeURIComponent(link.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!);
+    const interval = "30d,2026-11-25T00:00:00.000Z,2026-12-24T00:00:00.000Z";
+    expect(csv).toBe(
+      "period,first_send_from_utc,through_utc,sent,covered_orders,unknown_orders,product_key,invited,submitted,published\r\n" +
+        `${interval},10,8,2,product:${key},6,3,2\r\n` +
+        `${interval},10,8,2,product:${numeric},4,0,0\r\n`,
+    );
+  });
+
+  it("distinguishes zero responses from unknown selections, even without any reviews", async () => {
+    const sample = await createSampleReviewsAdminClient().getAnalytics("all");
+    const requests = { ...sample.requests, reviewed: 0 };
+    const cohort = { ...sample.requestCohort!, published: 0, products: [] };
+    const unknown = render({
+      ...sample,
+      requests,
+      requestCohort: { ...cohort, invitations: { coveredOrders: 0, products: [] } },
+    });
+    expect(unknown).toContain("No first email has a recorded product selection");
+    expect(unknown).not.toContain("Download request invitations");
+    expect(unknown).not.toContain('aria-label="Products in first requests"');
+    const known = render({
+      ...sample,
+      requests,
+      requestCohort: {
+        ...cohort,
+        invitations: {
+          coveredOrders: requests.sent,
+          products: [{ productId: "sku-new", invited: requests.sent, submitted: 0, published: 0 }],
+        },
+      },
+    });
+    expect(known).toContain('aria-label="Products in first requests"');
+    expect(known).not.toContain("Download request products");
+    expect(known).not.toMatch(/NaN|Infinity/);
+    const link = known.match(/<a [^>]*download="request-invitations-all\.csv"[^>]*>/)![0];
+    const csv = decodeURIComponent(link.match(/data:text\/csv;charset=utf-8,([^"]+)/)![1]!);
+    expect(csv).toContain(
+      `all,,${cohort.measuredAt.toISOString()},1340,1340,0,product:sku-new,1340,0,0\r\n`,
+    );
   });
 
   it("accepts a legacy response and rejects impossible or wrong-period downloads", async () => {

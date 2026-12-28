@@ -12,7 +12,8 @@ it("allows overlapping product orders and holds malformed request breakdowns", a
   let products: unknown = pair;
   const client = createReviewsAdminClient({
     baseUrl: "https://admin.example.com",
-    fetchImpl: async () => Response.json({ ...data, requestCohort: { ...cohort, products } }),
+    fetchImpl: async () =>
+      Response.json({ ...data, requestCohort: { ...cohort, products, invitations: undefined } }),
   });
   expect((await client.getAnalytics("30d")).requestCohort?.products).toEqual(pair);
   for (products of [undefined, []]) {
@@ -43,4 +44,133 @@ it("allows overlapping product orders and holds malformed request breakdowns", a
   ]) {
     await expect(client.getAnalytics("30d")).rejects.toThrow();
   }
+});
+
+it("accepts the invitation samples for every period and keeps older reports readable", async () => {
+  const sample = createSampleReviewsAdminClient();
+  let response: unknown;
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: async () => Response.json(response),
+  });
+  for (const range of ["30d", "90d", "12m", "all"] as const) {
+    const data = await sample.getAnalytics(range);
+    response = data;
+    const cohort = (await client.getAnalytics(range)).requestCohort!;
+    const { coveredOrders, products } = cohort.invitations!;
+    expect(coveredOrders).toBeLessThan(data.requests.sent);
+    expect(products.some((row) => row.productId.length === 128 && row.submitted === 0)).toBe(true);
+    response = { ...data, requestCohort: { ...cohort, invitations: undefined } };
+    const legacy = (await client.getAnalytics(range)).requestCohort!;
+    expect(legacy.invitations).toBeUndefined();
+    expect(legacy.products).toEqual(cohort.products);
+  }
+});
+
+it("checks invitation order, coverage and counts before accepting any product result", async () => {
+  const data = await createSampleReviewsAdminClient().getAnalytics("30d");
+  const cohort = data.requestCohort!;
+  const product = { productId: "10", invited: 20, submitted: 6, published: 4 };
+  const zero = { productId: "2", invited: 20, submitted: 0, published: 0 };
+  const pair = { coveredOrders: 30, products: [product, zero] };
+  const reviewedProducts = [
+    { productId: "10", submitted: 16, published: 14 },
+    { productId: "sku-pour-over-kettle", submitted: 8, published: 7 },
+  ];
+  let invitations: unknown;
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: async () =>
+      Response.json({
+        ...data,
+        requestCohort: { ...cohort, products: reviewedProducts, invitations },
+      }),
+  });
+  const top = Array.from({ length: 5 }, (_, i) => ({ ...zero, productId: String(i), invited: 1 }));
+  for (invitations of [
+    pair,
+    { coveredOrders: 0, products: [] },
+    { coveredOrders: 68, products: [{ ...product, invited: 68 }] },
+    // Five displayed products can omit other invitations in the same period.
+    { coveredOrders: 70, products: top },
+  ]) {
+    expect((await client.getAnalytics("30d")).requestCohort?.invitations).toEqual(invitations);
+  }
+  for (invitations of [
+    null,
+    [],
+    { ...pair, customerId: "private" },
+    { ...pair, coveredOrders: 29.5 },
+    { ...pair, coveredOrders: 0 },
+    { ...pair, coveredOrders: 41 },
+    { coveredOrders: data.requests.sent + 1, products: top },
+    { coveredOrders: -1, products: [] },
+    { coveredOrders: 1, products: [] },
+    { coveredOrders: 0, products: null },
+    { coveredOrders: 0 },
+    { products: [] },
+    { ...pair, products: [zero, product] },
+    { ...pair, products: [product, { ...zero, invited: 21 }] },
+    { ...pair, products: [product, zero, { ...product, invited: 10 }] },
+    { ...pair, products: [...top, { ...zero, productId: "5", invited: 1 }] },
+    ...[
+      { orderId: "private" },
+      { productId: "=2" },
+      { productId: "sku\r\n" },
+      { productId: "x,y" },
+      { productId: "x".repeat(129) },
+      { invited: 0, submitted: 0, published: 0 },
+      { invited: 21 },
+      { invited: undefined },
+      { invited: 19.5 },
+      { invited: Number.MAX_SAFE_INTEGER + 1 },
+      { submitted: data.requests.reviewed + 1 },
+      { submitted: 1, published: 2 },
+      { submitted: -1, published: 0 },
+      { submitted: 16, published: cohort.published + 1 },
+      { submitted: "1" },
+      { published: 0.5 },
+    ].map((change) => ({ coveredOrders: 20, products: [{ ...product, ...change }] })),
+    { coveredOrders: 5, products: [{ ...product, invited: 5 }] },
+    // Ten additional submissions for this product cannot fit into nine other sent orders.
+    { coveredOrders: 69, products: [{ ...product, invited: 69 }] },
+    { coveredOrders: 20, products: [{ ...product, productId: "not-reviewed" }] },
+    // The invitation subset cannot have more public or non-public reviews than the same product overall.
+    {
+      coveredOrders: 20,
+      products: [{ ...product, productId: "sku-pour-over-kettle", submitted: 8, published: 8 }],
+    },
+    { coveredOrders: 20, products: [{ ...product, productId: "sku-pour-over-kettle" }] },
+  ]) {
+    await expect(client.getAnalytics("30d")).rejects.toThrow();
+  }
+});
+
+it("allows a submitted invitation outside the five most reviewed products only below their cutoff", async () => {
+  const data = await createSampleReviewsAdminClient().getAnalytics("30d");
+  const products = ["1", "2", "3", "4", "5"].map((productId) => ({
+    productId,
+    submitted: 3,
+    published: 1,
+  }));
+  let row = { productId: "6", invited: 5, submitted: 3, published: 1 };
+  const client = createReviewsAdminClient({
+    baseUrl: "https://admin.example.com",
+    fetchImpl: async () =>
+      Response.json({
+        ...data,
+        requestCohort: {
+          ...data.requestCohort,
+          products,
+          invitations: { coveredOrders: 5, products: [row] },
+        },
+      }),
+  });
+  expect((await client.getAnalytics("30d")).requestCohort?.invitations?.products).toEqual([row]);
+  row = { ...row, productId: "10" };
+  await expect(client.getAnalytics("30d")).rejects.toThrow();
+  row = { ...row, submitted: 2 };
+  expect((await client.getAnalytics("30d")).requestCohort?.invitations?.products).toEqual([row]);
+  row = { ...row, productId: "6", submitted: 4 };
+  await expect(client.getAnalytics("30d")).rejects.toThrow();
 });
