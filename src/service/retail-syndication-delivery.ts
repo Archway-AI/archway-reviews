@@ -623,23 +623,26 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     let current = claimedUntil;
     let lost = false;
     let chain: Promise<boolean> = Promise.resolve(true);
-    async function renewOnce(): Promise<boolean> {
-      if (lost) return false;
-      const next = new Date(clock.now().getTime() + SYNDICATION_DISPATCH_LEASE_MS);
-      try {
-        const renewed = await run(tenantId, async (db) => {
-          // Either lock can wait past expiry. Check the clock once we own both rows,
-          // even if no other dispatcher has reclaimed this target yet.
-          const held = await db.query(
-            `select 1 from retail_syndication_target t
+    async function lockCurrent(db: Db): Promise<boolean> {
+      // Either lock can wait past expiry. Check the clock once we own both rows,
+      // even if no other dispatcher has reclaimed this target yet.
+      const held = await db.query(
+        `select 1 from retail_syndication_target t
              join retail_syndication_delivery d on d.target_id = t.id and d.tenant_id = t.tenant_id
              where t.tenant_id = $1 and t.id = $2 and t.dispatch_lease_token = $3
                and t.dispatch_lease_until = $4 and d.next_attempt_at = $4
                and d.id = $5 and d.status in ('pending', 'failed')
              for update of t, d`,
-            [tenantId, row.targetId, token, current, row.id],
-          );
-          if (!held.rowCount || current.getTime() <= clock.now().getTime()) return false;
+        [tenantId, row.targetId, token, current, row.id],
+      );
+      return held.rowCount === 1 && current.getTime() > clock.now().getTime();
+    }
+    async function renewOnce(): Promise<boolean> {
+      if (lost) return false;
+      const next = new Date(clock.now().getTime() + SYNDICATION_DISPATCH_LEASE_MS);
+      try {
+        const renewed = await run(tenantId, async (db) => {
+          if (!(await lockCurrent(db))) return false;
           const updated = await db.query(
             `with target as (
                update retail_syndication_target set dispatch_lease_until = $4
@@ -670,6 +673,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         return current;
       },
       renew,
+      lockCurrent,
       get lost(): boolean {
         return lost;
       },
@@ -1426,7 +1430,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         const finishedAt = clock.now();
         const attempts = row.attempts + 1;
         if (outcome.ok) {
-          const updated = await run(tenantId, (db) => {
+          const updated = await run(tenantId, async (db) => {
+            if (!(await hold.lockCurrent(db))) return null;
             const checkedAt = clock.now();
             return db.query(
               `update retail_syndication_delivery set status = 'delivered', attempts = $3,
@@ -1449,13 +1454,14 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
               ],
             );
           });
-          return updated.rowCount ? "delivered" : undefined;
+          return updated?.rowCount ? "delivered" : undefined;
         }
         const nextAttemptAt =
           outcome.failure.error === "target_disabled"
             ? null
             : computeDeliveryNextAttempt(attempts, finishedAt);
-        const updated = await run(tenantId, (db) => {
+        const updated = await run(tenantId, async (db) => {
+          if (!(await hold.lockCurrent(db))) return null;
           const checkedAt = clock.now();
           return db.query(
             `update retail_syndication_delivery set status = $3, attempts = $4,
@@ -1476,11 +1482,12 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             ],
           );
         });
-        if (!updated.rowCount) return undefined;
+        if (!updated?.rowCount) return undefined;
         return nextAttemptAt === null ? "deadLettered" : "retried";
       }
 
       const report = { claimed: claimed.length, delivered: 0, retried: 0, deadLettered: 0 };
+      let released = 0;
       try {
         for (const [index, row] of claimed.entries()) {
           if (clock.now().getTime() - claimedAt.getTime() >= maxTickMs) {
@@ -1496,14 +1503,18 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             if (result) report[result] += 1;
           } finally {
             await releaseTargetLeases(tenantId, [row.targetId], token);
+            released++;
           }
         }
       } finally {
-        await releaseTargetLeases(
-          tenantId,
-          claimed.map((r) => r.targetId),
-          token,
-        ).catch(() => {});
+        // Retry a failed release and free any targets left over at the tick deadline.
+        if (released < claimed.length) {
+          await releaseTargetLeases(
+            tenantId,
+            claimed.slice(released).map((r) => r.targetId),
+            token,
+          ).catch(() => {});
+        }
       }
       return report;
     },
