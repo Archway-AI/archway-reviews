@@ -1,6 +1,10 @@
 # Archway Reviews Database Architecture (PostgreSQL 18)
 
-Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0069`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0071`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+
+## Store selection
+
+[0070](../migrations/0070_review_feature.sql) adds nullable approval fields, a constant version default, a check on new writes and a trigger on the existing RLS-protected review. The short table lock is separate from validation. [0071](../migrations/0071_review_feature_recent.sql) validates existing rows and checks the partial index. See the [rollout and recovery steps](store-selection.md#rollout-and-recovery) before running either on a busy store. These migrations require separate approval for production.
 
 ## Connector delivery history
 

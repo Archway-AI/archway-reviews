@@ -91,6 +91,17 @@ async function publish(tenantId: string, rating = 1) {
   return reviewId;
 }
 
+async function featuredIds(publicKey: string) {
+  const read = createPublicReadHandler({ pool });
+  const request = new Request(`https://reviews.example/v1/${publicKey}/featured-reviews`);
+  const selection = (await result(read(request), 200)) as {
+    selection: string;
+    reviews: { id: string }[];
+  };
+  expect(selection.selection).toBe("merchant");
+  return selection.reviews.map((review) => review.id);
+}
+
 async function hidden(call: ReturnType<typeof feature>) {
   for (const body of [undefined, { generation: "1", revision: 1, version: 0, featured: true }]) {
     expect(await result(call(body), 404)).toEqual({ error: "not_found" });
@@ -207,12 +218,13 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
   it.each([true, false])(
     "invalidates commands when the same revision returns after withdrawal (featured %s)",
     async (featured) => {
-      const { id } = await tenant(`withdrawal-${featured}`);
+      const { id, publicKey } = await tenant(`withdrawal-${featured}`);
       const reviewId = await publish(id);
       const call = feature(id, reviewId);
       const initial = await unselected(call());
       const pick = { ...initial, featured: true };
       const prior = featured ? ((await result(call(pick), 200)) as Selection) : initial;
+      expect(await featuredIds(publicKey)).toEqual(featured ? [reviewId] : []);
       const withdrawn = await world.decide(
         id,
         reviewId,
@@ -221,6 +233,7 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
         "withdraw",
       );
       await hidden(call);
+      expect(await featuredIds(publicKey)).toEqual([]);
       await world.decide(
         id,
         reviewId,
@@ -228,6 +241,7 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
         lead,
         "undo",
       );
+      expect(await featuredIds(publicKey)).toEqual([]);
       const restored = await unselected(call());
       expect(restored.version).toBeGreaterThan(prior.version);
       await result(call(pick), 409);
@@ -237,22 +251,26 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
   );
 
   it("keeps the approved revision during an edit and clears it on replacement and erasure", async () => {
-    const { id } = await tenant("edit");
+    const { id, publicKey } = await tenant("edit");
     const reviewId = await publish(id);
     const call = feature(id, reviewId);
     const initial = await unselected(call());
     const selected = (await result(call({ ...initial, featured: true }), 200)) as Selection;
     await world.core.submitRevision(id, reviewId, { body: "A newer mug", rating: 5 });
     expect(await result(call(), 200)).toEqual(selected);
+    expect(await featuredIds(publicKey)).toEqual([reviewId]);
     await result(call({ ...selected, revision: 2 }), 409);
     await world.decide(id, reviewId, { action: "publish" }, lead, "replace");
+    expect(await featuredIds(publicKey)).toEqual([]);
     const replaced = await unselected(call(), 2);
     expect(replaced.version).toBeGreaterThan(selected.version);
     await result(call({ ...selected, version: replaced.version }), 409);
     const pick = { ...replaced, featured: true };
     expect(await result(call(pick), 200)).toEqual({ ...pick, version: pick.version + 1 });
+    expect(await featuredIds(publicKey)).toEqual([reviewId]);
     await world.core.eraseReview(id, reviewId);
     await hidden(call);
+    expect(await featuredIds(publicKey)).toEqual([]);
   });
 
   it("never blocks erasure when a selection counter is exhausted", async () => {
