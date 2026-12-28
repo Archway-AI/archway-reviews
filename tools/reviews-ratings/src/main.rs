@@ -157,22 +157,37 @@ fn read_file(path: &Path, remaining: u64, pin: Option<&str>) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
-fn read_files(
-    paths: &[PathBuf],
-    digests: Option<&[String]>,
-    mut consume: impl FnMut(&[u8]) -> Option<()>,
-) -> Option<()> {
-    if paths.is_empty() || paths.len() > 64 || digests.is_some_and(|list| list.len() != paths.len())
-    {
-        return None;
+struct Pages<'a> {
+    paths: &'a [PathBuf],
+    digests: Option<&'a [String]>,
+}
+
+impl<'a> Pages<'a> {
+    fn new(paths: &'a [PathBuf], digests: Option<&'a [String]>) -> Option<Self> {
+        if !(1..=64).contains(&paths.len()) {
+            return None;
+        }
+        if digests.is_some_and(|pins| {
+            pins.len() != paths.len()
+                || pins.iter().any(|pin| {
+                    pin.len() != 64 || !pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        }) {
+            return None;
+        }
+        Some(Self { paths, digests })
     }
-    let mut remaining = 64 * 1024 * 1024;
-    for (index, path) in paths.iter().enumerate() {
-        let bytes = read_file(path, remaining, digests.map(|list| list[index].as_str()))?;
-        remaining -= bytes.len() as u64;
-        consume(&bytes)?;
+
+    fn read(self, mut consume: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
+        let mut remaining = 64 * 1024 * 1024;
+        for (index, path) in self.paths.iter().enumerate() {
+            let pin = self.digests.map(|pins| pins[index].as_str());
+            let bytes = read_file(path, remaining, pin)?;
+            remaining -= bytes.len() as u64;
+            consume(&bytes)?;
+        }
+        Some(())
     }
-    Some(())
 }
 
 fn read_rows(
@@ -192,12 +207,11 @@ fn read_rows(
 }
 
 fn read_parts(
-    paths: &[PathBuf],
-    digests: Option<&[String]>,
+    pages: Pages<'_>,
     lookup: &mut Lookup,
     mut add: impl FnMut(Row) -> Option<bool>,
 ) -> Option<()> {
-    read_files(paths, digests, |bytes| read_rows(bytes, lookup, &mut add))
+    pages.read(|bytes| read_rows(bytes, lookup, &mut add))
 }
 
 const MAX_SUBJECTS: usize = 300_000;
@@ -251,12 +265,11 @@ fn observe_candidate(rows: &mut Observations, key: Box<str>, counts: Stars) -> O
 fn check_inventory(
     rows: &mut Observations,
     lookup: &mut Lookup,
-    paths: &[PathBuf],
-    digests: Option<&[String]>,
+    pages: Pages<'_>,
 ) -> Option<Catalog> {
     let mut subjects = 0;
     let mut missing_from_both = Vec::new();
-    read_parts(paths, digests, lookup, |row| {
+    read_parts(pages, lookup, |row| {
         subjects += 1;
         if subjects > MAX_SUBJECTS || row.stars.is_some() {
             return None;
@@ -368,6 +381,15 @@ fn run() -> Option<bool> {
             _ => return None,
         }
     }
+    // Check all three streams before opening even the first source page.
+    let approval = approval.as_ref();
+    let source = Pages::new(&source, approval.map(|r| r.source.as_slice()))?;
+    let candidate = Pages::new(&candidate, approval.map(|r| r.candidate.as_slice()))?;
+    let catalog = if catalog.is_empty() {
+        None
+    } else {
+        Some(Pages::new(&catalog, approval.map(Receipt::inventory))?)
+    };
     let subjects = match &output {
         Output::Explain { keys, batch } => explain::Subjects::new(Some(keys), *batch)?,
         _ => explain::Subjects::new(None, false)?,
@@ -376,33 +398,18 @@ fn run() -> Option<bool> {
     let mut right = Lookup::new(&subjects);
     let mut expected = Lookup::new(&subjects);
     let mut rows = Observations::new();
-    read_files(
-        &source,
-        approval.as_ref().map(|r| r.source.as_slice()),
-        |bytes| read_source_page(bytes, &mut rows, &mut left),
-    )?;
+    source.read(|bytes| read_source_page(bytes, &mut rows, &mut left))?;
     let mut candidates = 0;
-    read_parts(
-        &candidate,
-        approval.as_ref().map(|r| r.candidate.as_slice()),
-        &mut right,
-        |row| {
-            candidates += 1;
-            Some(
-                candidates <= MAX_SUBJECTS
-                    && observe_candidate(&mut rows, row.key, row.stars?).is_some(),
-            )
-        },
-    )?;
-    let inventory = if catalog.is_empty() {
-        None
-    } else {
-        Some(check_inventory(
-            &mut rows,
-            &mut expected,
-            &catalog,
-            approval.as_ref().map(Receipt::inventory),
-        )?)
+    read_parts(candidate, &mut right, |row| {
+        candidates += 1;
+        Some(
+            candidates <= MAX_SUBJECTS
+                && observe_candidate(&mut rows, row.key, row.stars?).is_some(),
+        )
+    })?;
+    let inventory = match catalog {
+        Some(pages) => Some(check_inventory(&mut rows, &mut expected, pages)?),
+        None => None,
     };
     match output {
         Output::Explain { batch, .. } => {
@@ -466,6 +473,22 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checks_page_limits_and_each_receipt_pin_without_reading_the_exports() {
+        let paths = vec![PathBuf::from("unopened"); 65];
+        let mut pins = vec!["a".repeat(64); 64];
+        assert!(Pages::new(&[], None).is_none());
+        assert!(Pages::new(&paths[..64], None).is_some());
+        assert!(Pages::new(&paths, None).is_none());
+        assert!(Pages::new(&paths[..64], Some(&pins)).is_some());
+        assert!(Pages::new(&paths[..63], Some(&pins)).is_none());
+        assert!(Pages::new(&paths[..64], Some(&pins[..63])).is_none());
+        for malformed in ["a".repeat(63), "A".repeat(64), "z".repeat(64)] {
+            pins[63] = malformed;
+            assert!(Pages::new(&paths[..64], Some(&pins)).is_none());
+        }
+    }
 
     #[test]
     fn dense_report_keeps_sorted_subjects_with_their_own_deltas() {

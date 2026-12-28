@@ -53,10 +53,15 @@ function page(json: string, fields: 2 | 3): unknown[] {
   return rows;
 }
 
-function* files(paths: string[], fields: 2 | 3, expected?: string[]) {
-  let budget = 64 * 1024 * 1024;
-  if (paths.length > 64 || (expected && expected.length !== paths.length))
+// Check the full layout as the arguments are built. A generator only runs on its first read.
+function files(paths: string[], fields: 2 | 3, expected?: string[]) {
+  if (!paths.length || paths.length > 64 || (expected && expected.length !== paths.length))
     throw new Error("Wrong part count");
+  return readPages(paths, fields, expected);
+}
+
+function* readPages(paths: string[], fields: 2 | 3, expected?: string[]) {
+  let budget = 64 * 1024 * 1024;
   for (const [index, path] of paths.entries()) {
     const bytes = readBounded(path, budget, expected?.[index]);
     budget -= bytes.length;

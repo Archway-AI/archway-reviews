@@ -199,7 +199,9 @@ def explanation_case(args, full_report, key=None):
 def measure(command, args, exit_code, expected):
     with tempfile.TemporaryFile() as output:
         start = time.perf_counter_ns()
-        with subprocess.Popen(command + args, stdout=output) as child:
+        # An intentionally incomplete manifest emits usage once per trial.
+        stderr = subprocess.DEVNULL if exit_code == 2 else None
+        with subprocess.Popen(command + args, stdout=output, stderr=stderr) as child:
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
         elapsed = (time.perf_counter_ns() - start) / 1e6
@@ -258,6 +260,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=21)
     parser.add_argument("--count", type=int, help="Subjects per triage input (default 100001)")
     parser.add_argument("--baseline-native", type=Path, help="Compare a trusted prior release binary instead of Node")
+    parser.add_argument("--baseline-node", type=Path, help="Compare a trusted prior Node entry point with Node for --part-counts")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paged", action="store_true", help="Include paged catalogs up to 300,000 subjects")
     mode.add_argument("--receipts", action="store_true", help="Time independently pinned exports at three sizes")
@@ -273,11 +276,15 @@ def main():
                       help="Compare full native reports with one approved group explanation")
     mode.add_argument("--large-reports", action="store_true",
                       help="Compare full reports for 300,000 subjects, including a disjoint inventory")
+    mode.add_argument("--part-counts", action="store_true",
+                      help="Compare a complete paged receipt and omitted candidate or inventory pages")
     options = parser.parse_args()
     if not 5 <= options.pairs <= 250:
         parser.error("--pairs must be in [5, 250]")
     if options.count is not None and (not options.triage or not 7 <= options.count <= 300000):
         parser.error("--count requires --triage and must be in [7, 300000]")
+    if options.baseline_node and (not options.part_counts or options.baseline_native):
+        parser.error("--baseline-node requires --part-counts without --baseline-native")
     engines = {"node": ["node", str(ROOT / "scripts/reconcile-ratings.ts")],
                "rust": [str(NATIVE)]}
     reference = "node"
@@ -297,9 +304,14 @@ def main():
         reference = "baseline"
         previous = hashlib.sha256(options.baseline_native.read_bytes()).hexdigest()
         engines = {reference: [str(options.baseline_native.resolve())], "rust": [str(NATIVE)]}
+    if options.baseline_node:
+        reference = "baseline"
+        previous = hashlib.sha256(options.baseline_node.read_bytes()).hexdigest()
+        engines = {reference: ["node", str(options.baseline_node.resolve())], "node": engines["node"]}
     print(json.dumps(dict(previousSha256=previous,host=platform.platform(), cores=os.cpu_count(), load=os.getloadavg(),
                           node=subprocess.check_output(["node", "-v"], text=True).strip(),
-                          binarySha256=hashlib.sha256(NATIVE.read_bytes()).hexdigest(),
+                          binarySha256=hashlib.sha256(NATIVE.read_bytes()).hexdigest() if not options.baseline_node else None,
+                          nodeScriptSha256=hashlib.sha256((ROOT / "scripts/reconcile-ratings.ts").read_bytes()).hexdigest(),
                           columns=columns,
                           summary=["min", "max", "p50", "p95", "p99"],
                           warmups=2, pairs=options.pairs)), flush=True)
@@ -312,6 +324,8 @@ def main():
         cases.extend([(10000, "approved-dense"), (100001, "approved-match")])
     if options.paged:
         cases = [(100001, "paged"), (100001, "paged-missing"), (300000, "paged")]
+    if options.part_counts:
+        cases = [(100001, case) for case in ("paged", "short-candidate", "short-inventory")]
     if options.large_reports:
         cases = [(300000, case) for case in ("approved-dense", "paged-missing", "paged", "approved-match")]
     if compact:
@@ -329,7 +343,13 @@ def main():
                 for host in ("shopify", "commerce") for vendor in ("yotpo", "judgeme", "okendo")]
     for count, case, scope in runs:
         with tempfile.TemporaryDirectory() as directory:
-            args, code, expected = fixture(Path(directory), count, case, **scope)
+            args, code, expected = fixture(Path(directory), count, "paged" if options.part_counts else case, **scope)
+            if options.part_counts and case != "paged":
+                # Keep the approved receipt and all files intact. Omit just one CLI argument pair.
+                flag = "--candidate-part" if case == "short-candidate" else "--inventory-part"
+                pos = args.index(flag)
+                del args[pos:pos + 2]
+                code, expected = 2, b""
             inputs = {name: (args, expected) for name in engines}
             if compact or options.triage:
                 pos = args.index("--receipt") + 3
@@ -356,6 +376,8 @@ def main():
                             trial.append(len(output))
                         samples[name].append(trial)
             target = "triage" if options.triage else compact or "rust"
+            if options.baseline_node:
+                target = "node"
             wins = sum(b[0] < a[0] for a, b in zip(samples[reference], samples[target]))
             comparison = {target + "Faster": wins}
             if compact:

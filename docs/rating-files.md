@@ -94,6 +94,10 @@ If the approved catalog spans pages, pass its first page after `--inventory` and
 
 Use receipt schema `archway.reviews.rating-files.v2` for a list of one to 64 inventory digests in page order. All other fields, approval process and size limits remain as in v1 above. A v1 receipt requires a single digest string. A v2 receipt requires an array. Neither form silently upgrades the other.
 
+Both commands check the source, candidate and inventory page counts before opening any export. A missing or extra page relative to the approved receipt exits 2 without a report. Matching counts still require every file to pass its digest, size and content checks.
+
+Run `python3 -B tools/reviews-ratings/benchmark.py --part-counts --pairs 21` for a complete 100,001-subject input, an omitted candidate page and an omitted inventory page. The receipt stays unchanged. The harness checks every exit code and output byte. To compare against an earlier trusted release, supply either `--baseline-native /path/to/reviews-ratings` for Rust or `--baseline-node /path/to/previous/scripts/reconcile-ratings.ts` for Node. Keep the earlier script in its clean checkout with matching dependencies.
+
 ```sh
 tools/reviews-ratings/target/release/reviews-ratings source.json first.json --inventory catalog1.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" --inventory-part catalog2.json --candidate-part second.json
 python3 tools/reviews-ratings/benchmark.py --paged --pairs 21

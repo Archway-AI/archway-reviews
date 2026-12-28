@@ -228,6 +228,49 @@ function approvedFiles() {
   return { manifest, pin, receipt, args, candidate: all };
 }
 
+it("checks every part count before opening any data file", () => {
+  const { args, candidate, manifest } = approvedFiles();
+  // Observe actual file opens in a separate CLI process. Keep tracing off its output streams.
+  const observer = join(dir, "open-trace.cjs");
+  writeFileSync(
+    observer,
+    `
+    const fs = require("node:fs");
+    const open = fs.openSync;
+    const inputs = new Set(process.argv.slice(2));
+    fs.openSync = (path, ...options) => {
+      if (inputs.has(path)) fs.writeSync(3, path + "\\0");
+      return open(path, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `,
+  );
+  function opened(inputs: string[], status: number) {
+    const result = spawnSync(
+      process.execPath,
+      ["--require", observer, "scripts/reconcile-ratings.ts", ...inputs],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"], timeout: 10_000 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(status);
+    if (status === 2) expect(result.stdout).toBe("");
+    return result.output[3]!.split("\0").filter(Boolean).sort();
+  }
+  expect(opened(args, 0)).toEqual([manifest, a, b, candidate, catalog].sort());
+  for (const incomplete of [
+    args.slice(0, -2),
+    [...args, "--candidate-part", b],
+    [...args, "--inventory-part", catalog],
+  ]) {
+    expect(opened(incomplete, 2)).toEqual([manifest]);
+    compare(incomplete, 2);
+  }
+  const excess = [a, candidate, "--inventory", catalog];
+  for (let i = 0; i < 64; i++) excess.push("--candidate-part", b);
+  expect(opened(excess, 2)).toEqual([]);
+  compare(excess, 2);
+});
+
 it("binds ordered inventory pages independently from both observed partitions", () => {
   const { receipt, args } = approvedFiles();
   const { path: first, sha256: firstHash } = pinnedFile("catalog-a", [list[1]]);
