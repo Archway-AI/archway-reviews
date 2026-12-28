@@ -75,7 +75,7 @@ it.each(["renewal", "success", "failure"] as const)(
           },
           { timeout: 3000, interval: 10 },
         );
-        w.clock.set(expires.getTime() + 1);
+        w.clock.set(new Date(expires.getTime() + 1).toISOString());
         return { pending };
       });
 
