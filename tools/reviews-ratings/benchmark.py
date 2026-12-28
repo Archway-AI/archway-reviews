@@ -391,7 +391,7 @@ def main():
                 comparison["triageBytes"] = len(inputs["triage"][1])
             subjects = comparison.get("observedSubjects", count)
             print(json.dumps(dict(subjects=subjects, case=case, expectedExit=code,
-                                  inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir()),
+                                  inputBytes=sum(p.stat().st_size for p in Path(directory).iterdir() if str(p) in args),
                                   outputBytes=len(expected), matchedRuns=len(engines)*(options.pairs+2),
                                   **comparison,
                                   summary={k:list(map(stats,zip(*v))) for k,v in samples.items()},
