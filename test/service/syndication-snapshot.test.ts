@@ -109,9 +109,10 @@ describe("syndication snapshots across catalog lookups", () => {
           host,
           shopKey: `${host}-${channel.replace("_", "-")}.example.org`,
         });
-        const kept = await publish(id, "matte");
+        const kept = await publish(id, "matte", 4);
         const erased = await publish(id, "glossy", 5);
         const replies = createReplyService({ pool, clock: w.clock });
+        const correction = "The handle chipped after two uses.";
         const original = "We stock only the large size.";
         const corrected = "The small size is now available.";
         const reply = await replies.postReply(
@@ -121,6 +122,8 @@ describe("syndication snapshots across catalog lookups", () => {
           moderator,
         );
         const { feeds, checkLookup } = duringLookup(id, async () => {
+          await w.core.submitRevision(id, kept, { body: correction, rating: 1 });
+          await w.decide(id, kept, { action: "publish" }, lead, "publish-correction");
           await replies.editReply(id, reply.id, corrected, moderator);
           await w.core.eraseReview(id, erased);
         });
@@ -130,12 +133,20 @@ describe("syndication snapshots across catalog lookups", () => {
         expect(feed?.channel).toBe(channel);
         const response =
           channel === "meta_commerce"
-            ? { merchant_response: { content: corrected }, product: { name: "Travel mug" } }
-            : { seller_reply: { content: corrected }, product: { product_name: "Travel mug" } };
+            ? {
+                content: correction,
+                merchant_response: { content: corrected },
+                product: { name: "Travel mug" },
+              }
+            : {
+                review_text: correction,
+                seller_reply: { content: corrected },
+                product: { product_name: "Travel mug" },
+              };
         expect(JSON.parse(feed!.body)).toMatchObject({
           reviews: [{ review_id: kept, rating: 1, ...response }],
         });
-        for (const removed of [original, erased, "glossy"])
+        for (const removed of [original, erased, "glossy", "a matte finish."])
           expect(feed!.body).not.toContain(removed);
         expect(await log(id)).toEqual([{ channel, review_count: 1 }]);
       },

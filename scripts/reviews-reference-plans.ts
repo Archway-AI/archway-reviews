@@ -1061,10 +1061,34 @@ export const localChecks: LocalCheck[] = [
   {
     id: "S07",
     tasks: ["Google product feeds"],
+    stage: "Correction",
+    scope:
+      "On each synthetic host the generated Google product XML uses the latest approved revision after a catalog wait. It excludes a newer pending edit. No Google receipt.",
+    files: ["test/service/google-snapshot.test.ts"],
+  },
+  {
+    id: "S07",
+    tasks: ["Google product feeds"],
     stage: "Removal",
     scope:
       "Synthetic withdrawals remove both reviews from generated product XML. No receipt from Google.",
     files: ["test/api/multi-product-journey.test.ts"],
+  },
+  {
+    id: "S08",
+    tasks: ["Meta", "TikTok"],
+    stage: "Correction",
+    scope:
+      "Local Meta and TikTok JSON on both host fixtures includes the corrected approved text and public reply after the catalog wait. No partner confirmation.",
+    files: ["test/service/syndication-snapshot.test.ts"],
+  },
+  {
+    id: "S08",
+    tasks: ["Meta", "TikTok"],
+    stage: "Removal",
+    scope:
+      "Local Meta and TikTok JSON on both host fixtures omits a review erased during catalog resolution. The export log counts only the surviving review. No partner takedown receipt.",
+    files: ["test/service/syndication-snapshot.test.ts"],
   },
   {
     id: "S09",

@@ -352,9 +352,17 @@ it("keeps current fixture pointers separate from build results and host verifica
     const productFeed = rows.filter((row) => row.task === "Google product feeds");
     expect(productFeed.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
       ["Acceptance", []],
-      ["Correction", []],
+      ["Correction", ["test/service/google-snapshot.test.ts"]],
       ["Removal", ["test/api/multi-product-journey.test.ts"]],
     ]);
+    for (const task of ["Meta", "TikTok"]) {
+      const entries = rows.filter((row) => row.id === "S08" && row.task === task);
+      expect(entries.map(({ stage, regressionFiles }) => [stage, regressionFiles])).toEqual([
+        ["Acceptance", []],
+        ["Correction", ["test/service/syndication-snapshot.test.ts"]],
+        ["Removal", ["test/service/syndication-snapshot.test.ts"]],
+      ]);
+    }
     expect(files("Roll back writers")).toEqual(
       shopify ? ["test/service/migration-switch-recovery.test.ts"] : [],
     );
