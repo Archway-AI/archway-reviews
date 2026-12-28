@@ -386,6 +386,7 @@ describe("R8 P2-02 Revert confirms only the decision it was opened for", () => {
     click(byText(drawer() as HTMLElement, "button", "Refresh target"));
     expect(confirm().disabled).toBe(false);
     click(confirm());
+    await settle();
     expect(decideReview).toHaveBeenCalledWith(a.id, {
       decision: { action: "revert", decisionId: b.decision.id },
       commandId: expect.any(String),
@@ -550,6 +551,7 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
     expect(revert().disabled).toBe(false);
     click(revert());
     click(byText(drawer() as HTMLElement, "button", "Yes, revert"));
+    await settle();
     expect(decideReview).toHaveBeenCalledWith(a.id, {
       decision: { action: "revert", decisionId: a.decision.id },
       commandId: expect.any(String),

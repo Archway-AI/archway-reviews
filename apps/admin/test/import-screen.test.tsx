@@ -339,6 +339,8 @@ describe("the import screen", () => {
     const fresh = mount(<CatalogView />, { runtime: first.runtime });
     mounted.push(fresh);
     expect(fresh.container.textContent).toContain("Drop a CSV or XML file, or browse");
+    await settle();
+    expect(fresh.container.textContent).toContain("Drop a CSV or XML file, or browse");
   });
 
   it("tells the person once, on the page they are on", async () => {

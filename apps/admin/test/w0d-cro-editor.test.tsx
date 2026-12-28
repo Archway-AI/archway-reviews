@@ -337,8 +337,9 @@ describe("Blocks tab", () => {
     experiments: [],
   };
 
-  it("lists all five slots and never sends the merchant to raw config", () => {
+  it("lists all five slots and never sends the merchant to raw config", async () => {
     const view = show(config, "blocks");
+    await settle();
     expect(view.container.querySelectorAll("[data-checkout-slot]")).toHaveLength(5);
     expect(view.container.querySelectorAll("[data-checkout-block]")).toHaveLength(2);
     expect(view.container.textContent).not.toMatch(/Settings under Config|raw JSON|in your config/);
@@ -391,7 +392,7 @@ describe("Blocks tab", () => {
     });
   });
 
-  it("blocks Review while a field is invalid", () => {
+  it("blocks Review while a field is invalid", async () => {
     const view = show(config, "blocks");
     click(button(slotPanel(view.container, "after_order_summary"), "Add block"));
     expect(button(view.container, "Review changes").disabled).toBe(true);
@@ -402,6 +403,7 @@ describe("Blocks tab", () => {
       ),
     ).toBe(true);
     click(button(view.container, "Review changes"));
+    await settle();
     expect(view.planProfile).not.toHaveBeenCalled();
   });
 
@@ -551,7 +553,7 @@ describe("Experiments tab", () => {
     expect(view.planProfile).not.toHaveBeenCalled();
   });
 
-  it("waits for unsaved edits before a lifecycle action", () => {
+  it("waits for unsaved edits before a lifecycle action", async () => {
     const view = show(
       { blocks, experiments: [experiment("exp-a", "draft"), experiment("exp-b", "draft")] },
       "experiments",
@@ -561,6 +563,7 @@ describe("Experiments tab", () => {
     expect(button(view.container, "Start").disabled).toBe(true);
     expect(view.container.textContent).toContain("Apply or discard your unsaved changes first.");
     click(button(view.container, "Discard changes"));
+    await settle();
     expect(button(view.container, "Start").disabled).toBe(false);
   });
 });

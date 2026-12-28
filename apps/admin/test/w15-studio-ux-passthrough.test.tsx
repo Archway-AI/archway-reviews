@@ -558,7 +558,7 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
     expect(shouldCollapseOverviewSetup({ publishedReviews: 0, shadowMode: true })).toBe(true);
   });
 
-  it("shows expanded setup card on Day-0 (0 published, non-shadow) and quiet collapsible strip on active/shadow stores", () => {
+  it("shows expanded setup card on Day-0 (0 published, non-shadow) and quiet collapsible strip on active/shadow stores", async () => {
     const day0Status: AdminSetupStatus = setupStatus({
       counts: {
         pendingModeration: 0,
@@ -633,7 +633,10 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
     expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
     expect(toggle?.textContent).toContain("Hide setup");
 
-    act(() => toggle?.click());
+    await act(async () => toggle?.click());
+    expect(
+      container.querySelector("[data-overview-setup-strip]")?.getAttribute("data-setup-collapsed"),
+    ).toBe("true");
     expect(container.querySelector('[role="progressbar"]')).toBeNull();
   });
 });

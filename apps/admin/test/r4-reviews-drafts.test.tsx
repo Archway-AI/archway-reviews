@@ -65,6 +65,7 @@ describe("P2-2 Draft with AI follows the tenant gate", () => {
   it("turns off public visibility when the operator chooses private email", async () => {
     const item = await publishedItem();
     const { container } = show(<ReplyComposer item={item} />, { client: sample });
+    await settle();
     click(container.querySelector('[aria-label="Email privately to buyer"]')!);
     expect(
       container.querySelector('[aria-label="Show publicly on site"]')?.getAttribute("aria-checked"),
@@ -956,6 +957,8 @@ describe("Team templates", () => {
       client: sample,
       tenant,
     });
+    expect(container.textContent).not.toContain("Open reply templates");
+    await settle();
     expect(container.textContent).not.toContain("Open reply templates");
   });
 });

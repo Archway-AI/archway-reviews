@@ -8,7 +8,7 @@ import {
   rewardLabel,
   validateIncentive,
 } from "../src/studio/views/CollectView.tsx";
-import { mount, selectValue } from "./dom-harness.tsx";
+import { mount, selectValue, settle } from "./dom-harness.tsx";
 
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
@@ -38,10 +38,11 @@ function labels(root: HTMLElement): string[] {
 }
 
 describe("W2-C loyalty points reward in the incentive editor", () => {
-  it("offers Loyalty points and, once chosen, asks for points instead of a currency or minimum", () => {
+  it("offers Loyalty points and, once chosen, asks for points instead of a currency or minimum", async () => {
     const onChange = vi.fn();
     const view = mount(<IncentiveForm draft={PERCENT} onChange={onChange} errors={{}} />);
     mounted.push(view);
+    await settle();
     const reward = view.container.querySelector("select") as HTMLSelectElement;
     expect([...reward.options].map((option) => option.textContent)).toContain("Loyalty points");
     expect(labels(view.container)).toContain("Minimum order");

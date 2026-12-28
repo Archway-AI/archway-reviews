@@ -66,6 +66,7 @@ describe("R12 P2-08 drawer editors sync on pristine refresh and guard stale or u
     const view = show(<AffiliationInForm item={item} />, {
       client: { ...sample, setReviewAffiliation },
     });
+    await settle();
     const select = () => view.container.querySelector("select") as HTMLSelectElement;
     const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save connection");
 
@@ -97,6 +98,7 @@ describe("R12 P2-08 drawer editors sync on pristine refresh and guard stale or u
     const view = show(<AttributesEditor item={item} />, {
       client: { ...sample, setReviewAttributes },
     });
+    await settle();
     const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
 
     expect(saveButton().disabled).toBe(true);
@@ -645,6 +647,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
 
     const initial = await baseDecidedItem();
     const view = show(<AttributesEditor item={initial} />, { client: sample });
+    await settle();
     click(byText(view.container, "button", "Add detail"));
     const inputs = [...view.container.querySelectorAll("input")];
     setValue(inputs[0] as HTMLInputElement, "fit");
@@ -912,6 +915,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
 
     const initial = await baseDecidedItem();
     const view = show(<AttributesEditor item={initial} />, { client: sample });
+    await settle();
     click(byText(view.container, "button", "Add detail"));
     const inputs = [...view.container.querySelectorAll("input")];
     setValue(inputs[0] as HTMLInputElement, "fit");

@@ -54,7 +54,7 @@ const labels = (root: ParentNode, id: string) =>
   );
 
 describe("queue item that waits only on media", () => {
-  it("offers Approve and Reject for the pending photo and hides the review decision", () => {
+  it("offers Approve and Reject for the pending photo and hides the review decision", async () => {
     const onMediaDecision = vi.fn();
     const onPublish = vi.fn();
     const view = mount(
@@ -66,6 +66,7 @@ describe("queue item that waits only on media", () => {
       />,
     );
     mounted.push(view);
+    await settle();
 
     expect(labels(view.container, "rev-photo")).toEqual([
       "Preview media",
@@ -88,11 +89,12 @@ describe("queue item that waits only on media", () => {
     expect(onPublish).not.toHaveBeenCalled();
   });
 
-  it("keeps the review decision for a pending review", () => {
+  it("keeps the review decision for a pending review", async () => {
     const view = mount(
       <BlindQueueList items={[pendingReview]} onPublish={vi.fn()} onReject={vi.fn()} />,
     );
     mounted.push(view);
+    await settle();
     expect(labels(view.container, "rev-pending")).toEqual(["Publish", "Reject…"]);
     expect(view.container.textContent).not.toContain(MEDIA_ONLY_COPY);
   });
@@ -109,13 +111,14 @@ describe("queue item that waits only on media", () => {
     expect(box("rev-pending")).not.toBeNull();
   });
 
-  it("offers no Approve media on a review that is still pending", () => {
+  it("offers no Approve media on a review that is still pending", async () => {
     const withPhoto: ModerationItem = {
       ...pendingReview,
       review: { ...pendingReview.review, media: photoOnly.review.media ?? [] },
     };
     const view = mount(<BlindQueueList items={[withPhoto]} onMediaDecision={vi.fn()} />);
     mounted.push(view);
+    await settle();
     expect(labels(view.container, "rev-pending")).toEqual([
       "Preview media",
       "Reject media",

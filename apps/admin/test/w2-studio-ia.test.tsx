@@ -69,8 +69,9 @@ describe("SMS tab", () => {
     return el;
   };
 
-  it("previews the text with the fixed opt-out line", () => {
+  it("previews the text with the fixed opt-out line", async () => {
     const root = show();
+    await settle();
     expect(root.textContent).toContain("Share your honest review: https://r.example/abc123");
     expect(root.textContent).toContain("Reply STOP to opt out.");
   });

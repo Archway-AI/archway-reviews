@@ -297,9 +297,10 @@ describe("review card", () => {
     expect(html).not.toContain("font-mono");
   });
 
-  it("collapses a long body behind Read full review", () => {
+  it("collapses a long body behind Read full review", async () => {
     const view = mount(<ReviewCard item={card} formatTime={() => "-"} />);
     mounted.push(view);
+    await settle();
     const body = () => view.container.querySelector("[data-review-body]")?.textContent ?? "";
     expect(body()).not.toContain("Final words here.");
     expect(body().length).toBeLessThanOrEqual(321);
@@ -309,13 +310,14 @@ describe("review card", () => {
     expect(body()).not.toContain("Final words here.");
   });
 
-  it("opens the drawer from the card and keeps buttons from double-opening", () => {
+  it("opens the drawer from the card and keeps buttons from double-opening", async () => {
     const onOpen = vi.fn();
     const onReply = vi.fn();
     const view = mount(
       <ReviewCard item={card} formatTime={() => "-"} onOpen={onOpen} onReply={onReply} />,
     );
     mounted.push(view);
+    await settle();
     click(view.container.querySelector("[data-review-card]") as HTMLElement);
     expect(onOpen).toHaveBeenCalledTimes(1);
     click(byText(view.container, "button", "Reply"));
