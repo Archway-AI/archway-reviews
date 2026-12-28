@@ -63,14 +63,16 @@ process.exitCode = matched ? 0 : 1;
 
 def snapshots(count, case):
     # Count the union, including subjects present only in inventory.
-    # Leave a common row so even an inventory-only case has two nonempty snapshots.
-    pairs = min(9, (count - 1) // 2)
+    pairs = min(9, count // 2)
     if case in ("no-pairs", "mismatch"):
         pairs = 0
     elif case == "sparse":
         pairs = max(1, count // 10000)
     elif case == "dense":
         pairs = count // 2
+    elif case == "inventory-only":
+        # Probe the sorted catalog at scale while keeping both snapshots nonempty.
+        pairs = (count - 1) // 2
     source, candidate, inventory = {}, {}, set()
     digits = ("2", "00", "1", "10", "02", "0", "00000000000000000003", "011", "9")
     mixed = (("s", "c"), ("i", "sc"), ("si", "ci"), ("sci", "i"))
