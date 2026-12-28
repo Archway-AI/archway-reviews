@@ -185,6 +185,44 @@ Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha25
 
 Run `python3 tools/reviews-ratings/benchmark.py --summaries --pairs 21` with a release build. It checks the full and summary bytes against generated expectations, alternates run order, and measures elapsed time, CPU, peak RSS and output size separately. A clean comparison can produce a shorter full report. The summary is most useful for widespread differences or when a report should omit subject keys.
 
+## Check independently collected star counts
+
+The source export and imported review file can agree on the same incorrect distribution. Collect a separate five-bucket distribution for every subject in the approved selection at the same cutoff. Include explicit zero rows. Keep the evidence for how those counts were collected. Recomputing them from the export cannot establish independence.
+
+Prepare two separately approved [receipts](#bind-the-files-to-an-approved-migration). The first compares the export to the imported snapshot. The second uses the independent count pages as its source and the **exact export pages** from the first receipt as its candidate. The second receipt must repeat the same ordered inventory digests, tenant, installation generation, host, shop, vendor, account and cutoff. A one-page inventory can use v1 or v2. Both receipts need the same selection. If only product counts are available, use a complete product-only comparison and record which store and group checks are still outstanding.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json imported.json \
+  --inventory catalog.json --receipt import.json "$IMPORT_RECEIPT_SHA256" \
+  --control independent.json counts.json "$COUNTS_RECEIPT_SHA256"
+```
+
+Put `--control` immediately after the first digest. Append any extra pages with `--source-part`, `--candidate-part`, `--inventory-part` and `--control-part` in their respective receipt orders. Pass each export page once. Each stream has its own limits of 64 pages, 64 MiB and 300,000 subjects. Use a single reporting option per invocation. Keep all files, approvals and reports private to the tenant.
+
+Require a complete `archway.reviews.rating-control.v1` report, both approved receipt digests and exit status 0. Inspect **top-level** `matched`. The nested `summary` is the original import comparison and can match even when the independent check fails. The second digest is `control.receiptSha256`.
+
+- `control.subjects` counts the separately supplied subjects. `missingFromControl` counts export keys missing from those counts. `onlyInControl` counts keys missing from the export.
+- `ratingDelta` counts shared subjects with any differing bucket. `changedSubjectsByStar` counts affected subjects separately for stars one through five. Opposite movements on two products cannot cancel.
+- `control.matchesSource` requires exactly the same keys and buckets as the source export. The outer result also requires a matching imported snapshot and complete catalog coverage.
+
+Exit 1 means a discrepancy. Exit 2 means no usable comparison. Keep the migration on hold in either case. To investigate, use the existing private triage report on the mismatched pair, using the corresponding approved receipt and pages. The control report exposes no subject keys. `independenceVerified` is always false. File agreement alone cannot verify the origin or completeness of the count data or authorize a switch. Older builds can run the two pinned comparisons separately.
+
+### Measured cost of the control check
+
+Build the Rust CLI in release mode, then run `python3 -B tools/reviews-ratings/benchmark_control.py --pairs 101`. The benchmark generates matching source, import and inventory files. It independently calculates the expected answers in Python. Every invocation must return the exact expected JSON and exit code. The second receipt covers matching counts, two products with offsetting differences or a completely separate key set. The two comparisons read six streams in total. The combined run reads four and starts one process.
+
+For these fixtures the catalog exactly matches the source. On other inputs, a separate comparison using the second receipt also checks the catalog, while `control.matchesSource` only checks agreement with the export. Always require both comparisons to pass when using the separate commands.
+
+The Mac mini ran `78429700` with two warmup pairs and 101 measured pairs per case, alternating order. Each line below covers 100,001 subjects. Time includes process launch and output. Sequential CPU is summed, and sequential peak memory is the larger process peak.
+
+| Counts                            | Two runs p50 / p95 / p99 in ms | Combined p50 / p95 / p99 in ms | Median CPU in ms, two / combined | Median peak RSS in KiB, two / combined |
+| --------------------------------- | ------------------------------ | ------------------------------ | -------------------------------- | -------------------------------------- |
+| Match                             | 118.83 / 130.29 / 142.92       | 81.23 / 87.63 / 93.72          | 116.36 / 79.90                   | 23,344 / 23,344                        |
+| Opposing errors, 64 control pages | 127.74 / 139.01 / 144.82       | 85.22 / 95.08 / 98.55          | 125.16 / 83.85                   | 31,056 / 23,392                        |
+| Disjoint keys                     | 125.71 / 130.98 / 133.35       | 83.38 / 88.47 / 98.80          | 123.04 / 82.09                   | 52,368 / 32,832                        |
+
+One run finished first in all 303 large pairs. Its report grew by 73 to 78 bytes relative to the two summaries together. Extra keys require duplicate tracking until the control stream finishes. The benchmark uses synthetic local files on a shared machine. It cannot predict remote storage time or merchant import throughput.
+
 ## Find products with few reviews
 
 After reconciling the selection, an operator can count products below a chosen review count. This offline check uses the approved cutoff and catalog. Include an explicit five-zero row on each side for each product that truly has no reviews. Omitting it creates a discrepancy. Keep the results private.
