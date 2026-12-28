@@ -147,8 +147,8 @@ it.runIf(process.env.REVIEWS_FEATURE_PUBLIC_PROFILE === "1" && !process.env.TEST
           const percentile = (p: number) => sorted[Math.ceil(p * times.length) - 1];
           // Inspect the actual read as the application role, outside the timed samples.
           const sql = counter.statements[2]!;
-          const { rows } = await withRepeatableReadTenantTransaction(pool, shop.id, (db) =>
-            db.query("explain (analyze,buffers,timing off,format json) " + sql, [
+          const { rows } = await withRepeatableReadTenantTransaction(pool, shop.id, (tx) =>
+            tx.query("explain (analyze,buffers,timing off,format json) " + sql, [
               shop.id,
               shop.publicKey,
             ]),
