@@ -199,7 +199,17 @@ try {
     await page.keyboard.press("ArrowRight");
     await page.waitForFunction((v) => v.dataset.seeked && !v.seeking, player);
     const { first, latest, frames, seeked } = await player.evaluate((v) => ({ ...v.dataset }));
-    assert.ok(Number(frames) >= 2 && Number(seeked) > before + 1);
+    assert.ok(
+      Number(frames) >= 2 && Number(seeked) > before + 1,
+      JSON.stringify({
+        first,
+        latest,
+        frames,
+        before,
+        seeked,
+        duration: await player.evaluate((v) => v.duration),
+      }),
+    );
     assert.ok(
       await player.evaluate(
         (v) => v.isConnected && !v.paused && v.getRootNode().activeElement === v,
