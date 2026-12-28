@@ -20,8 +20,8 @@ export interface ProductCoverage {
 /**
  * Match exact keys first so a prefixed name cannot duplicate its own summary.
  * A plain name alone labels an older Okendo key, not an extra zero-count product.
- * Prefer plain names for old reviews. Separate equality probes on the limited page
- * keep both lookups on the composite key even when the store owns most names.
+ * Only retain the name-only keys and a limited page between reads of the summary.
+ * Compute aliases before lookup so both name probes use tenant and product keys under RLS.
  */
 export async function productCoverage(
   db: Pick<Db, "query">,
@@ -30,38 +30,47 @@ export async function productCoverage(
   limit: number,
 ): Promise<{ items: ListedProduct[]; coverage: ProductCoverage } | undefined> {
   const { rows } = await db.query<{ items: ListedProduct[]; coverage: ProductCoverage }>(
-    `with known as materialized (
-       select coalesce(s.product_id, n.product_id) as product_id,
-              coalesce(s.published_count, 0) as reviews, s.product_id is not null as has_summary
-       from (select product_id, published_count from product_rating_summary where tenant_id = $1) s
-       full join (select product_id from product_name where tenant_id = $1) n
-         on s.product_id = n.product_id
-       where s.product_id is not null or n.product_id !~ '^[0-9]{1,20}$'
-         or not exists (
+    `with names_only as materialized (
+       select n.product_id
+       from product_name n where n.tenant_id = $1
+         and not exists (
+           select 1 from product_rating_summary s
+           where s.tenant_id = $1 and s.product_id = n.product_id
+         )
+         and (n.product_id !~ '^[0-9]{1,20}$' or not exists (
            select 1 from product_rating_summary legacy
            where legacy.tenant_id = $1 and legacy.product_id = 'shopify-' || n.product_id
-         )
-     ), page as (
-       select product_id, reviews, has_summary from known where reviews < $2
+         ))
+     ), page as materialized (
+       select product_id, reviews,
+         case when has_summary and product_id ~ '^shopify-[0-9]{1,20}$'
+           then substr(product_id, 9) end as plain_id
+       from (
+         select product_id, published_count as reviews, true as has_summary
+         from product_rating_summary where tenant_id = $1 and published_count < $2
+         union all
+         select product_id, 0, false from names_only
+       ) candidates
        order by reviews, product_id collate "C" limit $3
      )
      select (
-       select json_build_object('below', $2::int, 'known', count(*),
-         'zero', count(*) filter (where reviews = 0),
-         'belowThreshold', count(*) filter (where reviews < $2)) from known
+       select json_build_object('below', $2::int, 'known', count(*) + extra.n,
+         'zero', count(*) filter (where published_count = 0) + extra.n,
+         'belowThreshold', count(*) filter (where published_count < $2) + extra.n)
+       from product_rating_summary where tenant_id = $1
      ) as coverage, coalesce((
        select json_agg(json_build_object(
          'productId', p.product_id, 'reviewCount', p.reviews,
          'name', coalesce(
-           case when p.has_summary and p.product_id ~ '^shopify-[0-9]{1,20}$' then
-             (select name from product_name
-              where tenant_id = $1 and product_id = substr(p.product_id, 9)) end,
+           case when p.plain_id is not null then
+             (select name from product_name where tenant_id = $1 and product_id = p.plain_id) end,
            (select name from product_name where tenant_id = $1 and product_id = p.product_id)
          )
        ) order by p.reviews, p.product_id collate "C")
        from page p
      ), '[]') as items
-     from tenant t where t.id = $1
+     from tenant t cross join (select count(*) as n from names_only) extra
+     where t.id = $1
        and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
        and not exists (select 1 from host_install i where i.tenant_id = t.id
          and (i.install_state <> 'installed' or i.uninstalled_at is not null))`,
