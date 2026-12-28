@@ -29,6 +29,7 @@ export function list<T>(value: unknown, parse: (item: unknown) => T | null): T[]
   return out;
 }
 
+/** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
 export function parseCustomQuestion(value: unknown): CustomQuestion | null {
   if (!isRec(value)) return null;
   const attributeKey = str(value.attributeKey);

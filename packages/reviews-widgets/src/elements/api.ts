@@ -302,6 +302,10 @@ function valueCounts(pairs: readonly (readonly [unknown, unknown])[]) {
   });
 }
 
+function attributeCounts(field: unknown) {
+  return list(field, (item) => (isRec(item) ? item : null));
+}
+
 /**
  * One buyer attribute, from either source. A W1-C rollup (`/attribute-summary`) carries `kind`:
  * a scale has `scaleHistogram` and `scaleLabels`, a choice has `optionCounts`. A legacy
@@ -313,7 +317,6 @@ function parseAttribute(value: unknown): AttributeSummary | null {
   const label = str(value.label);
   const totalResponses = count(value.totalResponses);
   if (!attributeKey || !label || !totalResponses) return null;
-  const items = (field: unknown) => list(field, (item) => (isRec(item) ? item : null));
   let pairs: (readonly [unknown, unknown])[];
   if (value.kind === "scale_1_5") {
     const l = isRec(value.scaleLabels) ? value.scaleLabels : {};
@@ -323,9 +326,9 @@ function parseAttribute(value: unknown): AttributeSummary | null {
       histogram[i],
     ]);
   } else if (value.optionCounts) {
-    pairs = items(value.optionCounts).map((o) => [o.option, o.count]);
+    pairs = attributeCounts(value.optionCounts).map((o) => [o.option, o.count]);
   } else {
-    pairs = items(value.valueCounts).map((v) => [v.value, v.count]);
+    pairs = attributeCounts(value.valueCounts).map((v) => [v.value, v.count]);
   }
   return {
     attributeKey,
@@ -344,14 +347,13 @@ function parseAiSummary(value: unknown): AiSummary | null {
   if (!isRec(value)) return null;
   const summaryText = str(value.summaryText);
   if (!summaryText) return null;
-  const strings = (items: unknown) => list(items, str);
   return {
     summaryText,
     sourceReviewCount: count(value.sourceReviewCount),
     minRatingSeen: toStar(num(value.minRatingSeen) ?? 1),
     maxRatingSeen: toStar(num(value.maxRatingSeen) ?? 5),
-    positiveThemes: strings(value.positiveThemes),
-    criticalThemes: strings(value.criticalThemes),
+    positiveThemes: list(value.positiveThemes, str),
+    criticalThemes: list(value.criticalThemes, str),
   };
 }
 
@@ -382,7 +384,6 @@ function parseRollup(value: unknown): GroupRollup | null {
   };
 }
 
-/** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
 function parseVote(value: unknown): VoteCounts | null {
   if (!isRec(value)) return null;
   const yes = num(value.helpfulYesCount);
