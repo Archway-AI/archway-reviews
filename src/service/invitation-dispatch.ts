@@ -16,6 +16,7 @@ import { isTenantInactiveError } from "../domain/errors.ts";
 import type { RequestStep } from "../domain/request.ts";
 import { requestItems } from "../domain/request-preview.ts";
 import type { RequestPolicyConfig } from "../domain/reviews-profile.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
   isSuppressedInDb,
@@ -24,6 +25,7 @@ import {
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
+import { InvitationDispatchRemovedError } from "./sender-stores.ts";
 
 export interface InvitationBilling {
   /** First-order quota and custom resolvers that can require a separate connection. */
@@ -47,6 +49,7 @@ export function invitationDispatch(
   order: ReviewRequestOrderRow,
   invitation: {
     requestId: string;
+    step: RequestStep;
     policy: RequestPolicyConfig;
     offer: InvitationOffer | null;
     billing: InvitationBilling;
@@ -61,6 +64,7 @@ export function invitationDispatch(
   suppressionEmailHmacs?: readonly string[],
 ): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
   const { tenantId, orderId, customerId, emailHmac } = order;
+  const productIds = invitation.items.map((item) => item.productId);
   const recipientEmailHmacs = suppressionEmailHmacs?.length
     ? suppressionEmailHmacs
     : emailHmac
@@ -71,10 +75,33 @@ export function invitationDispatch(
   // A replayed sender receipt cannot inherit a more permissive policy.
   // Bind the next step to this provider call in both persisted and live results.
   let dispatched = false;
-  function withPlan(result: SendEmailResult) {
+  function withPlan(result: SendEmailResult, target: "receipt" | "workflow") {
     if (!dispatched || !result.ok || (result.status !== "sent" && result.status !== "queued"))
       return result;
-    return { ...result, invitationNextStep: invitation.plannedNextStep };
+    const planned = { ...result, invitationNextStep: invitation.plannedNextStep };
+    if (target === "workflow") return planned;
+
+    // Only these adapters carry the rendered product links. Klaviyo sends an
+    // event and shares Resend's transport label. A bypassed adapter is null.
+    const adapter = invitation.senderAdapter;
+    const rendered =
+      (result.provider === "resend" && (adapter === "resend" || adapter === "campaigns")) ||
+      (result.provider === "ses_tenant" && adapter === "ses_tenant");
+    if (
+      invitation.step === "first" &&
+      rendered &&
+      result.provider === provider.provider &&
+      productIds.length > 0 &&
+      productIds.length <= 7 &&
+      productIds.every((id) => typeof id === "string" && isSafeKey(id)) &&
+      new Set(productIds).size === productIds.length
+    ) {
+      return { ...planned, invitationAdapter: adapter, invitationProductIds: productIds };
+    }
+    // Preserve adapter evidence for bounce attribution, including reminders.
+    return result.status === "sent" && result.provider === "resend"
+      ? { ...planned, invitationAdapter: adapter }
+      : planned;
   }
 
   return {
@@ -147,14 +174,7 @@ export function invitationDispatch(
                 and product_id = any($3::text[])
                 and (author_customer_id = $4 or author_email_hmac = any($5::text[]))
              limit 1`,
-            [
-              tenantId,
-              orderId,
-              invitation.items.map((item) => item.productId),
-              customerId,
-              recipientEmailHmacs,
-              invitation.requestId,
-            ],
+            [tenantId, orderId, productIds, customerId, recipientEmailHmacs, invitation.requestId],
           );
           if (reviewed.rows[0]?.withheld) return { reason: "paused" } as const;
           if (reviewed.rows.length) return { reason: "already_reviewed" } as const;
@@ -183,13 +203,7 @@ export function invitationDispatch(
                 deliveryId = params.deliveryId;
               },
               recordResult(result, options) {
-                // Resend, Campaigns and Klaviyo share the transport label. The
-                // scheduled policy can differ from the one checked at dispatch.
-                if (result.ok && result.status === "sent" && result.provider === "resend") {
-                  const receipt = { ...result, invitationAdapter: invitation.senderAdapter };
-                  return ctx.recordResult(withPlan(receipt), options);
-                }
-                return ctx.recordResult(withPlan(result), options);
+                return ctx.recordResult(withPlan(result, "receipt"), options);
               },
               async markDispatchUnknown() {
                 // sender-port treats every provider exception as ambiguous. Only this local
@@ -197,14 +211,15 @@ export function invitationDispatch(
                 if (!blocked) await ctx.markDispatchUnknown();
               },
             });
-            return withPlan(outcome);
+            return withPlan(outcome, "workflow");
           } catch (error) {
-            // The store refused the claim: shop/redact has begun. Nothing was sent and nothing is
-            // recorded, since shop/redact erases these rows.
-            if (!deliveryId && isTenantInactiveError(error)) {
+            // Either shop or customer erasure can invalidate the request
+            // between rendering and claiming. No delivery may start or retry.
+            const removed = error instanceof InvitationDispatchRemovedError;
+            if (!deliveryId && (removed || isTenantInactiveError(error))) {
               return {
                 ok: false,
-                deliveryId: "tenant_inactive",
+                deliveryId: removed ? "invitation_removed" : "tenant_inactive",
                 provider: provider.provider,
                 status: "paused_deliverability",
               };

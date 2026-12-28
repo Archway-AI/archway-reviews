@@ -10,11 +10,13 @@ import {
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError, tenantInactiveError } from "../domain/errors.ts";
+import { REQUEST_STEPS } from "../domain/request.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { lockTenantState } from "../store/tenants.ts";
+import { lockTenantRedactionGateShared, lockTenantState } from "../store/tenants.ts";
 
 export class ReplyDispatchRemovedError extends Error {}
+export class InvitationDispatchRemovedError extends Error {}
 
 function parseScopedWorkspaceId(scopedKey: string): string {
   const sep = scopedKey.indexOf(":");
@@ -95,6 +97,37 @@ function toUnknownRecord(current: SendIdempotencyRecord): SendIdempotencyRecord 
   };
 }
 
+// New claims and preflight refusals both carry recipient data. Take the
+// shared redaction gate after the tenant lock, then check the exact request
+// in a fresh snapshot. A concurrent scrub must see and remove our insert.
+async function insertInvitation(
+  db: Db,
+  tenantId: string,
+  scopedKey: string,
+  record: SendIdempotencyRecord,
+  now: Date,
+): Promise<"inserted" | "conflict" | "removed"> {
+  const requestId = scopedKey.split(":")[2];
+  if (!requestId || !isUuid(requestId) || record.workspaceId !== tenantId) return "removed";
+  await lockTenantRedactionGateShared(db, tenantId);
+  const { rows } = await db.query<{ identified: boolean; inserted: boolean }>(
+    `with identified as materialized (
+       select tenant_id from request
+       where tenant_id = $1 and id = $5 and email_hmac is not null and email_key_id is not null
+         and tenant_id::text || ':reviews:' || id::text || ':' || step::text = $2
+       for share
+     ), inserted as (
+       insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
+       select tenant_id, $2, $3::jsonb, $4 from identified
+       on conflict (tenant_id, scoped_key) do nothing returning 1
+     )
+     select exists(select from identified) as identified, exists(select from inserted) as inserted`,
+    [tenantId, scopedKey, JSON.stringify(record), now, requestId],
+  );
+  if (!rows[0]?.identified) return "removed";
+  return rows[0].inserted ? "inserted" : "conflict";
+}
+
 /**
  * Durable PostgreSQL 18 FORCE RLS send-idempotency store for `@archwayai/sender-port`.
  * Uses atomic `INSERT ... ON CONFLICT DO NOTHING` before dispatch so concurrent workers across
@@ -108,8 +141,10 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
     scopedKey: string,
   ): Promise<SendIdempotencyRecord | null> {
     return withTenantTransaction(pool, tenantId, async (db) => {
+      // Product evidence belongs only to the stored receipt. A retry can
+      // resume pending sender work or return the result directly to a caller.
       const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
-        `select record
+        `select record #- '{result,invitationProductIds}' as record
          from mail_send_idempotency
          where tenant_id = $1 and scoped_key = $2`,
         [tenantId, scopedKey],
@@ -135,6 +170,38 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           }
         }
 
+        const invitation =
+          scopedKey.startsWith(`${tenantId}:reviews:`) &&
+          REQUEST_STEPS.some((step) => scopedKey.endsWith(`:${step}`));
+        let claim: SendIdempotencyRecord | null = null;
+        // A pending event can resume in a new worker. Both that worker and
+        // the sender must still own the delivery whose flags they advance.
+        async function markCompleted(field: "sentRecorded" | "eventPublished") {
+          const observed = claim ?? (cached?.state === "completed" ? cached : null);
+          let identity = null;
+          if (invitation) {
+            if (observed?.workspaceId !== tenantId || !observed.deliveryId || !observed.provider)
+              return;
+            identity = {
+              workspaceId: tenantId,
+              provider: observed.provider,
+              deliveryId: observed.deliveryId,
+            };
+          }
+          const updated =
+            field === "sentRecorded"
+              ? "jsonb_set(record, '{sentRecorded}', 'true'::jsonb, true)"
+              : `(record - 'pendingEvent') || '{"eventPublished":true}'::jsonb`;
+          await withTenantTransaction(pool, tenantId, async (db) => {
+            if (!(await lockUnredactedTenant(db, tenantId))) return;
+            await db.query(
+              `update mail_send_idempotency set record = ${updated}, updated_at = $3
+               where tenant_id = $1 and scoped_key = $2 and record->>'state' = 'completed'
+                 and ($4::jsonb is null or record @> $4::jsonb)`,
+              [tenantId, scopedKey, clock.now(), identity],
+            );
+          });
+        }
         return run({
           existing: cached,
           async markDispatchStarted({
@@ -167,6 +234,17 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
             };
             const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
               if (!(await lockUnredactedTenant(db, tenantId))) throw tenantInactiveError();
+              if (invitation) {
+                const outcome = await insertInvitation(
+                  db,
+                  tenantId,
+                  scopedKey,
+                  record,
+                  clock.now(),
+                );
+                if (outcome === "removed") throw new InvitationDispatchRemovedError();
+                return outcome === "inserted";
+              }
               if (!(await lockReplyForSend(db, tenantId, scopedKey)))
                 throw new ReviewError("not_found");
               const { rowCount } = await db.query(
@@ -180,6 +258,7 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
             if (!claimed) {
               throw new ActiveDispatchInFlightError(scopedKey);
             }
+            if (invitation) claim = record;
           },
           async markDispatchUnknown() {
             await withTenantTransaction(pool, tenantId, async (db) => {
@@ -193,6 +272,17 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
               );
               const current = rows[0]?.record;
               if (!current || current.state !== "dispatching") return;
+              if (invitation) {
+                const observed = claim ?? cached;
+                if (
+                  observed?.state !== "dispatching" ||
+                  observed.workspaceId !== tenantId ||
+                  current.workspaceId !== tenantId ||
+                  current.deliveryId !== observed.deliveryId ||
+                  current.provider !== observed.provider
+                )
+                  return;
+              }
               await db.query(
                 `update mail_send_idempotency
                  set record = $3::jsonb, updated_at = $4
@@ -204,14 +294,18 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
           async recordResult(result, options) {
             await withTenantTransaction(pool, tenantId, async (db) => {
               if (!(await lockUnredactedTenant(db, tenantId))) return;
-              const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
-                `select record
-                 from mail_send_idempotency
-                 where tenant_id = $1 and scoped_key = $2
-                 for update`,
-                [tenantId, scopedKey],
-              );
-              const existing = rows[0]?.record;
+              let existing = claim ?? undefined;
+              if (!invitation) {
+                const { rows } = await db.query<{ record: SendIdempotencyRecord }>(
+                  `select record
+                   from mail_send_idempotency
+                   where tenant_id = $1 and scoped_key = $2
+                   for update`,
+                  [tenantId, scopedKey],
+                );
+                existing = rows[0]?.record;
+              }
+              const workspaceId = options?.workspaceId ?? existing?.workspaceId ?? tenantId;
               // An accepted reply always had a dispatch. Customer redaction can
               // remove it before erasing the review itself. Never recreate it.
               if (!existing && result.ok && scopedKey.startsWith(`${tenantId}:reply:`)) {
@@ -221,7 +315,6 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
               // delete that row, so an import holding the review need not block
               // recording acceptance. Only a new row needs the parent lock.
               if (!existing && !(await lockReplyForSend(db, tenantId, scopedKey))) return;
-              const workspaceId = options?.workspaceId ?? existing?.workspaceId ?? tenantId;
               const occurredAtMs =
                 options?.occurredAtMs ?? existing?.occurredAtMs ?? clock.now().getTime();
               const countsForDeliverability =
@@ -245,44 +338,42 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
                   ? { pendingEvent: options.pendingEvent }
                   : {}),
               };
+              if (invitation) {
+                if (!claim) {
+                  if (!cached && !result.ok)
+                    await insertInvitation(db, tenantId, scopedKey, record, clock.now());
+                  return;
+                }
+                if (
+                  workspaceId !== tenantId ||
+                  result.deliveryId !== claim.deliveryId ||
+                  result.provider !== claim.provider
+                )
+                  return;
+                // A second worker can mark a pending delivery unknown. Only
+                // its owner can resolve it. Never recreate an erased receipt.
+                await db.query(
+                  `update mail_send_idempotency set record = $3::jsonb, updated_at = $4
+                   where tenant_id = $1 and scoped_key = $2
+                     and record->>'state' in ('dispatching','unknown')
+                     and record->'workspaceId' = $3::jsonb->'workspaceId'
+                     and record->'deliveryId' = $3::jsonb->'deliveryId'
+                     and record->'provider' = $3::jsonb->'provider'`,
+                  [tenantId, scopedKey, JSON.stringify(record), clock.now()],
+                );
+                return;
+              }
               await db.query(
                 `insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
                  values ($1, $2, $3::jsonb, $4)
                  on conflict (tenant_id, scoped_key) do update set
-                   record = excluded.record,
-                   updated_at = excluded.updated_at`,
+                   record = excluded.record, updated_at = excluded.updated_at`,
                 [tenantId, scopedKey, JSON.stringify(record), clock.now()],
               );
             });
           },
-          async markSentRecorded() {
-            await withTenantTransaction(pool, tenantId, async (db) => {
-              if (!(await lockUnredactedTenant(db, tenantId))) return;
-              await db.query(
-                `update mail_send_idempotency
-                 set record = jsonb_set(record, '{sentRecorded}', 'true'::jsonb, true),
-                     updated_at = $3
-                 where tenant_id = $1
-                   and scoped_key = $2
-                   and record->>'state' = 'completed'`,
-                [tenantId, scopedKey, clock.now()],
-              );
-            });
-          },
-          async markEventPublished() {
-            await withTenantTransaction(pool, tenantId, async (db) => {
-              if (!(await lockUnredactedTenant(db, tenantId))) return;
-              await db.query(
-                `update mail_send_idempotency
-                 set record = (record - 'pendingEvent') || '{"eventPublished":true}'::jsonb,
-                     updated_at = $3
-                 where tenant_id = $1
-                   and scoped_key = $2
-                   and record->>'state' = 'completed'`,
-                [tenantId, scopedKey, clock.now()],
-              );
-            });
-          },
+          markSentRecorded: () => markCompleted("sentRecorded"),
+          markEventPublished: () => markCompleted("eventPublished"),
         });
       })().finally(() => {
         inFlight.delete(scopedKey);

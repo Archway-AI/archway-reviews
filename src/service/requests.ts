@@ -1115,6 +1115,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               offer,
               billing,
               requestId,
+              step,
               policyVersion,
               plannedNextStep: nextRequestStep(step, policy.reminders),
               items,
