@@ -73,9 +73,23 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   return { storefrontBase, publisherName };
 }
 
-export interface DeliveryRead {
-  readonly kind: "snapshot" | "removal";
-  readonly generation: string;
+export type DeliveryRead =
+  | { kind: "snapshot"; generation: string }
+  | { kind: "removal"; generation: string; enrich: boolean };
+
+/** The dispatcher can defer this batch once the failing transaction has rolled back. */
+export class FeedPlanUnavailable extends Error {
+  constructor(cause: unknown) {
+    super("Feed plan unavailable", { cause });
+  }
+}
+
+export async function deliveryPlan(getPlan: () => Promise<TenantEntitlements>) {
+  try {
+    return await getPlan();
+  } catch (error) {
+    throw new FeedPlanUnavailable(error);
+  }
 }
 
 type FeedRequest =
@@ -212,6 +226,8 @@ export async function readFeedSnapshot(
   const { pool, clock } = deps;
   const selection = eligibleReviews(tenantId, channel, request);
   const removal = request.kind === "removal";
+  const plan =
+    request.kind === "snapshot" ? deliveryPlan : (get: () => Promise<TenantEntitlements>) => get();
   let generation = request.kind === "pull" ? undefined : request.generation;
 
   async function authorized(db: Db) {
@@ -220,10 +236,9 @@ export async function readFeedSnapshot(
     generation ??= tenant.lifecycleGeneration;
     if (tenant.lifecycleGeneration !== generation) return false;
     if (removal) return true;
-    if (deps.getEntitlementsInTx) {
-      const plan = await deps.getEntitlementsInTx(db, tenantId);
-      if (!allowsSyndicationChannel(plan, channel)) return false;
-    }
+    const inTx = deps.getEntitlementsInTx;
+    if (inTx && !allowsSyndicationChannel(await plan(() => inTx(db, tenantId)), channel))
+      return false;
     if (request.kind !== "pull") return true;
     const token = await db.query(
       `select 1 from feed_token
@@ -241,10 +256,10 @@ export async function readFeedSnapshot(
   if (lookup) {
     if (generation === undefined && !(await withTenantTransaction(pool, tenantId, authorized)))
       return null;
-    if (!allowsSyndicationChannel(await lookup(tenantId), channel)) return null;
+    if (!allowsSyndicationChannel(await plan(() => lookup(tenantId)), channel)) return null;
   }
   let catalog: ReadonlyMap<string, CatalogProductMeta> = new Map();
-  if (deps.catalog && !removal) {
+  if (deps.catalog && (!removal || request.enrich)) {
     // Never hold a pooled connection or public content across the catalog wait.
     const ids = await withTenantTransaction(pool, tenantId, async (db) => {
       if (!(await authorized(db))) return null;
@@ -256,7 +271,8 @@ export async function readFeedSnapshot(
         ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
         ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
       });
-      if (lookup && !allowsSyndicationChannel(await lookup(tenantId), channel)) return null;
+      if (lookup && !allowsSyndicationChannel(await plan(() => lookup(tenantId)), channel))
+        return null;
     }
   }
 

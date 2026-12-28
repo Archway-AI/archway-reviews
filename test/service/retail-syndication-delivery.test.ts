@@ -9,6 +9,7 @@ import {
   isValidBatchKey,
   signSyndicationPayload,
 } from "../../src/domain/retail-syndication-delivery.ts";
+import type { CatalogProductMeta } from "../../src/service/catalog-and-media-import.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import {
@@ -829,7 +830,8 @@ function removedIds(body: string) {
 function deliveryWithPlan(
   rec: Recorder,
   status: () => "active" | "cancelled",
-  onLookup: (stage: "catalog" | "dns") => Promise<void>,
+  onLookup: (stage: "catalog" | "dns", ids?: readonly string[]) => Promise<void>,
+  products: readonly CatalogProductMeta[] = [],
 ) {
   const shared = {
     pool: w.pool,
@@ -840,9 +842,11 @@ function deliveryWithPlan(
   const syndicationFeed = createSyndicationFeedService({
     ...shared,
     catalog: {
-      async resolveProducts() {
-        await onLookup("catalog");
-        return new Map();
+      async resolveProducts(_tenantId, ids) {
+        await onLookup("catalog", ids);
+        return new Map(
+          products.filter((p) => ids.includes(p.productId)).map((p) => [p.productId, p] as const),
+        );
       },
     },
     onCatalogError: (error) => catalogErrors.push(error),
@@ -864,6 +868,72 @@ function deliveryWithPlan(
 }
 
 describe("retail delivery authorization across lookups", () => {
+  it.each(["disabled", "edited", "plan at render", "plan at send"])(
+    "leaves the snapshot pending and unsent if the target or plan changes (%s)",
+    async (change) => {
+      const { id } = await w.tenant();
+      await publishedProductReview(id, "prod-hold", 1, "hold");
+      const rec = recorder();
+      const setup = deliveryService(rec);
+      const target = await pushTarget(setup, id, "powerreviews");
+      const queued = await setup.enqueueDelivery(id, target.id, { batchKey: "verify-at-send" });
+      const plan = resolveEntitlements({ planTier: "scale", status: "active" });
+      const unavailable = new Error("plan temporarily unavailable");
+      const errors: unknown[] = [];
+      let resolved = false;
+      const shared = {
+        pool: w.pool,
+        clock: w.clock,
+        getEntitlements: async () => plan,
+        getEntitlementsInTx: async () => {
+          if (change === "plan at render" || (change === "plan at send" && resolved))
+            throw unavailable;
+          return plan;
+        },
+      };
+      const service = createRetailSyndicationDeliveryService({
+        ...shared,
+        keyring: keyringK1,
+        syndicationFeed: createSyndicationFeedService(shared),
+        onEntitlementsError: (error) => errors.push(error),
+        async resolveHostIps() {
+          if (change === "disabled")
+            await setup.disableTarget(id, target.id, { expectedUpdatedAt: target.updatedAt });
+          if (change === "edited")
+            await setup.upsertTarget(id, {
+              partner: "powerreviews",
+              channel: "retail_syndication",
+              transport: "https_push",
+              endpointUrl: "https://powerreviews.example.com/changed",
+              expectedUpdatedAt: target.updatedAt.toISOString(),
+            });
+          resolved = true;
+          return [PUBLIC_IP];
+        },
+        async transportImpl(request) {
+          rec.requests.push(request);
+          return { status: 200 };
+        },
+      });
+      expect(await service.dispatchDueDeliveries(id)).toEqual({
+        claimed: 1,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(errors).toEqual(change.startsWith("plan") ? [unavailable] : []);
+      expect(resolved).toBe(change !== "plan at render");
+      expect(rec.requests).toEqual([]);
+      expect(await deliveryRow(queued.deliveryId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        nextAttemptAt: w.clock.now(),
+        lastError: null,
+      });
+      expect(await leasedTargets(id)).toBe(0);
+    },
+  );
+
   it.each([
     ["reinstall", "catalog"],
     ["reinstall", "dns"],
@@ -912,6 +982,55 @@ describe("retail delivery authorization across lookups", () => {
       payloadSha256: queued.payloadSha256,
     });
     expect(await leasedTargets(id)).toBe(0);
+  });
+
+  it("preserves the surviving product's catalog identity on an entitled PowerReviews removal", async () => {
+    const { id } = await w.tenant("pr-retained.myshopify.com");
+    const removed = await publishedProductReview(id, "111", 5, "catalog-gone");
+    const kept = await publishedProductReview(id, "222", 1, "catalog-kept");
+    const mug = (productId: string, handle: string, gtin: string): CatalogProductMeta => ({
+      productId,
+      title: `Mug ${handle}`,
+      handle,
+      productUrl: `https://store.example.com/products/${handle}`,
+      sku: `SKU-${handle}`,
+      gtin,
+      brand: null,
+      mpn: null,
+    });
+    const rec = recorder();
+    const lookups: string[][] = [];
+    const { service, catalogErrors } = deliveryWithPlan(
+      rec,
+      () => "active",
+      async (_stage, ids) => {
+        if (ids) lookups.push([...ids]);
+      },
+      [mug("111", "silver", "5901234123457"), mug("222", "blue", "4006381333931")],
+    );
+    const target = await pushTarget(service, id, "powerreviews");
+    await service.enqueueDelivery(id, target.id, { batchKey: "with-catalog" });
+    expect(await service.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+    const reviews = (xml: string) => xml.match(/<review id="[^"]+">[\s\S]*?<\/review>/g) ?? [];
+    const before = reviews(rec.requests[0]!.body);
+    expect(before).toHaveLength(2);
+    expect(rec.requests[0]!.body).toContain(`<review id="${removed}">`);
+    const retained = before.find((row) => row.startsWith(`<review id="${kept}">`));
+    expect(retained).toContain("<sku>SKU-blue</sku>");
+    expect(retained).toContain("<gtin>4006381333931</gtin>");
+    expect(retained).toMatch(/<url>[^<]*\/products\/blue<\/url>/);
+
+    const priorLookups = lookups.length;
+    await w.core.eraseReview(id, removed);
+    expect(await service.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(rec.requests.map(batchKeyOf)).toEqual(["with-catalog", `removal#erase:${removed}`]);
+    expect(catalogErrors).toEqual([]);
+    expect(lookups.slice(priorLookups)).toEqual([["222"]]);
+    const after = rec.requests[1]!.body;
+    expect(reviews(after)).toEqual([retained]);
+    expect(after).not.toContain(removed);
+    expect(after).not.toContain("catalog-gone");
+    expect(after).not.toContain("SKU-silver");
   });
 
   it("retains other PowerReviews rows on a targeted removal after cancellation without a catalog lookup", async () => {
