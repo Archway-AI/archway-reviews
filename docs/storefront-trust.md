@@ -16,7 +16,9 @@ The [public projection](../src/service/public-reads.ts) supplies the flags and l
 
 ## Carousel selection
 
-The carousel shows the first page of published reviews in most recent order. The element defaults to 12 and accepts a limit from 1 through 50. The Shopify theme editor offers 4 through 24. A page with a next cursor says “Recent reviews only”. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
+The carousel shows the first page of published reviews in most recent order. The element defaults to 12 and accepts a limit from 1 through 50. The Shopify theme editor offers 4 through 24. The carousel says “Recent reviews only” when a next page exists or when fewer reviews can be displayed than the published count. This includes a single page with a review missing its required disclosure. A media-filtered page says “Recent reviews with media only” even when all matches fit. These labels sit next to the merchant heading. A complete unfiltered page needs no selection notice. The full list and aggregate ratings stay unchanged. Merchants cannot pin or reorder individual reviews through this control.
+
+Navigation respects the shopper’s current reduced-motion setting, including changes while the page is open. Use the [browser check](../packages/reviews-widgets/scripts/verify-carousel.mjs) to verify the selection labels, focus and final scroll position in both reading directions.
 
 The Shopify embed supplies `recent_reviews`, `recent_media` and the carousel navigation labels in all 20 storefront dictionaries. Headless hosts receive them from `widgetTrustLabels(locale)`. Set the page or element direction before rendering and reload the element after a direction change. Previous and Next follow review order, while the left and right arrows follow the visual direction.
 

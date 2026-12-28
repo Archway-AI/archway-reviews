@@ -16,13 +16,15 @@ const out = process.argv[2];
 if (out) mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
-  for (const [locale, width, theme, media, headless] of [
+  for (const [locale, width, theme, media, headless, missingDisclosure = false] of [
     ["ar", 320, "dark", false, false],
     ["he", 390, "light", true, true],
     ["fr", 1440, "light", true, false],
     ["en", 1440, "dark", false, true],
     ["zh-Hant-TW", 390, "dark", true, true],
     ["zh-TW", 1440, "light", false, true],
+    ["ar", 390, "light", false, false, true],
+    ["fr", 390, "dark", false, true, true],
   ]) {
     const rtl = locale === "ar" || locale === "he";
     const heading = media ? "Fieldwork Goods" : "";
@@ -35,11 +37,11 @@ try {
     <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="${theme}">
     <body style="font-family:sans-serif"><script type="application/json" data-archway-i18n>${JSON.stringify(labels).replaceAll("<", "\\u003c")}</script>
     <${tag} api-origin="${origin}" public-key="demo" product-id="hat" locale="${locale}" theme="${theme}"
-     media-only="${media}" heading="${heading}" limit="5" telemetry="false"></${tag}>
+     media-only="${media}" heading="${heading}" limit="${missingDisclosure ? 6 : 5}" telemetry="false"></${tag}>
     <script src="/archway-reviews.js"></script>`;
     const api = createMockApi({
       publicKey: "demo",
-      reviews: Array.from({ length: 7 }, (_, i) => ({
+      reviews: Array.from({ length: missingDisclosure ? 6 : 7 }, (_, i) => ({
         id: "r" + i,
         productId: "hat",
         subjectKind: "product",
@@ -58,6 +60,7 @@ try {
       viewport: { width, height: 840 },
       serviceWorkers: "block",
       colorScheme: theme,
+      reducedMotion: "no-preference",
     });
     page.setDefaultTimeout(5000);
     const errors = [];
@@ -83,10 +86,16 @@ try {
         });
       reads.push(url);
       const response = await api.fetch(url.href);
+      const data = await response.json();
+      if (missingDisclosure) {
+        assert.equal(data.nextCursor, null);
+        assert.equal(data.summary.count, 6);
+        delete data.reviews[2].incentiveDisclosed;
+        data.reviews[2].body = "Missing disclosure";
+      }
       return route.fulfill({
         status: response.status,
-        contentType: "application/json",
-        body: await response.text(),
+        json: data,
       });
     });
     await page.goto(origin);
@@ -97,6 +106,8 @@ try {
     await track.waitFor();
     assert.equal(await host.locator(".ar-card").first().getAttribute("data-rating"), "1");
     assert.equal(await host.locator("[part=slide]").count(), 5);
+    if (missingDisclosure) assert.equal(await host.getByText("Missing disclosure").count(), 0);
+    assert.equal(await track.evaluate((el) => getComputedStyle(el).scrollBehavior), "smooth");
     if (heading) assert.equal(await host.locator("h2").textContent(), heading);
     else assert.equal(await host.locator("h2").count(), 0);
     const region = host.getByRole("region", {
@@ -147,7 +158,10 @@ try {
       const samples = [];
       for (let i = 0; i < 110; i++) {
         const index = i % 2;
-        row.scrollLeft = row.children[index].offsetLeft - row.children[0].offsetLeft;
+        row.scrollTo({
+          left: row.children[index].offsetLeft - row.children[0].offsetLeft,
+          behavior: "instant",
+        });
         const start = performance.now();
         row.dispatchEvent(new Event("scroll"));
         row.getBoundingClientRect();
@@ -172,6 +186,18 @@ try {
     assert.ok(await prev.evaluate((el) => el.matches(":focus")));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     if (out) await host.screenshot({ path: join(out, `${locale}-${width}.png`) });
+    // A live preference change must affect the very next navigation, without an animation frame.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const reduced = await prev.evaluate((button, target) => {
+      const row = button.getRootNode().querySelector("[part=track]");
+      const expected = row.children[target].offsetLeft - row.children[0].offsetLeft;
+      const behavior = getComputedStyle(row).scrollBehavior;
+      button.click();
+      return { behavior, expected, actual: row.scrollLeft };
+    }, last - 1);
+    assert.equal(reduced.behavior, "auto");
+    assert.ok(Math.abs(reduced.actual - reduced.expected) <= 2);
+    await at(last - 1);
     assert.equal(reads.length, 1);
     assert.equal(reads[0].pathname, "/v1/demo/products/hat/reviews");
     assert.equal(reads[0].searchParams.get("sort"), "most_recent");
@@ -184,6 +210,8 @@ try {
         theme,
         media,
         headless,
+        missingDisclosure,
+        reduced,
         step,
         last,
         syncMs,

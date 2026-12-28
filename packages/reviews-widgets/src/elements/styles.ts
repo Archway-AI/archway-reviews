@@ -120,7 +120,7 @@ export const CAROUSEL_CSS = `
 .ar-top{display:flex;align-items:center;gap:.75rem}
 .ar-h{margin:0;font-size:1.25rem}
 .ar-nav{display:flex;gap:.4rem;margin-inline-start:auto}
-.ar-track{display:flex;gap:1rem;overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px}
+.ar-track{display:flex;gap:1rem;overflow-x:auto;scroll-behavior:smooth;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px}
 .ar-track::-webkit-scrollbar{display:none}
 .ar-slide{flex:0 0 calc((100% + 1rem) / var(--pv) - 1rem);min-width:0;display:grid;scroll-snap-align:start}
 .ar-icon-btn:disabled{opacity:.4;cursor:default}

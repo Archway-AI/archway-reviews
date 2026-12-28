@@ -161,7 +161,8 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           heading ? h("h2", { class: "ar-h" }, heading) : null,
           h("div", { class: "ar-nav" }, this.#prev, this.#next),
         ),
-        withMedia || page.nextCursor
+        // A review missing required disclosures can be omitted even on a single page.
+        withMedia || page.summary.count > reviews.length || page.nextCursor
           ? h(
               "span",
               { part: "selection", class: "ar-muted" },
@@ -188,7 +189,6 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     this.#update(index);
     this.#track?.scrollTo?.({
       left: this.#slides[this.#first]!.offsetLeft - this.#slides[0]!.offsetLeft,
-      behavior: "smooth",
     });
     this.#hold();
   }

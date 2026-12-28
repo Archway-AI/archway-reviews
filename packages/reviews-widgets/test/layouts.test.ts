@@ -285,6 +285,53 @@ describe("<archway-reviews-carousel>", () => {
     expect(mock.calls).toHaveLength(1);
   });
 
+  it.each(["product", "all"])(
+    "discloses a partial %s page without a cursor when a disclosure flag is missing",
+    async (scope) => {
+      const rows = [review(1, { rating: 1 }), review(2, { rating: 5 }), review(3, { rating: 4 })];
+      const mock = setup(rows, (inner) => async (input, init) => {
+        const body = await (await inner(input, init)).json();
+        expect(body.nextCursor).toBeNull();
+        expect(body.summary.count).toBe(3);
+        delete body.reviews[1].incentiveDisclosed;
+        return Response.json(body);
+      });
+      const el = mountEl(CAROUSEL_TAG, { scope, "product-id": "p1" });
+      await settle();
+      expect(one(el, "[part=selection]").textContent).toBe("Recent reviews only");
+      expect(all(el, ".ar-card").map((card) => card.getAttribute("data-rating"))).toEqual([
+        "1",
+        "4",
+      ]);
+      expect(root(el).textContent).not.toContain("Body 2");
+      expect(mock.calls).toHaveLength(1);
+    },
+  );
+
+  it("keeps the cursor notice when the server omits the summary", async () => {
+    setup(carouselReviews(), (inner) => async (input, init) => {
+      const body = await (await inner(input, init)).json();
+      delete body.summary;
+      return Response.json(body);
+    });
+    const el = mountEl(CAROUSEL_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews only");
+    expect(all(el, "[part=slide]")).toHaveLength(2);
+  });
+
+  it("hides a carousel when no card has the required disclosures", async () => {
+    setup([review(1)], (inner) => async (input, init) => {
+      const body = await (await inner(input, init)).json();
+      delete body.reviews[0].verifiedBuyer;
+      return Response.json(body);
+    });
+    const el = mountEl(CAROUSEL_TAG, { "product-id": "p1" });
+    await settle();
+    expect(el.hidden).toBe(true);
+    expect(root(el).querySelector("[part=selection]")).toBeNull();
+  });
+
   it("tracks negative RTL slide offsets and clamps overscroll to the nearest end", async () => {
     setup(carouselReviews());
     const el = mountEl<ArchwayReviewsCarousel>(CAROUSEL_TAG, {
@@ -397,6 +444,27 @@ describe("<archway-reviews-carousel>", () => {
     expect(all(el, "[part=slide]")).toHaveLength(1);
     expect(one(el, "[part=selection]").textContent).toBe("Recent reviews with media only");
     expect(root(el).textContent).toContain("Blue Hat");
+  });
+
+  it("lets the track's motion preference control both button and keyboard scrolling", async () => {
+    setup(carouselReviews());
+    const el = mountEl(CAROUSEL_TAG, { "product-id": "p1", "per-view": "1" });
+    await settle();
+    const track = one<HTMLElement>(el, "[part=track]");
+    all(el, "[part=slide]").forEach((slide, i) =>
+      Object.defineProperty(slide, "offsetLeft", { value: i * 100 }),
+    );
+    const requests: ScrollToOptions[] = [];
+    Object.defineProperty(track, "scrollTo", {
+      value: (options: ScrollToOptions) => requests.push({ behavior: "auto", ...options }),
+    });
+    const next = one<HTMLButtonElement>(el, "[part=next]");
+    next.click();
+    next.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(requests).toEqual([
+      { left: 100, behavior: "auto" },
+      { left: 200, behavior: "auto" },
+    ]);
   });
 
   it("holds the target card while its own smooth scroll runs, so quick presses add up", async () => {
