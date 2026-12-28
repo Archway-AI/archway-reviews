@@ -407,6 +407,98 @@ it.each(hosts)(
   },
 );
 
+it.each(hosts)(
+  "holds a waiting edit on a disputed withdrawal without reopening a rejected edit on %s",
+  async (host) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { id, core, importer, canonical, snapshot, state } = await fixture(w, pool, host);
+      const first = await importer.importOkendoCsv(
+        id,
+        csv + "\nsingle-d,17,1,Sturdy mug.,published,2026-01-01T12:00:00Z,Buyer",
+      );
+      expect(first.counts).toMatchObject({ created: 2, merged: 2, conflicts: 2 });
+      const { rows } = await snapshot();
+      const waiting = rows[0]!.id;
+      const decided = rows[2]!.id;
+      expect(waiting).not.toBe(decided);
+      expect(rows.map((r) => [r.source_id, r.id])).toEqual([
+        ["alias-a", waiting],
+        ["alias-b", waiting],
+        ["single-c", decided],
+        ["single-d", decided],
+      ]);
+      const historical = w.clock.now().toISOString();
+      w.clock.advance(DAY);
+      const edit = { body: "The replacement handle fits.", rating: 5 };
+      await core.submitRevision(id, waiting, edit);
+      await core.submitRevision(id, decided, { body: "About a different mug.", rating: 1 });
+      await core.decide(
+        id,
+        decided,
+        {
+          action: "reject",
+          revision: 2,
+          reason: "unrelated",
+          evidence: { kind: "span", quote: "a different mug" },
+        },
+        lead,
+        "reject-second-edit",
+      );
+      const queue = async () =>
+        (await core.moderationQueue(id)).map(({ review, published }) => ({
+          body: review.pending.body,
+          held: review.heldBackAs ?? null,
+          live: published?.body,
+        }));
+      const before = await state();
+      expect(before.visible.reviews.map((r) => r.body).toSorted()).toEqual([
+        "Sturdy mug.",
+        "Thin handle.",
+      ]);
+      expect(before.history.rows.find((r) => r.id === decided && r.n === 2)).toMatchObject({
+        action: "reject",
+        held_back_as: null,
+        published_revision: 1,
+      });
+      expect(await queue()).toEqual([{ body: edit.body, held: null, live: "Thin handle." }]);
+      const items = [
+        { ...softDelete, ...edit, source_updated_at: w.clock.now().toISOString() },
+        { ...softDelete, external_id: "single-d", source_updated_at: historical },
+      ].map((value, index) => ({ index, ok: true as const, value }));
+      const preview = await canonical.importCanonicalItems(id, { items, dryRun: true });
+      expect(preview).toMatchObject({
+        accepted: 0,
+        skippedStale: 0,
+        rejected: 2,
+        errors: [0, 1].map((index) => ({ index, code: "shared_source_review" })),
+      });
+      expect(await state()).toEqual(before);
+      expect(await canonical.importCanonicalItems(id, { items })).toEqual(preview);
+      const expected = {
+        ...before,
+        history: {
+          ...before.history,
+          rows: before.history.rows.map((r) =>
+            r.id === waiting ? { ...r, held_back_as: "hidden" } : r,
+          ),
+        },
+      };
+      expect(await state()).toEqual(expected);
+      w.clock.advance(13 * DAY);
+      expect(await core.sweepModerationAlerts(id)).toEqual([]);
+      w.clock.advance(7 * DAY);
+      expect(await core.sweepDeadlines(id)).toEqual([]);
+      expect(await queue()).toEqual([{ body: edit.body, held: "hidden", live: "Thin handle." }]);
+      expect(await state()).toEqual(expected);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
 const links = hosts.flatMap((host) => [
   { host, first: "yotpo_csv", second: "okendo_csv" } as const,
   { host, first: "okendo_csv", second: "judgeme_csv" } as const,
