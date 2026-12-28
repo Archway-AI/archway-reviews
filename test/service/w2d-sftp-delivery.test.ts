@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRetailSyndicationHandler } from "../../src/api/retail-syndication.ts";
+import { resolveEntitlements } from "../../src/domain/billing.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
@@ -16,6 +17,7 @@ import { createShadowSftpTransport } from "../../src/service/shadow-fence.ts";
 import { SftpTransportError, type SftpUploadRequest } from "../../src/service/sftp-transport.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { FAKE_PRIVATE_KEY, makeHostKey, sftpTargetInput } from "../support/sftp-host-key.ts";
 import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -191,6 +193,82 @@ describe("sftp_direct targets", () => {
 });
 
 describe("sftp_direct delivery", () => {
+  it.each(["shopify", "commerce"] as const)(
+    "sends only the corrected %s survivor after an erasure during dispatch authorization",
+    async (host) => {
+      const { id } = await w.core.createTenant({ host, shopKey: `claim-${host}.example.org` });
+      const erased = await publishedReview(id, "erased");
+      const kept = await publishedReview(id, "retained");
+      const { svc } = setup();
+      const target = await svc.upsertTarget(id, sftpTargetInput());
+      const queued = await svc.enqueueDelivery(id, target.id, { batchKey: "late-erasure" });
+      expect(queued.reviewCount).toBe(2);
+
+      const pool = await reviewsAppPool(w.pool, 1);
+      try {
+        const events: { stage: string; held: number }[] = [];
+        function record(stage: string) {
+          events.push({ stage, held: pool.totalCount - pool.idleCount });
+        }
+        const uploads: string[] = [];
+        const dispatcher = createRetailSyndicationDeliveryService({
+          pool,
+          keyring,
+          clock: w.clock,
+          // Only the dispatcher's plan check can introduce a change after DNS.
+          syndicationFeed: createSyndicationFeedService({ pool, clock: w.clock }),
+          async resolveHostIps() {
+            record("dns");
+            return [PUBLIC_IP];
+          },
+          async getEntitlementsInTx(_db, tenantId) {
+            expect(tenantId).toBe(id);
+            if (events.at(-1)?.stage === "dns") {
+              await w.core.eraseReview(id, erased);
+              await w.core.submitRevision(id, kept, { body: "The base cracked.", rating: 1 });
+              await w.decide(id, kept, { action: "publish" }, lead, "correct-retained");
+              record("changed");
+            }
+            return resolveEntitlements({ planTier: "scale", status: "active" });
+          },
+          async transportImpl() {
+            throw new Error("Unexpected HTTP delivery");
+          },
+          async sftpTransport({ body }) {
+            record("sftp");
+            uploads.push(body);
+          },
+        });
+
+        expect(await dispatcher.dispatchDueDeliveries(id)).toMatchObject({
+          claimed: 1,
+          delivered: 1,
+        });
+        expect(events).toEqual([
+          { stage: "dns", held: 0 },
+          { stage: "changed", held: 1 },
+          { stage: "sftp", held: 0 },
+        ]);
+        expect(uploads).toHaveLength(1);
+        expect(JSON.parse(uploads[0]!).reviews).toMatchObject([
+          { reviewId: kept, text: "The base cracked.", rating: 1 },
+        ]);
+        expect(uploads[0]).not.toContain(erased);
+        expect(uploads[0]).not.toContain("Review body erased");
+        expect(uploads[0]).not.toContain("Review body retained");
+        const deliveries = await dispatcher.listDeliveries(id);
+        expect(deliveries).toContainEqual(
+          expect.objectContaining({ id: queued.deliveryId, status: "delivered", reviewCount: 1 }),
+        );
+        expect(deliveries).toContainEqual(
+          expect.objectContaining({ batchKey: `erase:${erased}`, status: "pending", attempts: 0 }),
+        );
+      } finally {
+        await pool.end();
+      }
+    },
+  );
+
   it("excludes a review erased while the destination is resolving", async () => {
     const { id } = await w.tenant();
     const gone = await publishedReview(id, "withdrawn");

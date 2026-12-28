@@ -29,6 +29,7 @@ import { withTenantTransaction } from "../../src/store/db.ts";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import { tenantInstall } from "../../src/store/setup-status.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { sftpTargetInput } from "../support/sftp-host-key.ts";
 import {
   DAY,
   createWorld,
@@ -883,7 +884,196 @@ function deliveryWithPlan(
   return { service, catalogErrors };
 }
 
+describe.each(["shopify", "commerce"] as const)("final dispatch on %s", (host) => {
+  let pool: pg.Pool;
+  beforeAll(async () => {
+    pool = await reviewsAppPool(w.pool, 2);
+  });
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it.each(["powerreviews", "google_seller_ratings", "walmart"] as const)(
+    "sends a correction and excludes an erasure committed during the final %s plan check",
+    async (partner) => {
+      const { id } = await w.core.createTenant({
+        host,
+        shopKey: `claim-${host}-${partner.replaceAll("_", "-")}.example.org`,
+      });
+      const publish = (tag: string) =>
+        partner === "google_seller_ratings"
+          ? publishedStoreReview(id, 5, tag)
+          : publishedProductReview(id, "111", 5, tag);
+      const kept = await publish("claim-kept");
+      const gone = await publish("claim-gone");
+      const setup = deliveryService(recorder());
+      const target =
+        partner === "walmart"
+          ? await setup.upsertTarget(id, sftpTargetInput())
+          : await pushTarget(setup, id, partner);
+      const queued = await setup.enqueueDelivery(id, target.id, { batchKey: "claim" });
+      expect(queued.reviewCount).toBe(2);
+
+      const correction = "The handle broke after two days.";
+      const plan = resolveEntitlements({ planTier: "scale", status: "active" });
+      let resolved = false;
+      let changed = false;
+      const sent: { transport: string; body: string; held: number }[] = [];
+      const capture = (transport: string, body: string) =>
+        sent.push({ transport, body, held: pool.totalCount - pool.idleCount });
+      const dispatcher = createRetailSyndicationDeliveryService({
+        pool,
+        clock: w.clock,
+        keyring: keyringK1,
+        syndicationFeed: createSyndicationFeedService({ pool, clock: w.clock }),
+        getEntitlements: async () => plan,
+        async getEntitlementsInTx() {
+          // Commit on a separate connection while the dispatcher's plan check is pending.
+          if (resolved && !changed) {
+            await w.core.submitRevision(id, kept, { body: correction, rating: 1 });
+            await w.decide(id, kept, { action: "publish" }, lead, "claim-correction");
+            await w.core.eraseReview(id, gone);
+            changed = true;
+          }
+          return plan;
+        },
+        async resolveHostIps() {
+          resolved = true;
+          return [PUBLIC_IP];
+        },
+        async transportImpl({ body }) {
+          capture("https", body);
+          return { status: 200 };
+        },
+        async sftpTransport({ body }) {
+          capture("sftp", body);
+        },
+      });
+
+      expect(await dispatcher.dispatchDueDeliveries(id)).toMatchObject({
+        claimed: 1,
+        delivered: 1,
+      });
+      expect(changed).toBe(true);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        transport: partner === "walmart" ? "sftp" : "https",
+        held: 0,
+      });
+      const { body } = sent[0]!;
+      expect(body).toContain(kept);
+      expect(body).toContain(correction);
+      if (partner === "powerreviews") expect(body).toContain('<rating min="1" max="5">1</rating>');
+      else expect(JSON.parse(body)).toMatchObject({ reviews: [{ reviewId: kept, rating: 1 }] });
+      expect(body).not.toContain("body claim-kept");
+      expect(body).not.toContain(gone);
+      expect(body).not.toContain("claim-gone");
+      expect(await deliveryRow(queued.deliveryId)).toMatchObject({
+        status: "delivered",
+        attempts: 1,
+        reviewCount: 1,
+        payloadSha256: createHash("sha256").update(body).digest("hex"),
+      });
+      expect(await batchKeys(id)).toEqual([
+        { batchKey: "claim", status: "delivered" },
+        { batchKey: `erase:${gone}`, status: "pending" },
+      ]);
+    },
+  );
+
+  it("excludes a second withdrawal during the final PowerReviews removal claim", async () => {
+    const { id } = await w.core.createTenant({ host, shopKey: `removal-${host}.example.org` });
+    const first = await publishedProductReview(id, "111", 3, "first-removed");
+    const second = await publishedProductReview(id, "222", 5, "next-removed");
+    const kept = await publishedProductReview(id, "333", 1, "still-published");
+    const rec = recorder();
+    const setup = deliveryService(rec);
+    await pushTarget(setup, id, "powerreviews");
+    await w.core.eraseReview(id, first);
+
+    let catalogRead = false;
+    let withdrawn = false;
+    const dispatcher = createRetailSyndicationDeliveryService({
+      // The feed has its own pool. Pause the dispatcher when it next acquires a client.
+      pool: hookedPool(async () => {
+        if (!catalogRead || withdrawn || rec.requests.length) return;
+        await w.core.eraseReview(id, second);
+        withdrawn = true;
+      }),
+      clock: w.clock,
+      keyring: keyringK1,
+      syndicationFeed: createSyndicationFeedService({
+        pool,
+        clock: w.clock,
+        catalog: {
+          async resolveProducts() {
+            catalogRead = true;
+            return new Map();
+          },
+        },
+      }),
+      resolveHostIps: async () => [PUBLIC_IP],
+      async transportImpl(request) {
+        rec.requests.push(request);
+        return { status: 200 };
+      },
+    });
+    expect(await dispatcher.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(withdrawn).toBe(true);
+    expect(rec.requests.map(batchKeyOf)).toEqual([`removal#erase:${first}`]);
+    const body = rec.requests[0]!.body;
+    expect(powerReviewsRows(body)).toHaveLength(1);
+    expect(body).toContain(kept);
+    for (const value of [first, second, "first-removed", "next-removed"])
+      expect(body).not.toContain(value);
+    expect(await setup.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(batchKeyOf(rec.requests[1])).toBe(`removal#erase:${second}`);
+  });
+});
+
 describe("retail delivery authorization across lookups", () => {
+  it.each(["dns", "catalog"] as const)(
+    "does not renew a lease that expired during %s without a competing worker",
+    async (stage) => {
+      const { id } = await w.tenant(`expired-${stage}.myshopify.com`);
+      await publishedProductReview(id, "111", 1, "expired");
+      const rec = recorder();
+      const setup = deliveryService(rec);
+      const target = await pushTarget(setup, id, "powerreviews");
+      const queued = await setup.enqueueDelivery(id, target.id, { batchKey: "expired" });
+      let expired = false;
+      const { service, catalogErrors } = deliveryWithPlan(
+        rec,
+        () => "active",
+        async (lookup) => {
+          if (lookup === stage && !expired) {
+            w.clock.advance(SYNDICATION_DISPATCH_LEASE_MS);
+            expired = true;
+          }
+        },
+      );
+
+      expect(await service.dispatchDueDeliveries(id)).toEqual({
+        claimed: 1,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(expired).toBe(true);
+      expect(catalogErrors).toEqual([]);
+      expect(rec.requests).toEqual([]);
+      expect(await deliveryRow(queued.deliveryId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        lastError: null,
+        nextAttemptAt: w.clock.now(),
+      });
+      expect(await leasedTargets(id)).toBe(0);
+      expect(await setup.dispatchDueDeliveries(id)).toMatchObject({ claimed: 1, delivered: 1 });
+      expect(rec.requests.map(batchKeyOf)).toEqual(["expired"]);
+    },
+  );
+
   it("does not queue a payload if the target changes during catalog resolution", async () => {
     const { id } = await w.tenant();
     await publishedProductReview(id, "prod-queued", 1, "queued");
