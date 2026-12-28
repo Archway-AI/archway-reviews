@@ -256,7 +256,8 @@ async function look(all, one) {
     const c = await one(
       `with clock as (select cur.submitted_at + make_interval(days => coalesce((select (p.config->>'deadline_days')::int from public.publish_policy p where p.tenant_id = $1 order by p.version desc limit 1), 14)) as due
           from public.review r join public.review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-          where r.tenant_id = $1 and r.held_back_as is null and (r.state = 'pending' or (r.state = 'published' and r.current_revision > r.published_revision)))
+          where r.tenant_id = $1 and r.held_back_as is null and (r.state = 'pending' or (r.state = 'published' and r.current_revision > r.published_revision
+            and not exists (select 1 from public.decision d where d.review_id = r.id and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject'))))
       select (select count(*)::int from public.custom_question_definition q where q.tenant_id = $1 and q.display_on_review_card = false) as questions,
         (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key where a.tenant_id = $1 and q.display_on_review_card = false) as answers,
         (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key join public.review r on r.tenant_id = a.tenant_id and r.id = a.review_id
