@@ -68,6 +68,18 @@ begin
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
+  -- Only shop redaction can remove erased-order key labels and their dependent markers.
+  revoke update on public.review_erased_order_key from reviews_app;
+  revoke update, delete on public.review_erased_order_reward from reviews_app;
+  -- Additional coupon receipts leave with their issuance. Only retry state can change.
+  revoke update, delete on public.incentive_additional_receipt from reviews_app;
+  grant update (revoked_at, revocation_pending, revocation_attempts, revocation_next_attempt_at)
+    on public.incentive_additional_receipt to reviews_app;
+  -- Attempt identities are immutable until erasure.
+  revoke update on public.collection_command, public.reply_command, public.import_reply_restriction from reviews_app;
+  grant update (email_status) on public.reply_command to reviews_app;
+  grant execute on function public.import_reply_reference(uuid,text,text),
+    public.import_reply_permission(bytea,text,text,bytea) to reviews_app;
   -- A shopper report and its threshold alert are never rewritten. Erasure deletes them.
   revoke update on public.review_abuse_report, public.review_abuse_alert from reviews_app;
   -- Sampling campaigns and rosters (migration 0044): retention, `customers/redact` and
@@ -100,9 +112,10 @@ begin
     public.resolve_video_asset_tenant(text, text),
     public.shared_readable_products()
     to reviews_app;
-  -- The one-statement hot reads and the cold-cart variant assignment. Each is SECURITY INVOKER:
-  -- it runs as reviews_app under FORCE row level security, scoped to the tenant it is called for.
+  -- The one-statement hot reads, tenant scope helper, and cold-cart variant assignment. Each is
+  -- SECURITY INVOKER: it runs as reviews_app under FORCE row level security.
   grant execute on function
+    public.archway_tenant_id(),
     public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
     public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text),
     public.product_feeding_groups(uuid, text),
