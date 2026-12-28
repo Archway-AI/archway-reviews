@@ -6,7 +6,10 @@ function bound<T extends object>(target: T, prop: string | symbol): unknown {
 }
 
 /** Wraps a `pg.Pool` to record every SQL query executed on the pool or checked-out clients. */
-export function createQueryCounter(pool: pg.Pool): {
+export function createQueryCounter(
+  pool: pg.Pool,
+  checkoutMs?: number[],
+): {
   readonly pool: pg.Pool;
   readonly statements: string[];
   reset(): void;
@@ -43,9 +46,11 @@ export function createQueryCounter(pool: pg.Pool): {
     get(target, prop) {
       if (prop === "connect") {
         return async (...args: unknown[]) => {
+          const started = checkoutMs && performance.now();
           const client = await (target.connect as (...a: unknown[]) => Promise<pg.PoolClient>)(
             ...args,
           );
+          if (checkoutMs && started !== undefined) checkoutMs.push(performance.now() - started);
           return wrapClient(client);
         };
       }
@@ -64,6 +69,7 @@ export function createQueryCounter(pool: pg.Pool): {
     statements,
     reset() {
       statements.length = 0;
+      if (checkoutMs) checkoutMs.length = 0;
     },
     sqlCount() {
       return statements.filter(

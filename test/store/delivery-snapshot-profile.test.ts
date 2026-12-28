@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createIntegrationDeliveryService } from "../../src/service/integration-delivery.ts";
@@ -19,6 +20,34 @@ const appendBatch = `insert into integration_delivery
     $2::timestamptz + n*interval '1 millisecond',$2::timestamptz + n*interval '1 millisecond',1
   from integration_connector cross join generate_series($3::int,$3::int+99) n
   where tenant_id=$1 and kind='klaviyo'`;
+
+// Refused bursts still count against the offered load. Keep completed-only
+// latencies separate from the deadline and tail over all scheduled requests.
+function offeredLatency(times: number[], offered: number) {
+  const sorted = times.toSorted((a, b) => a - b);
+  const p99 = sorted[Math.ceil(offered * 0.99) - 1] ?? null;
+  return {
+    offered,
+    completed: times.length,
+    within10ms: times.filter((ms) => ms <= 10).length,
+    p99,
+  };
+}
+
+it("includes refused connector requests in the tail and deadline denominator", () => {
+  expect(offeredLatency(Array(98).fill(2), 100)).toEqual({
+    offered: 100,
+    completed: 98,
+    within10ms: 98,
+    p99: null,
+  });
+  expect(offeredLatency([...Array(98).fill(2), 11], 100)).toEqual({
+    offered: 100,
+    completed: 99,
+    within10ms: 98,
+    p99: 11,
+  });
+});
 
 // One independent observation per batch. A sample can miss short waits and reads.
 async function activity(world: World) {
@@ -44,6 +73,8 @@ async function concurrentProfile(
   service: ReturnType<typeof createIntegrationDeliveryService>,
   large: string,
   small: string,
+  checkoutMs: number[],
+  intervalMs: number,
 ) {
   const now = world.clock.now();
   const expected = (code: number) =>
@@ -69,73 +100,103 @@ async function concurrentProfile(
     [large, expected(429)],
     [small, expected(503)],
   ]);
-  const rounds = 101;
+  const rounds = intervalMs ? 300 : 101;
   const warmups = 4;
-  const largeReads: number[] = [];
-  const smallReads: number[] = [];
-  const inserts: number[] = [];
-  const probes: Awaited<ReturnType<typeof activity>>[] = [];
-  const smallByReaderSlot = [0, 1, 2].map((slot) => ({ slot, offered: 0, finishedLast: 0 }));
-  let statements = 0;
-  let started = 0;
-  let rssStart = 0;
-  let cpu = process.cpuUsage();
-  for (let round = 0; round < warmups + rounds; round++) {
-    // Three application connections serve four requests. Rotate which read
-    // waits for a free connection. Finish the burst before submitting another.
+  const maxBursts = intervalMs ? 3 : 1;
+  const bursts: {
+    round: number;
+    lag: number;
+    write: number;
+    reads: number[];
+    probe: Awaited<ReturnType<typeof activity>>;
+  }[] = [];
+  const refused: number[] = [];
+
+  async function burst(round: number, due: number) {
+    // Rotate the small tenant across all three positions in the shared queue.
     const tenants = [large, large, large];
-    const slot = round % 3;
-    tenants[slot] = small;
-    counter.reset();
-    if (round === warmups) {
-      rssStart = process.memoryUsage().rss;
-      cpu = process.cpuUsage();
-      started = performance.now();
-    }
+    tenants[round % 3] = small;
     let inserting!: () => void;
     const observation = new Promise<void>((resolve) => {
       inserting = resolve;
     }).then(() => activity(world));
-    const begin = performance.now();
+    const lag = performance.now() - due;
     const write = withTenantTransaction(counter.pool, large, (db) => {
       const pending = db.query(appendBatch, [large, now, 100002 + round * 100]);
       inserting();
       return pending;
-    }).then(({ rowCount }) => ({ rowCount, ms: performance.now() - begin }));
+    }).then(({ rowCount }) => ({ rowCount, ms: performance.now() - due }));
     const reads = tenants.map(async (tenant) => {
       const body = JSON.stringify(await service.exportDeliveries(tenant, "zendesk", lead));
-      return { body, ms: performance.now() - begin };
+      return { body, ms: performance.now() - due };
     });
     const [batch, results, probe] = await Promise.all([write, Promise.all(reads), observation]);
     expect(batch.rowCount).toBe(100);
-    expect(counter.statements).toHaveLength(16);
-    expect(
-      counter.statements.filter((sql) => sql.includes("from integration_delivery")),
-    ).toHaveLength(3);
-    expect(
-      counter.statements.filter((sql) => sql.startsWith("insert into integration_delivery")),
-    ).toHaveLength(1);
-    for (const [i, result] of results.entries()) {
-      expect(result.body).toBe(bodies.get(tenants[i]!));
-      if (round >= warmups) (i === slot ? smallReads : largeReads).push(result.ms);
-    }
-    if (round >= warmups) {
-      probes.push(probe);
-      statements += counter.statements.length;
-      inserts.push(batch.ms);
-      const position = smallByReaderSlot[slot]!;
-      position.offered++;
-      if (results.every((result) => result.ms <= results[slot]!.ms)) position.finishedLast++;
-    }
+    for (const [i, result] of results.entries()) expect(result.body).toBe(bodies.get(tenants[i]!));
+    if (round >= warmups)
+      bursts.push({ round, lag, write: batch.ms, reads: results.map((r) => r.ms), probe });
   }
-  // Throughput includes the probe and checks between bursts. Operation
-  // latencies run from burst release through commit and read serialization.
+
+  for (let i = 0; i < warmups; i++) await burst(i, performance.now());
+  counter.reset();
+  const rssStart = process.memoryUsage().rss;
+  const cpu = process.cpuUsage();
+  const started = performance.now();
+  const pending = new Set<Promise<void>>();
+  const errors: unknown[] = [];
+  for (let i = 0; i < rounds; i++) {
+    if (errors.length) break;
+    const round = i + warmups;
+    if (!intervalMs) {
+      await burst(round, performance.now());
+      continue;
+    }
+    const due = started + intervalMs * i;
+    while (performance.now() < due) await delay(Math.max(1, due - performance.now()));
+    if (pending.size >= maxBursts) {
+      refused.push(round);
+      continue;
+    }
+    const work: Promise<void> = burst(round, due)
+      .catch((error) => {
+        errors.push(error);
+      })
+      .finally(() => pending.delete(work));
+    pending.add(work);
+  }
+  await Promise.all(pending);
+  if (errors.length) throw errors[0];
   const elapsedMs = performance.now() - started;
   const used = process.cpuUsage(cpu);
   const rssEnd = process.memoryUsage().rss;
-  const overlap = probes.filter((p) => p.writers && p.transactions > 1).length;
+  const statements = counter.statements.length;
+  expect(bursts.length + refused.length).toBe(rounds);
+  expect(statements).toBe(bursts.length * 16);
+  expect(checkoutMs).toHaveLength(bursts.length * 4);
+  expect(
+    counter.statements.filter((sql) => sql.includes("from integration_delivery")),
+  ).toHaveLength(bursts.length * 3);
+  expect(
+    counter.statements.filter((sql) => sql.startsWith("insert into integration_delivery")),
+  ).toHaveLength(bursts.length);
+
+  const probes = bursts.map((b) => b.probe);
+  const overlap = probes.filter((p) => p.writers && p.readers).length;
   expect(overlap).toBeGreaterThan(0);
-  const appended = (warmups + rounds) * 100;
+  const inserts = bursts.map((b) => b.write);
+  const smallReads = bursts.map((b) => b.reads[b.round % 3]!);
+  const largeReads = bursts.flatMap((b) => b.reads.filter((_, slot) => slot !== b.round % 3));
+  const byReaderSlot = [0, 1, 2].map((slot) => {
+    const smallAtSlot = bursts.filter((b) => b.round % 3 === slot);
+    const largeAtSlot = bursts.filter((b) => b.round % 3 !== slot);
+    const position = (group: typeof bursts) => ({
+      completed: group.length,
+      finishedLast: group.filter((b) => b.reads[slot] === Math.max(...b.reads)).length,
+      p50: percentiles(group.map((b) => b.reads[slot]!)).p50 ?? null,
+    });
+    return { slot, small: position(smallAtSlot), large: position(largeAtSlot) };
+  });
+  const appended = (warmups + bursts.length) * 100;
   for (const tenant of [large, small]) {
     // No WHERE tenant_id here. The app role must see only the bound tenant.
     const { rows } = await withTenantTransaction(counter.pool, tenant, (db) =>
@@ -156,7 +217,18 @@ async function concurrentProfile(
   return {
     rounds,
     warmups,
-    connections: 3,
+    appConnections: 3,
+    intervalMs,
+    maxBursts,
+    refused,
+    offered: {
+      smallSparse: offeredLatency(smallReads, rounds),
+      largeSparse: offeredLatency(largeReads, rounds * 2),
+      insert100: offeredLatency(inserts, rounds),
+    },
+    lagMs: percentiles(bursts.map((b) => b.lag)),
+    poolCheckoutMs: percentiles([...checkoutMs]),
+    finalLargeRows: 100001 + appended,
     statements,
     elapsedMs,
     readsPerSecond: ((largeReads.length + smallReads.length) * 1000) / elapsedMs,
@@ -164,19 +236,22 @@ async function concurrentProfile(
     clientCpuUs: used.user + used.system,
     rssStart,
     rssEnd,
-    smallByReaderSlot,
+    byReaderSlot,
+    completedRounds: bursts.map((b) => b.round),
     largeSparse: percentiles(largeReads),
     smallSparse: percentiles(smallReads),
     insert100: percentiles(inserts),
     polls: probes.length,
-    writerWithAnotherTransaction: overlap,
-    simultaneousReadWriteSamples: probes.filter((p) => p.writers && p.readers).length,
+    writerWithAnotherTransaction: probes.filter((p) => p.writers && p.transactions > 1).length,
+    simultaneousReadWriteSamples: overlap,
     lockSamples: probes.reduce((total, p) => total + p.locks, 0),
     lwlockSamples: probes.reduce((total, p) => total + p.lwlocks, 0),
   };
 }
 
-const mixed = process.env.REVIEWS_DELIVERY_PROFILE === "mixed";
+const profile = process.env.REVIEWS_DELIVERY_PROFILE;
+const interval = profile === "paced" ? 10 : profile === "pressure" ? 3 : 0;
+const mixed = profile === "mixed" || interval > 0;
 
 // Fresh disposable databases keep both variants at the same starting cardinality.
 it.runIf((mixed || process.env.REVIEWS_DELIVERY_PROFILE === "1") && !process.env.TEST_DATABASE_URL)(
@@ -196,7 +271,8 @@ it.runIf((mixed || process.env.REVIEWS_DELIVERY_PROFILE === "1") && !process.env
           expect(db.rows[0].name).toMatch(/^t_[0-9a-f]{12}$/);
           await world.pool.query("drop index public.integration_delivery_connector_log");
         }
-        const counter = createQueryCounter(app);
+        const checkoutMs: number[] = [];
+        const counter = createQueryCounter(app, mixed ? checkoutMs : undefined);
         const service = createIntegrationDeliveryService({
           pool: counter.pool,
           clock: world.clock,
@@ -252,7 +328,15 @@ it.runIf((mixed || process.env.REVIEWS_DELIVERY_PROFILE === "1") && !process.env
         const indexBytes = size.rows[0].bytes;
         expect(indexBytes > 0).toBe(candidate);
         if (mixed) {
-          const results = await concurrentProfile(world, counter, service, large, small);
+          const results = await concurrentProfile(
+            world,
+            counter,
+            service,
+            large,
+            small,
+            checkoutMs,
+            interval,
+          );
           console.log(
             JSON.stringify({
               profile: "delivery-concurrent",
