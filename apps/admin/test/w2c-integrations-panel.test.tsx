@@ -316,6 +316,7 @@ describe("W2-C Integrations panel", () => {
       { runtime: { ...runtime, session: { ...runtime.session, timezone: "America/Chicago" } } },
     );
     mounted.push(view);
+    await settle();
     const rows = [...view.container.querySelectorAll<HTMLTableRowElement>("tbody tr")];
     expect(rows.map((row) => row.cells[1]?.textContent)).toEqual([
       "Queued",
@@ -350,6 +351,7 @@ describe("W2-C Integrations panel", () => {
       />,
     );
     mounted.push(view);
+    await settle();
     expect(view.container.textContent).toContain("Queued");
     expect(view.container.textContent).toContain("Created");
     expect(view.container.textContent).not.toMatch(/Sent|Eligible to retry|Delivered/);
