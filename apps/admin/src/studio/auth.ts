@@ -1,7 +1,8 @@
 import { extractJwtStoreId, extractOidcDisplayName, readJwtDisplayClaims } from "./jwt-claims.ts";
+import { storeIdParam } from "./routes.ts";
 import type { StudioOidcConfig } from "./session.ts";
 
-export { extractJwtStoreId, extractOidcDisplayName, readJwtDisplayClaims };
+export { extractJwtStoreId, extractOidcDisplayName, readJwtDisplayClaims, storeIdParam };
 
 /**
  * Archway Console sign-in for standalone live Studio: OAuth 2.1 Authorization Code with PKCE (S256).
@@ -15,7 +16,6 @@ const PENDING_KEY = "archway-reviews-studio:pending-sign-in";
 export const LAUNCH_GUARD_KEY = "archway-reviews-studio:auto-sign-in-guard";
 export const SIGNED_OUT_KEY = "archway-reviews-studio:signed-out";
 const EXPIRY_SKEW_MS = 30_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type StudioStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -170,14 +170,6 @@ export function storeScopeHint(search: string): string | null {
   return storeId ? `store:${storeId}` : null;
 }
 
-/** Validated lowercase UUID from a single `?store_id=<uuid>` query parameter, or null. */
-export function storeIdParam(search: string): string | null {
-  const values = new URLSearchParams(search).getAll("store_id");
-  if (values.length !== 1) return null;
-  const storeId = values[0]?.trim() ?? "";
-  return storeId && UUID.test(storeId) ? storeId.toLowerCase() : null;
-}
-
 function displayString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -291,10 +283,11 @@ export function addressStoreId(): string | null {
   return typeof window === "undefined" ? null : storeIdParam(window.location.search);
 }
 
-/** The same address with its store named, so a new tab and the next sign-in stay in that store. */
+/** Fill only an absent store. Ambiguous store parameters must still be rejected by the router. */
 export function withStoreParam(pathAndQuery: string, storeId: string | null): string {
   if (!storeId) return pathAndQuery;
   const url = new URL(pathAndQuery, "https://studio.invalid");
+  if (url.searchParams.has("store_id")) return pathAndQuery;
   url.searchParams.set("store_id", storeId);
   return url.pathname + url.search + url.hash;
 }

@@ -8,7 +8,6 @@ import {
   browserAuthEnv,
   createStudioAuth,
   readAuthErrorParam,
-  storeIdParam,
   type StudioAuth,
   withStoreParam,
 } from "./auth.ts";
@@ -96,9 +95,11 @@ if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
   window.history.replaceState(null, "", nextUrl);
 }
 const signedInStore = auth?.oidc?.resource ? (auth.getStoreId?.() ?? null) : null;
-if (signedInStore && !storeIdParam(window.location.search)) {
+if (signedInStore) {
   const { pathname, search, hash } = window.location;
-  window.history.replaceState(null, "", withStoreParam(pathname + search + hash, signedInStore));
+  const address = pathname + search + hash;
+  const named = withStoreParam(address, signedInStore);
+  if (address !== named) window.history.replaceState(null, "", named);
 }
 const client = await createClient(session, auth);
 const root = document.getElementById("root");

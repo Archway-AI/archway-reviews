@@ -1,5 +1,6 @@
 import { Badge, Button, Switch } from "@archwayai/ui";
 import { useId, useState } from "react";
+import { isUuid } from "../../../../../../src/domain/uuid.ts";
 import type {
   AdminFlowActionRun,
   AdminIntegrationConnector,
@@ -27,8 +28,7 @@ import {
   type IntegrationDeliveryStatus,
   type IntegrationKind,
 } from "../../../integrations.ts";
-import { storeIdParam } from "../../auth.ts";
-import { studioHref } from "../../routes.ts";
+import { storeIdParam, studioHref } from "../../routes.ts";
 import { useAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
 import { isShopifyHostParam, isShopifyShopDomain } from "../../session.ts";
 import {
@@ -1220,7 +1220,9 @@ export function IntegrationDeliveryLog(props: {
                 {CONNECTOR_NAMES[delivery.connectorKind]}
                 <span className="block text-xs text-ds-muted">
                   {INTEGRATION_ACTION_LABEL[delivery.action]}
-                  {delivery.reviewId ? <DeliveryReviewLink reviewId={delivery.reviewId} /> : null}
+                  {delivery.reviewId && isUuid(delivery.reviewId) ? (
+                    <DeliveryReviewLink reviewId={delivery.reviewId} />
+                  ) : null}
                   {delivery.questionId ? (
                     <>
                       {" · "}

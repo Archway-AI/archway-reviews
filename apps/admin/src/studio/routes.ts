@@ -1,5 +1,14 @@
 import { canonicalUuid, isUuid } from "../../../../src/domain/uuid.ts";
-import { storeIdParam } from "./auth.ts";
+
+const STORE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Validated lowercase UUID from a single `?store_id=<uuid>` query parameter, or null. */
+export function storeIdParam(search: string): string | null {
+  const values = new URLSearchParams(search).getAll("store_id");
+  if (values.length !== 1) return null;
+  const storeId = values[0]?.trim() ?? "";
+  return storeId && STORE_UUID.test(storeId) ? storeId.toLowerCase() : null;
+}
 
 export interface StudioTab {
   readonly id: string;

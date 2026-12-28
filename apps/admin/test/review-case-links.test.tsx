@@ -2,6 +2,7 @@
 import { act, StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { type AdminDecidedReview, ReviewsAdminApiError } from "../src/client.ts";
+import { withStoreParam } from "../src/studio/auth.ts";
 import { resolveStudioLocation, studioHref } from "../src/studio/routes.ts";
 import { StudioProvider, type StudioRuntime } from "../src/studio/runtime.tsx";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
@@ -53,6 +54,7 @@ async function deliveryLink(
   session: StudioSession,
   search: string,
   shopDomain = "fieldwork-goods.myshopify.com",
+  reviewId = id,
 ) {
   const original = window.location.href;
   const delivery = {
@@ -64,7 +66,7 @@ async function deliveryLink(
     attempts: 1,
     lastStatusCode: 201,
     lastError: null,
-    reviewId: id,
+    reviewId,
     questionId: null,
     createdAt: new Date(),
     deliveredAt: new Date(),
@@ -84,6 +86,28 @@ async function deliveryLink(
     window.history.replaceState(null, "", original);
   }
 }
+
+it("omits links for opaque sample IDs that cannot resolve to a review", async () => {
+  expect(await deliveryLink(parseStudioSession({}), "", undefined, "rev-d-201")).toBeNull();
+});
+
+it.each(["store_id=", "store_id=invalid", "store_id=" + other + "&store_id=" + id])(
+  "keeps an ambiguous review target inactive after sign-in with %s",
+  (query) => {
+    const address = "/reviews?tab=published&review=" + id + "&" + query;
+    const named = withStoreParam(address, other);
+    expect(named).toBe(address);
+    const url = new URL(named, "https://example.test");
+    expect(resolveStudioLocation(url.pathname, url.search)).not.toHaveProperty("reviewId");
+  },
+);
+
+it("only fills in a missing store after sign-in and preserves the review target", () => {
+  const address = "/reviews?tab=published&review=" + id;
+  const named = withStoreParam(address + "#panel", other);
+  expect(named).toBe(address + "&store_id=" + other + "#panel");
+  expect(withStoreParam(named, id)).toBe(named);
+});
 
 it("keeps the named store on the delivery log link without copying unrelated parameters", async () => {
   const session = parseStudioSession({ basePath: "/modules/reviews", embedded: true });
