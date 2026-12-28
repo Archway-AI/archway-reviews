@@ -9,6 +9,7 @@ import {
 } from "@archwayai/ui";
 import { FollowUpPanel } from "./FollowUpPanel.tsx";
 import { FitPanel } from "./FitPanel.tsx";
+import { ReviewFeature } from "./ReviewFeature.tsx";
 import { useRef, useState } from "react";
 import type { AdminIncentiveIssueResult } from "../../../client.ts";
 import {
@@ -18,7 +19,7 @@ import {
   useStudio,
   useTenant,
 } from "../../runtime.tsx";
-import { Mono, RatingStars, SectionCard, useStoreTime } from "../../ui.tsx";
+import { Mono, RatingStars, SectionCard, useShellDisplay, useStoreTime } from "../../ui.tsx";
 import {
   AffiliationForm,
   AttributesEditor,
@@ -188,6 +189,7 @@ export function DrawerBody(props: {
   } = props;
   const { client } = useStudio();
   const tenant = useTenant();
+  const { shadowMode } = useShellDisplay();
   const formatTime = useStoreTime();
   const [decision, setDecision] = useState<DecisionSession | null>(null);
   const sessionRef = useRef(0);
@@ -346,6 +348,25 @@ export function DrawerBody(props: {
         ) : null}
       </SectionCard>
 
+      {item.state === "published" &&
+        canMutate(tenant) &&
+        !shadowMode &&
+        drawerHold === null &&
+        !props.listUnavailable &&
+        typeof client.getReviewFeature === "function" &&
+        typeof client.setReviewFeature === "function" && (
+          <ReviewFeature
+            key={JSON.stringify([
+              tenant.state,
+              tenant.state === "verified" ? tenant.tenantId : tenant.store.domain,
+              item.id,
+              item.revisionN,
+              item.decision.id,
+            ])}
+            item={item}
+            reloadList={props.reloadList}
+          />
+        )}
       {item.productId && typeof client.getFitEvidence === "function" && (
         <FitPanel
           key={JSON.stringify([

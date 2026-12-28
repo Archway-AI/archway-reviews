@@ -1083,6 +1083,63 @@ it("returns stable Shop batch history that survives the admin wire contract", as
   expect(await sample.getShopIntake()).toEqual(decoded);
 });
 
+describe("sample store selection", () => {
+  it("keeps a pending edit separate and clears the pick on replacement", async () => {
+    const client = fresh();
+    const id = "rev-d-208";
+    const before = await client.getDecidedReview(id);
+    const queue = await client.getModerationItem(id);
+    const initial = await client.getReviewFeature(id);
+    expect(initial).toEqual({ generation: "1", revision: 1, version: 0, featured: false });
+    const select = { ...initial, featured: true };
+    const selected = await client.setReviewFeature(id, select);
+    expect(selected).toEqual({ ...select, version: 1 });
+    expect(await client.setReviewFeature(id, selected)).toEqual(selected);
+    expect(await client.getDecidedReview(id)).toEqual(before);
+    expect(await client.getModerationItem(id)).toEqual(queue);
+    for (const stale of [select, { ...selected, revision: 2 }, { ...selected, generation: "2" }]) {
+      await expect(client.setReviewFeature(id, stale)).rejects.toMatchObject({
+        status: 409,
+        code: "stale_revision",
+      });
+    }
+    await client.decideReview(id, {
+      decision: { action: "publish", revision: 2 },
+      commandId: "replace-pick",
+    });
+    expect(await client.getReviewFeature(id)).toEqual({ ...initial, revision: 2, version: 2 });
+    await expect(client.setReviewFeature(id, selected)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("does not restore a pick on revert or leak it into another sample session", async () => {
+    const client = fresh();
+    const id = "rev-d-203";
+    const initial = await client.getReviewFeature(id);
+    const selected = await client.setReviewFeature(id, { ...initial, featured: true });
+    expect(await fresh().getReviewFeature(id)).toEqual(initial);
+    await client.decideReview(id, {
+      decision: {
+        action: "unpublish",
+        revision: 1,
+        reason: "fake",
+        evidence: { kind: "note", text: LONG_NOTE },
+      },
+      commandId: "hide-pick",
+    });
+    for (const other of [id, "rev-q-101", "rev-d-210", "missing"]) {
+      await expect(client.getReviewFeature(other)).rejects.toMatchObject({ status: 404 });
+      await expect(client.setReviewFeature(other, initial)).rejects.toMatchObject({ status: 404 });
+    }
+    const { decision } = await client.getDecidedReview(id);
+    await client.decideReview(id, {
+      decision: { action: "revert", decisionId: decision.id },
+      commandId: "restore-review",
+    });
+    expect(await client.getReviewFeature(id)).toEqual({ ...initial, version: 2 });
+    await expect(client.setReviewFeature(id, selected)).rejects.toMatchObject({ status: 409 });
+  });
+});
+
 describe("sample data: every client method", () => {
   const calls: Readonly<
     Record<keyof ReviewsAdminClient, (c: ReviewsAdminClient) => Promise<unknown>>
@@ -1105,6 +1162,9 @@ describe("sample data: every client method", () => {
     exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
+    getReviewFeature: (c) => c.getReviewFeature("rev-d-201"),
+    setReviewFeature: (c) =>
+      c.setReviewFeature("rev-d-201", { generation: "1", revision: 1, version: 0, featured: true }),
     listProducts: (c) => c.listProducts(),
     listReviewReplies: (c) => c.listReviewReplies("rev-d-201"),
     getReviewTimeline: (c) => c.getReviewTimeline("rev-d-201"),

@@ -193,6 +193,7 @@ import {
   type AdminQaQuestion,
   type AdminReply,
   type AdminReviewAttribute,
+  type AdminReviewFeature,
   type AdminReviewReplyPage,
   type AdminSetupStatus,
   type AdminShopIntake,
@@ -214,6 +215,7 @@ import {
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
   INTEGRATION_SNAPSHOT_LIMIT,
+  isAdminReviewFeature,
   ReviewsAdminApiError,
   type UpsertProductGroupInput,
 } from "../client.ts";
@@ -369,6 +371,8 @@ interface ReviewRecord {
   readonly submittedAt: Date;
   state: PublicationState;
   decided: DecidedRevision | null;
+  featured: boolean;
+  featureVersion: number;
   pending: Revision | null;
   media: ModerationMediaView[];
   replies: StoredReply[];
@@ -1103,6 +1107,8 @@ function seedReview(state: State, now: Date, spec: ReviewSpec): ReviewRecord {
     submittedAt,
     state: "pending",
     decided: null,
+    featured: false,
+    featureVersion: 0,
     pending: null,
     media: (spec.media ?? []).map((item) => ({ ...item })),
     replies: [],
@@ -1661,6 +1667,21 @@ function requireDecided(
   return isDecided(review) ? review : fail(404, "not_found");
 }
 
+function reviewFeature(review: ReviewRecord): AdminReviewFeature {
+  if (review.state !== "published" || !review.decided) return fail(404, "not_found");
+  return {
+    generation: "1",
+    revision: review.decided.n,
+    version: review.featureVersion,
+    featured: review.featured,
+  };
+}
+
+function clearFeature(review: ReviewRecord) {
+  review.featured = false;
+  review.featureVersion++;
+}
+
 function isAwaitingDecision(review: ReviewRecord): review is ReviewRecord & { pending: Revision } {
   return review.pending !== null && (review.state === "pending" || review.state === "published");
 }
@@ -1918,6 +1939,7 @@ function publishRevision(
   const rating = takePendingRating(ctx.state, review.id);
   const scope = review.decided === null ? "review" : "revision";
   const stateBefore = review.state;
+  if (review.decided) clearFeature(review);
   review.decided = { ...pending, rating };
   review.pending = null;
   review.state = "published";
@@ -1982,6 +2004,7 @@ function unpublishReview(
     rating: review.decided.rating,
   };
   review.state = "unpublished";
+  clearFeature(review);
   return logDecision(ctx, review, {
     revisionN: review.decided.n,
     scope: "review",
@@ -7086,6 +7109,24 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           : {}),
         flags: review.decided.flags,
       });
+    },
+    async getReviewFeature(reviewId) {
+      return reviewFeature(requireReview(state, reviewId));
+    },
+    async setReviewFeature(reviewId, input) {
+      if (!isAdminReviewFeature(input)) fail(400, "invalid_command");
+      const review = requireReview(state, reviewId);
+      const current = reviewFeature(review);
+      if (
+        input.generation !== current.generation ||
+        input.revision !== current.revision ||
+        input.version !== current.version
+      )
+        fail(409, "stale_revision");
+      if (current.featured === input.featured) return current;
+      review.featured = input.featured;
+      review.featureVersion++;
+      return reviewFeature(review);
     },
     async listProducts(options = {}) {
       return listProducts(state, options);

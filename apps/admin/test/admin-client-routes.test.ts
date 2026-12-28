@@ -1243,6 +1243,67 @@ describe("admin client malformed 200 bodies", () => {
 
 const invalid = { status: 200, code: "invalid_response" };
 
+describe("published review selection", () => {
+  const input = { generation: "9223372036854775807", revision: 3, version: 6, featured: true };
+  const saved = { ...input, version: 7 };
+
+  it("binds a change to the approved generation, revision and selection version", async () => {
+    const { calls, client } = harness(200, saved);
+    expect(await client.getReviewFeature(ID)).toEqual(saved);
+    expect(await client.setReviewFeature(ID, input)).toEqual(saved);
+    expect(await client.setReviewFeature(ID, saved)).toEqual(saved);
+    const url = `${BASE}/v1/admin/reviews/${ID_SEG}/feature`;
+    expect(calls).toEqual([
+      { method: "GET", url, body: undefined },
+      { method: "POST", url, body: input },
+      { method: "POST", url, body: saved },
+    ]);
+    const initial = { generation: "0", revision: 1, version: 0, featured: false };
+    expect(await harness(200, initial).client.getReviewFeature(ID)).toEqual(initial);
+  });
+
+  it("rejects malformed receipts and never sends malformed commands", async () => {
+    for (const patch of [
+      { generation: undefined },
+      { generation: "01" },
+      { generation: 1 },
+      { generation: "-1" },
+      { generation: "9223372036854775808" },
+      { revision: 0 },
+      { revision: 2.5 },
+      { revision: 2_147_483_648 },
+      { version: -1 },
+      { version: 2_147_483_648 },
+      { featured: "true" },
+      { featured: null },
+      { reviewId: "other" },
+    ]) {
+      const malformed = { ...input, ...patch };
+      const { client, calls } = harness(200, malformed);
+      await expect(client.getReviewFeature(ID)).rejects.toMatchObject(invalid);
+      await expect(client.setReviewFeature(ID, input)).rejects.toMatchObject(invalid);
+      await expect(client.setReviewFeature(ID, malformed as typeof input)).rejects.toMatchObject({
+        status: 400,
+        code: "invalid_command",
+      });
+      expect(calls).toHaveLength(2);
+    }
+  });
+
+  it("rejects receipts from a different store lifecycle, revision, version or action", async () => {
+    for (const patch of [
+      { generation: "1" },
+      { revision: 4 },
+      { version: 5 },
+      { version: 8 },
+      { featured: false },
+    ]) {
+      const { client } = harness(200, { ...saved, ...patch });
+      await expect(client.setReviewFeature(ID, input)).rejects.toMatchObject(invalid);
+    }
+  });
+});
+
 it("accepts only complete variant targets from the question API", async () => {
   const question = {
     ...QUESTION,
@@ -1517,6 +1578,9 @@ const EVERY_JSON_CALL = {
   exportReviewRatings: (c) => c.exportReviewRatings(),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
+  getReviewFeature: (c) => c.getReviewFeature("r"),
+  setReviewFeature: (c) =>
+    c.setReviewFeature("r", { generation: "1", revision: 1, version: 0, featured: true }),
   listProducts: (c) => c.listProducts(),
   listReviewReplies: (c) => c.listReviewReplies("r"),
   getReviewTimeline: (c) => c.getReviewTimeline("r"),

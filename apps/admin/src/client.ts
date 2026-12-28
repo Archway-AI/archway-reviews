@@ -600,6 +600,12 @@ export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
 };
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
 export type AdminDecidedReview = WithProductName<DecidedReviewView>;
+export interface AdminReviewFeature {
+  readonly generation: string;
+  readonly revision: number;
+  readonly version: number;
+  readonly featured: boolean;
+}
 export interface AdminProduct {
   readonly productId: string;
   readonly name: string | null;
@@ -866,6 +872,8 @@ export interface ReviewsAdminClient {
   ): Promise<RatingSnapshot[]>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
+  getReviewFeature(reviewId: string): Promise<AdminReviewFeature>;
+  setReviewFeature(reviewId: string, input: AdminReviewFeature): Promise<AdminReviewFeature>;
   /** Most published reviews first. An API older than this route answers 404. */
   listProducts(options?: {
     readonly search?: string;
@@ -1837,8 +1845,8 @@ const isIntegrationDelivery = shape<AdminIntegrationDelivery>({
   retryAt: optional(nullable(isDate)),
 });
 
-// A snapshot is downloaded as received. Extra fields could expose identifiers or provider text.
-function snapshotShape<T>(fields: Fields<T>) {
+// Data downloaded or sent back to the API must not carry additional fields.
+function exactOwnShape<T>(fields: Fields<T>) {
   const keys = Object.keys(fields);
   return (value: unknown): value is T =>
     hasFields(value, fields) &&
@@ -1847,9 +1855,19 @@ function snapshotShape<T>(fields: Fields<T>) {
     keys.every((key) => Object.hasOwn(value, key));
 }
 
+export const isAdminReviewFeature = exactOwnShape<AdminReviewFeature>({
+  generation: (value) =>
+    isString(value) &&
+    /^(?:0|[1-9][0-9]{0,18})$/.test(value) &&
+    (value.length < 19 || value <= "9223372036854775807"),
+  revision: intIn(1, 2_147_483_647),
+  version: intIn(0, 2_147_483_647),
+  featured: isBoolean,
+});
+
 const snapshotDate: Shape = (value) =>
   value instanceof Date && Number.isFinite(value.getTime()) && Reflect.ownKeys(value).length === 0;
-const snapshotRow = snapshotShape<IntegrationDeliverySnapshotRow>({
+const snapshotRow = exactOwnShape<IntegrationDeliverySnapshotRow>({
   connectorKind: isIntegrationKind,
   action: oneOf(...INTEGRATION_ACTIONS),
   status: oneOf(...INTEGRATION_DELIVERY_STATUSES),
@@ -1859,7 +1877,7 @@ const snapshotRow = snapshotShape<IntegrationDeliverySnapshotRow>({
   deliveredAt: nullable(snapshotDate),
   retryAt: nullable(snapshotDate),
 });
-const snapshotEnvelope = snapshotShape<IntegrationDeliverySnapshot>({
+const snapshotEnvelope = exactOwnShape<IntegrationDeliverySnapshot>({
   schemaVersion: oneOf(1),
   kind: nullable(isIntegrationKind),
   limit: oneOf(INTEGRATION_SNAPSHOT_LIMIT),
@@ -2890,6 +2908,26 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         ),
         (review) => [review.id, review.decision.reviewId],
       ),
+    getReviewFeature: (reviewId) =>
+      call("GET", `/v1/admin/reviews/${seg(reviewId)}/feature`, isAdminReviewFeature),
+    async setReviewFeature(reviewId, input) {
+      if (!isAdminReviewFeature(input))
+        throw new ReviewsAdminApiError(400, "invalid_command", "Invalid review selection.");
+      const { generation, revision, version, featured } = input;
+      const command = { generation, revision, version, featured };
+      return call<AdminReviewFeature>(
+        "POST",
+        `/v1/admin/reviews/${seg(reviewId)}/feature`,
+        // An already-current selection is a no-op. A change advances exactly once.
+        (value) =>
+          isAdminReviewFeature(value) &&
+          value.generation === generation &&
+          value.revision === revision &&
+          (value.version === version || value.version === version + 1) &&
+          value.featured === featured,
+        command,
+      );
+    },
     async listProducts(options = {}) {
       const res = await call<{ readonly items: readonly AdminProduct[] }>(
         "GET",
