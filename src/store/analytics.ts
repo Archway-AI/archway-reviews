@@ -107,6 +107,9 @@ export async function readAnalytics(
   // before counting orders, even if several messages recorded the same event.
   // The signed-link unique index gives one live review per order and product.
   // Several products can contribute to one published order. Never add the rows.
+  // The hosted form can offer more products than the email. Match the accepted
+  // first dispatch by its receipt and reject a malformed selection as a whole.
+  // Never reconstruct the selection from the current order or scheduled lines.
   type Outcomes = NonNullable<ReviewAnalytics["requestCohort"]>;
   type Requests = ReviewAnalytics["requests"] & Omit<Outcomes, "measuredAt">;
   const { rows: requestRows } = await db.query<Requests>(
@@ -115,7 +118,8 @@ export async function readAnalytics(
          state in ${accepted} and sent_at <= $5 as confirmed
        from request where tenant_id = $1 and step = 'first' and ${inRange("scheduled_at")}
      ), orders as (
-       select q.tenant_id, q.order_id, q.sent_at, ${inRange("q.sent_at")} as selected,
+       select q.tenant_id, q.order_id, q.id as request_id, q.provider_message_id,
+         q.email_hmac is not null as identified, q.sent_at, ${inRange("q.sent_at")} as selected,
          ${observed("submitted")} as reviewed, ${observed("delivered")} as delivered,
          ${observed("opened")} as opened, ${observed("clicked")} as clicked,
          ${observed("bounced")} as bounced
@@ -124,7 +128,7 @@ export async function readAnalytics(
            and r.state in ${accepted} and r.sent_at between q.sent_at and $5
        where q.tenant_id = $1 and q.step = 'first' and q.state in ${accepted} and q.sent_at <= $5
          and ($3::timestamptz is null or q.sent_at >= $3)
-       group by q.tenant_id, q.order_id, q.sent_at
+       group by q.id
      ), reviewed_products as (
        select v.order_id, v.product_id collate "C" as product_id, v.state = 'published' as published
        from orders o join review v on v.tenant_id = o.tenant_id and v.order_id = o.order_id
@@ -137,6 +141,46 @@ export async function readAnalytics(
        from reviewed_products
        where product_id ~ '^[A-Za-z0-9_:./-]{1,128}$'
        group by product_id order by submitted desc, product_id limit ${TOP_PRODUCTS}
+     ), selections as (
+       select o.order_id, valid.products
+       from orders o
+       -- Resolve the unique key before testing JSON. Selectivity estimates for
+       -- receipt fields otherwise lead to rescanning the cohort for each send.
+       cross join lateral (
+         select record from mail_send_idempotency
+         where tenant_id = $1 and tenant_id = o.tenant_id
+           and scoped_key = o.tenant_id::text || ':reviews:' || o.request_id::text || ':first'
+         limit 1
+       ) s
+       cross join lateral (select s.record->'result' as receipt) r
+       cross join lateral (select receipt->'invitationProductIds' as ids) i
+       cross join lateral (
+         select array_agg(product_id) as products
+         from jsonb_array_elements(
+           case when jsonb_typeof(ids) = 'array' then
+             case when jsonb_array_length(ids) between 1 and 7 then ids end
+           end
+         ) as items(item)
+         cross join lateral (select (item #>> '{}') collate "C" as product_id) p
+         having count(distinct product_id) = count(*)
+           and bool_and(jsonb_typeof(item) = 'string' and product_id ~ '^[A-Za-z0-9_:./-]{1,128}$')
+       ) valid
+       where o.selected and o.identified and o.provider_message_id <> ''
+         and s.record @> '{"state":"completed","result":{"ok":true}}'
+         and s.record->>'workspaceId' = o.tenant_id::text
+         and receipt->>'status' in ('sent','queued')
+         and s.record->>'provider' = receipt->>'provider'
+         and (receipt->>'provider', receipt->>'invitationAdapter') in
+           (('resend','resend'), ('resend','campaigns'), ('ses_tenant','ses_tenant'))
+         and jsonb_typeof(receipt->'deliveryId') = 'string' and receipt->>'deliveryId' <> ''
+         and s.record->'deliveryId' = receipt->'deliveryId'
+         and coalesce(receipt->'providerMessageId', receipt->'deliveryId') = to_jsonb(o.provider_message_id)
+     ), leading_invitations as (
+       select p.product_id collate "C" as "productId", count(*) as invited,
+         count(v.order_id) as submitted, count(*) filter (where v.published) as published
+       from selections s cross join lateral unnest(s.products) as p(product_id)
+       left join reviewed_products v on v.order_id = s.order_id and v.product_id = p.product_id
+       group by 1 order by invited desc, 1 limit ${TOP_PRODUCTS}
      )
      select count(*) filter (where selected)::int as sent,
        count(*) filter (where ${inPrevious("sent_at")})::int as "previousSent",
@@ -148,6 +192,11 @@ export async function readAnalytics(
        (select count(distinct order_id)::int from reviewed_products where published) as published,
        (select coalesce(json_agg(p order by submitted desc, "productId"), '[]')
         from leading_products p) as products,
+       json_build_object(
+         'coveredOrders', (select count(*) from selections),
+         'products', (select coalesce(json_agg(p order by invited desc, "productId"), '[]')
+                      from leading_invitations p)
+       ) as invitations,
        (select json_build_object(
          'due', count(*),
          'sent', count(*) filter (where confirmed),

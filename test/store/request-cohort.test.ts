@@ -11,7 +11,8 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
     const { id } = await w.tenant();
     const now = w.clock.now();
     const profile = process.env.REVIEWS_COHORT_PROFILE;
-    const varied = profile === "products";
+    const invitations = profile === "invitations" || !profile;
+    const varied = profile === "products" || invitations;
     await w.pool.query(
       `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, submitted_at, scheduled_at)
        select $1::uuid,g::text,'first'::request_step,'sent'::request_state,$2::timestamptz,$2,null::timestamptz,$2 from generate_series(1,10000) g
@@ -35,11 +36,32 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
        select tenant_id, id, 1, 'Comfortable handle', 4, md5('Comfortable handle'), submitted_at from accepted`,
       [id, now, varied],
     );
+    if (invitations) {
+      // All 10k first sends have a receipt. Two common products never get a
+      // response. Each fourth order also invites the product reviewed above.
+      await w.pool.query(
+        `with firsts as (
+           update request set email_hmac='intact', provider_message_id=order_id
+           where tenant_id=$1 and step='first' returning tenant_id, id, order_id
+         )
+         insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
+         select tenant_id, tenant_id::text || ':reviews:' || id::text || ':first',
+           jsonb_build_object('state', 'completed', 'workspaceId', tenant_id, 'provider', 'resend',
+             'deliveryId', order_id, 'result', jsonb_build_object(
+               'ok', true, 'provider', 'resend', 'status', 'sent', 'providerMessageId', order_id,
+               'deliveryId', order_id, 'invitationAdapter', 'resend',
+               'invitationProductIds', jsonb_build_array('cover', 'lid', 'mug',
+                  'cup-' || lpad(order_id, 5, '0')))), now()
+         from firsts`,
+        [id],
+      );
+      await w.pool.query("analyze mail_send_idempotency");
+    }
     await w.pool.query("analyze request");
     await w.pool.query("analyze review");
     const times: number[] = [];
     const cpuMs: number[] = [];
-    const runs = profile === "1" || varied ? 101 : 1;
+    const runs = profile === "1" || profile === "invitations" || profile === "products" ? 101 : 1;
     const statements: { sql: string; values: unknown[] }[] = [];
     for (let i = 0; i < runs; i++) {
       let queries = 0;
@@ -83,6 +105,18 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
               })),
             ]
           : [{ productId: "mug", submitted: 2500, published: 2500 }],
+        invitations: invitations
+          ? {
+              coveredOrders: 10000,
+              products: [
+                { productId: "cover", invited: 10000, submitted: 0, published: 0 },
+                { productId: "lid", invited: 10000, submitted: 0, published: 0 },
+                { productId: "mug", invited: 10000, submitted: 1250, published: 1250 },
+                { productId: "cup-00001", invited: 1, submitted: 0, published: 0 },
+                { productId: "cup-00002", invited: 1, submitted: 0, published: 0 },
+              ],
+            }
+          : { coveredOrders: 0, products: [] },
         schedule: { due: 10000, sent: 10000, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
       });
     }
@@ -96,6 +130,8 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
       console.info(
         JSON.stringify({
           products: varied ? 1251 : 1,
+          invitations: invitations ? 40000 : 0,
+          ...(invitations ? { plan } : {}),
           n: times.length,
           p50: sorted[49],
           p95: sorted[94],

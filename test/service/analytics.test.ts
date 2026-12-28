@@ -79,6 +79,42 @@ describe("review analytics through the RLS-bound app role", () => {
     return id;
   }
 
+  async function receipt(
+    tenantId: string,
+    orderId: string,
+    products: unknown,
+    overrides: { record?: object; result?: object; step?: string; owner?: string } = {},
+  ) {
+    const step = overrides.step ?? "first";
+    const { rows } = await w.pool.query<{ id: string }>(
+      `update request set email_hmac='intact', provider_message_id=$4
+       where tenant_id=$1 and order_id=$2 and step=$3 returning id`,
+      [tenantId, orderId, step, orderId],
+    );
+    const record = {
+      state: "completed",
+      workspaceId: tenantId,
+      deliveryId: orderId,
+      provider: "resend",
+      ...overrides.record,
+      result: {
+        ok: true,
+        status: "sent",
+        provider: "resend",
+        deliveryId: orderId,
+        providerMessageId: orderId,
+        invitationAdapter: "resend",
+        invitationProductIds: products,
+        ...overrides.result,
+      },
+    };
+    await w.pool.query(
+      `insert into mail_send_idempotency (tenant_id, scoped_key, record, updated_at)
+       values ($1, $2, $3, now())`,
+      [overrides.owner ?? tenantId, `${tenantId}:reviews:${rows[0]!.id}:${step}`, record],
+    );
+  }
+
   beforeAll(async () => {
     w = await createWorld();
     appPool = await reviewsAppPool(w.pool);
@@ -245,6 +281,7 @@ describe("review analytics through the RLS-bound app role", () => {
         { productId: "p1", submitted: 1, published: 1 },
         { productId: "p2", submitted: 1, published: 1 },
       ],
+      invitations: { coveredOrders: 0, products: [] },
       schedule: { due: 0, sent: 0, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
     });
     expect((await read("all", sibling)).requestCohort).toMatchObject({
@@ -267,6 +304,15 @@ describe("review analytics through the RLS-bound app role", () => {
            ($1,'prior','first','sent',$4,null), ($1,'prior','reminder','submitted',$2,$3)`,
         [id, first, now, new Date(now.getTime() - 45 * DAY_MS)],
       );
+      await receipt(id, "one", ["500", "zero"], {
+        record: { provider: "ses_tenant" },
+        result: { provider: "ses_tenant", invitationAdapter: "ses_tenant" },
+      });
+      await receipt(id, "one", ["shopify-500"], { step: "reminder" });
+      await receipt(id, "two", ["500", "withdrawn", "erased", "zero"], {
+        result: { invitationAdapter: "campaigns", status: "queued", providerMessageId: undefined },
+      });
+      await receipt(id, "prior", ["500"]);
       await requestReview(id, "one", "500", { writtenAt: first });
       await requestReview(id, "one", "shopify-500");
       await requestReview(id, "two", "500", { publish: false });
@@ -294,7 +340,23 @@ describe("review analytics through the RLS-bound app role", () => {
         { productId: "shopify-500", submitted: 1, published: 1 },
         { productId: "withdrawn", submitted: 1, published: 0 },
       ]);
+      expect(recent.requestCohort?.invitations).toEqual({
+        coveredOrders: 2,
+        products: [
+          { productId: "500", invited: 2, submitted: 2, published: 1 },
+          { productId: "zero", invited: 2, submitted: 0, published: 0 },
+          { productId: "erased", invited: 1, submitted: 0, published: 0 },
+          { productId: "withdrawn", invited: 1, submitted: 1, published: 0 },
+        ],
+      });
       const all = await read("all", id);
+      expect(all.requestCohort?.invitations?.coveredOrders).toBe(3);
+      expect(all.requestCohort?.invitations?.products[0]).toEqual({
+        productId: "500",
+        invited: 3,
+        submitted: 3,
+        published: 2,
+      });
       expect(all.requests).toEqual({ sent: 3, reviewed: 3, previousSent: null });
       expect(all.requestCohort?.published).toBe(2);
       expect(all.requestCohort?.products).toEqual([
@@ -304,6 +366,66 @@ describe("review analytics through the RLS-bound app role", () => {
       ]);
     },
   );
+
+  it("excludes incomplete, malformed, foreign, synthetic and unconfirmed invitation evidence", async () => {
+    const { id } = await w.tenant();
+    const { id: sibling } = await w.tenant();
+    const cases: [unknown, Parameters<typeof receipt>[3]?][] = [
+      [undefined],
+      [null],
+      [[]],
+      ["mug"],
+      [{ id: "mug" }],
+      [["mug", "mug"]],
+      [["mug", "bad key"]],
+      [["mug", "x".repeat(129)]],
+      [["mug", 123]],
+      [["mug", null]],
+      [["mug", "a", "b", "c", "d", "e", "f", "g"]],
+      [["mug"], { owner: sibling }],
+      [["mug"], { record: { workspaceId: sibling } }],
+      [["mug"], { record: { state: "dispatching" } }],
+      [["mug"], { record: { deliveryId: "other" } }],
+      [["mug"], { record: { provider: "ses_tenant" } }],
+      [["mug"], { result: { providerMessageId: "other" } }],
+      [["mug"], { result: { providerMessageId: 16 } }],
+      [["mug"], { result: { status: "suppressed" } }],
+      [["mug"], { result: { ok: false } }],
+      [["mug"], { result: { invitationAdapter: "klaviyo_event" } }],
+      [["mug"], { result: { invitationAdapter: "ses_tenant" } }],
+      [["mug"], { result: { invitationAdapter: null } }],
+      [["mug"], { result: { invitationAdapter: "capture" } }],
+    ];
+    await w.pool.query(
+      `insert into request (tenant_id, order_id, step, state, sent_at)
+       select $1::uuid, n::text, 'first'::request_step, 'sent'::request_state, $2::timestamptz
+       from generate_series(0, $3::int - 1) n
+       union all select $1, 'erased', 'first', 'sent', $2
+       union all select $1, 'claim', 'first', 'scheduled', $2
+       union all select $1, 'valid', 'first', 'sent', $2`,
+      [id, w.clock.now(), cases.length],
+    );
+    for (const [n, [products, overrides]] of cases.entries())
+      await receipt(id, String(n), products, overrides);
+    await receipt(id, "claim", ["mug"]);
+    await receipt(id, "erased", ["mug"]);
+    await w.pool.query(
+      "update request set email_hmac=null where tenant_id=$1 and order_id='erased'",
+      [id],
+    );
+    await receipt(id, "valid", ["shopify-1", "a", "A", "B", "1", "Z", "0"]);
+    const report = await read("30d", id);
+    expect(report.requests.sent).toBe(cases.length + 2);
+    expect(report.requestCohort?.invitations).toEqual({
+      coveredOrders: 1,
+      products: ["0", "1", "A", "B", "Z"].map((productId) => ({
+        productId,
+        invited: 1,
+        submitted: 0,
+        published: 0,
+      })),
+    });
+  });
 
   it.each(["shopify", "commerce"] as const)(
     "keeps a published order with a legacy product key out of the product breakdown on %s",

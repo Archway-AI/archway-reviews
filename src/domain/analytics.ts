@@ -9,6 +9,18 @@ export interface RequestProduct {
   readonly published: number;
 }
 
+/** First accepted email selections, with signed reviews for the same order and product. */
+export interface InvitedProduct extends RequestProduct {
+  readonly invited: number;
+}
+
+export interface RequestInvitations {
+  /** Distinct sent orders with a complete first-email selection. */
+  readonly coveredOrders: number;
+  /** At most five products ranked by invited orders, including those without reviews. */
+  readonly products: readonly InvitedProduct[];
+}
+
 export interface RatingCount {
   readonly count: number;
   readonly average: number | null;
@@ -44,6 +56,8 @@ export interface ReviewAnalytics {
     readonly measuredAt: Date;
     /** Top five by submitted orders. An order can appear under several products. */
     readonly products?: readonly RequestProduct[];
+    /** Absent from older reports. A missing selection never implies zero invitations. */
+    readonly invitations?: RequestInvitations;
     /** Separate denominator of dated first requests due within this window. */
     readonly schedule?: {
       readonly due: number;
