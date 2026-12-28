@@ -132,7 +132,7 @@ Keep the statement reduction and the smaller revision scan. The 40k concurrent 1
 
 ## Request reporting
 
-[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) shows two order cohorts and a product breakdown. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. The schedule and outcomes exports each have one aggregate row. Each export includes the interval and the counts from its table. No names, addresses, search terms, order IDs or free text are exported.
+[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) shows two order cohorts and two product breakdowns. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. The schedule and outcomes exports each have one aggregate row. Each export includes the interval and the counts from its table. No names, addresses, search terms, order IDs or free text are exported.
 
 - **Request schedule** follows the first due time. It excludes undated rows and reminders. Sent, skipped, failed and unconfirmed partition the due orders. Late sends are also in sent. Skipped reflects a recorded exclusion and can include a cancellation that raced delivery.
 - **Request outcomes** follows the first accepted send. A provisional timestamp alone does not qualify. First sends and both sent reminders contribute at most one report of each event per order. Events before their own send or after the cutoff are excluded. Reports may be missing or overlap. One failed attempt and one delivery can belong to the same order.
@@ -142,7 +142,13 @@ Keep the statement reduction and the smaller revision scan. The 40k concurrent 1
 
 Ties use byte order on the original IDs. The CSV prefixes the key with `product:` so spreadsheet software treats numeric IDs and leading minus signs as text. Only [supported product keys](../src/domain/safe-key.ts) appear in the breakdown. The table and export are absent when there are no eligible products or the server omits the field.
 
-A scheduled line can change before dispatch. A buyer can review items beyond the message preview. The order history does not establish which product invitations were sent, how many were opened or whether an email or SMS caused a submission.
+**Products in first requests** ranks the five products included in the most first emails accepted during the period. Zero responses count. Each product’s submitted and published percentages both use the number of invited orders for that product. Only a qualifying review for the same store, order and exact product contributes. A buyer can review other products through the hosted form. Those products remain eligible for the reviewed-products report above.
+
+Studio shows how many sent orders have a known selection. The invitation CSV repeats the sent, covered and excluded order totals alongside each product. Never sum these totals across rows. When no selections qualify, Studio shows an explanation and omits the export.
+
+The [sender](../src/service/invitation-dispatch.ts) records one to seven distinct product IDs on the existing first-send receipt after the provider accepts the rendered email. Resend, Campaigns and SES can qualify. A queued acceptance does not guarantee delivery. Klaviyo events, SMS links, synthetic sends, reminder selections, unconfirmed attempts and older receipts without product IDs do not establish coverage. A malformed selection is excluded in full. The [reader](../src/store/analytics.ts) checks tenant, request, step, delivery, adapter and provider identity in one snapshot. It never infers a selection from scheduled lines or the current order. A review after an invitation cannot establish which channel or message prompted it.
+
+No schema migration or historical backfill is needed. Older senders will leave gaps during a rolling update. A retry keeps the original selection even when the policy changes. [Customer erasure](../src/store/requests.ts) removes matching sender receipts in the same transaction that clears request identifiers, including when recipient plaintext has expired. Rolling back the report can hide the additional fields without changing the database. Retain the erasure and dispatch protections on every active worker.
 
 The [service](../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
 
@@ -152,7 +158,32 @@ REVIEWS_COHORT_PROFILE=1 pnpm test --maxWorkers=1 --silent=false \
   test/store/request-cohort.test.ts test/service/analytics.test.ts
 ```
 
-The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. These measurements predate product rows. Run the same command with `REVIEWS_COHORT_PROFILE=products` for a second workload with 1,251 product IDs and half the reviews on one ID. The plan runs separately after the timed requests. Product invitation rates, variant, channel and locale drilldowns and full provider reconciliation remain open.
+The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. These measurements predate product rows. Run the same command with `REVIEWS_COHORT_PROFILE=products` for a second workload with 1,251 product IDs and half the reviews on one ID. The plan runs separately after the timed requests. Variant, channel and locale drilldowns and full provider reconciliation remain open.
+
+### Invitation benchmark
+
+Use a disposable PostgreSQL 18 instance. The invitation workload adds 10,000 accepted receipts with four products each, including two products without reviews. The diagnostic run collects per-node timings. The timed profile records the plan separately with node timing off. The Studio script needs Chromium and Playwright Core and uses only synthetic responses.
+
+```sh
+unset TEST_DATABASE_URL
+for workload in products invitation-plan invitations
+do
+  REVIEWS_COHORT_PROFILE="$workload" pnpm test --maxWorkers=1 --silent=false test/store/request-cohort.test.ts
+done
+pnpm build:admin
+node scripts/check-invitation-products.mjs
+```
+
+On the shared Mini running PostgreSQL 18.7, the first receipt lookup in `66d7d8bd` scanned the receipt table 10,000 times. Its 100-read run exceeded two minutes. Joining receipts by tenant and request before checking product lists in `7581e3ee` reduced the diagnostic plan from 3,141,899 to 2,540 shared buffer hits and from 4,063 ms to 58 ms. Both plans processed the same synthetic selections. Neither used temporary storage.
+
+The following 100-read runs at `f50c3bc9` used one connection and a warmup. Each read took eight round trips including transaction control and tenant binding. Throughput divides the number of reads by their total measured duration. The two rows measure different workloads.
+
+| Workload                                         | p50 / p95 / p99 in ms | Reads/s | PostgreSQL leader CPU in ms | Leader RSS in KiB | Node CPU in ms | Node peak RSS in KiB |
+| ------------------------------------------------ | --------------------- | ------- | --------------------------- | ----------------- | -------------- | -------------------- |
+| 1,251 reviewed IDs without invitation evidence   | 18.63 / 19.37 / 23.24 | 53.2    | 1,840                       | 31,120            | 52.1           | 100,512              |
+| Same review distribution plus 40,000 invitations | 55.10 / 58.78 / 65.15 | 18.2    | 5,430                       | 43,888            | 59.2           | 96,656               |
+
+Before this feature, `49be6e77` took 17.12 / 17.79 / 18.39 ms without receipts. The new reader adds work even when coverage is empty. PostgreSQL CPU covers the sample interval at 10 ms resolution. Leader memory is a final snapshot. The read-during-deletion regression checks committed visibility and removal after commit. These warm local measurements do not predict production tails under contention. Keeping the join in PostgreSQL returns at most five product rows per report and avoids transferring per-order receipt data to another process.
 
 ## Empty pages after a deep offset
 
