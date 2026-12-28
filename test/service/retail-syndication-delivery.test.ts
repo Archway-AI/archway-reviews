@@ -70,7 +70,8 @@ function deliveryService(
     readonly ips?: Readonly<Record<string, readonly string[]>>;
     readonly onRender?: () => Promise<void>;
     readonly onResolve?: () => Promise<void>;
-    readonly onSend?: () => void;
+    readonly onRendered?: () => void;
+    readonly onSend?: () => void | Promise<void>;
     readonly maxTickMs?: number;
     readonly removalPageSize?: number;
   } = {},
@@ -84,7 +85,9 @@ function deliveryService(
     syndicationFeed: {
       async readDeliverySnapshot(tenantId, channel, request) {
         await options.onRender?.();
-        return feed.readDeliverySnapshot(tenantId, channel, request);
+        const rows = await feed.readDeliverySnapshot(tenantId, channel, request);
+        options.onRendered?.();
+        return rows;
       },
     },
     resolveHostIps: async (host) => {
@@ -95,7 +98,7 @@ function deliveryService(
     ...(options.removalPageSize === undefined ? {} : { removalPageSize: options.removalPageSize }),
     transportImpl: async (request) => {
       rec.requests.push(request);
-      options.onSend?.();
+      await options.onSend?.();
       if (rec.throwError) throw rec.throwError;
       return { status: rec.status };
     },
@@ -1523,42 +1526,53 @@ describe("retail syndication erasure propagation", () => {
     expect(await targetCount(tenantId)).toBe(0);
   });
 
-  it("holds a target's removal back while another worker is mid-send, so the removal lands last", async () => {
-    const { id: tenantId } = await w.tenant("lease-order.myshopify.com");
-    const reviewId = await publishedProductReview(tenantId, "prod-lo", 4, "lo-4");
-    const rec = recorder();
-    const rendered = deferred();
-    const held = deferred();
-    const paused = deliveryService(rec, {
-      onResolve: async () => {
-        rendered.resolve();
+  it.each(["dns", "transport"] as const)(
+    "keeps a removal ordered behind a snapshot paused in %s",
+    async (stage) => {
+      const { id: tenantId } = await w.tenant(`lease-order-${stage}.myshopify.com`);
+      const reviewId = await publishedProductReview(tenantId, "prod-lo", 4, "lo-4");
+      const rec = recorder();
+      const waiting = deferred();
+      const held = deferred();
+      const pause = async () => {
+        waiting.resolve();
         await held.promise;
-      },
-    });
-    const other = deliveryService(rec);
-    const target = await bazaarvoiceTarget(other, tenantId);
-    await other.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-18" });
+      };
+      const paused = deliveryService(
+        rec,
+        stage === "dns" ? { onResolve: pause } : { onSend: pause },
+      );
+      const other = deliveryService(rec);
+      const target = await bazaarvoiceTarget(other, tenantId);
+      await other.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-18" });
 
-    const first = paused.dispatchDueDeliveries(tenantId);
-    await rendered.promise;
-    await w.core.eraseReview(tenantId, reviewId);
-    expect(await batchKeys(tenantId)).toEqual([
-      { batchKey: "2026-12-18", status: "pending" },
-      { batchKey: `erase:${reviewId}`, status: "pending" },
-    ]);
-    expect(await other.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
-    expect(rec.requests).toEqual([]);
-    expect(await leasedTargets(tenantId)).toBe(1);
+      const first = paused.dispatchDueDeliveries(tenantId);
+      await waiting.promise;
+      await w.core.eraseReview(tenantId, reviewId);
+      expect(await batchKeys(tenantId)).toEqual([
+        { batchKey: "2026-12-18", status: "pending" },
+        { batchKey: `erase:${reviewId}`, status: "pending" },
+      ]);
+      expect(await other.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
+      expect(rec.requests).toHaveLength(stage === "dns" ? 0 : 1);
+      expect(await leasedTargets(tenantId)).toBe(1);
 
-    held.resolve();
-    expect(await first).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(await leasedTargets(tenantId)).toBe(0);
-    expect(await other.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(rec.requests.map(batchKeyOf)).toEqual(["2026-12-18", `removal#erase:${reviewId}`]);
-    expect(rec.requests[0]?.body).toContain("Review body lo-4");
-    expect(rec.requests[1]?.body).toContain(`<Review id="${reviewId}" removed="true" />`);
-    expect(rec.requests[1]?.body).not.toContain("Review body lo-4");
-  });
+      held.resolve();
+      expect(await first).toMatchObject({ claimed: 1, delivered: 1 });
+      expect(await leasedTargets(tenantId)).toBe(0);
+      expect(await other.dispatchDueDeliveries(tenantId)).toMatchObject({
+        claimed: 1,
+        delivered: 1,
+      });
+      expect(rec.requests.map(batchKeyOf)).toEqual(["2026-12-18", `removal#erase:${reviewId}`]);
+      // Bytes already handed to the transport cannot be recalled. During DNS there
+      // is still time to exclude erased content from the first payload as well.
+      if (stage === "transport") expect(rec.requests[0]?.body).toContain("Review body lo-4");
+      else expect(rec.requests[0]?.body).not.toContain("Review body lo-4");
+      expect(rec.requests[1]?.body).toContain(`<Review id="${reviewId}" removed="true" />`);
+      expect(rec.requests[1]?.body).not.toContain("Review body lo-4");
+    },
+  );
 
   it("sends a target's removal before its older snapshot", async () => {
     const { id: tenantId } = await w.tenant("removal-first.myshopify.com");
@@ -1883,7 +1897,8 @@ describe("retail syndication erasure propagation", () => {
     const { deliveryId } = await setup.enqueueDelivery(tenantId, target.id, { batchKey: "sr" });
     let renewing = false;
     const dispatcher = deliveryService(rec, {
-      onResolve: async () => {
+      // Delay acquisition for the final lease renewal, after the snapshot read.
+      onRendered: () => {
         renewing = true;
       },
       pool: hookedPool(async () => {
