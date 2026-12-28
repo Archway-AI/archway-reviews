@@ -43,7 +43,7 @@ function checklist(rows: ReturnType<typeof generate>) {
 it("keeps all tasks on blank account sheets regardless of public mentions or entitlement", () => {
   const one = generate("Judge.me", "Free", "US", "Shopify Plus", build);
   const other = generate("Okendo", "Enterprise", "US", "Archway Commerce", build);
-  expect(one).toHaveLength(229);
+  expect(one).toHaveLength(230);
   expect(checklist(one)).toEqual(checklist(other));
   expect(new Set(checklist(one)).size).toBe(one.length);
   expect(new Set(one.map((row) => row.id)).size).toBe(42);
@@ -127,7 +127,7 @@ it("keeps current fixture pointers separate from build results and host verifica
     });
     expect(free.find((r) => r.id === "A05")?.vendorReference?.family).toBe("Unconfirmed");
   }
-  expect(matrix).toHaveLength(229 * dimensions.length);
+  expect(matrix).toHaveLength(230 * dimensions.length);
   for (const { vendor, plan, host, groups } of dimensions) {
     const rows = matrix.filter(
       (row) => row.vendor === vendor && row.plan === plan && row.host === host,
@@ -149,6 +149,17 @@ it("keeps current fixture pointers separate from build results and host verifica
     );
     expect(rows.find((row) => row.task === "Complete in email")?.localScope).toBeNull();
     const files = (task: string) => rows.find((row) => row.task === task)?.regressionFiles;
+    const coverage = rows.filter((row) => row.task === "Find products with few reviews");
+    expect(coverage).toHaveLength(1);
+    expect(coverage[0]).toMatchObject({
+      id: "A02",
+      stage: "",
+      regressionFiles: ["tools/reviews-ratings/tests/coverage.rs"],
+      localScope: expect.stringContaining("Offline Rust report"),
+    });
+    expect(files("Identify emerging defects")).not.toContain(
+      "tools/reviews-ratings/tests/coverage.rs",
+    );
     const shopify = host === "Shopify Plus";
     expect(files("Import marketplace content")).toEqual(
       shopify

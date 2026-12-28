@@ -44,7 +44,7 @@ const tasks: Record<string, string> = {
   S08: "Shop|Meta|TikTok|Walmart|Bazaarvoice|Other pilot retailers",
   S09: "Import marketplace content|Obtain usage rights|Tag products|Withdraw consent",
   A01: "Reconcile sends to publication|Explain exclusions|Export the same cohort",
-  A02: "Identify emerging defects|Compare equal windows|Inspect variant evidence|Assign follow-up",
+  A02: "Find products with few reviews|Identify emerging defects|Compare equal windows|Inspect variant evidence|Assign follow-up",
   A03: "Preview and approve|Check holdout stability|Estimate conversion lift|Estimate returns|Separate influenced revenue",
   A04: "Klaviyo|Shopify Flow|Gorgias|Zendesk|Loyalty|Attentive|Postscript|Omnisend",
   A05: "Read reviews by API|Export by API|Verify MCP permissions|Replay webhooks|Disconnect",

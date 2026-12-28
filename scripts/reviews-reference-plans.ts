@@ -1097,6 +1097,13 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "A02",
+    tasks: ["Find products with few reviews"],
+    scope:
+      "Offline Rust report for receipt-pinned synthetic catalogs. Explicit zero counts and a strict threshold across all five buckets. Any discrepancy withholds the product results. No live catalog discovery, installed store or merchant dashboard.",
+    files: ["tools/reviews-ratings/tests/coverage.rs"],
+  },
+  {
+    id: "A02",
     tasks: ["Assign follow-up"],
     scope:
       "Operators can claim a cited published review on either synthetic host. The claim checks the public revision and preserves private fields. Team delegation and ownership of a whole issue remain open.",
