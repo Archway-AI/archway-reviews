@@ -2203,6 +2203,7 @@ export function composeReviewsApp(
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
+    shadowMode,
     authenticateAdmin,
     protectedResource: {
       resourceUrl: appBaseUrl,

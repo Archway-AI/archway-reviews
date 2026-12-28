@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { replyTemplates } from "../service/reply-templates.ts";
+import { reviewFeature } from "../service/review-feature.ts";
 import { reviewWorkspace } from "../service/review-workspace.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { bulkFollowUp } from "../service/bulk-follow-up.ts";
@@ -245,6 +246,7 @@ const ONE_TRANSACTION_ROUTES = new Set([
   "POST moderation/items/:id/escalation",
   "POST moderation/items/:id/decide",
   "POST reviews/:id/affiliation",
+  "POST reviews/:id/feature",
   "POST imports/opt-outs",
 ]);
 
@@ -334,6 +336,7 @@ function isImportPart(value: unknown): value is ImportPart {
 }
 
 export interface AdminModerationHandlerDeps {
+  readonly shadowMode?: boolean;
   readonly pool?: pg.Pool;
   readonly core: Pick<
     ReviewCore,
@@ -383,6 +386,8 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
  *   POST /v1/admin/reviews/bulk/follow-up     {action, tag?, exclude, confirm?}
+ *   GET  /v1/admin/reviews/:reviewId/feature
+ *   POST /v1/admin/reviews/:reviewId/feature      {revision, generation, version, featured}
  *   GET  /v1/admin/reviews/:reviewId/follow-up
  *   POST /v1/admin/reviews/:reviewId/follow-up   {version, assignment, tags, escalated, note}
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
@@ -625,6 +630,26 @@ export function createAdminModerationHandler(
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           const body = await readJsonBody(request);
           return jsonResponse(200, await bulkDecide(deps.core, auth.tenantId, body, auth.actor));
+        }
+
+        case "GET reviews/:id/feature":
+        case "POST reviews/:id/feature": {
+          if (!deps.pool) break;
+          requireLead(auth.actor);
+          if (url.search) throw new ReviewError("invalid_command");
+          if (deps.shadowMode && request.method === "POST")
+            throw new ReviewError("actor_not_allowed");
+          return jsonResponse(
+            200,
+            await reviewFeature(
+              deps.pool,
+              auth.tenantId,
+              auth.actor,
+              id,
+              (deps.clock ?? systemClock).now(),
+              request.method === "POST" ? await readJsonBody(request) : undefined,
+            ),
+          );
         }
 
         case "GET reviews/:id/follow-up":

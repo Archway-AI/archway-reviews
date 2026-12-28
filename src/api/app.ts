@@ -77,6 +77,7 @@ import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
 
 export interface ReviewsAppRouterDeps {
+  readonly shadowMode?: boolean;
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: ReviewCore;
@@ -416,6 +417,7 @@ export function createReviewsAppHandler(
     listMcpTools: () => deps.mcp.listTools(),
   });
   const adminModeration = createAdminModerationHandler({
+    shadowMode: deps.shadowMode === true,
     pool: deps.pool,
     clock: deps.clock,
     core: deps.core,

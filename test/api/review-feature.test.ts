@@ -25,10 +25,16 @@ afterAll(async () => {
   await world.close();
 });
 
-function feature(tenantId: string, reviewId: string, actor: Actor | null = lead) {
+function feature(
+  tenantId: string,
+  reviewId: string,
+  actor: Actor | null = lead,
+  shadowMode = false,
+) {
   const admin = createAdminModerationHandler({
     pool,
     clock: world.clock,
+    shadowMode,
     core,
     requests: { healthCard: () => Promise.reject(new Error("not used")) },
     authenticate: async () => (actor ? { tenantId, actor } : null),
@@ -158,6 +164,9 @@ describe.each(["shopify", "commerce"] as const)("%s store selection", (host) => 
       await result(call({ ...initial, featured: true }), status);
     }
     await hidden(feature((await tenant("other")).id, reviewId));
+    const shadow = feature(id, reviewId, lead, true);
+    expect(await result(shadow(), 200)).toEqual(initial);
+    await result(shadow({ ...initial, featured: true }), 403);
     expect(await result(feature(id, reviewId)(), 200)).toEqual(initial);
   });
 
