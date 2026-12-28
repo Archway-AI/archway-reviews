@@ -343,19 +343,27 @@ describe("W2-C Integrations panel", () => {
   it("never presents a webhook lease deadline as retry eligibility or a send time", async () => {
     const client = createSampleReviewsAdminClient({ now: () => NOW });
     const [webhook] = await client.listWebhookDeliveries();
+    const pending = {
+      ...webhook!,
+      status: "pending" as const,
+      deliveredAt: null,
+      nextAttemptAt: NOW,
+    };
     const view = mount(
       <DeliveryLog
         deliveries={[
-          { ...webhook!, status: "pending", attempts: 0, deliveredAt: null, nextAttemptAt: NOW },
+          { ...pending, id: "queued", attempts: 0 },
+          { ...pending, id: "in-flight", attempts: 2 },
         ]}
       />,
     );
     mounted.push(view);
     await settle();
     expect(view.container.textContent).toContain("Queued");
+    expect(view.container.textContent).toContain("Pending");
     expect(view.container.textContent).toContain("Created");
     expect(view.container.textContent).not.toMatch(/Sent|Eligible to retry|Delivered/);
-    expect(view.container.querySelectorAll("time")).toHaveLength(1);
+    expect(view.container.querySelectorAll("time")).toHaveLength(2);
   });
 
   it("lists Flow action runs", async () => {

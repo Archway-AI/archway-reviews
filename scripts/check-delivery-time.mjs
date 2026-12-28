@@ -72,8 +72,8 @@ try {
       assert.match(await row.innerText(), /Eligible to retry from/);
       assert.match(await row.innerText(), /Pending/);
       assert.equal(await region.getByText(/Eligible to retry from/).count(), 1);
-      assert.equal(await webhook.getByText(/Eligible to retry from/).count(), 0);
       await webhook.getByText("Pending", { exact: true }).waitFor();
+      assert.equal(await webhook.getByText(/Eligible to retry from/).count(), 0);
       const select = page.getByRole("combobox", { name: "Connector", exact: true });
       await select.selectOption("gorgias");
       await page.getByText("No deliveries yet for this selection.").waitFor();
