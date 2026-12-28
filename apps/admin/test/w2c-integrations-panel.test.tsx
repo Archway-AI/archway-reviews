@@ -168,6 +168,8 @@ describe("W2-C Integrations panel", () => {
     click(byText(klaviyo, "button", "Remove"));
     expect(spies.remove).not.toHaveBeenCalled();
     expect(klaviyo.textContent).toContain("Remove Klaviyo?");
+    expect(klaviyo.textContent).toContain("does not revoke the provider key");
+    expect(klaviyo.textContent).toContain("select Klaviyo in the connector delivery log");
     click(byText(klaviyo, "button", "Remove Klaviyo"));
     await settle();
     expect(spies.remove).toHaveBeenCalledWith("klaviyo");

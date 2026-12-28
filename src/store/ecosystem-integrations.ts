@@ -2,12 +2,15 @@
 // Flow action runs. Every statement also filters on tenant_id, in addition to FORCE ROW LEVEL
 // SECURITY. Credential ciphertext leaves this module only through `getConnectorCredential` and
 // the claim, which the delivery engine decrypts in memory for one send.
-import type {
-  IntegrationAction,
-  IntegrationDeliveryStatus,
-  IntegrationKind,
-  IntegrationSettings,
-  PlannedIntegrationDelivery,
+import {
+  INTEGRATION_SNAPSHOT_LIMIT,
+  type IntegrationDeliverySnapshotRow,
+} from "../domain/delivery-snapshot.ts";
+import {
+  type IntegrationAction,
+  type IntegrationKind,
+  type IntegrationSettings,
+  type PlannedIntegrationDelivery,
 } from "../domain/ecosystem-integrations.ts";
 import type { Db } from "./db.ts";
 import { lockTenantLifecycle } from "./tenants.ts";
@@ -524,22 +527,18 @@ export async function recordOutcome(
   return false;
 }
 
-export interface IntegrationDeliveryLogRow {
+export interface IntegrationDeliveryLogRow extends IntegrationDeliverySnapshotRow {
   readonly id: string;
-  readonly connectorKind: IntegrationKind;
-  readonly action: IntegrationAction;
   readonly eventId: string;
-  readonly status: IntegrationDeliveryStatus;
-  readonly attempts: number;
-  readonly lastStatusCode: number | null;
   readonly lastError: string | null;
   readonly reviewId: string | null;
   readonly questionId: string | null;
-  readonly createdAt: Date;
-  readonly deliveredAt: Date | null;
-  /** Retry eligibility. During a claim, next_attempt_at can instead hold the lease deadline. */
-  readonly retryAt: Date | null;
 }
+
+const DELIVERY_FACTS = `d.connector_kind as "connectorKind", d.action, d.status, d.attempts,
+  d.last_status_code as "lastStatusCode", d.created_at as "createdAt", d.delivered_at as "deliveredAt",
+  case when d.status = 'pending' and d.attempts > 0 and d.lease_until is null
+    then d.next_attempt_at end as "retryAt"`;
 
 export async function listDeliveries(
   db: Db,
@@ -547,19 +546,40 @@ export async function listDeliveries(
   options: { readonly kind: IntegrationKind | null; readonly limit: number },
 ): Promise<IntegrationDeliveryLogRow[]> {
   const { rows } = await db.query<IntegrationDeliveryLogRow>(
-    `select id, connector_kind as "connectorKind", action, event_id as "eventId", status,
-       attempts, last_status_code as "lastStatusCode", last_error as "lastError",
-       review_id as "reviewId", question_id as "questionId", created_at as "createdAt",
-       delivered_at as "deliveredAt",
-       case when status = 'pending' and attempts > 0 and lease_until is null
-         then next_attempt_at end as "retryAt"
-     from integration_delivery
+    `select id, event_id as "eventId", last_error as "lastError",
+       review_id as "reviewId", question_id as "questionId", ${DELIVERY_FACTS}
+     from integration_delivery d
      where tenant_id = $1 and ($2::text is null or connector_kind = $2)
      order by created_at desc, id desc
      limit $3`,
     [tenantId, options.kind, options.limit],
   );
   return rows;
+}
+
+/** No tenant row means inactive. A null delivery on an active tenant means an empty selection. */
+export async function recentDeliveryFacts(
+  db: Db,
+  tenantId: string,
+  kind: IntegrationKind | null,
+): Promise<IntegrationDeliverySnapshotRow[] | null> {
+  const { rows } = await db.query<IntegrationDeliverySnapshotRow | { status: null }>(
+    `select ${DELIVERY_FACTS}
+     from tenant t
+     left join lateral (
+       select id, connector_kind, action, status, attempts, last_status_code, created_at,
+              delivered_at, lease_until, next_attempt_at
+       from integration_delivery
+       where tenant_id = t.id and ($2::text is null or connector_kind = $2)
+       order by created_at desc, id desc
+       limit $3
+     ) d on true
+     where t.id = $1 and ${TENANT_ACTIVE}
+     order by d.created_at desc, d.id desc`,
+    [tenantId, kind, INTEGRATION_SNAPSHOT_LIMIT + 1],
+  );
+  if (!rows.length) return null;
+  return rows.filter((row): row is IntegrationDeliverySnapshotRow => row.status !== null);
 }
 
 /**

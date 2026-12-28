@@ -1615,6 +1615,7 @@ const EVERY_JSON_CALL = {
   deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
   testIntegration: (c) => c.testIntegration("klaviyo"),
   listIntegrationDeliveries: (c) => c.listIntegrationDeliveries(),
+  exportIntegrationDeliveries: (c) => c.exportIntegrationDeliveries(null),
   listFlowActionRuns: (c) => c.listFlowActionRuns(),
   getBillingSubscription: (c) => c.getBillingSubscription(),
   createBillingSubscription: (c) =>

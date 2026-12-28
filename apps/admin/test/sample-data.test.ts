@@ -1294,6 +1294,7 @@ describe("sample data: every client method", () => {
     deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
     testIntegration: (c) => c.testIntegration("klaviyo"),
     listIntegrationDeliveries: (c) => c.listIntegrationDeliveries({ kind: "klaviyo", limit: 2 }),
+    exportIntegrationDeliveries: (c) => c.exportIntegrationDeliveries("klaviyo"),
     listFlowActionRuns: (c) => c.listFlowActionRuns({ limit: 2 }),
     getBillingSubscription: (c) => c.getBillingSubscription(),
     createBillingSubscription: (c) =>

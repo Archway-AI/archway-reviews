@@ -98,6 +98,7 @@ import {
 import {
   FLOW_ACTION_HANDLES,
   FLOW_ACTION_RUN_STATUSES,
+  HELPDESK_KINDS,
   HELPDESK_TRIGGERS,
   INTEGRATION_ACTIONS,
   INTEGRATION_DELIVERY_STATUSES,
@@ -109,6 +110,12 @@ import {
   type IntegrationKind,
   type IntegrationSettingsByKind,
 } from "./integrations.ts";
+import {
+  INTEGRATION_SNAPSHOT_LIMIT,
+  hasConsistentDeliveryTimes,
+  type IntegrationDeliverySnapshot,
+  type IntegrationDeliverySnapshotRow,
+} from "../../../src/domain/delivery-snapshot.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import {
   ANALYTICS_RANGES,
@@ -542,6 +549,8 @@ export interface AdminIntegrationDelivery {
   /** Earliest retry time for an unleased pending delivery after an attempt. Older servers omit it. */
   readonly retryAt?: Date | null;
 }
+
+export { INTEGRATION_SNAPSHOT_LIMIT, type IntegrationDeliverySnapshot };
 
 export interface AdminFlowActionRun {
   readonly actionRunId: string;
@@ -1068,6 +1077,7 @@ export interface ReviewsAdminClient {
     readonly kind?: IntegrationKind;
     readonly limit?: number;
   }): Promise<readonly AdminIntegrationDelivery[]>;
+  exportIntegrationDeliveries(kind: IntegrationKind | null): Promise<IntegrationDeliverySnapshot>;
   listFlowActionRuns(options?: { readonly limit?: number }): Promise<readonly AdminFlowActionRun[]>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
@@ -1826,6 +1836,63 @@ const isIntegrationDelivery = shape<AdminIntegrationDelivery>({
   deliveredAt: nullable(isDate),
   retryAt: optional(nullable(isDate)),
 });
+
+// A snapshot is downloaded as received. Extra fields could expose identifiers or provider text.
+function snapshotShape<T>(fields: Fields<T>) {
+  const keys = Object.keys(fields);
+  return (value: unknown): value is T =>
+    hasFields(value, fields) &&
+    !("toJSON" in value) &&
+    Reflect.ownKeys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key));
+}
+
+const snapshotDate: Shape = (value) =>
+  value instanceof Date && Number.isFinite(value.getTime()) && Reflect.ownKeys(value).length === 0;
+const snapshotRow = snapshotShape<IntegrationDeliverySnapshotRow>({
+  connectorKind: isIntegrationKind,
+  action: oneOf(...INTEGRATION_ACTIONS),
+  status: oneOf(...INTEGRATION_DELIVERY_STATUSES),
+  attempts: isCount,
+  lastStatusCode: nullable(intIn(100, 599)),
+  createdAt: snapshotDate,
+  deliveredAt: nullable(snapshotDate),
+  retryAt: nullable(snapshotDate),
+});
+const snapshotEnvelope = snapshotShape<IntegrationDeliverySnapshot>({
+  schemaVersion: oneOf(1),
+  kind: nullable(isIntegrationKind),
+  limit: oneOf(INTEGRATION_SNAPSHOT_LIMIT),
+  truncated: isBoolean,
+  deliveries: Array.isArray,
+});
+const isHelpdesk = oneOf(...HELPDESK_KINDS);
+
+export function isIntegrationDeliverySnapshot(
+  value: unknown,
+  kind: IntegrationKind | null,
+): value is IntegrationDeliverySnapshot {
+  if (!snapshotEnvelope(value) || value.kind !== kind) return false;
+  const { deliveries, limit, truncated } = value;
+  if (deliveries.length > limit || (truncated && deliveries.length !== limit)) return false;
+  if ("toJSON" in deliveries || Reflect.ownKeys(deliveries).length !== deliveries.length + 1)
+    return false;
+  let previous = Infinity;
+  for (const row of deliveries) {
+    if (!snapshotRow(row) || (kind !== null && row.connectorKind !== kind)) return false;
+    const { connectorKind, action, createdAt } = row;
+    const actionMatches =
+      action === "helpdesk.ticket"
+        ? isHelpdesk(connectorKind)
+        : action.startsWith(connectorKind + ".");
+    if (!actionMatches) return false;
+    if (createdAt.getTime() > previous) return false;
+    previous = createdAt.getTime();
+    if (!hasConsistentDeliveryTimes(row)) return false;
+  }
+  return true;
+}
+
 const isFlowActionRun = shape<AdminFlowActionRun>({
   actionRunId: isId,
   handle: oneOf(...FLOW_ACTION_HANDLES),
@@ -3439,6 +3506,17 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         listOf("deliveries", isIntegrationDelivery),
       );
       return res.deliveries;
+    },
+    async exportIntegrationDeliveries(kind) {
+      if (kind !== null && !isIntegrationKind(kind))
+        throw new ReviewsAdminApiError(400, "invalid_command", "Unknown connector.");
+      return call<IntegrationDeliverySnapshot>(
+        "GET",
+        `/v1/admin/integrations/deliveries/export${query({ kind: kind ?? undefined })}`,
+        (value) => isIntegrationDeliverySnapshot(value, kind),
+        undefined,
+        { byteLimit: 128 * 1024 },
+      );
     },
     async listFlowActionRuns(options = {}) {
       const res = await call<{ readonly runs: readonly AdminFlowActionRun[] }>(

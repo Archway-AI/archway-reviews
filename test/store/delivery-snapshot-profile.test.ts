@@ -1,0 +1,172 @@
+import { expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createIntegrationDeliveryService } from "../../src/service/integration-delivery.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
+import { createWorld, lead } from "../support/world.ts";
+
+// Compare the deployed indexes with a candidate on an isolated, disposable PG18 clone only.
+it.runIf(process.env.REVIEWS_DELIVERY_PROFILE === "1" && !process.env.TEST_DATABASE_URL)(
+  "measures broad, dense, sparse and empty connector snapshots with a neighboring tenant",
+  async () => {
+    const world = await createWorld();
+    const app = await reviewsAppPool(world.pool, 2);
+    try {
+      const counter = createQueryCounter(app);
+      const service = createIntegrationDeliveryService({
+        pool: counter.pool,
+        clock: world.clock,
+        keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+        senderHmacSecret: "local-snapshot-profile",
+        resolveHostIps: async () => {
+          throw new Error("Unexpected lookup");
+        },
+        transportImpl: async () => {
+          throw new Error("Unexpected delivery");
+        },
+      });
+      const info = await app.query(
+        "select current_user as role, current_setting('server_version_num')::int as version",
+      );
+      const { role, version } = info.rows[0];
+      expect(role).toBe("reviews_app");
+      expect(Math.floor(version / 10000)).toBe(18);
+      const large = (await world.tenant()).id;
+      const small = (await world.tenant()).id;
+      for (const [tenant, rows] of [
+        [large, 100001],
+        [small, 17],
+      ] as const) {
+        await world.pool.query(
+          `with connectors as (
+           insert into integration_connector (tenant_id,kind,created_at,updated_at)
+           values ($1,'klaviyo',$2,$2),($1,'zendesk',$2,$2)
+           returning id,kind
+         )
+         insert into integration_delivery
+           (tenant_id,connector_id,connector_kind,action,event_id,status,attempts,
+            last_status_code,created_at,next_attempt_at,lifecycle_generation)
+         select $1,id,kind,case when n=1 then 'helpdesk.ticket' else 'klaviyo.profile' end,
+            'delivery-'||n,'pending',1,429,$2::timestamptz + n*interval '1 millisecond',
+            $2::timestamptz + interval '10 minutes',1
+         from generate_series(1,$3::int) n
+         join connectors on kind=case when n=1 then 'zendesk' else 'klaviyo' end`,
+          [tenant, world.clock.now(), rows],
+        );
+      }
+      await world.pool.query("analyze integration_delivery");
+      const cases = [
+        { name: "all", kind: null, count: 200 },
+        { name: "dense", kind: "klaviyo", count: 200 },
+        { name: "sparse", kind: "zendesk", count: 1 },
+        { name: "empty", kind: "gorgias", count: 0 },
+        { name: "neighbor", kind: null, count: 17 },
+      ] as const;
+      const baseline = new Map<string, string>();
+      for (const candidate of [false, true]) {
+        let indexBytes = 0;
+        if (candidate) {
+          await world.pool.query(
+            "create index candidate_delivery_connector on integration_delivery (tenant_id,connector_kind,created_at desc,id desc)",
+          );
+          const size = await world.pool.query(
+            "select pg_relation_size('candidate_delivery_connector')::int as bytes",
+          );
+          indexBytes = size.rows[0].bytes;
+        }
+        const samples = cases.map(() => [] as number[]);
+        const before = process.cpuUsage();
+        const rssStart = process.memoryUsage().rss;
+        for (let round = 0; round < 105; round++) {
+          for (let step = 0; step < cases.length; step++) {
+            const i = (round + step) % cases.length;
+            const { name, kind, count } = cases[i]!;
+            counter.reset();
+            const started = performance.now();
+            const snapshot = await service.exportDeliveries(
+              name === "neighbor" ? small : large,
+              kind,
+              lead,
+            );
+            const body = JSON.stringify(snapshot);
+            const elapsed = performance.now() - started;
+            expect(counter.statements).toHaveLength(4);
+            expect(snapshot.deliveries).toHaveLength(count);
+            expect(snapshot.truncated).toBe(count === 200);
+            if (!candidate && round === 0) baseline.set(name, body);
+            expect(body).toBe(baseline.get(name));
+            if (round >= 4) samples[i]!.push(elapsed);
+          }
+        }
+        const cpu = process.cpuUsage(before);
+        const rssEnd = process.memoryUsage().rss;
+        // Capture the actual query as the same tenant-bound role, outside the timed loops.
+        const statement = counter.statements[2]!;
+        expect(statement).toContain("integration_delivery");
+        const scans = [];
+        for (const { name, kind } of cases) {
+          const tenant = name === "neighbor" ? small : large;
+          const { rows } = await withRepeatableReadTenantTransaction(app, tenant, (db) =>
+            db.query("explain (analyze,buffers,timing off,format json) " + statement, [
+              tenant,
+              kind,
+              201,
+            ]),
+          );
+          const plan = rows[0]["QUERY PLAN"][0].Plan;
+          const nodes = [plan];
+          for (const node of nodes) {
+            nodes.push(...(node.Plans ?? []));
+            if (node["Relation Name"] === "integration_delivery")
+              scans.push({
+                name,
+                node: node["Node Type"],
+                index: node["Index Name"] ?? null,
+                rows: node["Actual Rows"],
+                filtered: node["Rows Removed by Filter"] ?? 0,
+                hits: node["Shared Hit Blocks"],
+                reads: node["Shared Read Blocks"],
+              });
+          }
+        }
+        expect(new Set(scans.map((row) => row.name)).size).toBe(cases.length);
+        const results = cases.map(({ name }, i) => {
+          const times = samples[i]!;
+          const sorted = times.toSorted((a, b) => a - b);
+          const percentile = (p: number) => sorted[Math.ceil(p * times.length) - 1];
+          return {
+            name,
+            responseBytes: Buffer.byteLength(baseline.get(name)!),
+            p50: percentile(0.5),
+            p95: percentile(0.95),
+            p99: percentile(0.99),
+            times,
+          };
+        });
+        console.log(
+          JSON.stringify({
+            profile: "delivery-snapshot",
+            role,
+            version,
+            candidate,
+            indexBytes,
+            largeRows: 100001,
+            smallRows: 17,
+            rounds: 101,
+            statements: 4,
+            clientCpuUs: cpu.user + cpu.system,
+            rssStart,
+            rssEnd,
+            scans,
+            results,
+          }),
+        );
+      }
+    } finally {
+      await app.end();
+      await world.close();
+    }
+  },
+  120000,
+);

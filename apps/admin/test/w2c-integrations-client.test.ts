@@ -1,16 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   createReviewsAdminClient,
+  isIntegrationDeliverySnapshot,
   ReviewsAdminApiError,
   type AdminIntegrationConnector,
 } from "../src/client.ts";
+import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 
 const ISO = "2026-03-04T05:06:07.000Z";
 const CONNECTOR = {
   id: "c1",
   kind: "gorgias",
   enabled: true,
-  settings: { triggerOn: "low_rating_published", account: "acme", apiUserEmail: "a@acme.com" },
+  settings: {
+    triggerOn: "low_rating_published",
+    account: "acme",
+    apiUserEmail: "a@acme.com",
+  } as const,
   credentialSet: true,
   credentialSecretRef: null,
   updatedAt: ISO,
@@ -58,6 +64,162 @@ function bad(label: string, run: () => Promise<unknown>) {
     await expect(run()).rejects.toBeInstanceOf(ReviewsAdminApiError);
   });
 }
+
+describe("connector delivery snapshot", () => {
+  const row = {
+    connectorKind: "klaviyo",
+    action: "klaviyo.event",
+    status: "pending",
+    attempts: 1,
+    lastStatusCode: 429,
+    createdAt: ISO,
+    deliveredAt: null,
+    retryAt: "2026-03-04T05:08:07.000Z",
+  };
+  const snapshot = {
+    schemaVersion: 1,
+    kind: "klaviyo",
+    limit: 200,
+    truncated: false,
+    deliveries: [row],
+  };
+  const endpoint = "https://api.example.test/v1/admin/integrations/deliveries/export";
+
+  it("requests only the selected kind and decodes the exact delivery times", async () => {
+    const { client, calls } = harness(200, snapshot);
+    const result = await client.exportIntegrationDeliveries("klaviyo");
+    expect(calls).toEqual([{ method: "GET", url: endpoint + "?kind=klaviyo", body: undefined }]);
+    expect(result).toEqual({
+      ...snapshot,
+      deliveries: [{ ...row, createdAt: new Date(ISO), retryAt: new Date(row.retryAt) }],
+    });
+    expect(isIntegrationDeliverySnapshot(result, null)).toBe(false);
+    result.deliveries[0]!.createdAt.setTime(NaN);
+    expect(isIntegrationDeliverySnapshot(result, "klaviyo")).toBe(false);
+  });
+
+  it("omits the query for all connectors and accepts exactly 200 rows with ties", async () => {
+    const ticket = {
+      ...row,
+      connectorKind: "gorgias",
+      action: "helpdesk.ticket",
+      status: "delivered",
+      lastStatusCode: 201,
+      deliveredAt: ISO,
+      retryAt: null,
+    };
+    const deliveries = Array.from({ length: 200 }, (_, i) => (i % 2 ? row : ticket));
+    for (const truncated of [true, false]) {
+      const { client, calls } = harness(200, { ...snapshot, kind: null, truncated, deliveries });
+      const result = await client.exportIntegrationDeliveries(null);
+      expect(calls).toEqual([{ method: "GET", url: endpoint, body: undefined }]);
+      expect(result.deliveries).toHaveLength(200);
+      expect(result.deliveries[0]?.deliveredAt).toEqual(new Date(ISO));
+      expect(result.truncated).toBe(truncated);
+    }
+  });
+
+  it.each([
+    ["wrong version", { schemaVersion: 2 }],
+    ["different filter", { kind: "zendesk" }],
+    ["broader scope", { kind: null }],
+    ["different limit", { limit: 201 }],
+    ["missing truncation flag", { truncated: undefined }],
+    ["short truncated result", { truncated: true }],
+    ["extra top-level data", { account: "private marker" }],
+    ["oversized page", { deliveries: Array.from({ length: 201 }, () => row) }],
+    ["wrong order", { deliveries: [row, { ...row, createdAt: row.retryAt }] }],
+  ] as const)("rejects a snapshot with %s", async (_, change) => {
+    const { client } = harness(200, { ...snapshot, ...change });
+    await expect(client.exportIntegrationDeliveries("klaviyo")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it.each([
+    ["different connector", { connectorKind: "loyalty", action: "loyalty.award" }],
+    ["unknown action", { action: "klaviyo.other" }],
+    ["incompatible action", { action: "helpdesk.ticket" }],
+    ["unknown status", { status: "queued" }],
+    ["fractional attempts", { attempts: 1.5 }],
+    ["invalid HTTP status", { lastStatusCode: 999 }],
+    ["missing nullable field", { lastStatusCode: undefined }],
+    ["invalid timestamp", { createdAt: "2026-02-30T05:06:07Z" }],
+    ["missing retry field", { retryAt: undefined }],
+    ["retry before creation", { retryAt: "2025-03-04T05:06:07Z" }],
+    ["retry on a queued delivery", { attempts: 0 }],
+    ["retry on a failed delivery", { status: "dead_letter" }],
+    ["success time on a pending delivery", { deliveredAt: ISO }],
+    ["missing success time", { status: "delivered", retryAt: null }],
+    ["provider text", { lastError: "private marker" }],
+    ["event identifier", { eventId: "private marker" }],
+    ["customer payload", { payload: { email: "private marker" } }],
+  ] as const)("rejects the entire response for one row with %s", async (_, change) => {
+    const { client } = harness(200, { ...snapshot, deliveries: [row, { ...row, ...change }] });
+    await expect(client.exportIntegrationDeliveries("klaviyo")).rejects.toMatchObject({
+      code: "invalid_response",
+      detail: undefined,
+    });
+  });
+
+  it("does not broaden an invalid request or fall back to the log after denial", async () => {
+    const { client, calls } = harness(403, { error: "forbidden" });
+    // @ts-expect-error Exercise a caller outside TypeScript.
+    await expect(client.exportIntegrationDeliveries("")).rejects.toMatchObject({ status: 400 });
+    expect(calls).toHaveLength(0);
+    await expect(client.exportIntegrationDeliveries(null)).rejects.toMatchObject({ status: 403 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("bounds the response before parsing even when a single field is oversized", async () => {
+    const { client } = harness(200, { ...snapshot, extra: "x".repeat(128 * 1024) });
+    await expect(client.exportIntegrationDeliveries("klaviyo")).rejects.toMatchObject({
+      code: "response_too_large",
+    });
+  });
+
+  it("rejects extra fields attached to an already decoded snapshot before download", async () => {
+    const { client } = harness(200, snapshot);
+    const result = await client.exportIntegrationDeliveries("klaviyo");
+    expect(isIntegrationDeliverySnapshot(result, "klaviyo")).toBe(true);
+    Object.assign(result.deliveries, { toJSON: () => "private marker" });
+    expect(isIntegrationDeliverySnapshot(result, "klaviyo")).toBe(false);
+  });
+
+  it("projects only downloadable sample facts in deterministic order without changing the log", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => new Date(ISO) });
+    const before = await client.listIntegrationDeliveries();
+    const result = await client.exportIntegrationDeliveries(null);
+    expect(isIntegrationDeliverySnapshot(result, null)).toBe(true);
+    expect(result.deliveries.map((item) => [item.action, item.status])).toEqual([
+      ["klaviyo.event", "pending"],
+      ["klaviyo.profile", "delivered"],
+      ["klaviyo.event", "delivered"],
+      ["klaviyo.profile", "skipped"],
+      ["klaviyo.event", "dead_letter"],
+    ]);
+    expect(await client.exportIntegrationDeliveries("gorgias")).toEqual({
+      ...snapshot,
+      kind: "gorgias",
+      deliveries: [],
+    });
+    result.deliveries[0]!.createdAt.setTime(0);
+    expect(await client.listIntegrationDeliveries()).toEqual(before);
+  });
+
+  it("removes only the disconnected sample connector's history and keeps prior downloads intact", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => new Date(ISO) });
+    const saved = await client.exportIntegrationDeliveries("klaviyo");
+    await client.saveIntegration("gorgias", { enabled: true, settings: CONNECTOR.settings });
+    await client.deleteIntegration("gorgias");
+    expect(await client.exportIntegrationDeliveries("klaviyo")).toEqual(saved);
+    await client.deleteIntegration("klaviyo");
+    expect(await client.listIntegrationDeliveries()).toEqual([]);
+    expect((await client.exportIntegrationDeliveries("klaviyo")).deliveries).toEqual([]);
+    expect((await client.exportIntegrationDeliveries(null)).deliveries).toEqual([]);
+    expect(saved.deliveries).toHaveLength(5);
+  });
+});
 
 describe("W2-C integrations client", () => {
   it("lists connectors and revives updatedAt", async () => {

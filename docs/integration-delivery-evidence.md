@@ -8,6 +8,22 @@ Open **Settings → Integrations**. The connector log shows the latest 25 delive
 
 After `pnpm build:admin`, run `node scripts/check-delivery-time.mjs` with Playwright available. It opens the built sample store in a different time zone, checks both logs and times a connector filter change. The [lease tests](../test/service/integration-lookup.test.ts) use a simulated clock and no provider traffic.
 
+## Save recent activity before removing a connector
+
+In **Settings → Integrations → Connector delivery log**, select the connector, then choose **Export deliveries**. Store leads can download the newest 200 matching records as JSON. Selecting **All connectors** shares that limit across the store, so a busy connector can crowd out another one. The on-screen table shows the newest 25. An empty selection creates no file. Changing the selection or verified store while the download is pending discards the previous result.
+
+The version 1 file contains the selection, row limit, truncation flag and delivery records. Each record includes the connector kind, action, status, attempts, last HTTP status code and UTC timestamps for creation, delivery and retry eligibility. It excludes customer data, addresses, payloads, provider messages, credentials and IDs. A null retry time does not prove delivery. A true `truncated` value means there are older matching records. Save the file privately. It captures recent activity at one point in time and cannot establish a complete audit history or provider receipt.
+
+Removing a connector deletes its delivery log in Reviews. Manage provider credentials separately with the provider. Downloading the snapshot never disconnects a connector, retries a delivery or contacts a provider.
+
+### Verification
+
+The authenticated read uses `GET /v1/admin/integrations/deliveries/export`. Omit the query to select all connectors or include a single `kind`, for example `?kind=klaviyo`. The caller must be a person with the store lead role. A tenant-scoped, read-only transaction selects at most 201 records, using the extra row to detect truncation. Filtering can still scan older records.
+
+- Run `pnpm test test/api/integration-delivery-snapshot.test.ts` to check both synthetic host settings, access, ordering, erasure state, leases, malformed rows and the size limit.
+- Run `pnpm build:admin` and `node scripts/check-delivery-snapshot.mjs` with Playwright available to inspect the downloaded JSON across eight keyboard and theme combinations in the sample store.
+- Run `REVIEWS_DELIVERY_PROFILE=1 pnpm test --maxWorkers=1 --silent=false test/store/delivery-snapshot-profile.test.ts` with local PostgreSQL 18 and no `TEST_DATABASE_URL`. The disposable fixture compares the current indexes and an additional connector index with 100,001 deliveries plus 17 for a second store. The benchmark records four warmups, then 101 measured requests per case. Times cover the service read and JSON serialization. Query plans are captured separately. The current indexes run first. Client CPU and process memory include test overhead. This serial measurement does not establish performance under contention. The candidate index exists only in the test database.
+
 ## Reproduced behavior
 
 On `402ddd3`, a worker could resolve a connector's address after confirming its send lease. Advancing the fixture clock during that lookup let another worker reclaim and deliver the same event. The old worker then sent it again. A separate run captured a send after a merchant disconnected the connector during lookup.

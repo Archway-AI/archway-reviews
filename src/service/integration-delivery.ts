@@ -5,6 +5,11 @@
 // FTC 16 CFR 465: nothing here can hold, delay or gate publication. `enqueueForEvent` runs only
 // after the review event committed, in its own transaction, and every send happens later on
 // the worker. A failing or hanging integration never reaches the review's own write.
+import {
+  INTEGRATION_SNAPSHOT_LIMIT,
+  hasConsistentDeliveryTimes,
+  type IntegrationDeliverySnapshot,
+} from "../domain/delivery-snapshot.ts";
 import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
 import type { request as nodeHttpsRequest } from "node:https";
 import type pg from "pg";
@@ -13,6 +18,7 @@ import type { Clock } from "../domain/deadline.ts";
 import {
   INTEGRATION_CREDENTIAL_PURPOSE,
   isAcceptableIntegrationCredential,
+  isHelpdeskKind,
   isIntegrationKind,
   parseIntegrationSettings,
   planIntegrationDeliveries,
@@ -30,8 +36,13 @@ import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/ke
 import { nextWebhookRetryAt, type RetryAfter } from "../domain/outbound-webhooks.ts";
 import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
+import {
+  withRepeatableReadTenantTransaction,
+  withTenantTransaction,
+  type Db,
+} from "../store/db.ts";
 import * as store from "../store/ecosystem-integrations.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import {
@@ -710,6 +721,43 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         throw new ReviewError("invalid_command", { field: "kind" });
       }
       return run(tenantId, (db) => store.listDeliveries(db, tenantId, { kind, limit }));
+    },
+
+    async exportDeliveries(
+      tenantId: string,
+      kind: string | null,
+      actor: Actor,
+    ): Promise<IntegrationDeliverySnapshot> {
+      requireLead(actor);
+      if (kind !== null && !isIntegrationKind(kind)) {
+        throw new ReviewError("invalid_command", { field: "kind" });
+      }
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const rows = await withRepeatableReadTenantTransaction(pool, tenantId, (db) =>
+        store.recentDeliveryFacts(db, tenantId, kind),
+      );
+      if (!rows) throw new ReviewError("not_found");
+      // Unlike action and status, connector_kind is unconstrained text in the delivery log.
+      for (const row of rows) {
+        const { connectorKind, action, lastStatusCode } = row;
+        if (
+          !hasConsistentDeliveryTimes(row) ||
+          !isIntegrationKind(connectorKind) ||
+          (action === "helpdesk.ticket"
+            ? !isHelpdeskKind(connectorKind)
+            : !action.startsWith(connectorKind + ".")) ||
+          (lastStatusCode !== null && (lastStatusCode < 100 || lastStatusCode > 599))
+        ) {
+          throw new Error("Invalid delivery log entry");
+        }
+      }
+      return {
+        schemaVersion: 1,
+        kind,
+        limit: INTEGRATION_SNAPSHOT_LIMIT,
+        truncated: rows.length > INTEGRATION_SNAPSHOT_LIMIT,
+        deliveries: rows.slice(0, INTEGRATION_SNAPSHOT_LIMIT),
+      };
     },
 
     async listFlowActionRuns(tenantId: string, options: { readonly limit?: number }, actor: Actor) {

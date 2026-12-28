@@ -1,3 +1,4 @@
+import { requireLead } from "../domain/actor.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { isIntegrationKind, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -19,6 +20,7 @@ export interface AdminIntegrationsHandlerDeps {
     | "deleteConnector"
     | "testConnection"
     | "listDeliveries"
+    | "exportDeliveries"
     | "listFlowActionRuns"
   >;
   /** Host-supplied auth seam. Tenant and actor never come from the request body. */
@@ -28,12 +30,15 @@ export interface AdminIntegrationsHandlerDeps {
 const PREFIX = "/v1/admin/integrations";
 
 type Matched =
-  | { readonly route: "list" | "deliveries" | "flowActionRuns" }
+  | { readonly route: "list" | "deliveries" | "exportDeliveries" | "flowActionRuns" }
   | { readonly route: "save" | "delete" | "test"; readonly kind: IntegrationKind };
 
 function route(method: string, pathname: string): Matched | null {
   if (pathname === PREFIX) return method === "GET" ? { route: "list" } : null;
   if (pathname === `${PREFIX}/deliveries`) return method === "GET" ? { route: "deliveries" } : null;
+  if (pathname === `${PREFIX}/deliveries/export`) {
+    return method === "GET" ? { route: "exportDeliveries" } : null;
+  }
   if (pathname === `${PREFIX}/flow-action-runs`) {
     return method === "GET" ? { route: "flowActionRuns" } : null;
   }
@@ -48,12 +53,13 @@ function route(method: string, pathname: string): Matched | null {
 }
 
 /**
- * Admin routes (writes and the connection test are lead only):
+ * Admin routes (writes, the connection test and delivery export are lead only):
  * - GET    /v1/admin/integrations
  * - PUT    /v1/admin/integrations/:kind              { enabled, settings, credential? }
  * - DELETE /v1/admin/integrations/:kind
  * - POST   /v1/admin/integrations/:kind/test
  * - GET    /v1/admin/integrations/deliveries?kind=&limit=
+ * - GET    /v1/admin/integrations/deliveries/export?kind=
  * - GET    /v1/admin/integrations/flow-action-runs?limit=
  */
 export function createAdminIntegrationsHandler(deps: AdminIntegrationsHandlerDeps) {
@@ -68,6 +74,14 @@ export function createAdminIntegrationsHandler(deps: AdminIntegrationsHandlerDep
       if (!auth) return jsonResponse(401, { error: "unauthorized" });
       const { tenantId, actor } = auth;
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      if (matched.route === "exportDeliveries") {
+        requireLead(actor);
+        const kind = url.searchParams.get("kind");
+        if (url.search && (url.searchParams.size !== 1 || !isIntegrationKind(kind))) {
+          throw new ReviewError("invalid_command", { field: "kind" });
+        }
+        return jsonResponse(200, await integrations.exportDeliveries(tenantId, kind, actor));
+      }
       const limit = intParam(url.searchParams.get("limit"));
       const limitOption = limit !== undefined ? { limit } : {};
 

@@ -31,6 +31,7 @@ import {
 import { storeIdParam, studioHref } from "../../routes.ts";
 import { useAction, useResource, useStudio, useTenant } from "../../runtime.tsx";
 import { isShopifyHostParam, isShopifyShopDomain } from "../../session.ts";
+import { DeliverySnapshot } from "./DeliverySnapshot.tsx";
 import {
   CopyField,
   Field,
@@ -734,7 +735,9 @@ function ConnectorFooter(props: {
       {confirming ? (
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-ds-foreground">
-            Remove {actions.name}? Its saved key is deleted and nothing more is sent.
+            Remove {actions.name}? Reviews will delete this connection and its delivery log.
+            Removing it does not revoke the provider key. To keep up to 200 recent deliveries,
+            select {actions.name} in the connector delivery log and export before removing it.
           </span>
           <Button
             type="button"
@@ -1315,6 +1318,7 @@ function IntegrationDeliveriesCard() {
       <ResourceView resource={deliveries} label="connector deliveries">
         {(list) => <IntegrationDeliveryLog deliveries={list} />}
       </ResourceView>
+      <DeliverySnapshot kind={kind || null} />
     </SectionCard>
   );
 }

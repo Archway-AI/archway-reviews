@@ -204,6 +204,7 @@ import {
   type CustomQuestionPatch,
   type AdminTranslateReviewResult,
   type FeedTokenRotation,
+  type IntegrationDeliverySnapshot,
   type ProfileApplyResult,
   type ReplyResult,
   type RequestEmailPreview,
@@ -212,6 +213,7 @@ import {
   type RequestEmailTestSendResult,
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
+  INTEGRATION_SNAPSHOT_LIMIT,
   ReviewsAdminApiError,
   type UpsertProductGroupInput,
 } from "../client.ts";
@@ -2799,6 +2801,12 @@ function listCustomQuestions(state: State): readonly CustomQuestion[] {
 function requireIntegrationKind(raw: string): IntegrationKind {
   const kind = INTEGRATION_KINDS.find((known) => known === raw);
   return kind ?? fail(404, "not_found");
+}
+
+function connectorDeliveries(state: State, kind: IntegrationKind | null) {
+  return state.integrationDeliveries
+    .filter((row) => kind === null || row.connectorKind === kind)
+    .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
 }
 
 function saveIntegration(
@@ -7587,6 +7595,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       const index = state.integrations.findIndex((connector) => connector.kind === kind);
       if (index === -1) fail(404, "not_found");
       state.integrations.splice(index, 1);
+      state.integrationDeliveries = state.integrationDeliveries.filter(
+        (row) => row.connectorKind !== kind,
+      );
       return { deleted: true };
     },
     async testIntegration(kind) {
@@ -7597,14 +7608,27 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async listIntegrationDeliveries(options = {}) {
       const limit = readLimit(options.limit, 50, 200);
-      return out(
-        state.integrationDeliveries
-          .filter(
-            (delivery) => options.kind === undefined || delivery.connectorKind === options.kind,
-          )
-          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-          .slice(0, limit),
-      );
+      return out(connectorDeliveries(state, options.kind ?? null).slice(0, limit));
+    },
+    async exportIntegrationDeliveries(kind) {
+      if (kind !== null && !INTEGRATION_KINDS.includes(kind)) fail(400, "invalid_command");
+      const rows = connectorDeliveries(state, kind);
+      return out<IntegrationDeliverySnapshot>({
+        schemaVersion: 1,
+        kind,
+        limit: INTEGRATION_SNAPSHOT_LIMIT,
+        truncated: rows.length > INTEGRATION_SNAPSHOT_LIMIT,
+        deliveries: rows.slice(0, INTEGRATION_SNAPSHOT_LIMIT).map((row) => ({
+          connectorKind: row.connectorKind,
+          action: row.action,
+          status: row.status,
+          attempts: row.attempts,
+          lastStatusCode: row.lastStatusCode,
+          createdAt: row.createdAt,
+          deliveredAt: row.deliveredAt,
+          retryAt: row.retryAt ?? null,
+        })),
+      });
     },
     async listFlowActionRuns(options = {}) {
       const limit = readLimit(options.limit, 50, 200);
