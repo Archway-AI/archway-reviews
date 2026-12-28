@@ -36,6 +36,10 @@ fn tenant_id(id: &str) -> bool {
 }
 
 impl Receipt {
+    pub fn is_okendo(&self) -> bool {
+        self.vendor == "okendo"
+    }
+
     pub fn inventory(&self) -> &[String] {
         match &self.inventory {
             Catalog::Single(pin) => std::slice::from_ref(pin),

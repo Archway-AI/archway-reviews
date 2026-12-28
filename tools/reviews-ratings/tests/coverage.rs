@@ -1,88 +1,10 @@
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+mod support;
 
-struct Packet {
-    dir: PathBuf,
-    pin: String,
-    parts: Vec<[String; 2]>,
-}
+use serde_json::{Value, json};
+use std::fs;
+use support::{Packet, inventory, reject};
 
 impl Packet {
-    fn new(
-        label: &str,
-        host: &str,
-        source: &[Value],
-        candidate: &[Value],
-        inventory: &[Value],
-        page_size: usize,
-    ) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("ratings-coverage-{label}-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let write = |name: &str, value: Value| {
-            let bytes = serde_json::to_vec(&value).unwrap();
-            fs::write(dir.join(name), &bytes).unwrap();
-            hex::encode(Sha256::digest(bytes))
-        };
-        let mut parts = Vec::new();
-        let mut pages = |name: &str, rows: &[Value]| {
-            let mut chunks = rows.chunks(page_size);
-            let mut pins = vec![write(name, json!(chunks.next().unwrap()))];
-            for (i, chunk) in chunks.enumerate() {
-                let file = format!("{name}-{i}");
-                pins.push(write(&file, json!(chunk)));
-                parts.push([format!("--{name}-part"), file]);
-            }
-            pins
-        };
-        let source = pages("source", source);
-        let candidate = pages("candidate", candidate);
-        let inventory = pages("inventory", inventory);
-        let (version, catalog) = if inventory.len() == 1 {
-            ("v1", json!(inventory[0]))
-        } else {
-            ("v2", json!(inventory))
-        };
-        let pin = write(
-            "receipt",
-            json!({
-                "schema":format!("archway.reviews.rating-files.{version}"),"vendor":"judgeme","host":host,
-                "account":"private-account","store":"private-store",
-                "tenantId":"019b65a7-a1d9-74a1-b33d-aa81f04e4200",
-                "lifecycleGeneration":"1","cutoffUnixMs":123456789,
-                "source":source,"candidate":candidate,"inventory":catalog
-            }),
-        );
-        Self { dir, pin, parts }
-    }
-
-    fn invoke(&self, approval: &[&str], flags: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_reviews-ratings"));
-        cmd.current_dir(&self.dir)
-            .args(["source", "candidate"])
-            .args(approval)
-            .args(flags)
-            .args(self.parts.iter().flatten())
-            .output()
-            .unwrap()
-    }
-
-    fn run(&self, flags: &[&str]) -> Output {
-        self.invoke(
-            &[
-                "--inventory",
-                "inventory",
-                "--receipt",
-                "receipt",
-                &self.pin,
-            ],
-            flags,
-        )
-    }
-
     fn check(&self, below: &str, coverage: Value) -> Value {
         let matched = !coverage.is_null();
         let read = |flags: &[&str]| {
@@ -102,32 +24,6 @@ impl Packet {
     }
 }
 
-impl Drop for Packet {
-    fn drop(&mut self) {
-        for name in ["source", "candidate", "inventory", "receipt"]
-            .into_iter()
-            .chain(self.parts.iter().map(|[_, file]| file.as_str()))
-        {
-            let _ = fs::remove_file(self.dir.join(name));
-        }
-        let _ = fs::remove_dir(&self.dir);
-    }
-}
-
-fn inventory(rows: &[Value]) -> Vec<Value> {
-    rows.iter()
-        .map(|r| json!({"scope":r["scope"],"id":r["id"]}))
-        .collect()
-}
-
-#[track_caller]
-fn reject(out: Output) {
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
-    let error = String::from_utf8(out.stderr).unwrap();
-    assert!(!error.contains("private") && !error.contains("product/"));
-}
-
 #[test]
 fn counts_only_observed_products_and_selects_eight_by_count_then_ascii_across_pages() {
     let mut rows = vec![
@@ -145,7 +41,7 @@ fn counts_only_observed_products_and_selects_eight_by_count_then_ascii_across_pa
     let mut catalog = inventory(&rows);
     catalog.rotate_left(3);
     for host in ["shopify", "commerce"] {
-        let packet = Packet::new(host, host, &rows, &candidate, &catalog, 3);
+        let packet = Packet::new(host, host, "judgeme", &rows, &candidate, &catalog, 3);
         let summary = packet.check(
             "4",
             json!({
@@ -192,13 +88,14 @@ fn withholds_all_product_results_on_any_difference_including_an_absent_zero_or_c
         ("onlyInCandidate", &both[..1], &both[..], &catalog[..]),
         ("ratingDelta", &both[..], &changed[..], &catalog[..]),
     ] {
-        let packet = Packet::new(reason, "shopify", left, right, expected, 1);
+        let packet = Packet::new(reason, "shopify", "judgeme", left, right, expected, 1);
         let summary = packet.check("2", Value::Null);
         assert_eq!(summary[reason], 1);
     }
     let packet = Packet::new(
         "groups",
         "shopify",
+        "judgeme",
         &both[..1],
         &both[..1],
         &catalog[..1],
@@ -218,7 +115,15 @@ fn compares_exact_counts_at_the_safe_integer_limit_and_accepts_larger_bucket_sum
         json!({"scope":"product","id":"at","stars":[0,0,0,0,max]}),
         json!({"scope":"product","id":"above","stars":[max,max,max,max,max]}),
     ];
-    let packet = Packet::new("integer", "commerce", &rows, &rows, &inventory(&rows), 3);
+    let packet = Packet::new(
+        "integer",
+        "commerce",
+        "judgeme",
+        &rows,
+        &rows,
+        &inventory(&rows),
+        3,
+    );
     packet.check(
         "9007199254740991",
         json!({
@@ -231,7 +136,15 @@ fn compares_exact_counts_at_the_safe_integer_limit_and_accepts_larger_bucket_sum
 #[test]
 fn rejects_unapproved_inputs_noncanonical_thresholds_and_conflicting_modes_without_output() {
     let rows = [json!({"scope":"product","id":"private-id","stars":[0,0,0,0,0]})];
-    let packet = Packet::new("bad", "commerce", &rows, &rows, &inventory(&rows), 1);
+    let packet = Packet::new(
+        "bad",
+        "commerce",
+        "judgeme",
+        &rows,
+        &rows,
+        &inventory(&rows),
+        1,
+    );
     let flag = "--coverage-below";
     let mode = [flag, "2"];
     for n in [
@@ -286,6 +199,7 @@ fn checks_page_order_and_the_page_cap_even_with_valid_digests() {
     let mut packet = Packet::new(
         "limit",
         "commerce",
+        "judgeme",
         &rows[..64],
         &rows[..64],
         &inventory(&rows[..64]),
@@ -297,6 +211,14 @@ fn checks_page_order_and_the_page_cap_even_with_valid_digests() {
     );
     packet.parts.swap(0, 1);
     reject(packet.run(&mode));
-    let too_many = Packet::new("excess", "commerce", &rows, &rows, &inventory(&rows), 1);
+    let too_many = Packet::new(
+        "excess",
+        "commerce",
+        "judgeme",
+        &rows,
+        &rows,
+        &inventory(&rows),
+        1,
+    );
     reject(too_many.run(&mode));
 }

@@ -2,6 +2,7 @@ mod control;
 mod coverage;
 mod explain;
 mod integer;
+mod okendo_aliases;
 mod receipt;
 mod row;
 mod summary;
@@ -348,6 +349,7 @@ enum Output {
     Full,
     Summary,
     Triage,
+    OkendoAliases,
     Coverage(coverage::Coverage),
     Control {
         paths: Vec<PathBuf>,
@@ -382,6 +384,11 @@ fn run() -> Option<bool> {
             Output::Summary
         } else if args.next_if(|arg| arg == "--triage").is_some() {
             Output::Triage
+        } else if args.next_if(|arg| arg == "--okendo-aliases").is_some() {
+            if !approval.as_ref()?.is_okendo() {
+                return None;
+            }
+            Output::OkendoAliases
         } else if args.next_if(|arg| arg == "--coverage-below").is_some() {
             Output::Coverage(coverage::Coverage::new(args.next()?.to_str()?)?)
         } else if args.next_if(|arg| arg == "--control").is_some() {
@@ -498,6 +505,11 @@ fn run() -> Option<bool> {
             let report = summary::triage(rows, inventory?, pin?);
             write_report(&report)?;
             Some(report.summary.matched)
+        }
+        Output::OkendoAliases => {
+            let report = okendo_aliases::compare(rows, inventory?, pin?);
+            write_report(&report)?;
+            Some(report.matched)
         }
         Output::Coverage(counts) => {
             let report = counts.finish(rows, inventory?, pin?);
