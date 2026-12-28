@@ -422,6 +422,41 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   const asApp = new URL(urlOf(f.name));
   asApp.searchParams.set("options", "-c role=reviews_app");
   expect((await db("look", f.name, asApp.toString())).code).toBe(1);
+  const early = await db("after", f.name);
+  expect([early.code, early.out]).toEqual([
+    0,
+    expect.stringContaining("the database step did not run"),
+  ]);
+  // A sign-in that is no superuser, as on a careful server: fine while it owns everything, refused as soon as one function is not its own.
+  const other = `else_${randomBytes(4).toString("hex")}`,
+    owner = `owner_${randomBytes(4).toString("hex")}`;
+  await f.pool.query(`create role ${other} nologin`);
+  await f.pool.query(`create role ${owner} nologin nosuperuser bypassrls`);
+  await f.pool.query(`do $$ begin execute format('grant %I to ${owner}', current_user); end $$`);
+  const asOwner = new URL(urlOf(f.name));
+  asOwner.searchParams.set("options", `-c role=${owner}`);
+  expect((await db("look", f.name, asOwner.toString())).code).toBe(0);
+  await f.pool.query("create function public.not_ours() returns int language sql as 'select 1'");
+  await f.pool.query(`grant create on schema public to ${other}`);
+  await f.pool.query(`alter function public.not_ours() owner to ${other}`);
+  const guest = await db("look", f.name, asOwner.toString());
+  expect(guest.code).toBe(1);
+  expect(guest.out).toContain("does not own 1 tables or functions, first not_ours()");
+  await f.pool.query("drop function public.not_ours()");
+  await f.pool.query(`drop owned by ${other}`);
+  await f.pool.query(`drop role ${other}`);
+  await f.pool.query(`drop role ${owner}`);
+  await f.pool
+    .query("update custom_question_definition set product_ids = '{}' where attribute_key = 'use'")
+    .then(
+      async () => {
+        expect((await db("look", f.name)).out).toContain("0053 would refuse 1 questions");
+        await f.pool.query(
+          "update custom_question_definition set product_ids = '{101,102}' where attribute_key = 'use'",
+        );
+      },
+      (e) => say("a question that 0053 refuses cannot exist |", (e as Error).message),
+    );
   await f.pool.query("alter table review add column drift int");
   for (const m of ["look", "step"]) {
     const r = await db(m, f.name);
@@ -466,6 +501,29 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   expect((await db("step", f.name)).out).toContain("STEP DONE");
   await run("new version", NEW, f, true, live);
   expect(await state(f.pool)).toBe(s0);
-  await run("old version on the new database", OLD, f, true, live);
+  // Rows as the new version writes them, for the version before to meet.
+  await f.pool.query(
+    "insert into reply_command (tenant_id, command_id, review_id, reply_id, email_status) select tenant_id, gen_random_uuid(), review_id, id, 'accepted' from reply where emailed limit 5",
+  );
+  await f.pool.query(
+    "insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height, requires_media_approval) select tenant_id, id, 'image', 'late/' || id, 'pending', 10, 10, true from review where state in ('pending', 'published') order by state, id limit 260",
+  );
+  await f.pool.query(
+    "insert into import_reply_restriction (tenant_id, reference_digest, product_digest, permission_digest) select id, sha256('a'), sha256('b'), sha256('c') from tenant",
+  );
+  const left = await db("after", f.name);
+  expect(left.code).toBe(0);
+  expect(left.out).toMatch(/left behind: [1-9]\d* replies/);
+  expect(left.out).toMatch(/left behind: [1-9]\d* pictures/);
+  expect(left.out).toContain("left behind: 2 marks");
+  const late0 = async () =>
+    (
+      await f.pool.query(
+        "select md5(string_agg(id::text || status::text, ',' order by id)) s from review_media where requires_media_approval",
+      )
+    ).rows[0].s as string;
+  const media = await late0();
+  await run("old version on the new database, with rows of the new one", OLD, f, true, live);
+  expect(await late0()).toBe(media);
   expect(await state(f.pool)).toBe(s0);
 });

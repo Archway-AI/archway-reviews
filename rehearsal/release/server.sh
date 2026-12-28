@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs on aai-growth-prd-01 as root. Release of Reviews 49be6e7 over 88c457d, with the database files 0047 to 0068.
-# Everything is tried before Reviews stops. The stop itself lasts a few seconds.
+# The new Studio is tried before Reviews stops. The database step and the trial of the new API need the stop.
 # server.sh prepare < source.tar | switch | back | status
 set -euo pipefail
 AWAY=no; exec 8>&1 # AWAY=yes while Reviews is stopped or unproven. Every end of the script then goes back, see ended().
@@ -35,8 +35,8 @@ backup() {
   local dump; dump=$(find "$BACKUPS" -type f -mmin -10 -size +1k | sort | tail -1); [ -n "$dump" ] || die "no fresh backup"
   case $dump in *.dump) pg_restore --list "$dump" > /dev/null || die "the backup cannot be read";; esac; say "backup $(basename "$dump")"
 }
-db() { # look or step. A user of its own. The address of the database never appears in a command.
-  systemd-run --quiet --collect --wait --pipe --unit="reviews-db-$1" -p DynamicUser=yes -p WorkingDirectory="$NEW" -p EnvironmentFile="$ETC/reviews-migration.env" \
+db() { # look, step or after. TREE is the folder with the new version. A user of its own. The address of the database never appears in a command.
+  systemd-run --quiet --collect --wait --pipe --unit="reviews-db-$1" -p DynamicUser=yes -p WorkingDirectory="${TREE:-$NEW}" -p EnvironmentFile="$ETC/reviews-migration.env" \
     -p MemoryMax=768M -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes -p RuntimeMaxSec=240 /usr/bin/node "$HERE/db.mjs" "$1"; }
 look() { # reads the database, $1 is the file for the answer
   db look > "$1.raw" 2>&1 && grep -qx LOOKED "$1.raw" || { grep -v '^PROBE ' "$1.raw" || true; rm -f "$1.raw"; return 1; }
@@ -105,10 +105,14 @@ ended() { # runs once, at every end of the script: an error, a stop from outside
   set +e; say "something failed on the way"; back; exit 1
 }
 twice() { "$@" || { say "checking once more"; sleep "$PAUSE"; "$@"; }; } # one lost answer must not decide
-old_is_fine() { live_is_known && units_ok && public_ok && page_ok https://reviews.archwayai.com; }
+old_is_fine() { live_is_known && units_ok && public_ok && page_ok https://reviews.archwayai.com || return 1
+  [ ! -s "$PROBE" ] || [ -n "$(probe https://api.reviews.archwayai.com)" ] || { say "the reviews of a product cannot be read"; return 1; }; }
+left_behind() { # only reads and counts, after the version before runs again. It never changes how going back ends.
+  local TREE=$FAILED; [ -d "$TREE" ] || TREE=$NEW; [ -d "$TREE" ] || return 0; db after 2>&1 || say "the counts could not be read"; }
 old_again() { # before the folders moved
   say "starting 88c457d again, its folder was not touched"; stop_trials; start_units || true; sleep "$PAUSE"
   twice old_is_fine && say "BACK on the version before. Every check passed." || die "WENT BACK, BUT A CHECK FAILS. A person must look now."
+  left_behind
 }
 new_is_fine() { # $1: restarts right after the start
   units_ok && public_ok && page_ok https://reviews.archwayai.com && serves "$LIVE" https://reviews.archwayai.com || return 1
@@ -143,6 +147,7 @@ back() { # from every point. The database keeps its new files once the step is d
   say "going back to 88c457d"; systemctl stop $UNITS || true
   if [ -d "$LIVE" ]; then mv "$LIVE" "$FAILED" || { start_units || true; die "the new version could not be moved away. It was started again. A person must look now."; }; fi; mv "$PREV" "$LIVE"; start_units || true; sleep "$PAUSE"
   twice old_is_fine && say "BACK on the version before. Every check passed." || die "WENT BACK, BUT A CHECK FAILS. A person must look now."
+  left_behind
 }
 status() { units_ok && say "services active"; ls -d "$OPT"/reviews*; public_ok && say "public addresses as before"; if live_is_known; then say "88c457d is live"; elif [ -e "$LIVE/$MARK" ]; then say "49be6e7 is live"; else say "another version is live"; fi; }
 case "${1:-}" in prepare|switch|back) exec 9> "$HERE/lock"; flock -n 9 || die "another step is running"; "$1";; status) status;; *) echo "prepare | switch | back | status"; exit 2;; esac

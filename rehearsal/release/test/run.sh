@@ -13,6 +13,7 @@ one() { # name | what breaks at prepare | what breaks at switch | live version a
   case $3 in none) ;; twice) r2=$(go switch); r3=$(go switch);; back) r2=$(go switch); r3=$(go back);; taken) rm -rf "$OPT/reviews.new"; cp -R "$OPT/reviews" "$OPT/reviews.new"; r2=$(go switch);; back-stuck) r2=$(go switch); touch "$T/fail-mv3"; r3=$(go back);; back-stopped) r2=$(go switch); touch "$T/fail-term-back"; r3=$(go back);; killed) r2=$(go switch); echo no > "$T/run"; rm -rf "$OPT/reviews.new"; mv "$OPT/reviews" "$OPT/reviews.x"; mv "$OPT/reviews.prev-before-49be6e7" "$OPT/reviews"; r3=$(go back);; later) r2=$(go switch); rm "$OPT/reviews/.release-49be6e7"; echo later > "$OPT/reviews/V"; r3=$(go back);; again-after-fail) touch "$T/fail-mv1"; r2=$(go switch); rm -f "$T/fail-mv1"; r3=$(go switch);; again-after-step) touch "$T/fail-step"; r2=$(go switch); rm -f "$T/fail-step"; r3=$(go switch);; prepare-again) r2=$(go prepare); r3=$(go switch);; foreign) rm "$T/rel/made-new"; r2=$(go prepare);; old-look) touch -t 202601010000 "$T/rel/looked.txt"; r2=$(go switch);; changed) echo x >> "$OPT/reviews/src/a"; r2=$(go switch);; *) for x in $3; do touch "$T/fail-$x"; done; r2=$(go switch);; esac
   local last; last=$(cat "$T/last"); last=$(grep -E 'STOP|PREPARED|SWITCHED|BACK' "$last" | tail -1 | cut -c12-); case "$last" in SWITCHED*) grep -q "going back\|starting 88c457d" "$(cat "$T/last")" && echo "says switched after going back" >> "$T/broken";; esac
   local was=no; [ -e "$T/stopped" ] && was=yes; local got="$(cat "$OPT/reviews/V") $(cat "$T/db") $(cat "$T/run") $was" ok=ok; [ "$got" = "$4 $5 $6 $8" ] && case "$last" in *"$7"*) ;; *) false;; esac && [ ! -e "$T/broken" ] && ! grep -q pk_made_up "$T"/out-* && [ "$(cat "$T"/out-* | grep -c 'going back to\|starting 88c457d')" -le "${9:-1}" ] || { ok=WRONG; bad=1; }
+  case "$last" in "BACK on"*) [ ! -d "$OPT/reviews.new" ] && [ ! -d "$OPT/reviews.failed-49be6e7" ] || grep -q 'reviews-db-after' "$T/calls" || { echo "went back without the counts" >> "$T/broken"; ok=WRONG; bad=1; };; esac
   printf '%-6s %-34s prepare %s switch %s then %s | live, database, running, was stopped: %-15s | %s\n' "$ok" "$name" "$r1" "$r2" "$r3" "$got" "$last"; [ ! -e "$T/broken" ] || cat "$T/broken"
 }
 one "all good" "" ok new new yes "SWITCHED. Every" yes
@@ -63,6 +64,10 @@ one "another release during the trials" "" other-release other old yes "changed 
 one "back by hand, new folder stuck" "" back-stuck new new yes "could not be moved away" yes
 one "check fails, new folder stuck" "" "public-new mv3" new new yes "could not be moved away" yes
 one "public fails, and the old one too" "" "public-new public-old" old new yes "A person must look now" yes
+one "public fails, old reviews unreadable" "" "public-new probe-old" old new yes "A person must look now" yes
+one "step fails, old reviews unreadable" "" "step probe-old" old old yes "A person must look now" yes
+one "public fails, counts cannot be read" "" "public-new after" old new yes "BACK on the version before" yes
+one "step fails, counts cannot be read" "" "step after" old old yes "BACK on the version before" yes
 one "database step fails, nothing changed" "" step old old yes "BACK on the version before" yes
 one "step fails, then switch again" "" again-after-step new new yes "SWITCHED. Every" yes
 one "step ends without saying done" "" step-quiet old old yes "BACK on the version before" yes

@@ -1,5 +1,5 @@
 // Runs on the server, from the new version's folder, signed in as the owner of the Reviews database.
-// "look" only reads. "step" runs the 22 database files 0047 to 0068, the grant script and every check in ONE transaction: all of it stays, or nothing.
+// "look" and "after" only read. "step" runs the 22 database files 0047 to 0068, the grant script and every check in ONE transaction: all of it stays, or nothing.
 // Prints counts, on/off values, role, table and file names, never a customer, a store's name or the address of the database. The one PROBE line names a store's public key.
 import { createRequire } from "node:module";
 import { readdirSync, readFileSync } from "node:fs";
@@ -99,14 +99,39 @@ async function main() {
       stop(`the database program is version ${me.v}, the rehearsal used 18`);
     if (!(await one("select 1 as yes from pg_roles where rolname = 'reviews_app'")))
       stop("there is no role reviews_app");
-    const has = await applied(),
-      strange = has.filter((f) => !files.includes(f)),
+    const has = await applied();
+    if (mode === "after") {
+      await after(one, has);
+      return;
+    }
+    const strange = has.filter((f) => !files.includes(f)),
       missing = files.filter((f) => !has.includes(f));
     if (strange.length)
       stop(`the database has files that the new version does not know: ${strange.join(", ")}`);
     if (missing.length && !same(missing, coming))
       stop(`other files are missing than expected: ${missing.join(", ")}`);
+    // Two things that would only stop the step while Reviews is already down.
+    const foreign = await all(
+      `select c.relname::text as name from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p', 'v') and not pg_has_role(current_user, c.relowner, 'member')
+        union all select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'public'::regnamespace and not pg_has_role(current_user, p.proowner, 'member')
+          and not exists (select 1 from pg_depend x where x.classid = 'pg_proc'::regclass and x.objid = p.oid and x.deptype = 'e') order by 1`,
+    );
+    if (foreign.length)
+      stop(
+        `this sign-in does not own ${foreign.length} tables or functions, first ${foreign[0].name}`,
+      );
+    if (missing.length) {
+      const bad = await one(
+        "select count(*)::int as n from public.custom_question_definition where scope not in ('store', 'products') or (scope = 'products') is distinct from (cardinality(product_ids) > 0)",
+      );
+      if (bad.n) stop(`file 0053 would refuse ${bad.n} questions`);
+    }
     if (mode === "look") {
+      const open = await all(
+        "select coalesce(nullif(application_name, ''), usename::text) as who, floor(extract(epoch from now() - xact_start))::int as s from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and backend_type = 'client backend' and usename is distinct from 'reviews_app' and xact_start is not null order by xact_start",
+      );
+      for (const x of open.slice(0, 5))
+        say(`NOTE: ${x.who} has had a transaction open for ${x.s} seconds. It can block the step.`);
       say(
         missing.length
           ? `database: ${has.length} of ${files.length} files are in, ${missing.length} to come`
@@ -166,6 +191,34 @@ async function main() {
   } // an open transaction ends here without any change
 }
 
+// After going back: what the new version wrote and the version before does not know. Counts only.
+async function after(one, has) {
+  if (!has.includes(files.at(-1))) {
+    say("left behind: nothing, the database step did not run");
+    return;
+  }
+  const c =
+    await one(`select (select count(*)::int from public.reply_command where email_status is not null) as replies,
+    (select count(*)::int from public.review_media m join public.review r on r.tenant_id = m.tenant_id and r.id = m.review_id
+      where m.status = 'pending' and m.requires_media_approval and r.state <> 'erased' and (r.state <> 'published' or r.current_revision > r.published_revision)) as pictures,
+    (select count(*)::int from public.import_reply_restriction) as marks,
+    (select count(*)::int from public.custom_question_definition where scope = 'variants') as variants,
+    (select count(*)::int from public.customer_redaction_job where completed_at is null) + (select count(*)::int from public.tenant where redact_requested_at is not null and redacted_at is null) as deletions`);
+  say(
+    `left behind: ${c.replies} replies that may have gone out by email. Above 0: do not send them again.`,
+  );
+  say(
+    `left behind: ${c.pictures} pictures that wait for their own approval. Above 0: a person rejects those that must not show, or they appear with the review.`,
+  );
+  say(
+    `left behind: ${c.marks} marks for private replies. Above 0: no review import on this version.`,
+  );
+  say(
+    `left behind: ${c.variants} questions for single variants. Above 0: the question list does not open.`,
+  );
+  say(`open deletions: ${c.deletions}. This version finishes them but leaves small remains.`);
+}
+
 async function look(all, one) {
   const stores = await all(
     "select id from public.tenant where uninstalled_at is null and redacted_at is null order by created_at",
@@ -199,6 +252,27 @@ async function look(all, one) {
     say(
       `store ${i + 1}: ${r.n} reviews, ${r.shown} shown, ${r.waiting} waiting. Publishing without a person ${publish ? onOff(publish.v) : "no row"}, asking buyers ${asks ? onOff(asks.v) : "no row, so off"}, coupons ${coupons ? onOff(coupons.v) : "no row, so off"}`,
     );
+    // What changes for this store with the release, as counts. A person reads them before the switch.
+    const c = await one(
+      `select (select count(*)::int from public.custom_question_definition q where q.tenant_id = $1 and q.display_on_review_card = false) as questions,
+        (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key where a.tenant_id = $1 and q.display_on_review_card = false) as answers,
+        (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key join public.review r on r.tenant_id = a.tenant_id and r.id = a.review_id
+          where a.tenant_id = $1 and q.display_on_review_card = false and r.state = 'published') as answers_shown,
+        (select count(*)::int from public.review where tenant_id = $1 and state = 'pending' and held_back_as is null) as waiting_free,
+        (select floor(extract(epoch from now() - min(submitted_at)) / 86400)::int from public.review where tenant_id = $1 and state = 'pending' and held_back_as is null) as waiting_days,
+        (select count(*)::int from public.review where tenant_id = $1 and state = 'published' and app_verification_status = 'verified_buyer') as badges,
+        (select count(*)::int from public.review_media m join public.review r on r.tenant_id = m.tenant_id and r.id = m.review_id where m.tenant_id = $1 and m.status = 'pending') as pictures,
+        (select count(*)::int from public.checkout_cro_order_attribution where tenant_id = $1) as orders,
+        (select string_agg(x.source || ' ' || x.n || ' (last ' || x.last || ')', ', ') from (select source, count(*) as n, max(created_at)::date as last from public.import_batch where tenant_id = $1 group by source order by source) x) as imports`,
+      [s.id],
+    );
+    say(
+      `  questions not on the card: ${c.questions}. Their answers, which leave the cards for good: ${c.answers}, of these on shown reviews ${c.answers_shown}`,
+    );
+    say(
+      `  waiting and not held back by the old app: ${c.waiting_free}${c.waiting_free ? `, the oldest was written ${c.waiting_days} days ago` : ""}. Shown with a verified badge: ${c.badges}. Pictures that wait: ${c.pictures}`,
+    );
+    say(`  checkout test orders: ${c.orders}. Imports so far: ${c.imports ?? "none"}`);
   }
   if (!stores.length || !seen) stop("no store data visible, so nothing above may be trusted");
   if (auto) stop(`${auto} store(s) publish reviews without a person. Look at that first.`);
