@@ -106,6 +106,35 @@ describe("delivery while resolving the destination", () => {
     ]);
   });
 
+  it("shows retry eligibility only outside a claim, including after an expired claim is released", async () => {
+    const { id, calls, normal, service } = await queued();
+    const log = () => normal.listDeliveries(id, {}, lead);
+    expect(await log()).toMatchObject([{ status: "pending", attempts: 0, retryAt: null }]);
+
+    const unavailable = service(async () => {
+      throw new Error("temporary");
+    });
+    const retryAt = new Date(w.clock.now().getTime() + MINUTE);
+    expect(await unavailable.dispatchDue(id)).toMatchObject({ retried: 1 });
+    expect(await log()).toMatchObject([{ status: "pending", attempts: 1, retryAt }]);
+    w.clock.advance(MINUTE + 1);
+    expect(await log()).toMatchObject([{ retryAt }]);
+
+    let claimed: Awaited<ReturnType<typeof log>> | undefined;
+    const stalled = service(async () => {
+      claimed = await log();
+      w.clock.advance(INTEGRATION_LEASE_MS + 1);
+      return address;
+    });
+    await stalled.dispatchDue(id, { limit: 1 });
+    expect(claimed).toMatchObject([{ status: "pending", attempts: 1, retryAt: null }]);
+    expect(calls).toEqual([]);
+    expect(await log()).toMatchObject([{ status: "pending", attempts: 1, retryAt: w.clock.now() }]);
+    expect(await normal.dispatchDue(id)).toMatchObject({ delivered: 1 });
+    expect(await log()).toMatchObject([{ status: "delivered", attempts: 2, retryAt: null }]);
+    expect(calls).toEqual(address);
+  });
+
   it("withholds an event if the merchant disconnects before lookup finishes", async () => {
     const { id, calls, service, normal } = await queued();
     const stale = service(async () => {

@@ -270,25 +270,80 @@ function EndpointRow(props: { readonly endpoint: AdminOutboundWebhookEndpoint })
   );
 }
 
-const DELIVERY_TONE = { delivered: "ok", pending: "warn", dead_letter: "err" } as const;
+const DELIVERY_TONE = {
+  delivered: "ok",
+  pending: "warn",
+  skipped: "neutral",
+  dead_letter: "err",
+} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
 const DELIVERY_LABEL = {
   delivered: "Delivered",
-  pending: "Retrying",
+  pending: "Pending",
+  skipped: "Skipped",
   dead_letter: "Failed",
-} as const;
+} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
+
+function DeliveryCells({
+  delivery,
+  formatTime,
+  retryAt,
+}: {
+  delivery: AdminIntegrationDelivery | AdminOutboundWebhookDelivery;
+  formatTime: (value: Date) => string;
+  retryAt?: Date | null | undefined;
+}) {
+  const queued = delivery.status === "pending" && delivery.attempts === 0;
+  return (
+    <>
+      <td className="py-1.5 pr-3 whitespace-nowrap">
+        <Badge className="whitespace-nowrap" tone={DELIVERY_TONE[delivery.status]}>
+          {queued ? "Queued" : DELIVERY_LABEL[delivery.status]}
+        </Badge>
+      </td>
+      <td className="py-1.5 pr-3">{delivery.attempts}</td>
+      <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+        {delivery.lastStatusCode ?? "-"}
+        {delivery.lastError ? (
+          <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
+        ) : null}
+      </td>
+      <td className="py-1.5">
+        Created{" "}
+        <time dateTime={delivery.createdAt.toISOString()}>{formatTime(delivery.createdAt)}</time>
+        {delivery.status === "delivered" && delivery.deliveredAt ? (
+          <div>
+            Delivered{" "}
+            <time dateTime={delivery.deliveredAt.toISOString()}>
+              {formatTime(delivery.deliveredAt)}
+            </time>
+          </div>
+        ) : null}
+        {delivery.status === "pending" && delivery.attempts > 0 && retryAt ? (
+          <div>
+            Eligible to retry from{" "}
+            <time dateTime={retryAt.toISOString()}>{formatTime(retryAt)}</time>
+          </div>
+        ) : null}
+      </td>
+    </>
+  );
+}
 
 export function DeliveryLog(props: {
   readonly deliveries: readonly AdminOutboundWebhookDelivery[];
 }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime("long");
   if (props.deliveries.length === 0)
     return (
-      <p className="text-sm text-ds-muted">
-        No deliveries yet. Events appear here once they are sent.
-      </p>
+      <p className="text-sm text-ds-muted">No deliveries yet. Events appear here when queued.</p>
     );
   return (
-    <div className="min-w-0 overflow-x-auto">
+    <div
+      className="min-w-0 overflow-x-auto"
+      role="region"
+      aria-label="Webhook deliveries"
+      tabIndex={0}
+    >
       <table className="w-full min-w-[32rem] text-left text-sm">
         <thead>
           <tr className="text-xs text-ds-muted">
@@ -305,7 +360,7 @@ export function DeliveryLog(props: {
               Response
             </th>
             <th scope="col" className="py-1 font-medium">
-              Sent
+              Timing
             </th>
           </tr>
         </thead>
@@ -313,19 +368,7 @@ export function DeliveryLog(props: {
           {props.deliveries.map((delivery) => (
             <tr key={delivery.id} className="border-t border-ds-line align-top">
               <td className="py-1.5 pr-3">{TOPIC_LABELS[delivery.topic] ?? delivery.topic}</td>
-              <td className="py-1.5 pr-3 whitespace-nowrap">
-                <Badge className="whitespace-nowrap" tone={DELIVERY_TONE[delivery.status]}>
-                  {DELIVERY_LABEL[delivery.status]}
-                </Badge>
-              </td>
-              <td className="py-1.5 pr-3">{delivery.attempts}</td>
-              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {delivery.lastStatusCode ?? "-"}
-                {delivery.lastError ? (
-                  <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
-                ) : null}
-              </td>
-              <td className="py-1.5">{formatTime(delivery.deliveredAt ?? delivery.createdAt)}</td>
+              <DeliveryCells delivery={delivery} formatTime={formatTime} />
             </tr>
           ))}
         </tbody>
@@ -379,7 +422,7 @@ function WebhooksCard() {
       </SectionCard>
       <SectionCard
         title="Delivery log"
-        description="The latest 25 attempts to reach your endpoints."
+        description="The latest 25 webhook deliveries to your endpoints."
       >
         <ResourceView resource={deliveries} label="deliveries">
           {(list) => <DeliveryLog deliveries={list} />}
@@ -1120,18 +1163,6 @@ function LoyaltyCard() {
   );
 }
 
-const INTEGRATION_DELIVERY_TONE = {
-  delivered: "ok",
-  pending: "warn",
-  skipped: "neutral",
-  dead_letter: "err",
-} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
-const INTEGRATION_DELIVERY_LABEL = {
-  delivered: "Delivered",
-  pending: "Retrying",
-  skipped: "Skipped",
-  dead_letter: "Failed",
-} as const satisfies Readonly<Record<IntegrationDeliveryStatus, string>>;
 const INTEGRATION_ACTION_LABEL = {
   "klaviyo.event": "Klaviyo event",
   "klaviyo.profile": "Klaviyo profile",
@@ -1182,17 +1213,18 @@ function DeliveryReviewLink({ reviewId }: { reviewId: string }) {
 export function IntegrationDeliveryLog(props: {
   readonly deliveries: readonly AdminIntegrationDelivery[];
 }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime("long");
   const { session } = useStudio();
   const base = (session.basePath ?? "").replace(/\/+$/, "");
   if (props.deliveries.length === 0)
-    return (
-      <p className="text-sm text-ds-muted">
-        No deliveries yet. They appear here once a connector sends something.
-      </p>
-    );
+    return <p className="text-sm text-ds-muted">No deliveries yet for this selection.</p>;
   return (
-    <div className="min-w-0 overflow-x-auto">
+    <div
+      className="min-w-0 overflow-x-auto"
+      role="region"
+      aria-label="Connector deliveries"
+      tabIndex={0}
+    >
       <table className="w-full min-w-[36rem] text-left text-sm">
         <thead>
           <tr className="text-xs text-ds-muted">
@@ -1209,7 +1241,7 @@ export function IntegrationDeliveryLog(props: {
               Response
             </th>
             <th scope="col" className="py-1 font-medium">
-              Sent
+              Timing
             </th>
           </tr>
         </thead>
@@ -1236,22 +1268,11 @@ export function IntegrationDeliveryLog(props: {
                   ) : null}
                 </span>
               </td>
-              <td className="py-1.5 pr-3 whitespace-nowrap">
-                <Badge
-                  className="whitespace-nowrap"
-                  tone={INTEGRATION_DELIVERY_TONE[delivery.status]}
-                >
-                  {INTEGRATION_DELIVERY_LABEL[delivery.status]}
-                </Badge>
-              </td>
-              <td className="py-1.5 pr-3">{delivery.attempts}</td>
-              <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {delivery.lastStatusCode ?? "-"}
-                {delivery.lastError ? (
-                  <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
-                ) : null}
-              </td>
-              <td className="py-1.5">{formatTime(delivery.deliveredAt ?? delivery.createdAt)}</td>
+              <DeliveryCells
+                delivery={delivery}
+                formatTime={formatTime}
+                retryAt={delivery.retryAt}
+              />
             </tr>
           ))}
         </tbody>
@@ -1271,7 +1292,7 @@ function IntegrationDeliveriesCard() {
   return (
     <SectionCard
       title="Connector delivery log"
-      description="The latest 25 attempts to reach Klaviyo, your helpdesk and your loyalty program."
+      description="The latest 25 connector deliveries. A retry can start at or after the time shown."
     >
       <div className="min-w-0 space-y-1.5">
         <label htmlFor={filterId} className="block text-[0.8125rem] font-medium text-ds-foreground">

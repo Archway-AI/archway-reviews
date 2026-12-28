@@ -1,5 +1,13 @@
 # Connector and webhook delivery under slow DNS
 
+## Read the delivery log
+
+Open **Settings → Integrations**. The connector log shows the latest 25 deliveries for the selected connector. Each row distinguishes when Reviews created the record from when a delivery succeeded. **Queued** means no attempt has been recorded. **Pending** means an attempt has been recorded and the outcome is still open.
+
+**Eligible to retry from** is the earliest recorded time a worker can pick up a pending retry. It can already be in the past. A worker still checks the store, the connector and the subject before sending. Reviews withholds that timestamp while a worker holds a claim. Older servers may omit it. The separate webhook log also distinguishes creation and delivery, and never presents a worker’s lease deadline as a retry time. Both tables use the configured store time zone or the viewer’s time zone when the store has none.
+
+After `pnpm build:admin`, run `node scripts/check-delivery-time.mjs` with Playwright available. It opens the built sample store in a different time zone, checks both logs and times a connector filter change. The [lease tests](../test/service/integration-lookup.test.ts) use a simulated clock and no provider traffic.
+
 ## Reproduced behavior
 
 On `402ddd3`, a worker could resolve a connector's address after confirming its send lease. Advancing the fixture clock during that lookup let another worker reclaim and deliver the same event. The old worker then sent it again. A separate run captured a send after a merchant disconnected the connector during lookup.

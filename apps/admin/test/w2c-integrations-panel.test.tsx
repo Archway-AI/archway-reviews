@@ -2,8 +2,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
-import { IntegrationsPanel } from "../src/studio/views/settings/IntegrationsPanel.tsx";
-import { byText, click, mount, selectValue, setValue, settle } from "./dom-harness.tsx";
+import {
+  DeliveryLog,
+  IntegrationDeliveryLog,
+  IntegrationsPanel,
+} from "../src/studio/views/settings/IntegrationsPanel.tsx";
+import { byText, click, mount, runtimeFor, selectValue, setValue, settle } from "./dom-harness.tsx";
 
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
@@ -266,7 +270,7 @@ describe("W2-C Integrations panel", () => {
   it("lists connector deliveries with their statuses and filters by connector", async () => {
     const { root, spies } = await open();
     const log = card(root, "Connector delivery log", "table");
-    for (const label of ["Delivered", "Retrying", "Skipped", "Failed"]) {
+    for (const label of ["Delivered", "Pending", "Skipped", "Failed", "Eligible to retry from"]) {
       expect(log.textContent, label).toContain(label);
     }
     expect(log.textContent).toContain("Klaviyo profile");
@@ -278,6 +282,78 @@ describe("W2-C Integrations panel", () => {
     expect(card(root, "Connector delivery log", "select").textContent).toContain(
       "No deliveries yet",
     );
+  });
+
+  it("shows creation and delivery separately and only marks eligible connector retries", async () => {
+    const runtime = runtimeFor({});
+    const createdAt = new Date("2026-03-04T05:15:00Z");
+    const retryAt = new Date("2026-03-04T06:00:15Z");
+    const pending = {
+      connectorKind: "klaviyo" as const,
+      action: "klaviyo.event" as const,
+      eventId: "event-1",
+      reviewId: null,
+      questionId: null,
+      lastStatusCode: null,
+      lastError: null,
+      status: "pending" as const,
+      attempts: 1,
+      createdAt,
+      deliveredAt: null,
+    };
+    const view = mount(
+      <IntegrationDeliveryLog
+        deliveries={[
+          { ...pending, id: "queued", attempts: 0, retryAt },
+          { ...pending, id: "legacy" },
+          { ...pending, id: "leased", retryAt: null },
+          { ...pending, id: "eligible", retryAt },
+          { ...pending, id: "skipped", status: "skipped", retryAt },
+          { ...pending, id: "failed", status: "dead_letter", retryAt },
+          { ...pending, id: "delivered", status: "delivered", deliveredAt: NOW, retryAt },
+        ]}
+      />,
+      { runtime: { ...runtime, session: { ...runtime.session, timezone: "America/Chicago" } } },
+    );
+    mounted.push(view);
+    const rows = [...view.container.querySelectorAll<HTMLTableRowElement>("tbody tr")];
+    expect(rows.map((row) => row.cells[1]?.textContent)).toEqual([
+      "Queued",
+      "Pending",
+      "Pending",
+      "Pending",
+      "Skipped",
+      "Failed",
+      "Delivered",
+    ]);
+    for (const [i, row] of rows.entries()) {
+      const times = row.querySelectorAll("time");
+      expect(times[0]?.dateTime).toBe(createdAt.toISOString());
+      expect(times[0]?.textContent).toContain("Mar 3, 2026");
+      expect(times.length).toBe(i === 3 || i === 6 ? 2 : 1);
+      if (i === 3) {
+        expect(times[1]?.dateTime).toBe(retryAt.toISOString());
+        expect(times[1]?.textContent).toContain("12:00:15 AM");
+      }
+      if (i === 6) expect(times[1]?.dateTime).toBe(NOW.toISOString());
+    }
+  });
+
+  it("never presents a webhook lease deadline as retry eligibility or a send time", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => NOW });
+    const [webhook] = await client.listWebhookDeliveries();
+    const view = mount(
+      <DeliveryLog
+        deliveries={[
+          { ...webhook!, status: "pending", attempts: 0, deliveredAt: null, nextAttemptAt: NOW },
+        ]}
+      />,
+    );
+    mounted.push(view);
+    expect(view.container.textContent).toContain("Queued");
+    expect(view.container.textContent).toContain("Created");
+    expect(view.container.textContent).not.toMatch(/Sent|Eligible to retry|Delivered/);
+    expect(view.container.querySelectorAll("time")).toHaveLength(1);
   });
 
   it("lists Flow action runs", async () => {

@@ -539,6 +539,8 @@ export interface AdminIntegrationDelivery {
   readonly questionId: string | null;
   readonly createdAt: Date;
   readonly deliveredAt: Date | null;
+  /** Earliest retry time for an unleased pending delivery after an attempt. Older servers omit it. */
+  readonly retryAt?: Date | null;
 }
 
 export interface AdminFlowActionRun {
@@ -1822,6 +1824,7 @@ const isIntegrationDelivery = shape<AdminIntegrationDelivery>({
   questionId: nullable(isId),
   createdAt: isDate,
   deliveredAt: nullable(isDate),
+  retryAt: optional(nullable(isDate)),
 });
 const isFlowActionRun = shape<AdminFlowActionRun>({
   actionRunId: isId,

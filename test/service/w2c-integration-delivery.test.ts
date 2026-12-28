@@ -348,6 +348,9 @@ describe("W2-C integration delivery engine", () => {
       expect(await rows(tenantId)).toMatchObject([
         { status: "skipped", lastError: "connector_disabled" },
       ]);
+      expect(await svc.listDeliveries(tenantId, {}, lead)).toMatchObject([
+        { status: "skipped", attempts: 1, retryAt: null },
+      ]);
     });
 
     it("retries a 503 with backoff and dead-letters a 401 at once", async () => {
@@ -376,6 +379,9 @@ describe("W2-C integration delivery engine", () => {
         attempts: 2,
         lastError: "http_401",
       });
+      expect(await svc.listDeliveries(tenantId, {}, lead)).toMatchObject([
+        { status: "dead_letter", attempts: 2, retryAt: null },
+      ]);
     });
 
     it("skips a disabled connector and a missing credential", async () => {
@@ -567,6 +573,14 @@ describe("W2-C integration delivery engine", () => {
           expect(await svc.enqueueForEvent(tenantId, input)).toEqual({ enqueued: 0 });
           expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 3, retried: 3 });
           checkRequests(input.reviewId, sent.slice(-3));
+          expect(await svc.listDeliveries(tenantId, { kind: "klaviyo" }, moderator)).toMatchObject([
+            {
+              reviewId: input.reviewId,
+              status: "pending",
+              attempts: 1,
+              retryAt: new Date(w.clock.now().getTime() + 2 * MINUTE),
+            },
+          ]);
         }
         expect(sent).toHaveLength(6);
         for (const kind of Object.keys(connectors)) {

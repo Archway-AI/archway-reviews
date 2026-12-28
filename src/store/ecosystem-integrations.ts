@@ -537,6 +537,8 @@ export interface IntegrationDeliveryLogRow {
   readonly questionId: string | null;
   readonly createdAt: Date;
   readonly deliveredAt: Date | null;
+  /** Retry eligibility. During a claim, next_attempt_at can instead hold the lease deadline. */
+  readonly retryAt: Date | null;
 }
 
 export async function listDeliveries(
@@ -548,7 +550,9 @@ export async function listDeliveries(
     `select id, connector_kind as "connectorKind", action, event_id as "eventId", status,
        attempts, last_status_code as "lastStatusCode", last_error as "lastError",
        review_id as "reviewId", question_id as "questionId", created_at as "createdAt",
-       delivered_at as "deliveredAt"
+       delivered_at as "deliveredAt",
+       case when status = 'pending' and attempts > 0 and lease_until is null
+         then next_attempt_at end as "retryAt"
      from integration_delivery
      where tenant_id = $1 and ($2::text is null or connector_kind = $2)
      order by created_at desc, id desc

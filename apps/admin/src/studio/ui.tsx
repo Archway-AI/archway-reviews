@@ -489,16 +489,18 @@ export function StatusBadge(props: {
  * Formats an instant in the store's timezone, so every timestamp matches the merchant's clock.
  * When that zone is not known it uses the viewer's, and `Page` says so.
  */
-export function useStoreTime(): (at: Date | string | null | undefined) => string {
+export function useStoreTime(
+  timeStyle: "short" | "long" = "short",
+): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
   const formatter = useMemo(
     () =>
       new Intl.DateTimeFormat("en-US", {
         timeZone: session.timezone ?? undefined,
         dateStyle: "medium",
-        timeStyle: "short",
+        timeStyle,
       }),
-    [session.timezone],
+    [session.timezone, timeStyle],
   );
   return useCallback(
     (at: Date | string | null | undefined) => {

@@ -1433,6 +1433,7 @@ function seedCommerce(state: State, now: Date): void {
     questionId: null,
     createdAt: ago(ageHours + 1),
     deliveredAt: status === "delivered" ? ago(ageHours) : null,
+    retryAt: status === "pending" && attempts > 0 ? ago(ageHours) : null,
   });
   state.integrationDeliveries = [
     integrationDelivery(

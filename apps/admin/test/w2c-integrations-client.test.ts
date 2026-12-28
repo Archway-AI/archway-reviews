@@ -131,6 +131,34 @@ describe("W2-C integrations client", () => {
     );
   });
 
+  it("revives retry eligibility and preserves omitted and null retry times", async () => {
+    const pending = { ...DELIVERY, status: "pending", attempts: 2 };
+    const { client } = harness(200, {
+      deliveries: [
+        pending,
+        { ...pending, id: "d2", retryAt: null },
+        { ...pending, id: "d3", retryAt: "2026-03-04T07:08:09.123+02:00" },
+      ],
+    });
+    const [older, unavailable, eligible] = await client.listIntegrationDeliveries();
+    expect(older).not.toHaveProperty("retryAt");
+    expect(unavailable?.retryAt).toBeNull();
+    expect(eligible?.retryAt).toEqual(new Date("2026-03-04T05:08:09.123Z"));
+    expect(eligible?.deliveredAt).toBeNull();
+  });
+
+  it.each(["2026-02-30T05:06:07Z", "2026-03-04T05:08:09", 123])(
+    "rejects an invalid integration retry time %s",
+    async (retryAt) => {
+      const { client } = harness(200, {
+        deliveries: [{ ...DELIVERY, status: "pending", attempts: 2, retryAt }],
+      });
+      await expect(client.listIntegrationDeliveries()).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+    },
+  );
+
   bad("an unknown connector kind", () =>
     harness(200, { connectors: [{ ...CONNECTOR, kind: "mailchimp" }] }).client.listIntegrations(),
   );
