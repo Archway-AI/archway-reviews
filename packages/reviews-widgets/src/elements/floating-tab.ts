@@ -7,7 +7,7 @@ import { ArchwayElement, starShape } from "./base.ts";
 import { moreButton, reviewCard } from "./card.ts";
 import { h, icon, ICONS, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { appendNew, cardActions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
+import { appendNew, cardOptions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
 import type { ReviewsApi } from "./api.ts";
 import type { ArchwayMediaLightbox } from "./lightbox.ts";
 import { DEFAULT_QUERY, type Review, type ReviewPage } from "./types.ts";
@@ -117,7 +117,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       const before = this.#reviews.length;
       this.#reviews = appendNew(this.#reviews, page.reviews);
       this.#cursor = page.nextCursor;
-      this.#list?.append(...this.#reviews.slice(before).map((r) => this.#card(api, page, r)));
+      this.#list?.append(...this.#cards(api, page, this.#reviews.slice(before)));
       more.hidden = this.#cursor === null;
       more.disabled = false;
     } catch {
@@ -125,20 +125,14 @@ export class ArchwayFloatingTab extends ArchwayElement {
     }
   }
 
-  #card(api: ReviewsApi, page: ReviewPage, review: Review) {
-    const shape = starShape(this);
-    return reviewCard(review, {
+  #cards(api: ReviewsApi, page: ReviewPage, reviews: readonly Review[]) {
+    const options = cardOptions(this, api, () => this.#reviews, page.config, {
       locale: this.widgetLocale,
-      showVerified: page.config.showVerifiedBadge,
-      showMedia: page.config.showPhotos,
-      shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.#reviews, page.config, shape, {
-        vote: true,
-        locale: this.widgetLocale,
-      }),
+      vote: true,
     });
+    return reviews.map((review) => reviewCard(review, options));
   }
 
   #render(): void {
@@ -181,7 +175,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       { class: "ar-dlist", part: "list" },
       page
         ? this.#reviews.length
-          ? this.#reviews.map((r) => this.#card(api, page, r))
+          ? this.#cards(api, page, this.#reviews)
           : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet."))
         : h("div", { class: "ar-skeleton" }),
     );

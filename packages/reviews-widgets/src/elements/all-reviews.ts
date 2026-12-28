@@ -6,7 +6,7 @@
 import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
-import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
+import { moreButton, retryNotice, reviewCard, type CardOptions } from "./card.ts";
 import { h, langDir, plural, reviewCount, starLabel, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
@@ -83,27 +83,45 @@ export function once(fn: () => void): () => void {
   };
 }
 
-/** Opens the shared lightbox on one review media item, among every loaded item. */
-export function cardActions(
-  api: ReviewsApi,
+/** Share the display settings and handlers across a batch. The lightbox follows later pages. */
+export function cardOptions(
+  host: Element,
+  api: ReviewsApi | null,
   reviews: () => readonly Review[],
   config: DisplayConfig,
-  shape: StarShape,
-  wire: { locale?: string | null; vote?: boolean; report?: boolean } = {},
-): CardActions {
+  options: {
+    locale: string | null;
+    compact?: boolean;
+    showProduct?: boolean;
+    vote?: boolean;
+    report?: boolean;
+    onOpen?: (review: Review) => void;
+  },
+): CardOptions {
+  const display = {
+    locale: options.locale,
+    showVerified: config.showVerifiedBadge,
+    showMedia: config.showPhotos,
+    shape: starShape(host),
+    compact: !!options.compact,
+    showProduct: !!options.showProduct,
+  };
+  if (!api) return display;
   return {
-    openMedia: (review, mediaIndex) => {
-      const items = mediaItems(reviews());
-      const id = review.media[mediaIndex]?.id;
-      const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-      openLightbox(items, Math.max(0, at), {
-        showVerified: config.showVerifiedBadge,
-        shape,
-        locale: wire.locale ?? null,
-      });
+    ...display,
+    actions: {
+      openMedia: (review, mediaIndex) => {
+        options.onOpen?.(review);
+        const items = mediaItems(reviews());
+        const id = review.media[mediaIndex]?.id;
+        const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
+        openLightbox(items, Math.max(0, at), display);
+      },
+      ...(options.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
+      ...(options.report
+        ? { report: (r: Review, reason: string) => api.report(r.id, reason) }
+        : {}),
     },
-    ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
-    ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
   };
 }
 
@@ -311,23 +329,13 @@ export class ArchwayAllReviews extends ArchwayElement {
   #paint(api: ReviewsApi, fresh: readonly Review[], replace: boolean): void {
     const shell = this.#shell;
     if (!shell) return;
-    const scope = resolveScope(this);
-    const shape = starShape(this);
-    const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
+    const options = cardOptions(this, api, () => this.#reviews, this.#config, {
       locale: this.widgetLocale,
+      showProduct: resolveScope(this) !== "product",
       vote: true,
       report: true,
     });
-    const cards = fresh.map((review) =>
-      reviewCard(review, {
-        locale: this.widgetLocale,
-        showVerified: this.#config.showVerifiedBadge,
-        showMedia: this.#config.showPhotos,
-        shape,
-        showProduct: scope !== "product",
-        actions,
-      }),
-    );
+    const cards = fresh.map((review) => reviewCard(review, options));
     if (!replace) {
       shell.list.querySelectorAll(".ar-error").forEach((n) => n.remove());
       shell.list.append(...cards);

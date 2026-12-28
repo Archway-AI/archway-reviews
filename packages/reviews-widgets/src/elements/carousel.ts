@@ -3,11 +3,11 @@
 // host width (1 / 2 / 3 / 4) and never exceeds `per-view`.
 
 import { CARD_CSS, CAROUSEL_CSS } from "./styles.ts";
-import { ArchwayElement, boolAttr, intAttr, starShape } from "./base.ts";
+import { ArchwayElement, boolAttr, intAttr } from "./base.ts";
 import { reviewCard } from "./card.ts";
 import { h, icon, ICONS } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { cardActions, loadPage, once, resolveScope } from "./all-reviews.ts";
+import { cardOptions, loadPage, once, resolveScope } from "./all-reviews.ts";
 import { DEFAULT_QUERY, type ReviewPage, type Scope } from "./types.ts";
 import type { ReviewsApi } from "./api.ts";
 
@@ -57,9 +57,14 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
 
   disconnectedCallback(): void {
     this.#watcher?.disconnect();
+    this.#releaseTrack();
+    window.removeEventListener("resize", this.measure);
+  }
+
+  #releaseTrack(): void {
     clearTimeout(this.#idle);
     this.#idle = undefined;
-    window.removeEventListener("resize", this.measure);
+    this.#track = null;
   }
 
   attributeChangedCallback(): void {
@@ -68,6 +73,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
 
   async #load(): Promise<void> {
     const run = ++this.#run;
+    this.#releaseTrack();
     const api = this.api;
     this.hidden = false;
     this.mount(h("slot"));
@@ -79,7 +85,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
         query: { ...DEFAULT_QUERY, withMedia },
         limit: intAttr(this, "limit", 12, 1, 50),
       });
-      if (run === this.#run) this.#render(api, page, scope, withMedia);
+      if (run === this.#run && this.isConnected) this.#render(api, page, scope, withMedia);
     } catch {
       // The slot keeps any server-rendered reviews visible.
     }
@@ -89,8 +95,11 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     const { reviews, config } = page;
     this.hidden = !reviews.length;
     if (this.hidden) return;
-    const shape = starShape(this);
-    const actions = cardActions(api, () => reviews, config, shape, { locale: this.widgetLocale });
+    const options = cardOptions(this, api, () => reviews, config, {
+      locale: this.widgetLocale,
+      compact: true,
+      showProduct: scope !== "product",
+    });
     const slide = t("carousel_slide", "slide");
     const position = t("carousel_position", "{index} of {total}").replaceAll(
       "{total}",
@@ -106,15 +115,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           "aria-roledescription": slide,
           "aria-label": position.replaceAll("{index}", String(i + 1)),
         },
-        reviewCard(review, {
-          locale: this.widgetLocale,
-          showVerified: config.showVerifiedBadge,
-          showMedia: config.showPhotos,
-          shape,
-          compact: true,
-          showProduct: scope !== "product",
-          actions,
-        }),
+        reviewCard(review, options),
       ),
     );
     const rtl = getComputedStyle(this).direction === "rtl";
@@ -134,7 +135,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     this.#next = button("next", t("carousel_next", "Next reviews"), 1);
     this.#track = h(
       "div",
-      { class: "ar-track", part: "track", onScroll: () => this.#sync() },
+      { class: "ar-track", part: "track", onScroll: this.#sync },
       this.#slides,
     );
     const heading = this.getAttribute("heading")?.trim();
@@ -162,7 +163,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           h("div", { class: "ar-nav" }, this.#prev, this.#next),
         ),
         // A review missing required disclosures can be omitted even on a single page.
-        withMedia || page.summary.count > reviews.length || page.nextCursor
+        withMedia || page.omitted || page.summary.count > reviews.length || page.nextCursor
           ? h(
               "span",
               { part: "selection", class: "ar-muted" },
@@ -198,17 +199,21 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     clearTimeout(this.#idle);
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
+      // A swipe can finish before the hold expires, with no later scroll event.
+      this.#sync();
     }, 150);
   }
 
   /** Follows the shopper's own swipe or scroll. */
-  #sync(): void {
+  #sync = (event?: Event): void => {
+    const track = this.#track;
+    if (!track?.isConnected || (event && event.target !== track)) return;
     if (this.#idle) return this.#hold();
     // In RTL both scrollLeft and the distance between adjacent cards are negative.
     const [a, b] = this.#slides;
     const step = b && b.offsetLeft - a!.offsetLeft;
-    if (step) this.#update(Math.round(this.#track!.scrollLeft / step));
-  }
+    if (step) this.#update(Math.round(track.scrollLeft / step));
+  };
 
   #update(index: number): void {
     const last = this.#slides.length - this.#shown;

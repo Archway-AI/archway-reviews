@@ -92,6 +92,9 @@ try {
         assert.equal(data.summary.count, 6);
         delete data.reviews[2].incentiveDisclosed;
         data.reviews[2].body = "Missing disclosure";
+        delete data.filteredCount;
+        if (rtl) delete data.summary;
+        else data.summary.count = 5; // A stale count matches the five valid reviews.
       }
       return route.fulfill({
         status: response.status,
@@ -198,6 +201,17 @@ try {
     assert.equal(reduced.behavior, "auto");
     assert.ok(Math.abs(reduced.actual - reduced.expected) <= 2);
     await at(last - 1);
+    // Interrupt Next in the same task. The final scroll event arrives inside the navigation hold.
+    await next.evaluate((button) => {
+      const row = button.getRootNode().querySelector("[part=track]");
+      button.click();
+      row.scrollTo({ left: 0, behavior: "instant" });
+      row.dispatchEvent(new Event("scroll"));
+    });
+    await at(0);
+    assert.ok(await prev.isDisabled());
+    assert.ok(await next.isEnabled());
+    assert.ok(await next.evaluate((el) => el.matches(":focus")));
     assert.equal(reads.length, 1);
     assert.equal(reads[0].pathname, "/v1/demo/products/hat/reviews");
     assert.equal(reads[0].searchParams.get("sort"), "most_recent");

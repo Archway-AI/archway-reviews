@@ -24,7 +24,7 @@ import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import {
   appendNew,
   bar,
-  cardActions,
+  cardOptions,
   reviewProgress,
   noMatches,
   ratingHead,
@@ -595,33 +595,16 @@ export class ArchwayReviews extends ArchwayElement {
 
     // Cards are built once per review and reused, so an open report form survives load more.
     const nodes: Node[] = [];
-    const api = this.api;
-    const shape = starShape(this);
-    const { config } = this.#s;
-    const wired =
-      api &&
-      cardActions(api, () => this.#s.reviews, config, shape, {
-        locale: this.widgetLocale,
-        vote: true,
-        report: true,
-      });
-    const actions = wired && {
-      ...wired,
-      openMedia: (review: Review, index: number) => {
-        this.#track("media_opened", { reviewId: review.id });
-        wired.openMedia?.(review, index);
-      },
-    };
+    const options = cardOptions(this, this.api, () => this.#s.reviews, this.#s.config, {
+      locale: this.widgetLocale,
+      vote: true,
+      report: true,
+      onOpen: (review) => this.#track("media_opened", { reviewId: review.id }),
+    });
     for (const review of reviews) {
       let card = this.#cards.get(review.id);
       if (!card) {
-        card = reviewCard(review, {
-          locale: this.widgetLocale,
-          showVerified: config.showVerifiedBadge,
-          showMedia: config.showPhotos,
-          shape,
-          ...(actions ? { actions } : {}),
-        });
+        card = reviewCard(review, options);
         this.#cards.set(review.id, card);
       }
       nodes.push(card);

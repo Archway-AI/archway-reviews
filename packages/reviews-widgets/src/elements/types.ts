@@ -130,6 +130,8 @@ export const DEFAULT_DISPLAY: DisplayConfig = {
 
 export interface ReviewPage {
   readonly reviews: readonly Review[];
+  /** At least one review on this page failed validation. The server totals stay unchanged. */
+  readonly omitted?: boolean;
   readonly summary: RatingSummary;
   /** How many reviews the query's filters keep. Null when the API does not say. */
   readonly filteredCount: number | null;

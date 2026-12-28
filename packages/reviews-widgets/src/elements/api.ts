@@ -270,8 +270,10 @@ function parseDisplay(value: unknown): DisplayConfig {
 
 export function parsePage(value: unknown): ReviewPage {
   if (!isRec(value) || !Array.isArray(value.reviews)) throw new ApiError(502, "invalid_response");
+  const reviews = list(value.reviews, parseReview);
   return {
-    reviews: list(value.reviews, parseReview),
+    reviews,
+    omitted: reviews.length < value.reviews.length,
     summary: parseSummary(value.summary),
     filteredCount: num(value.filteredCount) === null ? null : count(value.filteredCount),
     nextCursor: str(value.nextCursor) || null,

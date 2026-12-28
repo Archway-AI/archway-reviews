@@ -285,15 +285,27 @@ describe("<archway-reviews-carousel>", () => {
     expect(mock.calls).toHaveLength(1);
   });
 
-  it.each(["product", "all"])(
-    "discloses a partial %s page without a cursor when a disclosure flag is missing",
-    async (scope) => {
+  it.each([
+    ["product", "accurate"],
+    ["all", "accurate"],
+    ["product", "absent"],
+    ["all", "stale"],
+    ["all", "invalid"],
+  ] as const)(
+    "discloses an omitted %s review without a cursor when the summary is %s",
+    async (scope, summary) => {
       const rows = [review(1, { rating: 1 }), review(2, { rating: 5 }), review(3, { rating: 4 })];
       const mock = setup(rows, (inner) => async (input, init) => {
         const body = await (await inner(input, init)).json();
         expect(body.nextCursor).toBeNull();
         expect(body.summary.count).toBe(3);
         delete body.reviews[1].incentiveDisclosed;
+        if (summary === "absent") {
+          delete body.summary;
+          delete body.filteredCount;
+        }
+        if (summary === "stale") body.summary.count = 2;
+        if (summary === "invalid") body.summary.count = "unknown";
         return Response.json(body);
       });
       const el = mountEl(CAROUSEL_TAG, { scope, "product-id": "p1" });
@@ -304,9 +316,21 @@ describe("<archway-reviews-carousel>", () => {
         "4",
       ]);
       expect(root(el).textContent).not.toContain("Body 2");
-      expect(mock.calls).toHaveLength(1);
+      expect(mock.calls.map((call) => call.method)).toEqual(["GET"]);
     },
   );
+
+  it("discloses a short page when the summary alone indicates more reviews", async () => {
+    const mock = setup(carouselReviews(), (inner) => async (input, init) => {
+      const body = await (await inner(input, init)).json();
+      return Response.json({ ...body, nextCursor: null });
+    });
+    const el = mountEl(CAROUSEL_TAG, { scope: "all", limit: "2" });
+    await settle();
+    expect(one(el, "[part=selection]").textContent).toBe("Recent reviews only");
+    expect(all(el, "[part=slide]")).toHaveLength(2);
+    expect(mock.calls.map((call) => call.method)).toEqual(["GET"]);
+  });
 
   it("keeps the cursor notice when the server omits the summary", async () => {
     setup(carouselReviews(), (inner) => async (input, init) => {
@@ -492,9 +516,37 @@ describe("<archway-reviews-carousel>", () => {
     next.click();
     expect(el.index).toBe(3);
 
-    await settle(220); // scrolling stopped: the shopper's own swipe is followed again
+    // A competing swipe finishes during the hold. No further event will announce its position.
+    scrolled(500);
+    expect(el.index).toBe(3);
+    await settle(220);
+    expect(el.index).toBe(5);
+    expect(next.disabled).toBe(true);
     scrolled(100);
     expect(el.index).toBe(1);
+  });
+
+  it("releases a pending scroll when the track is replaced and ignores detached events", async () => {
+    setup(carouselReviews());
+    const el = mountEl<ArchwayReviewsCarousel>(CAROUSEL_TAG, {
+      "product-id": "p1",
+      "per-view": "1",
+    });
+    await settle();
+    const old = one<HTMLElement>(el, "[part=track]");
+    one<HTMLButtonElement>(el, "[part=next]").click();
+    el.setAttribute("heading", "New heading");
+    await settle();
+    const track = one<HTMLElement>(el, "[part=track]");
+    expect(old.isConnected).toBe(false);
+    all(el, "[part=slide]").forEach((slide, i) =>
+      Object.defineProperty(slide, "offsetLeft", { value: i * 100 }),
+    );
+    Object.defineProperty(track, "scrollLeft", { value: 200 });
+    old.dispatchEvent(new Event("scroll"));
+    expect(el.index).toBe(0);
+    track.dispatchEvent(new Event("scroll"));
+    expect(el.index).toBe(2);
   });
 
   it("hides itself when there are no reviews and opens the lightbox from a card photo", async () => {
@@ -508,6 +560,7 @@ describe("<archway-reviews-carousel>", () => {
     await settle();
     const thumbs = all(el, "[part=media-thumb]") as HTMLButtonElement[];
     expect(thumbs).toHaveLength(2);
+    expect(all(el, "[part=vote-up], [part=report]")).toHaveLength(0);
     thumbs[1]?.click();
     expect(lightbox().isOpen).toBe(true);
     expect(lightbox().currentIndex).toBe(1);
@@ -770,6 +823,23 @@ describe("<archway-floating-tab>", () => {
 });
 
 describe("<archway-floating-tab> paging", () => {
+  it("opens later media from the first batch without adding reporting to the drawer", async () => {
+    setup(tabReviews().map((row, index) => ({ ...row, media: [image("m" + index)] })));
+    const el = mountEl<ArchwayFloatingTab>(FLOATING_TAB_TAG, { "product-id": "p1" });
+    await settle();
+    one<HTMLButtonElement>(el, "[part=tab]").click();
+    const first = one<HTMLButtonElement>(el, "[part=media-thumb]");
+    one<HTMLButtonElement>(el, "[part=load-more]").click();
+    await settle();
+    expect(all(el, "[part=vote-up]")).toHaveLength(12);
+    expect(all(el, "[part=report]")).toHaveLength(0);
+    first.click();
+    lightbox().go(-1);
+    expect(lightbox().currentIndex).toBe(11);
+    expect(lightbox().shadowRoot?.textContent).toContain("Reviewer 12");
+    lightbox().close();
+  });
+
   it("does not repeat a card when pages overlap", async () => {
     setup(tabReviews(), overlapping);
     const el = mountEl<ArchwayFloatingTab>(FLOATING_TAB_TAG, { "product-id": "p1" });

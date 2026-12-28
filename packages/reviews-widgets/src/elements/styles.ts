@@ -225,12 +225,14 @@ export const STAR_BADGE_CSS = `
 a.ar-sb:hover,button.ar-sb:hover{text-decoration:underline}
 `;
 
-const COLUMNS = [2, 3, 4, 5, 6].map((n) => `.ar-ugc[data-c="${n}"]{--n:${n}}`).join("");
-
 // Let the aspect ratio set a minimum size. A long disclosure must be able to grow the tile.
 export const UGC_GALLERY_CSS = `
 .ar-ugc{--n:4;display:grid;gap:.75rem}
-${COLUMNS}
+.ar-ugc[data-c="2"]{--n:2}
+.ar-ugc[data-c="3"]{--n:3}
+.ar-ugc[data-c="4"]{--n:4}
+.ar-ugc[data-c="5"]{--n:5}
+.ar-ugc[data-c="6"]{--n:6}
 @media (max-width:900px){.ar-ugc[data-c="4"],.ar-ugc[data-c="5"],.ar-ugc[data-c="6"]{--n:3}}
 @media (max-width:600px){.ar-ugc[data-c]{--n:2}}
 .ar-h{margin:0;font-size:1.25rem}
