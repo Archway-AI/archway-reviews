@@ -280,6 +280,8 @@ describe("<archway-featured-reviews>", () => {
     const modal = lightbox();
     expect(modal.isOpen).toBe(true);
     modal.remove();
+    expect(modal.isOpen).toBe(false);
+    expect(all(modal, '[role="dialog"]')).toHaveLength(0);
     el.setAttribute("public-key", "\ud800");
     document.body.append(modal);
     await settle();

@@ -192,13 +192,13 @@ try {
       await cards.first().evaluate((el) => getComputedStyle(el).backgroundColor),
       theme === "dark" ? "rgb(22, 22, 26)" : "rgb(255, 255, 255)",
     );
-    const checkBadges = async (root) => {
+    const checkBadges = async (container) => {
       for (const [badge, text] of [
         ["verified", labels.verified_buyer],
         ["insider", labels.employee],
         ["incentive", labels.sample],
       ]) {
-        const badgeLabel = root.locator(`[part~=badge-${badge}]`);
+        const badgeLabel = container.locator(`[part~=badge-${badge}]`);
         assert.ok(await badgeLabel.isVisible());
         assert.equal(await badgeLabel.textContent(), text);
       }
@@ -211,13 +211,13 @@ try {
     assert.ok(await focused(next));
     const at = (target) =>
       page.waitForFunction(
-        ({ tag, target }) => {
-          const el = document.querySelector(tag);
+        ({ tag: name, target: index }) => {
+          const el = document.querySelector(name);
           const row = el.shadowRoot.querySelector("[part=track]");
           return (
-            el.index === target &&
+            el.index === index &&
             Math.abs(
-              row.scrollLeft - (row.children[target].offsetLeft - row.children[0].offsetLeft),
+              row.scrollLeft - (row.children[index].offsetLeft - row.children[0].offsetLeft),
             ) <= 2
           );
         },

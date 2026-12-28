@@ -42,7 +42,7 @@ const bytes = [255, 216, 0, 255, 217];
 
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
-  for (const first of ["current", "missing", "older", "failed"]) {
+  for (const first of ["current", "missing", "older", "failed", "throwing"]) {
     const page = await browser.newPage({ serviceWorkers: "block" });
     page.setDefaultTimeout(5000);
     const errors = [];
@@ -62,6 +62,11 @@ try {
           if (++loads === 1) {
             if (first === "missing") return route.fulfill({ status: 404 });
             if (first === "failed") return route.abort();
+            if (first === "throwing")
+              return route.fulfill({
+                contentType: "application/javascript",
+                body: 'window.ArchwayReviewsForms={formActions(){throw new Error("unavailable")}}',
+              });
             if (first === "older")
               return route.fulfill({
                 contentType: "application/javascript",
@@ -124,10 +129,16 @@ try {
         { blocked, review, question, receipt, bytes },
       );
     if (first !== "current") {
-      const blocked = await exercise(true);
+      const blocked = await Promise.race([
+        exercise(true),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(first + " did not settle")), 5000).unref(),
+        ),
+      ]);
       assert.deepEqual(blocked.states, Array(4).fill("rejected"));
       assert.equal(loads, 1);
       assert.equal(calls.length, 0);
+      if (first === "throwing") await page.evaluate(() => delete window.ArchwayReviewsForms);
     }
     const result = await exercise(false);
     assert.deepEqual(result.states, Array(4).fill("fulfilled"));
@@ -159,9 +170,9 @@ try {
       // A second, explicit question with an invalid receipt must fail without a replay.
       malformed = true;
       const status = await page.locator("archway-star-badge").evaluate(
-        async (el, question) => {
+        async (el, payload) => {
           try {
-            await el.api.askQuestion("hat/blue", { ...question, authorDisplayName: "", email: "" });
+            await el.api.askQuestion("hat/blue", { ...payload, authorDisplayName: "", email: "" });
           } catch (error) {
             return error.status;
           }

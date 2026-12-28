@@ -1,6 +1,6 @@
 # Storefront trust indicators
 
-**S02 is partially implemented.** The review list explains existing public signals on each review. The work covers Shopify theme markup, the shared storefront Web Components and English and localized headless HTML renderers. It does not qualify the vendors' featured picks, pop-ups, video or testimonial layouts.
+**S02 is partially implemented.** The review list explains existing public signals on each review. The work covers Shopify theme markup, the shared storefront Web Components and English and localized headless HTML renderers. The opt-in carousel discloses the store’s selection. Vendor equivalence, pop-ups, video and testimonial layouts still need qualification.
 
 ## What shoppers see
 
@@ -24,9 +24,17 @@ The Shopify embed supplies `recent_reviews`, `recent_media` and the carousel nav
 
 The merchant heading names the carousel when present. Otherwise the localized equivalent of “Customer reviews” names it. The buttons, carousel and slide role descriptions, and slide positions also use the page dictionary. Keep both `{index}` and `{total}` in any custom `carousel_position` translation. The total counts the slides in the carousel. An older dictionary without the new keys retains the English fallbacks.
 
+## Store picks
+
+Select the featured scope in the Shopify carousel block or mount `<archway-featured-reviews></archway-featured-reviews>` with the usual public key and API origin on a headless page. This is a store-wide selection. Product, media and limit settings apply only to the recent carousel. The selected carousel and its media dialog use `selected_by_store`, with the English fallback “Selected by the store”.
+
+Enable this scope only after the store selection migrations, Studio controls and `GET /v1/:key/featured-reviews` are available. The endpoint returns up to 12 selected public reviews with `selection: "merchant"`. The component hides empty or unavailable selections and never substitutes recent reviews. An older core script leaves this element empty. Switching keys or removing the element clears the previous selection and closes its dialog. The headline rating still covers the full public population.
+
+Run `node packages/reviews-widgets/scripts/verify-selection.mjs` against the bundled assets. Its Shopify and Commerce pages use fixture responses. A live theme install, translations and host rollout need separate verification.
+
 ## Host setup
 
-Shopify uses the Reviews Core embed and review block. All 20 theme dictionaries contain the new messages. Publish the corresponding locale files and both sibling scripts together when the release gate is cleared. The optional forms chunk remains lazy. The trust control itself loads no extra script or API response.
+Shopify uses the Reviews Core embed and review block. All 20 theme dictionaries contain the new messages. Publish the corresponding locale files and both sibling scripts together when the release gate is cleared. The optional forms chunk loads when first needed, including direct calls to the element’s submission methods. Missing or incompatible form methods reject without sending a request. A subsequent explicit action may load the chunk again. The widget never replays a submission automatically. Check this with `node packages/reviews-widgets/scripts/verify-form-actions.mjs`. The trust control itself loads no extra script or API response.
 
 Headless callers pass `locale` and the merchant's `showVerifiedBadge` to `renderReviewListHtml`. For Web Components, merge `widgetTrustLabels(locale)` into the host's existing page dictionary before the widget starts. Assign JSON through a text node when constructing this in the browser.
 
