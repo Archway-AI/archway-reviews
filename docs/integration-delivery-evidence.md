@@ -22,7 +22,23 @@ The authenticated read uses `GET /v1/admin/integrations/deliveries/export`. Omit
 
 - Run `pnpm test test/api/integration-delivery-snapshot.test.ts` to check both synthetic host settings, access, ordering, erasure state, leases, malformed rows and the size limit.
 - Run `pnpm build:admin` and `node scripts/check-delivery-snapshot.mjs` with Playwright available to inspect the downloaded JSON across eight keyboard and theme combinations in the sample store.
-- Run `REVIEWS_DELIVERY_PROFILE=1 pnpm test --maxWorkers=1 --silent=false test/store/delivery-snapshot-profile.test.ts` with local PostgreSQL 18 and no `TEST_DATABASE_URL`. The disposable fixture compares the current indexes and an additional connector index with 100,001 deliveries plus 17 for a second store. The benchmark records four warmups, then 101 measured requests per case. Times cover the service read and JSON serialization. Query plans are captured separately. The current indexes run first. Client CPU and process memory include test overhead. This serial measurement does not establish performance under contention. The candidate index exists only in the test database.
+- Run `pnpm test test/store/integration-delivery-connector-log.test.ts test/store/release-migration-scale.test.ts` to exercise the migration SQL on a populated clone with the new index removed, invalid and incompatible prebuilds, index reuse, tenant isolation and the transaction-local timeout. The release suite separately runs the full migrator on an empty database and verifies reapplication. See [0069 rollout guidance](database.md#connector-delivery-history).
+- Run `REVIEWS_DELIVERY_PROFILE=1 pnpm test --maxWorkers=1 --silent=false test/store/delivery-snapshot-profile.test.ts` with local PostgreSQL 18 and no `TEST_DATABASE_URL`. Repeat with `REVIEWS_DELIVERY_FIRST=indexed` to reverse the order. Two disposable databases each start with 100,001 deliveries plus 17 for a second store. The baseline removes only the new index in its own fixture. Compare identical JSON for store-wide, dense, sparse, empty and neighboring-store reads. Each case has four warmups and 101 measurements covering the service read and serialization. Query plans and index size are captured separately. After reads, each fixture measures 101 transactions inserting 100 records each after four warmup batches. Client CPU and memory cover the read loop including test overhead. Serial warm-cache measurements cannot establish production latency or performance under contention.
+
+The indexed fixture maintains the index during initial loading. A concurrent build on existing data may pack pages differently. Index size is measured before the timed inserts. The write samples cover inserts only. They do not measure updates, replication or write-ahead log volume.
+
+### Observed cost on PostgreSQL 18.7
+
+Both orders on the local Mac mini on 27 December 2026 used the same synthetic data distribution. The sparse lookup returned one row. Cached block hits fell from 2,129 to four. The empty lookup used three. Broad and dense reads showed no consistent improvement at p99. The new index occupied 12,197,888 bytes before the timed inserts.
+
+| Measurement in ms           | Baseline p50 / p95 / p99 | Indexed p50 / p95 / p99 |
+| --------------------------- | ------------------------ | ----------------------- |
+| Sparse read, baseline first | 2.939 / 3.663 / 3.904    | 0.302 / 0.325 / 0.367   |
+| Sparse read, index first    | 2.884 / 3.590 / 3.871    | 0.301 / 0.374 / 0.416   |
+| Insert 100, baseline first  | 0.769 / 0.818 / 0.853    | 0.876 / 0.928 / 0.988   |
+| Insert 100, index first     | 0.707 / 0.752 / 0.771    | 0.865 / 0.902 / 0.929   |
+
+Median insert time increased 14–22%. With 101 samples, p99 is the second slowest observation. Measure against the store's read and write mix under load before choosing a rollout window.
 
 ## Reproduced behavior
 

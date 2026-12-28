@@ -4530,6 +4530,8 @@ CREATE INDEX incentive_issuance_revocation_pending ON public.incentive_issuance 
 
 CREATE INDEX incentive_issuance_tenant_issued ON public.incentive_issuance USING btree (tenant_id, issued_at DESC);
 
+CREATE INDEX integration_delivery_connector_log ON public.integration_delivery USING btree (tenant_id, connector_kind, created_at DESC, id DESC);
+
 CREATE INDEX integration_delivery_due ON public.integration_delivery USING btree (tenant_id, next_attempt_at) WHERE (status = 'pending'::text);
 
 CREATE INDEX integration_delivery_leased ON public.integration_delivery USING btree (tenant_id, lease_until) WHERE (lease_until IS NOT NULL);

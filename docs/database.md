@@ -1,6 +1,34 @@
 # Archway Reviews Database Architecture (PostgreSQL 18)
 
-Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0068+`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0069`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+
+## Connector delivery history
+
+Migration `0069` keeps `integration_delivery_log` for store-wide reads and adds an ordered index for [connector history](integration-delivery-evidence.md#verification). Each delivery insert maintains both indexes. Check storage, write traffic, replication lag and maintenance headroom before rollout. The five-second lock timeout limits each wait for a lock. A regular index build can block writes for the entire build.
+
+For a large or busy table, an authorized database operator should first check the count of historical `connector_kind` values outside `INTEGRATION_KINDS` in [the domain](../src/domain/ecosystem-integrations.ts). Avoid logging the values themselves. Investigate any exceptions before proceeding. Excessively large text keys can prevent a B-tree build. Preserve the original rows.
+
+Run the count under the authorized migration role with full visibility. Compare this list with the deployed domain before using it.
+
+```sql
+SELECT count(*) AS unexpected_kinds FROM public.integration_delivery
+WHERE connector_kind IS NULL
+   OR connector_kind NOT IN ('klaviyo', 'archway_helpdesk', 'gorgias', 'zendesk', 'loyalty');
+```
+
+After approval, prebuild outside the migration transaction using a dedicated operator session.
+
+```sql
+CREATE INDEX CONCURRENTLY integration_delivery_connector_log
+  ON public.integration_delivery (tenant_id, connector_kind, created_at DESC, id DESC);
+
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_index
+WHERE indrelid = 'public.integration_delivery'::regclass
+  AND indexrelid = 'public.integration_delivery_connector_log'::regclass;
+```
+
+Require one row, both flags true and the exact B-tree definition in [0069](../migrations/0069_integration_delivery_connector_log.sql). Then run the normal migrator. It reuses a matching prebuild and refuses an invalid or different index without recording the migration. On failure, stop and inspect the build and blocking transactions. Resolve the cause and have the operator repair the prebuild under the change procedure before retrying. A code rollback can leave both indexes in place. Keep the migration history intact.
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
