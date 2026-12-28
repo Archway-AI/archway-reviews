@@ -450,3 +450,49 @@ fn enforces_the_control_page_bound_and_order_independently_of_the_other_three_st
     let excess = Packet::new("excess", &rows, &rows, &rows, &rows, [65, 65, 65, 1]);
     reject(excess.run());
 }
+
+// Apply limits to the whole control stream even when individual pages fit.
+#[test]
+fn bounds_distinct_control_keys_across_pages() {
+    use std::fmt::Write;
+    let source = [row("product", "0", [0; 5])];
+    let mut packet = Packet::new("subjects", &source, &source, &source, &source, [1; 4]);
+    let mut page = String::from("[");
+    for n in 1..300_000 {
+        if n > 1 {
+            page.push(',');
+        }
+        write!(
+            page,
+            r#"{{"scope":"product","id":"private-{n}","stars":[0,0,0,0,0]}}"#
+        )
+        .unwrap();
+    }
+    page.push(']');
+    let pin = packet.write("private-more", page.as_bytes());
+    packet.b["source"].as_array_mut().unwrap().push(json!(pin));
+    packet
+        .parts
+        .push(["--control-part".into(), "private-more".into()]);
+    packet.check(300_000, 0, 299_999, 0, [0; 5]);
+    page.pop();
+    page.push_str(r#",{"scope":"product","id":"private-300000","stars":[0,0,0,0,0]}]"#);
+    packet.b["source"][1] = json!(packet.write("private-more", page.as_bytes()));
+    reject(packet.run());
+}
+
+#[test]
+fn bounds_control_bytes_across_pages_even_with_valid_digests() {
+    let rows = [row("product", "a", [0; 5]), row("product", "b", [0; 5])];
+    let mut packet = Packet::new("bytes", &rows, &rows, &rows, &rows, [2, 2, 2, 1]);
+    for (i, item) in rows.iter().enumerate() {
+        let mut page = serde_json::to_vec(&[item]).unwrap();
+        page.resize(32 * 1024 * 1024, b' ');
+        packet.b["source"][i] = json!(packet.write(&format!("private-control-{i}"), &page));
+    }
+    packet.check(2, 0, 0, 0, [0; 5]);
+    let mut page = fs::read(packet.dir.join("private-control-1")).unwrap();
+    page.push(b' ');
+    packet.b["source"][1] = json!(packet.write("private-control-1", &page));
+    reject(packet.run());
+}
