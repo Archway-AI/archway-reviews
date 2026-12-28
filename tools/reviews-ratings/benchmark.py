@@ -62,11 +62,18 @@ def long_id_snapshots(count):
     return rows, candidate, changes
 
 
-def fixture(directory, count, case, *, host="shopify", vendor="yotpo"):
+def fixture(directory, count, case, *, host="shopify", vendor="yotpo", zero_products=0):
     full = case == "full-pages"
     paged = case in ("paged", "paged-missing") or full
     approved = case in ("approved", "approved-match", "approved-dense", "one-sided") or paged
     rows, candidate, changes = long_id_snapshots(count) if full else snapshots(count, case)
+    if zero_products:
+        assert case == "approved-match"
+        # Matching candidates reuse the source rows in reverse order.
+        selected = [row for row in rows if row["scope"] == "product"][:zero_products]
+        assert len(selected) == zero_products
+        for row in selected:
+            row["stars"] = [0] * 5
     expected = dict(matched=not changes, subjects=count,
                     differences=sorted(changes, key=lambda r: r["subject"]))
 

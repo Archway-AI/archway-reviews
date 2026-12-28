@@ -43,7 +43,11 @@ def encode(data):
 
 
 def benchmark(directory, count, case, threshold, pairs, vendor, host):
-    args, status, full = fixture(directory, count, case, vendor=vendor, host=host)
+    zero_products = 0
+    if case == "approved-match":
+        zero_products = 1 if count < 10 else (3 if threshold == 10 else 12)
+    args, status, full = fixture(directory, count, case, vendor=vendor, host=host,
+                                 zero_products=zero_products)
     summary = summary_bytes(json.loads(full))
     expected = None
     if status == 0:
@@ -54,6 +58,7 @@ def benchmark(directory, count, case, threshold, pairs, vendor, host):
         expected = dict(below=threshold, products=len(products), zero=sum(n == 0 for n, _ in low),
                         belowThreshold=len(low),
                         examples=[dict(subject=key, reviews=n) for n, key in low[:8]])
+        assert expected["zero"] == zero_products and expected["belowThreshold"] >= zero_products
     report = encode(dict(schema="archway.reviews.rating-coverage.v1",
                          summary=json.loads(summary), coverage=expected))
     receipt = json.loads(Path(args[5]).read_bytes())
@@ -78,7 +83,8 @@ def benchmark(directory, count, case, threshold, pairs, vendor, host):
             if run >= 2:
                 trials[engine].append(sample)
     print(json.dumps(dict(subjects=count, case=case, below=threshold, host=host, vendor=vendor,
-                          status=status, outputBytes=len(report), samples=trials,
+                          status=status, explicitZeros=zero_products,
+                          outputBytes=len(report), samples=trials,
                           results={k: [stats(series) for series in zip(*v)]
                                    for k, v in trials.items()})), flush=True)
 
