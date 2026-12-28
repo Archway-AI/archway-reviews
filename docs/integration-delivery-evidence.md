@@ -40,6 +40,38 @@ Both orders on the local Mac mini on 27 December 2026 used the same synthetic da
 
 Median insert time increased 14–22%. When repeated alongside the migration suite, the sparse p99 fell from 5.599 to 0.513 ms and from 5.684 to 1.165 ms. Median insert time increased 7–11% under that load. The insert p99 moved in opposite directions in those two runs. With 101 samples, p99 is the second slowest observation. Measure against the store's read and write mix under load before choosing a rollout window.
 
+### Concurrent exports and inserts
+
+On PostgreSQL 18.7, repeat both orders of each workload on disposable databases with `TEST_DATABASE_URL` unset.
+
+```sh
+for workload in mixed paced pressure
+do
+  for first in baseline indexed
+  do
+    REVIEWS_DELIVERY_PROFILE="$workload" REVIEWS_DELIVERY_FIRST="$first" \
+      pnpm test --maxWorkers=1 --silent=false test/store/delivery-snapshot-profile.test.ts
+  done
+done
+```
+
+Each burst shares three application connections across four transactions. One appends 100 rows for the large store, two export its sparse connector and one exports the smaller store's sparse connector. The smaller store rotates through the three reader positions. The stores have distinct expected responses. Each completed burst must match all three responses and issue 16 application statements. A separate observer samples the three application backends once per burst. Four warmups precede measurement.
+
+`mixed` waits for each burst to finish before starting the next, for 101 bursts. The other workloads schedule 300 bursts at 10 ms (`paced`) or 3 ms (`pressure`) intervals. The test harness refuses the whole burst if three are still in flight, including observation and validation. It measures latency from the scheduled time, including client lag. For offered percentiles, refusals rank after all completions. A missing p99 means too few completions to give a finite bound. The 10 ms cutoff is a comparison point for this experiment.
+
+We ran each order on the Mac mini both alone and alongside the PostgreSQL suite. Each pair below lists baseline-first and index-first runs. Read counts include all offers, including refusals in the denominator.
+
+| 3 ms workload    | Admitted bursts of 300 | Small store reads within 10 ms of 300 | Large store reads within 10 ms of 600 | Completed reads/s |
+| ---------------- | ---------------------- | ------------------------------------- | ------------------------------------- | ----------------- |
+| Alone, baseline  | 237 / 241              | 151 / 170                             | 243 / 281                             | 782 / 795         |
+| Alone, indexed   | 300 / 300              | 300 / 300                             | 600 / 600                             | 1,001 / 1,000     |
+| Shared, baseline | 176 / 169              | 5 / 9                                 | 9 / 8                                 | 582 / 557         |
+| Shared, indexed  | 297 / 297              | 296 / 297                             | 593 / 592                             | 986 / 990         |
+
+At 10 ms spacing alone, both configurations admitted every burst. Large-store read p99 improved from 7.36 / 7.80 ms to 3.93 / 4.08 ms. Small-store read p99 improved from 6.87 / 7.09 ms to 3.71 / 3.88 ms. Insert p99 **increased** from 2.78 / 2.83 ms to 7.36 / 7.49 ms. Check write latency as well as sparse reads before releasing the index.
+
+In the shared 3 ms runs the observer saw two lightweight lock waits per indexed run. No sampled heavyweight lock waits appeared. Short waits can escape sampling. Both stores share admission, so the experiment checks isolation and queue position under one offered mix. It cannot prove fairness with independent tenant queues or predict production capacity. These are local service calls without remote network latency, provider traffic or replication.
+
 ## Reproduced behavior
 
 On `402ddd3`, a worker could resolve a connector's address after confirming its send lease. Advancing the fixture clock during that lookup let another worker reclaim and deliver the same event. The old worker then sent it again. A separate run captured a send after a merchant disconnected the connector during lookup.
