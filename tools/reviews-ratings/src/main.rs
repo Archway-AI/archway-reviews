@@ -1,3 +1,4 @@
+mod control;
 mod coverage;
 mod explain;
 mod integer;
@@ -24,9 +25,18 @@ type Observations = HashMap<Box<str>, Observation>;
 // Store the inventory flag next to the variant tag. An outer struct adds a
 // word of padding to every subject, even when no inventory was requested.
 enum Observation {
-    Source { counts: Stars, expected: bool },
-    Candidate { expected: bool },
-    Compared { delta: Stars, expected: bool },
+    Source {
+        counts: Stars,
+        expected: bool,
+        seen_in_control: bool,
+    },
+    Candidate {
+        expected: bool,
+    },
+    Compared {
+        delta: Stars,
+        expected: bool,
+    },
 }
 
 impl Observation {
@@ -34,6 +44,7 @@ impl Observation {
         Self::Source {
             counts,
             expected: false,
+            seen_in_control: false,
         }
     }
 
@@ -338,7 +349,15 @@ enum Output {
     Summary,
     Triage,
     Coverage(coverage::Coverage),
-    Explain { keys: String, batch: bool },
+    Control {
+        paths: Vec<PathBuf>,
+        digests: Vec<String>,
+        pin: String,
+    },
+    Explain {
+        keys: String,
+        batch: bool,
+    },
 }
 
 fn run() -> Option<bool> {
@@ -365,6 +384,19 @@ fn run() -> Option<bool> {
             Output::Triage
         } else if args.next_if(|arg| arg == "--coverage-below").is_some() {
             Output::Coverage(coverage::Coverage::new(args.next()?.to_str()?)?)
+        } else if args.next_if(|arg| arg == "--control").is_some() {
+            let first = PathBuf::from(args.next()?);
+            let path = PathBuf::from(args.next()?);
+            let digest = args.next()?.into_string().ok()?;
+            let control = Receipt::read(&path, &digest)?;
+            if !control.controls(approval.as_ref()?) {
+                return None;
+            }
+            Output::Control {
+                paths: vec![first],
+                digests: control.source,
+                pin: digest,
+            }
         } else if let Some(flag) =
             args.next_if(|arg| arg == "--explain" || arg == "--explain-batch")
         {
@@ -382,10 +414,16 @@ fn run() -> Option<bool> {
             "--inventory-part" => catalog.push(path),
             "--source-part" => source.push(path),
             "--candidate-part" => candidate.push(path),
+            "--control-part" => {
+                let Output::Control { paths, .. } = &mut output else {
+                    return None;
+                };
+                paths.push(path);
+            }
             _ => return None,
         }
     }
-    // Check all three streams before opening even the first source page.
+    // Check every stream before opening even the first source page.
     let approval = approval.as_ref();
     let source = Pages::new(&source, approval.map(|r| r.source.as_slice()))?;
     let candidate = Pages::new(&candidate, approval.map(|r| r.candidate.as_slice()))?;
@@ -394,9 +432,18 @@ fn run() -> Option<bool> {
     } else {
         Some(Pages::new(&catalog, approval.map(Receipt::inventory))?)
     };
+    let mut control_pages = None;
     let (keys, batch, mut coverage) = match output {
         Output::Explain { ref keys, batch } => (Some(keys.as_str()), batch, None),
         Output::Coverage(ref mut counts) => (None, false, Some(counts)),
+        Output::Control {
+            ref paths,
+            ref digests,
+            ref pin,
+        } => {
+            control_pages = Some((Pages::new(paths, Some(digests))?, pin));
+            (None, false, None)
+        }
         _ => (None, false, None),
     };
     let subjects = explain::Subjects::new(keys, batch)?;
@@ -405,6 +452,16 @@ fn run() -> Option<bool> {
     let mut expected = Lookup::new(&subjects);
     let mut rows = Observations::new();
     source.read(|bytes| read_source_page(bytes, &mut rows, &mut left))?;
+    // Candidate rows replace source counts with deltas. Check controls first.
+    let control = match control_pages {
+        Some((pages, digest)) => Some(control::Check::read(
+            &mut rows,
+            pages,
+            &mut Lookup::new(&subjects),
+            digest,
+        )?),
+        None => None,
+    };
     let mut candidates = 0;
     read_parts(candidate, &mut right, |row| {
         candidates += 1;
@@ -446,6 +503,11 @@ fn run() -> Option<bool> {
             let report = counts.finish(rows, inventory?, pin?);
             write_report(&report)?;
             Some(report.summary.matched)
+        }
+        Output::Control { .. } => {
+            let report = control?.finish(summary::summarize(rows, inventory?, pin?));
+            write_report(&report)?;
+            Some(report.matched)
         }
         Output::Full => {
             let report = compare(&mut rows, inventory, pin);

@@ -43,6 +43,20 @@ impl Receipt {
         }
     }
 
+    // The second comparison ends at the first one's source. Compare the
+    // ordered catalog pins, including v1 and an equivalent single-page v2.
+    pub fn controls(&self, primary: &Self) -> bool {
+        self.host == primary.host
+            && self.vendor == primary.vendor
+            && self.store == primary.store
+            && self.account == primary.account
+            && self.tenant_id == primary.tenant_id
+            && self.lifecycle_generation == primary.lifecycle_generation
+            && self.cutoff_unix_ms.0 == primary.cutoff_unix_ms.0
+            && self.candidate == primary.source
+            && self.inventory() == primary.inventory()
+    }
+
     pub fn read(path: &Path, pin: &str) -> Option<Self> {
         let bytes = read_file(path, 16_384, Some(pin))?;
         // Derived structs also accept positional arrays. Require an object and
