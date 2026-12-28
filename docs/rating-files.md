@@ -223,6 +223,27 @@ The Mac mini ran `78429700` with two warmup pairs and 101 measured pairs per cas
 
 One run finished first in all 303 large pairs. Its report grew by 73 to 78 bytes relative to the two summaries together. Extra keys require duplicate tracking until the control stream finishes. The benchmark uses synthetic local files on a shared machine. It cannot predict remote storage time or merchant import throughput.
 
+## Check Okendo product IDs
+
+An earlier import may have kept `shopify-0042` while a later import used `0042`. Two snapshots can agree on every rating and still split a product across those keys. Run this separate check with the same approved Okendo receipt, inventory and page order used for the comparison.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json candidate.json \
+  --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" \
+  --okendo-aliases
+```
+
+Place the flag immediately after the receipt digest and before any additional page flags. Run other modes separately. Keep the report inside the store's access boundary because it includes product IDs. For counts without identifiers use `--summary`.
+
+Read the outer `matched` field of `archway.reviews.rating-okendo-aliases.v1` and verify `summary.receiptSha256` against the approved digest. The nested summary still compares each key separately. The outer result also requires zero pairs.
+
+- `pairs` counts distinct pairs across the source, candidate and inventory, including inventory-only products and products with no ratings. Only the exact product prefix `shopify-` and one to twenty ASCII digits qualify. Leading zeros matter. Groups, stores and IDs such as `42` paired with `shopify-0042` do not count.
+- `examples` lists at most eight pairs in byte order of the digit strings. Each spelling has its own `subject` and flags for presence in `source`, `candidate` and `inventory`. A missing flag value in the JSON makes the report incomplete. A value of `false` means the key was absent from that input.
+- Exit 1 holds the comparison even when a pair has identical ratings. Check both keys against the authorized catalog and original import records. For example, rerun the same command with `--explain-batch 'product/0042,product/shopify-0042'` in place of the alias flag. If there are more than eight pairs, inspect the complete inputs for the remainder. Require an explicit mapping decision for each ambiguity. Never combine counts or change publication to obtain a match.
+- Exit 2 gives no usable result. Check input access, the vendor, pins, ordered pages and output destination. An older binary cannot perform this check. Keep it on hold until a verified build can repeat it.
+
+Exit 0 covers these files and this spelling rule only. Confirm the store's mapping decisions independently before continuing a migration. The command writes no catalog or review data.
+
 ## Find products with few reviews
 
 After reconciling the selection, an operator can count products below a chosen review count. This offline check uses the approved cutoff and catalog. Include an explicit five-zero row on each side for each product that truly has no reviews. Omitting it creates a discrepancy. Keep the results private.

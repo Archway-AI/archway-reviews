@@ -295,6 +295,14 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M03",
+    vendor: "Okendo",
+    tasks: ["Resolve ambiguous products"],
+    scope:
+      "Flags matching plain and legacy Shopify ID spellings in synthetic Okendo rating files. No identity decision, catalog resolution or data change.",
+    files: ["tools/reviews-ratings/tests/okendo_aliases.rs"],
+  },
+  {
+    id: "M03",
     tasks: ["Map variants"],
     scope:
       "Persists an explicit variant on three synthetic CSV formats. No live catalog resolution.",

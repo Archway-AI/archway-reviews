@@ -259,6 +259,14 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Preserve public replies")).toContain(
       "test/service/reconcile-review-ledger.test.ts",
     );
+    const ambiguity = rows.find((row) => row.task === "Resolve ambiguous products");
+    if (vendor === "Okendo") {
+      expect(ambiguity?.regressionFiles).toEqual(["tools/reviews-ratings/tests/okendo_aliases.rs"]);
+      expect(ambiguity?.localScope).toContain("No identity decision");
+    } else {
+      expect(ambiguity?.regressionFiles).toEqual([]);
+      expect(ambiguity?.localScope).toBeNull();
+    }
     expect(files("Verify store markers")).toEqual([
       "apps/admin/test/review-migration.test.tsx",
       "test/domain/csv-headings.test.ts",
