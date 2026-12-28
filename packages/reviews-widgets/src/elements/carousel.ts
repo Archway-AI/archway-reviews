@@ -4,6 +4,7 @@
 
 import { CARD_CSS, CAROUSEL_CSS } from "./styles.ts";
 import { ArchwayElement, boolAttr, intAttr } from "./base.ts";
+import { LIGHTBOX_TAG } from "./lightbox.ts";
 import { reviewCard } from "./card.ts";
 import { h, icon, ICONS } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -12,6 +13,7 @@ import { DEFAULT_QUERY, type ReviewPage, type Scope } from "./types.ts";
 import type { ReviewsApi } from "./api.ts";
 
 export const CAROUSEL_TAG = "archway-reviews-carousel";
+export const FEATURED_TAG = "archway-featured-reviews";
 
 export class ArchwayReviewsCarousel extends ArchwayElement {
   static readonly observedAttributes = [
@@ -25,6 +27,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
   protected readonly css = CARD_CSS + CAROUSEL_CSS;
 
   #run = 0;
+  readonly #featured = this.localName === FEATURED_TAG;
   #slides: HTMLElement[] = [];
   #track: HTMLElement | null = null;
   #prev: HTMLButtonElement | null = null;
@@ -65,6 +68,9 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     clearTimeout(this.#idle);
     this.#idle = undefined;
     this.#track = null;
+    this.#slides = [];
+    this.#prev = this.#next = null;
+    if (this.#featured) this.ownerDocument.querySelector(LIGHTBOX_TAG)?.closeFor?.(this);
   }
 
   attributeChangedCallback(): void {
@@ -74,17 +80,20 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
   async #load(): Promise<void> {
     const run = ++this.#run;
     this.#releaseTrack();
-    const api = this.api;
-    this.hidden = false;
-    this.mount(h("slot"));
-    if (!api) return;
-    const scope = resolveScope(this);
-    const withMedia = boolAttr(this, "media-only", false);
+    // Only the recent carousel accepts fallback content. A selection requires a current receipt.
+    this.hidden = this.#featured;
+    this.mount(!this.#featured && h("slot"));
     try {
-      const page = await loadPage(api, scope, this.getAttribute("product-id"), {
-        query: { ...DEFAULT_QUERY, withMedia },
-        limit: intAttr(this, "limit", 12, 1, 50),
-      });
+      const api = this.api;
+      if (!api) return;
+      const scope = this.#featured ? "all" : resolveScope(this);
+      const withMedia = boolAttr(this, "media-only", false);
+      const page = this.#featured
+        ? await api.featuredReviews()
+        : await loadPage(api, scope, this.getAttribute("product-id"), {
+            query: { ...DEFAULT_QUERY, withMedia },
+            limit: intAttr(this, "limit", 12, 1, 50),
+          });
       if (run === this.#run && this.isConnected) this.#render(api, page, scope, withMedia);
     } catch {
       // The slot keeps any server-rendered reviews visible.
@@ -95,7 +104,11 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     const { reviews, config } = page;
     this.hidden = !reviews.length;
     if (this.hidden) return;
+    const selection = this.#featured
+      ? t("selected_by_store", "").trim() || "Selected by the store"
+      : "";
     const options = cardOptions(this, api, () => reviews, config, {
+      selection,
       locale: this.widgetLocale,
       compact: true,
       showProduct: scope !== "product",
@@ -163,13 +176,18 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           h("div", { class: "ar-nav" }, this.#prev, this.#next),
         ),
         // A review missing required disclosures can be omitted even on a single page.
-        withMedia || page.omitted || page.summary.count > reviews.length || page.nextCursor
+        selection ||
+          withMedia ||
+          page.omitted ||
+          page.summary.count > reviews.length ||
+          page.nextCursor
           ? h(
               "span",
               { part: "selection", class: "ar-muted" },
-              withMedia
-                ? t("recent_media", "Recent reviews with media only")
-                : t("recent_reviews", "Recent reviews only"),
+              selection ||
+                (withMedia
+                  ? t("recent_media", "Recent reviews with media only")
+                  : t("recent_reviews", "Recent reviews only")),
             )
           : null,
         this.#track,
@@ -228,4 +246,9 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     if (next.disabled && active === next) prev.focus();
     else if (prev.disabled && active === prev) next.focus();
   }
+}
+
+/** A separate tag stays inert on older storefront scripts. */
+export class ArchwayFeaturedReviews extends ArchwayReviewsCarousel {
+  static override readonly observedAttributes = ["public-key", "api-origin", "per-view", "heading"];
 }

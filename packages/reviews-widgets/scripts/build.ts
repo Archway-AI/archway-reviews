@@ -73,7 +73,7 @@ export const BROWSER_TARGETS = ["chrome100", "edge100", "firefox100", "safari15.
 const lazyForms: Plugin = {
   name: "lazy-forms",
   setup(b) {
-    b.onResolve({ filter: /^\.\/lazy-forms\.ts$/ }, (args) => ({
+    b.onResolve({ filter: /^\.\/(?:lazy-forms|form-actions)\.ts$/ }, (args) => ({
       path: join(args.resolveDir, "lazy-forms-remote.ts"),
     }));
   },

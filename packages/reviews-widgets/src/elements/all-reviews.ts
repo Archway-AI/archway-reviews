@@ -92,6 +92,7 @@ export function cardOptions(
   options: {
     locale: string | null;
     compact?: boolean;
+    selection?: string;
     showProduct?: boolean;
     vote?: boolean;
     report?: boolean;
@@ -103,6 +104,8 @@ export function cardOptions(
     showVerified: config.showVerifiedBadge,
     showMedia: config.showPhotos,
     shape: starShape(host),
+    selection: options.selection,
+    owner: host,
     compact: !!options.compact,
     showProduct: !!options.showProduct,
   };

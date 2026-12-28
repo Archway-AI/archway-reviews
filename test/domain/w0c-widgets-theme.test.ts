@@ -302,9 +302,9 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(rules.length).toBeGreaterThan(20);
     for (const [, selectorList = ""] of rules) {
       for (const selector of selectorList.split(",").map((s) => s.trim())) {
-        // The seven archway-* custom element tags are as scoped as the .archway- classes: only our elements match.
+        // Only our custom elements and classes may match.
         expect(selector, selector).toMatch(
-          /^(?:\.archway-(?:reviews-|star-rating)|archway-(?:star-badge|reviews|reviews-carousel|ugc-gallery|floating-tab|all-reviews|media-lightbox)(?![\w-]))/,
+          /^(?:\.archway-(?:reviews-|star-rating)|archway-(?:star-badge|reviews|reviews-carousel|featured-reviews|ugc-gallery|floating-tab|all-reviews|media-lightbox)(?![\w-]))/,
         );
       }
     }
@@ -447,11 +447,12 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
 
   it.each([
     ["reviews-carousel.liquid", "archway-reviews-carousel", "design_mode.reviews_carousel"],
+    ["reviews-carousel.liquid", "archway-featured-reviews", "design_mode.reviews_carousel"],
     ["ugc-gallery.liquid", "archway-ugc-gallery", "design_mode.ugc_gallery"],
     ["all-reviews.liquid", "archway-all-reviews", "design_mode.all_reviews"],
     ["floating-tab.liquid", "archway-floating-tab", "design_mode.floating_tab"],
   ] as const)(
-    "%s shows a labelled wrapper in the Theme Editor and carries shopify_attributes on it",
+    "%s wraps <%s> in a labelled Theme Editor block with shopify_attributes",
     (file, tag, key) => {
       const liquid = read("blocks", file);
       expect(liquid).toContain(`'${key}' | t`);

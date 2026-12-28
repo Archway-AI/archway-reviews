@@ -59,6 +59,7 @@ describe("theme widget strings", () => {
     ["all-reviews.liquid", "archway-all-reviews", 1],
     ["floating-tab.liquid", "archway-floating-tab", 1],
     ["reviews-carousel.liquid", "archway-reviews-carousel", 1],
+    ["reviews-carousel.liquid", "archway-featured-reviews", 1],
     ["ugc-gallery.liquid", "archway-ugc-gallery", 1],
   ];
 
@@ -146,10 +147,12 @@ describe("theme widget strings", () => {
     const headless = widgetTrustLabels(file.split(".")[0]);
     if (file === "zh-TW.json") expect(strings).toMatchObject(headless);
     for (const key of I18N_KEYS) {
-      if (key.startsWith("carousel_")) {
+      if (key.startsWith("carousel_") || key === "selected_by_store") {
         expect(headless, key).toHaveProperty(key, strings[key]);
       }
     }
+    expect(strings.selected_by_store).not.toBe(strings.recent_reviews);
+    expect(strings.selected_by_store).not.toBe(strings.recent_media);
   });
 
   it.each(locales)("%s shares its rating terms between Liquid and headless widgets", (file) => {
@@ -209,6 +212,7 @@ describe("theme widget strings", () => {
       star_five: "5 stars",
       recent_reviews: "Recent reviews only",
       recent_media: "Recent reviews with media only",
+      selected_by_store: "Selected by the store",
       carousel_previous: "Previous reviews",
       carousel_next: "Next reviews",
       carousel_label: "Customer reviews",

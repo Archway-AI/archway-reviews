@@ -78,6 +78,7 @@ export const I18N_KEYS = [
   "star_five",
   "recent_reviews",
   "recent_media",
+  "selected_by_store",
   "carousel_previous",
   "carousel_next",
   "carousel_label",
@@ -638,10 +639,11 @@ export const RATING_LABELS: Record<WidgetDisplayLocale, RatingLabels> = {
   },
 };
 
-/** Headless carousel controls. Position templates may put the total before the index. */
-type CarouselLabels = Record<Extract<I18nKey, `carousel_${string}`>, string>;
+/** Headless carousel disclosure and controls. Position templates may put the total first. */
+type CarouselLabels = Record<Extract<I18nKey, `carousel_${string}` | "selected_by_store">, string>;
 export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
   "zh-Hant": {
+    selected_by_store: "商店挑選的評價",
     carousel_previous: "上一組評價",
     carousel_next: "下一組評價",
     carousel_label: "顧客評價",
@@ -650,6 +652,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "第{index}則，共{total}則",
   },
   en: {
+    selected_by_store: "Selected by the store",
     carousel_previous: "Previous reviews",
     carousel_next: "Next reviews",
     carousel_label: "Customer reviews",
@@ -658,6 +661,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} of {total}",
   },
   es: {
+    selected_by_store: "Reseñas seleccionadas por la tienda",
     carousel_previous: "Reseñas anteriores",
     carousel_next: "Reseñas siguientes",
     carousel_label: "Reseñas de clientes",
@@ -666,6 +670,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} de {total}",
   },
   fr: {
+    selected_by_store: "Avis sélectionnés par la boutique",
     carousel_previous: "Avis précédents",
     carousel_next: "Avis suivants",
     carousel_label: "Avis clients",
@@ -674,6 +679,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} sur {total}",
   },
   de: {
+    selected_by_store: "Vom Shop ausgewählte Bewertungen",
     carousel_previous: "Vorherige Bewertungen",
     carousel_next: "Nächste Bewertungen",
     carousel_label: "Kundenbewertungen",
@@ -682,6 +688,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} von {total}",
   },
   it: {
+    selected_by_store: "Recensioni selezionate dal negozio",
     carousel_previous: "Recensioni precedenti",
     carousel_next: "Recensioni successive",
     carousel_label: "Recensioni dei clienti",
@@ -690,6 +697,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} di {total}",
   },
   pt: {
+    selected_by_store: "Avaliações selecionadas pela loja",
     carousel_previous: "Avaliações anteriores",
     carousel_next: "Próximas avaliações",
     carousel_label: "Avaliações de clientes",
@@ -698,6 +706,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} de {total}",
   },
   nl: {
+    selected_by_store: "Beoordelingen geselecteerd door de winkel",
     carousel_previous: "Vorige beoordelingen",
     carousel_next: "Volgende beoordelingen",
     carousel_label: "Klantbeoordelingen",
@@ -706,6 +715,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} van {total}",
   },
   sv: {
+    selected_by_store: "Recensioner utvalda av butiken",
     carousel_previous: "Föregående recensioner",
     carousel_next: "Nästa recensioner",
     carousel_label: "Kundrecensioner",
@@ -714,6 +724,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} av {total}",
   },
   da: {
+    selected_by_store: "Anmeldelser udvalgt af butikken",
     carousel_previous: "Forrige anmeldelser",
     carousel_next: "Næste anmeldelser",
     carousel_label: "Kundeanmeldelser",
@@ -722,6 +733,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} af {total}",
   },
   no: {
+    selected_by_store: "Anmeldelser valgt ut av butikken",
     carousel_previous: "Forrige anmeldelser",
     carousel_next: "Neste anmeldelser",
     carousel_label: "Kundeanmeldelser",
@@ -730,6 +742,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} av {total}",
   },
   fi: {
+    selected_by_store: "Kaupan valitsemat arvostelut",
     carousel_previous: "Edelliset arvostelut",
     carousel_next: "Seuraavat arvostelut",
     carousel_label: "Asiakasarvostelut",
@@ -738,6 +751,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} / {total}",
   },
   pl: {
+    selected_by_store: "Opinie wybrane przez sklep",
     carousel_previous: "Poprzednie opinie",
     carousel_next: "Następne opinie",
     carousel_label: "Opinie klientów",
@@ -746,6 +760,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} z {total}",
   },
   ja: {
+    selected_by_store: "ストアが選んだレビュー",
     carousel_previous: "前のレビュー",
     carousel_next: "次のレビュー",
     carousel_label: "カスタマーレビュー",
@@ -754,6 +769,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "全{total}件中{index}件目",
   },
   ko: {
+    selected_by_store: "스토어가 선정한 리뷰",
     carousel_previous: "이전 리뷰",
     carousel_next: "다음 리뷰",
     carousel_label: "고객 리뷰",
@@ -762,6 +778,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "전체 {total}개 중 {index}번째",
   },
   zh: {
+    selected_by_store: "由商家挑选的评价",
     carousel_previous: "上一组评价",
     carousel_next: "下一组评价",
     carousel_label: "顾客评价",
@@ -770,6 +787,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "第{index}条，共{total}条",
   },
   ar: {
+    selected_by_store: "مراجعات اختارها المتجر",
     carousel_previous: "المراجعات السابقة",
     carousel_next: "المراجعات التالية",
     carousel_label: "مراجعات العملاء",
@@ -778,6 +796,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} من {total}",
   },
   he: {
+    selected_by_store: "ביקורות שנבחרו על ידי החנות",
     carousel_previous: "הביקורות הקודמות",
     carousel_next: "הביקורות הבאות",
     carousel_label: "ביקורות לקוחות",
@@ -786,6 +805,7 @@ export const CAROUSEL_LABELS: Record<WidgetDisplayLocale, CarouselLabels> = {
     carousel_position: "{index} מתוך {total}",
   },
   tr: {
+    selected_by_store: "Mağazanın seçtiği yorumlar",
     carousel_previous: "Önceki yorumlar",
     carousel_next: "Sonraki yorumlar",
     carousel_label: "Müşteri yorumları",

@@ -153,6 +153,7 @@
     },
     "scope": {
       "label": "Which reviews",
+      "featured_info": "Store selection shows up to 12 published reviews chosen in Reviews Studio. The item limit and media filter apply only to the other options.",
       "options__1": {
         "label": "This product"
       },
@@ -161,6 +162,9 @@
       },
       "options__3": {
         "label": "Shop and product reviews"
+      },
+      "options__4": {
+        "label": "Selected by the store"
       }
     },
     "per_view": {

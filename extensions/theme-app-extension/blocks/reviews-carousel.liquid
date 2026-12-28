@@ -1,6 +1,7 @@
 {% comment %}
   Archway Reviews — Reviews Carousel Section Block
-  Mounts <archway-reviews-carousel>. The element loads its reviews from the Archway public API, using the
+  Mounts a separate element for reviews selected by the store. Older scripts leave that element
+  empty. Each element loads its reviews from the Archway public API, using the
   public key and API origin from the app embed's #archway-reviews-config script. Every setting is escaped.
   On a page with no product, a "this product" scope falls back to all reviews.
   `media_only` defaults off, so the element gets `media-only="true"` only when it is exactly true. It
@@ -17,18 +18,25 @@
   <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
     <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
 {%- endif %}
-<archway-reviews-carousel
-  {% if carousel_scope == 'product' %}product-id="{{ product.id | escape }}"{% endif %}
-  scope="{{ carousel_scope | escape }}"
+{%- capture carousel_common -%}
   per-view="{{ block.settings.per_view | default: 3 | escape }}"
-  {% if block.settings.media_only == true %}media-only="true"{% endif %}
-  limit="{{ block.settings.limit | default: 12 | escape }}"
   {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
   theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
   star-style="{{ block.settings.star_style | default: 'star' | escape }}"
   locale="{{ request.locale.iso_code | escape }}"
   {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
-></archway-reviews-carousel>
+{%- endcapture -%}
+{% if carousel_scope == 'featured' %}
+  <archway-featured-reviews {{ carousel_common }}></archway-featured-reviews>
+{% elsif carousel_scope == 'product' or carousel_scope == 'store' or carousel_scope == 'all' %}
+  <archway-reviews-carousel
+    {% if carousel_scope == 'product' %}product-id="{{ product.id | escape }}"{% endif %}
+    scope="{{ carousel_scope | escape }}"
+    {% if block.settings.media_only == true %}media-only="true"{% endif %}
+    limit="{{ block.settings.limit | default: 12 | escape }}"
+    {{ carousel_common }}
+  ></archway-reviews-carousel>
+{% endif %}
 {%- if request.design_mode -%}
   </div>
 {%- endif -%}
@@ -48,10 +56,12 @@
       "type": "select",
       "id": "scope",
       "label": "t:settings.scope.label",
+      "info": "t:settings.scope.featured_info",
       "options": [
         { "value": "product", "label": "t:settings.scope.options__1.label" },
         { "value": "store", "label": "t:settings.scope.options__2.label" },
-        { "value": "all", "label": "t:settings.scope.options__3.label" }
+        { "value": "all", "label": "t:settings.scope.options__3.label" },
+        { "value": "featured", "label": "t:settings.scope.options__4.label" }
       ],
       "default": "product"
     },

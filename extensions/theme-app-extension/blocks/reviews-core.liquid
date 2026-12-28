@@ -152,6 +152,7 @@
   archway-reviews-carousel:not(:defined),
   archway-ugc-gallery:not(:defined),
   archway-all-reviews:not(:defined) { display: block; }
+  archway-featured-reviews:not(:defined) { display: none; }
 </style>
 {%- assign public_key = block.settings.public_key | strip -%}
 {%- if request.design_mode and public_key == blank -%}
@@ -208,6 +209,7 @@
   archway-star-badge,
   archway-reviews,
   archway-reviews-carousel,
+  archway-featured-reviews,
   archway-ugc-gallery,
   archway-floating-tab,
   archway-all-reviews,
@@ -288,6 +290,7 @@
   "star_five": {{ 'archway_reviews.widget.star_five' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "recent_reviews": {{ 'archway_reviews.widget.recent_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "recent_media": {{ 'archway_reviews.widget.recent_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
+  "selected_by_store": {{ 'archway_reviews.widget.selected_by_store' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "carousel_previous": {{ 'archway_reviews.widget.carousel_previous' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "carousel_next": {{ 'archway_reviews.widget.carousel_next' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
   "carousel_label": {{ 'archway_reviews.widget.carousel_label' | t | json | replace: '<', json_lt | replace: '>', json_gt }},

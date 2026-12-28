@@ -79,6 +79,7 @@ declare global {
     "archway-star-badge": ArchwayStarBadgeElement;
     "archway-reviews": ArchwayReviewsElement;
     "archway-reviews-carousel": ArchwayReviewsCarouselElement;
+    "archway-featured-reviews": ArchwayReviewsCarouselElement;
     "archway-ugc-gallery": ArchwayUgcGalleryElement;
     "archway-floating-tab": ArchwayFloatingTabElement;
     "archway-all-reviews": ArchwayAllReviewsElement;

@@ -3,7 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALL_REVIEWS_TAG, ArchwayAllReviews } from "../src/elements/all-reviews.ts";
 import { ArchwayElement, define } from "../src/elements/base.ts";
 import { resetVotes } from "../src/elements/card.ts";
-import { ArchwayReviewsCarousel, CAROUSEL_TAG } from "../src/elements/carousel.ts";
+import {
+  ArchwayFeaturedReviews,
+  ArchwayReviewsCarousel,
+  CAROUSEL_TAG,
+  FEATURED_TAG,
+} from "../src/elements/carousel.ts";
 import { ArchwayFloatingTab, FLOATING_TAB_TAG } from "../src/elements/floating-tab.ts";
 import type { ArchwayMediaLightbox } from "../src/elements/lightbox.ts";
 import { createMockApi, type MockApi, type MockReview } from "../src/elements/mock-api.ts";
@@ -16,6 +21,7 @@ const XSS = `<img src=x onerror="alert(1)"><script>alert(2)</script>`;
 
 define(STAR_BADGE_TAG, ArchwayStarBadge);
 define(CAROUSEL_TAG, ArchwayReviewsCarousel);
+define(FEATURED_TAG, ArchwayFeaturedReviews);
 define(UGC_GALLERY_TAG, ArchwayUgcGallery);
 define(FLOATING_TAB_TAG, ArchwayFloatingTab);
 define(ALL_REVIEWS_TAG, ArchwayAllReviews);
@@ -247,6 +253,41 @@ describe("<archway-star-badge>", () => {
     await settle();
     one<HTMLButtonElement>(scrolling, "button").click();
     expect(scrolled).toHaveBeenCalledOnce();
+  });
+});
+
+describe("<archway-featured-reviews>", () => {
+  it("discloses store picks even with an empty translation and clears an old selection before an invalid key", async () => {
+    const calls: string[] = [];
+    setup([], () => async (input) => {
+      calls.push(String(input));
+      return Response.json({
+        selection: "merchant",
+        reviews: [review(1, { media: [image("photo")] })],
+        config: { showPhotos: true },
+      });
+    });
+    const dictionary = document.createElement("script");
+    dictionary.type = "application/json";
+    dictionary.dataset.archwayI18n = "";
+    dictionary.textContent = JSON.stringify({ selected_by_store: "   " });
+    document.body.append(dictionary);
+    const el = mountEl(FEATURED_TAG, { "product-id": "p1", "media-only": "true", limit: "1" });
+    await settle();
+    expect(calls).toEqual([`https://api.test/v1/${KEY}/featured-reviews`]);
+    expect(one(el, "[part=selection]").textContent).toBe("Selected by the store");
+    one<HTMLButtonElement>(el, "[part=media-thumb]").click();
+    const modal = lightbox();
+    expect(modal.isOpen).toBe(true);
+    modal.remove();
+    el.setAttribute("public-key", "\ud800");
+    document.body.append(modal);
+    await settle();
+    expect(el.hidden).toBe(true);
+    expect(all(el, "[part=review-card],slot")).toHaveLength(0);
+    expect(modal.isOpen).toBe(false);
+    expect(all(modal, '[role="dialog"]')).toHaveLength(0);
+    expect(calls).toHaveLength(1);
   });
 });
 

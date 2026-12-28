@@ -12,6 +12,8 @@ import type { MediaItem, StarShape } from "./types.ts";
 export const LIGHTBOX_TAG = "archway-media-lightbox";
 
 export interface LightboxOptions {
+  readonly selection?: string | undefined;
+  readonly owner?: Element;
   readonly locale?: string | null;
   readonly showVerified?: boolean;
   readonly shape?: StarShape;
@@ -80,8 +82,13 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     });
   }
 
+  closeFor(owner: Element): void {
+    if (this.#options.owner === owner) this.close();
+  }
+
   close(): void {
     if (!this.isOpen) return;
+    this.#options = {};
     this.#items = [];
     this.#view = null;
     this.ownerDocument.removeEventListener("keydown", this.#onKey);
@@ -101,7 +108,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
   }
 
   disconnectedCallback(): void {
-    this.ownerDocument.removeEventListener("keydown", this.#onKey);
+    this.close();
   }
 
   #handleKey(event: KeyboardEvent): void {
@@ -207,6 +214,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
               icon(ICONS.close, 20),
             ),
             count,
+            this.#options.selection && h("span", { part: "selection" }, this.#options.selection),
             info,
           ),
         ),

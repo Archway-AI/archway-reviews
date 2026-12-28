@@ -25,6 +25,7 @@ const FR = {
   star_five: "5 étoiles",
   recent_reviews: "Avis récents uniquement",
   recent_media: "Avis récents avec photo ou vidéo uniquement",
+  selected_by_store: "Avis sélectionnés par la boutique",
   carousel_previous: "Avis précédents",
   carousel_next: "Avis suivants",
   carousel_label: "Avis clients",
@@ -193,6 +194,15 @@ afterEach(() => {
 describe("t()", () => {
   it("returns the fallback when the page has no dictionary", () => {
     expect(t("reviews", "Reviews")).toBe("Reviews");
+  });
+
+  it("keeps the store disclosure when an older dictionary has no selection label", () => {
+    const fallback = "Selected by the store";
+    expect(widgetTrustLabels("unsupported").selected_by_store).toBe(fallback);
+    dictionary(JSON.stringify(ES));
+    expect(t("selected_by_store", fallback)).toBe(fallback);
+    dictionary(JSON.stringify(FR));
+    expect(t("selected_by_store", fallback)).toBe(FR.selected_by_store);
   });
 
   it("returns the theme string for a known key", () => {

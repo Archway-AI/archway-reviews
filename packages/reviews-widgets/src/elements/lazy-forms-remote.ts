@@ -6,6 +6,7 @@
 // A page can clobber both `document.currentScript` and `window.ArchwayReviewsForms` with named
 // elements (`<img name="currentScript">`, `<div id="ArchwayReviewsForms">`), so neither is trusted.
 
+import type { FormTransport, FormActions } from "./form-actions.ts";
 import type { Forms } from "./lazy-forms.ts";
 
 export const FORMS_SCRIPT = "archway-reviews-forms.js";
@@ -72,4 +73,21 @@ export function withForms<K extends keyof Forms>(
     return true;
   };
   if (!ready()) void load().then(() => ready() || failed(), failed);
+}
+
+// Keep the element API callable before the first form opens. Only load its implementation
+// on use. A stale chunk that lacks the method must not submit anything.
+export function formActions(transport: FormTransport): FormActions {
+  async function actions() {
+    const make = await new Promise<Forms["formActions"]>((resolve, reject) =>
+      withForms("formActions", resolve, () => reject(new Error("Forms unavailable"))),
+    );
+    return make(transport);
+  }
+  return {
+    customQuestions: async (...args) => (await actions()).customQuestions(...args),
+    submitReview: async (...args) => (await actions()).submitReview(...args),
+    askQuestion: async (...args) => (await actions()).askQuestion(...args),
+    uploadReviewMedia: async (...args) => (await actions()).uploadReviewMedia(...args),
+  };
 }

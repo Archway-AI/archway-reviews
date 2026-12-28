@@ -94,7 +94,7 @@ describe("widgets W1A theme extension: app embed", () => {
     expect([radius?.type, radius?.min, radius?.max]).toEqual(["range", 0, 24]);
   });
 
-  it("applies the --ar-* tokens with a rule that lists the seven element tags", () => {
+  it("applies the --ar-* tokens with a rule that lists the widget element tags", () => {
     const rule = /(archway-star-badge,[\s\S]*?archway-media-lightbox)\s*\{([\s\S]*?)\n {2}\}/.exec(
       core,
     );
@@ -104,6 +104,7 @@ describe("widgets W1A theme extension: app embed", () => {
       "archway-star-badge",
       "archway-reviews",
       "archway-reviews-carousel",
+      "archway-featured-reviews",
       "archway-ugc-gallery",
       "archway-floating-tab",
       "archway-all-reviews",
@@ -223,6 +224,10 @@ describe("widgets W1A theme extension: progressive enhancement of existing block
 });
 
 describe("widgets W1A theme extension: new section blocks", () => {
+  const carousel = read("blocks", "reviews-carousel.liquid");
+  const common = /\{%- capture carousel_common -%\}([\s\S]*?)\{%- endcapture -%\}/.exec(
+    carousel,
+  )?.[1];
   const MOUNTS = {
     "reviews-carousel.liquid": [
       "archway-reviews-carousel",
@@ -257,10 +262,37 @@ describe("widgets W1A theme extension: new section blocks", () => {
   });
 
   it.each(NEW_BLOCKS)("%s escapes every setting and every product value", (file) => {
-    for (const out of outputs(read("blocks", file))) {
+    const liquid = read("blocks", file);
+    const expanded =
+      file === "reviews-carousel.liquid" && common
+        ? liquid.replaceAll("{{ carousel_common }}", common)
+        : liquid;
+    for (const out of outputs(expanded)) {
       if (out.trim() === "block.shopify_attributes") continue;
       expect(out, out).toContain("| escape");
     }
+  });
+
+  it("opts into an empty, dedicated element for store picks with no recent feed fallback", () => {
+    const scope = schemaOf("reviews-carousel.liquid").settings.find((s) => s.id === "scope");
+    expect(scope?.default).toBe("product");
+    expect(scope?.options?.map((o) => o.value)).toEqual(["product", "store", "all", "featured"]);
+    expect(carousel).toContain("assign carousel_scope = block.settings.scope | default: 'product'");
+    const featured = carousel
+      .split("{% if carousel_scope == 'featured' %}")[1]
+      ?.split("{% elsif")[0];
+    expect(featured?.trim()).toBe(
+      "<archway-featured-reviews {{ carousel_common }}></archway-featured-reviews>",
+    );
+    expect(common).not.toMatch(/product-id|scope|media-only|limit/);
+    for (const name of ["per-view", "heading", "theme", "star-style", "locale"]) {
+      expect(common).toContain(`${name}="{{`);
+    }
+    expect(common).toContain("{% unless request.design_mode %}{{ block.shopify_attributes }}");
+    expect(carousel.match(/\{\{ carousel_common \}\}/g)).toHaveLength(2);
+    expect(read("blocks", "reviews-core.liquid")).toContain(
+      "archway-featured-reviews:not(:defined) { display: none; }",
+    );
   });
 
   it("falls back to all reviews where a product-scoped block has no product", () => {

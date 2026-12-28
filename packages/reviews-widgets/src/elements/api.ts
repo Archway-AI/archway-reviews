@@ -17,6 +17,9 @@
 //   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
 //   POST /v1/public/:pk/products/:id/questions
 
+import { formActions } from "./form-actions.ts";
+import { count, isRec, list, num, str } from "./api-values.ts";
+export { parseCustomQuestion } from "./api-values.ts";
 import {
   DEFAULT_DISPLAY,
   scaleTexts,
@@ -102,6 +105,7 @@ export function searchable(text: string): boolean {
 export interface ReviewsApi {
   readonly config: ApiConfig;
   productReviews(productId: string, options: ListOptions): Promise<ReviewPage>;
+  featuredReviews(): Promise<ReviewPage>;
   scopedReviews(scope: Exclude<Scope, "product">, options: ListOptions): Promise<ReviewPage>;
   ratingsBatch(productIds: readonly string[]): Promise<Map<string, RatingBadge>>;
   questions(productId: string): Promise<Question[]>;
@@ -120,35 +124,6 @@ export interface ReviewsApi {
 // ---------------------------------------------------------------------------------------------
 // Parsers. Each returns null for a value that does not match, and list parsers drop bad items.
 // ---------------------------------------------------------------------------------------------
-
-type Rec = Record<string, unknown>;
-
-function isRec(value: unknown): value is Rec {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
-function num(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function count(value: unknown): number {
-  const n = num(value);
-  return n !== null && n > 0 ? Math.floor(n) : 0;
-}
-
-function list<T>(value: unknown, parse: (item: unknown) => T | null): T[] {
-  if (!Array.isArray(value)) return [];
-  const out: T[] = [];
-  for (const item of value) {
-    const parsed = parse(item);
-    if (parsed !== null) out.push(parsed);
-  }
-  return out;
-}
 
 export function toStar(value: number): Star {
   return Math.min(5, Math.max(1, Math.round(value) || 1)) as Star;
@@ -408,36 +383,6 @@ function parseRollup(value: unknown): GroupRollup | null {
 }
 
 /** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
-export function parseCustomQuestion(value: unknown): CustomQuestion | null {
-  if (!isRec(value)) return null;
-  const attributeKey = str(value.attributeKey);
-  const label = str(value.label);
-  if (!attributeKey || !label) return null;
-  const base = {
-    attributeKey,
-    label,
-    helpText: str(value.helpText) || null,
-    required: value.required === true,
-  };
-  const { kind } = value;
-  if (kind === "scale_1_5") {
-    const lowLabel = str(value.lowLabel);
-    const midLabel = str(value.midLabel);
-    const highLabel = str(value.highLabel);
-    return lowLabel && midLabel && highLabel
-      ? { ...base, kind, lowLabel, midLabel, highLabel }
-      : null;
-  }
-  const options = list(value.options, str);
-  if (options.length === 0) return null;
-  if (kind === "multi_choice") {
-    return { ...base, kind, options, maxSelections: count(value.maxSelections) || options.length };
-  }
-  return kind === "single_choice" || kind === "profile_attribute"
-    ? { ...base, kind, options }
-    : null;
-}
-
 function parseVote(value: unknown): VoteCounts | null {
   if (!isRec(value)) return null;
   const yes = num(value.helpfulYesCount);
@@ -516,6 +461,18 @@ export function createApi(config: ApiConfig): ReviewsApi {
 
   return {
     config,
+    async featuredReviews() {
+      const value = await request(`/v1/${pk}/featured-reviews`);
+      if (
+        !isRec(value) ||
+        value.selection !== "merchant" ||
+        !Array.isArray(value.reviews) ||
+        value.reviews.length > 12 ||
+        !isRec(value.config)
+      )
+        throw new ApiError(502, "invalid_response");
+      return parsePage(value);
+    },
     async productReviews(productId, options) {
       const qs = querySearch(options).toString();
       return parsePage(
@@ -558,45 +515,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
         (v) => list(isRec(v) ? v.topics : null, parseTopic).slice(0, 12),
         [],
       ),
-    customQuestions: (productId) =>
-      optional(
-        `${product(productId)}/custom-questions`,
-        (v) => list(isRec(v) ? v.questions : v, parseCustomQuestion),
-        [],
-      ),
-    async submitReview({ customAnswers, ...input }) {
-      const body = await request(
-        `/v1/${pk}/reviews`,
-        Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
-      );
-      const rec = isRec(body) ? body : {};
-      return {
-        state: rec.state === "published" ? "published" : "pending",
-        reviewId: str(rec.reviewId),
-        uploadToken: str(rec.uploadToken),
-      };
-    },
-    async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
-      const result = await request(
-        `${product(productId)}/questions`,
-        // JSON omits absent keys and blank optional fields.
-        {
-          body,
-          submissionId,
-          authorDisplayName: authorDisplayName || undefined,
-          email: email || undefined,
-          website,
-        },
-        // Retrying a timed-out post reuses the same receipt.
-        globalThis.AbortSignal?.timeout?.(30_000),
-      );
-      if (
-        !website.trim() &&
-        (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
-      ) {
-        throw new ApiError(502, null);
-      }
-    },
+    ...formActions({ product, pk, request, optional, origin, doFetch, ApiError }),
     async vote(reviewId, vote) {
       return parseVote(
         await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, { vote }),
@@ -604,21 +523,6 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async report(reviewId, reason) {
       await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, { reason });
-    },
-    async uploadReviewMedia(reviewId, file, uploadToken) {
-      const res = await doFetch(
-        `${origin}/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/media`,
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": file.type || "application/octet-stream",
-            ...(uploadToken ? { "x-upload-token": uploadToken } : {}),
-          },
-          body: file,
-        },
-      );
-      if (!res.ok) throw new ApiError(res.status, null);
     },
   };
 }
