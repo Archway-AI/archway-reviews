@@ -244,6 +244,35 @@ Read the outer `matched` field of `archway.reviews.rating-okendo-aliases.v1` and
 
 Exit 0 covers these files and this spelling rule only. Confirm the store's mapping decisions independently before continuing a migration. The command writes no catalog or review data.
 
+### Cost of checking Okendo product IDs
+
+After building the release binary, run `python3 -B tools/reviews-ratings/benchmark_aliases.py --host both --pairs 101`. This creates synthetic single-page Okendo receipts for both host labels. Each case has two warm-ups and 101 measured pairs. The first workflow alternates. The benchmark checks full report bytes and exit codes against a Python reference, including a bad receipt pin and a substituted file. No live host or database participates.
+
+The separate workflow runs the native summary and then a Node projection that reopens the receipt and all three files, checks digests and reports the pairs. The integrated command reuses the existing observed keys and sorted inventory-only keys. Measurements include process startup, file reads and output. A separate workflow adds both process times and uses the larger peak RSS. The comparison measures the avoided second pass.
+
+On an Apple silicon Mac with Node v24.24.0 and Rust 1.95.0, the integrated check finished first in 1,414 of 1,414 measured pairs with 100,001 subjects. Median wall time fell 65.07–72.60%, median CPU time fell 69.09–75.33% and median peak RSS fell 89.20–90.11% across the cases. Against an ordinary summary without alias detection, the median paired cost of the extra check was 1.41–5.89 ms. At seven subjects the integrated check finished first in 1,414 of 1,414 pairs, where process startup contributes heavily.
+
+Each row below covers 100,001 subjects including catalog-only entries. Time columns give p50, p95 and p99 in milliseconds. CPU and RSS columns give medians for separate and integrated workflows in that order. The final column counts bytes in the integrated report.
+
+| Host     | Case           | ID pairs |              Separate ms |          Integrated ms |         CPU ms |       Peak MiB | Bytes |
+| -------- | -------------- | -------: | -----------------------: | ---------------------: | -------------: | -------------: | ----: |
+| shopify  | no-pairs       |        0 | 158.97 / 191.92 / 221.65 |  54.71 / 67.99 / 73.09 | 173.71 / 53.47 | 166.72 / 18.00 |   553 |
+| shopify  | sparse         |       10 | 161.87 / 193.24 / 201.68 |  55.41 / 71.50 / 75.83 | 179.21 / 54.13 | 170.22 / 18.00 |  2953 |
+| shopify  | dense          |    50000 | 160.63 / 246.81 / 262.33 | 56.11 / 95.42 / 107.11 | 176.63 / 54.60 | 169.55 / 17.69 |  2958 |
+| shopify  | inventory-only |    50000 |  87.24 / 110.25 / 116.28 |  23.91 / 30.18 / 34.70 |  90.65 / 22.37 |   92.72 / 9.19 |  2991 |
+| shopify  | equal-zero     |        9 | 162.42 / 171.45 / 178.01 |  54.95 / 59.20 / 62.52 | 179.16 / 53.59 | 170.20 / 18.00 |  2948 |
+| shopify  | mixed          |        9 | 162.86 / 173.54 / 178.56 |  55.42 / 62.44 / 66.14 | 178.96 / 53.96 | 170.16 / 18.00 |  2969 |
+| shopify  | mismatch       |        0 | 163.46 / 185.58 / 189.84 |  56.26 / 64.17 / 67.98 | 177.69 / 54.75 | 166.72 / 18.00 |   555 |
+| commerce | no-pairs       |        0 | 159.69 / 192.29 / 243.45 |  54.22 / 67.33 / 80.94 | 176.81 / 52.85 | 166.80 / 18.00 |   553 |
+| commerce | sparse         |       10 | 169.37 / 178.73 / 184.12 |  57.30 / 62.43 / 64.50 | 188.39 / 55.93 | 170.25 / 18.00 |  2953 |
+| commerce | dense          |    50000 | 152.20 / 163.31 / 172.90 |  49.94 / 58.57 / 59.77 | 168.00 / 48.68 | 169.58 / 17.69 |  2958 |
+| commerce | inventory-only |    50000 |    66.89 / 68.60 / 69.60 |  19.73 / 20.05 / 20.11 |  69.79 / 18.66 |   92.94 / 9.19 |  2991 |
+| commerce | equal-zero     |        9 | 152.52 / 159.03 / 165.56 |  50.30 / 53.05 / 54.67 | 167.07 / 49.01 | 170.19 / 18.00 |  2948 |
+| commerce | mixed          |        9 | 161.53 / 165.66 / 168.56 |  55.28 / 57.35 / 58.49 | 177.96 / 53.99 | 170.22 / 18.00 |  2969 |
+| commerce | mismatch       |        0 | 160.82 / 165.89 / 167.09 |  55.04 / 57.54 / 63.04 | 175.29 / 53.86 | 166.75 / 18.00 |   555 |
+
+The inventory-only case has one shared rating row and 50,000 pairs found only in the catalog. The dense case includes all pairs in each file. The mismatch case has a rating difference and no pairs. The two hold reasons remain independent. Report size stays bounded by eight examples. Repeat the measurements for local hardware, larger inventories and multi-page exports before setting operational limits.
+
 ## Find products with few reviews
 
 After reconciling the selection, an operator can count products below a chosen review count. This offline check uses the approved cutoff and catalog. Include an explicit five-zero row on each side for each product that truly has no reviews. Omitting it creates a discrepancy. Keep the results private.
