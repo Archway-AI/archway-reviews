@@ -1,0 +1,225 @@
+// Exercise the built theme asset and Chromium's actual decoder. No request leaves the fixture.
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { widgetTrustLabels } from "../src/index.ts";
+
+const { chromium } = createRequire(import.meta.url)(
+  process.env.PLAYWRIGHT_CORE_PATH || "playwright-core",
+);
+const root = join(import.meta.dirname, "../../../extensions/theme-app-extension");
+const clip = readFileSync(join(import.meta.dirname, "../test/fixtures/selection.mp4"));
+const out = process.argv[2];
+if (out) mkdirSync(out, { recursive: true });
+const origin = "https://reviews.example.test";
+const manifest = origin + "/stream.m3u8";
+const mp4 = origin + "/selection.mp4";
+const posterUrl = origin + "/poster.svg";
+const review = {
+  id: "pick-1",
+  subjectKind: "product",
+  productId: "hat",
+  submittedAt: "2026-01-28T10:00:00.000Z",
+  authorName: "Sam",
+  body: "The brim folds in the wind.",
+  rating: 2,
+  verifiedBuyer: true,
+  insiderLabel: "Employee of this brand",
+  incentiveDisclosed: true,
+  incentiveDisclosure: "Received free product in exchange for an honest review",
+  replies: [],
+  media: [
+    { id: "stream", kind: "video", url: manifest, playbackUrl: manifest, posterUrl },
+    { id: "clip", kind: "video", url: mp4, posterUrl },
+  ],
+};
+const config = { showPhotos: true, showVerifiedBadge: true, pageSize: 10 };
+
+// Chromium can request just a byte range for metadata or seeking.
+function serveClip(route) {
+  const range = route.request().headers().range;
+  const match = range?.match(/^bytes=(\d+)-(\d*)$/);
+  const start = Number(match?.[1] || 0);
+  const end = Math.min(Number(match?.[2] || clip.length - 1), clip.length - 1);
+  if (range && (!match || start > end)) return route.fulfill({ status: 416 });
+  const headers = { "accept-ranges": "bytes" };
+  if (range) headers["content-range"] = `bytes ${start}-${end}/${clip.length}`;
+  return route.fulfill({
+    status: range ? 206 : 200,
+    headers,
+    contentType: "video/mp4",
+    body: clip.subarray(start, end + 1),
+  });
+}
+
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+try {
+  for (const [store, width, theme] of [
+    ["shopify", 320, "dark"],
+    ["commerce", 1440, "light"],
+  ]) {
+    const shopify = store === "shopify";
+    const labels = shopify
+      ? JSON.parse(readFileSync(join(root, "locales/en.default.json"), "utf8")).archway_reviews
+          .widget
+      : widgetTrustLabels("en");
+    const key = "pk_" + store;
+    const settings = JSON.stringify({ publicKey: key, apiOrigin: origin, theme });
+    const setup = shopify
+      ? `<script type="application/json" id="archway-reviews-config">${settings}</script>`
+      : `<script>window.ArchwayReviewsConfig=${settings}</script>`;
+    const html = `<!doctype html><html lang="en">
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta name="color-scheme" content="${theme}">
+      <body style="font-family:sans-serif;background:${theme === "dark" ? "#09090b" : "#f8f7f5"}">
+      ${setup}<script type="application/json" data-archway-i18n>${JSON.stringify(labels).replaceAll("<", "\\u003c")}</script>
+      <archway-featured-reviews theme="${theme}" locale="en"></archway-featured-reviews>
+      <script src="/archway-reviews.js"></script>`;
+
+    const page = await browser.newPage({
+      viewport: { width, height: 844 },
+      colorScheme: theme,
+      reducedMotion: "reduce",
+      serviceWorkers: "block",
+    });
+    page.setDefaultTimeout(6000);
+    let reads = 0;
+    let clipRequests = 0;
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("**/*", (route) => {
+      const request = route.request();
+      const url = request.url();
+      if (request.method() === "GET") {
+        if (url === origin + "/") return route.fulfill({ contentType: "text/html", body: html });
+        if (url === origin + "/archway-reviews.js")
+          return route.fulfill({
+            contentType: "application/javascript",
+            path: join(root, "assets/archway-reviews.js"),
+          });
+        if (url === `${origin}/v1/${key}/featured-reviews`) {
+          reads++;
+          return route.fulfill({ json: { selection: "merchant", reviews: [review], config } });
+        }
+        if (url === posterUrl)
+          return route.fulfill({
+            contentType: "image/svg+xml",
+            body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80"><rect width="80" height="80" fill="#455940"/></svg>',
+          });
+        if (url === mp4) {
+          clipRequests++;
+          return serveClip(route);
+        }
+      }
+      errors.push(`${request.method()} ${url}`);
+      return route.abort();
+    });
+
+    await page.goto(origin);
+    assert.equal(
+      await page.evaluate(() =>
+        document.createElement("video").canPlayType("application/vnd.apple.mpegurl"),
+      ),
+      "",
+      "This verifier requires Chromium without native HLS",
+    );
+    const thumb = page.locator("archway-featured-reviews [part=media-thumb]").first();
+    const dialog = page.getByRole("dialog");
+    const unavailable = dialog.locator("[part=media-unavailable][role=status]");
+    const checkDisclosure = async () => {
+      for (const [selector, text] of [
+        ["[part=selection]", "Selected by the store"],
+        ["[part~=badge-insider]", review.insiderLabel],
+        ["[part~=badge-incentive]", review.incentiveDisclosure],
+        ["[part~=badge-verified]", labels.verified_buyer],
+      ]) {
+        const label = dialog.locator(selector);
+        assert.ok(await label.isVisible(), selector);
+        assert.equal(await label.textContent(), text);
+      }
+    };
+    await thumb.focus();
+    await page.keyboard.press("Enter");
+    await unavailable.waitFor();
+    assert.equal(
+      await dialog.evaluate((el) => getComputedStyle(el).backgroundColor),
+      theme === "dark" ? "rgb(22, 22, 26)" : "rgb(255, 255, 255)",
+    );
+    assert.equal(await unavailable.textContent(), "This video is unavailable in this browser.");
+    assert.equal(await dialog.locator("video, source").count(), 0);
+    await checkDisclosure();
+    if (out) await page.screenshot({ path: join(out, store + "-unavailable.png") });
+    assert.equal(clipRequests, 0);
+    assert.deepEqual(errors, []);
+
+    await page.keyboard.press("ArrowRight");
+    const player = await dialog.locator("video[controls]").elementHandle();
+    await page.waitForFunction((v) => v.readyState >= 1 || v.error, player);
+    assert.equal(await unavailable.count(), 0);
+    assert.equal(await player.evaluate((v) => v.currentSrc), mp4);
+    assert.ok(
+      await player.evaluate((v) => !v.error && v.paused && !v.autoplay && !v.played.length),
+    );
+    await player.focus();
+    await player.evaluate((v) => {
+      const frame = (_, info) => {
+        v.dataset.first ??= String(info.mediaTime);
+        v.dataset.latest = String(info.mediaTime);
+        v.dataset.frames = String(info.presentedFrames);
+        if (info.mediaTime - Number(v.dataset.first) < 0.1) v.requestVideoFrameCallback(frame);
+      };
+      v.requestVideoFrameCallback(frame);
+    });
+    await page.keyboard.press("Space");
+    await page.waitForFunction(
+      (v) => !v.paused && Number(v.dataset.latest) - Number(v.dataset.first) >= 0.1,
+      player,
+    );
+    await checkDisclosure();
+    if (out) await page.screenshot({ path: join(out, store + "-video.png") });
+    const before = await player.evaluate((v) => {
+      v.addEventListener("seeked", () => (v.dataset.seeked = String(v.currentTime)), {
+        once: true,
+      });
+      return v.currentTime;
+    });
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction((v) => v.dataset.seeked && !v.seeking, player);
+    const { first, latest, frames, seeked } = await player.evaluate((v) => ({ ...v.dataset }));
+    assert.ok(Number(frames) >= 2 && Number(seeked) > before + 1);
+    assert.ok(
+      await player.evaluate(
+        (v) => v.isConnected && !v.paused && v.getRootNode().activeElement === v,
+      ),
+    );
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    await page.waitForFunction((v) => !v.isConnected && v.paused, player);
+    assert.ok(await thumb.evaluate((el) => el.getRootNode().activeElement === el));
+    assert.equal(reads, 1);
+    assert.ok(clipRequests > 0);
+    assert.deepEqual(errors, []);
+    console.log(
+      JSON.stringify({
+        store,
+        width,
+        theme,
+        browser: browser.version(),
+        reads,
+        clipRequests,
+        frames: Number(frames),
+        progress: Number(latest) - Number(first),
+        seekSeconds: Number(seeked) - before,
+        unavailable: true,
+        disclosures: true,
+        keyboard: true,
+        pausedOnClose: true,
+        focusReturned: true,
+      }),
+    );
+    await page.close();
+  }
+} finally {
+  await browser.close();
+}

@@ -26,6 +26,7 @@ const FR = {
   recent_reviews: "Avis récents uniquement",
   recent_media: "Avis récents avec photo ou vidéo uniquement",
   selected_by_store: "Avis sélectionnés par la boutique",
+  video_unavailable: "Cette vidéo ne peut pas être lue dans ce navigateur.",
   carousel_previous: "Avis précédents",
   carousel_next: "Avis suivants",
   carousel_label: "Avis clients",

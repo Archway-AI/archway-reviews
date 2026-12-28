@@ -820,12 +820,44 @@ describe("<archway-media-lightbox>", () => {
         expect(root.querySelector("[part=selection]")?.textContent).toBe("Store picks");
         expect(!!root.querySelector("video")).toBe(expected.length > 0);
         expect(!!root.querySelector("[part=media-unavailable]")).toBe(!expected.length);
+        if (sources.length > 1) {
+          sources[0]!.dispatchEvent(new Event("error"));
+          expect(root.querySelector("video")).not.toBeNull();
+        }
+        if (sources.length) {
+          sources.at(-1)!.dispatchEvent(new Event("error"));
+          expect(root.querySelector("video")).toBeNull();
+          expect(root.querySelector("[part=media-unavailable]")?.textContent).toContain(
+            "unavailable",
+          );
+        }
         box.close();
       } finally {
         support.mockRestore();
       }
     },
   );
+
+  it("ignores errors from a previous slide and handles a decoder failure on the active one", async () => {
+    const review = await parsedReview({
+      media: [
+        { id: "v1", kind: "video", url: "https://cdn.example/v.mp4", width: 1, height: 1 },
+        ...photos(1),
+      ],
+    });
+    const box = openLightbox(mediaItems([review]), 0);
+    const root = box.shadowRoot!;
+    const stale = root.querySelector("video")!;
+    box.go(1);
+    stale.dispatchEvent(new Event("error"));
+    expect(root.querySelector("img")).not.toBeNull();
+    expect(root.querySelector("[part=media-unavailable]")).toBeNull();
+    box.go(-1);
+    root.querySelector("video")!.dispatchEvent(new Event("error"));
+    expect(root.querySelector("video")).toBeNull();
+    expect(root.querySelector("[part=media-unavailable]")?.textContent).toContain("unavailable");
+    box.close();
+  });
 
   it("leaves the arrow keys to a focused video so keyboard users can seek", async () => {
     const review = await parsedReview({

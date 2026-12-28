@@ -22,5 +22,5 @@ export function t(key: I18nKey, fallback: string): string {
     }
   }
   const value = Object.hasOwn(strings, key) && (strings as Record<string, unknown>)[key];
-  return typeof value === "string" && value ? value : fallback;
+  return typeof value === "string" && value.trim() ? value : fallback;
 }

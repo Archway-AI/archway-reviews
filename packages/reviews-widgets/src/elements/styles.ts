@@ -133,6 +133,7 @@ export const LIGHTBOX_CSS = `
 .ar-lb-stage{position:relative;display:grid;place-items:center;min-height:320px;background:#000}
 .ar-lb-stage img,.ar-lb-stage video{display:block;max-width:100%;max-height:min(82vh,820px);object-fit:contain}
 .ar-lb-c{display:contents}
+.ar-lb-stage p{margin:2rem 56px;overflow-wrap:anywhere}
 .ar-lb-side{display:grid;align-content:start;gap:.6rem;padding:1.25rem;overflow:auto;max-height:min(86vh,860px)}
 .ar-lb-close{position:absolute;top:.6rem;right:.6rem;z-index:2}
 .ar-lb-nav{position:absolute;top:50%;transform:translateY(-50%);z-index:1;background:rgba(255,255,255,.92);color:#111;border:0}

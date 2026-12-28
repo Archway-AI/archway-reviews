@@ -104,9 +104,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     const { reviews, config } = page;
     this.hidden = !reviews.length;
     if (this.hidden) return;
-    const selection = this.#featured
-      ? t("selected_by_store", "").trim() || "Selected by the store"
-      : "";
+    const selection = this.#featured ? t("selected_by_store", "Selected by the store") : "";
     const options = cardOptions(this, api, () => reviews, config, {
       selection,
       locale: this.widgetLocale,

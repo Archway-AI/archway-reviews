@@ -157,13 +157,16 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const type = "application/vnd.apple.mpegurl";
     if (hls && video.canPlayType(type)) video.append(h("source", { src: hls, type }));
     if (mp4 && mp4 !== hls) video.append(h("source", { src: mp4, type: "video/mp4" }));
-    return video.firstChild
-      ? video
-      : h(
-          "p",
-          { part: "media-unavailable", class: "ar-empty", role: "status" },
-          t("video_unavailable", "This video is unavailable in this browser."),
-        );
+    const message = h(
+      "p",
+      { part: "media-unavailable", class: "ar-empty", role: "status" },
+      t("video_unavailable", "This video is unavailable in this browser."),
+    );
+    const last = video.lastChild;
+    if (!(last instanceof HTMLElement)) return message;
+    // A failed earlier source still has a fallback. Ignore errors from a detached slide.
+    video.onerror = last.onerror = () => video.replaceWith(message);
+    return video;
   }
 
   /** Builds the dialog once per open. `show` then fills the parts that change per item. */
