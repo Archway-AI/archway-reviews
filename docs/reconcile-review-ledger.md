@@ -86,6 +86,34 @@ On a multipart retry, Studio reports only the parts with new results. Check **Ac
 
 For an email-only correction, compare the exact stored reply and its source, product and variant. The importer recognizes older Okendo product IDs such as `shopify-17` for `17`. When newer checks reject the text, an explicit restriction can still withdraw the matching untouched imported reply. The rejected row remains unmapped. Check edited and previously emailed replies separately. Retrying a rejected row cannot undo an earlier email.
 
+### Reconcile a canonical Okendo edit
+
+Use `POST /v1/import/canonical-ndjson?dryRun=1` with the same lead account,
+tenant and source records intended for the import. This path accepts Okendo
+review records. A CSV creation date does not establish a newer edit.
+
+A review with one matching Okendo identity can take a newer
+`source_updated_at`. The importer compares microseconds against both the
+local and source timestamps. Check the resulting revision and any pending
+moderation. A replay with the same timestamp must leave the revision count
+unchanged. An erased review or a matching erasure tombstone takes precedence.
+
+If the response reports `shared_source_review`, use the zero-based record
+index and, for NDJSON, the one-based line to locate the source record in
+private storage. Check for multiple vendor IDs, a different originating
+source or a disagreement between the canonical key and the external link.
+A disputed update leaves the current review and product name unchanged.
+This includes an upstream soft deletion. **Pause cutover and escalate a
+disputed withdrawal immediately.** The conflict does not hide an existing
+publication. Use the established moderation or erasure procedure once the
+store identifies the affected review. Never treat a rejected record as a
+completed takedown.
+
+Valid records in the same batch can still apply. Compare `rejected` with
+the returned details, which stop at 500. If the list is incomplete, inspect
+smaller batches in preview. Recheck the live import summary for changes
+since preview. This backfill does not enqueue customer communications.
+
 ### Check a withdrawal received before a vendor ID links
 
 A rejected private correction may leave a restriction before its source ID links to any review. Reconcile the store after the next import, including when the new link arrived on a row with an empty reply. For each linked Okendo reference, both the importer and the offline checker compare the stored product and the numeric suffix of a legacy `shopify-` ID with one to twenty ASCII digits. The checker uses the vendor of each link, even when you are reconciling a different vendor. Other prefixes, longer IDs and links belonging to other vendors retain their original product scope.

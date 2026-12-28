@@ -231,6 +231,9 @@ it("keeps current fixture pointers separate from build results and host verifica
       "packages/reviews-widgets/scripts/verify-filters.mjs",
     );
     expect(files("Check the audit trail")).toContain("scripts/check-offpage-moderation.mjs");
+    expect(files("Apply edits without duplication")).toEqual(
+      vendor === "Okendo" ? ["test/service/canonical-source-edits.test.ts"] : [],
+    );
     expect(files("Overlap a delta")).toContain("test/domain/export-receipts.test.ts");
     expect(files("Filter by variant")?.includes("test/domain/theme-widget-i18n.test.ts")).toBe(
       shopify,

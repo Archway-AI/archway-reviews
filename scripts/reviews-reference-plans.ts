@@ -277,6 +277,14 @@ export const localChecks: LocalCheck[] = [
   },
   {
     id: "M02",
+    vendor: "Okendo",
+    tasks: ["Apply edits without duplication"],
+    scope:
+      "Both host fixtures replay a newer canonical Okendo correction against an imported review. Shared source IDs require reconciliation. CSV edits and live vendor exports remain unverified.",
+    files: ["test/service/canonical-source-edits.test.ts"],
+  },
+  {
+    id: "M02",
     tasks: ["Respect erasures"],
     scope: "Local vendor overlap, erasure and profile rollback with synthetic stores.",
     files: ["test/service/migration-cutover.test.ts"],
