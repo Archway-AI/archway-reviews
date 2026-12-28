@@ -272,6 +272,16 @@ async function look(all, one) {
     say(
       `  waiting and not held back by the old app: ${c.waiting_free}${c.waiting_free ? `, the oldest was written ${c.waiting_days} days ago` : ""}. Shown with a verified badge: ${c.badges}. Pictures that wait: ${c.pictures}`,
     );
+    // The new version writes to Shopify (ratings, coupons) only when the connection names the store's own address.
+    const link = await one(
+      `select t.host::text as host, coalesce(i.install_state = 'installed' and i.uninstalled_at is null, false) as open, coalesce(lower(i.shop_domain) = lower(t.shop_key), false) as own, coalesce(i.deployment, 'default') <> 'default' as numbered
+        from public.tenant t left join public.host_install i on i.tenant_id = t.id and i.host = t.host where t.id = $1`,
+      [s.id],
+    );
+    if (link.host === "shopify")
+      say(
+        `  Shopify connection: ${!link.open ? "none, so nothing is written to Shopify, before and after" : !link.numbered ? "without the store's number, so nothing is written to Shopify, before and after" : link.own ? "works as before" : "NOTE, its address is not the store's own. The new version would stop writing ratings to Shopify. Look at that first."}`,
+      );
     say(`  checkout test orders: ${c.orders}. Imports so far: ${c.imports ?? "none"}`);
   }
   if (!stores.length || !seen) stop("no store data visible, so nothing above may be trusted");

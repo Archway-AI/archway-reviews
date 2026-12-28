@@ -307,6 +307,9 @@ const PAGES = (k: string) => [
   `/v1/public/${k}/products/106/topics`,
   `/v1/${k}/products/106/reviews?rating=2`,
   `/v1/${k}/products/106/reviews?sort=most_helpful`,
+  `/v1/${k}/products/106/reviews?attributeKey=age&attributeValue=Under%2030`,
+  `/v1/${k}/products/106/reviews?attributeKey=skin&attributeValue=Dry`,
+  `/v1/public/${k}/products/106/attribute-summary`,
 ];
 const counts = async (pool: pg.Pool) => {
   const t = (
@@ -422,6 +425,24 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   const asApp = new URL(urlOf(f.name));
   asApp.searchParams.set("options", "-c role=reviews_app");
   expect((await db("look", f.name, asApp.toString())).code).toBe(1);
+  // The connection to Shopify in every state a store can have.
+  const line = async (id: string, domain: string, number: string, state = "installed") => {
+    await f.pool.query("delete from host_install where tenant_id = $1", [id]);
+    await f.pool.query(
+      "insert into host_install (tenant_id, host, deployment, shop_domain, install_state, installed_at, updated_at) values ($1, 'shopify', $3, $2, $4, now(), now())",
+      [id, domain, number, state],
+    );
+    return (await db("look", f.name)).out;
+  };
+  expect(look.out.match(/Shopify connection: none/g)).toHaveLength(2);
+  expect(await line(f.a.id, "one.myshopify.com", "default")).toContain(
+    "without the store's number",
+  );
+  expect(await line(f.a.id, "other.myshopify.com", "123")).toContain("NOTE, its address is not");
+  expect(
+    await line(f.a.id, "one.myshopify.com", "123", "uninstalled").catch(() => "none, so nothing"),
+  ).toContain("none, so nothing");
+  expect(await line(f.a.id, "One.myshopify.com", "123")).toContain("works as before");
   const early = await db("after", f.name);
   expect([early.code, early.out]).toEqual([
     0,
