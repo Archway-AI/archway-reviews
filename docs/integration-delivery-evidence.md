@@ -55,7 +55,7 @@ do
 done
 ```
 
-Each burst shares three application connections across four transactions. One appends 100 rows for the large store, two export its sparse connector and one exports the smaller store's sparse connector. The smaller store rotates through the three reader positions. The stores have distinct expected responses. Each completed burst must match all three responses and issue 16 application statements. A separate observer samples the three application backends once per burst. Four warmups precede measurement.
+Each burst shares three application connections across four transactions. One appends 100 rows for the large store, two export its sparse connector and one exports the smaller store's sparse connector. The smaller store rotates through the three reader positions. The stores have distinct expected responses. Each burst must match all three responses. The total application statement count must equal 16 times the number of completed bursts. A separate observer samples the three application backends once per burst. Four warmups precede measurement.
 
 `mixed` waits for each burst to finish before starting the next, for 101 bursts. The other workloads schedule 300 bursts at 10 ms (`paced`) or 3 ms (`pressure`) intervals. The test harness refuses the whole burst if three are still in flight, including observation and validation. It measures latency from the scheduled time, including client lag. For offered percentiles, refusals rank after all completions. A missing p99 means too few completions to give a finite bound. The 10 ms cutoff is a comparison point for this experiment.
 
@@ -70,7 +70,7 @@ We ran each order on the Mac mini both alone and alongside the PostgreSQL suite.
 
 At 10 ms spacing alone, both configurations admitted every burst. Large-store read p99 improved from 7.36 / 7.80 ms to 3.93 / 4.08 ms. Small-store read p99 improved from 6.87 / 7.09 ms to 3.71 / 3.88 ms. Insert p99 **increased** from 2.78 / 2.83 ms to 7.36 / 7.49 ms. Check write latency as well as sparse reads before releasing the index.
 
-In the shared 3 ms runs the observer saw two lightweight lock waits per indexed run. No sampled heavyweight lock waits appeared. Short waits can escape sampling. Both stores share admission, so the experiment checks isolation and queue position under one offered mix. It cannot prove fairness with independent tenant queues or predict production capacity. These are local service calls without remote network latency, provider traffic or replication.
+In the shared 3 ms runs the observer recorded two observations of backends waiting on lightweight locks per indexed run. Both could capture the same wait. No sampled heavyweight lock waits appeared. Short waits can escape sampling. Both stores share admission, so the experiment checks isolation and queue position under one offered mix. It cannot prove fairness with independent tenant queues or predict production capacity. These are local service calls without remote network latency, provider traffic or replication.
 
 ## Reproduced behavior
 
