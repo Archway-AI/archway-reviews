@@ -455,9 +455,9 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   await f.pool.query(`do $$ begin execute format('grant %I to ${owner}', current_user); end $$`);
   const asOwner = new URL(urlOf(f.name));
   asOwner.searchParams.set("options", `-c role=${owner}`);
-  const plain = await db("look", f.name, asOwner.toString());
-  expect(plain.code).toBe(0);
-  expect(plain.out).toContain("cannot see open transactions of others");
+  const asOwnerLook = await db("look", f.name, asOwner.toString());
+  expect(asOwnerLook.code).toBe(0);
+  expect(asOwnerLook.out).toContain("cannot see open transactions of others");
   // A connection that fails names no address, no user and no password.
   const nowhere = await db("look", f.name, "postgres://some_user:some_word@127.0.0.1:1/some_db");
   expect(nowhere.code).toBe(1);
