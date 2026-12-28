@@ -20,7 +20,8 @@ export interface ProductCoverage {
 /**
  * Match exact keys first so a prefixed name cannot duplicate its own summary.
  * A plain name alone labels an older Okendo key, not an extra zero-count product.
- * Look up names only on the limited page, preferring the plain name for old reviews.
+ * Prefer plain names for old reviews. Separate equality probes on the limited page
+ * keep both lookups on the composite key even when the store owns most names.
  */
 export async function productCoverage(
   db: Pick<Db, "query">,
@@ -51,12 +52,12 @@ export async function productCoverage(
      ) as coverage, coalesce((
        select json_agg(json_build_object(
          'productId', p.product_id, 'reviewCount', p.reviews,
-         'name', (select name from product_name
-           where tenant_id = $1 and product_id in (
-             p.product_id, case when p.has_summary then
-               regexp_replace(p.product_id, '^shopify-(?=[0-9]{1,20}$)', '') end
-           )
-           order by (product_id = p.product_id) asc limit 1)
+         'name', coalesce(
+           case when p.has_summary and p.product_id ~ '^shopify-[0-9]{1,20}$' then
+             (select name from product_name
+              where tenant_id = $1 and product_id = substr(p.product_id, 9)) end,
+           (select name from product_name where tenant_id = $1 and product_id = p.product_id)
+         )
        ) order by p.reviews, p.product_id collate "C")
        from page p
      ), '[]') as items
