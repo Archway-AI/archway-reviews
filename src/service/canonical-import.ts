@@ -91,7 +91,8 @@ interface ExistingReviewState {
 interface ExistingReviewRow {
   readonly id: string;
   readonly importKey: string | null;
-  readonly refSourceId: string | null;
+  readonly refSourceIds: readonly string[] | null;
+  readonly shared: boolean;
   readonly state: PublicationState;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
@@ -205,17 +206,20 @@ function accumulateSummaryDelta(
 }
 
 /** The reviews a batch names, by import key or by the old app's ID. */
-const MATCHED = `with matched as (
-  select r.id
+const MATCHED = `with matches as (
+  select r.id, null::text as source_id
   from review r
   where r.tenant_id = $1
     and r.import_key = any($2::text[])
-  union
-  select ref.review_id as id
+  union all
+  select ref.review_id as id, ref.source_id
   from review_external_ref ref
   where ref.tenant_id = $1
     and ref.source = 'import_okendo'
     and ref.source_id = any($3::text[])
+), matched as (
+  select id, array_agg(source_id) filter (where source_id is not null) as ref_ids
+  from matches group by id
 )`;
 
 async function loadExistingReviews(
@@ -227,11 +231,13 @@ async function loadExistingReviews(
 ): Promise<{
   readonly byImportKey: Map<string, ExistingReviewState>;
   readonly byExternalId: Map<string, ExistingReviewState>;
+  readonly shared: Set<string>;
 }> {
   const byImportKey = new Map<string, ExistingReviewState>();
   const byExternalId = new Map<string, ExistingReviewState>();
+  const shared = new Set<string>();
   if (importKeys.length === 0 && externalIds.length === 0) {
-    return { byImportKey, byExternalId };
+    return { byImportKey, byExternalId, shared };
   }
 
   // On its own, ahead of the read: a query sees no decision that was saved while it waited for a lock.
@@ -249,7 +255,12 @@ async function loadExistingReviews(
      select
        r.id,
        r.import_key as "importKey",
-       ref.source_id as "refSourceId",
+       m.ref_ids as "refSourceIds",
+       (r.source <> 'import_okendo' or exists (
+         select 1 from review_external_ref ref
+         where ref.tenant_id = r.tenant_id and ref.review_id = r.id
+           and (ref.source <> 'import_okendo' or ref.source_id is distinct from m.ref_ids[1])
+       )) as shared,
        r.state::text as state,
        r.subject_kind::text as "subjectKind",
        r.product_id as "productId",
@@ -282,24 +293,24 @@ async function loadExistingReviews(
      from matched m
      join review r
        on r.tenant_id = $1 and r.id = m.id
-     left join review_external_ref ref
-       on ref.tenant_id = r.tenant_id and ref.review_id = r.id and ref.source = 'import_okendo'
      left join review_revision rev
        on rev.tenant_id = r.tenant_id and rev.review_id = r.id and rev.n = r.current_revision`,
     [tenantId, importKeys, externalIds],
   );
 
-  const byId = new Map<string, ExistingReviewState>();
+  // Each review body crosses the connection once, even for thousands of aliases.
   for (const row of rows) {
-    let state = byId.get(row.id);
-    if (!state) {
-      state = rowToState(row);
-      byId.set(row.id, state);
-    }
+    const state = rowToState(row);
     if (row.importKey !== null) byImportKey.set(row.importKey, state);
-    if (row.refSourceId !== null) byExternalId.set(row.refSourceId, state);
+    if (row.shared) shared.add(row.id);
+    for (const id of row.refSourceIds ?? []) {
+      byExternalId.set(id, state);
+      // CSV rows have opaque keys. Canonical keys name the original Okendo ID.
+      if (row.importKey?.startsWith("okendo:") && row.importKey !== `okendo:${id}`)
+        shared.add(row.id);
+    }
   }
-  return { byImportKey, byExternalId };
+  return { byImportKey, byExternalId, shared };
 }
 
 /**
@@ -327,7 +338,8 @@ export function createCanonicalImportService(
       if (errors.length < MAX_CANONICAL_ERRORS) errors.push(error);
     };
 
-    const validated: NormalizedCanonicalReview[] = [];
+    const validated: (NormalizedCanonicalReview & { index: number; line: number | undefined })[] =
+      [];
     for (const item of input.items) {
       if (!item.ok) {
         pushError(item.error);
@@ -365,7 +377,7 @@ export function createCanonicalImportService(
         });
         continue;
       }
-      validated.push(reviewRes.value);
+      validated.push({ ...reviewRes.value, index: item.index, line: item.line });
     }
 
     const importKeys = [...new Set(validated.map((r) => r.importKey))];
@@ -403,7 +415,7 @@ export function createCanonicalImportService(
       }
 
       const tombstones = await batchTombstoneHits(db, tenantId, { importKeys, refs });
-      const { byImportKey, byExternalId } = await loadExistingReviews(
+      const { byImportKey, byExternalId, shared } = await loadExistingReviews(
         db,
         tenantId,
         importKeys,
@@ -411,25 +423,49 @@ export function createCanonicalImportService(
         !dryRun,
       );
 
-      const erased = (item: NormalizedCanonicalReview) =>
-        byImportKey.get(item.importKey)?.state === "erased" ||
-        byExternalId.get(item.externalId)?.state === "erased" ||
-        tombstones.importKeys.has(item.importKey) ||
-        tombstones.refs.has(`${item.reviewSource}\0${item.externalId}`);
-      // A stale record can still name its product, but an erased one must have no effect.
+      // Erasures take precedence over conflicts. Check identity before using any
+      // names, purchase evidence or moderation marks from a disputed record.
+      let skippedStale = 0;
+      const eligible = validated.filter((item) => {
+        const keyed = byImportKey.get(item.importKey);
+        const linked = byExternalId.get(item.externalId);
+        if (
+          keyed?.state === "erased" ||
+          linked?.state === "erased" ||
+          tombstones.importKeys.has(item.importKey) ||
+          tombstones.refs.has(`${item.reviewSource}\0${item.externalId}`)
+        ) {
+          skippedStale++;
+          return false;
+        }
+        const existing = keyed ?? linked;
+        const split = keyed && linked && keyed.id !== linked.id;
+        if (!existing || (!split && !shared.has(existing.id))) return true;
+        if (
+          !split &&
+          !shouldApplyCanonicalUpdate(existing, item.sourceUpdatedAt?.epochMicros ?? null)
+        ) {
+          skippedStale++;
+          return false;
+        }
+        pushError({
+          index: item.index,
+          ...(item.line === undefined ? {} : { line: item.line }),
+          code: "shared_source_review",
+          field: "external_id",
+          message: "Reconcile conflicting source identities before applying this record.",
+        });
+        return false;
+      });
       if (!dryRun) {
-        await saveProductNames(
-          db,
-          tenantId,
-          newestProductNames(validated.filter((item) => !erased(item)).flatMap(namedProducts)),
-        );
+        await saveProductNames(db, tenantId, newestProductNames(eligible.flatMap(namedProducts)));
       }
       const purchases = await confirmImportPurchases(
         db,
         tenantId,
         keyring,
-        validated
-          .filter((item) => !erased(item) && item.verifiedBuyer && !item.isDeleted)
+        eligible
+          .filter((item) => item.verifiedBuyer && !item.isDeleted)
           .map((item) => ({
             item,
             productId: item.productId,
@@ -456,7 +492,6 @@ export function createCanonicalImportService(
 
       let created = 0;
       let updated = 0;
-      let skippedStale = 0;
       let skippedDecided = 0;
 
       interface CreatedReviewRow {
@@ -566,12 +601,7 @@ export function createCanonicalImportService(
         externalRefs.push({ reviewId, source, sourceId });
       };
 
-      for (const item of validated) {
-        if (erased(item)) {
-          skippedStale += 1;
-          continue;
-        }
-
+      for (const item of eligible) {
         const confirmed = purchases.has(item);
         const existing = byImportKey.get(item.importKey) ?? byExternalId.get(item.externalId);
         const effectiveCreatedIso =

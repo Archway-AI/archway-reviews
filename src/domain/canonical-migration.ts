@@ -180,7 +180,8 @@ export type CanonicalImportErrorCode =
   | "line_too_large"
   | "schema_validation_failed"
   | "unsupported_entity_type"
-  | "invalid_review_content";
+  | "invalid_review_content"
+  | "shared_source_review";
 
 /** Strictly PII-free error record returned in `errors`. Never echoes raw record values. */
 export interface CanonicalImportError {
