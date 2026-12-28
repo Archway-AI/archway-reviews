@@ -153,6 +153,26 @@ try {
     await thumb.focus();
     await page.keyboard.press("Enter");
     await unavailable.waitFor();
+    assert.ok(
+      await unavailable.evaluate((status) => {
+        const box = status.getBoundingClientRect();
+        return (
+          box.left >= 0 &&
+          box.right <= innerWidth &&
+          status.scrollWidth <= status.clientWidth &&
+          [...status.getRootNode().querySelectorAll("button")].every((control) => {
+            const rect = control.getBoundingClientRect();
+            return (
+              rect.right <= box.left ||
+              rect.left >= box.right ||
+              rect.bottom <= box.top ||
+              rect.top >= box.bottom
+            );
+          })
+        );
+      }),
+      "The error message must clear all controls",
+    );
     assert.equal(
       await dialog.evaluate((el) => getComputedStyle(el).backgroundColor),
       theme === "dark" ? "rgb(22, 22, 26)" : "rgb(255, 255, 255)",
@@ -194,30 +214,27 @@ try {
     await page.keyboard.press("Space");
     await page.waitForFunction((v) => v.paused && !v.seeking, player);
     const before = await player.evaluate((v) => {
-      v.addEventListener("seeked", () => (v.dataset.seeked = String(v.currentTime)), {
-        once: true,
-      });
+      v.addEventListener("seeked", () => (v.dataset.seeked = String(v.currentTime)));
       return v.currentTime;
     });
-    await page.keyboard.press("ArrowRight");
-    await page.waitForFunction((v) => v.dataset.seeked && !v.seeking, player);
-    const { first, latest, frames, seeked } = await player.evaluate((v) => ({ ...v.dataset }));
-    assert.ok(
-      Number(frames) >= 2 && Number(seeked) > before + 1,
-      JSON.stringify({
-        first,
-        latest,
-        frames,
-        before,
-        seeked,
-        timing: await player.evaluate((v) => [
-          v.duration,
-          v.currentTime,
-          v.seekable.length && v.seekable.end(0),
-          v.buffered.length && v.buffered.end(0),
-        ]),
-      }),
+    // Native controls choose the step. Seek at least one second without assuming a five-second jump.
+    let presses = 0;
+    let seekSeconds = 0;
+    while (presses < 100 && seekSeconds < 1) {
+      await page.keyboard.press("ArrowRight");
+      presses++;
+      const pausedAt = await player.evaluate((v) => {
+        if (!v.paused || !v.isConnected) throw new Error("Left the paused clip");
+        return v.currentTime;
+      });
+      seekSeconds = pausedAt - before;
+    }
+    await page.waitForFunction(
+      ({ v, start }) => !v.seeking && Number(v.dataset.seeked) >= start + 1,
+      { v: player, start: before },
     );
+    const { first, latest, frames, seeked } = await player.evaluate((v) => ({ ...v.dataset }));
+    assert.ok(Number(frames) >= 2 && Number(seeked) >= before + 1);
     await page.keyboard.press("Space");
     await page.waitForFunction((v) => !v.paused, player);
     assert.ok(
@@ -245,6 +262,7 @@ try {
         simulateNoHls: shopify,
         frames: Number(frames),
         progress: Number(latest) - Number(first),
+        presses,
         seekSeconds: Number(seeked) - before,
         unavailable: true,
         disclosures: true,
