@@ -546,5 +546,42 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   const media = await late0();
   await run("old version on the new database, with rows of the new one", OLD, f, true, live);
   expect(await late0()).toBe(media);
+  // The deadline, with a picture that needs its own approval. The new version leaves the picture waiting, the version before shows it.
+  const due = async (label: string, tree: string) => {
+    const { id } = (
+      await f.pool.query(
+        "select r.id from review r join review_media m on m.review_id = r.id and m.requires_media_approval where r.tenant_id = $1 and r.state = 'pending' and r.held_back_as is null order by r.id limit 1",
+        [f.a.id],
+      )
+    ).rows[0] as { id: string };
+    const c = await f.pool.connect();
+    try {
+      await c.query("set session_replication_role = replica");
+      await c.query(
+        "update review_revision set submitted_at = now() - interval '20 days' where review_id = $1",
+        [id],
+      );
+    } finally {
+      c.release(true);
+    }
+    expect((await db("look", f.name)).out).toContain("the first goes live by itself in -");
+    await run(label, tree, f, true);
+    const r = (
+      await f.pool.query(
+        "select r.state::text as state, (select string_agg(distinct m.status::text, ',') from review_media m where m.review_id = r.id and m.requires_media_approval) as picture from review r where r.id = $1",
+        [id],
+      )
+    ).rows[0];
+    say(label, "| the overdue review and its picture:", r);
+    return r;
+  };
+  expect(await due("new version, one review is overdue", NEW)).toEqual({
+    state: "published",
+    picture: "pending",
+  });
+  expect(await due("old version on the new database, one review is overdue", OLD)).toEqual({
+    state: "published",
+    picture: "published",
+  });
   expect(await state(f.pool)).toBe(s0);
 });

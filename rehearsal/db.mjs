@@ -254,12 +254,15 @@ async function look(all, one) {
     );
     // What changes for this store with the release, as counts. A person reads them before the switch.
     const c = await one(
-      `select (select count(*)::int from public.custom_question_definition q where q.tenant_id = $1 and q.display_on_review_card = false) as questions,
+      `with clock as (select cur.submitted_at + make_interval(days => coalesce((select (p.config->>'deadline_days')::int from public.publish_policy p where p.tenant_id = $1 order by p.version desc limit 1), 14)) as due
+          from public.review r join public.review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
+          where r.tenant_id = $1 and r.held_back_as is null and (r.state = 'pending' or (r.state = 'published' and r.current_revision > r.published_revision)))
+      select (select count(*)::int from public.custom_question_definition q where q.tenant_id = $1 and q.display_on_review_card = false) as questions,
         (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key where a.tenant_id = $1 and q.display_on_review_card = false) as answers,
         (select count(*)::int from public.review_attribute a join public.custom_question_definition q on q.tenant_id = a.tenant_id and q.attribute_key = a.attribute_key join public.review r on r.tenant_id = a.tenant_id and r.id = a.review_id
           where a.tenant_id = $1 and q.display_on_review_card = false and r.state = 'published') as answers_shown,
-        (select count(*)::int from public.review where tenant_id = $1 and state = 'pending' and held_back_as is null) as waiting_free,
-        (select floor(extract(epoch from now() - min(submitted_at)) / 86400)::int from public.review where tenant_id = $1 and state = 'pending' and held_back_as is null) as waiting_days,
+        (select count(*)::int from clock) as waiting_free,
+        (select ceil(extract(epoch from min(due) - now()) / 86400)::int from clock) as due_days,
         (select count(*)::int from public.review where tenant_id = $1 and state = 'published' and app_verification_status = 'verified_buyer') as badges,
         (select count(*)::int from public.review_media m join public.review r on r.tenant_id = m.tenant_id and r.id = m.review_id where m.tenant_id = $1 and m.status = 'pending') as pictures,
         (select count(*)::int from public.checkout_cro_order_attribution where tenant_id = $1) as orders,
@@ -270,7 +273,7 @@ async function look(all, one) {
       `  questions not on the card: ${c.questions}. Their answers, which leave the cards for good: ${c.answers}, of these on shown reviews ${c.answers_shown}`,
     );
     say(
-      `  waiting and not held back by the old app: ${c.waiting_free}${c.waiting_free ? `, the oldest was written ${c.waiting_days} days ago` : ""}. Shown with a verified badge: ${c.badges}. Pictures that wait: ${c.pictures}`,
+      `  waiting and not held back by the old app: ${c.waiting_free}${c.waiting_free ? `, the first goes live by itself in ${c.due_days} days if nobody decides, in both versions` : ""}. Shown with a verified badge: ${c.badges}. Pictures that wait: ${c.pictures}`,
     );
     // The new version writes to Shopify (ratings, coupons) only when the connection names the store's own address.
     const link = await one(
