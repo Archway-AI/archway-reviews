@@ -185,6 +185,28 @@ Check the schema `archway.reviews.rating-summary.v1`, the approved `receiptSha25
 
 Run `python3 tools/reviews-ratings/benchmark.py --summaries --pairs 21` with a release build. It checks the full and summary bytes against generated expectations, alternates run order, and measures elapsed time, CPU, peak RSS and output size separately. A clean comparison can produce a shorter full report. The summary is most useful for widespread differences or when a report should omit subject keys.
 
+## Find products with few reviews
+
+After reconciling the selection, an operator can count products below a chosen review count. This offline check uses the approved cutoff and catalog. Include an explicit five-zero row on each side for each product that truly has no reviews. Omitting it creates a discrepancy. Keep the results private.
+
+```sh
+tools/reviews-ratings/target/release/reviews-ratings source.json candidate.json \
+  --inventory catalog.json --receipt reviewed.json "$APPROVED_RECEIPT_SHA256" \
+  --coverage-below 10
+```
+
+Place this option immediately after the receipt digest, before any additional page flags. Choose a positive decimal integer from 1 through 9007199254740991 without a sign or leading zeros. The example counts products with zero through nine reviews. The threshold is a reporting choice. It has no effect on collection, publication, ranking or messaging.
+
+Check the schema `archway.reviews.rating-coverage.v1`, the [summary](#count-discrepancies-without-exporting-identifiers) including its `receiptSha256`, and the exit status.
+
+- On exit 0, require `summary.matched` to be true. The `coverage` object gives the threshold (`below`), the product denominator (`products`), products with zero reviews (`zero`) and the count strictly below the threshold (`belowThreshold`, including zero). All five star buckets contribute equally. Store and group rows must reconcile but never count as products.
+- Up to eight `examples` show the smallest totals, breaking ties by exact ASCII subject key. Each exposes a product key and count. A catalog with no product rows has a denominator of zero. Check the selection before interpreting that result.
+- On exit 1, any discrepancy withholds the entire product result (`coverage` is null). This includes a group disagreement or a catalog subject missing from both snapshots. Exit 2 indicates invalid input or an output error. Discard partial output. Keep the migration on hold in either case.
+
+This report describes only the supplied inventory and review visibility rules at the cutoff. It cannot establish current catalog completeness or explain why a product has few reviews.
+
+Run `python3 -B tools/reviews-ratings/benchmark_coverage.py --pairs 101` after building the release binary. The harness checks report bytes and exit codes against a separate Python calculation. It alternates the combined Rust pass with a native summary followed on success by a separate Node count over the same generated, pinned source. The comparison includes both process launches and a second file read for that alternative. The summary alone measures the cost of the original reconciliation. Peak memory for sequential processes uses the larger peak.
+
 ## Find examples before exporting a full report
 
 Use `--summary` to keep identifiers out of the result. If the comparison is on hold and you need keys to investigate, run the Rust binary with `--triage` in a private workspace. Use the same inventory, receipt, approved digest and exact page sequence.

@@ -1,3 +1,4 @@
+mod coverage;
 mod explain;
 mod integer;
 mod receipt;
@@ -336,6 +337,7 @@ enum Output {
     Full,
     Summary,
     Triage,
+    Coverage(coverage::Coverage),
     Explain { keys: String, batch: bool },
 }
 
@@ -361,6 +363,8 @@ fn run() -> Option<bool> {
             Output::Summary
         } else if args.next_if(|arg| arg == "--triage").is_some() {
             Output::Triage
+        } else if args.next_if(|arg| arg == "--coverage-below").is_some() {
+            Output::Coverage(coverage::Coverage::new(args.next()?.to_str()?)?)
         } else if let Some(flag) =
             args.next_if(|arg| arg == "--explain" || arg == "--explain-batch")
         {
@@ -390,10 +394,12 @@ fn run() -> Option<bool> {
     } else {
         Some(Pages::new(&catalog, approval.map(Receipt::inventory))?)
     };
-    let subjects = match &output {
-        Output::Explain { keys, batch } => explain::Subjects::new(Some(keys), *batch)?,
-        _ => explain::Subjects::new(None, false)?,
+    let (keys, batch, mut coverage) = match output {
+        Output::Explain { ref keys, batch } => (Some(keys.as_str()), batch, None),
+        Output::Coverage(ref mut counts) => (None, false, Some(counts)),
+        _ => (None, false, None),
     };
+    let subjects = explain::Subjects::new(keys, batch)?;
     let mut left = Lookup::new(&subjects);
     let mut right = Lookup::new(&subjects);
     let mut expected = Lookup::new(&subjects);
@@ -402,10 +408,14 @@ fn run() -> Option<bool> {
     let mut candidates = 0;
     read_parts(candidate, &mut right, |row| {
         candidates += 1;
-        Some(
-            candidates <= MAX_SUBJECTS
-                && observe_candidate(&mut rows, row.key, row.stars?).is_some(),
-        )
+        if candidates > MAX_SUBJECTS {
+            return None;
+        }
+        let stars = row.stars?;
+        if let Some(counts) = &mut coverage {
+            counts.observe(&row.key, stars);
+        }
+        Some(observe_candidate(&mut rows, row.key, stars).is_some())
     })?;
     let inventory = match catalog {
         Some(pages) => Some(check_inventory(&mut rows, &mut expected, pages)?),
@@ -429,6 +439,11 @@ fn run() -> Option<bool> {
         }
         Output::Triage => {
             let report = summary::triage(rows, inventory?, pin?);
+            write_report(&report)?;
+            Some(report.summary.matched)
+        }
+        Output::Coverage(counts) => {
+            let report = counts.finish(rows, inventory?, pin?);
             write_report(&report)?;
             Some(report.summary.matched)
         }
