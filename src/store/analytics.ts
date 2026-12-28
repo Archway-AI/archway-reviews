@@ -141,19 +141,29 @@ export async function readAnalytics(
        from reviewed_products
        where product_id ~ '^[A-Za-z0-9_:./-]{1,128}$'
        group by product_id order by submitted desc, product_id limit ${TOP_PRODUCTS}
-     ), selections as (
-       select o.order_id, valid.products
-       from orders o
-       -- Resolve the unique key before testing JSON. Selectivity estimates for
-       -- receipt fields otherwise lead to rescanning the cohort for each send.
-       cross join lateral (
-         select record from mail_send_idempotency
-         where tenant_id = $1 and tenant_id = o.tenant_id
-           and scoped_key = o.tenant_id::text || ':reviews:' || o.request_id::text || ':first'
-         limit 1
-       ) s
+     ), receipts as materialized (
+       -- Join on the tenant and unique dispatch key before expanding products.
+       -- Keep JSON selectivity estimates out of the join plan.
+       select o.order_id, case
+         when s.record @> '{"state":"completed","result":{"ok":true}}'
+         and s.record->>'workspaceId' = o.tenant_id::text
+         and receipt->>'status' in ('sent','queued')
+         and s.record->>'provider' = receipt->>'provider'
+         and (receipt->>'provider', receipt->>'invitationAdapter') in
+           (('resend','resend'), ('resend','campaigns'), ('ses_tenant','ses_tenant'))
+         and jsonb_typeof(receipt->'deliveryId') = 'string' and receipt->>'deliveryId' <> ''
+         and s.record->'deliveryId' = receipt->'deliveryId'
+         and coalesce(receipt->'providerMessageId', receipt->'deliveryId') = to_jsonb(o.provider_message_id)
+         then receipt->'invitationProductIds'
+       end as ids
+       from orders o join mail_send_idempotency s
+         on s.tenant_id = o.tenant_id
+           and s.scoped_key = o.tenant_id::text || ':reviews:' || o.request_id::text || ':first'
        cross join lateral (select s.record->'result' as receipt) r
-       cross join lateral (select receipt->'invitationProductIds' as ids) i
+       where s.tenant_id = $1 and o.selected and o.identified and o.provider_message_id <> ''
+     ), selections as (
+       select order_id, valid.products
+       from receipts
        cross join lateral (
          select array_agg(product_id) as products
          from jsonb_array_elements(
@@ -163,18 +173,10 @@ export async function readAnalytics(
          ) as items(item)
          cross join lateral (select (item #>> '{}') collate "C" as product_id) p
          having count(distinct product_id) = count(*)
-           and bool_and(jsonb_typeof(item) = 'string' and product_id ~ '^[A-Za-z0-9_:./-]{1,128}$')
+           and bool_and(jsonb_typeof(item) = 'string'
+             and octet_length(product_id) between 1 and 128 and product_id !~ '[^A-Za-z0-9_:./-]')
        ) valid
-       where o.selected and o.identified and o.provider_message_id <> ''
-         and s.record @> '{"state":"completed","result":{"ok":true}}'
-         and s.record->>'workspaceId' = o.tenant_id::text
-         and receipt->>'status' in ('sent','queued')
-         and s.record->>'provider' = receipt->>'provider'
-         and (receipt->>'provider', receipt->>'invitationAdapter') in
-           (('resend','resend'), ('resend','campaigns'), ('ses_tenant','ses_tenant'))
-         and jsonb_typeof(receipt->'deliveryId') = 'string' and receipt->>'deliveryId' <> ''
-         and s.record->'deliveryId' = receipt->'deliveryId'
-         and coalesce(receipt->'providerMessageId', receipt->'deliveryId') = to_jsonb(o.provider_message_id)
+       where ids is not null
      ), leading_invitations as (
        select p.product_id collate "C" as "productId", count(*) as invited,
          count(v.order_id) as submitted, count(*) filter (where v.published) as published
