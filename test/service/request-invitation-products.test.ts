@@ -219,6 +219,32 @@ it.each([
   },
 );
 
+it.each(["shopify", "commerce"] as const)(
+  "keeps the accepted SES route without exposing an unsafe %s selection",
+  async (host) => {
+    const { id, requests, receipts, messages, events } = await prepare(
+      host,
+      "ses_tenant",
+      "ses_tenant",
+      { unsafe: true },
+    );
+    await requests.processDueJobs("first");
+    await requests.processDueJobs("first");
+    expect(messages).toHaveLength(1);
+    const rows = await receipts();
+    expect(rows).toHaveLength(1);
+    const [first] = rows;
+    expect(first.result).not.toHaveProperty("invitationProductIds");
+    expect(first.workflow).not.toHaveProperty("invitationAdapter");
+    expect(JSON.stringify([rows, events])).not.toContain("bad id");
+    const analytics = createAnalyticsService({ pool: app, clock: world.clock });
+    const { requestCohort } = await analytics.analytics(id, "30d");
+    expect(requestCohort?.routes?.email).toEqual({ sent: 1, reviewed: 0, published: 0 });
+    expect(requestCohort?.invitations).toEqual({ coveredOrders: 0, products: [] });
+    expect(first.result).toMatchObject({ ok: true, invitationAdapter: "ses_tenant" });
+  },
+);
+
 it("keeps a post-claim cancellation out of the product evidence", async () => {
   const { id, requests, store, receipts, messages } = await prepare("commerce", "resend", "resend");
   const runOnce = store.runOnce.bind(store);
