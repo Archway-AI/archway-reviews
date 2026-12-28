@@ -11,7 +11,8 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
     const { id } = await w.tenant();
     const now = w.clock.now();
     const profile = process.env.REVIEWS_COHORT_PROFILE;
-    const invitations = profile === "invitations" || !profile;
+    const diagnostic = profile === "invitation-plan";
+    const invitations = profile === "invitations" || diagnostic || !profile;
     const varied = profile === "products" || invitations;
     await w.pool.query(
       `insert into request (tenant_id, order_id, step, state, sent_at, delivered_at, submitted_at, scheduled_at)
@@ -72,7 +73,7 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
           {
             async query(sql: string, values: unknown[]) {
               queries++;
-              if (runs > 1 && !i && queries === 4) statements.push({ sql, values });
+              if ((diagnostic || runs > 1) && !i && queries === 4) statements.push({ sql, values });
               return db.query(sql, values);
             },
           } as Parameters<typeof readAnalytics>[0],
@@ -120,11 +121,14 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
         schedule: { due: 10000, sent: 10000, late: 0, skipped: 0, failed: 0, unconfirmed: 0 },
       });
     }
-    if (times.length) {
+    if (diagnostic || times.length) {
       const sorted = times.toSorted((a, b) => a - b);
       const { sql, values } = statements[0]!;
       const { rows } = await withRepeatableReadTenantTransaction(pool, id, (db) =>
-        db.query("explain (analyze, timing off, buffers, format json) " + sql, values),
+        db.query(
+          `explain (analyze, timing ${diagnostic ? "on" : "off"}, buffers, format json) ` + sql,
+          values,
+        ),
       );
       const [{ Plan: plan, "Execution Time": executionMs }] = rows[0]["QUERY PLAN"];
       console.info(
