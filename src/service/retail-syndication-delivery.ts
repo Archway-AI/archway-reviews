@@ -482,80 +482,105 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     return withTenantTransaction(pool, tenantId, fn);
   }
 
-  /**
-   * PowerReviews has no removal marker, so its removal that names a review is the snapshot of what
-   * is still published, and its removal that names none (`shop-redact:`) is an empty snapshot.
-   */
+  async function readSellerRatings(db: Db, tenantId: string) {
+    const ctx = await feedContext(db, tenantId);
+    const now = clock.now();
+    const storeRows = await loadStoreReviews(
+      db,
+      tenantId,
+      new Date(now.getTime() - GOOGLE_SELLER_RATINGS_WINDOW_MS),
+      now,
+    );
+    return {
+      ctx,
+      reviews: () => {
+        const reviews: SyndicationReviewRecord[] = [];
+        for (const r of storeRows) {
+          if (r.rating === null || r.body === null) continue;
+          reviews.push({
+            reviewId: r.reviewId,
+            reviewerName: r.authorName,
+            timestampIso: r.submittedAt.toISOString(),
+            title: r.title,
+            content: r.body,
+            productUrl: ctx.storefrontBase,
+            productName: ctx.publisherName,
+            rating: r.rating,
+            isVerifiedPurchase: r.verified,
+            collectionMethod: r.collectionMethod,
+            isIncentivized: isIncentivizedReview(r.incentive),
+            incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
+            isSpam: false,
+            insiderLabel: insiderLabel(r.affiliation),
+          });
+        }
+        return reviews;
+      },
+    };
+  }
+
   async function renderFor(
     tenantId: string,
     target: TargetRow,
     removedReviewIds: RemovedReviewIds,
     generation: string,
-    dispatch?: { hold: ReturnType<typeof holdLease>; active: boolean; enrichRemoval: boolean },
+    dispatch?: { hold: ReturnType<typeof holdLease>; canExport: boolean },
   ): Promise<PartnerPayload | null> {
-    const active = dispatch?.active ?? true;
-    const live =
-      target.partner === "powerreviews" && removedReviewIds !== null
-        ? removedReviewIds.length > 0
-        : active;
-    const products = live && target.partner !== "google_seller_ratings";
-    const readProducts = products
-      ? await syndicationFeed.prepareDeliverySnapshot(
-          tenantId,
-          target.channel,
-          removedReviewIds === null
-            ? { kind: "snapshot", generation }
-            : { kind: "removal", generation, enrich: active && !!dispatch?.enrichRemoval },
-        )
-      : null;
-    if (products && !readProducts) return null;
+    // PowerReviews replaces the entire feed. A targeted erasure must retain survivors,
+    // while shop redaction sends an empty replacement. Other partners accept IDs.
+    const removal = removedReviewIds !== null;
+    const replacement = removal && target.partner === "powerreviews";
+    const markers = removal && !replacement;
 
-    // Finish every external wait and renewal before selecting public text. Keep the
-    // authorization locks through that read, then release the client before encoding.
-    if (dispatch && !(await dispatch.hold.prepare(target))) return null;
-    const loaded = await run(tenantId, async (db) => {
-      const tenant = await lockTenantStateWithGeneration(db, tenantId);
-      if (tenant?.lifecycleGeneration !== generation) return null;
-      if (tenant.state !== "active" && removedReviewIds === null) return null;
-      if (dispatch && !(await dispatch.hold.authorize(db, target))) return null;
-      if (readProducts) return readProducts(db);
-      const ctx = await feedContext(db, tenantId);
-      const now = clock.now();
-      const storeRows = live
-        ? await loadStoreReviews(
-            db,
+    async function read(includeReviews: boolean) {
+      const checkPlan = dispatch && includeReviews && !replacement;
+      const products = includeReviews && target.partner !== "google_seller_ratings";
+      const readProducts = products
+        ? await syndicationFeed.prepareDeliverySnapshot(
             tenantId,
-            new Date(now.getTime() - GOOGLE_SELLER_RATINGS_WINDOW_MS),
-            now,
+            target.channel,
+            replacement
+              ? { kind: "removal", generation, enrich: dispatch?.canExport ?? false }
+              : { kind: "snapshot", generation },
           )
-        : [];
-      return {
-        ctx,
-        reviews: () => {
-          const reviews: SyndicationReviewRecord[] = [];
-          for (const r of storeRows) {
-            if (r.rating === null || r.body === null) continue;
-            reviews.push({
-              reviewId: r.reviewId,
-              reviewerName: r.authorName,
-              timestampIso: r.submittedAt.toISOString(),
-              title: r.title,
-              content: r.body,
-              productUrl: ctx.storefrontBase,
-              productName: ctx.publisherName,
-              rating: r.rating,
-              isVerifiedPurchase: r.verified,
-              collectionMethod: r.collectionMethod,
-              isIncentivized: isIncentivizedReview(r.incentive),
-              incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
-              isSpam: false,
-              insiderLabel: insiderLabel(r.affiliation),
-            });
-          }
-          return reviews;
-        },
-      };
-    });
+        : null;
+      if (products && !readProducts) return null;
+      const plan = deps.getEntitlementsInTx;
+      if (checkPlan && !plan && !(await entitledChannelsFor(tenantId)).includes(target.channel))
+        return null;
+
+      // Complete every external wait before reading public text. Hold authorization
+      // through the content query and release the client before encoding.
+      if (dispatch && !(await dispatch.hold.prepare())) return null;
+      return run(tenantId, async (db) => {
+        const tenant = await lockTenantStateWithGeneration(db, tenantId);
+        if (tenant?.lifecycleGeneration !== generation) return null;
+        if (tenant.state !== "active" && !removal) return null;
+        if (
+          checkPlan &&
+          plan &&
+          !allowsSyndicationChannel(await deliveryPlan(() => plan(db, tenantId)), target.channel)
+        )
+          return null;
+        if (dispatch && !(await dispatch.hold.holdsTarget(db, target))) return null;
+        if (!includeReviews) return { ctx: await feedContext(db, tenantId), reviews: () => [] };
+        return readProducts ? readProducts(db) : readSellerRatings(db, tenantId);
+      });
+    }
+
+    const includeReviews = replacement
+      ? removedReviewIds.length > 0
+      : !markers || !!dispatch?.canExport;
+    let loaded;
+    try {
+      loaded = await read(includeReviews);
+    } catch (error) {
+      if (!markers || !(error instanceof FeedPlanUnavailable)) throw error;
+      deps.onEntitlementsError?.(error.cause);
+    }
+    // A failed billing query may have aborted the first transaction. Start a fresh
+    // one for the IDs alone, rechecking the installation, destination and lease.
+    if (!loaded && markers && includeReviews && !dispatch?.hold.lost) loaded = await read(false);
     if (!loaded) return null;
     const { ctx } = loaded;
     return renderPartnerSyndicationPayload({
@@ -648,24 +673,11 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       get lost(): boolean {
         return lost;
       },
-      async prepare(target: TargetRow): Promise<boolean> {
-        if (
-          row.deliveryKind === "snapshot" &&
-          !deps.getEntitlementsInTx &&
-          !(await entitledChannelsFor(tenantId)).includes(target.channel)
-        )
-          return false;
+      async prepare(): Promise<boolean> {
         clearInterval(heartbeat);
         return renew();
       },
-      async authorize(db: Db, target: TargetRow): Promise<boolean> {
-        const plan = deps.getEntitlementsInTx;
-        if (
-          row.deliveryKind === "snapshot" &&
-          plan &&
-          !allowsSyndicationChannel(await deliveryPlan(() => plan(db, tenantId)), target.channel)
-        )
-          return false;
+      async holdsTarget(db: Db, target: TargetRow): Promise<boolean> {
         // Edits advance updated_at by at least one millisecond even under a frozen clock.
         const currentTarget = await db.query(
           `select 1 from retail_syndication_target
@@ -1389,8 +1401,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                 () =>
                   renderFor(tenantId, target, row.removedReviewIds, generation, {
                     hold,
-                    active,
-                    enrichRemoval: entitledChannels.includes(target.channel),
+                    canExport: active && entitledChannels.includes(target.channel),
                   }),
                 hold.remainingMs,
               );
