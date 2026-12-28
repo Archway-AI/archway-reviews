@@ -35,6 +35,7 @@ export interface SftpUploadRequest {
   /** OpenSSH or PEM private key text. */
   readonly privateKey: string;
   readonly body: string;
+  /** Total budget for local staging and the OpenSSH process. */
   readonly timeoutMs: number;
 }
 
@@ -195,12 +196,19 @@ export function createOpenSshSftpAdapter(
     readonly execFileImpl?: SftpExecFile;
     readonly sftpPath?: string;
     readonly mkdtempImpl?: (prefix: string) => Promise<string>;
+    readonly writeFileImpl?: typeof writeFile;
+    readonly rmImpl?: typeof rm;
+    readonly monotonicMs?: () => number;
   } = {},
 ): SftpTransportAdapter {
   const exec = options.execFileImpl ?? defaultExecFile;
   const sftpPath = options.sftpPath ?? "/usr/bin/sftp";
   const makeTempDir = options.mkdtempImpl ?? mkdtemp;
+  const write = options.writeFileImpl ?? writeFile;
+  const remove = options.rmImpl ?? rm;
+  const monotonicMs = options.monotonicMs ?? (() => performance.now());
   return async (request) => {
+    const startedAt = monotonicMs();
     // The adapter is the last boundary before argv and the batch file, so it checks every field
     // itself rather than trusting the caller's validation.
     const remoteDir = request.remoteDir.replace(/\/+$/, "");
@@ -236,18 +244,22 @@ export function createOpenSshSftpAdapter(
         ? request.privateKey
         : `${request.privateKey}\n`;
       await Promise.all([
-        writeFile(keyPath, privateKey, { mode: 0o600 }),
-        writeFile(knownHostsPath, `${SFTP_HOST_KEY_ALIAS} ${sftpBlobKeyType(type)} ${blob}\n`, {
+        write(keyPath, privateKey, { mode: 0o600 }),
+        write(knownHostsPath, `${SFTP_HOST_KEY_ALIAS} ${sftpBlobKeyType(type)} ${blob}\n`, {
           mode: 0o600,
         }),
-        writeFile(payloadPath, request.body, { mode: 0o600 }),
-        writeFile(
+        write(payloadPath, request.body, { mode: 0o600 }),
+        write(
           batchPath,
           `put ${quote(payloadPath)} ${quote(`${finalPath}.part`)}\n` +
             `rename ${quote(`${finalPath}.part`)} ${quote(finalPath)}\n`,
           { mode: 0o600 },
         ),
       ]);
+      // execFile treats a zero timeout as unlimited. Never round a partial millisecond up.
+      const timeoutMs = Math.floor(request.timeoutMs - (monotonicMs() - startedAt));
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
+        throw new SftpTransportError("timeout");
       try {
         await exec(
           sftpPath,
@@ -259,10 +271,10 @@ export function createOpenSshSftpAdapter(
             pinnedIp: request.pinnedIp,
             port: request.port,
             hostKeyType: type,
-            timeoutMs: request.timeoutMs,
+            timeoutMs,
           }),
           {
-            timeout: request.timeoutMs,
+            timeout: timeoutMs,
             env: { PATH: "/usr/bin:/bin" },
             windowsHide: true,
           },
@@ -274,7 +286,7 @@ export function createOpenSshSftpAdapter(
       // A local file error must not surface its path.
       throw error instanceof SftpTransportError ? error : new SftpTransportError("sftp_failed");
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await remove(dir, { recursive: true, force: true });
     }
   };
 }

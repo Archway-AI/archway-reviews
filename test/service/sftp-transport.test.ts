@@ -1,7 +1,8 @@
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import type { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SftpTransportError,
   buildSftpArgs,
@@ -185,6 +186,7 @@ describe("OpenSSH sftp adapter", () => {
       execFileImpl: exec,
       sftpPath: "/usr/bin/sftp",
       mkdtempImpl,
+      monotonicMs: () => 0,
     })(request());
     const [call] = calls;
     expect(calls).toHaveLength(1);
@@ -203,6 +205,44 @@ describe("OpenSSH sftp adapter", () => {
     expect(call?.files.knownHosts).toBe(`archway-sftp-target ssh-ed25519 ${KEY_BLOB}\n`);
     expect(call?.files.key).toBe(FAKE_PRIVATE_KEY);
     expect(call?.files.payload).toBe('{"reviews":[]}');
+  });
+
+  it.each([
+    [10_100.5, 1899],
+    [11_999, 1],
+    [11_999.5, null],
+    [12_000, null],
+    [12_001, null],
+  ] as const)("charges %d ms of staging to the upload deadline", async (elapsedMs, remaining) => {
+    let now = 50_000;
+    const dir = "/synthetic/sftp";
+    const exec = vi.fn<SftpExecFile>().mockResolvedValue(undefined);
+    const remove = vi.fn<typeof rm>().mockResolvedValue(undefined);
+    const upload = createOpenSshSftpAdapter({
+      monotonicMs: () => now,
+      mkdtempImpl: async () => {
+        now += 500;
+        return dir;
+      },
+      writeFileImpl: async (path) => {
+        if (path === join(dir, "payload")) now += elapsedMs - 500;
+      },
+      rmImpl: remove,
+      execFileImpl: exec,
+    });
+    if (remaining === null) {
+      await expect(upload(request())).rejects.toMatchObject({
+        name: "SftpTransportError",
+        code: "timeout",
+      });
+      expect(exec).not.toHaveBeenCalled();
+    } else {
+      await upload(request());
+      expect(exec).toHaveBeenCalledTimes(1);
+      expect(exec.mock.calls[0]?.[1]).toContain(`ConnectTimeout=${Math.ceil(remaining / 1000)}`);
+      expect(exec.mock.calls[0]?.[2].timeout).toBe(remaining);
+    }
+    expect(remove).toHaveBeenCalledExactlyOnceWith(dir, { recursive: true, force: true });
   });
 
   it("uploads to a .part name and renames it, quoting every path", async () => {
