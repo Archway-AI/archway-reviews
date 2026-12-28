@@ -393,6 +393,10 @@ describe("Copying a product group into a question", () => {
     rerender(panel("two"));
     expect(container.querySelector("form")).toBeNull();
     expect(container.textContent).not.toContain("sku-pour-over-kettle");
+    await settle();
+    expect(rowLabels(container)).toEqual(["Fit", "Skin type", "Usage"]);
+    expect(container.querySelector("form")).toBeNull();
+    expect(container.textContent).not.toContain("sku-pour-over-kettle");
     expect(client.createCustomQuestion).not.toHaveBeenCalled();
   });
 });
