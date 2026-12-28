@@ -175,10 +175,20 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
 }
 
 function parseProductQuery(params: URLSearchParams): ProductListOptions {
-  if (["search", "limit"].some((name) => params.getAll(name).length > 1))
+  if (["search", "limit", "below"].some((name) => params.getAll(name).length > 1))
     throw new ReviewError("invalid_command");
   const search = params.get("search")?.trim();
   const limit = intParam(params.get("limit"));
+  const below = intParam(params.get("below"));
+  if (below !== undefined) {
+    if (
+      [...params.keys()].some((name) => name !== "below" && name !== "limit") ||
+      String(below) !== params.get("below") ||
+      (limit !== undefined && String(limit) !== params.get("limit"))
+    )
+      throw new ReviewError("invalid_command");
+    return { below, ...(limit === undefined ? {} : { limit }) };
+  }
   if (search !== undefined && hasNul(search)) throw new ReviewError("invalid_command");
   return { ...(search ? { search } : {}), ...(limit === undefined ? {} : { limit }) };
 }
@@ -388,6 +398,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline?decisionId= or ?batchId=
  *   GET  /v1/admin/products?search=&limit=
+ *   GET  /v1/admin/products?below=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed, commandId?, replyId?, expectedSource? }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *                                                                     or { shownOnSite: true }

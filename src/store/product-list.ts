@@ -10,6 +10,68 @@ export interface ListedProduct {
   readonly reviewCount: number;
 }
 
+export interface ProductCoverage {
+  readonly below: number;
+  readonly known: number;
+  readonly zero: number;
+  readonly belowThreshold: number;
+}
+
+/**
+ * Match exact keys first so a prefixed name cannot duplicate its own summary.
+ * A plain name alone labels an older Okendo key, not an extra zero-count product.
+ * Look up names only on the limited page, preferring the plain name for old reviews.
+ */
+export async function productCoverage(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  below: number,
+  limit: number,
+): Promise<{ items: ListedProduct[]; coverage: ProductCoverage } | undefined> {
+  const { rows } = await db.query<{ items: ListedProduct[]; coverage: ProductCoverage }>(
+    `with known as materialized (
+       select coalesce(s.product_id, n.product_id) as product_id,
+              coalesce(s.published_count, 0) as reviews, s.product_id is not null as has_summary
+       from (select product_id, published_count from product_rating_summary where tenant_id = $1) s
+       full join (select product_id from product_name where tenant_id = $1) n
+         on s.product_id = n.product_id
+       where s.product_id is not null or n.product_id !~ '^[0-9]{1,20}$'
+         or not exists (
+           select 1 from product_rating_summary legacy
+           where legacy.tenant_id = $1 and legacy.product_id = 'shopify-' || n.product_id
+         )
+     ), page as (
+       select product_id, reviews, has_summary from known where reviews < $2
+       order by reviews, product_id collate "C" limit $3
+     )
+     select (
+       select json_build_object('below', $2::int, 'known', count(*),
+         'zero', count(*) filter (where reviews = 0),
+         'belowThreshold', count(*) filter (where reviews < $2)) from known
+     ) as coverage, coalesce((
+       select json_agg(json_build_object(
+         'productId', p.product_id, 'reviewCount', p.reviews,
+         'name', (select name from product_name
+           where tenant_id = $1 and product_id in (
+             p.product_id, case when p.has_summary then
+               regexp_replace(p.product_id, '^shopify-(?=[0-9]{1,20}$)', '') end
+           )
+           order by (product_id = p.product_id) asc limit 1)
+       ) order by p.reviews, p.product_id collate "C")
+       from page p
+     ), '[]') as items
+     from tenant t where t.id = $1
+       and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+       and not exists (select 1 from host_install i where i.tenant_id = t.id
+         and (i.install_state <> 'installed' or i.uninstalled_at is not null))`,
+    [tenantId, below, limit],
+  );
+  const result = rows[0];
+  if (result && !Number.isSafeInteger(result.coverage.known))
+    throw new RangeError("Product count exceeds safe integer range");
+  return result;
+}
+
 /**
  * The store's products that have a rating summary or a name, most published reviews first. It reads
  * one row per product and never `review`. `search` matches part of a name or a whole product ID.

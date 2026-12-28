@@ -13,6 +13,7 @@ import { createImportService } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { createQueryCounter } from "../support/query-counter.ts";
 import { agent, createWorld, lead, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -114,6 +115,128 @@ describe("product names", () => {
     ]);
   });
 
+  it("returns exact published counts below the threshold without changing the picker", async () => {
+    const id = await store();
+    const get = api(id);
+    expect((await get("/v1/admin/products?search=mug")).body).toEqual({
+      items: [{ productId: "90001", name: "Blue mug", reviewCount: 2 }],
+    });
+    const zero = { productId: "90003", name: "100% steel_spoon", reviewCount: 0 };
+    expect(await get("/v1/admin/products?below=1")).toEqual({
+      status: 200,
+      body: { items: [zero], coverage: { below: 1, known: 4, zero: 1, belowThreshold: 1 } },
+    });
+    expect((await get("/v1/admin/products?below=2&limit=2")).body).toEqual({
+      items: [zero, { productId: "90002", name: "Red kettle", reviewCount: 1 }],
+      coverage: { below: 2, known: 4, zero: 1, belowThreshold: 3 },
+    });
+    expect((await get("/v1/admin/products?below=1000&limit=50")).body).toEqual({
+      items: [
+        zero,
+        { productId: "90002", name: "Red kettle", reviewCount: 1 },
+        { productId: "90004", name: null, reviewCount: 1 },
+        { productId: "90001", name: "Blue mug", reviewCount: 2 },
+      ],
+      coverage: { below: 1000, known: 4, zero: 1, belowThreshold: 4 },
+    });
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "keeps exact %s keys separate and sorts ties by bytes in one tenant query",
+    async (host) => {
+      const shopKey = host === "shopify" ? "counts.myshopify.com" : "counts.example.com";
+      const { id } = await w.core.createTenant({ host, shopKey });
+      await w.pool.query(
+        `insert into product_name (tenant_id, product_id, name, named_at)
+         values ($1, '17', 'Tray', now()), ($1, 'shopify-17', 'Old label', now()),
+                ($1, '18', 'Fork', now()), ($1, 'A', 'Z', now()), ($1, 'a', 'A', now()),
+                ($1, '_', 'B', now()), ($1, 'é', 'C', now())`,
+        [id],
+      );
+      await w.pool.query(
+        `insert into product_rating_summary (tenant_id, product_id, published_count, rating_sum, histogram)
+         select $1, key, n, n*5, array[0,0,0,0,n]
+         from (values ('17',1), ('shopify-17',3), ('shopify-18',1), ('unnamed',0)) as facts(key,n)`,
+        [id],
+      );
+      const app = await reviewsAppPool(w.pool, 1);
+      try {
+        const counter = createQueryCounter(app);
+        const core = createReviewCore({ pool: counter.pool, clock: w.clock, keyring });
+        const get = api(id, lead, core);
+        expect(await get("/v1/admin/products?below=4")).toEqual({
+          status: 200,
+          body: {
+            coverage: { below: 4, known: 8, zero: 5, belowThreshold: 8 },
+            items: [
+              { productId: "A", name: "Z", reviewCount: 0 },
+              { productId: "_", name: "B", reviewCount: 0 },
+              { productId: "a", name: "A", reviewCount: 0 },
+              { productId: "unnamed", name: null, reviewCount: 0 },
+              { productId: "é", name: "C", reviewCount: 0 },
+              { productId: "17", name: "Tray", reviewCount: 1 },
+              { productId: "shopify-18", name: "Fork", reviewCount: 1 },
+              { productId: "shopify-17", name: "Tray", reviewCount: 3 },
+            ],
+          },
+        });
+        expect(counter.sqlCount()).toBe(1);
+        expect(counter.statements).toHaveLength(4);
+        if (host === "shopify") {
+          await w.pool.query("update tenant set uninstalled_at=now() where id=$1", [id]);
+        } else {
+          await w.pool.query(
+            `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, uninstalled_at, updated_at)
+             values ($1,'commerce',$2,'uninstalled',now(),now(),now())`,
+            [id, shopKey],
+          );
+        }
+        expect((await get("/v1/admin/products?below=4")).status).toBe(404);
+      } finally {
+        await app.end();
+      }
+    },
+  );
+
+  it("requires a person and a bounded, canonical coverage query", async () => {
+    const { id } = await w.tenant();
+    const path = "/v1/admin/products?below=";
+    expect((await api(id, null)(path + "1")).status).toBe(401);
+    expect((await api(id, agent)(path + "1")).status).toBe(403);
+    for (const query of [
+      "",
+      "0",
+      "01",
+      "-1",
+      "1.0",
+      "1e2",
+      "%201",
+      "%2B1",
+      "1001",
+      "1&below=2",
+      "1&search=",
+      "1&search=mug",
+      "1&offset=0",
+      "1&limit=0",
+      "1&limit=01",
+      "1&limit=51",
+      "1&limit=5&limit=5",
+    ]) {
+      expect((await api(id)(path + query)).status, query).toBe(400);
+    }
+    for (const options of [
+      { below: 0 },
+      { below: 1001 },
+      { below: 1.1 },
+      { below: NaN },
+      { below: 1, search: "" },
+    ]) {
+      await expect(w.core.listProducts(id, options)).rejects.toMatchObject({
+        code: "invalid_command",
+      });
+    }
+  });
+
   it.each([
     ["any case of the name", "bLUE m", ["90001"]],
     ["the whole product ID", "90004", ["90004"]],
@@ -140,6 +263,11 @@ describe("product names", () => {
     expect(await products(id)).toHaveLength(20);
     expect(await products(id, "?limit=1")).toHaveLength(1);
     expect(await products(id, "?limit=50")).toHaveLength(21);
+    expect(await products(id, "?below=2")).toHaveLength(20);
+    expect((await api(id)("/v1/admin/products?below=1")).body).toEqual({
+      items: [],
+      coverage: { below: 1, known: 21, zero: 0, belowThreshold: 0 },
+    });
     for (const query of ["?limit=0", "?limit=51", "?limit=x", "?limit=1&limit=2"]) {
       expect((await api(id)(`/v1/admin/products${query}`)).status).toBe(400);
     }
@@ -303,6 +431,10 @@ describe("product names", () => {
     expect(await products(id, "?search=oak")).toEqual([
       { productId: "shopify-95001", name: "Oak tray", reviewCount: 1 },
     ]);
+    expect((await get("/v1/admin/products?below=1")).body).toEqual({
+      items: [],
+      coverage: { below: 1, known: 1, zero: 0, belowThreshold: 0 },
+    });
   });
 
   it("lists no product of another store, also one that shares reviews with it", async () => {
@@ -329,6 +461,10 @@ describe("product names", () => {
 
       expect(theirs.body.items).toEqual([]);
       expect(own.body.items).toEqual([{ productId: "90001", name: "Blue mug", reviewCount: 2 }]);
+      expect((await api(target, lead, core)("/v1/admin/products?below=5")).body).toEqual({
+        items: [],
+        coverage: { below: 5, known: 0, zero: 0, belowThreshold: 0 },
+      });
     } finally {
       await app.end();
     }

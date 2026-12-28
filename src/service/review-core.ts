@@ -91,7 +91,12 @@ import {
   withTransaction,
   type Db,
 } from "../store/db.ts";
-import { productList, type ListedProduct } from "../store/product-list.ts";
+import {
+  productCoverage,
+  productList,
+  type ListedProduct,
+  type ProductCoverage,
+} from "../store/product-list.ts";
 import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
@@ -359,11 +364,13 @@ export interface ReviewReplyListOptions {
   readonly offset?: number;
 }
 
-export const PRODUCT_LIST_LIMITS = { defaultLimit: 20, maxLimit: 50 } as const;
+export const PRODUCT_LIST_LIMITS = { defaultLimit: 20, maxLimit: 50, maxBelow: 1000 } as const;
 
 export interface ProductListOptions {
   readonly search?: string;
   readonly limit?: number;
+  /** Opt into counts and show products strictly below this many published reviews. */
+  readonly below?: number;
 }
 
 export const REVIEW_REPLY_LIMITS = { defaultLimit: 20, maxLimit: 50, maxOffset: 10_000 } as const;
@@ -620,11 +627,11 @@ export interface ReviewCore {
     mediaId: string,
   ): Promise<AdminMediaBlobRef | null>;
   decidedReview(tenantId: string, reviewId: string): Promise<DecidedReviewView>;
-  /** The store's products, most published reviews first. */
+  /** Most published reviews first, or the fewest when requesting coverage. */
   listProducts(
     tenantId: string,
     options?: ProductListOptions,
-  ): Promise<{ readonly items: readonly ListedProduct[] }>;
+  ): Promise<{ readonly items: readonly ListedProduct[]; readonly coverage?: ProductCoverage }>;
   /** Published, rejected and unpublished reviews only; never pending, received or erased. */
   exportReviewRows(
     tenantId: string,
@@ -2974,14 +2981,29 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async listProducts(tenantId, options = {}) {
-      const { limit = PRODUCT_LIST_LIMITS.defaultLimit, search } = options;
+      const { limit = PRODUCT_LIST_LIMITS.defaultLimit, search, below } = options;
       if (
         !Number.isSafeInteger(limit) ||
         limit < 1 ||
         limit > PRODUCT_LIST_LIMITS.maxLimit ||
-        (search !== undefined && search.length > DECIDED_REVIEW_LIMITS.maxSearchChars)
+        (search !== undefined &&
+          (below !== undefined || search.length > DECIDED_REVIEW_LIMITS.maxSearchChars))
       )
         throw new ReviewError("invalid_command");
+      if (below !== undefined) {
+        if (
+          !Number.isSafeInteger(below) ||
+          below < 1 ||
+          below > PRODUCT_LIST_LIMITS.maxBelow ||
+          Object.keys(options).some((key) => key !== "below" && key !== "limit")
+        )
+          throw new ReviewError("invalid_command");
+        return ttx(tenantId, async (db) => {
+          const report = await productCoverage(db, tenantId, below, limit);
+          if (!report) throw new ReviewError("not_found");
+          return report;
+        });
+      }
       return ttx(tenantId, async (db) => ({
         items: await productList(db, tenantId, {
           limit,
