@@ -2,6 +2,7 @@ import { it, expect } from "vitest";
 import { readAnalytics } from "../../src/store/analytics.ts";
 import { withRepeatableReadTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
+import { backend } from "../support/pg-backend.ts";
 import { createWorld } from "../support/world.ts";
 
 it("reads 10,000 order outcomes in five analytics queries under the app role", async () => {
@@ -63,8 +64,19 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
     const times: number[] = [];
     const cpuMs: number[] = [];
     const runs = profile === "1" || profile === "invitations" || profile === "products" ? 101 : 1;
+    // On a disposable local server the single pool connection identifies
+    // one backend. Keep both CPU samples outside the timed transactions.
+    const trackBackend =
+      runs > 1 && process.platform === "darwin" && !process.env.TEST_DATABASE_URL;
+    async function sampleBackend() {
+      const { rows } = await pool.query<{ pid: number }>("select pg_backend_pid() as pid");
+      const pid = rows[0]!.pid;
+      return { pid, ...backend(pid) };
+    }
+    let before: Awaited<ReturnType<typeof sampleBackend>> | undefined;
     const statements: { sql: string; values: unknown[] }[] = [];
     for (let i = 0; i < runs; i++) {
+      if (i === 1 && trackBackend) before = await sampleBackend();
       let queries = 0;
       const cpu = process.cpuUsage();
       const start = performance.now();
@@ -122,6 +134,8 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
       });
     }
     if (diagnostic || times.length) {
+      const after = before && (await sampleBackend());
+      if (after) expect(after.pid).toBe(before!.pid);
       const sorted = times.toSorted((a, b) => a - b);
       const { sql, values } = statements[0]!;
       const { rows } = await withRepeatableReadTenantTransaction(pool, id, (db) =>
@@ -143,6 +157,9 @@ it("reads 10,000 order outcomes in five analytics queries under the app role", a
           times,
           cpuMs,
           maxRssKiB: process.resourceUsage().maxRSS,
+          ...(after && before
+            ? { backendCpuMs: after.cpuMs - before.cpuMs, backendRssKiB: after.rssKiB }
+            : {}),
           executionMs,
           reads: plan["Shared Read Blocks"],
           hits: plan["Shared Hit Blocks"],

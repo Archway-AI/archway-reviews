@@ -367,6 +367,38 @@ describe("review analytics through the RLS-bound app role", () => {
     },
   );
 
+  it("shows committed coverage during a concurrent receipt deletion and drops it after commit", async () => {
+    const { id } = await w.tenant();
+    await w.pool.query(
+      `insert into request (tenant_id, order_id, step, state, sent_at)
+       values ($1,'concurrent','first','sent',$2)`,
+      [id, w.clock.now()],
+    );
+    await receipt(id, "concurrent", ["mug"]);
+    const writer = await w.pool.connect();
+    try {
+      await writer.query("begin");
+      const result = await writer.query("delete from mail_send_idempotency where tenant_id=$1", [
+        id,
+      ]);
+      expect(result.rowCount).toBe(1);
+      expect((await read("30d", id)).requestCohort?.invitations).toEqual({
+        coveredOrders: 1,
+        products: [{ productId: "mug", invited: 1, submitted: 0, published: 0 }],
+      });
+      await writer.query("commit");
+    } catch (error) {
+      await writer.query("rollback");
+      throw error;
+    } finally {
+      writer.release();
+    }
+    expect((await read("30d", id)).requestCohort?.invitations).toEqual({
+      coveredOrders: 0,
+      products: [],
+    });
+  });
+
   it("excludes incomplete, malformed, foreign, synthetic and unconfirmed invitation evidence", async () => {
     const { id } = await w.tenant();
     const { id: sibling } = await w.tenant();
