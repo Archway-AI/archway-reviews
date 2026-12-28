@@ -939,6 +939,16 @@ export const localChecks: LocalCheck[] = [
     ],
   },
   {
+    id: "S02",
+    tasks: ["Play featured video"],
+    scope:
+      "Chromium decodes an intercepted public MP4 in the selected carousel on synthetic Shopify and Commerce pages. Check disclosure, keyboard seeking, unavailable sources and focus. No live provider, installed host or successful HLS stream.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-featured-video.mjs",
+      "packages/reviews-widgets/test/core.test.ts",
+    ],
+  },
+  {
     id: "S03",
     tasks: ["Search and sort"],
     scope:

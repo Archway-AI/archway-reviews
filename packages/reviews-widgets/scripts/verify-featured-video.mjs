@@ -246,6 +246,20 @@ try {
     await dialog.waitFor({ state: "detached" });
     await page.waitForFunction((v) => !v.isConnected && v.paused, player);
     assert.ok(await thumb.evaluate((el) => el.getRootNode().activeElement === el));
+    // Inject a terminal error after playback on a freshly opened, focused video.
+    const clipThumb = page.locator("archway-featured-reviews [part=media-thumb]").nth(1);
+    await clipThumb.focus();
+    await page.keyboard.press("Enter");
+    const reopened = dialog.locator("video");
+    await reopened.focus();
+    await reopened.dispatchEvent("error");
+    await unavailable.waitFor();
+    const close = dialog.getByRole("button", { name: "Close", exact: true });
+    assert.ok(await close.evaluate((el) => el.getRootNode().activeElement === el));
+    await checkDisclosure();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    assert.ok(await clipThumb.evaluate((el) => el.getRootNode().activeElement === el));
     assert.equal(reads, 1);
     assert.ok(clipRequests > 0);
     assert.deepEqual(errors, []);
@@ -268,6 +282,7 @@ try {
         disclosures: true,
         keyboard: true,
         pausedOnClose: true,
+        errorFocus: true,
         focusReturned: true,
       }),
     );

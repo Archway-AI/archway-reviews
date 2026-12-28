@@ -1,6 +1,6 @@
 # Storefront trust indicators
 
-**S02 is partially implemented.** The review list explains existing public signals on each review. The work covers Shopify theme markup, the shared storefront Web Components and English and localized headless HTML renderers. The opt-in carousel discloses the store’s selection. Vendor equivalence, pop-ups, video and testimonial layouts still need qualification.
+**S02 is partially implemented.** The review list explains existing public signals on each review. The work covers Shopify theme markup, the shared storefront Web Components and English and localized headless HTML renderers. The opt-in carousel discloses the store’s selection. Provider video streaming, vendor equivalence, pop-ups and testimonial layouts still need qualification.
 
 ## What shoppers see
 
@@ -31,6 +31,20 @@ Select the featured scope in the Shopify carousel block or mount `<archway-featu
 Enable this scope only after the store selection migrations, Studio controls and `GET /v1/:key/featured-reviews` are available. The endpoint returns up to 12 selected public reviews with `selection: "merchant"`. The component hides empty or unavailable selections and never substitutes recent reviews. An older core script leaves this element empty. Removing the element closes its dialog. When the element reconnects or changes keys, it clears the previous cards before fetching the new selection. The headline rating still covers the full public population.
 
 Run `node packages/reviews-widgets/scripts/verify-selection.mjs` against the bundled assets. Its Shopify and Commerce pages use fixture responses. A live theme install, translations and host rollout need separate verification.
+
+## Video in the dialog
+
+The player uses native HLS when available. It offers a separate public MP4 only when the feed explicitly supplies one. Processed videos can have the same manifest in both URL fields. Never infer a public original or present a manifest as an MP4. If no source can play or the last source fails, a localized status replaces the player. A focused player returns focus to Close. The selection notice and disclosures stay visible.
+
+Run `node packages/reviews-widgets/scripts/verify-featured-video.mjs` against the built assets. The script intercepts every request. It checks decoded frames, a keyboard seek of at least one second while paused, disclosure, focus and teardown. One fixture suppresses advertised HLS support. The other rejects the manifest if requested. It also injects a terminal error on a focused video. These checks do not prove provider HLS playback or Safari support.
+
+Rebuild the 12-second silent MP4 test signal from the repository root using FFmpeg with libvpx. The clip uses VP9 so the local Chromium decoder can run without a provider. The script below writes to a new temporary file.
+
+```sh
+ffmpeg -n -f lavfi -i smptebars=size=160x90:rate=10:duration=12 -map_metadata -1 -an \
+  -c:v libvpx-vp9 -threads 1 -g 10 -pix_fmt yuv420p -b:v 0 -crf 36 -movflags faststart \
+  "${TMPDIR:-/tmp}/selection.mp4"
+```
 
 ## Host setup
 

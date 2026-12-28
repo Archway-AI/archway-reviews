@@ -243,8 +243,14 @@ function parseDisplay(value: unknown): DisplayConfig {
   };
 }
 
-export function parsePage(value: unknown): ReviewPage {
-  if (!isRec(value) || !Array.isArray(value.reviews)) throw new ApiError(502, "invalid_response");
+export function parsePage(value: unknown, selection?: "merchant"): ReviewPage {
+  if (
+    !isRec(value) ||
+    !Array.isArray(value.reviews) ||
+    (selection &&
+      (value.selection !== selection || value.reviews.length > 12 || !isRec(value.config)))
+  )
+    throw new ApiError(502, "invalid_response");
   const reviews = list(value.reviews, parseReview);
   return {
     reviews,
@@ -463,16 +469,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
   return {
     config,
     async featuredReviews() {
-      const value = await request(`/v1/${pk}/featured-reviews`);
-      if (
-        !isRec(value) ||
-        value.selection !== "merchant" ||
-        !Array.isArray(value.reviews) ||
-        value.reviews.length > 12 ||
-        !isRec(value.config)
-      )
-        throw new ApiError(502, "invalid_response");
-      return parsePage(value);
+      return parsePage(await request(`/v1/${pk}/featured-reviews`), "merchant");
     },
     async productReviews(productId, options) {
       const qs = querySearch(options).toString();

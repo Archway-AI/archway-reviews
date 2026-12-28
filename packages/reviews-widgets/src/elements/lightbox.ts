@@ -76,11 +76,15 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     this.ownerDocument.addEventListener("keydown", this.#onKey);
     this.#build();
     this.#show();
-    this.root.querySelector<HTMLElement>(".ar-lb-close")?.focus();
+    this.#focusClose();
     this.emit("lightbox-open", {
       reviewId: this.#items[this.#index]?.review.id,
       index: this.#index,
     });
+  }
+
+  #focusClose(): void {
+    this.root.querySelector<HTMLElement>(".ar-lb-close")?.focus();
   }
 
   closeFor(owner: Element): void {
@@ -166,7 +170,10 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     if (!last) return message;
     // A failed earlier source still has a fallback. Ignore errors from a detached slide.
     for (const target of [video, last])
-      target.addEventListener("error", () => video.replaceWith(message));
+      target.addEventListener("error", () => {
+        if (activeIn(this.root) === video) this.#focusClose();
+        video.replaceWith(message);
+      });
     return video;
   }
 
