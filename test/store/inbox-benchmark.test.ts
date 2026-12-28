@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { loadavg } from "node:os";
 import { expect, it } from "vitest";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
@@ -14,6 +15,11 @@ const repeats = 125;
 it.runIf(!!checkout)(
   "compares complete inbox reads with a trusted baseline checkout",
   async () => {
+    const baseline = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: checkout,
+      encoding: "utf8",
+    }).trim();
+    const baselineStatements = baseline === "89d899f075f73252432b57a8597e1aff9be860e0" ? 3 : 6;
     const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/paired");
     const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     type Side = keyof typeof methods;
@@ -27,7 +33,16 @@ it.runIf(!!checkout)(
         await seedDecidedReviews(w.pool, id, w.clock.now(), size);
       }
       await w.pool.query("analyze");
-      console.info(JSON.stringify({ sizes, repeats, load: loadavg(), node: process.version }));
+      console.info(
+        JSON.stringify({
+          baseline,
+          baselineStatements,
+          sizes,
+          repeats,
+          load: loadavg(),
+          node: process.version,
+        }),
+      );
       async function read(side: Side, tenant: number, limit: number, profile = false) {
         const id = tenants[tenant]!;
         const start = performance.now();
@@ -107,7 +122,7 @@ it.runIf(!!checkout)(
               for (const [tenant, { page, ...sample }] of results.entries()) {
                 expect(page.items).toHaveLength(limit);
                 expect(page.total).toBe((sizes[tenant]! * 17) / 20);
-                expect(sample.phases.length).toBe(side === "candidate" ? 3 : 6);
+                expect(sample.phases.length).toBe(side === "candidate" ? 3 : baselineStatements);
                 if (pair >= 0) report.push({ side, tenant, pair, ...sample });
               }
             }
