@@ -233,7 +233,7 @@ tools/reviews-ratings/target/release/reviews-ratings source.json candidate.json 
   --okendo-aliases
 ```
 
-Place the flag immediately after the receipt digest and before any additional page flags. Run other modes separately. Keep the report inside the store's access boundary because it includes product IDs. For counts without identifiers use `--summary`.
+Place the flag immediately after the receipt digest and before any additional page flags. Run other modes separately. Keep the report inside the store's access boundary because it includes product IDs. `--summary` omits identifiers and checks ordinary rating differences only. It can return exit 0 on a split product and cannot clear an alias hold.
 
 Read the outer `matched` field of `archway.reviews.rating-okendo-aliases.v1` and verify `summary.receiptSha256` against the approved digest. The nested summary still compares each key separately. The outer result also requires zero pairs.
 
