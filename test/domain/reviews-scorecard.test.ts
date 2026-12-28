@@ -361,7 +361,10 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(files("Explain trust indicators")).toContain(
       "packages/reviews-widgets/scripts/verify-trust.mjs",
     );
-    expect(files("Label curated picks")).toEqual([]);
+    expect(files("Label curated picks")).toContain(
+      "packages/reviews-widgets/scripts/verify-selection.mjs",
+    );
+    expect(files("Play featured video")).toEqual([]);
     expect(files("Save and resume")).toEqual([]);
     expect(files("Compare hides and deletes")).toEqual(
       vendor === "Yotpo"

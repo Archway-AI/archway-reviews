@@ -928,6 +928,17 @@ export const localChecks: LocalCheck[] = [
     ],
   },
   {
+    id: "S02",
+    tasks: ["Label curated picks"],
+    scope:
+      "Synthetic Shopify and Commerce pages label store selections and media dialogs, hide unavailable picks and discard stale responses. No installed host, vendor comparison or live feed.",
+    files: [
+      "packages/reviews-widgets/scripts/verify-selection.mjs",
+      "packages/reviews-widgets/test/layouts.test.ts",
+      "test/domain/widgets-w1a-theme.test.ts",
+    ],
+  },
+  {
     id: "S03",
     tasks: ["Search and sort"],
     scope:
