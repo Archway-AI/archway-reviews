@@ -1386,6 +1386,29 @@ begin
 end;
 $$;
 
+CREATE FUNCTION public.reviews_clear_feature() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+begin
+  if old.state = 'published' and
+     (new.state <> 'published' or new.published_revision is distinct from old.published_revision) then
+    new.featured_revision := null;
+    new.featured_generation := null;
+    new.featured_by := null;
+    new.featured_at := null;
+    new.feature_version := old.feature_version + 1;
+  elsif new.featured_revision is distinct from old.featured_revision
+     or new.featured_generation is distinct from old.featured_generation then
+    if old.state <> 'published' then
+      raise exception 'Select a published review in a separate action';
+    end if;
+    new.feature_version := old.feature_version + 1;
+  end if;
+  return new;
+end;
+$$;
+
 CREATE FUNCTION public.reviews_decision_append_only() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
@@ -3292,8 +3315,14 @@ CREATE TABLE public.review (
     source_updated_at timestamp with time zone,
     source_deleted_at timestamp with time zone,
     held_back_as text,
+    featured_revision integer,
+    featured_generation bigint,
+    featured_by text,
+    featured_at timestamp with time zone,
+    feature_version integer DEFAULT 0 NOT NULL,
     CONSTRAINT review_current_revision_check CHECK ((current_revision >= 1)),
     CONSTRAINT review_erased_has_time CHECK (((state = 'erased'::public.publication_state) = (erased_at IS NOT NULL))),
+    CONSTRAINT review_feature_is_published CHECK ((((featured_revision IS NULL) AND (featured_generation IS NULL) AND (featured_by IS NULL) AND (featured_at IS NULL)) OR ((featured_revision IS NOT NULL) AND (state = 'published'::public.publication_state) AND (featured_revision = published_revision) AND (featured_generation IS NOT NULL) AND (featured_generation >= 0) AND (featured_by IS NOT NULL) AND (btrim(featured_by) <> ''::text) AND (featured_at IS NOT NULL)))),
     CONSTRAINT review_held_back_as_check CHECK ((held_back_as = ANY (ARRAY['rejected'::text, 'hidden'::text, 'archived'::text]))),
     CONSTRAINT review_held_back_stays_offline CHECK (((held_back_as IS NULL) OR (state <> 'published'::public.publication_state) OR (published_revision IS DISTINCT FROM current_revision))),
     CONSTRAINT review_published_has_revision CHECK (((state <> 'published'::public.publication_state) OR (published_revision IS NOT NULL))),
@@ -4614,6 +4643,8 @@ CREATE INDEX review_engagement_session ON public.review_engagement_event USING b
 
 CREATE INDEX review_erased_order_reward_key ON public.review_erased_order_reward USING btree (tenant_id, key_id);
 
+CREATE INDEX review_feature_recent ON public.review USING btree (tenant_id, featured_generation, submitted_at DESC, id DESC) WHERE ((featured_revision IS NOT NULL) AND (state = 'published'::public.publication_state));
+
 CREATE INDEX review_follow_up_escalated ON public.review_follow_up USING btree (tenant_id, review_id) WHERE escalated;
 
 CREATE INDEX review_follow_up_owner ON public.review_follow_up USING btree (tenant_id, owner_id, review_id) WHERE (owner_id IS NOT NULL);
@@ -4747,6 +4778,8 @@ CREATE TRIGGER review_erased_clear_moderation_alerts AFTER UPDATE OF state, scru
 CREATE TRIGGER review_erased_clear_shopper_signals AFTER UPDATE OF state, scrubbed_at ON public.review FOR EACH ROW EXECUTE FUNCTION public.reviews_review_erased_clear_shopper_signals();
 
 CREATE TRIGGER review_erased_clear_translations AFTER UPDATE OF state, scrubbed_at ON public.review FOR EACH ROW EXECUTE FUNCTION public.reviews_review_erased_clear_translations();
+
+CREATE TRIGGER review_feature_before_update BEFORE UPDATE OF state, published_revision, featured_revision, featured_generation ON public.review FOR EACH ROW EXECUTE FUNCTION public.reviews_clear_feature();
 
 CREATE TRIGGER review_helpfulness_vote_count AFTER INSERT OR DELETE OR UPDATE OF vote ON public.review_helpfulness_vote FOR EACH ROW EXECUTE FUNCTION public.reviews_helpfulness_vote_count();
 
