@@ -538,7 +538,29 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(connectors.map((connector) => connector.kind)).toEqual(["klaviyo"]);
     const tested = await same(client.testIntegration("klaviyo"));
     expect(tested).toMatchObject({ ok: true, statusCode: 200, shadow: false });
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        `insert into integration_delivery
+           (tenant_id, connector_id, connector_kind, action, event_id, status, attempts,
+            last_status_code, created_at, next_attempt_at, lifecycle_generation)
+         select tenant_id, id, kind, 'klaviyo.event', 'contract-retry', 'pending', 1,
+           429, $2, $2::timestamptz + interval '2 minutes', 1
+         from integration_connector where tenant_id = $1 and kind = 'klaviyo'`,
+        [tenantId, w.clock.now()],
+      ),
+    );
     await same(client.listIntegrationDeliveries({ kind: "klaviyo", limit: 10 }), "deliveries");
+    const snapshot = await same(client.exportIntegrationDeliveries("klaviyo"));
+    expect(snapshot.kind).toBe("klaviyo");
+    expect(snapshot.deliveries).toContainEqual(
+      expect.objectContaining({
+        connectorKind: "klaviyo",
+        lastStatusCode: 429,
+        retryAt: new Date(w.clock.now().getTime() + 120_000),
+      }),
+    );
+    expect(lastBody).not.toContain("contract-retry");
+    expect((await same(client.exportIntegrationDeliveries(null))).kind).toBeNull();
     await same(client.listFlowActionRuns({ limit: 10 }), "runs");
     await same(client.deleteIntegration("klaviyo"));
   });
