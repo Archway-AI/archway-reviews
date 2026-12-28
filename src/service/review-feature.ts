@@ -55,6 +55,10 @@ export async function reviewFeature(
               coalesce(featured_revision = published_revision and featured_generation = $3::bigint, false) as featured
          from review
         where tenant_id = $1 and id = $2 and state = 'published'
+          and not exists (
+            select 1 from host_install hi
+            where hi.tenant_id = $1 and (hi.install_state <> 'installed' or hi.uninstalled_at is not null)
+          )
         ${requested ? "for update" : "for share"}`,
       [tenantId, reviewId, generation],
     );
