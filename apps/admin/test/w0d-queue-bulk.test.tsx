@@ -176,6 +176,42 @@ describe("W0d bulk moderation: selection", () => {
     expect(dialog()).toBeNull();
     expect(view.container.querySelector("[data-bulk-outcome]")).toBeNull();
   });
+  it("counts only matching reviews in the final rejection action", async () => {
+    const items = (await queueOf(5)).map((item, index) =>
+      index === 0
+        ? item
+        : { ...item, review: { ...item.review, pending: { ...item.review.pending, flags: [] } } },
+    );
+    const { allBox, barButton } = await mountQueue(items, {});
+    click(allBox());
+    click(barButton(/Reject selected/)!);
+    const open = dialog()!;
+    selectValue(open.querySelector("select")!, "spam_or_advertising");
+    expect(open.querySelector('button[type="submit"]')?.textContent).toBe("Reject 1 review");
+    expect(open.textContent).toContain("4 stay in the queue.");
+  });
+
+  it("blocks rejection without matching evidence, including form submission", async () => {
+    const bulkDecide = vi.fn();
+    const { allBox, barButton } = await mountQueue(await queueOf(1), { bulkDecide });
+    click(allBox());
+    click(barButton(/Reject selected/)!);
+    const open = dialog()!;
+    const reason = open.querySelector("select")!;
+    selectValue(reason, "personal_info");
+    const submit = open.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submit.disabled).toBe(true);
+    expect(submit.textContent).toBe("Nothing to reject");
+    expect(open.textContent).toContain("This review has no matching flag. It stays in Waiting.");
+    open.querySelector("form")!.requestSubmit();
+    await settle();
+    expect(bulkDecide).not.toHaveBeenCalled();
+    selectValue(reason, "spam_or_advertising");
+    expect(open.textContent).toContain("This review has a matching flag.");
+    expect(submit.disabled).toBe(false);
+    expect(submit.textContent).toBe("Reject 1 review");
+  });
+
   it("forgets the rejection draft and selection when the review leaves and returns", async () => {
     const items = await queueOf(1);
     const { view, allBox, barButton } = await mountQueue(items, {});
@@ -628,7 +664,8 @@ describe("W0d bulk moderation: submit", () => {
     click(barButton(/Reject selected/) as HTMLButtonElement);
     const open = dialog()!;
     selectValue(open.querySelector("select")!, "personal_info");
-    click(byText(open, "button", "Reject 2 reviews"));
+    expect(open.textContent).toContain("1 stays in the queue.");
+    click(byText(open, "button", "Reject 1 review"));
     await settle();
     const rejection = (await store.getDecidedReview("rev-q-102")).decision;
     Object.assign(view.runtime, { revision: 1 });
@@ -769,7 +806,7 @@ describe("W0d bulk moderation: submit", () => {
     click(allBox());
     click(barButton(/Reject selected/) as HTMLButtonElement);
     const open = dialog()!;
-    selectValue(open.querySelector("select")!, "personal_info");
+    selectValue(open.querySelector("select")!, "spam_or_advertising");
     click(byText(open, "button", "Reject 1 review"));
     await settle();
     expect(view.container.textContent).toContain("1 rejected");

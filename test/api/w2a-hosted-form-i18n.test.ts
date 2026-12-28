@@ -89,6 +89,9 @@ describe("hosted review form language", () => {
     for (const locale of SUPPORTED_LOCALES) {
       const html = await (await handler(page(`${APP}/v1/collect/tok?lang=${locale}`))).text();
       const { submitErrors, checkReceipt, pendingReceipt, recovered } = JSON.parse(blobOf(html));
+      const retry = FORM_STRINGS[locale].client.tryAgain;
+      expect(retry, locale).toBeTruthy();
+      expect(html, locale).toContain(`id="retry-btn" hidden>${escapeHtml(retry)}</button>`);
       expect(checkReceipt, locale).toBe(FORM_STRINGS[locale].client.checkReceipt);
       expect(pendingReceipt, locale).toBe(FORM_STRINGS[locale].client.pendingReceipt);
       expect(recovered, locale).toBe(FORM_STRINGS[locale].client.recovered);
@@ -295,7 +298,8 @@ describe("hosted review form language", () => {
     const handler = handlerFor(makeView());
     const html = await (await handler(page(`${APP}/v1/collect/preview?lang=es`))).text();
     expect(langOf(html)).toEqual(["es", "ltr"]);
-    expect(html).toContain(escapeHtml(FORM_STRINGS.es.previewBanner));
+    expect(html).toContain('<p class="banner" role="note"><svg aria-hidden="true"');
+    expect(html).toContain("<strong>Vista previa:</strong> los envíos están desactivados");
     const he = await (
       await handler(page(`${APP}/v1/collect/preview`, { "accept-language": "he-IL,he;q=0.9" }))
     ).text();

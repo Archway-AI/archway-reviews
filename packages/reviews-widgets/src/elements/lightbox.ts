@@ -160,7 +160,6 @@ export class ArchwayMediaLightbox extends ArchwayElement {
         {
           type: "button",
           class: `ar-btn ${cls}`,
-          "aria-label": label,
           onClick: () => this.go(step),
         },
         label,
@@ -170,7 +169,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const prev = many ? nav("ar-lb-prev", "Previous", -1) : null;
     const next = many ? nav("ar-lb-next", "Next", 1) : null;
     // One live region for the whole open dialog, so a changed count is announced.
-    const count = h("span", { class: "ar-muted ar-lb-count", "aria-live": "polite" });
+    const count = h("span", { dir: "auto", class: "ar-muted ar-lb-count", "aria-live": "polite" });
     this.#view = { media, info, count, prev, next };
     this.mount(
       h(
@@ -203,7 +202,6 @@ export class ArchwayMediaLightbox extends ArchwayElement {
               {
                 type: "button",
                 class: "ar-btn ar-btn-primary ar-lb-close",
-                "aria-label": "Close",
                 onClick: () => this.close(),
               },
               "Close",
@@ -228,7 +226,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     view.info.replaceChildren(
       h(
         "strong",
-        null,
+        { dir: "auto" },
         title && productUrl ? h("a", { href: productUrl, part: "lightbox-product" }, title) : title,
       ),
       disclosureBadges(review, this.#showVerified, true),

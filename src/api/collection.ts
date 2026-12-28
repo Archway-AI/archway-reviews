@@ -152,7 +152,9 @@ body{margin:0;background:var(--surface);color:var(--ink);font:14px/1.43 "Instrum
 .panel{min-width:0}
 h1,h2{font-size:24px;font-weight:600;letter-spacing:-.025em;line-height:1.25;margin:0 0 4px}
 .lede{margin:0 0 20px;color:var(--body)}
-.banner{margin:0 0 16px;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--subtle);color:var(--body);font-size:13px}
+.banner strong{font-weight:600;color:var(--ink)}
+.banner svg{flex:none;margin-top:2px;color:light-dark(#92400E,#FBBF24)}
+.banner{display:flex;gap:8px;line-height:18px;margin:24px 0;padding:9px 12px;border:1px solid var(--line);border-radius:6px;background:var(--subtle);color:var(--body);font-size:13px}
 fieldset{min-width:0;margin:0 0 20px;padding:0;border:0}
 legend,.label{display:block;margin:0 0 8px;padding:0;font-size:13px;font-weight:500}
 .opt{font-weight:400;color:var(--muted)}
@@ -212,10 +214,14 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .reward strong{display:block;font-weight:500;color:var(--ink)}
 .reward p{margin:4px 0 0}
 .submit{display:block;width:100%;padding:10px 16px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+#retry-btn{background:var(--ink);color:var(--surface)}
+#retry-btn:not([hidden]) + #check-btn{margin-top:8px;background:var(--surface);color:var(--ink);border:1px solid var(--line)}
 .submit:disabled{opacity:.55;cursor:not-allowed}
 .submit:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#status.banner::before{content:"⚠";color:var(--danger);align-self:center}
+.status:empty{margin:0;min-height:0}
 .status{min-height:1.5em;margin:12px 0 0;font-size:15px}
-[data-tone="error"]{color:var(--danger)}
+[data-tone="error"]:not(.banner){color:var(--danger)}
 [data-tone="ok"]{color:var(--ok)}
 .done-view{text-align:center;margin:12vh auto 0;max-width:420px}
 .done-view:focus{outline:none}
@@ -269,9 +275,7 @@ const FORM_SCRIPT = `(function () {
   var count = byId("body-count");
   var displayName = byId("display-name");
   var status = byId("status");
-  var submitButton = byId("submit-btn");
-  var submitLabel = submitButton.textContent;
-  form.addEventListener("input", function () { submitButton.textContent = submitLabel; });
+  var retryBtn = byId("retry-btn");
   var fileInput = byId("media-input");
   var drop = byId("drop");
   var mediaList = byId("media-list");
@@ -332,7 +336,19 @@ const FORM_SCRIPT = `(function () {
   var busy = false;
   products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
 
-  function say(text, tone) { status.textContent = text; status.dataset.tone = tone || ""; }
+  function say(text, tone) {
+    status.dataset.tone = tone || "";
+    status.className = tone === "error" ? "banner" : "status";
+    status.textContent = text;
+    if (text === SUBMIT_ERRORS[0]) {
+      var lead = document.createElement("strong");
+      var message = document.createElement("span");
+      var end = text.search(/[.。！？!?]/);
+      lead.textContent = end < 0 ? text : text.slice(0, end + 1);
+      message.append(lead, text.slice(lead.textContent.length));
+      status.replaceChildren(message);
+    }
+  }
   function checked(list) {
     for (var i = 0; i < list.length; i++) if (list[i].checked) return list[i];
     return null;
@@ -727,6 +743,8 @@ const FORM_SCRIPT = `(function () {
     showIdea(writingIdea);
     checkBtn.hidden = !unconfirmed.has(currentProduct);
     checkBtn.disabled = busy;
+    retryBtn.hidden = busy || !unconfirmed.get(currentProduct)?.payload;
+    retryBtn.disabled = retryBtn.hidden;
     updateMode();
     if (cfg.preview === "1") byId("submit-btn").disabled = true;
   }
@@ -782,7 +800,17 @@ const FORM_SCRIPT = `(function () {
       say(SUBMIT_ERRORS.other, "error");
       return status.focus();
     }
-    unconfirmed.set(product, commandId);
+    unconfirmed.set(product, { id: commandId, payload: payload });
+    sendReview(product, commandId, payload);
+  });
+
+  retryBtn.addEventListener("click", function () {
+    var attempt = unconfirmed.get(currentProduct);
+    if (busy || cfg.preview === "1" || !attempt?.payload) return;
+    sendReview(currentProduct, attempt.id, attempt.payload, true);
+  });
+
+  function sendReview(product, commandId, payload, retry) {
     setBusy(true);
     say(msg.sending);
     requestJson(cfg.submitUrl, commandId, payload).then(function (res) {
@@ -796,9 +824,12 @@ const FORM_SCRIPT = `(function () {
           if (first) focusQuestion(first);
           return;
         }
-        if (res.status === 400 && document.documentElement.lang === "en") submitButton.textContent = "Try again";
         say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
         return;
+      }
+      if (res.status === 409) {
+        unconfirmed.set(product, { id: commandId });
+        if (retry && data?.error === "duplicate_submission") return checkReceipt(product, commandId, true);
       }
       if (!confirmedReview(res.status, data)) return keepDraft();
       clearAttempt(product);
@@ -814,17 +845,21 @@ const FORM_SCRIPT = `(function () {
     }, keepDraft).finally(function () {
       setBusy(false);
     });
-  });
+  }
 
-  checkBtn.addEventListener("click", async function () {
+  checkBtn.addEventListener("click", function () {
     var product = currentProduct;
-    var id = unconfirmed.get(product);
+    var id = unconfirmed.get(product)?.id;
     if (busy || !id || cfg.preview === "1") return;
     setBusy(true);
+    checkReceipt(product, id, false).finally(function () { setBusy(false); });
+  });
+
+  async function checkReceipt(product, id, automatic) {
     say(msg.waiting);
     try {
       var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
-      if ([401, 404, 410].includes(res.status)) {
+      if (!automatic && [401, 404, 410].includes(res.status)) {
         say(SUBMIT_ERRORS[res.status], "error");
         return status.focus();
       }
@@ -840,18 +875,17 @@ const FORM_SCRIPT = `(function () {
       }
     } catch {
       // Unknown outcome. Keep the same command for another explicit status check.
-    } finally {
-      setBusy(false);
     }
+    if (automatic) return keepDraft();
     say(msg.pendingReceipt, "error");
     status.focus();
-  });
+  }
 
   var saved = history.state && history.state.reviewAttempts;
   if (saved && cfg.preview !== "1") {
     products.forEach(function (product) {
       var id = saved[product.dataset.scope];
-      if (typeof id === "string" && id) unconfirmed.set(product, id);
+      if (typeof id === "string" && id) unconfirmed.set(product, { id: id });
     });
     var pending = products.find(function (product) { return unconfirmed.has(product); });
     if (pending) {
@@ -1108,7 +1142,7 @@ ${shopUrl ? `<a href="${escapeHtml(shopUrl)}" target="_blank" rel="noopener nore
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
-${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
+${preview ? `<p class="banner" role="note"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5 15 14H1Z M8 5v5 M8 11v1"/></svg><span><strong>${escapeHtml(s.previewLabel)}</strong> ${escapeHtml(s.previewBanner)}</span></p>` : ""}
 <form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-later-url="${escapeHtml(endpoints?.laterUrl ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
 <legend>${escapeHtml(s.yourItem)}</legend>
@@ -1164,8 +1198,9 @@ ${rewardBanner}
 <button class="submit" type="button" id="attach-btn" hidden disabled>${escapeHtml(s.attachFiles)}</button>
 <ul class="uploads" id="later-uploads" aria-label="${escapeHtml(s.uploadsLabel)}" tabindex="-1" aria-live="polite" hidden></ul>
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
-<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
+<button class="submit" type="button" id="retry-btn" hidden>${escapeHtml(s.client.tryAgain)}</button>
+<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
 </section>

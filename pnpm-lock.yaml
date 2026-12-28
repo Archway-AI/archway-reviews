@@ -27,6 +27,9 @@ importers:
       '@types/pg':
         specifier: 8.15.5
         version: 8.15.5
+      happy-dom:
+        specifier: 21.0.4
+        version: 21.0.4
       oxlint:
         specifier: 1.88.0
         version: 1.88.0

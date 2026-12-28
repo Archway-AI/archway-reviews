@@ -11,7 +11,6 @@ const DARK_TOKENS = `--_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212
  */
 export const BASE_CSS = `
 :host{
-  --_font:var(--ar-font-family,inherit);
   --_accent:var(--ar-accent,var(--archway-accent-color,#44403c));
   --_accent-text:var(--ar-accent-text,#fff);
   --_star:var(--ar-star-color,var(--archway-star-color,var(--_text)));
@@ -23,7 +22,7 @@ export const BASE_CSS = `
   --_muted:var(--ar-muted,#57534e);--_dim:var(--ar-muted,#78716c);
   --_radius:var(--ar-radius,10px);
   --_overlay:rgba(22,18,16,.32);
-  display:block;font-family:var(--_font);color:var(--_text);line-height:1.5;box-sizing:border-box
+  display:block;font-family:var(--ar-font-family,inherit);color:var(--_text);line-height:1.5;box-sizing:border-box
 }
 :host([hidden]){display:none!important}
 :host([theme=dark]){${DARK_TOKENS}}
@@ -47,8 +46,8 @@ button{cursor:pointer}
 .ar-icon-btn{display:inline-grid;place-items:center;width:40px;height:40px;border-radius:999px;border:1px solid var(--_border);background:var(--_bg)}
 .ar-muted{color:var(--_muted)}
 .ar-num{font-variant-numeric:tabular-nums}
-.ar-badges{display:inline-flex;flex-wrap:wrap;gap:.3rem}
-.ar-badge{display:inline-flex;align-items:center;gap:.25em;padding:.05rem .5rem;border-radius:999px;font-size:.75rem;font-weight:600;line-height:1.6;border:1px solid currentColor;overflow-wrap:anywhere}
+.ar-badges{display:inline-flex;align-items:center;flex-wrap:wrap;gap:.3rem}
+.ar-badge{display:inline-flex;align-items:center;gap:.25em;padding:.05rem .5rem;border-radius:999px;font-size:.75rem;font-weight:600;line-height:1.6;border:1px solid;overflow-wrap:anywhere}
 .ar-badge-verified{border:0;padding:0;font-weight:400}
 .ar-badge-insider,.ar-badge-incentive{color:var(--_text);background:var(--_surface);border-color:var(--_border)}
 .ar-error,.ar-empty{padding:1rem;border-radius:var(--_radius);background:var(--_surface);color:var(--_muted);margin:0}
@@ -86,6 +85,7 @@ export const CARD_CSS = `
 .ar-card{display:grid;gap:.55rem;padding:1.1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg);min-width:0}
 .ar-card-head,.ar-card-foot,.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
 .ar-card-head,.ar-card-foot,.ar-link{color:var(--_muted);font-size:13px;line-height:18px}
+.ar-card-head .ar-badge-verified{font:inherit}
 .ar-card-date:before,.ar-badge-verified:before{content:"· "}
 .ar-card-profile,.ar-card-product,.ar-card-tl{font-size:.8rem;color:var(--_muted)}
 .ar-card-profile,.ar-card-tl{margin:0}

@@ -95,6 +95,7 @@ try {
         {
           ...reviews[0],
           productId: "gallery",
+          productTitle: "A tall hat.",
           title: "A tall hat.",
           media: [
             { id: "photo", kind: "image", url: "/photo.svg" },
@@ -183,7 +184,8 @@ try {
     const check = card.locator(".ar-badge-verified");
     if (showVerifiedBadge) {
       const bounds = await check.boundingBox();
-      assert.ok(bounds && bounds.width > 0 && bounds.height > 0, "Verified badge is visible");
+      assert.ok(bounds && bounds.width > 0 && bounds.height === 18, "Verified label height");
+      assert.equal(await check.evaluate((el) => getComputedStyle(el).fontSize), "13px");
     } else {
       assert.equal(await check.count(), 0);
     }
@@ -380,6 +382,10 @@ try {
     await page.keyboard.press("Enter");
     const lightbox = page.locator("archway-media-lightbox");
     await lightbox.locator(".ar-badge").first().waitFor();
+    const product = lightbox.locator(".ar-lb-c strong");
+    assert.equal(await product.textContent(), "A tall hat.");
+    assert.ok(await endsOnRight(product), "Product name inherited RTL");
+    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-count")), "Photo count inherited RTL");
     assert.deepEqual(await lightbox.locator(".ar-badge").allTextContents(), labels);
     for (const badge of await lightbox.locator(".ar-badge").all()) assert(await badge.isVisible());
     await page.keyboard.press("Tab");

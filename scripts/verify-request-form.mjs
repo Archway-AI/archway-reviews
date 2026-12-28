@@ -239,9 +239,42 @@ async function verify(width, scheme) {
       gate.resolve();
       await browser("click", "label[for=rating-5]");
       await browser("fill", "#body", "Keeps the tea hot.");
+      await inspect(`(() => {
+        const send = window.fetch;
+        window.attempts = [];
+        window.fetch = async (url, options) => {
+          window.retryDuringSend = !document.querySelector("#retry-btn").hidden;
+          attempts.push([options.headers["idempotency-key"], options.body]);
+          if (attempts.length === 1) return new Response('{"error":"invalid_content"}', {status:400});
+          if (attempts.length === 2) throw new TypeError("offline");
+          return send(url, options);
+        };
+      })()`);
       await browser("click", "#submit-btn");
+      await browser("wait", "#status[data-tone=error]");
+      assert.equal(
+        await inspect("document.querySelector('#submit-btn').textContent"),
+        "Submit review",
+      );
+      await browser("fill", "#body", "The pot keeps tea hot.");
+
+      await browser("click", "#submit-btn");
+      await browser("wait", "#status[data-tone=error]");
+      assert.equal(await inspect("window.retryDuringSend"), false);
+      assert.equal(
+        await inspect("document.querySelector('#retry-btn:not([hidden])')?.textContent"),
+        "Try again",
+      );
+      await inspect(
+        "document.querySelector('#retry-btn').click(); document.querySelector('#retry-btn').click()",
+      );
       await browser("wait", "#done-view:not([hidden])");
       assert.equal(submissions.at(-1).input.productId, "p2");
+      const attempts = await inspect("window.attempts");
+      assert.equal(attempts.length, 3);
+      assert.ok(attempts[1][0]);
+      assert.notEqual(attempts[0][0], attempts[1][0]);
+      assert.deepEqual(attempts[2], attempts[1]);
       return;
     }
     if (width <= 640) {

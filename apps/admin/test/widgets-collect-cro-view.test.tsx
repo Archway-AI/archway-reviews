@@ -317,6 +317,26 @@ describe("CollectView", () => {
     updatedAt: new Date("2026-12-01T12:00:00Z"),
   };
 
+  it("shows Sent, 30 days on the schedule using analytics instead of current status", () => {
+    const html = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("collect", "requests")}
+        preload={
+          new Map<string, unknown>([
+            ["exportProfile", exported()],
+            ["getRequestHealth", { byState: { sent: 61 }, byExitReason: {} }],
+            ["getAnalytics:30d", { requests: { sent: 1204, reviewed: 31 } }],
+          ])
+        }
+      >
+        <CollectView />
+      </StudioProvider>,
+    );
+    expect(html).toContain("Sent, 30 days");
+    expect(html).toContain(">1,204<");
+    expect(html).toContain("2.6%");
+  });
+
   it("shows the saved reward next to the schedule without editing it", () => {
     const html = renderToStaticMarkup(
       <StudioProvider

@@ -549,6 +549,7 @@ export function BulkRejectDialog(props: {
       ? 0
       : props.items.filter((item) => selectableFlags(reason, item.review.pending.flags).length > 0)
           .length;
+  const remaining = props.items.length - backed;
   return (
     <Dialog open onOpenChange={props.onOpenChange}>
       <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto sm:max-w-[640px]">
@@ -563,7 +564,8 @@ export function BulkRejectDialog(props: {
           className="min-w-0 space-y-4"
           onSubmit={(event) => {
             event.preventDefault();
-            if (reason !== "" && !props.pending && !props.disabled) props.onSubmit(reason);
+            if (reason !== "" && backed > 0 && !props.pending && !props.disabled)
+              props.onSubmit(reason);
           }}
         >
           <Field
@@ -622,9 +624,14 @@ export function BulkRejectDialog(props: {
                 data-bulk-backed=""
                 className="text-[13px] leading-[18px] text-ds-muted tabular-nums"
               >
-                {backed} of {reviewCount(props.items.length)} {backed === 1 ? "has" : "have"} a
-                matching flag.{" "}
-                {backed < props.items.length ? "Reviews without one stay in Waiting." : ""}
+                {props.items.length === 1
+                  ? backed === 1
+                    ? "This review has a matching flag."
+                    : "This review has no matching flag. It stays in Waiting."
+                  : `${backed} of ${reviewCount(props.items.length)} ${backed === 1 ? "has" : "have"} a matching flag.`}
+                {props.items.length > 1 && remaining > 0
+                  ? ` ${remaining} ${remaining === 1 ? "stays" : "stay"} in the queue.`
+                  : null}
               </p>
             </>
           ) : null}
@@ -635,9 +642,13 @@ export function BulkRejectDialog(props: {
             <Button
               type="submit"
               variant="danger"
-              disabled={reason === "" || props.pending || props.disabled}
+              disabled={backed === 0 || props.pending || props.disabled}
             >
-              {props.pending ? "Saving…" : `Reject ${reviewCount(props.items.length)}`}
+              {props.pending
+                ? "Saving…"
+                : reason !== "" && backed === 0
+                  ? "Nothing to reject"
+                  : `Reject ${reviewCount(reason === "" ? props.items.length : backed)}`}
             </Button>
           </DialogFooter>
         </form>

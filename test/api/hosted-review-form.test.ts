@@ -871,7 +871,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
     expectHashOnlyCsp(html, res.headers.get("content-security-policy")!);
-    expect(html).toContain("Preview only. This test link cannot send a review.");
+    expect(html).toContain("<strong>Preview only</strong> This test link cannot send a review.");
     expect(html).toContain("<span>Your store</span>");
     expect(html).toMatch(/<button class="submit" type="submit" id="submit-btn" disabled>/);
     expect(html).toContain('data-submit-url=""');
