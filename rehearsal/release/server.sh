@@ -42,6 +42,7 @@ look() { # reads the database, $1 is the file for the answer
   db look > "$1.raw" 2>&1 && grep -qx LOOKED "$1.raw" || { grep -v '^PROBE ' "$1.raw" || true; rm -f "$1.raw"; return 1; }
   ( umask 077; sed -n 's/^PROBE //p' "$1.raw" > "$PROBE" ); grep -v '^PROBE ' "$1.raw" > "$1"; rm -f "$1.raw"; cat "$1"
 }
+must_read() { grep -oE '^store [0-9]+:|questions not on the card: [0-9]+|on shown reviews [0-9]+|Shopify connection: .*' "$1" || true; } # what a person reads before the switch
 db_step() { local r=0; db step > "$HERE/step.txt" 2>&1 || r=$?; cat "$HERE/step.txt"; [ $r = 0 ] && grep -qx "STEP DONE" "$HERE/step.txt"; } # a step that somebody stopped can end with 0
 API_ARGS="--max-old-space-size=512 --max-http-header-size=16384 src/runtime/server.ts"; STUDIO_ARGS="--max-old-space-size=384 --max-http-header-size=16384 apps/admin/src/studio/server.ts"
 starts_as_tried() { # the trial proves nothing if the services start with other words
@@ -64,11 +65,11 @@ try_studio() {
   wait_for -H "$H" $b/ && page_ok $b -H "$H" && serves "$NEW" $b -H "$H" || ok=no
   systemctl stop reviews-studio-try 2>/dev/null || true; [ $ok = yes ]
 }
+reads_same() { [ "$(probe "$1")" = "$2" ] || { say "the new version reads other reviews of a product"; return 1; }; }
 try_api() { # $1: the checksum of the probe. Its worker stays off.
   local ok=yes b=http://127.0.0.1:4498; say "try the new API on port 4498"
   try_one reviews-api-try 4498 reviews-api "$ETC/reviews-api.env" $API_ARGS || return 1
-  wait_for $b/readyz && api_ok $b || ok=no
-  if [ $ok = yes ] && [ "$(probe $b)" != "$1" ]; then say "the new version reads other reviews of a product"; ok=no; fi
+  wait_for $b/readyz && twice api_ok $b && twice reads_same $b "$1" || ok=no
   systemctl stop reviews-api-try 2>/dev/null || true; [ $ok = yes ]
 }
 
@@ -125,6 +126,8 @@ switch() {
   [ -n "$(find "$LOOKED" -mmin -1440)" ] || die "the preparation is older than a day. Prepare again."
   units_ok || die "a service is down before the switch"; live_is_known || die "the live version changed since prepare"; starts_as_tried || die "the services have changed"
   look "$HERE/looked-again.txt" || die "the database is not as expected. Nothing live has changed."; [ -s "$PROBE" ] || die "no shown review to check with"
+  ! grep -q 'NOTE, its address' "$HERE/looked-again.txt" || die "ratings would stop reaching Shopify. Nothing live has changed."
+  [ "$(must_read "$LOOKED")" = "$(must_read "$HERE/looked-again.txt")" ] || die "the answers that leave the cards or the Shopify connection changed since prepare. Nothing live has changed. Prepare again and read them."
   backup
   was=$(probe https://api.reviews.archwayai.com); [ -n "$was" ] || die "the reviews of a product cannot be read before the switch"
   try_studio || die "the new Studio does not work on the spare port. Nothing live has changed."
@@ -145,9 +148,9 @@ back() { # from every point. The database keeps its new files once the step is d
   if [ ! -d "$PREV" ]; then [ $AWAY = yes ] || live_is_known || die "there is nothing to go back from"; old_again; return; fi
   [ ! -d "$LIVE" ] || [ -e "$LIVE/$MARK" ] || die "the live version is a later one, this script must not replace it"
   say "going back to 88c457d"; systemctl stop $UNITS || true
-  if [ -d "$LIVE" ]; then mv "$LIVE" "$FAILED" || { start_units || true; die "the new version could not be moved away. It was started again. A person must look now."; }; fi; mv "$PREV" "$LIVE"; start_units || true; sleep "$PAUSE"
+  if [ -d "$LIVE" ]; then mv "$LIVE" "$FAILED" || { start_units || true; die "the new version could not be moved away. It was started again. A person must look now."; }; fi; mv "$PREV" "$LIVE" || true; start_units || true; sleep "$PAUSE"
   twice old_is_fine && say "BACK on the version before. Every check passed." || die "WENT BACK, BUT A CHECK FAILS. A person must look now."
   left_behind
 }
-status() { units_ok && say "services active"; ls -d "$OPT"/reviews*; public_ok && say "public addresses as before"; if live_is_known; then say "88c457d is live"; elif [ -e "$LIVE/$MARK" ]; then say "49be6e7 is live"; else say "another version is live"; fi; }
+status() { units_ok && say "services active"; ls -d "$OPT"/reviews*; public_ok && say "public addresses as before"; if live_is_known; then say "88c457d is live"; elif [ -e "$LIVE/$MARK" ]; then say "49be6e7 is live. After going back this would be left behind:"; TREE=$LIVE db after 2>&1 || say "the counts could not be read"; else say "another version is live"; fi; }
 case "${1:-}" in prepare|switch|back) exec 9> "$HERE/lock"; flock -n 9 || die "another step is running"; "$1";; status) status;; *) echo "prepare | switch | back | status"; exit 2;; esac

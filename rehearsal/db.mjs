@@ -127,6 +127,12 @@ async function main() {
       if (bad.n) stop(`file 0053 would refuse ${bad.n} questions`);
     }
     if (mode === "look") {
+      if (
+        !(await one(
+          "select rolsuper or pg_has_role(oid, 'pg_read_all_stats', 'usage') as yes from pg_roles where rolname = current_user",
+        )).yes
+      )
+        say("NOTE: this sign-in cannot see open transactions of others. One could block the step.");
       const open = await all(
         "select coalesce(nullif(application_name, ''), usename::text) as who, floor(extract(epoch from now() - xact_start))::int as s from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and backend_type = 'client backend' and usename is distinct from 'reviews_app' and xact_start is not null order by xact_start",
       );
@@ -180,7 +186,7 @@ async function main() {
     if (!same([await shown(), await states(), await ratings()], was))
       stop("the shown reviews, the states or the rating counts differ after the step");
     const parts = await as_tested("after");
-    await db.query("commit");
+    if ((await db.query("commit")).command !== "COMMIT") stop("the database did not keep the step");
     say(
       `database files: ${missing.length ? `${missing.length} files, ${missing[0].slice(0, 4)} to ${missing.at(-1).slice(0, 4)}` : "none left to run"}, in ${Date.now() - t} ms. Rights as in the runbook, ${parts} parts as in the rehearsal`,
     );
@@ -299,8 +305,12 @@ async function look(all, one) {
   say("LOOKED");
 }
 main().catch((e) => {
-  say(
-    `STOP: ${e.ours ? e.message : `${e.code ?? ""} ${String(e.message).replace(/postgres(ql)?:\/\/\S+/g, "<address>")}`.trim()}`,
-  );
+  // Only an error that PostgreSQL itself sent has a severity. The text of any other one can name the address of the database.
+  const text = e.severity
+    ? String(e.message).replace(/postgres(ql)?:\/\/\S+/g, "<address>")
+    : /^(Connection terminated|timeout expired)/.test(e.message)
+      ? "the connection to the database broke or was not made in time"
+      : `${e.name}, not sent by the database. Its text is left out, it can name the address`;
+  say(`STOP: ${e.ours ? e.message : `${e.code ?? ""} ${text}`.trim()}`);
   process.exitCode = 1;
 });

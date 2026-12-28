@@ -455,7 +455,14 @@ it("releases 49be6e77 over 88c457d9 and goes back", { timeout: 400_000 }, async 
   await f.pool.query(`do $$ begin execute format('grant %I to ${owner}', current_user); end $$`);
   const asOwner = new URL(urlOf(f.name));
   asOwner.searchParams.set("options", `-c role=${owner}`);
-  expect((await db("look", f.name, asOwner.toString())).code).toBe(0);
+  const plain = await db("look", f.name, asOwner.toString());
+  expect(plain.code).toBe(0);
+  expect(plain.out).toContain("cannot see open transactions of others");
+  // A connection that fails names no address, no user and no password.
+  const nowhere = await db("look", f.name, "postgres://some_user:some_word@127.0.0.1:1/some_db");
+  expect(nowhere.code).toBe(1);
+  expect(nowhere.out).toContain("STOP: ECONNREFUSED");
+  expect(nowhere.out).not.toMatch(/127\.0\.0\.1|some_/);
   await f.pool.query("create function public.not_ours() returns int language sql as 'select 1'");
   await f.pool.query(`grant create on schema public to ${other}`);
   await f.pool.query(`alter function public.not_ours() owner to ${other}`);
