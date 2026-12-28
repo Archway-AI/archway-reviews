@@ -1,39 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
-import type pg from "pg";
-import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
-import type { Clock } from "../domain/deadline.ts";
-import { feedTransition } from "../domain/feed.ts";
-import {
-  renderGoogleProductReviewsFeedV24,
-  type GoogleFeedReviewItem,
-} from "../domain/google-feed.ts";
-import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
-import { insiderLabel } from "../domain/syndication-feed.ts";
+import { renderGoogleProductReviewsFeedV24 } from "../domain/google-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import { activeProfileRevision } from "../store/profiles.ts";
-import { markFeedEntriesSent } from "../store/reviews.ts";
-import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
-import {
-  catalogFeedFields,
-  resolveCatalogOrEmpty,
-  type CatalogResolver,
-} from "./catalog-and-media-import.ts";
+import { assertTenantActive } from "../store/tenants.ts";
+import { readFeedSnapshot, type FeedSnapshotDeps } from "./feed-snapshot.ts";
 import type { ReviewCore } from "./review-core.ts";
-import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 
-export interface GoogleFeedServiceDeps {
-  readonly pool: pg.Pool;
-  readonly clock: Clock;
+export interface GoogleFeedServiceDeps extends FeedSnapshotDeps {
   readonly core: Pick<ReviewCore, "exportProfile">;
-  readonly getEntitlements?: GetEntitlements;
-  /** Real product title, handle URL, SKU, GTIN, MPN and brand. Without it feeds use the product ID. */
-  readonly catalog?: Pick<CatalogResolver, "resolveProducts">;
-  /** How long a feed waits for the catalog. Default 5 s. */
-  readonly catalogTimeoutMs?: number;
-  /** Told when a catalog lookup fails; the feed still renders with product IDs. */
-  readonly onCatalogError?: (error: unknown) => void;
 }
 
 export interface GoogleFeedService {
@@ -92,109 +67,12 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       );
       const tenantId = tokenRow.rows[0]?.tenant_id;
       if (!tenantId) return null;
-      const entitlements = await deps.getEntitlements?.(tenantId);
-      if (entitlements && !allowsSyndicationChannel(entitlements, "google_v2_4")) return null;
-
-      // The transaction loads rows and records the send. Shopify I/O happens after it commits, so
-      // no pooled connection waits on the catalog.
-      const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-        // The token lookup ran before this transaction: the shop may have ended since.
-        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
-        const prof = await activeProfileRevision(db, tenantId);
-        const storefrontBase =
-          trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
-          (prof?.profile.host.shopDomain
-            ? `https://${prof.profile.host.shopDomain}`
-            : "https://store.example.com");
-        const publisherName =
-          prof?.profile.requestPolicy.senderName ?? prof?.profile.host.shopDomain ?? "Merchant";
-
-        // Include every published product review AND every Machine 3 `sent_as_spam` review (§8).
-        const { rows } = await db.query<{
-          reviewId: string;
-          productId: string;
-          rating: number;
-          title: string | null;
-          body: string;
-          authorName: string | null;
-          verified: boolean;
-          collectionMethod: "post_fulfillment" | "unsolicited";
-          orderId: string | null;
-          incentive: { kind?: string; disclosed?: boolean };
-          affiliation: "none" | "employee" | "affiliated";
-          submittedAt: Date;
-          feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn";
-        }>(
-          `select
-             r.id as "reviewId",
-             r.product_id as "productId",
-             v.rating,
-             v.title,
-             v.body,
-             r.author_display_name as "authorName",
-             (r.app_verification_status = 'verified_buyer') as verified,
-             r.collection_method as "collectionMethod",
-             r.order_id as "orderId",
-             r.incentive,
-             r.affiliation::text as affiliation,
-             r.submitted_at as "submittedAt",
-             f.state as "feedState"
-           from review r
-           join feed_entry f on f.review_id = r.id and f.tenant_id = r.tenant_id
-           join review_revision v
-             on v.review_id = r.id and v.n = coalesce(r.published_revision, r.current_revision)
-           where r.tenant_id = $1
-             and r.subject_kind = 'product'
-             and r.product_id is not null
-             and (
-               (r.state = 'published' and v.body <> '' and f.state in ('not_sent', 'sent'))
-               or f.state = 'sent_as_spam'
-             )
-           order by r.submitted_at asc, r.id asc`,
-          [tenantId],
-        );
-
-        const notSentIds = rows.filter((r) => r.feedState === "not_sent").map((r) => r.reviewId);
-        if (notSentIds.length > 0) {
-          const next = feedTransition("not_sent", "enter_feed");
-          if (next.ok && next.to === "sent") {
-            await markFeedEntriesSent(db, { tenantId, reviewIds: notSentIds, now });
-          }
-        }
-        return { rows, storefrontBase, publisherName };
+      const snapshot = await readFeedSnapshot(deps, tenantId, "google_v2_4", {
+        kind: "pull",
+        tokenHash,
+        recordExport: false,
       });
-
-      if (!loaded) return null;
-      const { rows, storefrontBase, publisherName } = loaded;
-      const catalog = await resolveCatalogOrEmpty(
-        deps.catalog,
-        tenantId,
-        rows.map((r) => r.productId),
-        {
-          ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
-          ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
-        },
-      );
-      const items: GoogleFeedReviewItem[] = rows.map((r) => ({
-        reviewId: r.reviewId,
-        reviewerName: r.authorName,
-        timestampIso: r.submittedAt.toISOString(),
-        title: r.title,
-        content: r.body,
-        ...catalogFeedFields(r.productId, catalog.get(r.productId), {
-          storefrontBase,
-          publisherName,
-        }),
-        rating: r.rating,
-        isVerifiedPurchase: r.verified,
-        collectionMethod: r.collectionMethod,
-        transactionId: r.orderId,
-        isIncentivized: isIncentivizedReview(r.incentive),
-        incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
-        isSpam: r.feedState === "sent_as_spam",
-        insiderLabel: insiderLabel(r.affiliation),
-      }));
-      return renderGoogleProductReviewsFeedV24({ publisherName, reviews: items });
+      return snapshot ? renderGoogleProductReviewsFeedV24(snapshot) : null;
     },
   };
 }

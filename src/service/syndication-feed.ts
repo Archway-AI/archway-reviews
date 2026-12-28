@@ -1,46 +1,23 @@
 import { createHash, randomBytes } from "node:crypto";
-import type pg from "pg";
-import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
-import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { feedTransition } from "../domain/feed.ts";
-import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
 import {
   DEFAULT_SYNDICATION_EXPORTERS,
-  insiderLabel,
   SYNDICATION_CHANNELS,
   isSyndicationChannel,
   type SyndicationChannel,
   type SyndicationFeedExporter,
   type SyndicationReviewRecord,
 } from "../domain/syndication-feed.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
-import { activeProfileRevision } from "../store/profiles.ts";
-import { markFeedEntriesSent } from "../store/reviews.ts";
-import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
-import { trimTrailingSlashes } from "../domain/base-url.ts";
-import {
-  catalogFeedFields,
-  resolveCatalogOrEmpty,
-  type CatalogProductMeta,
-  type CatalogResolver,
-} from "./catalog-and-media-import.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
+import { PRODUCT_REVIEW_SOURCE, readFeedSnapshot, type FeedSnapshotDeps } from "./feed-snapshot.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
 
-export interface SyndicationFeedServiceDeps {
-  readonly pool: pg.Pool;
-  readonly clock: Clock;
+export interface SyndicationFeedServiceDeps extends FeedSnapshotDeps {
   /** Replaces the built-in exporters; one exporter per channel. */
   readonly exporters?: readonly SyndicationFeedExporter[];
-  readonly getEntitlements?: GetEntitlements;
-  /** Real product title, handle URL, SKU, GTIN, MPN and brand. Without it feeds use the product ID. */
-  readonly catalog?: Pick<CatalogResolver, "resolveProducts">;
-  /** How long a feed or page waits for the catalog. Default 5 s. */
-  readonly catalogTimeoutMs?: number;
-  /** Told when a catalog lookup fails; the feed still renders with product IDs. */
-  readonly onCatalogError?: (error: unknown) => void;
 }
 
 export interface SyndicationFeedService {
@@ -60,7 +37,7 @@ export interface SyndicationFeedService {
   listChannelStatus(
     tenantId: string,
   ): Promise<Record<SyndicationChannel, SyndicationChannelStatus>>;
-  /** Keyset-paged cursor over the channel's reviews, one short transaction per page. */
+  /** Keyset-paged cursor over the channel's reviews, catalog lookups run outside the page transaction. */
   streamPublishedReviews(
     tenantId: string,
     channel: SyndicationChannel,
@@ -74,29 +51,6 @@ export interface SyndicationChannelStatus {
   readonly publishedReviewCount: number;
 }
 
-interface ReviewRow {
-  reviewId: string;
-  productId: string;
-  rating: number;
-  title: string | null;
-  body: string;
-  authorName: string | null;
-  verified: boolean;
-  collectionMethod: "post_fulfillment" | "unsolicited";
-  orderId: string | null;
-  incentive: { kind?: string; disclosed?: boolean } | null;
-  affiliation: "none" | "employee" | "affiliated";
-  submittedAt: Date;
-  feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn" | null;
-  replyBody: string | null;
-  replyAt: Date | null;
-}
-
-interface FeedContext {
-  readonly storefrontBase: string;
-  readonly publisherName: string;
-}
-
 function hashFeedToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
@@ -108,108 +62,6 @@ function requireChannel(channel: string): SyndicationChannel {
   return channel;
 }
 
-async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
-  const prof = await activeProfileRevision(db, tenantId);
-  const storefrontBase =
-    trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
-    (prof?.profile.host.shopDomain
-      ? `https://${prof.profile.host.shopDomain}`
-      : "https://store.example.com");
-  const publisherName =
-    prof?.profile.requestPolicy.senderName ?? prof?.profile.host.shopDomain ?? "Merchant";
-  return { storefrontBase, publisherName };
-}
-
-/**
- * Published product reviews in (submitted_at, id) order. Google v2.4 also carries Machine 3
- * `sent_as_spam` entries so Google learns of the removal. No rating filter, ever.
- */
-async function loadReviewRows(
-  db: Db,
-  tenantId: string,
-  channel: SyndicationChannel,
-  page?: { readonly afterReviewId: string | null; readonly limit: number },
-): Promise<ReviewRow[]> {
-  const params: unknown[] = [tenantId, channel === "google_v2_4"];
-  let cursorSql = "";
-  if (page?.afterReviewId) {
-    // Cursor by review id: the database compares its own microsecond timestamp, not a JS Date.
-    params.push(page.afterReviewId);
-    cursorSql = `and (r.submitted_at, r.id) >
-      (select c.submitted_at, c.id from review c where c.tenant_id = $1 and c.id = $${params.length}::uuid)`;
-  }
-  let limitSql = "";
-  if (page) {
-    params.push(page.limit);
-    limitSql = `limit $${params.length}`;
-  }
-  const { rows } = await db.query<ReviewRow>(
-    `select
-       r.id as "reviewId",
-       r.product_id as "productId",
-       v.rating,
-       v.title,
-       v.body,
-       r.author_display_name as "authorName",
-       (r.app_verification_status = 'verified_buyer') as verified,
-       r.collection_method as "collectionMethod",
-       r.order_id as "orderId",
-       r.incentive,
-       r.affiliation::text as affiliation,
-       r.submitted_at as "submittedAt",
-       f.state::text as "feedState",
-       rp.body as "replyBody",
-       rp.posted_at as "replyAt"
-     from review r
-     left join feed_entry f on f.review_id = r.id and f.tenant_id = r.tenant_id
-     join review_revision v
-       on v.review_id = r.id and v.n = coalesce(r.published_revision, r.current_revision)
-     left join lateral (
-       select body, posted_at from reply
-       where reply.tenant_id = r.tenant_id and reply.review_id = r.id and reply.shown_on_site
-       order by posted_at desc limit 1
-     ) rp on true
-     where r.tenant_id = $1
-       and r.subject_kind = 'product'
-       and r.product_id is not null
-       and (
-         (r.state = 'published' and v.body <> '' and (f.state in ('not_sent', 'sent') or (not $2 and f.state is null)))
-         or ($2 and f.state = 'sent_as_spam')
-       )
-       ${cursorSql}
-     order by r.submitted_at asc, r.id asc
-     ${limitSql}`,
-    params,
-  );
-  return rows;
-}
-
-function toRecord(
-  r: ReviewRow,
-  ctx: FeedContext,
-  meta: CatalogProductMeta | undefined,
-): SyndicationReviewRecord {
-  return {
-    reviewId: r.reviewId,
-    reviewerName: r.authorName,
-    timestampIso: r.submittedAt.toISOString(),
-    title: r.title,
-    content: r.body,
-    ...catalogFeedFields(r.productId, meta, ctx),
-    rating: r.rating,
-    upc: null,
-    isVerifiedPurchase: r.verified,
-    collectionMethod: r.collectionMethod,
-    transactionId: r.orderId,
-    isIncentivized: isIncentivizedReview(r.incentive),
-    incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
-    isSpam: r.feedState === "sent_as_spam",
-    insiderLabel: insiderLabel(r.affiliation),
-    merchantReply:
-      r.replyBody && r.replyAt ? { body: r.replyBody, atIso: r.replyAt.toISOString() } : null,
-  };
-}
-
 export function createSyndicationFeedService(
   deps: SyndicationFeedServiceDeps,
 ): SyndicationFeedService {
@@ -217,21 +69,6 @@ export function createSyndicationFeedService(
   const exporters = new Map<SyndicationChannel, SyndicationFeedExporter>();
   for (const exporter of deps.exporters ?? DEFAULT_SYNDICATION_EXPORTERS) {
     exporters.set(exporter.channel, exporter);
-  }
-
-  function lookupCatalog(
-    tenantId: string,
-    rows: readonly ReviewRow[],
-  ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
-    return resolveCatalogOrEmpty(
-      deps.catalog,
-      tenantId,
-      rows.map((r) => r.productId),
-      {
-        ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
-        ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
-      },
-    );
   }
 
   return {
@@ -268,46 +105,26 @@ export function createSyndicationFeedService(
       const now = clock.now();
       // `feed_token` is under FORCE RLS and no tenant is known yet, so resolve through the narrow
       // SECURITY DEFINER lookup (migration 0009) that NOBYPASSRLS application roles may call.
+      const tokenHash = hashFeedToken(token);
       const tokenRow = await pool.query<{ tenant_id: string; channel: string }>(
         "select tenant_id, channel from resolve_feed_token($1, $2, $3)",
-        [hashFeedToken(token), expectedChannel ?? null, now],
+        [tokenHash, expectedChannel ?? null, now],
       );
       const found = tokenRow.rows[0];
       if (!found || !isSyndicationChannel(found.channel)) return null;
       const { tenant_id: tenantId, channel } = found;
       const exporter = exporters.get(channel);
       if (!exporter) return null;
-      const entitlements = await deps.getEntitlements?.(tenantId);
-      if (entitlements && !allowsSyndicationChannel(entitlements, channel)) return null;
-
-      const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-        // The token lookup ran before this transaction: the shop may have ended since.
-        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
-        const ctx = await feedContext(db, tenantId);
-        const rows = await loadReviewRows(db, tenantId, channel);
-        if (channel === "google_v2_4") {
-          // Machine 3 tracks what Google has received, so only the Google channel moves it.
-          const notSentIds = rows.filter((r) => r.feedState === "not_sent").map((r) => r.reviewId);
-          if (notSentIds.length > 0) {
-            const next = feedTransition("not_sent", "enter_feed");
-            if (next.ok && next.to === "sent") {
-              await markFeedEntriesSent(db, { tenantId, reviewIds: notSentIds, now });
-            }
-          }
-        }
-        await db.query(
-          `insert into syndication_export_log (tenant_id, channel, review_count, exported_at)
-           values ($1, $2, $3, $4)`,
-          [tenantId, channel, rows.length, now],
-        );
-        return { ctx, rows };
+      const snapshot = await readFeedSnapshot(deps, tenantId, channel, {
+        kind: "pull",
+        tokenHash,
+        recordExport: true,
       });
-
-      if (!loaded) return null;
-      // Shopify I/O runs after the transaction commits, so no pooled connection waits on it.
-      const catalog = await lookupCatalog(tenantId, loaded.rows);
-      const reviews = loaded.rows.map((r) => toRecord(r, loaded.ctx, catalog.get(r.productId)));
-      const body = exporter.render({ publisherName: loaded.ctx.publisherName, reviews });
+      if (!snapshot) return null;
+      const body = exporter.render({
+        publisherName: snapshot.publisherName,
+        reviews: snapshot.reviews,
+      });
       return { channel, contentType: exporter.contentType, body };
     },
 
@@ -330,10 +147,9 @@ export function createSyndicationFeedService(
         } = await db.query<{ google: number; other: number }>(
           `select count(*) filter (where f.state in ('not_sent', 'sent'))::int as google,
              count(*) filter (where f.state is null or f.state in ('not_sent', 'sent'))::int as other
-           from review r
-           left join feed_entry f on f.review_id = r.id and f.tenant_id = r.tenant_id
+           ${PRODUCT_REVIEW_SOURCE}
            where r.tenant_id = $1 and r.subject_kind = 'product' and r.product_id is not null
-             and r.state = 'published'`,
+             and r.state = 'published' and v.body <> ''`,
           [tenantId],
         );
         const byChannel = new Map(tokens.map((row) => [row.channel, row]));
@@ -356,23 +172,19 @@ export function createSyndicationFeedService(
       requireChannel(channel);
       const limit = Math.max(1, Math.floor(pageSize));
       let afterReviewId: string | null = null;
-      let ctx: FeedContext | null = null;
+      let generation: string | undefined;
       while (true) {
-        const page: { ctx: FeedContext; rows: ReviewRow[] } = await withTenantTransaction(
-          pool,
-          tenantId,
-          async (db) => ({
-            ctx: ctx ?? (await feedContext(db, tenantId)),
-            rows: await loadReviewRows(db, tenantId, channel, { afterReviewId, limit }),
-          }),
-        );
-        ctx = page.ctx;
-        // Resolved after the page's transaction and before yielding; the resolver cache dedupes
-        // products that repeat across pages.
-        const catalog = await lookupCatalog(tenantId, page.rows);
-        for (const r of page.rows) yield toRecord(r, ctx, catalog.get(r.productId));
-        const last = page.rows.at(-1);
-        if (!last || page.rows.length < limit) return;
+        const page = await readFeedSnapshot(deps, tenantId, channel, {
+          kind: "stream",
+          generation,
+          afterReviewId,
+          limit,
+        });
+        if (!page) return;
+        generation = page.generation;
+        yield* page.reviews;
+        const last = page.reviews.at(-1);
+        if (!last || page.reviews.length < limit) return;
         afterReviewId = last.reviewId;
       }
     },
