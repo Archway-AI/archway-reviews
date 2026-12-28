@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { databaseRoleProblems } from "../../src/runtime/server.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createTestDb, reviewsAppPool, TestPool, type TestDb } from "../support/db.ts";
 import { createWorld, reviewInput, type World } from "../support/world.ts";
@@ -184,6 +185,23 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     ]);
   });
 
+  it("runs on PG18 with the startup grants and the original trigger execution boundary", async () => {
+    expect(
+      (
+        await w.pool.query(
+          "select current_setting('server_version_num')::int between 180000 and 189999 as is_pg18",
+        )
+      ).rows,
+    ).toEqual([{ is_pg18: true }]);
+    expect(await databaseRoleProblems(appPool, { video: true })).toEqual([]);
+    const triggerAccess = await w.pool.query(`
+      select has_function_privilege(
+        'reviews_app', 'public.reviews_tenant_redacted_clear_sync_state()', 'execute'
+      ) as app_execute
+    `);
+    expect(triggerAccess.rows).toEqual([{ app_execute: false }]);
+  });
+
   it("enforces two-tenant isolation under reviews_app via dual-write, canonical-only, and legacy-only scopes", async () => {
     const roleCheck = await appPool.query<{
       role: string;
@@ -317,7 +335,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     expect(afterSavepoint).toEqual({ pid: pidA, tenants: [tenantB] });
   });
 
-  it("covers all public tables with comments, rewrites standard tenant policies, and preserves 0009/0017/0023 predicates", async () => {
+  it("covers all public tables with comments and preserves specialized authorization predicates", async () => {
     const missingComments = await w.pool.query<{ table_name: string }>(`
       select c.relname as table_name
       from pg_class c
@@ -330,7 +348,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     `);
     expect(missingComments.rows).toEqual([]);
 
-    // Only the 4 specialized 0009/0017/0023 policies still reference current_setting directly.
+    // The four specialized policies still read their independent opt-in settings directly.
     const rawPolicies = await w.pool.query<{ relname: string; polname: string }>(`
       select c.relname, p.polname
       from pg_policy p
@@ -357,6 +375,42 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       order by array_position(i.indkey, a.attnum)
     `);
     expect(pkCols.rows.map((r) => r.attname)).toEqual(["tenant_id", "workspace_id", "event_id"]);
+  });
+
+  it("routes both workflow policy clauses through the tenant helper and removes other legacy GUC reads", async () => {
+    const workflow = await w.pool.query<{ using: string; with_check: string }>(`
+      select pg_get_expr(polqual, polrelid) as using,
+             pg_get_expr(polwithcheck, polrelid) as with_check
+      from pg_policy
+      where polrelid = 'public.workflow_runs'::regclass
+        and polname = 'workflow_runs_workspace_isolation'
+    `);
+    expect(workflow.rows).toHaveLength(1);
+    const policy = workflow.rows[0]!;
+    expect(policy.using).toMatch(
+      /workspace_id = \(\(\s*SELECT (?:public\.)?archway_tenant_id\(\) AS archway_tenant_id\)\)::text/,
+    );
+    expect(policy.using).toContain(
+      "OR (current_setting('app.workflow_worker'::text, true) = 'true'::text)",
+    );
+    expect(policy.with_check).toBe(policy.using);
+
+    const legacyReferences = await w.pool.query(`
+      with definitions as (
+        select p.oid::regprocedure::text as object_name,
+               case when p.prokind in ('f', 'p') then pg_get_functiondef(p.oid) end as definition
+        from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname not in ('pg_catalog', 'information_schema')
+          and p.oid <> 'public.archway_tenant_id()'::regprocedure
+        union all
+        select polrelid::regclass::text || '.' || polname,
+               concat_ws(' ', pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid))
+        from pg_policy
+      )
+      select object_name from definitions where strpos(lower(definition), 'app.tenant_id') > 0
+    `);
+    expect(legacyReferences.rows).toEqual([]);
   });
 
   it("matches committed migrations/schema.sql with zero drift on live PostgreSQL 18", () => {
