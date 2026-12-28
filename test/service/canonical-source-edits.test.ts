@@ -10,7 +10,7 @@ import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld, DAY, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const csv = [
   "reviewId,productId,rating,body,status,dateCreated,name",
@@ -136,7 +136,7 @@ async function fixture(w: World, pool: World["pool"], host: (typeof hosts)[numbe
       expect(await state()).toEqual(before);
     }
   }
-  return { id, core, importer, canonical, page, snapshot, expectNoChange };
+  return { id, core, importer, canonical, page, snapshot, state, expectNoChange };
 }
 
 it.each(hosts)(
@@ -285,6 +285,128 @@ it.each(hosts)(
   },
 );
 
+it.each(hosts)(
+  "holds offline reviews on disputed Okendo restrictions even without a newer timestamp on %s",
+  async (host) => {
+    const w = await createWorld();
+    const pool = await reviewsAppPool(w.pool);
+    try {
+      const { id, core, importer, canonical, state } = await fixture(w, pool, host);
+      const stale = "2026-11-01T00:00:00Z";
+      const equal = w.clock.now().toISOString();
+      const spam = { ...ambiguous, status: "spam" };
+      const rejected = { ...ambiguous, status: "rejected" };
+      // The same three withdrawals cover older, equal and absent watermarks.
+      // Existing holds survive. A public review awaits explicit resolution.
+      const cases = [
+        ["pending", softDelete, stale, "hidden"],
+        ["pending", softDelete, equal, "hidden"],
+        ["pending", softDelete, null, "hidden"],
+        ["pending", spam, stale, "hidden"],
+        ["pending", spam, equal, "hidden"],
+        ["pending", spam, null, "hidden"],
+        ["pending", rejected, stale, "rejected"],
+        ["pending", rejected, equal, "rejected"],
+        ["pending", rejected, null, "rejected"],
+        ["archived", softDelete, equal, "archived"],
+        ["rejected", spam, null, "rejected"],
+        ["locally rejected", softDelete, stale, "hidden"],
+        ["locally unpublished", rejected, null, "rejected"],
+        ["published", softDelete, stale, null],
+        ["published", spam, equal, null],
+        ["published", rejected, null, null],
+      ] as const;
+      const lines = ["reviewId,productId,rating,body,status,dateCreated,name"];
+      const holds = new Map<string, string | null>();
+      const records = cases.map(([initial, input, source_updated_at, hold], i) => {
+        const status =
+          initial === "locally rejected"
+            ? "pending"
+            : initial === "locally unpublished"
+              ? "published"
+              : initial;
+        for (const ref of [`a-${i}`, `b-${i}`]) {
+          lines.push(`${ref},17,${(i % 5) + 1},Original text ${i}.,${status},2026-01-01,Anonymous`);
+          holds.set(ref, hold);
+        }
+        return { ...input, external_id: `b-${i}`, source_updated_at };
+      });
+      const first = await importer.importOkendoCsv(id, lines.join("\n"));
+      expect(first.counts).toMatchObject({
+        created: cases.length,
+        merged: cases.length,
+        conflicts: cases.length,
+      });
+      const seeded = await state();
+      expect(seeded.history.rows).toHaveLength(holds.size);
+      for (const [i, [initial]] of cases.entries()) {
+        const pair = seeded.history.rows.filter(
+          (r) => r.source_id === `a-${i}` || r.source_id === `b-${i}`,
+        );
+        expect(pair).toHaveLength(2);
+        expect(pair[0]!.id).toBe(pair[1]!.id);
+        if (initial === "locally rejected" || initial === "locally unpublished") {
+          await w.decide(
+            id,
+            pair[0]!.id,
+            {
+              action: initial === "locally rejected" ? "reject" : "unpublish",
+              reason: "unrelated",
+              evidence: { kind: "span", quote: `Original text ${i}.` },
+            },
+            lead,
+            `local-decision-${i}`,
+          );
+          continue;
+        }
+        expect(pair[0]).toMatchObject({
+          state: initial === "published" ? "published" : "pending",
+          held_back_as: initial === "archived" || initial === "rejected" ? initial : null,
+        });
+      }
+      const before = await state();
+      expect(before.visible.summary.count).toBe(3);
+      const ndjson = records.map((record) => JSON.stringify(record)).join("\n");
+      const preview = await canonical.importCanonicalNdjson(id, { ndjson, dryRun: true });
+      expect(preview).toEqual({
+        accepted: 0,
+        created: 0,
+        updated: 0,
+        skippedStale: 0,
+        skippedDecided: 0,
+        rejected: records.length,
+        errors: records.map((_, index) => ({
+          index,
+          line: index + 1,
+          code: "shared_source_review",
+          field: "external_id",
+          message: "Reconcile conflicting source identities before applying this record.",
+        })),
+      });
+      expect(await state()).toEqual(before);
+      const held = {
+        ...before,
+        history: {
+          ...before.history,
+          rows: before.history.rows.map((r) => ({ ...r, held_back_as: holds.get(r.source_id!) })),
+        },
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(await canonical.importCanonicalNdjson(id, { ndjson })).toEqual(preview);
+        expect(await state()).toEqual(held);
+      }
+      w.clock.advance(13 * DAY);
+      expect(await core.sweepModerationAlerts(id)).toEqual([]);
+      w.clock.advance(7 * DAY);
+      expect(await core.sweepDeadlines(id)).toEqual([]);
+      expect(await state()).toEqual(held);
+    } finally {
+      await pool.end();
+      await w.close();
+    }
+  },
+);
+
 const links = hosts.flatMap((host) => [
   { host, first: "yotpo_csv", second: "okendo_csv" } as const,
   { host, first: "okendo_csv", second: "judgeme_csv" } as const,
@@ -383,6 +505,7 @@ it.each(hosts)(
       const later = { ...ambiguous, source_updated_at: "2026-12-04T00:00:00Z" };
       w.clock.advance(DAY);
       await expectNoChange(later, "stale");
+      await expectNoChange(softDelete, "stale");
       const jobs = await core.outbox(id);
       await core.markOutboxDone(
         id,
@@ -392,6 +515,7 @@ it.each(hosts)(
       expect((await core.tombstoneHits(id, { refs })).refs).toEqual(refs);
       expect((await snapshot()).rows.every((r) => r.source_id === null)).toBe(true);
       await expectNoChange(later, "stale");
+      await expectNoChange(softDelete, "stale");
     } finally {
       await pool.end();
       await w.close();
