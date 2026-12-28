@@ -198,6 +198,7 @@ type LocalCheck = {
   host?: (typeof hosts)[number];
   tasks: string[];
   stage?: string;
+  implementation?: { description: string; source: string };
   scope: string;
   files: string[];
 };
@@ -1098,6 +1099,11 @@ export const localChecks: LocalCheck[] = [
   {
     id: "A02",
     tasks: ["Find products with few reviews"],
+    implementation: {
+      description:
+        "Partial · Count products below a chosen review threshold in a reconciled catalog.",
+      source: "docs/rating-files.md#find-products-with-few-reviews",
+    },
     scope:
       "Offline Rust report for receipt-pinned synthetic catalogs. Explicit zero counts and a strict threshold across all five buckets. Any discrepancy withholds the product results. No live catalog discovery, installed store or merchant dashboard.",
     files: ["tools/reviews-ratings/tests/coverage.rs"],

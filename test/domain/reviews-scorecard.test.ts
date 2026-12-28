@@ -154,12 +154,17 @@ it("keeps current fixture pointers separate from build results and host verifica
     expect(coverage[0]).toMatchObject({
       id: "A02",
       stage: "",
+      implementation: expect.stringContaining("reconciled catalog"),
+      implementationSource: "docs/rating-files.md#find-products-with-few-reviews",
       regressionFiles: ["tools/reviews-ratings/tests/coverage.rs"],
       localScope: expect.stringContaining("Offline Rust report"),
     });
     expect(files("Identify emerging defects")).not.toContain(
       "tools/reviews-ratings/tests/coverage.rs",
     );
+    expect(rows.find((row) => row.task === "Identify emerging defects")).toMatchObject({
+      implementationSource: "docs/reviews-parity.md",
+    });
     const shopify = host === "Shopify Plus";
     expect(files("Import marketplace content")).toEqual(
       shopify
