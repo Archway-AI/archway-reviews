@@ -210,7 +210,7 @@ export function useProfileExport() {
   return useResource<ProfileExport>(PROFILE_EXPORT_KEY, () => client.exportProfile());
 }
 
-export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
+export function PlanChangeList(props: { readonly plan: ProfilePlan; readonly schedule?: boolean }) {
   if (props.plan.changes.length === 0)
     return (
       <p className="text-sm text-ds-muted">
@@ -233,7 +233,18 @@ export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
         <tbody>
           {props.plan.changes
             .flatMap(widgetThemePlanChanges)
-            .map(describeChange)
+            .map((change) => {
+              const row = describeChange(change);
+              if (!props.schedule || change.path !== "requestPolicy.delayDays") return row;
+              const days = (value: string) =>
+                /^\d+$/.test(value) ? value + (value === "1" ? " day" : " days") : value;
+              return {
+                ...row,
+                label: "First email",
+                before: days(row.before),
+                after: days(row.after),
+              };
+            })
             .map((c) => (
               <tr key={c.path} className="border-t border-ds-line">
                 <td className="py-2">{c.label}</td>
@@ -429,15 +440,15 @@ export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
             {held && !conflict ? (
               <p
                 role="alert"
-                className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+                className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-[13px] leading-[18px]"
               >
                 <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
-                <strong>A Reviews lead must apply</strong> these changes.
+                <strong className="font-semibold">A Reviews lead must apply</strong> these changes.
               </p>
             ) : null}
 
-            <PlanChangeList plan={plan} />
-            <DialogDescription>
+            <PlanChangeList plan={plan} schedule={props.section === "requestPolicy"} />
+            <DialogDescription className="text-[13px] leading-[18px]">
               {props.section === "requestPolicy"
                 ? "Applies to future orders."
                 : "Check the proposed changes before applying."}

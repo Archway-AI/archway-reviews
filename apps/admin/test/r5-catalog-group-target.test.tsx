@@ -174,7 +174,9 @@ describe("R5-6 the Add target form is locked while a save or disable is pending"
     click(byText(container, "button", "Disable"));
     expect(disable).not.toHaveBeenCalled();
     const dialog = document.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("Past deliveries");
+    expect(dialog.textContent).toContain(
+      "Future deliveries to this partner stop. The delivery history stays.",
+    );
     click(byText(dialog, "button", "Disable partner"));
     expect(disable).toHaveBeenCalledOnce();
   });

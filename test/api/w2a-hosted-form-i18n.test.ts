@@ -217,6 +217,9 @@ describe("hosted review form language", () => {
     expect(html).toContain(
       escapeHtml(formatMessage(fr.pageTitleWithStore, { store: "Fieldwork Goods" })),
     );
+    expect(html).toContain(escapeHtml(fr.yourItem));
+    expect(html).toContain('<select id="other-items"');
+    expect(html).toContain('<option value="p2" selected>Théière</option>');
     expect(html).toContain(`&#10003; ${escapeHtml(fr.reviewed)}`);
     expect(html).toContain(escapeHtml(fr.ratingWords[2]));
     expect(html).not.toContain("Share your honest experience");
@@ -325,7 +328,7 @@ describe("unsubscribe page language", () => {
     expect(ar).toContain(escapeHtml(FORM_STRINGS.ar.unsubscribe.confirmTitle));
     const en = await (await handler(page(`${APP}/v1/unsubscribe/tok`))).text();
     expect(langOf(en)).toEqual(["en", "ltr"]);
-    expect(en).toContain("Unsubscribe?");
+    expect(en).toContain("Unsubscribe from review requests?");
   });
 
   it("localizes the result page after a browser POST, done and invalid", async () => {

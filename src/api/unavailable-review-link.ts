@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { ReviewError } from "../domain/errors.ts";
 
 const style =
-  "body{color-scheme:light dark;background:Canvas;color:CanvasText;font:16px/1.5 system-ui;margin:0}main{max-width:28rem;margin:24vh auto;padding:24px;text-align:center}h1{font-size:24px;letter-spacing:-.03em}p{opacity:.8}";
+  "body{color-scheme:light dark;background:Canvas;color:light-dark(#1c1917,#fafaf9);font:14px/20px system-ui;margin:0}main{max-width:28rem;margin:24vh auto;padding:24px;text-align:center}h1{font-size:18px;line-height:24px;font-weight:600;letter-spacing:-.015em}";
 
 /** Leave API errors and submission responses to the route's JSON mapper. */
 export function unavailableReviewLink(
@@ -35,7 +35,7 @@ export function unavailableReviewLink(
           : "This link is unavailable";
   const hint =
     kind === "sample"
-      ? "You can no longer use this invitation to review a product from the sample campaign."
+      ? "The campaign no longer accepts reviews from this link."
       : "Open the newest review request email and try its link.";
   return new Response(
     `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${style}</style><main><h1>${heading}</h1><p>${hint}</p></main></html>`,

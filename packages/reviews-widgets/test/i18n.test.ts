@@ -260,7 +260,7 @@ describe("translated storefront chrome", () => {
         expect(root.querySelector('[role="region"]')?.getAttribute("aria-label")).toBe(
           FR.customer_reviews,
         );
-      const sort = root.querySelector<HTMLSelectElement>("select")!;
+      const sort = root.querySelector<HTMLSelectElement>("[part=sort]")!;
       expect(sort.getAttribute("aria-label")).toBe(FR.sort_reviews);
       expect(Array.from(sort.options, (o) => [o.value, o.textContent])).toEqual([
         ["most_recent", FR.sort_most_recent],
@@ -349,7 +349,7 @@ describe("translated storefront chrome", () => {
     const root = element.shadowRoot!;
     const title = () => root.querySelector("[part=review-title]")?.textContent;
     await until(() => title() === "Title new");
-    const sort = root.querySelector<HTMLSelectElement>("select")!;
+    const sort = root.querySelector<HTMLSelectElement>("[part=sort]")!;
     sort.value = "lowest_rating";
     sort.dispatchEvent(new Event("change"));
     await until(() => title() === "Title low");
@@ -383,8 +383,10 @@ describe("translated storefront chrome", () => {
     expect(section.lang).toBe("ar-EG");
     expect(section.dir).toBe("rtl");
     expect(section.querySelector("h2")?.textContent).toBe("آراء المشترين");
-    expect(section.querySelector("select")?.getAttribute("aria-label")).toBe("ترتيب التقييمات");
-    expect(section.querySelector("option")?.textContent).toBe("الأحدث");
+    expect(section.querySelector("[part=sort]")?.getAttribute("aria-label")).toBe(
+      "ترتيب التقييمات",
+    );
+    expect(section.querySelector("[part=sort] option")?.textContent).toBe("الأحدث");
     expect(section.querySelector("[value=with_media]")?.textContent).toBe("Photos & videos first");
   });
 

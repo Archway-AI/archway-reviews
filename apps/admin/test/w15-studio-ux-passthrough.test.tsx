@@ -293,6 +293,10 @@ describe("Wave 15 silent Console OIDC passthrough & anti-loop cooldown", () => {
     expect(fallback.querySelector("[data-sign-in]")).not.toBeNull();
     expect(fallback.querySelector("[data-sign-in-reason='cooldown']")).not.toBeNull();
 
+    act(() => fallback.querySelector<HTMLButtonElement>("[data-sign-in]")!.click());
+    expect(fallback.textContent).toContain("Opening Archway Console…");
+    expect(fallback.textContent).toContain("Use your Console account to open Reviews.");
+
     // Explicit ?signed_out=1 renders calm signed-out fallback without redirecting.
     cleanup?.();
     const signedOutEnv = makeAuthEnv({ search: "?signed_out=1" });

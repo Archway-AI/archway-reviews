@@ -3,7 +3,7 @@
 // and focus goes back to the button that opened it. The storefront build ships it in the forms
 // chunk that loads on first use (see lazy-forms.ts).
 
-import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
+import type { ReviewsApi } from "./api.ts";
 import { activeIn, h, icon, ICONS, stars, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
@@ -166,7 +166,15 @@ export interface WriteReviewContext {
   onSubmitted(detail: { state: "published" | "pending"; reviewId: string | null }): void;
 }
 
-const megabytes = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
+/** Upload limits the form enforces before sending. The API enforces its own. */
+const MEDIA_LIMITS = {
+  maxPhotos: 5,
+  maxVideos: 1,
+  maxImageBytes: 10 * 1024 * 1024,
+  maxVideoBytes: 50 * 1024 * 1024,
+} as const;
+
+const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
 
 /** Opens the modal and returns a function that closes it. */
 export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolean) => void {
@@ -204,7 +212,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     hint: "Used to confirm your purchase. It is never shown.",
   });
   const mediaField = field("Photos or video (optional)", fileInput, {
-    hint: `Up to ${MEDIA_LIMITS.maxFiles} files. Photos up to ${megabytes(MEDIA_LIMITS.maxImageBytes)} each, videos up to ${megabytes(MEDIA_LIMITS.maxVideoBytes)} each.`,
+    hint: `Up to ${MEDIA_LIMITS.maxPhotos} photos, ${megabytes(MEDIA_LIMITS.maxImageBytes)} each, and ${MEDIA_LIMITS.maxVideos} video, ${megabytes(MEDIA_LIMITS.maxVideoBytes)}, when video is enabled.`,
   });
   const trap = honeypot();
   const questions = h("div", { class: "ar-form" });
@@ -257,9 +265,12 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
         problems.push(`${file.name} is not a photo or video.`);
       } else if (file.size > limit) {
         problems.push(`${file.name} is too large. The limit is ${megabytes(limit)}.`);
-      } else if (files.length >= MEDIA_LIMITS.maxFiles) {
+      } else if (
+        files.filter((f) => f.type.startsWith("video/") === video).length >=
+        (video ? MEDIA_LIMITS.maxVideos : MEDIA_LIMITS.maxPhotos)
+      ) {
         problems.push(
-          `You can add up to ${MEDIA_LIMITS.maxFiles} files. ${file.name} was skipped.`,
+          `You can add up to ${video ? MEDIA_LIMITS.maxVideos + " video" : MEDIA_LIMITS.maxPhotos + " photos"}. ${file.name} was skipped.`,
         );
       } else {
         files.push(file);

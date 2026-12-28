@@ -1,3 +1,4 @@
+import { analyticsKey } from "./analytics/words.ts";
 import { RequestPreview } from "./RequestPreview.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@archwayai/ui/ui";
 import { RadioGroup, Disclosure } from "@archwayai/ui";
@@ -759,6 +760,7 @@ function SmsTab() {
 
 function RequestsTab() {
   const { client } = useStudio();
+  const analytics = useResource(analyticsKey("30d"), () => client.getAnalytics("30d"));
   const health = useResource<RequestHealthSnapshot>(REQUEST_HEALTH_KEY, () =>
     client.getRequestHealth(),
   );
@@ -767,6 +769,7 @@ function RequestsTab() {
     <ResourceView resource={health} label="request health">
       {(data) => (
         <RequestHealthCard
+          recent={analytics.status === "ready" ? analytics.data.requests : null}
           summaryOnly={exported.status === "ready"}
           byState={data.byState}
           byExitReason={data.byExitReason}
@@ -843,19 +846,10 @@ export function validateEmailTemplate(
 
 export function SameFormNotice() {
   return (
-    <div
-      data-same-form=""
-      className="flex min-w-0 items-start gap-2 rounded-ds-md border border-ds-line bg-ds-accent-soft px-3 py-2 text-sm text-ds-foreground"
-    >
-      <Scale aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-      <div className="min-w-0">
-        <p className="font-medium">{SAME_FORM_NOTICE}</p>
-        <p className="text-xs text-ds-muted">
-          A star only pre-fills the rating, and customers can change it. Ask for honest reviews,
-          never a particular rating.
-        </p>
-      </div>
-    </div>
+    <p data-same-form="" className="text-[13px] leading-[18px] text-ds-muted">
+      {SAME_FORM_NOTICE} A star only pre-fills the rating, and customers can change it. Ask for
+      honest reviews, never a particular rating.
+    </p>
   );
 }
 
@@ -877,10 +871,6 @@ function EmailTemplateForm(props: {
     );
   return (
     <div className="min-w-0 space-y-4">
-      <p className="text-xs text-ds-muted">
-        Any text can use {"{{storeName}}"} for your sender name and {"{{productTitle}}"} for the
-        first product in the order.
-      </p>
       <div className="flex items-center gap-2 text-[0.8125rem] leading-[1.125rem] text-ds-muted">
         Email
         <Segmented
@@ -932,7 +922,11 @@ function EmailTemplateForm(props: {
           </Field>
         );
       })}
-      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4">
+      <p className="text-xs text-ds-muted">
+        Any text can use {"{{storeName}}"} for your sender name and {"{{productTitle}}"} for the
+        first product in the order.
+      </p>
+      <div className="grid min-w-0 gap-4">
         <Field
           label="Logo address"
           hint="Optional. An https:// link to your logo. Without one, the email shows your sender name."
@@ -992,6 +986,7 @@ function EmailTemplateForm(props: {
             : "Show stars that open the form"}
         </label>
       ))}
+      <SameFormNotice />
     </div>
   );
 }
@@ -1302,7 +1297,6 @@ function EmailTemplateEditor(props: {
           title="Words and look"
           description="What customers see in review request emails. Changes apply to emails sent after you save."
         >
-          <SameFormNotice />
           <EmailTemplateForm
             step={step}
             onStep={setStep}
@@ -2027,23 +2021,25 @@ function QrTab() {
     <div className="grid min-w-0 gap-6 lg:grid-cols-2">
       <SectionCard
         title="New code"
-        description="Shoppers scan it to review your store or a product."
+        description="Shoppers scan it to review your store or a product"
       >
         {products.status === "error" ? (
           <ResourceView resource={products} label="product names">
             {() => null}
           </ResourceView>
         ) : null}
-        <RadioGroup
-          name="qr-kind"
-          legend="What the code is for"
-          options={[
-            { value: "store", label: "The store" },
-            { value: "product", label: "A product" },
-          ]}
-          value={kind}
-          onValueChange={(v) => choose(v === "store" ? "store" : "product")}
-        />
+        <div className="[&>fieldset]:flex [&>fieldset]:flex-wrap [&>fieldset]:gap-x-6">
+          <RadioGroup
+            name="qr-kind"
+            legend="What the code is for"
+            options={[
+              { value: "store", label: "The store" },
+              { value: "product", label: "A product" },
+            ]}
+            value={kind}
+            onValueChange={(v) => choose(v === "store" ? "store" : "product")}
+          />
+        </div>
         {kind === "product" ? (
           <div className="space-y-3">
             <Field label="Product">
@@ -2062,7 +2058,7 @@ function QrTab() {
             </Field>
             <Field
               label="Product ID or SKU"
-              hint="The ID your store uses for the product."
+              hint="Use this when the product is missing from the list."
               error={idError ? "Use up to 128 letters, numbers and _ : . / - only." : null}
             >
               {(inputId) => (
@@ -2089,7 +2085,7 @@ function QrTab() {
             hint="Optional. The product's page on your store, so a scan opens it at the reviews. Without it, a scan opens your home page."
             error={
               pathError
-                ? `Start with /, use up to ${STOREFRONT_PATH_MAX} characters, and leave out //, \\, ?, # and spaces.`
+                ? `Enter a page on your store, such as /products/stone-mug. Start with /, use up to ${STOREFRONT_PATH_MAX} characters, and leave out //, \\, ?, # and spaces.`
                 : null
             }
           >
@@ -2112,7 +2108,7 @@ function QrTab() {
         <p className="text-sm text-ds-muted">{QR_HELPER_COPY}</p>
         <div>
           <Button
-            variant={code ? "secondary" : "ink"}
+            variant={pathError || idError ? "secondary" : "ink"}
             size="md"
             disabled={
               generate.pending || (kind === "product" && (id === "" || idError || pathError))
@@ -2152,12 +2148,16 @@ function QrTab() {
               label="Link in the code"
               value={code.targetUrl}
               action={
-                <Button variant="primary" size="md" onClick={() => downloadSvg(code)}>
+                <Button
+                  variant={pathError || idError ? "primary" : "secondary"}
+                  size="md"
+                  onClick={() => downloadSvg(code)}
+                >
                   Download
                 </Button>
               }
             />
-            <p className="text-xs text-ds-muted">
+            <p className="text-[13px] leading-[18px] text-ds-dim">
               Check the link before printing or changing the product page.
             </p>
             <Mono>{code.filename}</Mono>

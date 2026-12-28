@@ -26,23 +26,25 @@ export function HostSummaryCard(props: {
   const { setup } = useStudio();
   const { host, metafieldSync } = props.status;
   return (
-    <div className="space-y-4">
-      <SectionCard
-        title="Connected store"
-        description="Where Reviews is installed"
-        badge={
-          <Badge tone={host.connected ? "ok" : "warn"}>
-            {host.connected ? "Connected" : "Not connected"}
-          </Badge>
-        }
-      >
-        <dl className="min-w-0 divide-y divide-ds-line">
-          <Row label="Platform">{host.kind === "shopify" ? "Shopify" : "Archway Commerce"}</Row>
-          <Row label="Store address">{host.shopDomain ?? "Not known"}</Row>
-          <Row label="Storefront">{host.storefrontBaseUrl ?? "Not known"}</Row>
-        </dl>
-      </SectionCard>
-      {props.children}
+    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-4">
+        <SectionCard
+          title="Connected store"
+          description="Where Reviews is installed"
+          badge={
+            <Badge tone={host.connected ? "ok" : "warn"}>
+              {host.connected ? "Connected" : "Not connected"}
+            </Badge>
+          }
+        >
+          <dl className="min-w-0 divide-y divide-ds-line">
+            <Row label="Platform">{host.kind === "shopify" ? "Shopify" : "Archway Commerce"}</Row>
+            <Row label="Store address">{host.shopDomain ?? "Not known"}</Row>
+            <Row label="Storefront">{host.storefrontBaseUrl ?? "Not known"}</Row>
+          </dl>
+        </SectionCard>
+        {props.children}
+      </div>
       <SectionCard
         title="Ratings on products"
         description="For Shopify stores, your theme and search apps can read them."
@@ -75,26 +77,24 @@ export function HostSummaryCard(props: {
             Products that failed to sync · {metafieldSync.failedProducts}
           </p>
         ) : null}
-        <details>
-          <summary className="cursor-pointer text-sm text-ds-muted">More</summary>
-          <dl className="divide-y divide-ds-line">
-            <Row label="Products synced">
-              <span className="tabular-nums">{metafieldSync.syncedProducts}</span>
-            </Row>
-            <Row label="Waiting">
-              <span className="tabular-nums">{metafieldSync.pendingProducts}</span>
-            </Row>
-            <Row label="Could not sync">
-              <span className="tabular-nums">{metafieldSync.failedProducts}</span>
-            </Row>
-            <Row label="Last synced">
-              {metafieldSync.lastSyncedAt ? formatTime(metafieldSync.lastSyncedAt) : "Not known"}
-            </Row>
-          </dl>
-          <Button size="sm" variant="secondary" onClick={setup.reload}>
-            Refresh status
-          </Button>
-        </details>
+
+        <dl className="divide-y divide-ds-line">
+          <Row label="Products synced">
+            <span className="tabular-nums">{metafieldSync.syncedProducts}</span>
+          </Row>
+          <Row label="Waiting">
+            <span className="tabular-nums">{metafieldSync.pendingProducts}</span>
+          </Row>
+          <Row label="Could not sync">
+            <span className="tabular-nums">{metafieldSync.failedProducts}</span>
+          </Row>
+          <Row label="Last synced">
+            {metafieldSync.lastSyncedAt ? formatTime(metafieldSync.lastSyncedAt) : "Not known"}
+          </Row>
+        </dl>
+        <Button size="sm" variant="ghost" onClick={setup.reload}>
+          Refresh status
+        </Button>
       </SectionCard>
     </div>
   );
@@ -171,7 +171,7 @@ export function SetupPanel() {
   return (
     <ResourceView resource={setup} label="setup progress">
       {(status) => (
-        <div className="max-w-4xl space-y-5">
+        <div className="min-w-0 space-y-5">
           <HostSummaryCard status={status}>
             <SetupChecklistCard
               progress={setupProgress(status, confirmedSteps, session.shopifyApiKey)}

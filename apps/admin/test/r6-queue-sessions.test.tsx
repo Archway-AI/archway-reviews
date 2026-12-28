@@ -127,6 +127,9 @@ describe("P2-07 a failed conflict reconciliation never leaves Retry stuck", () =
     const { button } = await mountQueue([a], { getModerationItem, decideReview });
 
     click(button(a.review.id, "Reject"));
+    expect(dialog()?.textContent).toContain(
+      "The review stays hidden and the buyer is not emailed.",
+    );
     fillNote(NOTE);
     click(submitButton());
     await settle();
@@ -334,6 +337,9 @@ describe("P2-03 uppercase alert UUIDs match lowercase queue reviews", () => {
       getModerationAlerts: async () => [{ ...(await alert()), active: true, kind: "decision_sla" }],
     });
     expect(view.container.textContent).toContain("1 decision is overdue");
+    expect(view.container.textContent).toContain(
+      a.review.authorDisplayName + "’s deadline passed.",
+    );
     click(byText(view.container, "button", "Show overdue"));
     expect(view.container.querySelectorAll("[data-queue-item]")).toHaveLength(1);
     expect(cardsFor(view.container)).toHaveLength(1);

@@ -237,7 +237,7 @@ describe("R7 P2-09 a drawer refresh never silently retargets a nested decision",
     [
       "Hide",
       "published",
-      "Hide review",
+      "Hide",
       (item) => ({ ...item, revisionN: item.revisionN + 1 }),
       (item) => ({ action: "unpublish", revision: item.revisionN }),
     ],
@@ -443,8 +443,7 @@ describe("R8 P2-05 Refresh never adopts a target the open action no longer appli
       decideReview,
     });
     await settle();
-    const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Hide review");
+    const submit = () => byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Hide");
 
     openDrawer(view, original.id);
     await settle();
@@ -825,16 +824,17 @@ it("blocks a stale decision until Retry reads that review and clears outdated ev
   await settle();
   click(byText(drawer()!, "button", "Hide"));
   fillNestedNote(NOTE);
-  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide review");
+  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide");
   click(save);
   await settle();
+  expect(save.textContent).toBe("Hide review");
   expect(save.disabled).toBe(true);
   click(byText(nested()!, "button", "Try again"));
   await settle();
   expect(getDecidedReview).toHaveBeenCalledWith(item.id);
   expect(nested()?.textContent).not.toContain(NOTE);
   expect(nested()?.querySelector("textarea")?.value ?? "").toBe("");
-  expect(byText<HTMLButtonElement>(nested()!, "button", "Hide review").disabled).toBe(true);
+  expect(byText<HTMLButtonElement>(nested()!, "button", "Hide").disabled).toBe(true);
 });
 
 it("shows the configured amount and media requirement before issuing a reward", async () => {
@@ -879,7 +879,7 @@ it("keeps a refused hide visible on the review and disables another attempt", as
   expect(draft).toBeTruthy();
   click(byText(drawer()!, "button", "Hide"));
   fillNestedNote(NOTE);
-  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide review");
+  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide");
   click(save);
   await settle();
   expect(nested()).toBeFalsy();

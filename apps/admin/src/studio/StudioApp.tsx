@@ -1,3 +1,4 @@
+import { ReviewsHeader } from "./views/reviews/ReviewsHeader.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import { productLabel } from "./views/reviews/product.ts";
 import { DraftNavigation } from "./DraftGuard.tsx";
@@ -516,7 +517,7 @@ export function EmbeddedNav() {
     >
       <ul className="flex w-max min-w-full gap-1 py-1.5">
         {(session.shopifyEmbedded
-          ? PRIMARY_ROUTE_IDS.filter((r) => r !== "analytics")
+          ? [...PRIMARY_ROUTE_IDS.filter((r) => r !== "analytics"), "settings" as const]
           : [...PRIMARY_ROUTE_IDS, ...UTILITY_ROUTE_IDS]
         ).map((route) => {
           const active = location.route === route;
@@ -809,6 +810,11 @@ function StudioFrame(props: {
           data-route={location.route}
         >
           {session.shopifyEmbedded ? <ShopifyNavMenu /> : null}
+          {session.shopifyEmbedded && location.route === "reviews" && location.tab !== "qa" ? (
+            <div className="px-6 pt-5 pb-2">
+              <ReviewsHeader />
+            </div>
+          ) : null}
           <EmbeddedNav />
           {page}
         </main>
@@ -855,23 +861,37 @@ export function authGate(
 }
 
 function AuthScreen(props: {
+  readonly centered?: boolean;
   readonly title: string;
   readonly children: ReactNode;
   readonly gate: "sign-in" | "unauthenticated";
 }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
-      <Card data-auth-screen={props.gate} className="mx-auto w-full max-w-md">
-        <CardHeader>
-          <CardTitle>{props.title}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid size-10 place-items-center rounded-ds-md bg-black text-white">
+      {props.centered ? (
+        <section
+          data-auth-screen={props.gate}
+          className="mx-auto grid w-full max-w-[400px] justify-items-center gap-4 text-center [&_button]:w-full [&_p:empty]:hidden"
+        >
+          <div className="grid size-10 place-items-center rounded-ds-md bg-ds-foreground text-ds-background">
             <ArchwayMark size={28} title="Archway" />
           </div>
+          <h1 className="text-2xl font-semibold tracking-tight">{props.title}</h1>
           {props.children}
-        </CardContent>
-      </Card>
+        </section>
+      ) : (
+        <Card data-auth-screen={props.gate} className="mx-auto w-full max-w-md">
+          <CardHeader>
+            <CardTitle>{props.title}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid size-10 place-items-center rounded-ds-md bg-black text-white">
+              <ArchwayMark size={28} title="Archway" />
+            </div>
+            {props.children}
+          </CardContent>
+        </Card>
+      )}
     </main>
   );
 }
@@ -945,7 +965,7 @@ export function SignInScreen(props: {
     return () => window.removeEventListener("pageshow", onPageShow);
   }, [autoRedirecting]);
 
-  if (autoRedirecting) {
+  if (autoRedirecting || pending) {
     return (
       <AuthScreen title="Opening Archway Console" gate="sign-in">
         <p
@@ -973,8 +993,10 @@ export function SignInScreen(props: {
     (plan.action === "manual_sign_in" ? plan.message : null) ??
     (props.failed ? "Sign-in didn't finish. Try again." : null);
 
+  const centered = !errorText && !storageBlocked && !framed && !props.storesUrl;
   return (
     <AuthScreen
+      centered={centered}
       title={
         props.expired || reason === "expired"
           ? "Your session ended"
@@ -995,7 +1017,11 @@ export function SignInScreen(props: {
         </p>
       ) : null}
       {storageBlocked ? (
-        <p role="alert" data-sign-in-storage="" className="text-sm text-ds-muted">
+        <p
+          role="alert"
+          data-sign-in-storage=""
+          className="text-[13px] leading-[18px] text-ds-muted"
+        >
           {STORAGE_BLOCKED_COPY}
         </p>
       ) : null}
@@ -1013,11 +1039,14 @@ export function SignInScreen(props: {
           .
         </p>
       ) : null}
-      <div className="flex flex-wrap items-center gap-4 border-t border-ds-line pt-3">
+      <div
+        className={
+          centered ? "w-full" : "flex flex-wrap items-center gap-4 border-t border-ds-line pt-3"
+        }
+      >
         <Button
-          variant="primary"
+          variant={centered && !props.expired && reason !== "expired" ? "secondary" : "primary"}
           data-sign-in=""
-          disabled={pending}
           onClick={() => {
             setPending(true);
             setStorageBlocked(false);
@@ -1035,15 +1064,11 @@ export function SignInScreen(props: {
             );
           }}
         >
-          {pending
-            ? "Opening Console…"
-            : props.expired || reason === "expired"
-              ? "Sign in"
-              : "Continue with Archway"}
+          {props.expired || reason === "expired" ? "Sign in" : "Continue with Archway"}
         </Button>
         {props.storesUrl ? (
-          <p className="text-center text-sm">
-            <a href={props.storesUrl} className="font-medium text-ds-foreground">
+          <p className="text-center text-[13px] leading-[18px]">
+            <a href={props.storesUrl} className="font-medium text-ds-muted">
               Choose another store
             </a>
           </p>
@@ -1056,7 +1081,9 @@ export function SignInScreen(props: {
 export function UnauthenticatedScreen() {
   return (
     <AuthScreen title="You're not signed in" gate="unauthenticated">
-      <p className="text-sm text-ds-muted">Reload or ask an admin to check your access.</p>
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        Reload or ask an admin to check your access.
+      </p>
       <div className="border-t border-ds-line pt-3">
         <Button variant="primary" data-auth-reload="" onClick={() => window.location.reload()}>
           Reload

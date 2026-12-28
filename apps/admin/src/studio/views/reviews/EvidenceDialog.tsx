@@ -19,7 +19,7 @@ import {
   REJECTION_REASONS,
   type RejectionReason,
 } from "../../../../../../src/domain/reasons.ts";
-import { useDialogFocus, Field, inputClass } from "../../ui.tsx";
+import { useDialogFocus, Field, inputClass, SectionCard } from "../../ui.tsx";
 import {
   allowedEvidenceKinds,
   buildEvidence,
@@ -51,6 +51,7 @@ export interface EvidenceDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly title: string;
   readonly description: string;
+  readonly quoteDescription?: string;
   readonly submitLabel: string;
   readonly reviewTitle: string | null;
   readonly reviewBody: string;
@@ -73,11 +74,7 @@ export function EvidenceDialog(props: EvidenceDialogProps) {
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent {...focus} className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{props.title}</DialogTitle>
-          <DialogDescription>{props.description}</DialogDescription>
-        </DialogHeader>
-        <EvidenceForm {...props} />
+        <EvidenceForm {...props} inDialog />
       </DialogContent>
     </Dialog>
   );
@@ -104,7 +101,7 @@ export function HoldNotice(props: { readonly hold: DecisionHold }) {
   );
 }
 
-export function EvidenceForm(props: EvidenceDialogProps) {
+export function EvidenceForm(props: EvidenceDialogProps & { readonly inDialog?: boolean }) {
   const [reason, setReason] = useState<RejectionReason | "">("");
   const [kindChoice, setKindChoice] = useState<EvidenceKind | null>(null);
   const [draft, setDraft] = useState<EvidenceDraft>(EMPTY_DRAFT);
@@ -130,6 +127,13 @@ export function EvidenceForm(props: EvidenceDialogProps) {
         ? draft.quote !== ""
         : draft.note !== "";
 
+  const quoteDescription = kind === "span" ? props.quoteDescription : undefined;
+  const rule =
+    reason !== "" ? (
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        Rule on {REASON_LABELS[reason].toLowerCase()}: 16 CFR {REASON_INFO[reason].clause}
+      </p>
+    ) : null;
   const choice =
     reason !== "" && kinds.length > 1 ? (
       <>
@@ -158,6 +162,12 @@ export function EvidenceForm(props: EvidenceDialogProps) {
         if (submittable) props.onSubmit({ reason, evidence });
       }}
     >
+      {props.inDialog ? (
+        <DialogHeader>
+          <DialogTitle>{quoteDescription ? "Reject this review?" : props.title}</DialogTitle>
+          <DialogDescription>{quoteDescription ?? props.description}</DialogDescription>
+        </DialogHeader>
+      ) : null}
       <Field label="Reason">
         {(id) => (
           <SelectField
@@ -237,17 +247,17 @@ export function EvidenceForm(props: EvidenceDialogProps) {
                 onChange={(event) => setDraft({ ...draft, note: event.target.value })}
               />
               <p className="text-xs tabular-nums text-ds-muted" aria-live="polite">
-                {squashedLength(draft.note)}/{MIN_NOTE_CHARS} characters
+                {squashedLength(draft.note)} characters, at least {MIN_NOTE_CHARS}.
               </p>
             </>
           )}
         </Field>
       ) : null}
 
-      {reason !== "" ? (
-        <p className="text-[13px] leading-[18px] text-ds-muted">
-          Rule on {REASON_LABELS[reason].toLowerCase()}: 16 CFR {REASON_INFO[reason].clause}
-        </p>
+      {kind === "flag" ? (
+        rule
+      ) : rule ? (
+        <SectionCard title="For developers">{rule}</SectionCard>
       ) : null}
       {props.conflict ? (
         <div
@@ -273,10 +283,14 @@ export function EvidenceForm(props: EvidenceDialogProps) {
       ) : null}
       {props.hold ? <HoldNotice hold={props.hold} /> : null}
       <DialogFooter>
-        <Button type="button" variant="ghost" onClick={() => props.onOpenChange(false)}>
+        <Button type="button" variant="secondary" onClick={() => props.onOpenChange(false)}>
           {props.hold && !props.hold.action ? "Close" : "Cancel"}
         </Button>
-        <Button type="submit" variant="primary" disabled={!submittable}>
+        <Button
+          type="submit"
+          variant={props.hold ? "secondary" : "primary"}
+          disabled={!submittable}
+        >
           {props.pending ? "Saving…" : props.submitLabel}
         </Button>
       </DialogFooter>

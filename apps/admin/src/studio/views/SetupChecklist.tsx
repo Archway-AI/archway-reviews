@@ -65,7 +65,9 @@ export function SetupChecklistCard(props: {
                 <div className="flex min-w-0 basis-80 grow items-start gap-2.5">
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium text-ds-foreground">
-                      {step.title}
+                      {props.hideSettingsRoutes && step.id === "theme_blocks"
+                        ? "Add the review block"
+                        : step.title}
                       <span className="sr-only">{step.done ? " (done)" : " (not done)"}</span>
                     </p>
                     {step.done && step.id !== "app_embed" ? null : (
@@ -81,9 +83,13 @@ export function SetupChecklistCard(props: {
                               href={link.href}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-sm text-ds-muted hover:underline"
+                              className="text-[13px] leading-[18px] font-medium text-ds-foreground hover:underline"
                             >
-                              {link.label}
+                              {props.hideSettingsRoutes &&
+                              step.id === "theme_blocks" &&
+                              link.label === "Add reviews section"
+                                ? "Open theme editor"
+                                : link.label}
                               <span className="sr-only"> (opens in a new tab)</span>
                             </a>
                           ))
@@ -100,7 +106,11 @@ export function SetupChecklistCard(props: {
                       className="text-ds-muted"
                       onClick={() => props.onToggleManual(step.id as ManualSetupStep, !step.done)}
                     >
-                      {step.done ? "Mark as not done" : "Mark as done"}
+                      {step.done
+                        ? "Mark as not done"
+                        : props.hideSettingsRoutes
+                          ? "Mark done"
+                          : "Mark as done"}
                     </Button>
                   ) : null}
                   {route ? (
@@ -114,22 +124,19 @@ export function SetupChecklistCard(props: {
                   ) : null}
                 </div>
               </li>
-              {props.hideSettingsRoutes && step.id === "app_embed" ? (
-                <li className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm font-medium">
-                  Import your old reviews
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => props.onOpenRoute({ route: "catalog", tab: "importers" })}
-                  >
-                    Import
-                  </Button>
-                </li>
-              ) : null}
             </Fragment>
           );
         })}
       </ol>
+      {props.hideSettingsRoutes ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => props.onOpenRoute({ route: "catalog", tab: "importers" })}
+        >
+          Import your existing reviews
+        </Button>
+      ) : null}
     </SectionCard>
   );
 }

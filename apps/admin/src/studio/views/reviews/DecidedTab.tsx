@@ -155,7 +155,7 @@ export function PaginationBar(props: {
   const capped = hasMore && offset + limit > DECIDED_MAX_OFFSET;
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
-      <span className="tabular-nums text-ds-muted">
+      <span className="tabular-nums text-[13px] text-ds-muted">
         {formatCount(to)} of {formatCount(total)}
       </span>
       <div className="flex gap-2">
@@ -484,6 +484,231 @@ function StoreDecidedTab({
     resource.error.code !== "store_selection_required"
   )
     return <ReviewAccessGate reload={resource.reload} />;
+  const savedViews = (
+    <Disclosure
+      summary={<span className="text-sm">Filters and saved views</span>}
+      className="summary-card"
+    >
+      {verified &&
+        listPage &&
+        listPage.total > 0 &&
+        typeof client.exportReviewRatings === "function" && (
+          <RatingsExport client={client} options={decidedOptions(filters)} total={listPage.total} />
+        )}
+      <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
+      <SavedViews
+        alertTarget={viewsAlert}
+        client={client}
+        onDefault={applyDefault}
+        initial={INITIAL_DECIDED_FILTERS}
+        filters={filters}
+        draft={searchDraft}
+        layout={view}
+        apply={(next, layout) => {
+          const firstPage = { ...next, offset: 0 };
+          setSearchDraft(next.search);
+          setView(layout);
+          setHistory([]);
+          setFilters(firstPage);
+          if (decidedReviewsKey(firstPage) === listKey) resource.reload();
+        }}
+      />
+      <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
+        <Field label="Assignment">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.assignment ?? "all"}
+              options={[
+                { value: "all", label: "Any assignment" },
+                { value: "mine", label: "Assigned to me" },
+                { value: "assigned", label: "Assigned" },
+                { value: "unassigned", label: "Unassigned" },
+              ]}
+              onValueChange={(value) => {
+                const { assignment: old, ...rest } = filters;
+                void old;
+                setHistory([]);
+                setFilters({
+                  ...rest,
+                  offset: 0,
+                  ...(value === "mine" || value === "assigned" || value === "unassigned"
+                    ? { assignment: value }
+                    : {}),
+                });
+              }}
+            />
+          )}
+        </Field>
+        <Field label="Escalation status">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.escalation ?? "all"}
+              options={[
+                { value: "all", label: "Any escalation" },
+                { value: "open", label: "Escalated" },
+                { value: "none", label: "No escalation" },
+              ]}
+              onValueChange={(value) => {
+                const { escalation: old, ...rest } = filters;
+                void old;
+                setHistory([]);
+                setFilters({
+                  ...rest,
+                  offset: 0,
+                  ...(value === "open" || value === "none" ? { escalation: value } : {}),
+                });
+              }}
+            />
+          )}
+        </Field>
+        <TagFilter
+          key={filters.tag ?? ""}
+          tag={filters.tag ?? ""}
+          onApply={(tag) => change({ tag })}
+        />
+        <Field label="Source">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.source || "all"}
+              options={[
+                { value: "all", label: "Any source" },
+                ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
+              ]}
+              onValueChange={(source) => change({ source: source === "all" ? "" : source })}
+            />
+          )}
+        </Field>
+        <Field label="Media">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.media ?? "all"}
+              options={[
+                { value: "all", label: "Any media" },
+                { value: "with", label: "With media" },
+                { value: "without", label: "Without media" },
+                { value: "image", label: "With photos" },
+                { value: "video", label: "With video" },
+              ]}
+              onValueChange={(media) => {
+                const { media: old, ...rest } = filters;
+                void old;
+                setHistory([]);
+                setFilters({
+                  ...rest,
+                  offset: 0,
+                  ...(media === "image" ||
+                  media === "video" ||
+                  media === "with" ||
+                  media === "without"
+                    ? { media }
+                    : {}),
+                });
+              }}
+            />
+          )}
+        </Field>
+        <Field label="Buyer verification">
+          {(id) => (
+            <SelectField
+              id={id}
+              value={filters.buyer ?? "all"}
+              options={[
+                { value: "all", label: "All buyers" },
+                { value: "verified", label: "Verified purchase" },
+                { value: "other", label: "No verified purchase" },
+              ]}
+              onValueChange={(buyer) => {
+                const { buyer: old, ...rest } = filters;
+                void old;
+                setHistory([]);
+                setFilters({
+                  ...rest,
+                  offset: 0,
+                  ...(buyer === "verified" || buyer === "other" ? { buyer } : {}),
+                });
+              }}
+            />
+          )}
+        </Field>
+        <Field label="Submitted from (UTC)">
+          {(id) => (
+            <input
+              type="date"
+              id={id}
+              className={inputClass}
+              max={filters.through || undefined}
+              value={filters.from ?? ""}
+              onChange={(e) => change({ from: e.target.value })}
+            />
+          )}
+        </Field>
+        <Field label="Through (UTC)">
+          {(id) => (
+            <input
+              type="date"
+              id={id}
+              className={inputClass}
+              min={filters.from || undefined}
+              value={filters.through ?? ""}
+              onChange={(e) => change({ through: e.target.value })}
+            />
+          )}
+        </Field>
+      </div>
+      {filters.productId && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => change({ products: filters.productId, productId: "", productName: null })}
+        >
+          Start a product list
+        </Button>
+      )}
+      {filters.products && (
+        <div className="flex flex-wrap items-center gap-2 py-2">
+          <span>Product IDs</span>
+          {filters.products.split(",").map((id) => (
+            <Button
+              type="button"
+              size="sm"
+              key={id}
+              variant="secondary"
+              aria-label={"Remove product " + id}
+              onClick={() =>
+                change({
+                  products:
+                    filters.products
+                      ?.split(",")
+                      .filter((x) => x !== id)
+                      .join(",") ?? "",
+                })
+              }
+            >
+              {id} ×
+            </Button>
+          ))}
+          {filters.products.split(",").length < 20 && (
+            <ProductPicker
+              id="more-review-products"
+              value={null}
+              pageReviews={listPage?.items ?? []}
+              onChange={(p) => {
+                if (p)
+                  change({
+                    products: [...new Set([...filters.products!.split(","), p.id])].join(","),
+                  });
+              }}
+            />
+          )}
+        </div>
+      )}
+    </Disclosure>
+  );
   return (
     <>
       <div
@@ -509,6 +734,7 @@ function StoreDecidedTab({
             onSearch={(text) => setSearchDraft(text.slice(0, 120))}
             filters={
               <div className="min-w-0 space-y-4">
+                {shopifyEmbedded ? savedViews : null}
                 <div role="group" aria-label="Layout" className="flex gap-1.5">
                   {(
                     [
@@ -629,232 +855,7 @@ function StoreDecidedTab({
           >
             <ReviewFilters value={filters.state} onChange={(state) => change({ state })} />
           </ListControls>
-          <Disclosure summary="Filters and saved views" className="summary-card">
-            {verified &&
-              listPage &&
-              listPage.total > 0 &&
-              typeof client.exportReviewRatings === "function" && (
-                <RatingsExport
-                  client={client}
-                  options={decidedOptions(filters)}
-                  total={listPage.total}
-                />
-              )}
-            <BulkFollowUp options={decidedOptions(filters)} page={listPage} />
-            <SavedViews
-              alertTarget={viewsAlert}
-              client={client}
-              onDefault={applyDefault}
-              initial={INITIAL_DECIDED_FILTERS}
-              filters={filters}
-              draft={searchDraft}
-              layout={view}
-              apply={(next, layout) => {
-                const firstPage = { ...next, offset: 0 };
-                setSearchDraft(next.search);
-                setView(layout);
-                setHistory([]);
-                setFilters(firstPage);
-                if (decidedReviewsKey(firstPage) === listKey) resource.reload();
-              }}
-            />
-            <div className="mt-2 grid grid-cols-1 gap-3 @lg:grid-cols-2 @4xl:grid-cols-4">
-              <Field label="Assignment">
-                {(id) => (
-                  <SelectField
-                    id={id}
-                    value={filters.assignment ?? "all"}
-                    options={[
-                      { value: "all", label: "Any assignment" },
-                      { value: "mine", label: "Assigned to me" },
-                      { value: "assigned", label: "Assigned" },
-                      { value: "unassigned", label: "Unassigned" },
-                    ]}
-                    onValueChange={(value) => {
-                      const { assignment: old, ...rest } = filters;
-                      void old;
-                      setHistory([]);
-                      setFilters({
-                        ...rest,
-                        offset: 0,
-                        ...(value === "mine" || value === "assigned" || value === "unassigned"
-                          ? { assignment: value }
-                          : {}),
-                      });
-                    }}
-                  />
-                )}
-              </Field>
-              <Field label="Escalation status">
-                {(id) => (
-                  <SelectField
-                    id={id}
-                    value={filters.escalation ?? "all"}
-                    options={[
-                      { value: "all", label: "Any escalation" },
-                      { value: "open", label: "Escalated" },
-                      { value: "none", label: "No escalation" },
-                    ]}
-                    onValueChange={(value) => {
-                      const { escalation: old, ...rest } = filters;
-                      void old;
-                      setHistory([]);
-                      setFilters({
-                        ...rest,
-                        offset: 0,
-                        ...(value === "open" || value === "none" ? { escalation: value } : {}),
-                      });
-                    }}
-                  />
-                )}
-              </Field>
-              <TagFilter
-                key={filters.tag ?? ""}
-                tag={filters.tag ?? ""}
-                onApply={(tag) => change({ tag })}
-              />
-              <Field label="Source">
-                {(id) => (
-                  <SelectField
-                    id={id}
-                    value={filters.source || "all"}
-                    options={[
-                      { value: "all", label: "Any source" },
-                      ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label })),
-                    ]}
-                    onValueChange={(source) => change({ source: source === "all" ? "" : source })}
-                  />
-                )}
-              </Field>
-              <Field label="Media">
-                {(id) => (
-                  <SelectField
-                    id={id}
-                    value={filters.media ?? "all"}
-                    options={[
-                      { value: "all", label: "Any media" },
-                      { value: "with", label: "With media" },
-                      { value: "without", label: "Without media" },
-                      { value: "image", label: "With photos" },
-                      { value: "video", label: "With video" },
-                    ]}
-                    onValueChange={(media) => {
-                      const { media: old, ...rest } = filters;
-                      void old;
-                      setHistory([]);
-                      setFilters({
-                        ...rest,
-                        offset: 0,
-                        ...(media === "image" ||
-                        media === "video" ||
-                        media === "with" ||
-                        media === "without"
-                          ? { media }
-                          : {}),
-                      });
-                    }}
-                  />
-                )}
-              </Field>
-              <Field label="Buyer verification">
-                {(id) => (
-                  <SelectField
-                    id={id}
-                    value={filters.buyer ?? "all"}
-                    options={[
-                      { value: "all", label: "All buyers" },
-                      { value: "verified", label: "Verified purchase" },
-                      { value: "other", label: "No verified purchase" },
-                    ]}
-                    onValueChange={(buyer) => {
-                      const { buyer: old, ...rest } = filters;
-                      void old;
-                      setHistory([]);
-                      setFilters({
-                        ...rest,
-                        offset: 0,
-                        ...(buyer === "verified" || buyer === "other" ? { buyer } : {}),
-                      });
-                    }}
-                  />
-                )}
-              </Field>
-              <Field label="Submitted from (UTC)">
-                {(id) => (
-                  <input
-                    type="date"
-                    id={id}
-                    className={inputClass}
-                    max={filters.through || undefined}
-                    value={filters.from ?? ""}
-                    onChange={(e) => change({ from: e.target.value })}
-                  />
-                )}
-              </Field>
-              <Field label="Through (UTC)">
-                {(id) => (
-                  <input
-                    type="date"
-                    id={id}
-                    className={inputClass}
-                    min={filters.from || undefined}
-                    value={filters.through ?? ""}
-                    onChange={(e) => change({ through: e.target.value })}
-                  />
-                )}
-              </Field>
-            </div>
-            {filters.productId && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() =>
-                  change({ products: filters.productId, productId: "", productName: null })
-                }
-              >
-                Start a product list
-              </Button>
-            )}
-            {filters.products && (
-              <div className="flex flex-wrap items-center gap-2 py-2">
-                <span>Product IDs</span>
-                {filters.products.split(",").map((id) => (
-                  <Button
-                    type="button"
-                    size="sm"
-                    key={id}
-                    variant="secondary"
-                    aria-label={"Remove product " + id}
-                    onClick={() =>
-                      change({
-                        products:
-                          filters.products
-                            ?.split(",")
-                            .filter((x) => x !== id)
-                            .join(",") ?? "",
-                      })
-                    }
-                  >
-                    {id} ×
-                  </Button>
-                ))}
-                {filters.products.split(",").length < 20 && (
-                  <ProductPicker
-                    id="more-review-products"
-                    value={null}
-                    pageReviews={listPage?.items ?? []}
-                    onChange={(p) => {
-                      if (p)
-                        change({
-                          products: [...new Set([...filters.products!.split(","), p.id])].join(","),
-                        });
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </Disclosure>
+          {!shopifyEmbedded ? savedViews : null}
         </ReviewTools>
         {filters.reply === "private" ? (
           <span className="text-sm text-ds-muted">
@@ -865,7 +866,10 @@ function StoreDecidedTab({
             At least one reply is marked for display when the review is published.
           </span>
         ) : null}
-        {activeFilters > 0 && (listPage?.items.length !== 0 || filters.offset > 0) ? (
+        {activeFilters > 0 &&
+        !(shopifyEmbedded && filters.state === "published" && activeFilters === 1) &&
+        !(missing && activeFilters === 1 && filters.search) &&
+        (listPage?.items.length !== 0 || filters.offset > 0) ? (
           <div
             data-active-filters={activeFilters}
             className="flex min-w-0 flex-wrap items-center gap-2"
@@ -879,9 +883,15 @@ function StoreDecidedTab({
           </div>
         ) : null}
         {missing ? (
-          <p role="status">
-            <TriangleAlert aria-hidden className="inline size-4" />{" "}
-            <strong>The review link could not be opened.</strong> Here are your search results.
+          <p
+            role="status"
+            className="rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2 text-[13px] leading-[18px] text-ds-muted"
+          >
+            <TriangleAlert aria-hidden className="mr-2 inline size-4 text-ds-danger" />{" "}
+            <strong className="font-medium text-ds-foreground">
+              The review link could not be opened.
+            </strong>{" "}
+            Here are your search results.
           </p>
         ) : null}
         {resource.status === "error" ? (
@@ -1020,7 +1030,10 @@ function StoreDecidedTab({
           startInReply={selected?.toReply === true}
           onClose={() => leave(() => setSelected((cur) => (cur?.session === session ? null : cur)))}
         />
-        <Disclosure className="summary-card" summary="Totals across this store">
+        <Disclosure
+          className="summary-card"
+          summary={<span className="text-sm">Totals across this store</span>}
+        >
           <ReviewsSummary
             matching={listPage?.total ?? null}
             filtered={activeFilters > 0}

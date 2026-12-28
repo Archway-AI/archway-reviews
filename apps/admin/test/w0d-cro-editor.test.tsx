@@ -473,9 +473,7 @@ describe("Blocks tab", () => {
   it("deletes and turns off blocks", async () => {
     const view = show(config, "blocks");
     const pay = slotPanel(view.container, "before_pay_button");
-    click(button(pay.querySelector('[data-block-id="second"]')!, "Edit"));
-    click(labelled(document.body, "Show callout at checkout"));
-    click(button(document.body, "Done"));
+    click(labelled(pay.querySelector('[data-block-id="second"]')!, "Show callout at checkout"));
     click(button(pay.querySelector('[data-block-id="first"]')!, "Delete"));
     await reviewAndApply(view);
     const sent = { checkoutCro: sentConfig(view) };

@@ -285,7 +285,7 @@ describe("Custom questions panel: templates and the editor", () => {
     expect(control<HTMLInputElement>(container, "Attribute key").value).toBe("arch-support");
     chooseOption(control<HTMLButtonElement>(container, "Answers"), "Single choice");
     setValue(control<HTMLTextAreaElement>(container, "Choices"), "Low, High");
-    chooseOption(control<HTMLButtonElement>(container, "Where it shows"), "Only these products");
+    chooseOption(control<HTMLButtonElement>(container, "Ask on"), "Only these products");
     setValue(control<HTMLTextAreaElement>(container, "Product IDs"), "sku-a, sku-b\nsku-c");
     await submit(container);
     expect(client.createCustomQuestion).toHaveBeenCalledWith({

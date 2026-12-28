@@ -228,23 +228,26 @@ const escapeHtml = (text: string): string =>
     .replaceAll("'", "&#39;");
 
 const FORM_STYLE = `
-    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
-    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
+    body{font-size:14px;line-height:1.43;font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#1c1917;background:#ffffff}
+    h1{font-size:24px;font-weight:600;margin:0}
+    .disclosure+p,#receipt p,#rating-word{color:#57534e}
+    label,legend,strong{font-weight:500;font-size:13px}
+    label{display:block;margin-top:1rem;margin-bottom:.25rem}
     input,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
-    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
-    .disclosure{font-weight:600} .hint{color:#555;font-size:.9rem;margin:.25rem 0}
+    input,textarea{color:inherit}button{font-size:13px;margin-top:1.25rem;background:#1c1917;color:#ffffff;border:none;cursor:pointer;font-weight:500}
+    .disclosure{font-weight:500} .hint{color:#78716c;font-size:13px;margin:.25rem 0}
     .status{margin-top:1rem;font-size:.95rem}
     fieldset{padding:0;margin:1.25rem 0;border:0}
-    legend{padding:0;font-weight:600}
+    legend{padding:0}
     .stars{display:flex;gap:4px}
     .stars input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
     .stars label{cursor:pointer;font-size:32px;line-height:1.4;margin:0;padding:0 4px}
     .stars input:checked~input+label{color:#d1d5db}
     .stars input:focus-visible+label{outline:2px solid currentColor}
-    .product{overflow-wrap:anywhere;border:1px solid #d1d5db;border-radius:6px;padding:.75rem}
+    .product{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere;border:1px solid #8884;border-radius:8px;padding:.5rem .75rem;margin-top:6px}.product span{background:#8882;padding:10px 14px;border-radius:6px}
     #receipt{text-align:center;margin:12vh auto;outline:none}
     [hidden]{display:none}
-    @media(prefers-color-scheme:dark){body{color-scheme:dark;background:#181818;color:#fafafa}.hint{color:#ccc}button{background:#fafafa;color:#181818}.stars input:checked~input+label{color:#777}}
+    @media(prefers-color-scheme:dark){body{color-scheme:dark;background:#181818;color:#fafafa}.hint,.disclosure+p,#receipt p,#rating-word{color:#ccc}button{background:#fafafa;color:#181818}.stars input:checked~input+label{color:#777}}
   `;
 
 const FORM_SCRIPT = `
@@ -314,7 +317,7 @@ function renderForm(view: {
     <p class="disclosure">${escapeHtml(view.disclosureText)}</p>
     <p>Share what you honestly think. Any rating is welcome.</p>
     <strong>Your item</strong>
-    <p class="product">${escapeHtml(view.productId)}</p>
+    <p class="product"><span aria-hidden="true">${escapeHtml([...view.productId][0]?.toUpperCase() ?? "")}</span>${escapeHtml(view.productId)}</p>
     <fieldset><legend>Your rating</legend><div class="stars">
     ${["Poor", "Fair", "Okay", "Good", "Excellent"].map((word, i) => `<input type="radio" name="rating" id="rating-${i + 1}" value="${i + 1}" required${i === 4 ? " checked" : ""} aria-label="${i + 1} of 5, ${word}"><label for="rating-${i + 1}" title="${word}"><span aria-hidden="true">&#9733;</span></label>`).join("")}
     </div><p class="hint" id="rating-word">Excellent</p></fieldset>

@@ -99,6 +99,11 @@ it("starts with six activities and focuses the first new row after Show more", a
   const { container } = await openActivity(sample.getModerationAlerts({ activeOnly: false }));
   const rows = () => container.querySelectorAll("tbody tr").length;
   expect(rows()).toBe(6);
+  for (const row of container.querySelectorAll("tbody tr")) {
+    expect(row.querySelector("td:first-child span")?.classList.contains("whitespace-nowrap")).toBe(
+      true,
+    );
+  }
   const more = byText(container, "button", "Show more");
   more.focus();
   click(more);

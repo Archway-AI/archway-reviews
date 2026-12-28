@@ -77,7 +77,13 @@ describe("W2-C Integrations panel", () => {
   it("renders every card and keeps the existing ones", async () => {
     const { root } = await open();
     expect(root.querySelector('[data-row-id="gorgias"]')?.textContent).toContain("Set up");
+    expect(byText(root, "h2,h3", "Recent connector deliveries").closest("details")?.open).toBe(
+      false,
+    );
     expect(root.querySelector('[role="alert"]')?.textContent).toContain("Trying again");
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain(
+      "1 delivery failed. 1 will try again.",
+    );
     const failure = byText(root, "button", "View failed deliveries");
     expect(failure.closest("[hidden]")).toBeNull();
     click(failure);
@@ -280,10 +286,8 @@ describe("W2-C Integrations panel", () => {
     const loyalty = card(root, "Loyalty points hook", "form");
     chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
     setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "http://points.example.com/a");
-    expect(
-      field(loyalty, "Signing key").closest("details")?.querySelector("summary")?.textContent,
-    ).toContain("Signing settings");
-    click(field(loyalty, "Signing key").closest("details")!.querySelector("summary")!);
+    expect(field(loyalty, "Signing key").closest("details")).toBeNull();
+    expect(loyalty.textContent).toContain("For developers");
     setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec-1");
     submit(loyalty);
     await settle();
@@ -307,7 +311,7 @@ describe("W2-C Integrations panel", () => {
     submit(loyalty);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
-    expect(field(loyalty, "Signing key").closest("details")?.open).toBe(true);
+    expect(field(loyalty, "Signing key").closest("details")).toBeNull();
     expect(field(loyalty, "Signing key").getAttribute("aria-invalid")).toBe("true");
     expect(loyalty.textContent).toContain("Paste your loyalty webhook signing secret.");
   });

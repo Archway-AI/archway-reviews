@@ -1933,8 +1933,8 @@ export function ChannelFeedCard(props: {
             label="New link"
             confirmLabel="Replace link"
             confirmVariant="primary"
-            title={"Replace the link for " + CHANNEL_LABELS[props.channel] + "?"}
-            description="The previous link will stop working after 7 days. Update your channel before then."
+            title="Replace this feed link?"
+            description={`The previous address works for 7 more days. Update the link in ${props.channel === "google_v2_4" ? "Google" : CHANNEL_LABELS[props.channel]} when the new one is ready.`}
             disabled={props.rotating}
             onConfirm={props.onRotate}
           />
@@ -2332,6 +2332,16 @@ export function TargetForm(props: {
         void save.run(buildTargetInput(form));
       }}
     >
+      {!props.onDisable ? (
+        <label className="flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-ds-muted sm:col-span-2">
+          <Checkbox
+            checked={form.enabled}
+            disabled={pending}
+            onCheckedChange={(checked) => set("enabled", checked === true)}
+          />
+          <span>Send reviews to this partner (Enabled)</span>
+        </label>
+      ) : null}
       <Field label="Retail partner">
         {(id) => (
           <SelectField
@@ -2516,16 +2526,6 @@ export function TargetForm(props: {
           )}
         </div>
       </SectionCard>{" "}
-      {!props.onDisable ? (
-        <label className="flex min-w-0 items-center gap-2 text-sm sm:col-span-2">
-          <Checkbox
-            checked={form.enabled}
-            disabled={pending}
-            onCheckedChange={(checked) => set("enabled", checked === true)}
-          />
-          <span>Send reviews to this partner (Enabled)</span>
-        </label>
-      ) : null}
       <Field label="Partner account (optional)" hint="Optional.">
         {(id) => (
           <input
@@ -2542,16 +2542,17 @@ export function TargetForm(props: {
           <Button type="submit" variant="primary" disabled={save.disabled || blocked || pending}>
             {save.pending ? "Saving…" : "Save partner"}
           </Button>
-          <Button type="button" variant="ghost" disabled={pending} onClick={props.onDone}>
+          <Button type="button" variant="secondary" disabled={pending} onClick={props.onDone}>
             Cancel
           </Button>
           {props.onDisable ? (
             <ConfirmAction
               label="Disable"
+              triggerVariant="ghost"
               confirmLabel="Disable partner"
               confirmVariant="primary"
               title={"Disable " + partnerLabel(form.partner) + "?"}
-              description="Future sends to this partner will stop. Past deliveries stay in the history."
+              description="Future deliveries to this partner stop. The delivery history stays."
               disabled={pending || blocked || save.disabled}
               onConfirm={props.onDisable}
             />
@@ -3003,6 +3004,7 @@ function SyndicationTab() {
   };
   return (
     <>
+      {session.shopifyEmbedded ? <ShopAppCard /> : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 flex-1 text-[13px] leading-[18px] text-ds-muted">
           Feeds send published reviews. A new link replaces the old one. The previous link keeps
@@ -3090,7 +3092,7 @@ function SyndicationTab() {
                   onRotate={() => void rotateChannel(channel)}
                 />
               ))}
-              <ShopChannel />
+              {!session.shopifyEmbedded ? <ShopChannel /> : null}
             </div>
           )}
         </ResourceView>

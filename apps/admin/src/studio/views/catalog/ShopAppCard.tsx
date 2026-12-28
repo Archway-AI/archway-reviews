@@ -1,3 +1,4 @@
+import { ProductPicker } from "../reviews/ProductPicker.tsx";
 import { Badge, Button } from "@archwayai/ui";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ShopIntake } from "../../../../../../src/domain/shop-intake.ts";
@@ -39,7 +40,7 @@ function BatchHistory({ batches }: ShopIntake) {
               }).map(([label, count]) => (
                 <div key={label}>
                   <dt className="text-xs text-ds-muted">{label}</dt>
-                  <dd className="font-medium tabular-nums">{count.toLocaleString("en-US")}</dd>
+                  <dd className="tabular-nums">{count.toLocaleString("en-US")}</dd>
                 </div>
               ))}
             </dl>
@@ -109,6 +110,7 @@ function ProductSync({ store }: { store: string }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const [input, setInput] = useState("");
+  const [name, setName] = useState<string | null>(null);
   const productId = input.trim();
   const invalid = productId !== "" && !sample && !SHOPIFY_ID.test(productId);
   const [confirmation, setConfirmation] = useState<ReviewsAdminClient>();
@@ -142,6 +144,25 @@ function ProductSync({ store }: { store: string }) {
         names, to a Shopify product metafield. It cannot confirm display in Shop.
       </p>
       <div className="max-w-sm">
+        <Field label="Product">
+          {(field) => (
+            <fieldset disabled={sync.pending}>
+              <ProductPicker
+                id={field}
+                pageReviews={[]}
+                placeholder="Choose a product"
+                value={productId ? { id: productId, name } : null}
+                onChange={(product) => {
+                  if (sync.pending) return;
+                  setInput(product?.id ?? "");
+                  setName(product?.name ?? null);
+                  setMessage("");
+                  setConfirmation(undefined);
+                }}
+              />
+            </fieldset>
+          )}
+        </Field>
         <Field
           label="Product ID"
           hint={sample ? "Try sku-pour-over-kettle." : "Use a numeric Shopify product ID or GID."}
@@ -157,6 +178,7 @@ function ProductSync({ store }: { store: string }) {
                 value={input}
                 onChange={(event) => {
                   setInput(event.currentTarget.value);
+                  setName(null);
                   setMessage("");
                   setConfirmation(undefined);
                 }}
@@ -256,12 +278,12 @@ export function ShopAppCard() {
       title="Shop app"
       description={`Check Shop review history for ${domain}.`}
     >
-      <ShopBatches />
       {shadowMode ? (
         <p className="text-sm">Manual product sync is unavailable in shadow mode.</p>
       ) : (
         <ProductSync store={domain} />
       )}
+      <ShopBatches />
     </SectionCard>
   );
 }

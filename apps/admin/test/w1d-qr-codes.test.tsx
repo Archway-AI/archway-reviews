@@ -116,6 +116,9 @@ describe("QR codes tab in sample mode", () => {
     for (const bad of ["//evil.com", "/\\evil.com", "https://evil.com", "/a?b", "/a#b"]) {
       setValue(path, bad);
       expect(preview(root)?.src).toBe(last);
+      expect(root.textContent, bad).toContain(
+        "Enter a page on your store, such as /products/stone-mug.",
+      );
       expect(root.textContent, bad).toContain("Start with /");
       expect(button(root, "Make code").disabled).toBe(true);
     }

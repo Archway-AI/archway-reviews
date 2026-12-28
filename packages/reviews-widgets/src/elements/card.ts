@@ -10,7 +10,7 @@ import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./
 export interface CardActions {
   readonly vote?: (review: Review, vote: HelpfulVote) => Promise<VoteCounts | null>;
   readonly report?: (review: Review, reason: string) => Promise<void>;
-  readonly openMedia?: (review: Review, mediaIndex: number) => void;
+  readonly openMedia?: (review: Review, mediaIndex: number, showVerified: boolean) => void;
 }
 
 export interface CardOptions {
@@ -298,7 +298,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
           { class: "ar-thumbs", part: "review-media" },
           media.map((item, index) =>
             mediaThumb(item, `${index + 1} of ${media.length} from ${authorName(review)}`, () =>
-              actions?.openMedia?.(review, index),
+              actions?.openMedia?.(review, index, options.showVerified),
             ),
           ),
         )

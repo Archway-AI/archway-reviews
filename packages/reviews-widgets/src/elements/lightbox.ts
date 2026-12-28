@@ -3,7 +3,7 @@
 // to the element that opened it. Video plays MP4 directly, or HLS where the browser supports it
 // natively (Safari, iOS); other browsers fall back to the MP4 source.
 
-import { CARD_CSS, LIGHTBOX_CSS } from "./styles.ts";
+import { LIGHTBOX_CSS } from "./styles.ts";
 import { ArchwayElement, define } from "./base.ts";
 import { authorName, disclosureBadges } from "./card.ts";
 import { activeIn, h, safeUrl, wrapTab } from "./dom.ts";
@@ -44,9 +44,10 @@ interface View {
 }
 
 export class ArchwayMediaLightbox extends ArchwayElement {
-  protected readonly css = CARD_CSS + LIGHTBOX_CSS;
+  protected readonly css = LIGHTBOX_CSS;
   #items: readonly MediaItem[] = [];
   #index = 0;
+  #showVerified = false;
   #opener: HTMLElement | null = null;
   #view: View | null = null;
   readonly #onKey = (event: KeyboardEvent) => this.#handleKey(event);
@@ -67,6 +68,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     if (theme) this.setAttribute("theme", theme);
     else this.removeAttribute("theme");
     this.#items = items;
+    this.#showVerified = !!options.showVerified;
     this.#index = Math.min(items.length - 1, Math.max(0, index));
     this.ownerDocument.addEventListener("keydown", this.#onKey);
     this.#build();
@@ -95,7 +97,8 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     this.#index = (this.#index + step + this.#items.length) % this.#items.length;
     this.#show();
     // The new item can replace a focused disclosure, link or video. Keep surviving controls focused.
-    if (!activeIn(this.root)) (step < 0 ? view.prev : view.next)?.focus();
+    const active = activeIn(this.root);
+    if (!active || active.hasAttribute("disabled")) view.next?.focus();
   }
 
   disconnectedCallback(): void {
@@ -115,20 +118,19 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       this.go(key === "ArrowLeft" ? -1 : 1);
     } else if (key === "Tab") {
       const focusable = this.root.querySelectorAll<HTMLElement>(
-        "button:not(:disabled), summary, a[href], video[controls], [tabindex]:not([tabindex='-1'])",
+        "button:not(:disabled),a[href],video[controls]",
       );
       wrapTab(event, [...focusable], this.root.activeElement);
     }
   }
 
-  #stage(item: MediaItem): HTMLElement {
-    const { media, review } = item;
+  #stage({ media }: MediaItem, label: string): HTMLElement {
     if (media.kind === "image") {
       const src = safeUrl(media.url, "image");
       return src
         ? h("img", {
             src,
-            alt: `Photo from ${authorName(review)}'s review`,
+            alt: label,
             part: "lightbox-media",
           })
         : h("p", { class: "ar-empty" }, "This photo is not available.");
@@ -141,13 +143,11 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       preload: "metadata",
       poster: media.posterUrl,
       part: "lightbox-media",
-      "aria-label": `Video from ${authorName(review)}'s review`,
+      "aria-label": label,
     });
-    const nativeHls = hls !== null && video.canPlayType("application/vnd.apple.mpegurl") !== "";
-    if (nativeHls) video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
+    const type = "application/vnd.apple.mpegurl";
+    if (hls && (!mp4 || video.canPlayType(type))) video.append(h("source", { src: hls, type }));
     if (mp4 && mp4 !== hls) video.append(h("source", { src: mp4, type: "video/mp4" }));
-    if (!nativeHls && !mp4 && hls)
-      video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
     return video;
   }
 
@@ -221,8 +221,9 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const { review } = item;
     const productUrl = safeUrl(review.productUrl, "link");
     view.prev?.toggleAttribute("disabled", this.#index === 0);
-    view.count.textContent = `${item.media.kind === "image" ? "Photo" : "Video"} from ${authorName(review)} · ${this.#index + 1} of ${this.#items.length}`;
-    view.media.replaceChildren(this.#stage(item));
+    const label = `${item.media.kind === "image" ? "Photo" : "Video"} from ${authorName(review)}`;
+    view.count.textContent = `${label} · ${this.#index + 1} of ${this.#items.length}`;
+    view.media.replaceChildren(this.#stage(item, label + "'s review"));
     const title = review.productTitle;
     view.info.replaceChildren(
       h(
@@ -230,7 +231,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
         null,
         title && productUrl ? h("a", { href: productUrl, part: "lightbox-product" }, title) : title,
       ),
-      disclosureBadges(review, false, true),
+      disclosureBadges(review, this.#showVerified, true),
     );
   }
 }

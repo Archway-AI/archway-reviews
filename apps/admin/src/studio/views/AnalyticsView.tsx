@@ -1,5 +1,5 @@
-import { MetricStrip, SelectField } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { MetricStrip } from "@archwayai/ui";
+import { useState } from "react";
 import {
   type AnalyticsRange,
   isAnalyticsRange,
@@ -7,7 +7,15 @@ import {
 } from "../../../../../src/domain/analytics.ts";
 import { ReviewsAdminApiError } from "../../client.ts";
 import { useResource, useStudio } from "../runtime.tsx";
-import { Empty, Page, PageHeader, ResourceView, SectionCard, useShellDisplay } from "../ui.tsx";
+import {
+  ToolbarSelect,
+  Empty,
+  Page,
+  PageHeader,
+  ResourceView,
+  SectionCard,
+  useShellDisplay,
+} from "../ui.tsx";
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
 import {
   analyticsKey,
@@ -255,13 +263,12 @@ export function AnalyticsCards(props: {
                   : changeText(range, requests.sent, requests.previousSent),
           },
           {
-            label: "Requests followed by a review",
-            value: requests.sent === 0 ? noneSent : percent(requests.reviewed, requests.sent),
-            caption: `${requests.reviewed.toLocaleString("en-US")} of ${requests.sent.toLocaleString("en-US")}`,
+            label: "Requests that led to a review",
+            value: requests.reviewed.toLocaleString("en-US"),
+            caption: requests.sent === 0 ? noneSent : percent(requests.reviewed, requests.sent),
           },
         ]}
       />
-      <RequestOutcomes data={data} />
       <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {received.count === 0 ? (
           <Empty
@@ -275,7 +282,7 @@ export function AnalyticsCards(props: {
         ) : (
           <SectionCard
             title="Reviews received"
-            description="By the day a customer wrote them, in UTC. Includes reviews that wait for a decision."
+            description="By the day they were written, with those that wait. Dates in UTC."
           >
             <ColumnChart label="Reviews received" columns={timelineColumns(data)} />
             {data.undated > 0 ? (
@@ -291,6 +298,7 @@ export function AnalyticsCards(props: {
           <>
             <SectionCard title="Ratings" description="Published reviews only.">
               <BarTable
+                compact
                 names="Stars"
                 values="Share"
                 rows={[5, 4, 3, 2, 1].map((n) => ({
@@ -319,6 +327,7 @@ export function AnalyticsCards(props: {
                 description={`${percent(published.verified, published.count)} of the published reviews are from verified buyers.`}
               >
                 <BarTable
+                  compact
                   names="Source"
                   values="Average"
                   rows={data.sources.map((row) => ({
@@ -332,6 +341,7 @@ export function AnalyticsCards(props: {
           </>
         ) : null}
       </div>
+      <RequestOutcomes data={data} />
     </>
   );
 }
@@ -339,7 +349,7 @@ export function AnalyticsCards(props: {
 export function AnalyticsView() {
   const { client } = useStudio();
   const { shadowMode } = useShellDisplay();
-  const period = useId();
+
   const [range, setRange] = useState<AnalyticsRange>("30d");
   const resource = useResource(analyticsKey(range), () => client.getAnalytics(range));
   const needsNewerServer =
@@ -353,17 +363,14 @@ export function AnalyticsView() {
         description="How many reviews you get, what people think and which requests work."
         actions={
           <div className="flex items-center gap-2">
-            <label htmlFor={period} className="sr-only">
-              Period
-            </label>
-            <SelectField
-              id={period}
+            <ToolbarSelect
+              label="Period"
               value={range}
               onValueChange={(value) => {
                 if (isAnalyticsRange(value)) setRange(value);
               }}
               options={RANGE_OPTIONS}
-              triggerClassName="w-44"
+              className="w-44"
             />
           </div>
         }
@@ -390,7 +397,7 @@ export function AnalyticsView() {
                 "Reviews received",
                 "Average rating",
                 "Requests sent",
-                "Requests followed by a review",
+                "Requests that led to a review",
               ].map((label) => ({
                 label,
                 value: "—",
@@ -413,12 +420,12 @@ export function AnalyticsView() {
                     title === "Ratings"
                       ? "Published reviews"
                       : title === "Reviews received"
-                        ? "By the day they were written, with the review count first."
+                        ? "By the day they were written, with those that wait"
                         : undefined
                   }
                 >
                   {title === "Where they come from" ? (
-                    <dl className="divide-y divide-ds-line text-sm">
+                    <dl className="divide-y divide-ds-line text-[13px] leading-[18px] text-ds-muted">
                       {["Requests", "Product page", "QR codes"].map((source) => (
                         <div key={source} className="flex justify-between py-2">
                           <dt>{source}</dt>
@@ -427,12 +434,12 @@ export function AnalyticsView() {
                       ))}
                     </dl>
                   ) : title === "Most reviewed products" ? (
-                    <div className="flex justify-end gap-6 text-xs text-ds-muted">
+                    <div className="flex justify-end gap-6 text-xs text-ds-dim">
                       <span>Reviews</span>
                       <span>Average</span>
                     </div>
                   ) : (
-                    <p className="text-sm text-ds-muted">
+                    <p className="text-[13px] leading-[18px] text-ds-muted">
                       {title === "Reviews received" ? "Chart unavailable" : "Ratings unavailable"}
                     </p>
                   )}

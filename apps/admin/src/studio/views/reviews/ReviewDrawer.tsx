@@ -347,7 +347,7 @@ export function DrawerBody(props: {
   const hide = ELIGIBLE_STATES.unpublish.includes(item.state) ? (
     <Button
       size="sm"
-      variant="ghost"
+      variant={nested === "unpublish" || drawerHold ? "secondary" : "ghost"}
       disabled={hideRefused || drawerHold !== null}
       onClick={() => openDecision("unpublish")}
     >
@@ -387,34 +387,6 @@ export function DrawerBody(props: {
           your Reviews access.
         </div>
       ) : null}
-      {item.productId && typeof client.getFitEvidence === "function" && (
-        <FitPanel
-          key={JSON.stringify([
-            tenant.state,
-            tenant.state === "verified" ? tenant.tenantId : null,
-            item.productId,
-          ])}
-          client={client}
-          productId={item.productId}
-          openReviewId={item.id}
-          disabled={drawerHold !== null || props.listUnavailable === true}
-          onClaim={
-            canMutate(tenant) &&
-            typeof client.getReviewFollowUp === "function" &&
-            typeof client.saveReviewFollowUp === "function"
-              ? props.reloadList
-              : undefined
-          }
-        />
-      )}
-      {typeof client.getReviewFollowUp === "function" && (
-        <FollowUpPanel
-          key={"follow-up:" + item.id}
-          reviewId={item.id}
-          reloadList={props.reloadList}
-          disabled={drawerHold !== null}
-        />
-      )}
       <ReplyComposer
         footer={props.footer}
         onReadyChange={setReplyReady}
@@ -425,7 +397,11 @@ export function DrawerBody(props: {
         history={
           <Disclosure
             className="summary-card"
-            summary={<span className="text-sm">History and details</span>}
+            summary={
+              <span className={historyOpen ? "text-[15px] font-semibold" : "text-sm font-medium"}>
+                History and details
+              </span>
+            }
             onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
           >
             <div className="space-y-4">
@@ -433,7 +409,7 @@ export function DrawerBody(props: {
                 {ELIGIBLE_STATES.change_reason.includes(item.state) ? (
                   <Button
                     size="sm"
-                    variant="secondary"
+                    variant="ghost"
                     disabled={drawerHold !== null}
                     onClick={() => openDecision("change_reason")}
                   >
@@ -485,6 +461,34 @@ export function DrawerBody(props: {
           </Disclosure>
         }
       />
+      {item.productId && typeof client.getFitEvidence === "function" && (
+        <FitPanel
+          key={JSON.stringify([
+            tenant.state,
+            tenant.state === "verified" ? tenant.tenantId : null,
+            item.productId,
+          ])}
+          client={client}
+          productId={item.productId}
+          openReviewId={item.id}
+          disabled={drawerHold !== null || props.listUnavailable === true}
+          onClaim={
+            canMutate(tenant) &&
+            typeof client.getReviewFollowUp === "function" &&
+            typeof client.saveReviewFollowUp === "function"
+              ? props.reloadList
+              : undefined
+          }
+        />
+      )}
+      {typeof client.getReviewFollowUp === "function" && (
+        <FollowUpPanel
+          key={"follow-up:" + item.id}
+          reviewId={item.id}
+          reloadList={props.reloadList}
+          disabled={drawerHold !== null}
+        />
+      )}
       {item.state === "published" ? (
         <TranslateReview
           key={item.id}
@@ -580,10 +584,14 @@ export function DrawerBody(props: {
         title={nested === "unpublish" ? "Hide this review?" : "Change the reason?"}
         description={
           nested === "unpublish"
-            ? "The review stops showing in your store. Give a reason and evidence."
-            : "Choose a reason and show what supports it. Ratings stay hidden in Waiting."
+            ? denied?.status === 409
+              ? "The review stops showing in your store. Give a reason and evidence."
+              : "The review stops showing in your store. Record a reason and evidence."
+            : "Choose a reason and show what supports it. Ratings are hidden in Waiting."
         }
-        submitLabel={nested === "unpublish" ? "Hide review" : "Save reason"}
+        submitLabel={
+          nested === "unpublish" ? (denied?.status === 409 ? "Hide review" : "Hide") : "Save reason"
+        }
         reviewTitle={decision?.target.title ?? null}
         reviewBody={decision?.target.body ?? ""}
         flags={decision?.target.flags ?? []}

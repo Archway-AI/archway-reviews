@@ -21,10 +21,15 @@ export function ConfirmAction(props: {
   facts?: Readonly<Record<string, string | number>>;
   disabled: boolean;
   onConfirm: () => void;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    props.onOpenChange?.(next);
+  }
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogTrigger asChild>
         <Button variant={props.triggerVariant ?? "secondary"} size="sm" disabled={props.disabled}>
           {props.label}
@@ -36,7 +41,7 @@ export function ConfirmAction(props: {
           <DialogDescription>{props.description}</DialogDescription>
         </DialogHeader>
         {props.facts ? (
-          <dl className="space-y-2 px-3 text-sm">
+          <dl className="space-y-2 px-3 text-[13px] leading-[18px]">
             {Object.entries(props.facts).map(([label, value]) => (
               <div key={label} className="flex justify-between gap-3">
                 <dt className="text-ds-muted">{label}</dt>
@@ -46,12 +51,12 @@ export function ConfirmAction(props: {
           </dl>
         ) : null}
         <DialogFooter>
-          <Button onClick={() => setOpen(false)}>{props.cancelLabel ?? "Cancel"}</Button>
+          <Button onClick={() => changeOpen(false)}>{props.cancelLabel ?? "Cancel"}</Button>
           <Button
             variant={props.confirmVariant ?? "danger"}
             disabled={props.disabled}
             onClick={() => {
-              setOpen(false);
+              changeOpen(false);
               props.onConfirm();
             }}
           >

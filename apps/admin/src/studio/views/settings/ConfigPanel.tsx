@@ -566,7 +566,7 @@ function ConfigEditor(props: { readonly initial: string }) {
                 <DialogDescription>
                   {rejected === shownDiff
                     ? "The file changed after the last check. Reload the latest store settings and check your draft again."
-                    : "Only the changes in the checked file will be applied."}
+                    : "Apply the same settings file you just checked."}
                 </DialogDescription>
               </DialogHeader>
               {rejected === shownDiff ? (

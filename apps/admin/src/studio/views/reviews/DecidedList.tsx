@@ -1,4 +1,4 @@
-import { Badge, DataTable } from "@archwayai/ui";
+import { Badge, Button, DataTable } from "@archwayai/ui";
 import { canonicalId } from "../../../../../../src/domain/uuid.ts";
 import { Empty, RatingStars } from "../../ui.tsx";
 import type { DecidedView } from "./DecidedTab.tsx";
@@ -23,6 +23,30 @@ export function DecidedList(props: {
   readonly view?: DecidedView;
   readonly currentId?: string | undefined;
 }) {
+  if (props.loading)
+    return (
+      <div role="status" className="divide-y divide-ds-line rounded-ds-lg border border-ds-line">
+        <span className="sr-only">Loading reviews…</span>
+        {Array.from({ length: 9 }, (_, index) => (
+          <div
+            key={index}
+            aria-hidden
+            className="flex h-14 items-center gap-6 px-4 motion-safe:animate-pulse"
+          >
+            <div className="size-8 rounded-ds-sm bg-ds-line" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div
+                className="h-3 rounded bg-ds-line"
+                style={{ width: ["34%", "45%", "51%"][index % 3] }}
+              />
+              <div className="h-2.5 w-1/4 rounded bg-ds-line" />
+            </div>
+            <div className="h-3 w-[8%] rounded bg-ds-line" />
+            <div className="h-3 w-[6%] rounded bg-ds-line" />
+          </div>
+        ))}
+      </div>
+    );
   if (props.items.length === 0 && props.view !== "table")
     return <Empty title="No reviews match" description="Try a different filter or search." />;
   if ((props.view ?? "cards") === "cards")
@@ -59,15 +83,22 @@ export function DecidedList(props: {
     <DataTable<DecidedItem>
       label={props.latest ? "Latest reviews" : "Reviews"}
       {...(props.currentId ? { currentId: canonicalId(props.currentId) } : {})}
+      {...(props.onOpen && !props.latest && !props.publishedOnly
+        ? {
+            pageKey: JSON.stringify(props.items.map((item) => item.id)),
+            selectionActions: (rows: readonly DecidedItem[]) => (
+              <Button size="sm" variant="secondary" onClick={() => props.onOpen?.(rows[0]!)}>
+                {rows.length === 1 ? "Open review" : "Open first review"}
+              </Button>
+            ),
+          }
+        : {})}
       rows={props.items}
       rowId={(item) => canonicalId(item.id)}
       rowLabel={(item) => visibleTitle(item.title, item.rating) ?? excerpt(item.body)}
       {...(props.onOpen ? { onOpen: props.onOpen } : {})}
-      state={props.loading ? "loading" : props.items.length ? "ready" : "nothing"}
-      loadingRows={8}
-      message={
-        props.loading ? "Loading reviews…" : "No reviews match. Try a different filter or search."
-      }
+      state={props.items.length ? "ready" : "nothing"}
+      message="No reviews match. Try a different filter or search."
       keyboardNavigation
       columns={[
         {
@@ -94,7 +125,10 @@ export function DecidedList(props: {
             </span>
           ),
           detail: (item) =>
-            !props.latest && !props.currentId && visibleTitle(item.title, item.rating) ? (
+            !props.latest &&
+            !props.currentId &&
+            !props.publishedOnly &&
+            visibleTitle(item.title, item.rating) ? (
               <span className="line-clamp-1">{excerpt(item.body)}</span>
             ) : null,
         },
@@ -113,7 +147,15 @@ export function DecidedList(props: {
                 ),
               },
             ]),
-        { id: "date", label: "Date", cell: (item) => props.formatTime(item.submittedAt) },
+        {
+          id: "date",
+          label: "Date",
+          cell: (item) => (
+            <span className={props.publishedOnly ? "text-ds-muted" : undefined}>
+              {props.formatTime(item.submittedAt)}
+            </span>
+          ),
+        },
       ]}
     />
   );

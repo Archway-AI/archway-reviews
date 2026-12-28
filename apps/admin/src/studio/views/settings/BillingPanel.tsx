@@ -111,7 +111,7 @@ export function PlanComparison({
           className="w-full min-w-0 text-left text-sm [overflow-wrap:normal] max-sm:block max-sm:[&_tbody]:block max-sm:[&_thead]:block max-sm:[&_tr]:grid max-sm:[&_tr]:grid-cols-3 max-sm:[&_td:nth-child(4)]:col-span-2 max-sm:[&_thead_th:nth-child(n+4)]:sr-only"
         >
           <thead>
-            <tr className="text-xs text-ds-muted">
+            <tr className="text-xs text-ds-dim">
               <th scope="col" className="py-1 pr-3 font-normal">
                 Plan
               </th>
@@ -158,13 +158,13 @@ export function PlanComparison({
                       ? "No limit"
                       : plan.monthlyOrderLimit.toLocaleString("en-US")}
                   </td>
-                  <td className="py-2 text-ds-muted">{PLAN_FEATURES[tier]}</td>
+                  <td className="py-2 text-ds-foreground">{PLAN_FEATURES[tier]}</td>
                   {choose ? (
                     <td className="py-2 text-right">
                       {current && isCurrentPlan(current, tier, period) ? (
                         <span
                           aria-current="true"
-                          className="inline-flex items-center gap-1.5 text-xs text-ds-muted"
+                          className="inline-flex items-center gap-1.5 text-[13px] leading-[18px] text-ds-muted"
                         >
                           <span
                             aria-hidden="true"
@@ -173,11 +173,7 @@ export function PlanComparison({
                           Your plan
                         </span>
                       ) : (
-                        <Button
-                          size="sm"
-                          variant={upgrade && !sales ? "primary" : "secondary"}
-                          onClick={() => choose(tier)}
-                        >
+                        <Button size="sm" variant="secondary" onClick={() => choose(tier)}>
                           {action()}
                         </Button>
                       )}
@@ -216,7 +212,7 @@ export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot 
       ) : null}
       <dl className="grid min-w-0 divide-ds-line rounded-ds-md border border-ds-line sm:grid-cols-3 sm:divide-x [&>div]:p-4 [&_dd]:text-lg">
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Your plan</dt>
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Your plan</dt>
           <dd className="text-sm font-medium text-ds-foreground">
             {capitalize(subscription.planTier)}
           </dd>
@@ -232,9 +228,9 @@ export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot 
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Orders this month</dt>
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Orders this month</dt>
           <dd>—</dd>
-          <dd className="text-xs! text-ds-muted">
+          <dd className="text-[13px]! leading-[18px] text-ds-dim">
             Plan limit{" "}
             {entitlements.monthlyOrderLimit === null
               ? "No limit"
@@ -242,7 +238,7 @@ export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot 
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">
+          <dt className="text-[13px] leading-[18px] text-ds-muted">
             {subscription.status === "active" && !isFreeTier(subscription.planTier)
               ? "Renews"
               : "Current period ends"}
@@ -405,7 +401,8 @@ export function PlanForm(props: {
         >
           <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-danger" />
           <span>
-            <strong>Payment past due. </strong>Check your billing details in Shopify.
+            <strong>Payment is past due. </strong>Update your payment details during the grace
+            period. Check your billing details in Shopify.
           </span>
         </p>
       ) : null}
@@ -534,7 +531,7 @@ export function PlanForm(props: {
             <Button
               type="button"
               size="sm"
-              variant="ghost"
+              variant="secondary"
               onClick={props.cancel}
               disabled={subscribe.pending}
             >
@@ -582,7 +579,7 @@ function BillingOptions({
   return (
     <>
       <BillingSummary snapshot={snapshot} />
-      <div className="flex flex-wrap items-center gap-2 text-sm">
+      <div className="flex flex-wrap items-center gap-2 text-[13px] leading-[18px] text-ds-muted">
         Billing period
         {INTERVALS.map((v) => (
           <Button

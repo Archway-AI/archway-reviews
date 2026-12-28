@@ -239,9 +239,9 @@ async function openVerifiedQueue() {
     ),
   );
   await settle();
-  click(byText(container, "button", "Unassigned escalations"));
-  await settle();
   click(byText(container, "button", "Filter"));
+  click(byText(document.body, "button", "Unassigned escalations"));
+  await settle();
   click(byText(document.body, "button", "Cards"));
   click(byText(document.body, "button", "Done"));
   const card = () => container.querySelector<HTMLElement>(`[data-review-card="${sampleId}"]`);

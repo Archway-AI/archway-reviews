@@ -116,7 +116,10 @@ export class ArchwayUgcGallery extends ArchwayElement {
         type: "button",
         class: "ar-tile",
         part: "tile",
-        onClick: () => openLightbox(mediaItems(this.#reviews), index),
+        onClick: () =>
+          openLightbox(mediaItems(this.#reviews), index, {
+            showVerified: this.#config.showVerifiedBadge,
+          }),
       },
       h(
         "span",

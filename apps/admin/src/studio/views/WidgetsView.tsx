@@ -7,7 +7,6 @@ import {
   Camera,
   Lock,
   Maximize2,
-  ShieldCheck,
   Monitor,
   Smartphone,
   Columns2,
@@ -30,6 +29,7 @@ import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
 import { themeEditorLinks } from "../setup.ts";
 import {
+  ToolbarSelect,
   CopyableCodeBlock,
   CopyField,
   Field,
@@ -353,6 +353,7 @@ const LAYOUT_ITEM: Readonly<Record<WidgetThemeConfig["layout"], CSSProperties>> 
 };
 
 function ReviewsPreview(props: {
+  readonly compact: boolean;
   readonly widgets: WidgetsConfig;
   readonly theme: WidgetThemeConfig;
 }) {
@@ -364,7 +365,9 @@ function ReviewsPreview(props: {
   return (
     <div data-preview-surface="reviews" className="min-w-0 space-y-4 p-4">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <h4 className="text-base font-semibold">Customer reviews</h4>
+        <h4 className={props.compact ? "text-[15px] font-semibold" : "text-lg font-semibold"}>
+          Customer reviews
+        </h4>
         <PreviewStars rating={average} starStyle={theme.starStyle} />
         <span className="text-sm tabular-nums" style={THEMED.muted}>
           {average.toFixed(1)} from {count} reviews
@@ -425,7 +428,10 @@ function ReviewsPreview(props: {
                   Verified buyer
                 </span>
               ) : null}
-              <span className="text-xs" style={THEMED.muted}>
+              <span
+                className="text-[13px] leading-[18px]"
+                style={{ color: "color-mix(in srgb, var(--ar-fg) 30%, var(--ar-muted))" }}
+              >
                 {review.date}
               </span>
             </div>
@@ -523,6 +529,7 @@ function PreviewFrame(props: {
 
 /** Storefront preview built only from the draft widget settings and clean-room sample reviews. */
 export function WidgetPreview(props: {
+  readonly compact?: boolean;
   readonly widgets: WidgetsConfig;
   readonly device: PreviewDevice;
   readonly surface: PreviewSurface;
@@ -546,7 +553,7 @@ export function WidgetPreview(props: {
         {props.surface === "star_badge" ? (
           <StarBadgePreview theme={theme} />
         ) : (
-          <ReviewsPreview widgets={props.widgets} theme={theme} />
+          <ReviewsPreview compact={!!props.compact} widgets={props.widgets} theme={theme} />
         )}
         {props.surface === "reviews" && theme.floatingTabEnabled ? (
           <FloatingTabPreview position={theme.floatingTabPosition} />
@@ -577,6 +584,7 @@ export function WidgetPreview(props: {
 }
 
 function ToggleRow(props: {
+  readonly plain?: boolean;
   readonly label: string;
   readonly description?: string;
   readonly checked: boolean;
@@ -586,10 +594,17 @@ function ToggleRow(props: {
   return (
     <div className="flex min-w-0 items-start justify-between gap-3">
       <div className="min-w-0">
-        <label htmlFor={id} className="text-sm font-medium text-ds-foreground">
+        <label
+          htmlFor={id}
+          className={
+            props.plain ? "text-sm text-ds-foreground" : "text-sm font-medium text-ds-foreground"
+          }
+        >
           {props.label}
         </label>
-        {props.description ? <p className="text-xs text-ds-muted">{props.description}</p> : null}
+        {props.description ? (
+          <p className="text-[13px] leading-[18px] text-ds-muted">{props.description}</p>
+        ) : null}
       </div>
       <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
     </div>
@@ -608,9 +623,7 @@ function ComplianceNote(props: { readonly children: ReactNode }) {
 export function ComplianceIndicators() {
   return (
     <ul aria-label="Locked by policy" className="min-w-0 space-y-2">
-      <ComplianceNote>
-        The newest reviews always come first, so every rating gets the same place.
-      </ComplianceNote>
+      <ComplianceNote>Published reviews only</ComplianceNote>
       <ComplianceNote>Store-wide ratings stay out of search results.</ComplianceNote>
     </ul>
   );
@@ -879,16 +892,19 @@ export function WidgetSettingsEditor(props: {
               onChange={(pageSize) => onChange({ ...draft, pageSize })}
             />
             <ToggleRow
+              plain
               label="Verified buyer badge"
               checked={draft.showVerifiedBadge}
               onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
             />
             <ToggleRow
+              plain
               label="Customer photos"
               checked={draft.showPhotos}
               onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
             />
             <ToggleRow
+              plain
               label="Star ratings in Google results"
               checked={draft.richSnippetsProductJsonLd}
               onChange={(richSnippetsProductJsonLd) =>
@@ -896,6 +912,7 @@ export function WidgetSettingsEditor(props: {
               }
             />
             <ToggleRow
+              plain
               label="Copy ratings to Shopify products"
               checked={draft.metafieldSyncEnabled}
               onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
@@ -939,7 +956,7 @@ function ExternalLink(props: {
       href={props.href}
       target="_blank"
       rel="noreferrer"
-      className={`inline-flex rounded-ds-sm border border-ds-line px-2.5 py-1.5 text-sm font-medium ${props.primary ? "bg-ds-foreground text-ds-card" : "bg-ds-card text-ds-foreground hover:bg-ds-subtle"}`}
+      className={`inline-flex rounded-ds-sm border border-ds-line px-2.5 py-1.5 text-[13px] leading-[18px] font-medium ${props.primary ? "bg-ds-foreground text-ds-card" : "bg-ds-card text-ds-foreground hover:bg-ds-subtle"}`}
     >
       {props.children}
     </a>
@@ -1238,6 +1255,80 @@ function DisplayTab(props: {
   const errors = validateWidgets(draft);
   const themeErrors = validateWidgetTheme(draftTheme(draft));
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const controls = (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {display ? (
+        <>
+          <FilterChips
+            label="Preview section"
+            value={surface}
+            className="min-w-0 flex-1"
+
+            options={PREVIEW_SURFACES.map(({ id, label }) => ({
+              value: id,
+              label: <span className="text-sm">{label}</span>,
+            }))}
+            onValueChange={(value) => {
+              setSurface(value as PreviewSurface);
+              setPanel(true);
+            }}
+          />
+          {!panel ? (
+            <Button size="sm" variant="secondary" onClick={() => setPanel(true)}>
+              Widget settings
+            </Button>
+          ) : null}
+        </>
+      ) : (
+        <ToolbarSelect
+          label="Preview element"
+          value={surface}
+          className="w-40"
+          options={PREVIEW_SURFACES.map(({ id, label }) => ({ value: id, label }))}
+          onValueChange={(value) => setSurface(value as PreviewSurface)}
+        />
+      )}
+      <FilterChips
+        label="Compare devices"
+        value={device}
+        onValueChange={setDevice}
+        className="shrink-0"
+        options={PREVIEW_DEVICES.slice(0, 2).map(({ id, label, icon: Icon }) => ({
+          value: id,
+          label: (
+            <span title={label} className="flex items-center gap-1">
+              <Icon className="size-4" aria-hidden="true" />
+              <span>{label}</span>
+            </span>
+          ),
+        }))}
+      />
+      <Disclosure className="relative" summary="More">
+        <div className="absolute right-0 z-10 grid w-56 gap-2 rounded-ds-md border border-ds-line bg-ds-card p-3">
+          <Button
+            variant="secondary"
+            aria-pressed={device === "side_by_side"}
+            onClick={() => setDevice("side_by_side")}
+          >
+            Side by side
+          </Button>{" "}
+          <Button
+            size="sm"
+            variant="secondary"
+            title={location.focus ? "Exit focus mode" : "Focus mode"}
+            aria-pressed={location.focus}
+            onClick={() => setFocus(!location.focus)}
+          >
+            <Maximize2 className="size-4" aria-hidden="true" />
+            <span className="text-xs">{location.focus ? "Exit focus mode" : "Focus mode"}</span>
+          </Button>
+        </div>
+      </Disclosure>{" "}
+    </div>
+  );
+  const preview = (
+    <WidgetPreview compact={!display} widgets={draft} device={device} surface={surface} />
+  );
   return (
     <div
       className={`grid min-w-0 gap-6 ${display && !panel ? "" : location.focus ? "lg:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"}`}
@@ -1248,9 +1339,9 @@ function DisplayTab(props: {
       >
         {display ? (
           <div className="flex justify-between border-b border-ds-line pb-3">
-            <div className="text-sm font-medium">
+            <div className="text-sm font-semibold">
               {PREVIEW_SURFACES.find((item) => item.id === surface)?.label}
-              <p className="text-xs text-ds-muted">
+              <p className="text-[13px] leading-[18px] text-ds-muted font-normal">
                 {surface === "order_status" ? "After checkout" : "On product pages"}
               </p>
             </div>
@@ -1273,11 +1364,11 @@ function DisplayTab(props: {
         />
         {props.groups === "display" ? (
           <div className="space-y-2 border-t border-ds-line pt-3">
-            <h3 className="text-sm font-medium">Add it to your theme</h3>
+            <h3 className="text-sm font-semibold">Add it to your theme</h3>
             {editor ? (
               <>
                 {session.shopifyApiKey ? (
-                  <p className="text-xs text-ds-muted">
+                  <p className="text-sm text-ds-muted">
                     Opens the Shopify theme editor with this block ready.
                   </p>
                 ) : null}
@@ -1316,77 +1407,21 @@ function DisplayTab(props: {
         />
       </aside>
       <div className="min-w-0 space-y-3 order-first lg:sticky lg:top-4 lg:self-start">
-        <SectionCard
-          title="Preview"
-          description="With sample reviews"
-          actions={
-            display && !panel ? (
-              <Button size="sm" variant="secondary" onClick={() => setPanel(true)}>
-                Widget settings
-              </Button>
-            ) : null
-          }
-          badge={
-            <Badge tone="neutral">
-              <ShieldCheck aria-hidden="true" className="mr-1 inline size-3" />
-              Published reviews only
-            </Badge>
-          }
-        >
-          <div className="flex min-w-0 flex-wrap items-center gap-1 max-sm:-mx-3 sm:gap-3">
-            {" "}
-            <FilterChips
-              label="Preview section"
-              value={surface}
-              className="min-w-0 flex-1"
-
-              options={PREVIEW_SURFACES.map(({ id, label }) => ({ value: id, label }))}
-              onValueChange={(value) => {
-                setSurface(value as PreviewSurface);
-                setPanel(true);
-              }}
-            />
-            <FilterChips
-              label="Compare devices"
-              value={device}
-              onValueChange={setDevice}
-              className="shrink-0"
-              options={PREVIEW_DEVICES.slice(0, 2).map(({ id, label, icon: Icon }) => ({
-                value: id,
-                label: (
-                  <span title={label} className="flex items-center gap-1">
-                    <Icon className="size-4" aria-hidden="true" />
-                    <span className="text-xs">{label}</span>
-                  </span>
-                ),
-              }))}
-            />
-            <Disclosure className="relative" summary="More">
-              <div className="absolute right-0 z-10 grid w-56 gap-2 rounded-ds-md border border-ds-line bg-ds-card p-3">
-                <Button
-                  variant="secondary"
-                  aria-pressed={device === "side_by_side"}
-                  onClick={() => setDevice("side_by_side")}
-                >
-                  Side by side
-                </Button>{" "}
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  title={location.focus ? "Exit focus mode" : "Focus mode"}
-                  aria-pressed={location.focus}
-                  onClick={() => setFocus(!location.focus)}
-                >
-                  <Maximize2 className="size-4" aria-hidden="true" />
-                  <span className="text-xs">
-                    {location.focus ? "Exit focus mode" : "Focus mode"}
-                  </span>
-                </Button>
-              </div>
-            </Disclosure>{" "}
-          </div>
-          <WidgetPreview widgets={draft} device={device} surface={surface} />
-        </SectionCard>
+        {display ? (
+          <>
+            {controls}
+            {preview}
+            {surface === "reviews" ? (
+              <p className="text-[13px] leading-[18px] text-ds-muted">
+                The newest reviews always come first, so every rating gets the same place.
+              </p>
+            ) : null}
+          </>
+        ) : (
+          <SectionCard title="Preview" description="With sample reviews" actions={controls}>
+            {preview}
+          </SectionCard>
+        )}
       </div>
     </div>
   );

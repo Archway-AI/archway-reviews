@@ -1,3 +1,5 @@
+import { TriangleAlert } from "lucide-react";
+import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import { deadlineAt } from "../../../../../../src/domain/deadline.ts";
 import { catalogName, useCatalogProducts } from "../catalog/products.ts";
 import { initialsOf } from "../../session.ts";
@@ -49,7 +51,7 @@ import {
   useTenant,
 } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
-import { ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
+import { ResourceView, useStoreTime } from "../../ui.tsx";
 import {
   BulkBar,
   type BulkIntent,
@@ -1158,7 +1160,7 @@ function StoreQueue({
 
   const [selection, setSelection] = useState<ReadonlyMap<string, number>>(new Map());
   const [capped, setCapped] = useState(false);
-  const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
+  const [bulkReason, setBulkReason] = useState<RejectionReason | "" | null>(null);
   const [bulkOutcome, setBulkOutcome] = useState<(BulkOutcome & { receivedAfter: number }) | null>(
     null,
   );
@@ -1212,6 +1214,9 @@ function StoreQueue({
       .filter((a) => a.active && a.kind === "decision_sla")
       .map((a) => canonicalId(a.reviewId)),
   );
+  const overdueNames = loadedReviews
+    .filter(({ review }) => overdue.has(canonicalId(review.id)))
+    .map(({ review }) => review.authorDisplayName ?? "Anonymous");
   const filtering = overdueOnly && overdue.size > 0;
   useEffect(() => {
     if (alerts.status === "ready" && !overdue.size) setOverdueOnly(false);
@@ -1234,7 +1239,7 @@ function StoreQueue({
     if (queueData === null || selected.size === selection.size) return;
     setSelection(new Map([...selection].filter(([id]) => selected.has(id))));
     setCapped(false);
-    setBulkRejectOpen(false);
+    setBulkReason(null);
   }, [queueData, selected, selection]);
   const select = (items: readonly ModerationItem[]) => {
     setSelection(
@@ -1292,7 +1297,7 @@ function StoreQueue({
         setBulkOutcome({ ...outcome, receivedAfter: queue.currentFetchId() });
         setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
-        setBulkRejectOpen(false);
+        setBulkReason(null);
         setPinnedReviewId((current) =>
           current && decided.has(canonicalId(current)) ? null : current,
         );
@@ -1356,14 +1361,43 @@ function StoreQueue({
           />
         </ListControls>
       </ReviewTools>
+      <p className="text-[13px] leading-[18px] text-ds-dim">
+        <span className="hidden sm:inline">Star ratings stay hidden until you decide.</span>
+        <span className="sm:hidden">Stars stay hidden in Waiting to keep decisions fair.</span>
+        {queueData !== null ? (
+          <span className={hasMore ? "" : "sr-only"}>
+            {" "}
+            {formatCount(waiting)}
+            {cut && counted === null ? "+" : ""} waiting
+          </span>
+        ) : null}
+        {hasMore
+          ? " · These are the first " +
+            formatCount(loadedCount) +
+            ". The rest follow as you decide."
+          : null}
+      </p>
       {overdue.size ? (
         <div
           role="status"
           className="flex items-center justify-between gap-2 rounded-ds-md border border-ds-line p-3 text-sm"
         >
-          <Badge tone="warn">
-            {overdue.size === 1 ? "1 decision is overdue" : overdue.size + " decisions are overdue"}
-          </Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            <TriangleAlert aria-hidden className="size-4 text-ds-warning" />
+            <span className="font-medium">
+              {overdue.size === 1
+                ? "1 decision is overdue"
+                : overdue.size + " decisions are overdue"}
+            </span>
+            {overdueNames.map((name, i) => (
+              <span
+                key={i}
+                className="text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]"
+              >
+                {name}’s deadline passed.
+              </span>
+            ))}
+          </div>
           <Button
             size="sm"
             variant="secondary"
@@ -1413,21 +1447,7 @@ function StoreQueue({
           ) : null;
         }}
       </ResourceView>
-      <SectionCard
-        title="Needs review"
-        description={
-          hasMore
-            ? `Star ratings stay hidden until you decide. These are the first ${formatCount(loadedCount)}. The rest follow as you decide.`
-            : "Star ratings stay hidden until you decide."
-        }
-        badge={
-          waiting > 0 ? (
-            <Badge tone="accent" className="tabular-nums">
-              {`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}
-            </Badge>
-          ) : null
-        }
-      >
+      <div>
         {pinError || (conflictError && !conflictInDialog) ? (
           <div
             role="alert"
@@ -1449,6 +1469,7 @@ function StoreQueue({
         {bulkOutcome ? (
           <BulkOutcomeNotice
             key={bulkOutcome.commandId}
+            selected={selected}
             outcome={bulkOutcome}
             retry={retry}
             offPage={offPage}
@@ -1507,6 +1528,7 @@ function StoreQueue({
             <>
               {decidable.length > 0 ? (
                 <BulkBar
+                  key={selectedItems.length ? "selected" : "empty"}
                   selected={selectedItems.length}
                   onPage={decidable.length}
                   capped={capped}
@@ -1514,7 +1536,7 @@ function StoreQueue({
                   disabled={bulkBlocked || retry.length > 0}
                   onSelectAll={selectAll}
                   onPublish={() => void bulk.run({ action: "publish" })}
-                  onReject={() => setBulkRejectOpen(true)}
+                  onReject={setBulkReason}
                   onClear={() => selectAll(false)}
                 />
               ) : null}
@@ -1568,7 +1590,7 @@ function StoreQueue({
             </>
           )}
         </ResourceView>
-      </SectionCard>
+      </div>
 
       <EvidenceDialog
         open={rejecting !== null}
@@ -1576,7 +1598,16 @@ function StoreQueue({
           if (!open) setRejecting(null);
         }}
         title="Reject this review"
-        description="Say what breaks your rules, and show where."
+        description={
+          rejecting?.item.published
+            ? "Say what breaks your rules, and show where. The edit stays hidden, the original stays published and the buyer is not emailed."
+            : "Say what breaks your rules, and show where. The review stays hidden and the buyer is not emailed."
+        }
+        quoteDescription={
+          rejecting?.item.published
+            ? "Choose a reason and show what supports it. Ratings are hidden in Waiting. The edit stays hidden, the original stays published and the buyer is not emailed."
+            : "Choose a reason and show what supports it. Ratings are hidden in Waiting. The review stays hidden and the buyer is not emailed."
+        }
         submitLabel="Reject review"
         reviewTitle={rejecting?.item.review.pending.title ?? null}
         reviewBody={rejecting?.item.review.pending.body ?? ""}
@@ -1593,9 +1624,12 @@ function StoreQueue({
         }}
       />
 
-      {bulkRejectOpen && selectedItems.length > 0 ? (
+      {bulkReason !== null && selectedItems.length > 0 ? (
         <BulkRejectDialog
-          onOpenChange={setBulkRejectOpen}
+          initialReason={bulkReason}
+          onOpenChange={(open) => {
+            if (!open) setBulkReason(null);
+          }}
           items={selectedItems}
           pending={bulk.pending}
           disabled={bulkBlocked || retry.length > 0}

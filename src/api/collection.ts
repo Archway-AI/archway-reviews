@@ -139,8 +139,8 @@ const FORM_STYLE = `
 @media (prefers-color-scheme:dark){
   :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:var(--ink);--danger:#FCA5A5;--ok:#86EFAC}
 }
-body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
-.wrap{max-width:560px;margin:0 auto;padding:16px 16px 48px}
+body{margin:0;background:var(--surface);color:var(--ink);font:14px/1.43 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
+.wrap{max-width:592px;margin:0 auto;padding:16px 16px 48px}
 .brand{display:flex;align-items:center;gap:20px;min-height:64px;padding:12px 6%;border-bottom:1px solid var(--line);background:var(--surface)}
 .brand>:first-child{margin-inline-end:auto;overflow-wrap:anywhere;min-width:0}
 .brand a,.brand button{color:var(--body);font:inherit;text-decoration:none;border:0;background:none;cursor:pointer;padding:4px 0}
@@ -148,21 +148,21 @@ body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 "Instrumen
 #review-help{inset:70px 5% auto auto;margin:0;width:min(340px,90%);padding:16px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:14px}
 #review-help p{margin:4px 0}
 .brand img{display:block;height:40px;width:auto;max-width:min(200px,45vw);object-fit:contain}
-.brand span{font-size:18px;font-weight:600}
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
+.brand span{font-size:14px;font-weight:600}
+.panel{min-width:0}
 h1,h2{font-size:24px;font-weight:600;letter-spacing:-.025em;line-height:1.25;margin:0 0 4px}
 .lede{margin:0 0 20px;color:var(--body)}
-.banner{margin:0 0 16px;padding:10px 14px;border:1px solid #FCD34D;border-radius:10px;background:#FEF3C7;color:#78350F;font-size:14px;font-weight:600}
+.banner{margin:0 0 16px;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--subtle);color:var(--body);font-size:13px}
 fieldset{min-width:0;margin:0 0 20px;padding:0;border:0}
-legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
+legend,.label{display:block;margin:0 0 8px;padding:0;font-size:13px;font-weight:500}
 .opt{font-weight:400;color:var(--muted)}
 .vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .products{display:grid;gap:8px}
-.product{display:block;cursor:pointer}
-.pbox{display:flex;align-items:center;gap:12px;padding:10px;border:1.5px solid var(--edge);border-radius:12px;background:var(--surface)}
-.product input:checked+.pbox{border-color:var(--selection);box-shadow:0 0 0 1px var(--selection)}
-.product input:focus-visible+.pbox{outline:2px solid var(--ink);outline-offset:2px}
-.thumb{flex:none;width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--canvas)}
+.product:not(:has(input:checked)){display:none}
+.pbox{display:flex;align-items:center;gap:12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px}
+.products select{width:100%;height:36px;padding:0 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
+.products label{margin-top:12px;font-size:13px;font-weight:500}
+.thumb{flex:none;width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--canvas)}
 .thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px;font-weight:600}
 .ptitle{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
 .done{flex:none;color:var(--ok);font-size:13px;font-weight:600;white-space:nowrap}
@@ -172,11 +172,11 @@ legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
 .star-row svg{fill:var(--star-fill,none);stroke:currentColor;stroke-linejoin:round;stroke-width:1.5}
 .star-row input:focus-visible+label{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
 ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
-.caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:15px}
+.caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:13px}
 .field{margin:0 0 20px}
-.field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);color:inherit;font:inherit}
+.field input[type=text],.field textarea{display:block;width:100%;padding:7px 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
 .field input[type=text]:focus,.field textarea:focus{border-color:var(--selection);outline:2px solid var(--ink);outline-offset:2px}
-.field textarea{min-height:140px;resize:vertical}
+.field textarea{min-height:80px;resize:vertical}
 .field textarea::placeholder{color:var(--muted);opacity:1}
 .writing-tools{display:flex;gap:8px;align-items:center;justify-content:space-between}
 #writing-toggle{min-height:44px;padding:6px 0;border:0;background:none;color:var(--ink);font:inherit;font-size:14px;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
@@ -195,10 +195,10 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .choice{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 12px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);cursor:pointer;overflow-wrap:anywhere}
 .choice input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--selection)}
 .choice input:disabled+span{color:var(--muted)}
-.drop{padding:20px 16px;border:2px dashed var(--edge);border-radius:12px;background:var(--subtle);color:var(--body);text-align:center}
+.drop{padding:20px 16px;border:1px solid var(--edge);border-radius:8px;background:var(--surface);color:var(--ink);text-align:center}
 .drop[data-over="1"]{border-color:var(--selection);background:var(--surface)}
 .drop p{margin:0}
-.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1.5px solid var(--selection);border-radius:999px;background:var(--surface);color:var(--ink);font-weight:600;cursor:pointer}
+.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer}
 #media-input:focus-visible+.pick{outline:2px solid var(--ink);outline-offset:2px}
 .hint{margin:8px 0 0;color:var(--muted);font-size:13px}
 .err{margin:8px 0 0;color:var(--danger);font-size:14px}
@@ -209,15 +209,15 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .rm{position:absolute;inset-block-start:4px;inset-inline-end:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
 .rm:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
 .reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:14px}
-.reward strong{display:block;color:var(--ink)}
+.reward strong{display:block;font-weight:500;color:var(--ink)}
 .reward p{margin:4px 0 0}
-.submit{display:block;width:100%;padding:14px 20px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:17px;font-weight:700;cursor:pointer}
+.submit{display:block;width:100%;padding:10px 16px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
 .submit:disabled{opacity:.55;cursor:not-allowed}
 .submit:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .status{min-height:1.5em;margin:12px 0 0;font-size:15px}
 [data-tone="error"]{color:var(--danger)}
 [data-tone="ok"]{color:var(--ok)}
-.done-view{text-align:center}
+.done-view{text-align:center;margin:12vh auto 0;max-width:420px}
 .done-view:focus{outline:none}
 #all-done::before{content:"";display:inline-block;width:8px;height:8px;margin-inline-end:8px;border-radius:50%;background:var(--ok)}
 #uploads .failed{padding:12px;border:1px solid var(--line);background:var(--subtle);border-radius:8px}
@@ -225,10 +225,26 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .failed [data-tone=error]::before{content:"⚠";color:var(--danger);margin-inline-end:8px;font-weight:700}
 .uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
 .uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.uploads progress+span:not([data-tone]){color:var(--muted)}
 .uploads progress{width:100%;height:8px;accent-color:var(--selection)}
 .note{margin:12px 0 0;color:var(--body);font-size:14px}
 .done-view .submit{margin:20px auto 0;width:auto;max-width:100%}
-@media (min-width:600px){.wrap{padding-top:32px}.panel{padding:28px}}
+@media (min-width:600px){.wrap{padding-top:48px}}
+#review-form[data-preview="1"] .submit:disabled{border:1px solid var(--line);background:var(--surface);color:var(--ink);opacity:.55}
+.phone-pick{display:none}
+.products select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+@media (max-width:640px){
+  input,.field input[type=text],.field textarea,.products select{font-size:16px}
+  button,.pick,.scale label,.products select{min-height:44px}
+  .rm{width:44px}
+}
+@media (max-width:420px){
+  .drop{padding:0;border:0;background:none}
+  .drop>p:first-child,.desktop-pick{display:none}
+  .phone-pick{display:inline}
+  .pick{display:block;width:100%;margin:0 0 6px;border:1px solid var(--line);border-radius:6px}
+  h1,h2{font-size:18px}
+}
 @media (prefers-reduced-motion:reduce){.star-row label{transition:none}}
 `;
 
@@ -253,6 +269,9 @@ const FORM_SCRIPT = `(function () {
   var count = byId("body-count");
   var displayName = byId("display-name");
   var status = byId("status");
+  var submitButton = byId("submit-btn");
+  var submitLabel = submitButton.textContent;
+  form.addEventListener("input", function () { submitButton.textContent = submitLabel; });
   var fileInput = byId("media-input");
   var drop = byId("drop");
   var mediaList = byId("media-list");
@@ -305,6 +324,11 @@ const FORM_SCRIPT = `(function () {
   }
   var drafts = new Map();
   var currentProduct = selectedProduct();
+  var menu = byId("other-items");
+  if (menu) menu.addEventListener("change", function () {
+    var product = products[menu.selectedIndex];
+    if (product && product !== currentProduct) product.click();
+  });
   var busy = false;
   products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
 
@@ -511,6 +535,7 @@ const FORM_SCRIPT = `(function () {
     var draft = drafts.get(product);
     drafts.delete(product);
     currentProduct = product;
+    if (menu) menu.value = product.value;
     filesOnly.checked = !!draft && draft.filesOnly;
     laterUploads.textContent = "";
     writingIdea = draft ? draft.idea : "";
@@ -551,6 +576,7 @@ const FORM_SCRIPT = `(function () {
     product.dataset.reward = "0";
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
+    if (menu && mark) menu.options[products.indexOf(product)].textContent = product.dataset.title + " " + mark.textContent;
   }
   function showDone(product, recovered) {
     byId("recovery-note").hidden = !recovered;
@@ -770,6 +796,7 @@ const FORM_SCRIPT = `(function () {
           if (first) focusQuestion(first);
           return;
         }
+        if (res.status === 400 && document.documentElement.lang === "en") submitButton.textContent = "Try again";
         say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
         return;
       }
@@ -842,7 +869,7 @@ const FORM_SCRIPT = `(function () {
     doneView.hidden = true;
     formView.hidden = false;
     window.scrollTo(0, 0);
-    next.focus();
+    (menu || ratings[0]).focus();
   });
 })();`;
 
@@ -1009,7 +1036,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const scope = createHash("sha256")
         .update(JSON.stringify([endpoints?.submit, item.productId]))
         .digest("base64url");
-      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      return `<div class="product"><input hidden class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></div>`;
     })
     .join("\n");
 
@@ -1078,14 +1105,20 @@ ${shopUrl ? `<a href="${escapeHtml(shopUrl)}" target="_blank" rel="noopener nore
 <p>${escapeHtml(mediaHint)}</p>
 </div>
 <main class="wrap">
-${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
+${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
 <form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-later-url="${escapeHtml(endpoints?.laterUrl ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
-<legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
+<legend>${escapeHtml(s.yourItem)}</legend>
 ${productCards}
+${
+  items.length > 1
+    ? `<label for="other-items">${escapeHtml(s.chooseItem)}</label>
+<select id="other-items">${items.map((item) => `<option value="${escapeHtml(item.productId)}"${item.productId === selected ? " selected" : ""}>${escapeHtml(item.title)}${item.alreadyReviewed ? ` ✓ ${escapeHtml(s.reviewed)}` : ""}</option>`).join("")}</select>`
+    : ""
+}
 </fieldset>
 <div id="attachment-choice" class="field" hidden>
 <label class="choice"><input id="files-only" type="checkbox"><span>${escapeHtml(s.filesOnly)}</span></label>
@@ -1116,7 +1149,7 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <div class="drop" id="drop">
 <p>${escapeHtml(view.allowVideo ? s.dropPhotosVideo : s.dropPhotos)}</p>
 <input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
-<label class="pick" id="media-pick" for="media-input">${escapeHtml(s.chooseFiles)}</label>
+<label class="pick" id="media-pick" for="media-input"><span class="desktop-pick">${escapeHtml(s.chooseFiles)}</span><span class="phone-pick">${locale === "en" ? "Add photos" : escapeHtml(s.chooseFiles)}</span></label>
 <p class="hint">${escapeHtml(mediaHint)}</p>
 </div>
 <p class="err" id="media-error" role="alert" hidden></p>
@@ -1165,7 +1198,7 @@ ${rewardNotes}
   return { html, csp };
 }
 
-const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:15px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:22px;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{padding:10px 18px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-weight:700;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
+const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:14px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:24px;font-weight:600;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{padding:10px 18px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-size:13px;font-weight:500;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
 
 const UNSUBSCRIBE_CSP = [
   "default-src 'none'",

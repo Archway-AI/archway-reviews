@@ -97,7 +97,7 @@ export function ColumnChart(props: {
             </div>
           ))}
         </div>
-        <div aria-hidden="true" className="col-start-2 mt-2 flex min-w-0 text-xs text-ds-muted">
+        <div aria-hidden="true" className="col-start-2 mt-2 flex min-w-0 text-xs text-ds-dim">
           {columns.map((column, index) => (
             <span key={column.label} className="flex h-4 min-w-0 flex-1 justify-center">
               {index % every === 0 ? (
@@ -128,6 +128,7 @@ export function ColumnChart(props: {
 }
 
 export function BarTable(props: {
+  readonly compact?: boolean;
   readonly names: string;
   readonly countLabel?: string;
   readonly values: string;
@@ -139,17 +140,23 @@ export function BarTable(props: {
 }) {
   const largest = Math.max(...props.rows.map((row) => row.count), 1);
   return (
-    <table className="w-full table-fixed text-sm">
-      <thead className="text-xs text-ds-muted">
+    <table
+      className={
+        props.compact
+          ? "w-full table-fixed text-[13px] leading-[18px]"
+          : "w-full table-fixed text-sm"
+      }
+    >
+      <thead className="text-xs text-ds-dim">
         <tr>
-          <th scope="col" className="w-[38%] pb-2 text-left font-medium">
+          <th scope="col" className="w-[38%] pb-2 text-left font-normal">
             {props.names}
           </th>
           <td />
-          <th scope="col" className="w-16 pb-2 text-right font-medium">
+          <th scope="col" className="w-16 pb-2 text-right font-normal">
             {props.countLabel ?? "Reviews"}
           </th>
-          <th scope="col" className="w-16 pb-2 text-right font-medium">
+          <th scope="col" className="w-16 pb-2 text-right font-normal">
             {props.values}
           </th>
         </tr>
@@ -157,11 +164,8 @@ export function BarTable(props: {
       <tbody>
         {props.rows.map((row) => (
           <tr key={row.name}>
-            <th
-              scope="row"
-              className="py-1.5 pr-3 text-left font-normal text-ds-foreground [overflow-wrap:anywhere]"
-            >
-              {row.name}
+            <th scope="row" className="py-1.5 pr-3 text-left font-normal [overflow-wrap:anywhere]">
+              {props.compact ? <span className="text-ds-muted">{row.name}</span> : row.name}
             </th>
             <td aria-hidden="true" className="py-1.5">
               <span
@@ -170,7 +174,7 @@ export function BarTable(props: {
               />
             </td>
             <td className="py-1.5 text-right tabular-nums">{row.count.toLocaleString("en-US")}</td>
-            <td className="py-1.5 text-right text-ds-muted tabular-nums">{row.value}</td>
+            <td className="py-1.5 text-right tabular-nums">{row.value}</td>
           </tr>
         ))}
       </tbody>

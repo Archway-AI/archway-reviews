@@ -21,14 +21,21 @@ import {
 } from "../index.ts";
 import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { appendNew, bar, cardActions, noMatches, ratingHead, reviewSort } from "./all-reviews.ts";
+import {
+  appendNew,
+  bar,
+  cardActions,
+  noMatches,
+  ratingHead,
+  ratingMenu,
+  reviewSort,
+} from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { activeIn, h, icon, ICONS, langDir, plural, starLabel } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa } from "./qa.ts";
 import {
-  STARS,
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
   mediaItems,
@@ -260,7 +267,7 @@ export class ArchwayReviews extends ArchwayElement {
       h(
         "div",
         { role: "status" },
-        h("strong", null, "Loading reviews"),
+        h("h2", null, "Loading reviews"),
         h("div", { class: "ar-skeleton" }),
         h("div", { class: "ar-skeleton" }),
       ),
@@ -617,7 +624,7 @@ export class ArchwayReviews extends ArchwayElement {
       mediaStrip.map((item, index) =>
         mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () => {
           this.#track("media_opened", { reviewId: item.review.id });
-          openLightbox(mediaStrip, index);
+          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge });
         }),
       ),
     );
@@ -827,18 +834,7 @@ export class ArchwayReviews extends ArchwayElement {
   #chipNodes(): Node[] {
     const q = this.#s.query;
     const rating = q.rating === null ? null : starLabel(q.rating);
-    const menu = h(
-      "select",
-      {
-        class: "ar-in",
-        "data-k": "rating",
-        "aria-label": t("rating_breakdown", "All ratings"),
-        onChange: () =>
-          this.#setQuery({ rating: STARS.find((n) => String(n) === menu.value) ?? null }, "rating"),
-      },
-      h("option", { value: "" }, t("all", "All ratings")),
-      STARS.map((n) => h("option", { value: String(n) }, starLabel(n))),
-    );
+    const menu = ratingMenu((rating) => this.#setQuery({ rating }, "rating"));
     menu.value = String(q.rating ?? "");
     return [
       menu,

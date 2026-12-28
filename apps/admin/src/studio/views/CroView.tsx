@@ -205,7 +205,11 @@ function BlockRow(props: {
         </div>
         <div className="flex items-center gap-2">
           {hasFieldErrors(errors) ? <Badge tone="warn">Needs attention</Badge> : null}
-          {!entry.enabled ? <Badge tone="idle">Off</Badge> : null}{" "}
+          <Switch
+            checked={entry.enabled}
+            aria-label={`Show ${name} at checkout`}
+            onCheckedChange={(enabled) => dispatch({ type: "toggleBlock", id: entry.id, enabled })}
+          />
           <Button
             size="sm"
             variant="ghost"
@@ -243,14 +247,6 @@ function BlockRow(props: {
           }
         >
           <div className="mb-4 flex flex-wrap items-center gap-1 text-sm">
-            Show at checkout{" "}
-            <Switch
-              checked={entry.enabled}
-              aria-label={`Show ${name} at checkout`}
-              onCheckedChange={(enabled) =>
-                dispatch({ type: "toggleBlock", id: entry.id, enabled })
-              }
-            />
             <Button
               size="sm"
               variant="secondary"
@@ -461,21 +457,6 @@ function BlocksTab(props: {
   );
 }
 
-export function BayesianExplainer() {
-  return (
-    <div
-      data-bayesian-note=""
-      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm text-ds-muted"
-    >
-      <p className="font-medium text-ds-foreground">How to read the probability</p>
-      <p className="mt-1">
-        The percentage next to each variant is the chance it beats the control based on orders so
-        far. Wait for enough orders before picking a winner.
-      </p>
-    </div>
-  );
-}
-
 function ExperimentLift(props: {
   readonly controls: ReactNode;
   readonly end: ReactNode;
@@ -550,6 +531,10 @@ function ExperimentLift(props: {
                     )}
                   </div>
                 ))}
+              <p data-bayesian-note="" className="text-[13px] leading-[18px] text-ds-muted">
+                The probability estimates how likely each variant is to beat the control based on
+                orders so far. Wait for enough orders before picking a winner.
+              </p>
               {props.end}
             </SectionCard>
           </div>
@@ -606,8 +591,12 @@ export function ExperimentSwitcher(props: {
 }
 
 function variantShows(variant: CheckoutCroExperimentConfig["variants"][number]): string {
-  if (variant.isHoldout) return "Nothing (holdout)";
-  return variant.blocks.map((b) => describeBlock(b.block).kind).join(", ") || "No block chosen";
+  if (variant.isHoldout) return "Shows nothing, to compare";
+  return (
+    variant.blocks
+      .map((b) => describeBlock(b.block).detail || describeBlock(b.block).kind)
+      .join(", ") || "No block chosen"
+  );
 }
 
 function ExperimentSummary(props: {
@@ -645,7 +634,7 @@ function ExperimentSummary(props: {
               className="border-t border-ds-line"
             >
               <td className="py-2">
-                <span className="font-medium">{variantName(variant.variantKey)}</span>{" "}
+                <span>{variantName(variant.variantKey)}</span>{" "}
                 {experiment.winnerVariantKey === variant.variantKey ? (
                   <Badge tone="ok">Winner</Badge>
                 ) : null}
@@ -703,7 +692,7 @@ function ExperimentsTab(props: {
       onConfirm={startNew}
     />
   ) : (
-    <Button size="sm" variant="secondary" onClick={startNew}>
+    <Button size="sm" variant="ink" onClick={startNew}>
       New experiment
     </Button>
   );
@@ -811,11 +800,6 @@ function ExperimentsTab(props: {
           />
         ) : null}
       </div>
-      {live && live.status !== "draft" ? (
-        <>
-          <BayesianExplainer />
-        </>
-      ) : null}
     </>
   );
 }

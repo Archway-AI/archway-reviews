@@ -1,3 +1,4 @@
+import { SlidersHorizontal } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { FilterChips } from "@archwayai/ui";
 import { useSetupCounts, useStudio } from "../../runtime.tsx";
@@ -64,11 +65,12 @@ export function ReviewTools({ children }: { children: ReactNode }) {
     <>
       <button
         type="button"
-        className="sm:hidden text-xs text-ds-muted min-h-11"
+        className="sm:hidden inline-flex size-11 items-center justify-center text-ds-muted"
+        aria-label="More"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        More
+        <SlidersHorizontal aria-hidden className="size-4" />
       </button>
       <div className={open ? "min-w-0" : "hidden sm:block min-w-0"}>{children}</div>
     </>

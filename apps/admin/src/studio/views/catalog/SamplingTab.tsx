@@ -344,6 +344,7 @@ function RosterPanel(props: {
           footer={
             <ButtonRow>
               <Button
+                variant="primary"
                 disabled={!checked.ok || tooMany || enroll.disabled}
                 onClick={() => void enroll.run(campaign.id, rows)}
               >
@@ -353,7 +354,11 @@ function RosterPanel(props: {
                     ? "Add 1 recipient"
                     : "Add " + rows.length + " recipients"}
               </Button>
-              <Button variant="ghost" disabled={enroll.pending} onClick={() => setAdding(false)}>
+              <Button
+                variant="secondary"
+                disabled={enroll.pending}
+                onClick={() => setAdding(false)}
+              >
                 Cancel
               </Button>
             </ButtonRow>
@@ -384,21 +389,23 @@ function RosterPanel(props: {
               {problem}
             </p>
           ) : null}
-          <Field
-            label="Recipients"
-            error={tooMany ? `Add at most ${MAX_RECIPIENTS_PER_BATCH} at a time.` : null}
-            hint={`Up to ${MAX_RECIPIENTS_PER_BATCH} lines. Use email, product ID and optional order reference, separated by commas.`}
-          >
-            {(id) => (
-              <textarea
-                id={id}
-                rows={4}
-                className={inputClass}
-                value={paste}
-                onChange={(e) => setPaste(e.target.value)}
-              />
-            )}
-          </Field>
+          <SectionCard title="For developers">
+            <Field
+              label="Recipients"
+              error={tooMany ? `Add at most ${MAX_RECIPIENTS_PER_BATCH} at a time.` : null}
+              hint={`Up to ${MAX_RECIPIENTS_PER_BATCH} lines. Enter the email, product ID and optional order number, separated by commas.`}
+            >
+              {(id) => (
+                <textarea
+                  id={id}
+                  rows={4}
+                  className={inputClass}
+                  value={paste}
+                  onChange={(e) => setPaste(e.target.value)}
+                />
+              )}
+            </Field>
+          </SectionCard>
         </SidePanel>
       ) : null}
       <ResourceView resource={roster} label="recipients">
@@ -476,7 +483,13 @@ function RosterPanel(props: {
                           <ConfirmAction
                             label="Mark shipped"
                             title="Mark 1 recipient shipped?"
-                            description={`${recipientLabel(recipient, list.indexOf(recipient))} · The ${campaign.inviteDelayDays}-day wait for an invitation starts now.`}
+                            description={`The ${campaign.inviteDelayDays}-day wait for an invitation starts today.`}
+                            facts={{
+                              Recipient: recipientLabel(recipient, list.indexOf(recipient)),
+                              Product:
+                                catalogName(props.products, recipient.productId) ??
+                                recipient.productId,
+                            }}
                             confirmVariant="primary"
                             disabled={ship.disabled}
                             onConfirm={() =>
@@ -488,7 +501,7 @@ function RosterPanel(props: {
                           <ConfirmAction
                             label="Stop asking"
                             title="Stop asking this recipient?"
-                            description={`No more invitations will go to ${recipientLabel(recipient, list.indexOf(recipient))} for this campaign.`}
+                            description={`Future invitations stop for ${recipientLabel(recipient, list.indexOf(recipient))} for this campaign.`}
                             triggerVariant="ghost"
                             confirmVariant="primary"
                             disabled={optOut.disabled}
@@ -552,10 +565,12 @@ function CampaignCard(props: {
             <ConfirmAction
               key={action}
               label="Cancel campaign"
+              triggerVariant="ghost"
               title="Cancel campaign?"
-              cancelLabel="Cancel"
+              cancelLabel="Keep campaign"
               confirmVariant="primary"
-              description={`${campaign.name} · Recipients ${campaign.metrics.enrolled} · Invited ${campaign.metrics.invited}. Future invitations will stop. Invitations already sent cannot be recalled.`}
+              description={`${campaign.name} · Future invitations stop. People already invited keep their emails. Invitations already sent cannot be recalled.`}
+              facts={{ Recipients: campaign.metrics.enrolled, Invited: campaign.metrics.invited }}
               disabled={transition.disabled}
               onConfirm={() => void transition.run(campaign.id, action)}
             />

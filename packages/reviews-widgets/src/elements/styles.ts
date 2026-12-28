@@ -60,8 +60,8 @@ button{cursor:pointer}
 export const SUMMARY_CSS = `
 .ar-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:1.25rem 2.5rem;align-items:center;padding:1.25rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
 .ar-sum{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
-.ar-row .ar-head,.ar-dbody .ar-head,.ar-row .ar-sum-meta,.ar-dbody .ar-sum-meta{display:contents}
-.ar-row .ar-avg,.ar-dbody .ar-avg{font-size:1rem}
+:is(.ar-row,.ar-dbody) :is(.ar-head,.ar-sum-meta){display:contents}
+:is(.ar-row,.ar-dbody) .ar-avg{font-size:1rem}
 .ar-sum [part=stars]{order:-1}
 .ar-avg{font-size:2.5rem;font-weight:700;line-height:1}
 .ar-sum-meta{display:grid;gap:.15rem}
@@ -73,24 +73,19 @@ export const SUMMARY_CSS = `
 `;
 
 export const ALL_REVIEWS_CSS = `
-.ar-all{display:grid;gap:1rem}
-.ar-h{margin:0;font-size:1.5rem}
-.ar-filters,.ar-sort{min-width:0}
-.ar-filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}
-.ar-chip{min-height:36px;padding:.3rem .9rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg)}
-.ar-chip[aria-pressed=true]{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
-.ar-sort{min-height:36px;padding:.3rem .6rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:.75rem}
-.ar-list>.ar-empty,.ar-list>.ar-error{grid-column:1/-1}
-.ar-more{display:flex;justify-content:center}
-@media (max-width:600px){.ar-h{font-size:1.25rem}}
+.ar-list{display:grid;gap:1rem}
+.ar-h{margin:0;font-size:1.5rem;font-weight:600}
+.ar-filters{display:flex;flex-wrap:wrap;gap:1rem}
+.ar-filters label{flex:1 180px;min-width:0}
+.ar-in{font-size:14px;width:100%;min-height:36px;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
+.ar-btn,.ar-filters label{justify-self:start;font-size:13px;font-weight:500}
+.ar-in,.ar-vote{font-weight:400}
 `;
 
 export const CARD_CSS = `
 .ar-card{display:grid;gap:.55rem;padding:1.1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg);min-width:0}
-.ar-card-head,.ar-card-foot,.ar-report,.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
+.ar-card-head,.ar-card-foot,.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}
 .ar-card-head,.ar-card-foot,.ar-link{color:var(--_muted);font-size:13px;line-height:18px}
-.ar-card-head{gap:.35rem}
 .ar-card-date:before,.ar-badge-verified:before{content:"· "}
 .ar-card-profile,.ar-card-product,.ar-card-tl{font-size:.8rem;color:var(--_muted)}
 .ar-card-profile,.ar-card-tl{margin:0}
@@ -108,9 +103,7 @@ export const CARD_CSS = `
 .ar-vote[aria-pressed=true]{color:var(--_accent);border-color:var(--_accent)}
 .ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
 .ar-link{border:0;background:none;padding:.25rem;text-decoration:underline;font-weight:500}
-.ar-report{width:100%}
 .ar-card-tl{row-gap:0}
-.ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
 `;
 
 export const CAROUSEL_CSS = `
@@ -183,7 +176,7 @@ export const REVIEWS_CSS = `
 .ar-hrow,.ar-orow{min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:start}
 .ar-orow:disabled{cursor:default;opacity:.6}
 .ar-hrow:hover,.ar-orow:hover{background:var(--_surface)}
-.ar-hrow[aria-pressed=true],.ar-orow[aria-pressed=true]{border-color:var(--_accent);background:var(--_surface)}
+.ar-hrow[aria-pressed=true],.ar-orow[aria-pressed=true],.ar-chip[aria-pressed=true],.ar-chip-x{border-color:var(--_accent);background:var(--_surface)}
 .ar-orow{display:grid;width:100%;grid-template-columns:minmax(5rem,9rem) 1fr 2.4rem;align-items:center;gap:.6rem}
 .ar-bar,.ar-track{position:relative;display:block;border:1px solid var(--_border)}
 .ar-track{height:8px;border-radius:99px;background:var(--_surface)}
@@ -191,10 +184,11 @@ export const REVIEWS_CSS = `
 .ar-pill{display:flex;flex-wrap:wrap;gap:.3rem .8rem;align-items:center;padding:.6rem .9rem;border-radius:var(--_radius);background:var(--_surface);margin:0}
 .ar-card-ai,.ar-attr{display:grid;gap:.6rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
 .ar-box h2,.ar-hub h2,.ar-hub .ar-h{margin:0;font:inherit;font-weight:500}
-.ar-hub .ar-btn,.ar-chip{min-height:32px;padding:6px 12px;font-size:13px;line-height:18px;font-weight:500}
+.ar-box .ar-btn,.ar-hub .ar-btn,.ar-chip{min-height:32px;padding:6px 12px;font-size:13px;line-height:18px;font-weight:500}
 .ar-qa>.ar-row .ar-btn{font-size:inherit}
 .ar-hint,.ar-ans p,.ar-empty{font-size:13px;line-height:18px;color:var(--_muted)}
 .ar-empty strong{font-weight:600;color:var(--_text)}
+.ar-empty button{color:var(--_text)}
 .ar-card-author{font-size:14px;color:var(--_text)}
 .ar-hub p{margin:0}
 .ar-pills{display:flex;flex-wrap:wrap;gap:.4rem;list-style:none;margin:0;padding:0}
@@ -210,7 +204,6 @@ export const REVIEWS_CSS = `
 .ar-row .ar-in{flex:1 1 135px;width:auto;min-width:0}
 .ar-chips{display:contents}
 .ar-chip{display:inline-flex;align-items:center;gap:.35em;border:1px solid var(--_border);border-radius:99px;background:var(--_bg)}
-.ar-chip[aria-pressed=true],.ar-chip-x{border-color:var(--_accent);background:var(--_surface)}
 .ar-list{display:grid;gap:.8rem}
 .ar-chips [data-k=all]{color:var(--_muted);order:1;border:0;background:none}
 .ar-chips .ar-in{flex-basis:120px}
@@ -222,13 +215,14 @@ export const STAR_BADGE_CSS = `
 a.ar-sb:hover,button.ar-sb:hover{text-decoration:underline}
 `;
 
-const COLUMNS = [2, 3, 4, 5, 6].map((n) => `.ar-ugc[data-c="${n}"]{--n:${n}}`).join("");
-
 // Let the aspect ratio set a minimum size. A long disclosure must be able to grow the tile.
 export const UGC_GALLERY_CSS = `
 .ar-ugc{--n:4;display:grid;gap:.75rem}
-${COLUMNS}
-@media (max-width:900px){.ar-ugc[data-c="4"],.ar-ugc[data-c="5"],.ar-ugc[data-c="6"]{--n:3}}
+.ar-ugc[data-c="2"]{--n:2}
+.ar-ugc[data-c="3"]{--n:3}
+.ar-ugc[data-c="5"]{--n:5}
+.ar-ugc[data-c="6"]{--n:6}
+@media (max-width:900px){.ar-ugc:not([data-c="2"]){--n:3}}
 @media (max-width:600px){.ar-ugc[data-c]{--n:2}}
 .ar-h{margin:0;font-size:1.25rem}
 .ar-wall{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:.5rem}

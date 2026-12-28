@@ -166,7 +166,15 @@ describe("All reviews tab", () => {
     click(document.querySelector('[data-view-toggle="table"]') as HTMLElement);
     expect(panel().querySelector("[data-review-card]")).toBeNull();
     const headers = [...panel().querySelectorAll("th")].map((th) => th.textContent);
-    expect(headers).toEqual(["Rating", "Review", "Customer", "Product", "Status", "Date"]);
+    expect(headers).toEqual([
+      "Select all",
+      "Rating",
+      "Review",
+      "Customer",
+      "Product",
+      "Status",
+      "Date",
+    ]);
     expect(panel().textContent).not.toMatch(/\bDecided\b|Unpublished/);
     click(document.querySelector('[data-view-toggle="cards"]') as HTMLElement);
     expect(panel().querySelector("[data-review-card]")).not.toBeNull();
@@ -359,12 +367,16 @@ describe("Archway New v3 type rules in Studio", () => {
   });
 });
 
-it("keeps all review columns while waiting for the first page", async () => {
+it("announces loading without empty column headings until the first page arrives", async () => {
   const { container } = showReviews({ listDecidedReviews: never }, "published");
   await settle();
   const panel = activePanel(container);
+  expect(panel.querySelector('[role="status"]')?.textContent).toContain("Loading reviews");
+  expect(panel.querySelector("thead")).toBeNull();
+  const loaded = showReviews(createSampleReviewsAdminClient(), "published");
+  await settle();
   for (const label of ["Rating", "Review", "Customer", "Product", "Status", "Date"])
-    expect(panel.textContent).toContain(label);
+    expect(activePanel(loaded.container).textContent).toContain(label);
   expect(panel.textContent).not.toContain("No reviews yet");
 });
 
@@ -376,4 +388,15 @@ it("opens a reply from the card preview and closes the filter panel", async () =
   await settle();
   expect(document.querySelector("[data-card-preview]")).toBeNull();
   expect(document.querySelector("[data-review-drawer] textarea")).not.toBeNull();
+});
+
+it("opens a selected review without applying a decision", async () => {
+  const { container } = showReviews(createSampleReviewsAdminClient(), "published");
+  await settle();
+  const box = container.querySelector('tbody [role="checkbox"]');
+  expect(box).toBeTruthy();
+  click(box as HTMLElement);
+  click(byText(container, "button", "Open review"));
+  await settle();
+  expect(document.querySelector("[data-review-drawer]")).not.toBeNull();
 });

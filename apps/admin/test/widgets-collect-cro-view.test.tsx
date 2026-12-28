@@ -163,6 +163,20 @@ describe("WidgetsView", () => {
     expect(displayHtml).not.toContain("hydrateReviewsWidgets");
   });
 
+  it("offers an element menu in Look and keeps the ordering note below the display preview", () => {
+    const look = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("widgets", "theme")} preload={preload}>
+        <WidgetsView />
+      </StudioProvider>,
+    );
+    expect(look).toContain('aria-label="Preview element"');
+    expect(look).toContain("With sample reviews");
+    expect(displayHtml).not.toContain("With sample reviews");
+    expect(displayHtml.indexOf("The newest reviews")).toBeGreaterThan(
+      displayHtml.indexOf("data-preview-frame"),
+    );
+  });
+
   it("renders Install tab with theme editor links, order status setup, and HTML plus JS headless embed", () => {
     expect(installHtml).toContain("fieldwork-goods.myshopify.com/admin/themes/current/editor");
     expect(installHtml).toContain("archway-order-reviews");

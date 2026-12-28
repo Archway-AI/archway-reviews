@@ -772,7 +772,7 @@ describe("<archway-all-reviews>", () => {
     expect(first?.search.has("withMedia")).toBe(false);
     expect(first?.search.has("q")).toBe(false);
     // FTC: a neutral default heading, never a claim like "Happy customers".
-    expect(one(el, "h2").textContent).toBe("Customer reviews");
+    expect(one(el, "h2").textContent).toBe("All reviews");
     expect(root(el).textContent).not.toContain("Happy customers");
     // M6: the head shows the feed's own summary and histogram.
     expect(one(el, "[part=summary]").textContent).toContain("Based on 12 reviews");
@@ -786,12 +786,26 @@ describe("<archway-all-reviews>", () => {
       "2 stars3",
       "1 star3",
     ]);
-    expect(one<HTMLSelectElement>(el, "select").value).toBe("most_recent");
+    expect(one<HTMLSelectElement>(el, "[part=sort]").value).toBe("most_recent");
     expect(all(el, "select option").map((o) => o.textContent)).toContain("Most helpful");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(5);
     expect(root(el).textContent).toContain("Blue Hat");
     expect(all(el, "[part=list] [part=vote-up]")).toHaveLength(5);
     expect(all(el, "[part=list] [part=report]")).toHaveLength(5);
+  });
+
+  it("requests the chosen rating and clears it without carrying a cursor", async () => {
+    const mock = setup(pageReviews());
+    const el = mountEl(ALL_REVIEWS_TAG);
+    await settle();
+    const rating = one<HTMLSelectElement>(el, "[part=rating]");
+    for (const value of ["2", ""]) {
+      rating.value = value;
+      rating.dispatchEvent(new Event("change"));
+      await settle();
+      expect(mock.calls.at(-1)?.search.get("rating")).toBe(value || null);
+      expect(mock.calls.at(-1)?.search.has("cursor")).toBe(false);
+    }
   });
 
   it("appends the next page on Show more and keeps earlier cards", async () => {
@@ -825,7 +839,7 @@ describe("<archway-all-reviews>", () => {
     expect(mock.calls.at(-1)?.search.get("scope")).toBe("all");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(3);
 
-    const select = one<HTMLSelectElement>(el, "select");
+    const select = one<HTMLSelectElement>(el, "[part=sort]");
     select.value = "lowest_rating";
     select.dispatchEvent(new Event("change"));
     await settle();
@@ -848,7 +862,7 @@ describe("<archway-all-reviews>", () => {
     const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });
     await settle();
     one<HTMLButtonElement>(el, "[part=chip]").click();
-    const select = one<HTMLSelectElement>(el, "select");
+    const select = one<HTMLSelectElement>(el, "[part=sort]");
     select.value = "lowest_rating";
     select.dispatchEvent(new Event("change"));
     await settle(150);

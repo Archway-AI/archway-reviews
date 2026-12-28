@@ -1,3 +1,4 @@
+import { ReviewSection } from "./ReviewSection.tsx";
 import { createPortal } from "react-dom";
 import { productLabel } from "./product.ts";
 import { TriangleAlert } from "lucide-react";
@@ -41,7 +42,6 @@ import {
   Field,
   inputClass,
   ResourceView,
-  SectionCard,
   TechnicalDetails,
   useStoreTime,
 } from "../../ui.tsx";
@@ -111,7 +111,7 @@ export function AuditTimeline(props: {
                   </p>
                   <p className="text-ds-foreground">{describeEntry(entry)}</p>
                   {entry.kind === "revision" && entry.n === 1 ? (
-                    <p className="text-xs text-ds-muted">
+                    <p className="text-[13px] leading-[18px] text-ds-muted">
                       {item.verifiedBuyer ? "Buyer · " : ""}
                       {source}
                     </p>
@@ -145,7 +145,7 @@ export function AuditTimeline(props: {
           </ol>
         )}
       </ResourceView>
-      <dl className="grid grid-cols-[auto_1fr] gap-2 text-sm [&_dt]:text-ds-muted [&_dd]:text-right">
+      <dl className="grid grid-cols-[auto_1fr] gap-2 text-[13px] leading-[18px] [&_dt]:text-ds-muted [&_dd]:text-right">
         <dt>Source</dt>
         <dd>{source}</dd>
         <dt>Buyer evidence</dt>
@@ -814,7 +814,7 @@ export function ReplyComposer(props: {
   const submit = (
     <Button
       size="sm"
-      variant={canSend ? "primary" : "secondary"}
+      variant={canSend && !draft.pending ? "primary" : "secondary"}
       disabled={!canSend || send.disabled || draft.pending}
       onClick={() => void send.run()}
     >
@@ -822,13 +822,13 @@ export function ReplyComposer(props: {
         ? "Sending…"
         : shownOnSite && emailed
           ? "Post and email"
-          : shownOnSite
-            ? "Post reply"
-            : "Send reply"}
+          : emailed
+            ? "Send email"
+            : "Post reply"}
     </Button>
   );
   return (
-    <SectionCard
+    <ReviewSection
       title="Reply to this review"
       description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
@@ -1006,8 +1006,10 @@ export function ReplyComposer(props: {
           </Button>
         </div>
       ) : null}
-      <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-3">
-        <label className="flex items-center gap-2 text-sm">
+      <div
+        className={`flex min-w-0 flex-wrap gap-x-6 gap-y-3 ${draft.pending ? "text-[13px] leading-[18px] text-ds-muted" : "text-sm"}`}
+      >
+        <label className="flex items-center gap-2">
           <Checkbox
             checked={shownOnSite}
             disabled={privateDraft || send.pending}
@@ -1016,7 +1018,7 @@ export function ReplyComposer(props: {
           />
           Show under the review
         </label>
-        <label className="flex items-center gap-2 text-sm">
+        <label className="flex items-center gap-2">
           <Checkbox
             checked={emailed}
             disabled={privateDraft || send.pending}
@@ -1113,7 +1115,7 @@ export function ReplyComposer(props: {
       ) : null}
       {props.history}
       {props.footer ? createPortal(submit, props.footer) : submit}
-    </SectionCard>
+    </ReviewSection>
   );
 }
 
@@ -1170,7 +1172,7 @@ export function TranslateReview(props: {
   const unavailable = outcome?.kind === "failure" && outcome.final;
 
   return (
-    <SectionCard
+    <ReviewSection
       title={props.item.title || "Translate"}
       description="Read the machine translation here. The original review stays on your site."
     >
@@ -1264,7 +1266,7 @@ export function TranslateReview(props: {
           </Button>
         </div>
       ) : null}
-    </SectionCard>
+    </ReviewSection>
   );
 }
 
@@ -1428,7 +1430,7 @@ export function AffiliationForm(props: {
   );
   const editingLocked = blocked || save.pending;
   return (
-    <SectionCard
+    <ReviewSection
       title="Staff or insider disclosure"
       description="Disclose reviews from employees or anyone connected to your store."
     >
@@ -1508,7 +1510,7 @@ export function AffiliationForm(props: {
       >
         {save.pending ? "Saving…" : "Save connection"}
       </Button>
-    </SectionCard>
+    </ReviewSection>
   );
 }
 
@@ -1775,7 +1777,7 @@ export function AttributesEditor(props: {
   );
   const editingLocked = blocked || save.pending;
   return (
-    <SectionCard
+    <ReviewSection
       title="Review attributes"
       description="Details such as size or skin type that appear beside the review."
     >
@@ -1886,6 +1888,6 @@ export function AttributesEditor(props: {
           {save.pending ? "Saving…" : "Save attributes"}
         </Button>
       </div>
-    </SectionCard>
+    </ReviewSection>
   );
 }

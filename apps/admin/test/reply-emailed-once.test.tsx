@@ -99,7 +99,7 @@ describe("an emailed reply that is not on the site", () => {
       mounted.push(view);
       await settle();
       const { container } = view;
-      const send = (label: "Post reply" | "Send reply") =>
+      const send = (label: "Post reply" | "Send email") =>
         byText<HTMLButtonElement>(container, "button", label);
       setValue(textareaByLabel(container, "Reply"), "Please check the status of this request.");
       if (!onOpen) {
@@ -108,10 +108,10 @@ describe("an emailed reply that is not on the site", () => {
         await settle();
       }
       expect(container.textContent).toContain("Choose where to send this reply");
-      expect(send("Send reply").disabled).toBe(true);
+      expect(send("Post reply").disabled).toBe(true);
       view.rerender(composer(false));
       await settle();
-      expect(send("Send reply").disabled).toBe(true);
+      expect(send("Post reply").disabled).toBe(true);
       expect(postReply).not.toHaveBeenCalled();
       click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
       expect(send("Post reply").disabled).toBe(false);
@@ -130,7 +130,7 @@ describe("an emailed reply that is not on the site", () => {
     await settle();
     const { container } = view;
     const body = () => textareaByLabel(container, "Reply");
-    const send = (label: "Post reply" | "Send reply") =>
+    const send = (label: "Post reply" | "Send email") =>
       byText<HTMLButtonElement>(container, "button", label);
     setValue(body(), "Thank you.");
     if (end === "complete") {
@@ -147,7 +147,7 @@ describe("an emailed reply that is not on the site", () => {
     view.rerender(composer(true));
     await settle();
     setValue(body(), "Follow up privately.");
-    expect(send("Send reply").disabled).toBe(true);
+    expect(send("Post reply").disabled).toBe(true);
     expect(container.textContent).toContain("Choose where to send this reply");
   });
 
@@ -217,7 +217,7 @@ describe("an emailed reply that is not on the site", () => {
     );
     const show = container.querySelector('[aria-label="Show publicly on site"]')!;
     click(show);
-    expect(byText<HTMLButtonElement>(container, "button", "Send reply").disabled).toBe(false);
+    expect(byText<HTMLButtonElement>(container, "button", "Send email").disabled).toBe(false);
     click(show);
     click(byText(container, "button", "Post and email"));
     await settle();

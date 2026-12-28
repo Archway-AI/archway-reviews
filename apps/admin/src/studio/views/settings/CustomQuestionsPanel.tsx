@@ -23,7 +23,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
-import { Empty, Field, inputClass, ResourceView, SectionCard } from "../../ui.tsx";
+import { Empty, Field, inputClass, ResourceView } from "../../ui.tsx";
 
 export const QUESTIONS_KEY = "listCustomQuestions";
 /** The API refuses a 26th enabled question. */
@@ -448,7 +448,15 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
       data-question-preview=""
       className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
     >
-      <p className="text-sm font-medium text-ds-foreground">Preview</p>
+      <p
+        className={
+          draft.kind === "single_choice"
+            ? "text-[13px] text-ds-muted"
+            : "text-sm font-medium text-ds-foreground"
+        }
+      >
+        {draft.kind === "single_choice" ? "What shoppers see" : "Preview"}
+      </p>
       <fieldset className="min-w-0 space-y-2">
         <legend className="text-sm font-medium text-ds-foreground">
           {prompt}
@@ -584,7 +592,7 @@ function SwitchRow(props: {
         checked={props.checked}
         onCheckedChange={(v) => props.onChange(v === true)}
       />
-      <label htmlFor={id} className="min-w-0 text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+      <label htmlFor={id} className="min-w-0 text-[13px] leading-[18px] text-ds-muted">
         {props.label}
         {props.hint ? (
           <span className="block text-[0.8125rem] leading-[1.125rem] text-ds-muted">
@@ -731,7 +739,7 @@ export function QuestionEditor(props: {
           ) : null}
           <Field
             label="Question"
-
+            hint="Leave out ratings, stars, sentiment, returns, refunds, tickets and satisfaction."
             error={fieldError(failure, "helpText")}
           >
             {(id) => (
@@ -745,7 +753,7 @@ export function QuestionEditor(props: {
             )}
           </Field>
           <Field
-            label="Label"
+            label={draft.kind === "single_choice" ? "Short name" : "Label"}
 
             error={fieldError(failure, "label")}
           >
@@ -848,7 +856,7 @@ export function QuestionEditor(props: {
             />
           ) : null}
           <Field
-            label="Where it shows"
+            label={draft.kind === "single_choice" ? "Ask on" : "Where it shows"}
 
             error={fieldError(failure, "scope")}
           >
@@ -906,7 +914,7 @@ export function QuestionEditor(props: {
             />
           ) : null}
           <SwitchRow
-            label="Required"
+            label={draft.kind === "single_choice" ? "Buyers must answer" : "Required"}
             hint="Buyers must answer it when they add details to a review."
             checked={draft.required}
             onChange={(required) => set({ required })}
@@ -917,10 +925,6 @@ export function QuestionEditor(props: {
             checked={draft.enabled}
             onChange={(enabled) => set({ enabled })}
           />
-          <p className="text-xs text-ds-muted">
-            Questions can&apos;t mention ratings, stars, sentiment, returns, refunds, tickets or
-            satisfaction.
-          </p>
         </div>
         <div className="min-w-0">
           <QuestionPreview draft={draft} />
@@ -970,7 +974,9 @@ function QuestionRow(props: {
         <button type="button" className="text-left font-medium" onClick={props.onEdit}>
           {question.helpText || question.label}
         </button>
-        <p className="text-xs text-ds-muted">On the review card as {question.label}</p>
+        <p className="text-[13px] leading-[18px] text-ds-muted">
+          On the review card as {question.label}
+        </p>
       </td>
       <td>{KIND_LABELS[question.kind]}</td>
       <td>{describeScope(question, products)}</td>
@@ -1075,24 +1081,16 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
           New question
         </Button>
       </PageActions>
-      <SectionCard
-        title="Questions for buyers"
-        description="Ask verified buyers about fit, quality, or who they are. Answers can go on any review, whatever its star rating."
-        badge={
-          <Badge tone={atLimit ? "warn" : "neutral"}>
-            {enabledCount} of {MAX_ENABLED_QUESTIONS} questions on
-          </Badge>
-        }
-      >
+      <div className="min-w-0 space-y-3">
         {questions.length === 0 ? (
           <Empty
             title="No custom questions yet"
             description="Start from a template below, or build your own."
           />
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto rounded-ds-lg border border-ds-line px-4">
             <table className="w-full text-left">
-              <thead className="text-xs text-ds-muted">
+              <thead className="text-xs text-ds-dim [&_th]:py-3 [&_th]:font-normal">
                 <tr>
                   <th>Question</th>
                   <th>Answers</th>
@@ -1121,12 +1119,16 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
             </table>
           </div>
         )}
+        <p className="text-[13px] leading-[18px] text-ds-dim">
+          {enabledCount} of {MAX_ENABLED_QUESTIONS} questions on. Questions cannot mention ratings,
+          returns or refunds.
+        </p>
         {atLimit ? (
           <p className="text-xs text-ds-muted">
             {MAX_ENABLED_QUESTIONS} questions are on. Turn one off to add or turn on another.
           </p>
         ) : null}
-      </SectionCard>
+      </div>
       {editor ? (
         <QuestionEditor
           key={editor.id}

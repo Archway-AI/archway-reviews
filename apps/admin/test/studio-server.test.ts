@@ -718,6 +718,7 @@ describe("Studio shell", () => {
     expect(shopify).toContain("<ui-nav-menu>");
     expect(shopify).toContain('<a href="/" rel="home">Overview</a>');
     expect(shopify).toContain("data-embedded-nav");
+    expect(shopify.split("data-embedded-nav")[1]?.split("</nav>")[0]).toContain("Settings");
     // Reviews as its own Shopify app: "/" is Reviews itself, so there is nothing to go back to.
     expect(shopify).not.toContain("All apps");
     expect(embedded).not.toContain("All apps");

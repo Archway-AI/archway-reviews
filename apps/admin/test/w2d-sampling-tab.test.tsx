@@ -155,6 +155,7 @@ describe("sampling tab", () => {
     const after = await client.listSamplingRecipients(campaign!.id);
     expect(after.filter((r) => r.status === "shipped")).toHaveLength(1);
     click(byText(view.container, "button", "Stop asking"));
+    expect(dialog().textContent).toContain("Future invitations stop for");
     click(byText(dialog(), "button", "Cancel"));
     expect(
       (await client.listSamplingRecipients(campaign!.id)).some((r) => r.status === "opted_out"),

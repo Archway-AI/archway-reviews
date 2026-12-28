@@ -115,7 +115,10 @@ try {
         const list = page.locator("archway-all-reviews");
         assert.equal(await list.locator("h2").textContent(), labels.customer_reviews);
         assert.equal(await list.locator("[part=chip]").textContent(), labels.with_media);
-        assert.equal(await list.locator("option:checked").textContent(), labels.sort_most_recent);
+        const order = list.getByRole("combobox", { name: labels.sort_reviews, exact: true });
+        assert.equal(await order.locator("option:checked").textContent(), labels.sort_most_recent);
+        const rating = list.getByRole("combobox", { name: labels.rating_breakdown, exact: true });
+        assert.equal(await rating.inputValue(), "");
         assert.equal(await tiles.count(), 2);
         await page.keyboard.press("Tab");
         assert(await focused(tiles.first()));
@@ -144,26 +147,21 @@ try {
         assert(await focused(close));
         assert.equal(await page.locator("archway-media-lightbox").getAttribute("theme"), theme);
         const count = dialog.locator("[aria-live=polite]");
-        assert.equal(await count.textContent(), "3 / 3");
+        assert.equal(await count.textContent(), "Photo from Sam 3 · 3 of 3");
         await page.keyboard.press("ArrowRight");
-        assert.equal(await count.textContent(), "1 / 3");
+        assert.equal(await count.textContent(), "Photo from Sam 1 · 1 of 3");
         await page.keyboard.press("ArrowLeft");
-        assert.equal(await count.textContent(), "3 / 3");
+        assert.equal(await count.textContent(), "Photo from Sam 3 · 3 of 3");
         assert((await dialog.textContent()).includes("Sam 3"));
         assert((await dialog.textContent()).includes(labels.free_product));
+        assert(await dialog.getByText(labels.free_product, { exact: true }).isVisible());
         await page.keyboard.press("Tab");
-        assert(await focused(dialog.locator("summary").first()));
-        await page.keyboard.press("Enter");
-        assert(
-          await dialog
-            .locator("details")
-            .first()
-            .evaluate((el) => el.open),
-        );
-        await page.keyboard.press("ArrowLeft");
         assert(await focused(dialog.getByRole("button", { name: "Previous" })));
         await page.keyboard.press("Shift+Tab");
-        assert(await focused(dialog.locator("summary").last()));
+        assert(await focused(dialog.getByRole("button", { name: "Close" })));
+        await page.keyboard.press("ArrowLeft");
+        assert.equal(await count.textContent(), "Photo from Sam 2 · 2 of 3");
+        assert(await focused(dialog.getByRole("button", { name: "Close" })));
         await page.keyboard.press("Tab");
         assert(await focused(dialog.getByRole("button", { name: "Previous" })));
         await page.keyboard.press("Escape");

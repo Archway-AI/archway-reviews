@@ -84,7 +84,7 @@ async function openComposer(recipient: string, ...answers: Answer[]) {
     toggleSite: () =>
       click(container.querySelector('[aria-label="Show publicly on site"]') as Element),
     text: () => container.textContent ?? "",
-    async send(label: "Send reply" | "Post reply" = "Send reply") {
+    async send(label: "Send email" | "Post reply" = "Send email") {
       click(byText(container, "button", label));
       await settle();
       return posted.at(-1)?.replyId;
@@ -102,7 +102,7 @@ describe("sending a reply again", () => {
       expect(address?.value).toBe("");
       expect(address?.getAttribute("aria-invalid")).toBe("false");
       expect(view.text()).not.toContain("Enter a valid email address.");
-      expect(byText<HTMLButtonElement>(view.container, "button", "Send reply").disabled).toBe(true);
+      expect(byText<HTMLButtonElement>(view.container, "button", "Send email").disabled).toBe(true);
     };
     expectEmpty();
     view.writeTo("sam@example.com");
@@ -249,7 +249,7 @@ describe("sending a reply again", () => {
     const { container, runtime } = view;
     const body = textareaByLabel(container, "Reply");
     const send = async () => {
-      click(byText(container, "button", "Send reply"));
+      click(byText(container, "button", "Send email"));
       await settle();
     };
     click(container.querySelector('[aria-label="Email privately to buyer"]')!);

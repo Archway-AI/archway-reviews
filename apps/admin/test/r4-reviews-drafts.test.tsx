@@ -84,7 +84,7 @@ describe("P2-2 Draft reply follows the tenant gate", () => {
       "buyer@example.test",
     );
     setValue(draft, "Thanks for contacting us privately.");
-    const send = () => click(byText(container, "button", "Send reply"));
+    const send = () => click(byText(container, "button", "Send email"));
     send();
     await settle();
     click(container.querySelector('[aria-label="Email privately to buyer"]')!);
@@ -475,7 +475,7 @@ describe("Checking AI replies against the buyer's review", () => {
     listReviewReplies.mockRejectedValueOnce(new Error("Offline"));
     const body = textareaByLabel(container, "Reply");
     setValue(body, "Committed before the connection dropped.");
-    click(byText(container, "button", "Send reply"));
+    click(byText(container, "button", "Send email"));
     await settle();
     expect(listReviewReplies).toHaveBeenCalledTimes(2);
     expect(history.textContent).toContain("Reply history may be out of date");
@@ -492,7 +492,7 @@ describe("Checking AI replies against the buyer's review", () => {
 
     const pending = deferred<Awaited<ReturnType<ReviewsAdminClient["postReply"]>>>();
     postReply.mockReturnValueOnce(pending.promise);
-    click(byText(container, "button", "Send reply"));
+    click(byText(container, "button", "Send email"));
     await settle();
     expect(postReply.mock.calls[1]).toEqual(postReply.mock.calls[0]);
     expect(container.textContent).toContain("The last attempt may have succeeded");
@@ -923,13 +923,13 @@ describe("Team templates", () => {
     expect(draft.value).toBe("Thanks for letting us know.");
     expect(container.textContent).toContain("Private email only.");
     click(container.querySelector('[aria-label="Show publicly on site"]')!);
-    expect(button("Send reply").disabled).toBe(true);
+    expect(button("Send email").disabled).toBe(true);
     expect(postReply).not.toHaveBeenCalled();
     setValue(
       container.querySelector<HTMLInputElement>('input[type="email"]')!,
       "buyer@example.org",
     );
-    click(button("Send reply"));
+    click(button("Send email"));
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
       replyId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       commandId: expect.any(String),

@@ -695,6 +695,7 @@ describe("review cards", () => {
     expect(mock.reports.length).toBe(0);
     q(el, "[part=report]")!.click();
     const reasons = qa<HTMLOptionElement>(el, ".ar-report option");
+    expect(q(el, ".ar-report label")?.textContent).toContain("Why are you reporting this?");
     expect(reasons.map((o) => [o.value, o.textContent])).toEqual([
       ["spam", "Spam or advertising"],
       ["abusive", "Abusive or offensive"],
@@ -1198,6 +1199,29 @@ describe("write a review", () => {
     expect(alerts).toContain("Enter your email.");
     expect(alerts).toContain("Answer this question.");
     expect(mock.submittedReviews).toHaveLength(0);
+  });
+
+  it("refuses oversized and extra videos before upload and accepts the exact limit", async () => {
+    setup({ customQuestions });
+    const el = await ready();
+    await open(el);
+    const form = fill(el, 5);
+    answer(el, "softness", "4");
+    answer(el, "used_with", "Jeans");
+    const input = form.querySelector<HTMLInputElement>("input[type=file]")!;
+    const videos = ["large", "allowed", "extra"].map((name) => {
+      const file = new File(["x"], name + ".mp4", { type: "video/mp4" });
+      Object.defineProperty(file, "size", { value: 50 * 1024 * 1024 + Number(name === "large") });
+      return file;
+    });
+    Object.defineProperty(input, "files", { value: videos });
+    input.dispatchEvent(new Event("change"));
+    expect(form.textContent).toContain("large.mp4 is too large. The limit is 50 MB.");
+    expect(form.textContent).toContain("You can add up to 1 video. extra.mp4 was skipped.");
+    expect(q(el, ".ar-files")!.textContent).toContain("allowed.mp4");
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await until(() => !!q(el, ".ar-dlg h2")?.textContent?.startsWith("Thank you"));
+    expect(mock.uploads).toHaveLength(1);
   });
 
   it("submits the review, uploads media and shows the moderation notice", async () => {

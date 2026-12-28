@@ -405,6 +405,7 @@ export function RequestHealthDetails(props: RequestHealthCounts) {
 
 export function RequestHealthCard(props: {
   readonly summaryOnly?: boolean;
+  readonly recent?: { sent: number; reviewed: number } | null;
   readonly byState: Readonly<Record<string, number>>;
   readonly byExitReason: Readonly<Record<string, number>>;
 }) {
@@ -414,7 +415,7 @@ export function RequestHealthCard(props: {
   const top = exits.toSorted((a, b) => b.count - a.count)[0];
 
   const others = states.filter((row) => !primary.some((name) => row.name === name));
-  if (!states.length && !exits.length)
+  if (!states.length && !exits.length && !props.recent?.sent)
     return (
       <p className="text-sm text-ds-muted">
         No requests yet. They show up here once an order is fulfilled or delivered.
@@ -425,15 +426,29 @@ export function RequestHealthCard(props: {
       <MetricStrip
         label="Store requests and reminders"
         className="sm:grid-cols-3"
-        items={primary.map((name) => ({
-          label: REQUEST_STATE_WORDS[name],
-          value: (props.byState[name] ?? 0).toLocaleString("en-US"),
-          ...(name === "not_requested" && top?.count
-            ? { caption: "Most common reason · " + top.label }
-            : name === "sent"
-              ? { caption: "Current status, including reminders" }
-              : {}),
-        }))}
+        items={primary.map((name) => {
+          const { recent } = props;
+          if (recent !== undefined && name !== "not_requested") {
+            if (name === "sent")
+              return { label: "Sent, 30 days", value: recent?.sent.toLocaleString("en-US") ?? "—" };
+            return {
+              label: REQUEST_STATE_WORDS[name],
+              value: recent?.reviewed.toLocaleString("en-US") ?? "—",
+              caption: recent?.sent
+                ? ((100 * recent.reviewed) / recent.sent).toFixed(1) + "%"
+                : undefined,
+            };
+          }
+          return {
+            label: REQUEST_STATE_WORDS[name],
+            value: (props.byState[name] ?? 0).toLocaleString("en-US"),
+            ...(name === "not_requested" && top?.count
+              ? { caption: "Most common reason · " + top.label }
+              : name === "sent"
+                ? { caption: "Current status, including reminders" }
+                : {}),
+          };
+        })}
       />
       {!props.summaryOnly &&
       (others.some((row) => row.count > 0) || exits.some((row) => row.count > 0)) ? (

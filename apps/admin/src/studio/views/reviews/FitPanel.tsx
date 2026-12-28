@@ -119,10 +119,7 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
     void client.getFitEvidence(productId, variantId, language).then(finish, () => finish("error"));
   };
   return (
-    <section
-      aria-label="Product fit"
-      className="space-y-2 rounded-ds-md border border-ds-line p-3 text-sm"
-    >
+    <section aria-label="Product fit" className="space-y-2 text-sm">
       <h3 ref={heading} tabIndex={-1} className="font-semibold tracking-[-0.025em]">
         Does this {active?.variantId ? "variant" : "product"} run narrow?
       </h3>

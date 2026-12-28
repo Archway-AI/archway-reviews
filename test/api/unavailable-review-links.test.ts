@@ -15,7 +15,7 @@ const sample = createPublicSamplingHandler({
 });
 it.each([
   ["collect", collection, "newest review request email"],
-  ["sample", sample, "sample campaign"],
+  ["sample", sample, "The campaign no longer accepts reviews from this link."],
 ] as const)(
   "shows an expired %s link without leaking a token or changing JSON",
   async (path, handler, hint) => {

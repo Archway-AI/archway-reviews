@@ -721,7 +721,7 @@ const FORM_EN: FormStrings = {
     },
   },
   unsubscribe: {
-    confirmTitle: "Unsubscribe?",
+    confirmTitle: "Unsubscribe from review requests?",
     confirmBody: "You will stop getting emails that ask you to review your orders from this store.",
     doneTitle: "You are unsubscribed",
     doneBody: "You will not get more review request emails from this store.",

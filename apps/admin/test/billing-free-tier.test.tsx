@@ -298,7 +298,11 @@ describe("free plan tier in billing", () => {
         current={{ planTier: "growth", billingInterval: "annual", status: "past_due" } as never}
       />,
     );
-    for (const warning of ["Payment past due", "Shopify approval is required"]) {
+    for (const warning of [
+      "Payment is past due",
+      "Update your payment details during the grace period.",
+      "Shopify approval is required",
+    ]) {
       expect(html.indexOf(warning)).toBeGreaterThan(0);
       expect(html.indexOf(warning)).toBeLessThan(html.indexOf("<form"));
     }

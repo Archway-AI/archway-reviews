@@ -220,7 +220,7 @@ function EndpointRow(props: { readonly endpoint: AdminOutboundWebhookEndpoint })
           title="Remove this address?"
           confirmVariant="primary"
           confirmLabel="Remove address"
-          description={`Events will stop going to ${endpoint.url}. Earlier attempts remain in delivery history.`}
+          description={`Future events stop for this address. Past deliveries stay in the list. ${endpoint.url}`}
           disabled={remove.disabled}
           onConfirm={() => void remove.run()}
         />
@@ -698,13 +698,19 @@ function ConnectorFooter(props: {
   readonly actions: ReturnType<typeof useConnectorActions>;
 }) {
   const { connector, actions } = props;
+  const [disconnecting, setDisconnecting] = useState(false);
   return (
     <>
       {" "}
       {actions.testResult ? <TestResultNotice result={actions.testResult} /> : null}
       <div className="sticky -bottom-5 z-10 mt-auto! space-y-2 border-t border-ds-line bg-ds-card py-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2 [&_button]:shrink-0">
-          <Button type="submit" variant="primary" size="sm" disabled={actions.save.disabled}>
+          <Button
+            type="submit"
+            variant={disconnecting ? "secondary" : "primary"}
+            size="sm"
+            disabled={actions.save.disabled}
+          >
             {actions.save.pending ? "Saving…" : "Save"}
           </Button>
           <Button
@@ -719,10 +725,12 @@ function ConnectorFooter(props: {
           {connector ? (
             <ConfirmAction
               label="Disconnect"
+              onOpenChange={setDisconnecting}
+              triggerVariant="ghost"
               title={"Disconnect " + actions.name + "?"}
               confirmVariant="primary"
               confirmLabel="Disconnect"
-              description="Its saved key is deleted and nothing more is sent. This does not undo previous deliveries."
+              description="Future events stop. Events already sent stay in the connected service. Its saved key is deleted."
               disabled={actions.remove.disabled}
               onConfirm={() => void actions.remove.run()}
             />
@@ -745,7 +753,7 @@ function EnabledSwitch(props: {
   const id = useId();
   return (
     <div className="flex items-center justify-between gap-3 border-b border-ds-line px-3 py-3">
-      <label htmlFor={id} className="text-sm text-ds-foreground">
+      <label htmlFor={id} className="text-sm font-medium text-ds-foreground">
         {props.label}
         {props.description ? (
           <span className="block text-xs text-ds-muted">{props.description}</span>
@@ -759,7 +767,7 @@ function EnabledSwitch(props: {
 function ConnectorStatusBadge(props: {
   readonly connector: AdminIntegrationConnector | undefined;
 }) {
-  if (props.connector === undefined) return <Badge tone="neutral">Not set up</Badge>;
+  if (props.connector === undefined) return <Badge tone="idle">Not set up</Badge>;
   return (
     <Badge tone={props.connector.enabled ? "ok" : "neutral"}>
       {props.connector.enabled ? "Connected" : "Off"}
@@ -955,7 +963,9 @@ function HelpdeskForm(props: {
             "Tickets are sent here as signed HTTPS requests.",
           )
         : null}
-      <div className="grid min-w-0 gap-3">
+      <div
+        className={kind === "gorgias" ? "grid min-w-0 gap-3 sm:grid-cols-2" : "grid min-w-0 gap-3"}
+      >
         {kind === "gorgias"
           ? text("account", "Subdomain", "acme", "The acme of acme.gorgias.com.")
           : null}
@@ -999,14 +1009,16 @@ function HelpdeskForm(props: {
       </Field>
       {values.triggerOn === "low_rating_published" ? (
         <p className="text-sm text-ds-muted">
-          A review rated {LOW_RATING_MAX}★ or lower opens a ticket only after it is published.
-          Publication never waits for the ticket, and the ticket never changes the review.
+          A review opens a ticket only after publication. This applies to ratings of{" "}
+          {LOW_RATING_MAX} stars or lower. Publication never waits for the ticket, and the ticket
+          never changes the review.
         </p>
       ) : null}
       <div
         data-helpdesk-reminder=""
-        className="min-w-0 rounded-ds-md border border-ds-line bg-ds-accent-soft p-3 text-sm text-ds-foreground [overflow-wrap:anywhere]"
+        className="min-w-0 text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]"
       >
+        <p>FTC reminder: never delay a review or ask the buyer to change their rating.</p>
         <p>
           FTC 16 CFR 465 reminder: Do not offer incentives to alter or remove reviews. Help the
           customer; the review stays as written.
@@ -1142,7 +1154,7 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
           />
         )}
       </Field>
-      <TechnicalDetails label="Signing settings">
+      <SectionCard title="For developers">
         <CredentialField
           kind="loyalty"
           saved={connector?.credentialSet === true}
@@ -1153,7 +1165,10 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
           }
           onChange={setCredential}
         />
-      </TechnicalDetails>
+      </SectionCard>
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        Choose Loyalty points under Requests, then Thank-you codes, to offer points.
+      </p>
       <DraftGuard
         dirty={
           credential !== "" ||
@@ -1186,10 +1201,6 @@ function LoyaltyCard({ connectors }: { connectors: ReturnType<typeof useConnecto
         Give reviewers points in your loyalty program. Every reviewer gets the same points whatever
         the rating, and the review shows the incentive disclosure.
       </p>{" "}
-      <p className="text-sm text-ds-muted">
-        To use it, open Requests, then Thank-you codes, and choose &quot;Loyalty points&quot; as the
-        reward.
-      </p>
       <ResourceView resource={connectors} label="loyalty settings">
         {(list) => {
           const connector = connectorOf(list, "loyalty");
@@ -1466,7 +1477,11 @@ export function McpDetails(props: { readonly manifest: AdminMcpManifest }) {
             <tr className="border-t border-ds-line" key={tool.name}>
               <td className="py-2">{tool.name}</td>
               <td>
-                {tool.readOnly ? "read-only" : tool.approvalRequired ? "needs approval" : "writes"}
+                {tool.readOnly
+                  ? "Read only"
+                  : tool.approvalRequired
+                    ? "Approval required"
+                    : "Writes"}
                 {tool.personOnly ? ", people only" : ""}
               </td>
               <td>{tool.description}</td>
@@ -1501,7 +1516,7 @@ export function IntegrationsPanel() {
   const [filterKind, setKind] = useState<IntegrationKind | "">("");
   const deliveries = useDeliveries(filterKind);
   const [picked, pick] = useState<IntegrationKind | null>(null);
-  const log = useRef<HTMLDivElement>(null);
+  const log = useRef<HTMLDetailsElement>(null);
   return (
     <>
       <Tabs
@@ -1535,9 +1550,23 @@ export function IntegrationsPanel() {
                   className="flex flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line p-3 text-sm"
                 >
                   <div>
-                    <p className="text-xs text-ds-muted">Latest {DELIVERY_LIMIT} attempts</p>
-                    {failed.length ? <p>Failed deliveries · {services(failed)}</p> : null}
-                    {retrying.length ? <p>Trying again · {services(retrying)}</p> : null}
+                    <p className="flex items-center gap-2 font-medium">
+                      <TriangleAlert className="size-4 shrink-0 text-ds-warning" aria-hidden />
+                      {[
+                        failed.length
+                          ? failed.length +
+                            (failed.length === 1 ? " delivery failed." : " deliveries failed.")
+                          : "",
+                        retrying.length ? retrying.length + " will try again." : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                    </p>
+                    <div className="flex flex-wrap gap-x-2 text-[13px] text-ds-muted">
+                      <p>Latest {DELIVERY_LIMIT} attempts</p>
+                      {failed.length ? <p>Failed deliveries · {services(failed)}</p> : null}
+                      {retrying.length ? <p>Trying again · {services(retrying)}</p> : null}
+                    </div>
                   </div>
                   <Button
                     size="sm"
@@ -1547,7 +1576,10 @@ export function IntegrationsPanel() {
                         pick(null);
                         setKind("");
                         setStatus("issues");
-                        log.current?.focus();
+                        if (log.current) {
+                          log.current.open = true;
+                          log.current.focus();
+                        }
                       })
                     }
                   >
@@ -1645,8 +1677,9 @@ export function IntegrationsPanel() {
             </Button>
           </div>
         ) : null}
-        <div ref={log} tabIndex={-1}>
-          {deliveries.status === "error" ? null : (
+        {deliveries.status !== "error" ? (
+          <details ref={log} tabIndex={-1}>
+            <summary className="cursor-pointer text-sm text-ds-muted">Delivery history</summary>
             <IntegrationDeliveriesCard
               status={status}
               setStatus={setStatus}
@@ -1654,8 +1687,8 @@ export function IntegrationsPanel() {
               kind={filterKind}
               setKind={setKind}
             />
-          )}
-        </div>
+          </details>
+        ) : null}
         {picked ? (
           <SidePanel
             recordKey={picked}

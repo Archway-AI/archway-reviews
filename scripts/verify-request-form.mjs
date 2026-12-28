@@ -38,7 +38,10 @@ const handler = createCollectionHandler({
         incentiveRequiresMedia: reward && token !== "offered",
         ...(token === "legacy" || token === "changed" ? { incentiveVersion: "first" } : {}),
         allowVideo: false,
-        items: ["Stoneware mug", "Copper kettle"].map((title, i) => ({
+        items: (token === "three"
+          ? ["Stoneware mug", "Copper kettle", "Tea pot"]
+          : ["Stoneware mug", "Copper kettle"]
+        ).map((title, i) => ({
           productId: "p" + i,
           lineItemId: "l" + i,
           title,
@@ -160,6 +163,16 @@ await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
 const url = origin + "/v1/collect/sample";
 
+const luminance = (rgb) =>
+  rgb.match(/\d+/g).reduce((sum, channel, i) => {
+    const c = Number(channel) / 255;
+    return (
+      sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+    );
+  }, 0);
+
+const productsOnly = process.argv.includes("--products-only");
+
 async function verify(width, scheme) {
   const session = "reviews-form-" + randomUUID();
   gate = Promise.withResolvers();
@@ -174,6 +187,11 @@ async function verify(width, scheme) {
     return result.data.result;
   };
   const inspect = (expr) => browser("eval", expr);
+  // Let native select type-ahead start a new search for each product.
+  const chooseProduct = async (initial) => {
+    await browser("wait", "1100");
+    await browser("press", initial);
+  };
   const state = () =>
     inspect(`({
     product: document.querySelector('[name=productId]:checked').value,
@@ -191,7 +209,7 @@ async function verify(width, scheme) {
     assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
     assert.equal(await inspect(`matchMedia('(prefers-color-scheme: ${scheme})').matches`), true);
     const colors = await inspect(`({
-      panel: getComputedStyle(document.querySelector('#form-view')).backgroundColor,
+      panel: getComputedStyle(document.body).backgroundColor,
       text: getComputedStyle(document.querySelector('#body')).color,
       send: getComputedStyle(document.querySelector('#submit-btn')).backgroundColor
     })`);
@@ -200,6 +218,55 @@ async function verify(width, scheme) {
       text: scheme === "dark" ? "rgb(250, 250, 249)" : "rgb(28, 25, 23)",
       send: "rgb(15, 118, 110)",
     });
+    if (productsOnly) {
+      await browser("open", origin + "/v1/collect/three");
+      const list = "document.querySelector('#other-items')";
+      assert.equal(await inspect(list + ".labels[0].textContent"), "Other items in this order");
+      assert.deepEqual(await inspect("Array.from(" + list + ".options, o => o.text)"), [
+        "Stoneware mug",
+        "Copper kettle",
+        "Tea pot",
+      ]);
+      await inspect(list + ".focus()");
+      for (const name of ["Copper kettle", "Tea pot"]) {
+        await chooseProduct(name[0].toLowerCase());
+        assert.equal(
+          await inspect("document.querySelector('.product:has(:checked) .ptitle').textContent"),
+          name,
+        );
+        assert.equal(await inspect("document.activeElement.selectedOptions[0].text"), name);
+      }
+      gate.resolve();
+      await browser("click", "label[for=rating-5]");
+      await browser("fill", "#body", "Keeps the tea hot.");
+      await browser("click", "#submit-btn");
+      await browser("wait", "#done-view:not([hidden])");
+      assert.equal(submissions.at(-1).input.productId, "p2");
+      return;
+    }
+    if (width <= 640) {
+      assert.deepEqual(
+        await inspect(
+          `Array.from(document.querySelectorAll('input,select,textarea')).filter(e=>getComputedStyle(e).fontSize!=="16px").map(e=>e.id)`,
+        ),
+        [],
+      );
+      assert.deepEqual(
+        await inspect(
+          `Array.from(document.querySelectorAll('button,select,.pick,.choice,.star-row label,.scale label')).filter(e=>e.offsetHeight && e.offsetHeight<44).map(e=>e.outerHTML.slice(0,60))`,
+        ),
+        [],
+      );
+    }
+    const placeholder = await inspect(`(() => {
+      const field = document.querySelector("#body");
+      const style = getComputedStyle(field, "::placeholder");
+      return [style.color,style.opacity,getComputedStyle(field).color];
+    })()`);
+    assert.equal(placeholder[1], "1");
+    assert.notEqual(placeholder[0], placeholder[2]);
+    const levels = [colors.panel, placeholder[0]].map(luminance).toSorted((a, b) => a - b);
+    assert.ok((levels[1] + 0.05) / (levels[0] + 0.05) >= 4.5);
     if (process.argv.includes("--later-only")) {
       const laterUrl = origin + "/v1/collect/later-" + width + "?productId=p0";
       const start = submissions.length;
@@ -228,7 +295,7 @@ async function verify(width, scheme) {
       await browser("click", "label[for=rating-5]");
       await browser("fill", "#body", "An unsent draft.");
       const draft = await state();
-      await inspect("document.querySelector('[name=productId]:checked').focus()");
+      await inspect("document.querySelector('#other-items').focus()");
       await browser("press", "Tab");
       assert.equal(await inspect("document.activeElement.id"), "files-only");
       await browser("press", "Space");
@@ -237,12 +304,12 @@ async function verify(width, scheme) {
       assert.equal(await shown(".reward"), true);
       assert.equal(await inspect("document.querySelector('#attach-btn').disabled"), true);
       const bytes = await choose();
-      await inspect("document.querySelector('[name=productId]:checked').focus()");
-      await browser("press", "ArrowRight");
+      await inspect("document.querySelector('#other-items').focus()");
+      await chooseProduct("c");
       assert.equal(await shown("#files-only"), false);
       assert.equal(await shown("#submit-btn"), true);
       assert.equal((await state()).photos, 0);
-      await browser("press", "ArrowLeft");
+      await chooseProduct("s");
       assert.equal((await state()).photos, 1);
       assert.equal(await shown("#attach-btn"), true);
       assert.equal(await inspect("document.documentElement.scrollWidth <= innerWidth"), true);
@@ -317,10 +384,10 @@ async function verify(width, scheme) {
         assert.equal(await shown(".reward"), !mixed);
         if (mixed) {
           const before = requestCount;
-          await inspect("document.querySelector('[name=productId]:checked').focus()");
-          await browser("press", "ArrowRight");
+          await inspect("document.querySelector('#other-items').focus()");
+          await chooseProduct("c");
           assert.equal(await shown(".reward"), true);
-          await browser("press", "ArrowLeft");
+          await chooseProduct("s");
           assert.equal(await shown(".reward"), false);
           assert.equal(requestCount, before);
         }
@@ -395,8 +462,9 @@ async function verify(width, scheme) {
       const input = document.querySelector('#media-input');
       input.files = data.files;
       input.dispatchEvent(new Event('change'));
-      document.querySelector('[name=productId]:checked').focus();
+      document.querySelector('#other-items').focus();
     })()`);
+    await browser("mouse", "move", "1", "1");
     const mug = await state();
     assert.equal(mug.photos, 1);
     assert.equal(mug.disabled, 1);
@@ -405,12 +473,10 @@ async function verify(width, scheme) {
         "Array.from(document.querySelectorAll('#stars svg')).filter(star => getComputedStyle(star).fill !== 'none').length",
       );
     assert.equal(await stars(), 2);
-    await browser("press", "ArrowRight");
+    await chooseProduct("c");
     assert.equal(await stars(), 0);
     assert.equal(
-      await inspect(
-        "getComputedStyle(document.querySelector('.product input:checked + .pbox')).outlineStyle",
-      ),
+      await inspect("getComputedStyle(document.querySelector('#other-items')).outlineStyle"),
       "solid",
     );
     assert.deepEqual(await state(), {
@@ -491,12 +557,12 @@ async function verify(width, scheme) {
       };
     })()`);
     const kettle = await state();
-    await inspect("document.querySelector('[name=productId]:checked').focus()");
-    await browser("press", "ArrowLeft");
+    await inspect("document.querySelector('#other-items').focus()");
+    await chooseProduct("s");
     assert.deepEqual(await state(), mug);
     assert.equal(await idea(), writing.duration);
     assert.equal(await stars(), 2);
-    await browser("press", "ArrowRight");
+    await chooseProduct("c");
     assert.deepEqual(await state(), kettle);
     assert.equal(await idea(), "");
     await browser("click", "#submit-btn");
@@ -687,8 +753,8 @@ async function verify(width, scheme) {
         assert.deepEqual(await state(), { ...draft, disabled: 2 });
         resume.resolve();
         await inspect("document.querySelector('form').requestSubmit()");
-        await inspect("document.querySelector('[name=productId]:checked').focus()");
-        await browser("press", "ArrowRight");
+        await inspect("document.querySelector('#other-items').focus()");
+        await chooseProduct("c");
         assert.equal((await state()).product, "p1");
         assert.equal((await state()).photos, 0);
         assert.equal(await inspect("document.querySelector('#submit-btn').disabled"), false);
@@ -879,9 +945,9 @@ try {
     await verify(1440, "dark");
     const offers = process.argv.includes("--offers-only");
     const later = process.argv.includes("--later-only");
-    assert.equal(submissions.length, later ? 2 : offers ? 12 : 17);
-    assert.equal(checks.length, offers || later ? 0 : 13);
-    assert.equal(uploads.length, later ? 2 : offers ? 0 : 4);
+    assert.equal(submissions.length, productsOnly || later ? 2 : offers ? 12 : 17);
+    assert.equal(checks.length, productsOnly || offers || later ? 0 : 13);
+    assert.equal(uploads.length, productsOnly || offers ? 0 : later ? 2 : 4);
   }
 } finally {
   server.close();

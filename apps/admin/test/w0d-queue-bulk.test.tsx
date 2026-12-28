@@ -204,6 +204,11 @@ describe("W0d bulk moderation: selection", () => {
     click(rowBox("rev-bulk-2"));
     expect(barButton(/Publish selected/)?.textContent).toBe("Publish selected (1)");
     expect(barButton(/Reject selected/)?.textContent).toBe("Reject selected (1)");
+    const bar = allBox().closest("[data-bulk-bar]")!;
+    expect(bar.textContent).toContain("Up to 50 reviews at a time.");
+    expect(bar.textContent).toContain(
+      "Reject selected reviews only when a check found proof for the selected reason.",
+    );
     expect(allBox().getAttribute("aria-checked")).toBe("mixed");
 
     click(allBox());
@@ -953,6 +958,9 @@ describe("W0d bulk moderation: submit", () => {
       "Abusive or obscene language",
     );
     expect(open.textContent).toContain("Each review must have a screening flag");
+    expect(open.textContent).toContain("Reject selected reviews?");
+    selectValue(select, "personal_info");
+    expect(open.querySelectorAll("tbody tr")).toHaveLength(2);
 
     selectValue(select, "spam_or_advertising");
     click(byText(open, "button", "Reject 2 reviews"));

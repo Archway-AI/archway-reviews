@@ -14,6 +14,11 @@ import {
   Disclosure,
   FilterChips,
   RatingStars as Stars,
+  Select,
+  SelectTrigger,
+  SelectContent,
+  SelectItem,
+  SelectValue,
   Tabs,
   TabsContent,
   TabsList,
@@ -432,7 +437,7 @@ export function ApplyApproval(props: {
         <dl
           className={
             props.cancel
-              ? "flex flex-wrap gap-x-3 text-xs [&_dt]:sr-only"
+              ? "flex flex-wrap gap-x-3 text-sm [&_dt]:sr-only"
               : "grid min-w-0 gap-2 sm:grid-cols-3"
           }
         >
@@ -481,6 +486,29 @@ export function ApplyApproval(props: {
 /** Star rating for decided reviews only. Never render this in the blind queue (16 CFR 465). */
 export function RatingStars(props: { readonly rating: number }) {
   return <Stars showCount={false} rating={props.rating} data-rating={props.rating} />;
+}
+
+export function ToolbarSelect(props: {
+  readonly label: string;
+  readonly className: string;
+  readonly value: string;
+  readonly options: readonly { readonly label: string; readonly value: string }[];
+  readonly onValueChange: (value: string) => void;
+}) {
+  return (
+    <Select value={props.value} onValueChange={props.onValueChange}>
+      <SelectTrigger aria-label={props.label} className={props.className}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {props.options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
 }
 
 export function SectionCard(props: {

@@ -93,7 +93,7 @@ export function setupProgress(
     },
     {
       id: "app_embed",
-      title: shopify ? "Turn on the Reviews app embed" : "Add the storefront widgets",
+      title: shopify ? "Turn on the app embed" : "Add the storefront widgets",
       description: shopify
         ? "Loads review widgets and structured data on storefront pages."
         : "Star rating and reviews list on product pages.",

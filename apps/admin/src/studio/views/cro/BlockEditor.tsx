@@ -254,7 +254,7 @@ function TrustItemFields(props: {
       className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-card p-3"
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
-        <p className="text-sm font-medium text-ds-foreground">Item {n}</p>
+        <p className="text-[15px] font-semibold text-ds-foreground">Item {n}</p>
         <Button
           size="sm"
           variant="ghost"

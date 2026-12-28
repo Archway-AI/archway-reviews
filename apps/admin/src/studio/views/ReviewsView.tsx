@@ -1,3 +1,4 @@
+import { ReviewsHeader } from "./reviews/ReviewsHeader.tsx";
 import { Button } from "@archwayai/ui";
 import { useState } from "react";
 import type { DecidedFilters } from "./reviews/DecidedTab.tsx";
@@ -33,31 +34,12 @@ export { EvidenceDialog, EvidenceForm } from "./reviews/EvidenceDialog.tsx";
 export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
 export function ReviewsView() {
-  const { location, navigate, setTab, session } = useStudio();
+  const { location, setTab, session } = useStudio();
   const [state, setState] = useState<DecidedFilters["state"]>(
     session.shopifyEmbedded ? "published" : "all",
   );
   const qa = location.tab === "qa";
-  const header = (
-    <PageHeader
-      title="Reviews"
-      actions={
-        <>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="hidden sm:inline-flex"
-            onClick={() => navigate("catalog", { tab: "importers" })}
-          >
-            Import
-          </Button>
-          <Button size="sm" variant="secondary" onClick={() => navigate("collect")}>
-            Request reviews
-          </Button>
-        </>
-      }
-    />
-  );
+  const header = session.shopifyEmbedded ? null : <ReviewsHeader />;
   return (
     <Page wide>
       {qa ? <PageHeader title="Questions" /> : null}

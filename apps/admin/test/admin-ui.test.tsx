@@ -150,6 +150,24 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
     expect(hidden).not.toContain("$15.00");
   });
 
+  it("pairs the 30-day request counts and leaves unknown figures blank", () => {
+    const render = (recent: { sent: number; reviewed: number } | null) =>
+      renderToStaticMarkup(
+        <RequestHealthCard
+          recent={recent}
+          byState={{ sent: 61, submitted: 31, not_requested: 42 }}
+          byExitReason={{}}
+        />,
+      );
+    const html = render({ sent: 78, reviewed: 17 });
+    expect(html).toContain("Sent, 30 days");
+    expect(html).toContain(">78<");
+    expect(html).toContain(">17<");
+    expect(html).toContain("21.8%");
+    expect(render(null)).toContain("—");
+    expect(render({ sent: 0, reviewed: 0 })).not.toContain("NaN");
+  });
+
   it("renders Request Health Card, Checkout CRO Lift Dashboard, Importer Panel, Profile Diff Panel, and full Shell", () => {
     const healthHtml = renderToStaticMarkup(
       <RequestHealthCard

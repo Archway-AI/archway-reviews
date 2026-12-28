@@ -9,6 +9,7 @@ export const FORM_CSS = `
 .ar-f label,.ar-f legend{font-size:13px;line-height:18px;font-weight:500;padding:0}
 .ar-f:has(.ar-pick) legend,.ar-f:has(input[type=file]) label{font-size:14px;line-height:20px}
 .ar-hint{font-size:13px;line-height:18px;color:var(--_dim)}
+.ar-f:has(input[type=file]) .ar-hint{color:var(--_muted)}
 .ar-hint:empty{position:absolute}
 .ar-f output{font-size:13px;line-height:18px}
 .ar-f output:empty{display:none}
